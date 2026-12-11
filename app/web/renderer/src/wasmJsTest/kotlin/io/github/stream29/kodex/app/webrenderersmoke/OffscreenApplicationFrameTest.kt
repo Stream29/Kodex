@@ -116,7 +116,7 @@ val offscreenApplicationFrameTest by testSuite {
     } }
 
     test("selected lifecycle is keyed by exact child and the frame never rereads a replaced Agent") { offscreenTest {
-        val agent = object : SidebarTestAgent() { override val running = MutableStateFlow(false) }
+        val agent = SidebarTestAgent()
         val first = object : NavigationSession(1, "first", agent) {
             override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Failed("first failure"))
         }.also { it.rootAgent.value = null }

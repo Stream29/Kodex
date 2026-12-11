@@ -20,7 +20,7 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -55,21 +55,24 @@ val offscreenGraphicalRootTest by testSuite {
         secondStorage.commit(StableAssistantMessage(listOf(ContentItem.OutputText("# Beta heading\n\n**Beta result**"))))
         val firstMaximum = MutableStateFlow(1)
         val firstHistory = createAgentHistoryViewModel(
-            AgentHistorySource(firstStorage, firstMaximum, MutableStateFlow(KodexAgentStateValue.UserMessage)),
+            AgentHistorySource(firstStorage, firstMaximum),
             owner, MutableStateFlow(false),
         )
         val secondHistory = createAgentHistoryViewModel(
-            AgentHistorySource(secondStorage, MutableStateFlow(1), MutableStateFlow(KodexAgentStateValue.UserMessage)),
+            AgentHistorySource(secondStorage, MutableStateFlow(1)),
             owner, MutableStateFlow(false),
         )
         val streaming = MutableStateFlow<HistoryStreamingItem?>(null)
         val firstAgent = object : AgentViewModel by firstBase {
-            override val running = MutableStateFlow(true)
+            override val turnState = MutableStateFlow<TurnState>(activeTestTurnState())
             override val historyAction = MutableStateFlow<AgentHistoryActionState>(AgentHistoryActionState.None)
-            override val history = object : AgentHistoryViewModel by firstHistory { override val streamingItem = streaming }
+            override val history = object : AgentHistoryViewModel by firstHistory {
+                override val streamingItem = streaming
+                override val presentation = null
+            }
         }
         val secondAgent = object : AgentViewModel by secondBase {
-            override val running = MutableStateFlow(true)
+            override val turnState = MutableStateFlow<TurnState>(activeTestTurnState())
             override val historyAction = MutableStateFlow<AgentHistoryActionState>(AgentHistoryActionState.None)
             override val history = secondHistory
         }

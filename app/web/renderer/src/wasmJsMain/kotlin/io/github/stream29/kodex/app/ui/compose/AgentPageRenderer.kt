@@ -228,7 +228,7 @@ private class ComposeAgentPageScope(
             },
             trailingAction = if (coreReady) {
                 {
-                    if (inputs.running) {
+                    if (AgentRuntimeControl.Stop in inputs.runtimeControls) {
                         ComposerPrimaryActionButton(
                             label = "Stop",
                             enabled = true,

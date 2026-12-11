@@ -76,8 +76,8 @@ private class ComposeHistoryIndexRenderer(
         LaunchedEffect(viewModel, list) {
             snapshotFlow { list.canScrollForward }.collect { if (!it) follows = true }
         }
-        LaunchedEffect(viewModel, window.generation, window.revision, window.entries.lastOrNull()?.index, parentRowCount, follows) {
-            val last = window.entries.lastIndex + parentRowCount
+        LaunchedEffect(viewModel, window.generation, window.revision, window.indexes.lastOrNull(), parentRowCount, follows) {
+            val last = window.indexes.lastIndex + parentRowCount
             if (follows && last >= 0) list.requestScrollToItem(last)
         }
         val gesture = remember(viewModel, list) {

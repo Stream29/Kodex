@@ -30,8 +30,9 @@ import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexMenuAction
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexMenuOpening
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexRenderer
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.cli.settings.SidebarContent
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 
@@ -44,8 +45,8 @@ val offscreenApplicationOverlaysTest by testSuite {
         })
         val requests = mutableListOf<Pair<Int, Long>>()
         val first = object : SidebarTestAgent(historyIndex = firstIndex) {
-            override val state = MutableStateFlow<AgentStateValue>(AgentStateValue.Empty)
-            override val running = MutableStateFlow(false)
+            override val state = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.Empty)
+            override val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
             override val coreSync = MutableStateFlow(AgentCoreSyncState.Ready)
             override val settings = MutableStateFlow(KodexAgentSettings(
                 cwd = AgentCwd("local", "."),
@@ -57,8 +58,8 @@ val offscreenApplicationOverlaysTest by testSuite {
             }
         }
         val other = object : SidebarTestAgent(historyIndex = otherIndex) {
-            override val state = MutableStateFlow<AgentStateValue>(AgentStateValue.Empty)
-            override val running = MutableStateFlow(false)
+            override val state = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.Empty)
+            override val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
         }
         val firstTab = NavigationSession(13, "source", first)
         val otherTab = NavigationSession(25, "other", other)
@@ -91,11 +92,11 @@ val offscreenApplicationOverlaysTest by testSuite {
             scene.contextDescription("History index 3")
             scene.settle { hasAllEdits() }
             val runningStaleFork = actions.single { it.label == "Fork from here" }.onClick
-            first.running.value = true
+            first.turnState.value = activeTestTurnState()
             runningStaleFork() // Before recomposition, admission must consult the actual Agent state.
             scene.settle { hasOnlyNavigation() }
             assertTrue(requests.isEmpty())
-            first.running.value = false
+            first.turnState.value = TurnState.NotActive
             scene.settle { hasAllEdits() }
             val syncingStaleFork = actions.single { it.label == "Fork from here" }.onClick
             first.coreSync.value = AgentCoreSyncState.Reconnecting

@@ -16,7 +16,13 @@ import androidx.compose.ui.text.AnnotatedString
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.app.agent.contract.*
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.map
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.compose.rememberComposeUserInputRenderer
 import io.github.stream29.kodex.cli.agent.*
@@ -426,16 +432,20 @@ internal fun inputEvent(askId: AskId = AskId(1), prompt: String = "Which scope?"
 )
 
 internal class InputPorts : RequestUserInputDependencies {
-    override val pending = MutableStateFlow<AskUserEntry?>(inputEvent())
+    val pending = MutableStateFlow<AskUserEntry?>(inputEvent())
+    override val askUserUpdates = pending.map { entry -> entry?.let { AskUserSnapshot(listOf(it)) } }
+    override val turnErrors = MutableSharedFlow<TurnError>(extraBufferCapacity = 8)
     val submitted = mutableListOf<Pair<AskId, RequestUserInputResponse>>()
     val order = mutableListOf<String>()
     var gate: CompletableDeferred<Unit>? = null
     var failure: Throwable? = null
     var cancellations = 0
-    override suspend fun submitAnswer(askId: AskId, response: RequestUserInputResponse) {
-        this.submitted += askId to response
+    override suspend fun submitAnswer(askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer): TurnControlAccepted {
+        this.submitted += askId to request.response
         order += "submit"
         try { gate?.await() } catch (failure: CancellationException) { cancellations++; throw failure }
         failure?.let { throw it }
+        if (pending.value?.askId == askId) pending.value = null
+        return TurnControlAccepted(request.commandId)
     }
 }

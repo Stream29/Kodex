@@ -14,6 +14,9 @@ import androidx.compose.ui.text.AnnotatedString
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.*
+import io.github.stream29.kodex.rpc.models.BackendChildDirectory
+import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.app.workingdirectory.createWorkingDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryDependencies
 import io.github.stream29.kodex.app.ui.UiText
@@ -205,17 +208,19 @@ val offscreenDirectoryPickerTest by testSuite {
     test("speed search letter keys filter and focus first match, guard no-match Enter, and double-Enter opens then selects") { offscreenTest {
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val browser = object : DirectoryPickerBrowser {
-            override suspend fun validate(directory: String): DirectoryPickerValidationResult =
-                DirectoryPickerValidationResult.Success(directory)
-            override suspend fun load(directory: String): DirectoryPickerLoadResult {
+            override suspend fun validate(directory: String): DirectoryValidationResult =
+                DirectoryValidationResult.Directory(directory)
+            override suspend fun load(directory: String): DirectoryListResult {
                 val names = when (directory) {
                     "/fixture" -> listOf("app", "build", "checklist", "gradle", "kanban", "shared-context")
                     "/fixture/checklist" -> listOf("architecture", "ui-compact")
                     else -> emptyList()
                 }
                 val ready = fixtureReady(directory, names)
-                return DirectoryPickerLoadResult.Success(
-                    DirectoryPickerListing(directory, ready.children, ready.parentDirectory, ready.childNames)
+                return DirectoryListResult.Directories(
+                    directory = directory,
+                    parentDirectory = ready.parentDirectory,
+                    children = ready.children.map { child -> BackendChildDirectory(child, ready.childNames[child] ?: child) },
                 )
             }
         }
@@ -400,13 +405,15 @@ private class CountingPicker(private val delegate: DirectoryPickerViewModel) : D
 
 private class DirectoryBrowserFixture : DirectoryPickerBrowser {
     var gate: CompletableDeferred<Unit>? = null
-    override suspend fun validate(directory: String): DirectoryPickerValidationResult = DirectoryPickerValidationResult.Success(directory)
-    override suspend fun load(directory: String): DirectoryPickerLoadResult {
+    override suspend fun validate(directory: String): DirectoryValidationResult = DirectoryValidationResult.Directory(directory)
+    override suspend fun load(directory: String): DirectoryListResult {
         gate?.await()
         val ready = fixtureReady(directory, if (directory == "/fixture") List(1_000) { "row${it.toString().padStart(4, '0')}" } else emptyList())
-        return DirectoryPickerLoadResult.Success(DirectoryPickerListing(
-            directory, ready.children, ready.parentDirectory, ready.childNames,
-        ))
+        return DirectoryListResult.Directories(
+            directory = directory,
+            parentDirectory = ready.parentDirectory,
+            children = ready.children.map { child -> BackendChildDirectory(child, ready.childNames[child] ?: child) },
+        )
     }
 }
 

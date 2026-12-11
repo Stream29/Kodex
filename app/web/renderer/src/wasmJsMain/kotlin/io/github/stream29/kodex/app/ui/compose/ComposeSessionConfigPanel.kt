@@ -27,25 +27,27 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfigurat
 import io.github.stream29.kodex.app.runtimeconfiguration.acpOptionMetadata
 import io.github.stream29.kodex.app.runtimeconfiguration.resolveAcpOptionValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
+import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlFeedback
+import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlKind
+import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlOutcome
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.cli.agent.AgentRuntimeControl
 import io.github.stream29.kodex.cli.agent.label
-import io.github.stream29.kodex.cli.agent.runtimeControl
+import io.github.stream29.kodex.cli.agent.runtimeControls
 import io.github.stream29.kodex.cli.app.AgentPageMeasureInputs
 import io.github.stream29.kodex.cli.app.AgentStatusMetrics
 import io.github.stream29.kodex.cli.app.agentCoreSyncStatusLabel
 import io.github.stream29.kodex.cli.app.agentPageStatusMetrics
-import io.github.stream29.kodex.cli.app.compactVisible
 import io.github.stream29.kodex.cli.app.formatCompactTokenCount
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMenuContent
 import io.github.stream29.kodex.cli.runtimeconfiguration.runtimeConfigurationLabel
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.cli.workingdirectory.workspaceDirectoryButtonLabel
-import io.github.stream29.kodex.rpc.models.AgentStateValue
 
 @Composable
 internal fun ComposeBuiltInSessionConfigBody(
@@ -59,7 +61,9 @@ internal fun ComposeBuiltInSessionConfigBody(
     val state by agent.state.collectAsState()
     val coreSync by agent.coreSync.collectAsState()
     val coreReady = coreSync == AgentCoreSyncState.Ready
-    val running by agent.running.collectAsState()
+    val turnState by agent.turnState.collectAsState()
+    val timelineControlFeedback by agent.timelineControlFeedback.collectAsState()
+    val runtimeControls = state.runtimeControls(turnState)
     val settings by agent.settings.collectAsState()
     val committedWorkspace by agent.workspace.collectAsState()
     val pendingWorkspace by agent.pendingWorkspace.collectAsState()
@@ -98,7 +102,11 @@ internal fun ComposeBuiltInSessionConfigBody(
                 }
                 ExecutionUnavailableBanner(reason, clientName)
             }
-            RuntimeConfigurationMenuContent(agent.runtimeConfiguration, onOperationFailure, isCurrent) { menu ->
+            RuntimeConfigurationMenuContent(
+                agent.runtimeConfiguration,
+                filterRuntimeConfigurationFailure(onOperationFailure),
+                isCurrent,
+            ) { menu ->
                 for (control in menu.controls) {
                     key(control.id) {
                         ConfigField(control.fieldLabel) {
@@ -115,17 +123,32 @@ internal fun ComposeBuiltInSessionConfigBody(
                     }
                 }
             }
+            runtimeState.pendingConfigurationLabel?.let { pendingLabel ->
+                Text(
+                    pendingLabel,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.onSurfaceVariant,
+                )
+            }
+            runtimeState.configurationFeedback?.let { feedback ->
+                val isError = feedback != "Configuration applied."
+                Text(
+                    feedback,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isError) colors.error else colors.onSurfaceVariant,
+                )
+            }
         }
 
         ConfigSectionDivider()
 
         ConfigSection("Context & Usage") {
             ContextUsageSectionContent(metrics)
-            if (coreReady && compactVisible(running)) {
+            if (coreReady && AgentRuntimeControl.Compact in runtimeControls) {
                 val button: @Composable () -> Unit = {
                     CompactTextButton(
                         onClick = agent::forceCompact,
-                        enabled = sessionCanCompact(state, running),
+                        enabled = true,
                         colors = ButtonDefaults.textButtonColors(
                             containerColor = colors.surfaceContainer,
                             contentColor = colors.primary,
@@ -265,23 +288,43 @@ internal fun ComposeBuiltInSessionConfigBody(
             if (reconnecting != null) {
                 Text(reconnecting, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
             } else {
-                val control = state.runtimeControl(running)
-                CompactTextButton(
-                    onClick = {
-                        when (control) {
-                            AgentRuntimeControl.Stop -> agent.cancel()
-                            AgentRuntimeControl.ClearPending -> agent.clearPending()
-                            AgentRuntimeControl.Resume -> agent.resume()
+                val sessionControls = runtimeControls.filter { it != AgentRuntimeControl.Compact }
+                if (sessionControls.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        for (control in sessionControls) {
+                            key(control) {
+                                CompactTextButton(
+                                    onClick = {
+                                        when (control) {
+                                            AgentRuntimeControl.Stop -> agent.cancel()
+                                            AgentRuntimeControl.ClearPending -> agent.clearPending()
+                                            AgentRuntimeControl.Resume -> agent.resume()
+                                            AgentRuntimeControl.Compact -> agent.forceCompact()
+                                        }
+                                    },
+                                    colors = ButtonDefaults.textButtonColors(
+                                        containerColor = colors.surfaceContainer,
+                                        contentColor = colors.primary,
+                                    ),
+                                    border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.55f)),
+                                ) {
+                                    Text(control.label(), maxLines = 1)
+                                }
+                            }
                         }
-                    },
-                    colors = ButtonDefaults.textButtonColors(
-                        containerColor = colors.surfaceContainer,
-                        contentColor = colors.primary,
-                    ),
-                    border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.55f)),
-                ) {
-                    Text(control.label(), maxLines = 1)
+                    }
                 }
+            }
+            timelineControlFeedback?.statusLabel()?.let { feedback ->
+                val isError = timelineControlFeedback?.isErrorFeedback() == true
+                Text(
+                    feedback,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isError) colors.error else colors.onSurfaceVariant,
+                )
             }
             SettingsEntry(
                 onOpen = onOpenSettings,
@@ -378,6 +421,14 @@ internal fun ComposeBuiltInSessionHeader(
                     AgentWorkspaceSyncState.Synced -> Unit
                     AgentWorkspaceSyncState.Refreshing -> HeaderStatusTag("Refreshing workspace…", isError = false)
                     is AgentWorkspaceSyncState.Unsynced -> HeaderStatusTag("Workspace unsynced", isError = true)
+                }
+                runtimeConfiguration?.pendingConfigurationLabel?.let { label ->
+                    HeaderStatusTag(label, isError = false)
+                }
+                inputs.timelineControlFeedback?.let { feedback ->
+                    val isError = feedback.contains("rejected", ignoreCase = true) ||
+                        feedback.contains("unknown", ignoreCase = true)
+                    HeaderStatusTag(feedback, isError = isError)
                 }
             }
         },
@@ -673,6 +724,23 @@ internal fun sessionHeaderModelSummary(
 private const val AcpCompactHelp =
     "Uses native /compact in the current external session when the ACP client supports it. Otherwise, Kodex summarizes locally and starts a new external session."
 
-private fun sessionCanCompact(state: AgentStateValue, running: Boolean): Boolean =
-    !running && (state == AgentStateValue.UserMessage ||
-        state == AgentStateValue.AssistantMessage || state == AgentStateValue.ToolCompleted)
+private fun AgentTimelineControlFeedback.statusLabel(): String? {
+    val action = when (kind) {
+        AgentTimelineControlKind.Revert -> "Revert"
+        AgentTimelineControlKind.ClearPending -> "Clear pending"
+        AgentTimelineControlKind.Compact -> "Compact"
+    }
+    return when (this) {
+        is AgentTimelineControlFeedback.Accepted -> "$action submitted."
+        is AgentTimelineControlFeedback.Settled -> when (val result = outcome) {
+            is AgentTimelineControlOutcome.Applied -> null
+            is AgentTimelineControlOutcome.Rejected -> "$action rejected: ${result.error.message}"
+            AgentTimelineControlOutcome.Unknown -> "$action outcome unknown."
+        }
+    }
+}
+
+private fun AgentTimelineControlFeedback.isErrorFeedback(): Boolean = when (this) {
+    is AgentTimelineControlFeedback.Accepted -> false
+    is AgentTimelineControlFeedback.Settled -> outcome !is AgentTimelineControlOutcome.Applied
+}

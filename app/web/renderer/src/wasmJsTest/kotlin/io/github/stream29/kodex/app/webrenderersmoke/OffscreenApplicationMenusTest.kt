@@ -17,6 +17,7 @@ import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.openai.ContentItem
@@ -38,7 +39,7 @@ import kotlin.time.Duration.Companion.milliseconds
 val offscreenApplicationMenusTest by testSuite {
     test("read-only assistant menu exposes display only and never admits history edits") { runtimeScene { _, runtime, owner ->
         val agent = pageAgent("markdown-menu", runtime, owner)
-        agent.running.value = true
+        agent.turnState.value = activeTestTurnState()
         val session = NavigationSession(91, "markdown", agent)
         val app = object : NavigationApplication(listOf(session)) {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
@@ -84,7 +85,7 @@ val offscreenApplicationMenusTest by testSuite {
             actions.single().onClick()
             assertEquals(1, toggles)
             assertEquals(0, timestampReads)
-            agent.running.value = false
+            agent.turnState.value = TurnState.NotActive
             scene.settle { observed.filterIsInstance<ApplicationMenuEntry.Action>().any { it.key == "revert-to-here" } }
             assertTrue(observed.filterIsInstance<ApplicationMenuEntry.Action>().any { it.key == "history-display-mode" })
         } finally { scene.close(); agent.closeFixture() }
@@ -149,10 +150,10 @@ val offscreenApplicationMenusTest by testSuite {
             retained()
             assertEquals(0, consumed, "An unplaced anchor must be checked without awaiting dismissal/recomposition.")
             placed = true
-            source.running.value = true
+            source.turnState.value = activeTestTurnState()
             retained()
             assertEquals(0, consumed, "Running changes must be checked without awaiting recomposition.")
-            source.running.value = false
+            source.turnState.value = TurnState.NotActive
             app.navigation.value = app.navigation.value.copy(selection = ApplicationTabSelection.NewSession)
             retained()
             assertEquals(0, consumed, "A retained opening must not act on an unselected owner.")
@@ -162,9 +163,7 @@ val offscreenApplicationMenusTest by testSuite {
     } }
 
     test("retained tab command rejects an unplaced origin before host dismissal") { offscreenTest {
-        val session = NavigationSession(19, "Placed owner", object : SidebarTestAgent() {
-            override val running = MutableStateFlow(false)
-        })
+        val session = NavigationSession(19, "Placed owner", SidebarTestAgent())
         val app = NavigationApplication(listOf(session))
         app.selectTab(session)
         var opening by mutableStateOf<ApplicationTabMenuTarget?>(null)
@@ -212,9 +211,7 @@ val offscreenApplicationMenusTest by testSuite {
         val fullName = "Full keyboard-accessible session name " + "完整名称 ".repeat(20)
         val created = CompletableDeferred<Instant>()
         var reads = 0
-        val session = object : NavigationSession(42, fullName, object : SidebarTestAgent() {
-            override val running = MutableStateFlow(false)
-        }) {
+        val session = object : NavigationSession(42, fullName, SidebarTestAgent()) {
             override suspend fun readCreatedAt(): Instant { reads++; return created.await() }
             override suspend fun readUpdatedAt(): Instant? = error("optional read failure")
         }

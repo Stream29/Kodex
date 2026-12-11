@@ -40,6 +40,11 @@ import kotlin.time.Duration
 internal val LocalSuppressAssistantHeading = staticCompositionLocalOf { false }
 internal val LocalInsideGroupHeading = staticCompositionLocalOf { false }
 internal val LocalInsideReasoningHeading = staticCompositionLocalOf { false }
+internal val LocalInsideStreamingItem = staticCompositionLocalOf { false }
+
+internal enum class ObservationRenderKind { Retry, Error }
+
+internal val LocalObservationKind = staticCompositionLocalOf<ObservationRenderKind?> { null }
 
 internal enum class HistoryFrameKind { Default, WorkGroup, Reasoning }
 
@@ -105,14 +110,29 @@ private class ComposeHistoryContentRenderer(
 ) : HistoryContentRenderer {
     @Composable override fun Frame(content: @Composable () -> Unit) {
         val frameState = remember { HistoryFrameState() }
+        val observationKind = LocalObservationKind.current
         CompositionLocalProvider(LocalHistoryFrameState provides frameState) {
-            Column(Modifier.fillMaxWidth()) { content() }
+            if (observationKind == ObservationRenderKind.Retry) {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .testTag("history-observation-retry"),
+                    color = historyWaitingColor().copy(alpha = 0.08f),
+                    shape = RoundedCornerShape(8.dp),
+                ) {
+                    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) { content() }
+                }
+            } else {
+                Column(Modifier.fillMaxWidth()) { content() }
+            }
         }
     }
     @Composable override fun Row(row: RequestUserInputHistoryRowModel) { rememberComposeHistoryFormRenderer().Row(row) }
     @Composable override fun Heading(value: String, style: HistoryTextStyle) {
         if (value == "Assistant" && LocalSuppressAssistantHeading.current) return
         val insideGroupHeader = LocalInsideGroupHeading.current
+        val isRetryObservation = LocalObservationKind.current == ObservationRenderKind.Retry
         val colors = MaterialTheme.colorScheme
         val isThink = value == "Think" && style == HistoryTextStyle.Dim
         val isUser = value == "User" && style == HistoryTextStyle.Bold
@@ -139,26 +159,34 @@ private class ComposeHistoryContentRenderer(
             MaterialText(
                 value,
                 Modifier.weight(1f),
-                style = MaterialTheme.typography.bodyLarge,
+                style = if (isRetryObservation) MaterialTheme.typography.labelLarge else MaterialTheme.typography.bodyLarge,
                 fontWeight = when {
                     style == HistoryTextStyle.Bold -> FontWeight.Bold
-                    isThink -> FontWeight.Medium
+                    isThink || isRetryObservation -> FontWeight.Medium
                     else -> FontWeight.Normal
                 },
                 color = when {
+                    isRetryObservation -> historyWaitingColor()
                     isUser -> colors.primary
                     style == HistoryTextStyle.Dim -> colors.onSurfaceVariant
                     else -> colors.onSurface
                 },
             )
-            HistoryElapsed(elapsed.value, colors.onSurfaceVariant)
+            if (!isRetryObservation) {
+                HistoryElapsed(elapsed.value, colors.onSurfaceVariant)
+            }
         }
     }
     @Composable override fun Text(value: String, style: HistoryTextStyle) {
-        if (LocalHistoryFrameState.current?.kind == HistoryFrameKind.Reasoning) {
-            HistoryReasoningDetail(value)
-        } else {
-            HistoryPlainText(value, style, modifier = Modifier.padding(horizontal = 8.dp))
+        when {
+            LocalHistoryFrameState.current?.kind == HistoryFrameKind.Reasoning -> HistoryReasoningDetail(value)
+            LocalInsideStreamingItem.current && value == "Thinking" && style == HistoryTextStyle.Dim ->
+                ComposeStreamingReasoningHeading(value)
+            LocalInsideStreamingItem.current && value == "Commentary" && style == HistoryTextStyle.Bold ->
+                ComposeStreamingMessageHeading(value, isCommentary = true)
+            LocalInsideStreamingItem.current && value == "Assistant" && style == HistoryTextStyle.Bold ->
+                ComposeStreamingMessageHeading(value, isCommentary = false)
+            else -> HistoryPlainText(value, style, modifier = Modifier.padding(horizontal = 8.dp))
         }
     }
     @Composable override fun AssistantText(value: String) {
@@ -167,18 +195,22 @@ private class ComposeHistoryContentRenderer(
         }
     }
     @Composable override fun Markdown(value: String) {
-        if (LocalHistoryFrameState.current?.kind == HistoryFrameKind.Reasoning) {
+        if (LocalHistoryFrameState.current?.kind == HistoryFrameKind.Reasoning || LocalInsideStreamingItem.current) {
             HistoryReasoningDetail(value)
         } else AssistantText(value)
     }
     @Composable override fun Alert(title: String, content: @Composable () -> Unit) {
+        val colors = MaterialTheme.colorScheme
+        val isError = LocalObservationKind.current == ObservationRenderKind.Error || title == "Execution error"
+        val container = if (isError) colors.errorContainer.copy(alpha = 0.45f) else historyWaitingColor().copy(alpha = 0.13f)
+        val titleColor = if (isError) colors.error else historyWaitingColor()
         Surface(
             modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp).testTag("history-alert"),
-            color = historyWaitingColor().copy(alpha = 0.13f),
+            color = container,
             shape = RoundedCornerShape(8.dp),
         ) {
             Column(Modifier.padding(vertical = 6.dp)) {
-                MaterialText(title, Modifier.padding(horizontal = 8.dp), color = historyWaitingColor(),
+                MaterialText(title, Modifier.padding(horizontal = 8.dp), color = titleColor,
                     style = MaterialTheme.typography.labelLarge)
                 content()
             }

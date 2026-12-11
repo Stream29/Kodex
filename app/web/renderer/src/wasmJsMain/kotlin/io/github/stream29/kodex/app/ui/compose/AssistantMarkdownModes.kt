@@ -3,15 +3,29 @@ package io.github.stream29.kodex.app.ui.compose
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.referentialEqualityPolicy
 import androidx.compose.runtime.setValue
+import io.github.stream29.kodex.agentturn.contract.TurnStream
+
+/** Stream key supporting value-equal v0.15 [TurnStream] and reference-equal legacy flows. */
+internal class HistoryStreamingIdentity(private val token: Any?) {
+    override fun equals(other: Any?): Boolean {
+        if (other !is HistoryStreamingIdentity) return false
+        return when {
+            token === other.token -> true
+            token is TurnStream && other.token is TurnStream -> token == other.token
+            else -> false
+        }
+    }
+
+    override fun hashCode(): Int = if (token is TurnStream) token.hashCode() else 0
+}
 
 /** Frontend-only display choices, owned by one retained History widget. */
 internal class AssistantMarkdownModes {
     private data class StoredKey(val generation: Long, val index: Int)
 
     private val stored = mutableStateMapOf<StoredKey, Boolean>()
-    private var streamIdentity by mutableStateOf<Any?>(null, referentialEqualityPolicy())
+    private var streamIdentity by mutableStateOf<HistoryStreamingIdentity?>(null)
     private var streamGeneration by mutableStateOf<Long?>(null)
     private var streamRaw by mutableStateOf(false)
     private var streamEligible by mutableStateOf(false)
@@ -33,12 +47,13 @@ internal class AssistantMarkdownModes {
         streamIsEligible(generation, identity) && streamRaw
 
     fun streamIsEligible(generation: Long, identity: Any): Boolean =
-        streamGeneration == generation && streamIdentity === identity && streamEligible
+        streamGeneration == generation && streamIdentity == HistoryStreamingIdentity(identity) && streamEligible
 
     fun reportStreamEligibility(generation: Long, identity: Any, eligible: Boolean) {
-        if (streamGeneration != generation || streamIdentity !== identity) {
+        val wrapped = HistoryStreamingIdentity(identity)
+        if (streamGeneration != generation || streamIdentity != wrapped) {
             streamGeneration = generation
-            streamIdentity = identity
+            streamIdentity = wrapped
             streamRaw = false
         }
         streamEligible = eligible
@@ -50,7 +65,8 @@ internal class AssistantMarkdownModes {
     }
 
     fun retainStream(generation: Long, identity: Any?) {
-        if (streamGeneration != generation || streamIdentity !== identity) clearStream()
+        val wrapped = identity?.let(::HistoryStreamingIdentity)
+        if (streamGeneration != generation || streamIdentity != wrapped) clearStream()
     }
 
     private fun clearStream() {

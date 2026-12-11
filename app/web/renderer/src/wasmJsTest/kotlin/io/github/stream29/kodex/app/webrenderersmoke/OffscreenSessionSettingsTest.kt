@@ -14,8 +14,12 @@ import io.github.stream29.kodex.app.ui.compose.rememberComposeSettingsRenderer
 import io.github.stream29.kodex.cli.sessionsettings.*
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -185,6 +189,8 @@ internal class SessionSettingsSource : SessionSettingsDataSource {
             editable = true,
         ),
     ))
+    override val controlsSnapshot = MutableStateFlow<ControlsSnapshot?>(emptyControlsSnapshot())
+    override val turnErrors = MutableSharedFlow<TurnError>(extraBufferCapacity = 8)
     val snapshot get() = (state.value as SessionSettingsDataState.Available).snapshot
     val writes = mutableListOf<Pair<Long, KodexAgentSettings>>()
     var closes = 0
@@ -193,22 +199,16 @@ internal class SessionSettingsSource : SessionSettingsDataSource {
         writes += expectedRevision to settings
         return true
     }
-    override suspend fun tryReconfigureExecution(
+    override suspend fun submitExecutionConfiguration(
         expectedRevision: Long,
-        request: ReconfigureAgentExecutionRequest,
-    ): ReconfigureAgentExecutionResult {
-        val current = snapshot.settings
-        val updated = current.copy(
-
-            cwd = request.targetCwd,
-            runner = AgentRunnerSettings.fresh(request.targetProviderConfig),
-        )
+        commandId: String,
+        intent: ExecutionConfigurationIntent,
+    ): TurnControlAccepted? {
+        val current = (state.value as? SessionSettingsDataState.Available)?.snapshot ?: return null
+        if (current.revision != expectedRevision) return null
+        val updated = current.settings.applyTestExecutionIntent(intent)
         writes += expectedRevision to updated
-        return ReconfigureAgentExecutionResult.Updated(
-            commitIndex = 1,
-            workspace = updated.cwd,
-            runner = updated.runner,
-        )
+        return TurnControlAccepted(commandId)
     }
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean =
         error("Rename should not be submitted in this scene")

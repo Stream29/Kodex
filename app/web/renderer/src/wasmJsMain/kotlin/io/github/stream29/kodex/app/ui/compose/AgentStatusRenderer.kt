@@ -203,7 +203,11 @@ private class ComposeAgentStatusRenderer(
 
     @Composable
     override fun Configuration(viewModel: RuntimeConfigurationViewModel) {
-        RuntimeConfigurationMenuContent(viewModel, onOperationFailure.value, isConfigurationCurrent.value) { menu ->
+        RuntimeConfigurationMenuContent(
+            viewModel,
+            filterRuntimeConfigurationFailure(onOperationFailure.value),
+            isConfigurationCurrent.value,
+        ) { menu ->
             RuntimeConfigurationFields(menu)
         }
     }
@@ -607,6 +611,12 @@ private fun EnvironmentDropdownItem(
                 color = colors.primary,
             )
         }
+    }
+}
+
+internal fun filterRuntimeConfigurationFailure(onOperationFailure: (Throwable) -> Unit): (Throwable) -> Unit = { failure ->
+    if (failure !is IllegalStateException || failure.message != "Configuration applied.") {
+        onOperationFailure(failure)
     }
 }
 

@@ -21,7 +21,6 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -130,7 +129,10 @@ val offscreenHistoryGeometryTest by testSuite {
         events.tryEmit(AgentStreamEvent.MessageStarted("assistant"))
         events.tryEmit(AgentStreamEvent.TextDelta("0", initialText))
         val streaming = MutableStateFlow<HistoryStreamingItem?>(HistoryStreamingItem.Output(HistoryStreamingKind.Message, events))
-        val displayed = object : AgentHistoryViewModel by model { override val streamingItem = streaming }
+        val displayed = object : AgentHistoryViewModel by model {
+            override val streamingItem = streaming
+            override val presentation = null
+        }
         var height by mutableIntStateOf(300)
         var scale by mutableFloatStateOf(1f)
         val state = ComposeHistoryViewState()
@@ -355,7 +357,7 @@ private suspend fun historyGeometryModel(
     }
     val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
     val model = createAgentHistoryViewModel(
-        AgentHistorySource(stored, MutableStateFlow(count), MutableStateFlow(KodexAgentStateValue.UserMessage)),
+        AgentHistorySource(stored, MutableStateFlow(count)),
         owner, MutableStateFlow(false),
     )
     try {

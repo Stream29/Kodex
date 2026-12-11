@@ -13,6 +13,7 @@ import io.github.stream29.kodex.acp.contract.AcpConfigChoice
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.application.contract.*
@@ -105,11 +106,11 @@ val offscreenSessionConfigPanelTest by testSuite {
                 assertFalse(scene.hasDescription("Provider / Model: test-model max fast"))
 
                 // Running switches purified Composer primary button from Send to Stop.
-                base.running.value = true
+                base.turnState.value = activeTestTurnState()
                 scene.settle { scene.hasText("Stop") && !scene.hasText("Send") }
                 scene.click("Stop")
                 assertEquals(1, cancels)
-                base.running.value = false
+                base.turnState.value = TurnState.NotActive
                 scene.settle { scene.hasText("Send") }
 
                 scene.clickDescription("Session Config")

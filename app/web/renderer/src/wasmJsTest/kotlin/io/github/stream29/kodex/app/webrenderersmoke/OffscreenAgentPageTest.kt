@@ -12,12 +12,17 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
@@ -29,9 +34,10 @@ import io.github.stream29.kodex.cli.history.AgentHistorySource
 import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.io.files.Path
 import kotlin.test.*
 import kotlin.time.Instant
@@ -50,8 +56,8 @@ val offscreenAgentPageTest by testSuite {
             scene.settle { scene.hasText("64000t/256000t(25%) 20tps") }
             agent.settings.value = agent.settings.value.copy(runner = initialRunner.copy(providerConfig = initialRunner.providerConfig.copy(model = second.slug)))
             scene.settle { scene.hasText("64000t/128000t(50%) 20tps") }
-            agent.running.value = true
-            agent.state.value = AgentStateValue.Compacting
+            agent.turnState.value = activeTestTurnState(TurnPhase.Compacting)
+            agent.state.value = AgentStateSnapshot.Compacted
             agent.tokenCount.value = 32_000
             scene.settle { scene.hasText("32000t/128000t(25%) 20tps") }
             agent.latestResponseTpsSample.value = ResponseTpsSample(0, 1_000_000_000)
@@ -181,12 +187,13 @@ val offscreenAgentPageTest by testSuite {
             assertEquals(1, probe.calls.count { it == "pending" })
             assertEquals(listOf("history", "pending", "composer"), probe.calls)
             assertTrue(scene.text("  ↳ Queued once").boundsInWindow.top < scene.text("Composer autoFocus=true").boundsInWindow.top)
-            agent.running.value = true
+            agent.turnState.value = activeTestTurnState()
             scene.settle { !probe.canEdit }
-            agent.running.value = false
-            agent.state.value = AgentStateValue.ExternalWrite
+            agent.turnState.value = TurnState.NotActive
+            agent.coreSync.value = AgentCoreSyncState.Reconnecting
             scene.settle { !probe.canEdit }
-            agent.state.value = AgentStateValue.ToolCompleted
+            agent.coreSync.value = AgentCoreSyncState.Ready
+            agent.state.value = AgentStateSnapshot.ToolCompleted
             scene.settle { probe.canEdit }
             scene.frame()
         } finally {
@@ -308,7 +315,7 @@ internal suspend fun pageAgent(name: String, runtime: RuntimeConfigurationViewMo
     )
     val historyScope = CoroutineScope(owner.coroutineContext + Job(owner.coroutineContext[Job]))
     val history = createAgentHistoryViewModel(
-        AgentHistorySource(stored, MutableStateFlow(1), MutableStateFlow(KodexAgentStateValue.UserMessage)),
+        AgentHistorySource(stored, MutableStateFlow(1)),
         historyScope, MutableStateFlow(false),
     )
     return PageTestAgent(name, runtime, history, owner)
@@ -320,9 +327,12 @@ internal class PageTestAgent(
     historyOwner: AgentHistoryViewModel,
     owner: CoroutineScope,
 ) : SidebarTestAgent() {
-    override val state = MutableStateFlow<AgentStateValue>(AgentStateValue.AssistantMessage)
+    override val state = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.AssistantFinal)
     override val coreSync = MutableStateFlow(AgentCoreSyncState.Ready)
-    override val running = MutableStateFlow(false)
+    override val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
+    override val head = MutableStateFlow(TimelineHead(RevertClock(0), 1))
+    override val timelineControlFeedback = MutableStateFlow<AgentTimelineControlFeedback?>(null)
+    val composerRunning = MutableStateFlow(false)
     override val pendingSteer = MutableStateFlow<List<AgentCommit.Steerable>>(emptyList())
     override val historyAction = MutableStateFlow<AgentHistoryActionState>(AgentHistoryActionState.None)
     override val tokenCount = MutableStateFlow<Long?>(null)
@@ -347,8 +357,9 @@ internal class PageTestAgent(
     }
     override val composer = createComposerViewModel(ComposerOwnerId(name), object : ComposerDependencies {
         override val runtime = object : ComposerRuntimePort {
-            override val running = this@PageTestAgent.running
-            override val pendingSteer = this@PageTestAgent.pendingSteer
+            override val running = this@PageTestAgent.composerRunning
+            override val controlsSnapshot = MutableStateFlow(emptyControlsSnapshot())
+            override val turnErrors = emptyFlow<TurnError>()
         }
         override val requestInput = object : ComposerRequestInputPort {
             override val presentation = MutableStateFlow<ComposerRequestInputPresentation>(ComposerRequestInputPresentation.None)

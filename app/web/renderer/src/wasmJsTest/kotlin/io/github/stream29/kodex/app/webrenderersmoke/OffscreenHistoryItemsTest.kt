@@ -19,7 +19,6 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
@@ -525,7 +524,7 @@ val offscreenHistoryItemsTest by testSuite {
         )
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val model = createAgentHistoryViewModel(
-            AgentHistorySource(stored, MutableStateFlow(4), MutableStateFlow(KodexAgentStateValue.UserMessage)),
+            AgentHistorySource(stored, MutableStateFlow(4)),
             owner, MutableStateFlow(false),
         )
         var scene: OffscreenScene? = null
@@ -759,7 +758,7 @@ val offscreenHistoryItemsTest by testSuite {
 
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val model = createAgentHistoryViewModel(
-            AgentHistorySource(stored, MutableStateFlow(stored.latestIndex()), MutableStateFlow(KodexAgentStateValue.UserMessage)),
+            AgentHistorySource(stored, MutableStateFlow(stored.latestIndex())),
             owner, MutableStateFlow(false),
         )
         val menuTargets = mutableListOf<Pair<Int, HistoryItemViewModel>>()

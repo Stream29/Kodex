@@ -20,6 +20,8 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.ui.compose.*
@@ -29,7 +31,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import kotlinx.io.files.Path
 import kotlin.test.*
@@ -43,7 +45,7 @@ val offscreenAgentStatusTest by testSuite {
         val scene = OffscreenScene.create(width = 1300) {
             Box(Modifier.width(width)) {
                 AgentRuntimeStatusContent(
-                    agent, AgentStateValue.AssistantMessage, false,
+                    agent, AgentStateSnapshot.UserMessage, TurnState.NotActive,
                     KodexAgentSettings(
                         cwd = AgentCwd("local", "/cwd"),
                         runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = checkNotNull(child.state.value.responsesConfiguration).model)),
@@ -71,14 +73,14 @@ val offscreenAgentStatusTest by testSuite {
     } }
     test("shared toolbar branches and exact commands retain borrowed runtime child") { runtimeScene { ports, child, _ ->
         val agent = StatusTestAgent(child)
-        var phase: AgentStateValue by mutableStateOf(AgentStateValue.AssistantMessage)
-        var running by mutableStateOf(false)
+        var phase: AgentStateSnapshot by mutableStateOf(AgentStateSnapshot.UserMessage)
+        var turnState: TurnState by mutableStateOf(TurnState.NotActive)
         var tokens: Long? by mutableStateOf(null)
         var browse = 0
         var settings = 0
         val scene = OffscreenScene.create {
             AgentRuntimeStatusContent(
-                agent, phase, running,
+                agent, phase, turnState,
                 KodexAgentSettings(
                     cwd = AgentCwd("local", "/opaque/backend/cwd"),
                     runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = checkNotNull(child.state.value.responsesConfiguration).model)),
@@ -96,20 +98,16 @@ val offscreenAgentStatusTest by testSuite {
             scene.click("Settings")
             assertEquals(1, browse)
             assertEquals(1, settings)
-            for (blocked in listOf(AgentStateValue.Compacting, AgentStateValue.ExternalWrite, AgentStateValue.RequestResponse.Started)) {
-                phase = blocked
-                scene.settle { scene.hasText("Compact") && scene.nodes().any { it.config.getOrNull(SemanticsProperties.Disabled) != null } }
-                scene.click("Compact")
-                assertEquals(listOf("resume", "compact"), agent.commands)
-            }
-            phase = AgentStateValue.ToolPending(listOf(PendingReadMedia(
+            phase = AgentStateSnapshot.Empty
+            scene.settle { !scene.hasText("Compact") && !scene.hasText("Resume") }
+            phase = AgentStateSnapshot.ToolPending(listOf(PendingReadMedia(
                 "media", arguments = ReadMediaToolArguments("sample.png"),
             )))
             tokens = 0L
-            scene.settle { scene.hasText("Clear pending") && !scene.hasText("0t") }
+            scene.settle { scene.hasText("Resume") && scene.hasText("Clear pending") && !scene.hasText("0t") }
             scene.click("Clear pending")
-            running = true
-            phase = AgentStateValue.Compacting
+            turnState = activeTestTurnState(TurnPhase.Compacting)
+            phase = AgentStateSnapshot.Compacted
             tokens = 123L
             scene.settle { scene.hasText("Stop") && !scene.hasText("Compact") && scene.hasText("123t") }
             scene.click("Stop")
@@ -139,7 +137,7 @@ val offscreenAgentStatusTest by testSuite {
                 }
             }
             AgentRuntimeStatusContent(
-                selected, AgentStateValue.AssistantMessage, false,
+                selected, AgentStateSnapshot.UserMessage, TurnState.NotActive,
                 KodexAgentSettings(
                     cwd = AgentCwd("local", "/opaque"),
                     runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = checkNotNull(child.state.value.responsesConfiguration).model)),
@@ -256,8 +254,8 @@ val offscreenAgentStatusTest by testSuite {
                 MaterialTheme(colorScheme = if (dark) darkColorScheme() else lightColorScheme()) {
                     AgentRuntimeStatusContent(
                         viewModel = agent,
-                        state = AgentStateValue.AssistantMessage,
-                        running = false,
+                        state = AgentStateSnapshot.AssistantFinal,
+                        turnState = TurnState.NotActive,
                         settings = KodexAgentSettings(
                             cwd = AgentCwd("macbook", "/workspace/app"),
                             runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = checkNotNull(child.state.value.responsesConfiguration).model)),

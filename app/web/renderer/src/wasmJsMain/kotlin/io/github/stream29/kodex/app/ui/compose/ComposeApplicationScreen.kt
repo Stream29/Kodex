@@ -549,16 +549,18 @@ private fun GraphicalApplication(
             if (streamingMenu != null) {
                 val opening = streamingMenu.opening
                 val widget = historyStates.firstOrNull { it.first === opening.agent.history }?.second
-                val window = opening.agent.history.historyItems.collectAsState().value
-                val streaming = opening.agent.history.streamingItem.collectAsState().value
+                val presentation = opening.agent.history.presentation?.collectAsState()?.value
+                val window = presentation?.window ?: opening.agent.history.historyItems.collectAsState().value
+                val streaming = presentation?.streaming ?: opening.agent.history.streamingItem.collectAsState().value
                 val valid = opening.tab === frame.navigation.selectedTab && opening.agent === frame.selectedAgent &&
                     window.generation == opening.generation && streaming is HistoryStreamingItem.Output &&
-                    streaming.events === opening.item.events && widget != null &&
+                    streaming.sameStreamAs(opening.item) && widget != null &&
                     widget.canToggleStreamingMarkdown(opening.agent.history, opening.generation, opening.item) &&
                     applicationMenuRenderer.isHistoryPlaced(opening.placement)
                 LaunchedEffect(streamingMenu, valid) { if (!valid) overlays.dismissMenu(streamingMenu) }
                 if (valid) {
-                    val raw = widget.markdownModes.streamIsRaw(opening.generation, opening.item.events)
+                    val streamId = opening.item.streamIdentity()
+                    val raw = widget.markdownModes.streamIsRaw(opening.generation, streamId)
                     applicationMenuRenderer.History(
                         opening.placement,
                         listOf(ApplicationMenuEntry.Action("history-display-mode", if (raw) "Show rendered" else "Show raw") {
@@ -568,7 +570,7 @@ private fun GraphicalApplication(
                                 applicationMenuRenderer.isHistoryPlaced(opening.placement) &&
                                 widget.canToggleStreamingMarkdown(opening.agent.history, opening.generation, opening.item) &&
                                 overlays.dismissMenu(streamingMenu)
-                            ) widget.markdownModes.toggleStream(opening.generation, opening.item.events)
+                            ) widget.markdownModes.toggleStream(opening.generation, streamId)
                         }),
                     ) { overlays.dismissMenu(streamingMenu) }
                 }

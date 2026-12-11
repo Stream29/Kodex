@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.webrenderersmoke
 import androidx.compose.runtime.*
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.*
@@ -35,14 +36,14 @@ val offscreenApplicationTabsTest by testSuite {
             scene.clickDescription("Session tab: ${secondIdentity.value}")
             scene.settle { app.selected.singleOrNull() === second && app.navigation.value.selectedTab === second }
             first.name.value = "Renamed"
-            firstAgent.running.value = true
+            firstAgent.turnState.value = activeTestTurnState()
             scene.settle { scene.hasText("Renamed") && scene.hasDescription("Running") }
             assertEquals(firstIdentity, assertNotNull(probe.projection).state.tabs.first().identity)
             val newAgent = NavigationAgent()
             first.rootAgent.value = newAgent
             scene.settle { !scene.hasDescription("Running") }
-            firstAgent.running.value = false
-            firstAgent.running.value = true
+            firstAgent.turnState.value = TurnState.NotActive
+            firstAgent.turnState.value = activeTestTurnState()
             scene.advance()
             assertFalse(scene.hasDescription("Running"))
             app.navigation.value = app.navigation.value.let {
@@ -140,7 +141,7 @@ private class NavigationProbe {
 }
 
 internal class NavigationAgent : SidebarTestAgent() {
-    override val running = MutableStateFlow(false)
+    override val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
 }
 
 internal class NavigationAgentTab(

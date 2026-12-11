@@ -14,7 +14,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.history.contract.*
@@ -37,7 +36,7 @@ val offscreenHistoryPagingFollowTest by testSuite {
             stored.commit(StableUserMessage(listOf(ContentItem.InputText(body))))
             val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
             val model = createAgentHistoryViewModel(
-                AgentHistorySource(stored, MutableStateFlow(1), MutableStateFlow(KodexAgentStateValue.UserMessage)),
+                AgentHistorySource(stored, MutableStateFlow(1)),
                 owner, MutableStateFlow(false),
             )
             try {
@@ -52,6 +51,7 @@ val offscreenHistoryPagingFollowTest by testSuite {
                     override val historyItems = displayedWindow
                     override val loadState = load
                     override val pendingScrollEffect = scrollEffect
+                    override val presentation = null
                     override fun reportViewport(window: HistoryItemWindow, visibleItems: List<HistoryItemViewModel>) = Unit
                     override fun setFollowsLatest(window: HistoryItemWindow, followsLatest: Boolean) {
                         assertSame(displayedWindow.value, window)

@@ -22,8 +22,10 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.PopupProperties
@@ -117,13 +119,7 @@ internal fun ComposeTerminalOutput(
                         ) {
                             items(state.items.size, key = { state.items[state.items.lastIndex - it].id }) { index ->
                                 val item = state.items[state.items.lastIndex - index]
-                                Text(
-                                    terminalOutputItemLabel(item).ifEmpty { " " },
-                                    fontFamily = mono,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = if (item is TerminalOutputItem.Text) MaterialTheme.colorScheme.onSurface
-                                        else MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
+                                ComposeTerminalOutputRow(item, mono)
                             }
                         }
                     }
@@ -143,5 +139,42 @@ internal fun ComposeTerminalOutput(
                 if (try { back.requestFocus() } catch (_: IllegalStateException) { false }) return@LaunchedEffect
             }
         }
+    }
+}
+
+@Composable
+internal fun ComposeTerminalOutputRow(item: TerminalOutputItem, mono: FontFamily) {
+    val colors = MaterialTheme.colorScheme
+    when (item) {
+        is TerminalOutputItem.Text -> Text(
+            terminalOutputItemLabel(item).ifEmpty { " " },
+            fontFamily = mono,
+            style = MaterialTheme.typography.bodySmall,
+            color = colors.onSurface,
+        )
+        is TerminalOutputItem.BackendOmission -> Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 2.dp)
+                .testTag("terminal-output-omission"),
+            shape = RoundedCornerShape(4.dp),
+            color = colors.surfaceContainerHigh,
+            border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.65f)),
+        ) {
+            Text(
+                terminalOutputItemLabel(item),
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                fontFamily = mono,
+                style = MaterialTheme.typography.labelSmall,
+                color = colors.onSurfaceVariant,
+            )
+        }
+        is TerminalOutputItem.WindowEviction -> Text(
+            terminalOutputItemLabel(item),
+            modifier = Modifier.padding(vertical = 2.dp).testTag("terminal-output-eviction"),
+            fontFamily = mono,
+            style = MaterialTheme.typography.labelSmall,
+            color = colors.onSurfaceVariant,
+        )
     }
 }

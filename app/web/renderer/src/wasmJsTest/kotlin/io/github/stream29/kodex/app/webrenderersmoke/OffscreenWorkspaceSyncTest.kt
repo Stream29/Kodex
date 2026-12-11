@@ -44,7 +44,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
@@ -52,7 +53,9 @@ import kotlin.test.*
 val offscreenWorkspaceSyncTest by testSuite {
     test("unsynced workspace preserves last confirmed view, shows local retry, guards directory browse, and keeps session interactive") {
         runtimeScene { _, runtime, owner ->
-            val base = pageAgent("sync", runtime, owner)
+            val base = pageAgent("sync", runtime, owner).also {
+                it.state.value = AgentStateSnapshot.UserMessage
+            }
             val descriptor = EnvironmentDescriptor(
                 environmentId = EnvironmentId("macbook"),
                 displayName = "MacBook Pro",
@@ -230,8 +233,8 @@ val offscreenWorkspaceSyncTest by testSuite {
                         Box(Modifier.width(360.dp)) {
                             AgentRuntimeStatusContent(
                                 viewModel = agent,
-                                state = AgentStateValue.AssistantMessage,
-                                running = false,
+                                state = AgentStateSnapshot.AssistantFinal,
+                                turnState = TurnState.NotActive,
                                 settings = KodexAgentSettings(
                                     cwd = AgentCwd("linux-box", "/repo/kodex"),
                                     runner = AgentRunnerSettings.Responses(

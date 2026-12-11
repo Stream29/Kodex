@@ -14,7 +14,6 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.history.contract.*
 import io.github.stream29.kodex.app.ui.compose.ComposeHistoryViewState
@@ -32,8 +31,8 @@ val offscreenHistoryReadingAnchorTest by testSuite {
     test("the same visible text line stays in place when a scrolled-away streaming row grows") { offscreenTest {
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val model = createAgentHistoryViewModel(
-            AgentHistorySource(InMemoryKodexAgentStorage.empty(), MutableStateFlow(0),
-                MutableStateFlow(KodexAgentStateValue.UserMessage)), owner, MutableStateFlow(false),
+            AgentHistorySource(InMemoryKodexAgentStorage.empty(), MutableStateFlow(0)),
+            owner, MutableStateFlow(false),
         )
         val events = MutableSharedFlow<AgentStreamEvent>(replay = 128)
         val text = (0 until 80).joinToString("\n\n") { "READING_${it.toString().padStart(3, '0')}" }
@@ -43,6 +42,7 @@ val offscreenHistoryReadingAnchorTest by testSuite {
             override val streamingItem = MutableStateFlow<HistoryStreamingItem?>(
                 HistoryStreamingItem.Output(HistoryStreamingKind.Message, events),
             )
+            override val presentation = null
         }
         val scene = OffscreenScene.create(width = 480, height = 600) {
             Box(Modifier.height(300.dp)) {

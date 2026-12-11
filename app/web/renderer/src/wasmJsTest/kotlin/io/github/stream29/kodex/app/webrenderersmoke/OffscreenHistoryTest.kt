@@ -13,7 +13,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -55,7 +55,8 @@ val offscreenHistoryTest by testSuite {
                 range: IntRange,
                 types: Set<AgentCommitType>,
                 limit: Int,
-            ): List<IndexedAgentCommit> = stored.getFirstCommitsIn(range, types, limit).also { result ->
+                expectedRevertClock: RevertClock?,
+            ): List<IndexedAgentCommit> = stored.getFirstCommitsIn(range, types, limit, expectedRevertClock).also { result ->
                 if (types == AgentCommitType.IndexTypes) {
                     reads += result.map { it.index }
                 }
@@ -65,7 +66,8 @@ val offscreenHistoryTest by testSuite {
                 range: IntRange,
                 types: Set<AgentCommitType>,
                 limit: Int,
-            ): List<IndexedAgentCommit> = stored.getLastCommitsIn(range, types, limit).also { result ->
+                expectedRevertClock: RevertClock?,
+            ): List<IndexedAgentCommit> = stored.getLastCommitsIn(range, types, limit, expectedRevertClock).also { result ->
                 if (types == AgentCommitType.IndexTypes) {
                     reads += result.map { it.index }
                 }
@@ -73,7 +75,7 @@ val offscreenHistoryTest by testSuite {
         }
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val model = createAgentHistoryViewModel(
-            AgentHistorySource(source, MutableStateFlow(640), MutableStateFlow(KodexAgentStateValue.UserMessage)),
+            AgentHistorySource(source, MutableStateFlow(640)),
             owner, MutableStateFlow(false),
         )
         var visible = emptyList<HistoryItemViewModel>()
@@ -175,7 +177,7 @@ val offscreenHistoryTest by testSuite {
         val latest = MutableStateFlow(1)
         val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
         val model = createAgentHistoryViewModel(
-            AgentHistorySource(stored, latest, MutableStateFlow(KodexAgentStateValue.UserMessage)), owner, MutableStateFlow(false),
+            AgentHistorySource(stored, latest), owner, MutableStateFlow(false),
         )
         val pending = MutableStateFlow<List<PendingRecord>>(listOf(
             PendingAcpToolCall("first", title = "Running first", kind = "first"),
@@ -185,6 +187,7 @@ val offscreenHistoryTest by testSuite {
         val displayed = object : AgentHistoryViewModel by model {
             override val pendingTools = pending
             override val streamingItem = streaming
+            override val presentation = null
         }
         val diagnostics = FixtureHistoryListState(displayed)
         val scene = OffscreenScene.create { FixtureHistoryList(displayed, targetIndex = 1, state = diagnostics) }

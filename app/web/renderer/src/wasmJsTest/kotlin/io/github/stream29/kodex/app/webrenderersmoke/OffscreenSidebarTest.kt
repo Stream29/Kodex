@@ -31,7 +31,10 @@ import io.github.stream29.kodex.cli.historyindex.HistoryIndexMenuContent
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexMenuOpening
 import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
@@ -608,9 +611,10 @@ internal open class SidebarTestAgent(
     override val history: AgentHistoryViewModel get() = unused()
     override val runtimeConfiguration: RuntimeConfigurationViewModel get() = unused()
     override val requestUserInput: RequestUserInputViewModel get() = unused()
-    override val state: StateFlow<AgentStateValue> get() = unused()
-    override val running: StateFlow<Boolean> get() = unused()
-    override val latestIndex: StateFlow<Int> get() = unused()
+    override val state: StateFlow<AgentStateSnapshot> get() = unused()
+    override val turnState: StateFlow<TurnState> = MutableStateFlow(TurnState.NotActive)
+    override val head: StateFlow<TimelineHead> = MutableStateFlow(TimelineHead(RevertClock(0), -1))
+    override val timelineControlFeedback: StateFlow<AgentTimelineControlFeedback?> = MutableStateFlow(null)
     override val tokenCount: StateFlow<Long?> get() = unused()
     override val pendingSteer: StateFlow<List<AgentCommit.Steerable>> get() = unused()
     override val historyAction: StateFlow<AgentHistoryActionState> get() = unused()

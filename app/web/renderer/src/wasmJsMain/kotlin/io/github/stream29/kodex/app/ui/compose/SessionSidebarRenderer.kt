@@ -26,6 +26,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.application.contract.TerminalOutputItem
 import io.github.stream29.kodex.app.application.contract.TerminalOutputState
+import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.app.ui.compose.EditorDropdownMenu as DropdownMenu
 import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.historyindex.*
@@ -173,12 +174,13 @@ private class ComposeSessionSidebarRenderer(
     ) {
         SidebarHoverPopup(interaction as ComposeShellRowOrigin, preview.title, onHoverChanged, singleLineTitle = true) {
             val state by output.collectAsState()
+            val mono = browserMonospaceFontFamily()
             SelectionContainer(Modifier.width(440.dp).weight(1f, fill = false).verticalScroll(rememberScrollState())) {
                 Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     preview.metadataLines.forEach { line ->
                         Text(line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
-                    Text(preview.command, style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
+                    Text(preview.command, style = MaterialTheme.typography.bodySmall, fontFamily = mono)
                 }
             }
             Text(terminalOutputStatus(state.phase, state.items.isNotEmpty()), style = MaterialTheme.typography.labelMedium)
@@ -208,13 +210,7 @@ private class ComposeSessionSidebarRenderer(
                 ) {
                     items(state.items.size, key = { state.items[state.items.lastIndex - it].id }) { index ->
                         val item = state.items[state.items.lastIndex - index]
-                        Text(
-                            terminalOutputItemLabel(item).ifEmpty { " " },
-                            fontFamily = FontFamily.Monospace,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (item is TerminalOutputItem.Text) MaterialTheme.colorScheme.onSurface
-                                else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                        ComposeTerminalOutputRow(item, mono)
                     }
                 }
             }

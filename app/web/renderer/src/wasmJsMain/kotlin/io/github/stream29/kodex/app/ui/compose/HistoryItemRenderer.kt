@@ -49,6 +49,7 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.ObservationHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
@@ -183,6 +184,9 @@ private class ComposeHistoryItemRenderer(
         }
         DisposableEffect(origin) { onDispose { origin.bounds = null } }
         val inWorkGroup = LocalHistoryFrameState.current?.kind == HistoryFrameKind.WorkGroup
+        val observationKind = (item as? ObservationHistoryItemViewModel)?.let {
+            if (it.retryAttempt == null) ObservationRenderKind.Error else ObservationRenderKind.Retry
+        }
         val msgState = (item as? MessageHistoryItemViewModel)?.state?.collectAsState()?.value
         val readyUser = (msgState as? MessageHistoryItemState.Ready)?.takeIf { it.event is StableUserMessage }
         val colors = MaterialTheme.colorScheme
@@ -239,6 +243,7 @@ private class ComposeHistoryItemRenderer(
                 LocalDisclosureFocusOwner provides disclosure,
                 LocalHistoryPatchTitle provides (item is PatchHistoryItemViewModel),
                 LocalHistoryFrameState provides null,
+                LocalObservationKind provides observationKind,
             ) {
                 if (readyUser != null) {
                     val userMessage = readyUser.event as StableUserMessage

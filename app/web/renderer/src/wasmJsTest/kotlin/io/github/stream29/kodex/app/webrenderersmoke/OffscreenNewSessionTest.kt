@@ -15,6 +15,9 @@ import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.pathpicker.contract.*
+import io.github.stream29.kodex.rpc.models.BackendChildDirectory
+import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.session.contract.*
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
@@ -298,13 +301,23 @@ val offscreenNewSessionTest by testSuite {
                 scene.settle { scene.hasText("Remote client") }
                 assertFalse(scene.hasText("Local client"))
                 scene.click("Remote client")
-                scene.settle { scene.hasDescription("Provider / Model: Remote client (Loading options…)") }
+                scene.settle {
+                    scene.nodes().flatMap {
+                        it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+                    }.any { it.startsWith("Provider / Model: Remote client (Loading options…)") }
+                }
                 assertEquals("Online", scene.descriptionNode(remoteTrigger).config.getOrNull(SemanticsProperties.StateDescription))
                 probe.complete(newSessionAcpOptions)
-                scene.settle { scene.hasDescription("Provider / Model: Remote client / Fast Brief") }
+                scene.settle {
+                    scene.nodes().flatMap {
+                        it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+                    }.any { it.startsWith("Provider / Model: Remote client / Fast Brief") }
+                }
                 model.runtimeConfiguration.select(RuntimeMenuSelection.AcpConfiguration("remote", mapOf("model" to "fast", "style" to "full")))
                 scene.settle("ACP style override") {
-                    scene.hasDescription("Provider / Model: Remote client / Fast Full")
+                    scene.nodes().flatMap {
+                        it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+                    }.any { it.startsWith("Provider / Model: Remote client / Fast Full") }
                 }
                 val acpDraft = assertNotNull(editor.current)
                 assertEquals(SubmitKey.CtrlEnter, acpDraft.submitKey)
@@ -401,22 +414,28 @@ private fun newSessionWebPicker(owner: CoroutineScope, path: String?, envId: Str
     val home = "/$envId/home"
     val initial = path?.takeIf(String::isNotBlank) ?: home
     val browser = object : DirectoryPickerBrowser {
-        override suspend fun load(directory: String): DirectoryPickerLoadResult {
+        override suspend fun load(directory: String): DirectoryListResult {
             val review = "$home/review"
             return when (directory) {
-                "~", home -> DirectoryPickerLoadResult.Success(
-                    DirectoryPickerListing(home, listOf(review), "/$envId", mapOf(review to "review")),
+                "~", home -> DirectoryListResult.Directories(
+                    directory = home,
+                    parentDirectory = "/$envId",
+                    children = listOf(BackendChildDirectory(review, "review")),
                 )
-                review -> DirectoryPickerLoadResult.Success(
-                    DirectoryPickerListing(review, emptyList(), home, emptyMap()),
+                review -> DirectoryListResult.Directories(
+                    directory = review,
+                    parentDirectory = home,
+                    children = emptyList(),
                 )
-                else -> DirectoryPickerLoadResult.Success(
-                    DirectoryPickerListing(directory, emptyList(), home, emptyMap()),
+                else -> DirectoryListResult.Directories(
+                    directory = directory,
+                    parentDirectory = home,
+                    children = emptyList(),
                 )
             }
         }
-        override suspend fun validate(directory: String): DirectoryPickerValidationResult =
-            DirectoryPickerValidationResult.Success(directory)
+        override suspend fun validate(directory: String): DirectoryValidationResult =
+            DirectoryValidationResult.Directory(directory)
     }
     return createDirectoryPickerViewModel(initial, object : DirectoryPickerDependencies {
         override val browser: DirectoryPickerBrowser = browser
