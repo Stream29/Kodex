@@ -711,9 +711,6 @@ internal class RpcAgentViewModel(
 
     override suspend fun revertHistory(untilExclusive: Int, expectedGeneration: Long) {
         validateHistory(untilExclusive, expectedGeneration)
-        check(binding.settings.value.runner !is AgentRunnerSettings.Acp) {
-            "History revert and fork are unavailable for ACP sessions."
-        }
         binding.timelineControls.revert(untilExclusive, RevertClock(expectedGeneration))
     }
 

@@ -11,7 +11,6 @@ import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactor
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.cli.rpc.RpcGlobalSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.CoroutineScope
@@ -43,10 +42,3 @@ public expect suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     global: GlobalBusiness,
     startLogin: suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt,
 ): FrontendGlobalDomains
-
-/**
- * Temporary in-process port for unchanged draft/settings and CLI consumers. Never opens kRPC,
- * is not registered as a service, and has no legacy OAuth identity. Remove once these consumers
- * accept GlobalBusiness directly in the coordinated cutover.
- */
-public expect fun globalBusinessViewPort(business: GlobalBusiness): GlobalRpc

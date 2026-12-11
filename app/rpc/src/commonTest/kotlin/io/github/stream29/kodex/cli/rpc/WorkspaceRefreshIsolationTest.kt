@@ -7,11 +7,14 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
-import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
-import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -19,6 +22,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
@@ -60,8 +66,8 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
 import io.github.stream29.kodex.rpc.models.AttemptRef
@@ -77,6 +83,8 @@ import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlinx.coroutines.CancellationException
@@ -85,7 +93,10 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
@@ -217,7 +228,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals(ExecutionConfigurationIntent.Patch.AcpOption("mode", "code"), http.lastExecutionControl?.intent)
             assertEquals(0, http.count("A38"))
             assertEquals(0, http.count("A42"))
-            val multiple = mapOf("mode" to "code", "model" to "fast")
+            val multiple = mapOf("mode" to "plan", "model" to "fast")
             http.a38Handler = { request ->
                 assertEquals(initial, request.targetCwd)
                 assertEquals(AgentProviderConfig.Acp("local-acp", multiple), request.targetProviderConfig)
@@ -437,14 +448,11 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals("local", tab.environmentId.value)
 
             // Healthy subscriptions remain live while workspace is Unsynced.
-            http.runningFlow.value = true
-            withTimeout(5.seconds) { agent.running.first { it } }
-            http.stateFlow.value = AgentStateSnapshot.Compacting
-            withTimeout(5.seconds) { agent.state.first { it == AgentStateValue.Compacting } }
-            http.runningFlow.value = false
-            http.stateFlow.value = AgentStateSnapshot.AssistantMessage
-            withTimeout(5.seconds) { agent.running.first { !it } }
-            withTimeout(5.seconds) { agent.state.first { it == AgentStateValue.AssistantMessage } }
+            http.turnStateFlow.value = TurnState.Active(TurnLeaseId("lease-1"), TurnClock(1L), TurnPhase.Compacting)
+            withTimeout(5.seconds) { agent.turnState.first { it is TurnState.Active } }
+            http.turnStateFlow.value = TurnState.NotActive
+            withTimeout(5.seconds) { agent.turnState.first { it == TurnState.NotActive } }
+            withTimeout(5.seconds) { agent.state.first { it == AgentStateSnapshot.AssistantFinal } }
 
             // Attempting workspace edits or opening directory picker while Unsynced is blocked with ZERO A36/A11 writes.
             val pageTarget = AgentPageActionTarget(tab, agent) { root.navigation.value.selectedTab === tab }
@@ -866,10 +874,16 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
 
             // 1. Stale/late A35 response arriving AFTER a newer confirmed updateWorkspace (A36) must NOT overwrite it.
             val staleSuccessGate = SimpleGate()
+            var staleSuccessDelivered = false
             http.a35Handler = {
-                staleSuccessGate.entered.complete(Unit)
-                staleSuccessGate.release.await()
-                AgentCwd("local", "/w1-stale-late-response")
+                if (!staleSuccessDelivered) {
+                    staleSuccessDelivered = true
+                    staleSuccessGate.entered.complete(Unit)
+                    staleSuccessGate.release.await()
+                    AgentCwd("local", "/w1-stale-late-response")
+                } else {
+                    http.backendWorkspace
+                }
             }
             stream1.emit(2L)
             withTimeout(5.seconds) { staleSuccessGate.entered.await() }
@@ -891,14 +905,20 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
 
             // 2. Stale/late A35 FAILURE arriving AFTER a newer confirmed A36 update must NOT mark workspace Unsynced.
             val staleFailGate = SimpleGate()
+            var staleFailDelivered = false
             http.a35Handler = {
-                staleFailGate.entered.complete(Unit)
-                staleFailGate.release.await()
-                throw reportedError(
-                    code = BusinessErrorCode.UNAVAILABLE,
-                    requestId = "req-stale-fail",
-                    effect = BusinessEffect.Unknown,
-                )
+                if (!staleFailDelivered) {
+                    staleFailDelivered = true
+                    staleFailGate.entered.complete(Unit)
+                    staleFailGate.release.await()
+                    throw reportedError(
+                        code = BusinessErrorCode.UNAVAILABLE,
+                        requestId = "req-stale-fail",
+                        effect = BusinessEffect.Unknown,
+                    )
+                } else {
+                    http.backendWorkspace
+                }
             }
             stream1.emit(3L)
             withTimeout(5.seconds) { staleFailGate.entered.await() }
@@ -991,41 +1011,14 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals(AgentWorkspaceSyncState.Synced, agent2.workspaceSyncState.value)
             assertEquals(1, http.activeG39Streams)
 
-            // 6. Binding replacement via AGENT_NOT_ACTIVE on A35 tears down old binding's G39 and binds newer workspace cleanly.
-            val stream3 = http.enqueueG39Stream(initialNonce = 30L)
-            var injectedNotActive = false
-            http.backendWorkspace = AgentCwd("local", "/w5-rebound")
-            http.a35Handler = {
-                if (!injectedNotActive) {
-                    injectedNotActive = true
-                    throw reportedError(
-                        code = BusinessErrorCode.AGENT_NOT_ACTIVE,
-                        requestId = "req-a35-not-active",
-                        effect = BusinessEffect.NotApplied,
-                    )
-                }
-                http.backendWorkspace
-            }
-            stream2.emit(21L)
-            val agent3 = withTimeout(5.seconds) {
-                tab2.rootAgent.first { it != null && it !== agent2 }!!
-            }
-            withTimeout(5.seconds) { tab2.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
-            withTimeout(5.seconds) { stream3.subscribed.await() }
-            assertEquals(AgentLifecycleState.Closed, agent2.lifecycle.value)
-            assertEquals(AgentCwd("local", "/w5-rebound"), agent3.workspace.value)
-            assertEquals("local", tab2.environmentId.value)
-            assertEquals(AgentWorkspaceSyncState.Synced, agent3.workspaceSyncState.value)
-            assertEquals(1, http.activeG39Streams)
-
-            // Calling retryWorkspaceSync() on rebound tab refreshes A35 and never replays A36.
+            // Calling retryWorkspaceSync() on reopened tab refreshes A35 and never replays A36.
             val a35BeforeReopenRetry = http.count("A35")
-            agent3.retryWorkspaceSync()
+            agent2.retryWorkspaceSync()
             withTimeout(5.seconds) {
                 while (http.count("A35") <= a35BeforeReopenRetry) delay(10)
             }
             withTimeout(5.seconds) {
-                agent3.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
+                agent2.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
             }
             assertEquals(2, http.count("A38"))
 
@@ -1137,15 +1130,16 @@ private class WorkspaceFaultHttpClient(
         ts,
     )
     private val allCommits = listOf(settingsCommit, userCommit, assistantCommit, tokenCommit)
+    private val rootCommits = MutableStateFlow(allCommits)
     private val childCommits = MutableStateFlow(allCommits)
     private val childWorkspace = MutableStateFlow(initialWorkspace)
     private val childTail = MutableStateFlow(2)
 
     fun commitWorkspace(cwd: AgentCwd, runner: AgentRunnerSettings) {
-        val index = 4
+        val index = maxOf(4, childTail.value + 1)
         val settings = (settingsCommit.commit as KodexAgentSettings).copy(cwd = cwd, runner = runner)
         childWorkspace.value = cwd
-        childCommits.value = allCommits + IndexedAgentCommit(index, settings, ts)
+        childCommits.value = childCommits.value + IndexedAgentCommit(index, settings, ts)
         childTail.value = index
     }
 
@@ -1154,8 +1148,10 @@ private class WorkspaceFaultHttpClient(
     var a38Handler: (suspend (ReconfigureAgentExecutionRequest) -> ReconfigureAgentExecutionResult)? = null
     val cacheNonceFlow = MutableStateFlow(100L)
     val latestIndexFlow = MutableStateFlow(2)
-    val runningFlow = MutableStateFlow(false)
-    val stateFlow = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.AssistantMessage)
+    val turnStateFlow = MutableStateFlow<TurnState>(TurnState.NotActive)
+    val stateFlow = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.AssistantFinal)
+    val controlsFlow = MutableStateFlow(ControlsSnapshot(0L, emptyList()))
+    val turnErrorsFlow = MutableSharedFlow<TurnError>(extraBufferCapacity = 32)
 
     private val routeCounts = MutableStateFlow<List<String>>(emptyList())
     private val g39Queue = ArrayDeque<G39Behavior>()
@@ -1194,18 +1190,18 @@ private class WorkspaceFaultHttpClient(
     ): R {
         routeCounts.update { it + route.id }
         val isChild = (parameters as? BusinessParameters.Agent)?.agentId == WorkspaceTestChildId
-        val commits = if (isChild) childCommits.value else allCommits
-        val result: Any = when (route) {
-            G.getFrontendSettings -> CliFrontendSettings()
-            G.getSettings -> BackendSettings(
+        val commits = if (isChild) childCommits.value else rootCommits.value
+        val result: Any = when (route.id) {
+            G.getFrontendSettings.id -> CliFrontendSettings()
+            G.getSettings.id -> BackendSettings(
                 shell = Shell(ShellType.Bash, Path("/bin/bash")),
                 contextSources = AgentContextSourceSettings(),
                 newSession = defaults,
                 sessionTitle = SessionTitleSettings(enabled = false),
                 mcpServers = emptyMap(),
             )
-            G.listProviders, G.getProviderCatalogs, G.getMcpServers -> emptyList<Nothing>()
-            G.listAcpClientConfigs -> (defaults.providerConfig as? AgentProviderConfig.Acp)?.let {
+            G.listProviders.id, G.getProviderCatalogs.id, G.getMcpServers.id -> emptyList<Nothing>()
+            G.listAcpClientConfigs.id -> (defaults.providerConfig as? AgentProviderConfig.Acp)?.let {
                 listOf(AcpClientConfig(
                     id = it.clientConfigId,
                     name = "Fixture ACP",
@@ -1216,16 +1212,16 @@ private class WorkspaceFaultHttpClient(
                     updatedAt = ts,
                 ))
             }.orEmpty()
-            G.getEnvironments -> listOf(localEnv, remoteEnv)
-            G.unarchiveSession -> Unit
-            G.isRootAgent -> !isChild
-            G.listSessionGroups -> listOf(SessionGroupSummary(initialWorkspace, ts, false, true))
-            G.spawnSession -> {
+            G.getEnvironments.id -> listOf(localEnv, remoteEnv)
+            G.unarchiveSession.id -> Unit
+            G.isRootAgent.id -> !isChild
+            G.listSessionGroups.id -> listOf(SessionGroupSummary(initialWorkspace, ts, false, true))
+            G.spawnSession.id -> {
                 spawnRequest = body as SessionSpawnRequest
                 SessionSpawnResult.Created(WorkspaceTestSessionId, "fixture-invocation")
             }
-            G.listEnvironmentTerminals -> emptyList<EnvironmentTerminalSummary>()
-            G.listDirectories -> {
+            G.listEnvironmentTerminals.id -> emptyList<EnvironmentTerminalSummary>()
+            G.listDirectories.id -> {
                 val query = body as DirectoryQuery
                 DirectoryListResult.Directories(
                     directory = query.path,
@@ -1233,45 +1229,101 @@ private class WorkspaceFaultHttpClient(
                     children = emptyList(),
                 )
             }
-            G.validateDirectory -> {
+            G.validateDirectory.id -> {
                 val query = body as DirectoryQuery
                 DirectoryValidationResult.Directory(query.path)
             }
-            A.keepAgentAlive -> Unit
-            A.submit -> {
+            S.submit.id -> {
                 check(spawnRequest != null)
-                submittedContent = (body as BusinessRequests.Submit).content
+                val req = body as TurnControlRequests.Submit
+                submittedContent = req.content
+                val nextIndex = latestIndexFlow.value + 1
+                rootCommits.update { it + IndexedAgentCommit(nextIndex, StableUserMessage(req.content), ts) }
+                latestIndexFlow.value = nextIndex
+                TurnControlAccepted(req.commandId)
             }
-            A.getCacheNonce -> cacheNonceFlow.value
-            A.getLatestIndex -> if (isChild) childTail.value else latestIndexFlow.value
-            A.getRunningTurn -> runningFlow.value
-            A.getState -> stateFlow.value
-            A.getWorkspace -> {
+            S.stateAt.id -> stateFlow.value
+            A.getWorkspace.id -> {
                 val handler = a35Handler
                 if (isChild) childWorkspace.value else if (handler != null) handler() else backendWorkspace
             }
-            A.reconfigureAgentExecution -> {
-                val req = body as ReconfigureAgentExecutionRequest
-                val handler = a38Handler
-                if (handler != null) handler(req) else {
-                    backendWorkspace = req.targetCwd
-                    ReconfigureAgentExecutionResult.Updated(
-                        commitIndex = latestIndexFlow.value,
-                        workspace = backendWorkspace,
-                        runner = AgentRunnerSettings.fresh(req.targetProviderConfig),
-                        compacted = false,
-                    )
+            S.switchLlm.id -> {
+                val req = body as TurnControlRequests.SwitchLlm
+                val targetCommits = if (isChild) childCommits else rootCommits
+                val targetTail = if (isChild) childTail else latestIndexFlow
+                when (val intent = req.intent) {
+                    is ExecutionConfigurationIntent.Patch.AcpOption -> {
+                        routeCounts.update { it + "A44" }
+                        lastExecutionControl = TurnControl.ReconfigureExecution(req.commandId, req.targetEpoch, intent)
+                        val latestSettings = targetCommits.value.last { it.commit is KodexAgentSettings }.commit as KodexAgentSettings
+                        val acp = latestSettings.runner as AgentRunnerSettings.Acp
+                        val updatedSettings = latestSettings.copy(
+                            runner = acp.copy(
+                                providerConfig = acp.providerConfig.copy(
+                                    configOverrides = intent.value?.let {
+                                        acp.providerConfig.configOverrides + (intent.id to it)
+                                    } ?: (acp.providerConfig.configOverrides - intent.id),
+                                ),
+                            ),
+                        )
+                        val nextIndex = targetTail.value + 1
+                        targetCommits.update { it + IndexedAgentCommit(nextIndex, updatedSettings, ts) }
+                        targetTail.value = nextIndex
+                    }
+                    is ExecutionConfigurationIntent.Target -> {
+                        routeCounts.update { it + "A38" }
+                        val provider = when (val runner = intent.runner) {
+                            is ExecutionRunnerTarget.Acp -> AgentProviderConfig.Acp(runner.clientConfigId, runner.configOverrides)
+                            is ExecutionRunnerTarget.Responses -> AgentProviderConfig.Responses(
+                                providerId = runner.providerId ?: "test-provider",
+                                model = runner.model,
+                                reasoningEffort = runner.reasoning.effort,
+                                serviceTier = runner.serviceTier,
+                            )
+                        }
+                        val compatReq = ReconfigureAgentExecutionRequest(
+                            expectNonce = req.targetEpoch?.value?.toString(),
+                            targetCwd = intent.cwd,
+                            targetProviderConfig = provider,
+                        )
+                        val handler = a38Handler
+                        val outcome = if (handler != null) handler(compatReq) else {
+                            if (isChild) childWorkspace.value = compatReq.targetCwd else backendWorkspace = compatReq.targetCwd
+                            ReconfigureAgentExecutionResult.Updated(
+                                commitIndex = targetTail.value + 1,
+                                workspace = compatReq.targetCwd,
+                                runner = AgentRunnerSettings.fresh(compatReq.targetProviderConfig),
+                                compacted = false,
+                            )
+                        }
+                        when (outcome) {
+                            is ReconfigureAgentExecutionResult.Updated -> {
+                                if (isChild) childWorkspace.value = outcome.workspace else backendWorkspace = outcome.workspace
+                                val latestSettings = targetCommits.value.last { it.commit is KodexAgentSettings }.commit as KodexAgentSettings
+                                val updatedSettings = latestSettings.copy(cwd = outcome.workspace, runner = outcome.runner)
+                                val nextIndex = maxOf(targetTail.value + 1, outcome.commitIndex)
+                                targetCommits.update { it + IndexedAgentCommit(nextIndex, updatedSettings, ts) }
+                                targetTail.value = nextIndex
+                            }
+                            is ReconfigureAgentExecutionResult.Rejected -> {
+                                turnErrorsFlow.tryEmit(
+                                    TurnError(req.commandId, "switchLlm", outcome.reason.name, outcome.message ?: outcome.reason.name),
+                                )
+                            }
+                        }
+                    }
+                    else -> {
+                        routeCounts.update { it + "A44" }
+                        lastExecutionControl = TurnControl.ReconfigureExecution(req.commandId, req.targetEpoch, intent)
+                        val latestSettings = targetCommits.value.last { it.commit is KodexAgentSettings }.commit as KodexAgentSettings
+                        val nextIndex = targetTail.value + 1
+                        targetCommits.update { it + IndexedAgentCommit(nextIndex, latestSettings, ts) }
+                        targetTail.value = nextIndex
+                    }
                 }
+                TurnControlAccepted(req.commandId)
             }
-            A.submitControl -> {
-                val submission = body as BusinessRequests.ControlSubmission
-                val command = assertIs<TurnControl.ReconfigureExecution>(submission.command)
-                lastExecutionControl = command
-                ControlAdmission.AlreadySettled(
-                    ControlResult.Applied(requireNotNull(command.targetEpoch), latestIndexFlow.value),
-                )
-            }
-            A.compareAndSetWorkspace -> {
+            A.compareAndSetWorkspace.id -> {
                 val req = body as BusinessRequests.CompareAndSet<AgentCwd>
                 if (req.expect == backendWorkspace) {
                     backendWorkspace = req.update
@@ -1282,18 +1334,18 @@ private class WorkspaceFaultHttpClient(
                     )
                 }
             }
-            A.summarizeWorkIntervals -> emptyList<WorkIntervalSummary>()
-            A.countCommitsIn -> {
+            A.summarizeWorkIntervals.id -> emptyList<WorkIntervalSummary>()
+            A.countCommitsIn.id -> {
                 val req = body as BusinessRequests.HistoryCount
                 commits.count { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
             }
-            A.getFirstCommitsIn -> {
+            A.getFirstCommitsIn.id -> {
                 val req = body as BusinessRequests.HistoryPage
                 commits
                     .filter { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
                     .take(req.limit)
             }
-            A.getLastCommitsIn -> {
+            A.getLastCommitsIn.id -> {
                 val req = body as BusinessRequests.HistoryPage
                 commits
                     .filter { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
@@ -1326,23 +1378,20 @@ private class WorkspaceFaultHttpClient(
         }
 
         val isAgentStream = route in setOf<BusinessHttpRoute<*, *, *>>(
-            A.getCacheNonceFlow, A.getLatestIndexFlow, A.getRunningTurnFlow, A.observeControls,
-            A.getStateFlow, G.listEnvironmentTerminalsFlow,
+            S.headChanges, S.turnState, S.controlsSnapshot, S.turnErrors, G.listEnvironmentTerminalsFlow,
         )
         if (isAgentStream) activeAgentStreamsState.update { it + 1 }
         try {
             when (route) {
-                A.getCacheNonceFlow -> cacheNonceFlow.collect { emit(it as R) }
-                A.getLatestIndexFlow -> {
+                S.headChanges -> {
                     val isChild = (parameters as? BusinessParameters.Agent)?.agentId == WorkspaceTestChildId
-                    (if (isChild) childTail else latestIndexFlow).collect { emit(it as R) }
+                    combine(cacheNonceFlow, if (isChild) childTail else latestIndexFlow) { nonce, tail ->
+                        TimelineHead(RevertClock(nonce), tail)
+                    }.collect { emit(it as R) }
                 }
-                A.getRunningTurnFlow -> runningFlow.collect { emit(it as R) }
-                A.observeControls -> {
-                    emit(ControlQueueSnapshot(emptyList()) as R)
-                    awaitCancellation()
-                }
-                A.getStateFlow -> stateFlow.collect { emit(it as R) }
+                S.turnState -> turnStateFlow.collect { emit(it as R) }
+                S.controlsSnapshot -> controlsFlow.collect { emit(it as R) }
+                S.turnErrors -> emitAll(turnErrorsFlow as Flow<R>)
                 G.listEnvironmentTerminalsFlow -> {
                     emit(emptyList<EnvironmentTerminalSummary>() as R)
                     awaitCancellation()

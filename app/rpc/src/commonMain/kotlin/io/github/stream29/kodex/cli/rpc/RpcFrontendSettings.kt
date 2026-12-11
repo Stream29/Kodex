@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -10,7 +10,7 @@ import kotlinx.coroutines.flow.StateFlow
 
 /** Read projection plus captured-field CAS editing; no filesystem API or offline write queue. */
 internal class RpcFrontendSettings private constructor(
-    private val rpc: GlobalRpc,
+    private val rpc: GlobalBusiness,
     val settings: StateFlow<CliFrontendSettings>,
 ) {
     suspend fun update(transform: (CliFrontendSettings) -> CliFrontendSettings): CliFrontendSettings {
@@ -33,7 +33,7 @@ internal class RpcFrontendSettings private constructor(
         }
     }
     companion object {
-        suspend fun open(rpc: GlobalRpc, scope: CoroutineScope, notifications: RpcReconnectNotifications): RpcFrontendSettings =
+        suspend fun open(rpc: GlobalBusiness, scope: CoroutineScope, notifications: RpcReconnectNotifications): RpcFrontendSettings =
             RpcFrontendSettings(rpc, scope.resilientRpcStateIn(
                 "Frontend preferences", rpc::getFrontendSettings, rpc::getFrontendSettingsFlow, notifications,
             ))

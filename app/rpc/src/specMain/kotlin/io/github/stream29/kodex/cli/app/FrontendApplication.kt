@@ -1,29 +1,23 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelFactory
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRegistry
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
-import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
-
-/** Legacy development entry, removed in the coordinated cutover. */
-public expect suspend fun <R> withFrontendApplication(
-    connection: FrontendRpcConnection,
-    workingDirectory: String = "",
-    applicationWidth: Int? = null,
-    backendUrl: String? = null,
-    render: suspend CoroutineScope.(KodexApplication) -> R,
-): R
+import kotlinx.coroutines.flow.emptyFlow
 
 /**
  * Installs a typed frontend service graph, without inspecting a physical connection or a legacy
@@ -73,4 +67,5 @@ public class FrontendApplicationBinding(
     public val reportFrontendError: suspend (String?) -> FrontendErrorAdmission,
     public val schedules: SchedulesCatalogPort? = null,
     public val subagents: io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort? = null,
+    public val turnErrors: (AgentTabViewModel) -> Flow<TurnError> = { emptyFlow() },
 )

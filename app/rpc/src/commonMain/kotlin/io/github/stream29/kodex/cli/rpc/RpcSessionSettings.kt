@@ -5,15 +5,16 @@ package io.github.stream29.kodex.cli.rpc
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataSource
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsSnapshot
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -74,9 +75,23 @@ public actual class RpcSessionSettingsSource private constructor(
             binding.executionConfigurationQueued.value,
         ),
     )
+    private val mutableControls = MutableStateFlow(
+        binding.controls.value.takeIf { binding.coreSync.value == AgentCoreSyncState.Ready && isCurrent() },
+    )
     actual override val state: StateFlow<SessionSettingsDataState> = mutable.asStateFlow()
+    actual override val controlsSnapshot: StateFlow<ControlsSnapshot?> = mutableControls.asStateFlow()
+    actual override val turnErrors: Flow<TurnError> = binding.turnErrors
 
     init {
+        local.launch {
+            try {
+                combine(binding.coreSync, binding.controls, currentChanges) { sync, controls, current ->
+                    controls.takeIf { sync == AgentCoreSyncState.Ready && current && isCurrent() }
+                }.collect { mutableControls.value = it }
+            } finally {
+                mutableControls.value = null
+            }
+        }
         local.launch {
             try {
                 combine(
@@ -175,45 +190,19 @@ public actual class RpcSessionSettingsSource private constructor(
         )
     }
 
-    actual override suspend fun tryReconfigureExecution(
+    actual override suspend fun submitExecutionConfiguration(
         expectedRevision: Long,
-        request: ReconfigureAgentExecutionRequest,
-    ): ReconfigureAgentExecutionResult = editExecution(expectedRevision) { snapshot ->
-        val patch = snapshot.settings.singleResponsesPatch(request.targetCwd, request.targetProviderConfig, allowModelPatch = true)
-        val nonce = request.expectNonce ?: binding.storage.cacheNonce.value.toString()
-        if (patch == null) {
-            binding.reconfigureExecution(request.copy(expectNonce = nonce))
-        } else {
-            val epoch = nonce.toLongOrNull() ?: return@editExecution baselineMismatch("Invalid expectNonce.")
-            binding.applyExecutionPatch(patch, epoch, ::checkOwner)
-        }
-    }
-
-    actual override suspend fun tryUpdateAcpConfigOption(
-        expectedRevision: Long,
-        optionId: String,
-        value: String,
-    ): ReconfigureAgentExecutionResult = editExecution(expectedRevision) { snapshot ->
-        if (!snapshot.editable || snapshot.settings.runner !is AgentRunnerSettings.Acp) {
-            return@editExecution baselineMismatch("The settings target is not an editable ACP session.")
-        }
-        binding.applyExecutionPatch(ExecutionConfigurationIntent.Patch.AcpOption(optionId, value), checkOwner = ::checkOwner)
-    }
-
-    private suspend fun editExecution(
-        expectedRevision: Long,
-        apply: suspend (SessionSettingsSnapshot) -> ReconfigureAgentExecutionResult,
-    ): ReconfigureAgentExecutionResult = lock.withLock {
-        if (!isCurrent()) {
-            return baselineMismatch("The settings target is no longer active.")
-        }
-        val expected = (state.value as? SessionSettingsDataState.Available)?.snapshot
-            ?: return baselineMismatch("The settings target is unavailable.")
-        if (expected.revision != expectedRevision) {
-            return baselineMismatch("Session settings changed before reconfiguration.")
+        commandId: String,
+        intent: ExecutionConfigurationIntent,
+    ): TurnControlAccepted? = lock.withLock {
+        if (!isCurrent()) return null
+        val expected = (state.value as? SessionSettingsDataState.Available)?.snapshot ?: return null
+        if (expected.revision != expectedRevision || !expected.editable) return null
+        if (intent is ExecutionConfigurationIntent.Patch.AcpOption && expected.settings.runner !is AgentRunnerSettings.Acp) {
+            return null
         }
         checkOwner()
-        apply(expected)
+        binding.admitExecutionConfiguration(commandId, intent)
     }
 
     actual override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean = lock.withLock {
@@ -229,14 +218,12 @@ public actual class RpcSessionSettingsSource private constructor(
 
     actual override fun close() {
         mutable.value = SessionSettingsDataState.Unavailable
+        mutableControls.value = null
         owner.cancel()
     }
 }
 
 private data class Quint<A, B, C, D, E>(val a: A, val b: B, val c: C, val d: D, val e: E)
-
-private fun baselineMismatch(message: String) =
-    ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.BaselineMismatch, message)
 
 private fun SessionSettingsSnapshot.revisionKey(): List<Any?> = listOf(
     sessionName,

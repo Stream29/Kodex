@@ -1,125 +1,170 @@
-@file:OptIn(kotlinx.rpc.internal.utils.ExperimentalRpcApi::class)
-
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
-import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
+import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
+import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
+import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
+import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
+import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.rpc.models.OAuthAttemptState
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.rpc.RpcCall
-import kotlinx.rpc.RpcClient
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class RpcSessionResumeTest {
-    @Test fun directResumeReturnsOnAdmissionAndSkipsClicksWhileQueuedOrRunning() = runTest {
-        val rpc = ResumeRpcClient()
+    @Test fun resumeSkipsDuplicateClicksWhileQueuedOrRunning() = runTest {
+        val http = ResumeHttpClient()
         val id = AgentId(41)
-        val binding = RpcSessionBinding.create(RpcServices(rpc), backgroundScope, id) { throw it }
+        val oauth = httpOAuthAttemptBusiness(http)
+        val global = httpGlobalBusiness(http, oauth)
+        val runtime = httpAgentBusiness(http, httpAgentPreview(http))
+        val binding = RpcSessionBinding.createFromHttp(
+            global = global,
+            runtime = runtime,
+            client = http,
+            turnErrors = http.turnErrors,
+            scope = backgroundScope,
+            agentId = id,
+            unarchiveIfNeeded = {},
+            invalidate = { throw it },
+        )
         val agent = createRpcAgentViewModel(binding, backgroundScope, reportUnhandledError = { throw it })
 
-        val resume = async { binding.resume() }
+        agent.resume()
         runCurrent()
-        val call = rpc.writes.single()
-        assertEquals("submitControl", call.callableName)
-        val command = assertIs<TurnControl.Resume>(call.parameters[1])
-        assertEquals(listOf(id, command, null), call.parameters.toList())
-        assertEquals(binding.storage.cacheNonce.value, command.targetEpoch)
-        assertEquals(ResumeReason.UserRequested, command.reason)
-        assertTrue(resume.isCompleted)
-        resume.await()
+        val first = http.resumes.single()
+        assertEquals(RevertClock(301L), first.targetEpoch)
         assertFalse(binding.running.value)
 
-        // The click guard must see queued controls even without a queue UI collector.
-        rpc.controls.value = ControlQueueSnapshot(listOf(command))
+        // The click guard must skip duplicate clicks while a Resume command is already queued.
+        http.controls.value = ControlsSnapshot(
+            version = 1L,
+            commands = listOf(TurnControl.Resume(first.commandId, RevertClock(301L), reason = ResumeReason.UserRequested)),
+        )
         runCurrent()
-        assertEquals(rpc.controls.value, binding.controls.value)
+        assertEquals(http.controls.value, binding.controls.value)
         repeat(2) { agent.resume() }
         runCurrent()
-        assertEquals(1, rpc.writes.size)
+        assertEquals(1, http.resumes.size)
 
-        rpc.running.value = true
-        rpc.controls.value = ControlQueueSnapshot(emptyList())
+        // And skip clicks while a turn is active.
+        http.turnState.value = TurnState.Active(TurnLeaseId("lease-1"), TurnClock(1L), TurnPhase.Running)
+        http.controls.value = ControlsSnapshot(version = 2L, commands = emptyList())
+        http.head.value = TimelineHead(RevertClock(301L), 1)
         runCurrent()
         assertTrue(binding.running.value)
         assertTrue(binding.controls.value.commands.isEmpty())
         repeat(2) { agent.resume() }
         runCurrent()
-        assertEquals(1, rpc.writes.size)
+        assertEquals(1, http.resumes.size)
 
-        rpc.running.value = false
+        // Once idle again with no queued resume, clicking resume admits a new command.
+        http.turnState.value = TurnState.NotActive
         runCurrent()
         agent.resume()
         runCurrent()
-        assertEquals(listOf("submitControl", "submitControl"), rpc.writes.map { it.callableName })
+        assertEquals(2, http.resumes.size)
+        assertEquals(RevertClock(301L), http.resumes[1].targetEpoch)
     }
 }
 
-private class ResumeRpcClient : RpcClient {
-    private val nonce = MutableStateFlow(301L)
-    private val tail = MutableStateFlow(0)
-    private val state = MutableStateFlow(AgentStateValue.Empty)
-    private val pendingSteer = MutableStateFlow(emptyList<AgentCommit.Steerable>())
+private class ResumeHttpClient : BusinessHttpClient {
+    val head = MutableStateFlow(TimelineHead(RevertClock(301L), 0))
+    val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
+    val controls = MutableStateFlow(ControlsSnapshot(0L, emptyList()))
+    val errors = Channel<TurnError>()
+    val resumes = mutableListOf<TurnControlRequests.AtEpoch>()
+    val turnErrors = TurnErrorSubscription { _, onReady ->
+        flow {
+            onReady()
+            emitAll(errors.receiveAsFlow())
+        }
+    }
     private val settings = IndexedAgentCommit(
         0,
         KodexAgentSettings(
             cwd = AgentCwd("local", "/fixture"),
-            runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test", model = OpenAiModelId("test"))),
+            runner = AgentRunnerSettings.Responses(
+                AgentProviderConfig.Responses(providerId = "test", model = OpenAiModelId("test")),
+            ),
         ),
         Instant.DISTANT_PAST,
     )
-    val running = MutableStateFlow(false)
-    val controls = MutableStateFlow(ControlQueueSnapshot(emptyList()))
-    val writes = mutableListOf<RpcCall>()
 
     @Suppress("UNCHECKED_CAST")
-    override suspend fun <T> call(call: RpcCall): T = when (call.callableName) {
-        "getCacheNonce" -> nonce.value
-        "getLatestIndex" -> tail.value
-        "getState" -> state.value
-        "getRunningTurn" -> running.value
-        "getPendingSteer" -> pendingSteer.value
-        "getLastCommitsIn" -> if (AgentCommitType.SettingsSnapshot in (call.parameters[4] as Set<*>)) {
-            listOf(settings)
-        } else {
-            emptyList<IndexedAgentCommit>()
+    override suspend fun <P, B, R> unary(
+        route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
+    ): R = when (route.id) {
+        AgentBusinessRoutes.getWorkspace.id -> AgentCwd("local", "/fixture")
+        GlobalBusinessRoutes.listEnvironmentTerminals.id -> emptyList<EnvironmentTerminalSummary>()
+        StatelessAgentRoutes.stateAt.id -> AgentStateSnapshot.Empty
+        AgentBusinessRoutes.getLastCommitsIn.id -> {
+            val page = body as BusinessRequests.HistoryPage
+            if (AgentCommitType.SettingsSnapshot in page.types) listOf(settings) else emptyList<IndexedAgentCommit>()
         }
-        "submitControl" -> {
-            writes += call
-            ControlAdmission.Accepted
+        StatelessAgentRoutes.resume.id -> {
+            val request = body as TurnControlRequests.AtEpoch
+            resumes += request
+            TurnControlAccepted(request.commandId)
         }
-        else -> error("Unexpected direct RPC call: ${call.callableName}")
-    } as T
+        else -> error("Unexpected HTTP unary route: ${route.id}")
+    } as R
 
     @Suppress("UNCHECKED_CAST")
-    override fun <T> callServerStreaming(call: RpcCall): Flow<T> = when (call.callableName) {
-        "getCacheNonceFlow" -> nonce
-        "getLatestIndexFlow" -> tail
-        "getStateFlow" -> state
-        "getRunningTurnFlow" -> running
-        "getPendingSteerFlow" -> pendingSteer
-        "observeControls" -> controls
-        else -> error("Unexpected direct RPC stream: ${call.callableName}")
-    } as Flow<T>
+    override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> = when (route) {
+        StatelessAgentRoutes.headChanges -> head as Flow<R>
+        StatelessAgentRoutes.turnState -> turnState as Flow<R>
+        StatelessAgentRoutes.controlsSnapshot -> controls as Flow<R>
+        GlobalBusinessRoutes.listEnvironmentTerminalsFlow -> flow {
+            emit(emptyList<EnvironmentTerminalSummary>() as R)
+            awaitCancellation()
+        }
+        else -> error("Unexpected HTTP snapshot route: ${route.id}")
+    }
+
+    override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
+    override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
+        error("Unexpected output request")
 }

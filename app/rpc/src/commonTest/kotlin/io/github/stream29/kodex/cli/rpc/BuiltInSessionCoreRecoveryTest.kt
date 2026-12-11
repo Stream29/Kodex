@@ -1,18 +1,19 @@
 package io.github.stream29.kodex.cli.rpc
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
-import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
-import io.github.stream29.kodex.agentturn.contract.ControlRejection
-import io.github.stream29.kodex.agentturn.contract.ControlResult
-import io.github.stream29.kodex.agentturn.contract.ResumeReason
-import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
+import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
@@ -29,26 +30,29 @@ import io.github.stream29.kodex.rpc.client.http.BusinessHttpReply
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpRequest
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpTransport
 import io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable
-import io.github.stream29.kodex.rpc.client.http.InvalidSessionHttpReply
 import io.github.stream29.kodex.rpc.client.http.businessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
+import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -57,76 +61,33 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
-import kotlin.test.assertNotSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
-import kotlin.uuid.ExperimentalUuidApi
-import kotlin.uuid.Uuid
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class BuiltInSessionCoreRecoveryTest {
-    @OptIn(ExperimentalUuidApi::class)
-    @Test fun httpResumeReturnsOnAdmissionWhileTheTurnIsStillIdle() = runTest {
-        val http = CoreTransport()
-        val binding = http.bind(backgroundScope, 3)
-        val resume = async { binding.resume() }
-        runCurrent()
-
-        val submitted = http.controlSubmissions.single()
-        val command = assertIs<TurnControl.Resume>(submitted.command)
-        assertEquals(null, submitted.expectedInvocationId)
-        assertEquals(ResumeReason.UserRequested, command.reason)
-        assertEquals(binding.storage.cacheNonce.value, command.targetEpoch)
-        assertEquals('7', Uuid.parse(command.commandId).toString()[14])
-        assertTrue(resume.isCompleted)
-        resume.await()
-        assertFalse(binding.running.value)
-        assertEquals(0, http.count(3, "turn/resume"))
-        assertEquals(0, http.count(3, "controls/${command.commandId}/result"))
-    }
-
-    @Test fun httpResumeReportsAdmissionAndTransportFailuresWithoutClosingTheAgent() = runTest {
+    @Test fun httpResumeReportsTurnErrorAndTransportFailuresWithoutClosingTheAgent() = runTest {
         val http = CoreTransport()
         val binding = http.bind(backgroundScope, 3)
         val failures = mutableListOf<Throwable>()
         val agent = createRpcAgentViewModel(binding, backgroundScope, failures::add)
 
-        val rejections = listOf(
-            ControlResult.Rejected(ControlRejection.PreconditionFailed, "Refresh before resuming."),
-            ControlResult.Rejected(ControlRejection.StaleEpoch),
-        )
-        rejections.forEach { rejection ->
-            http.onControl = { ControlAdmission.AlreadySettled(rejection) }
-            agent.resume()
-            runCurrent()
-            assertEquals(rejection.detail ?: rejection.reason.name, assertIs<IllegalStateException>(failures.last()).message)
+        http.onResume = { req ->
+            http.turnErrors.tryEmit(TurnError(req.commandId, "resume", "PRECONDITION_FAILED", "Refresh before resuming."))
+            TurnControlAccepted(req.commandId)
         }
-        http.onControl = { ControlAdmission.PayloadConflict }
         agent.resume()
         runCurrent()
-        assertEquals("Resume command identity conflict.", assertIs<IllegalStateException>(failures.last()).message)
+        val rejected = assertIs<AgentTimelineControlRejected>(failures.last())
+        assertEquals("Refresh before resuming.", rejected.error.message)
 
-        http.onControl = { throw BusinessTransportUnavailable() }
+        http.onResume = { throw BusinessTransportUnavailable() }
         agent.resume()
         runCurrent()
         assertEquals(BusinessCallFailure.Unconfirmed, assertIs<BusinessCallException>(failures.last()).failure)
-        assertEquals(4, failures.size)
-
-        for (result in listOf(ControlResult.Applied(binding.storage.cacheNonce.value, 0), ControlResult.Cancelled)) {
-            http.onControl = { ControlAdmission.AlreadySettled(result) }
-            agent.resume()
-            runCurrent()
-        }
-        http.onControl = { ControlAdmission.Accepted }
-        agent.resume()
-        runCurrent()
-        val retryIds = http.controlSubmissions.map { it.command.commandId }
-        assertEquals(7, retryIds.size)
-        assertEquals(7, retryIds.toSet().size)
-        assertEquals(4, failures.size)
+        assertEquals(2, failures.size)
         assertEquals(AgentCoreSyncState.Ready, binding.coreSync.value)
-        assertEquals(0, http.count(3, "turn/resume"))
     }
 
     @Test fun busyTabsRecoverPastOldLimitWithoutReplayingDraft() = runTest {
@@ -139,16 +100,15 @@ class BuiltInSessionCoreRecoveryTest {
         val composer = createRpcComposerViewModel(left, leftScope) { _, failure -> error(failure.message) }
         val revision = composer.update("retained draft", 14)
         runCurrent()
-        assertEquals(1, http.count(1, "keep-alive"))
-        assertEquals(5, http.active(1))
-        assertEquals(5, http.active(2))
-        val initialEpoch = left.historyReadEpoch?.value
+        assertEquals(3, http.active(1))
+        assertEquals(3, http.active(2))
 
         http.busy = true
         http.disconnect(1)
         http.disconnect(2)
+        advanceTimeBy(1_000)
         runCurrent()
-        assertEquals(AgentCoreSyncState.Reconnecting, left.coreSync.value)
+        assertEquals(AgentCoreSyncState.Busy, left.coreSync.value)
         assertEquals(0, http.active(1) + http.active(2))
         composer.submit(revision)
         val offlineEdit = composer.update("edited offline", 14)
@@ -160,35 +120,23 @@ class BuiltInSessionCoreRecoveryTest {
         runCurrent()
         assertEquals(AgentCoreSyncState.Busy, left.coreSync.value)
         assertEquals(AgentCoreSyncState.Busy, right.coreSync.value)
-        assertTrue(http.count(1, "history/cache-nonce") > 5)
-        assertTrue(http.count(2, "history/cache-nonce") > 5)
-        assertTrue(http.count(1, "history/cache-nonce") < 15)
-        assertEquals(1, http.count(1, "keep-alive"))
-        assertEquals(1, http.count(2, "keep-alive"))
         assertEquals(0, http.active(1) + http.active(2))
 
         http.busy = false
-        http.nonces[2] = 7 // A smaller nonce is still a completely new history.
-        advanceTimeBy(16_000)
+        http.nonces[2] = 7 // A smaller revert clock is still a completely new history.
+        advanceTimeBy(40_000)
         runCurrent()
         assertEquals(AgentCoreSyncState.Ready, left.coreSync.value)
         assertEquals(AgentCoreSyncState.Ready, right.coreSync.value)
-        assertNotSame(initialEpoch, left.historyReadEpoch?.value)
-        assertEquals(100L, left.storage.cacheNonce.value)
-        assertEquals(7L, right.storage.cacheNonce.value)
+        assertEquals(RevertClock(100L), left.head.value.revertClock)
+        assertEquals(RevertClock(7L), right.head.value.revertClock)
         assertEquals("Settings for nonce 7", right.settings.value.name)
         assertEquals("edited offline", composer.state.value.text)
         assertEquals(0, http.count(1, "messages"))
         composer.submit(offlineEdit)
+        runCurrent()
         assertEquals(1, http.count(1, "messages"))
-        // Valid first frames resynchronize the view, but silence cannot reset capped backoff.
-        advanceTimeBy(15_000)
-        http.disconnect(1)
-        runCurrent()
-        val probesBeforeDelay = http.count(1, "history/cache-nonce")
-        advanceTimeBy(1_000)
-        runCurrent()
-        assertEquals(probesBeforeDelay, http.count(1, "history/cache-nonce"))
+
         leftOwner.cancelAndJoin()
         rightOwner.cancelAndJoin()
         val requestsAtClose = http.seen.size
@@ -196,65 +144,6 @@ class BuiltInSessionCoreRecoveryTest {
         runCurrent()
         assertEquals(requestsAtClose, http.seen.size)
         assertEquals(0, http.active(1) + http.active(2))
-    }
-
-    @Test fun lateHistoryReplyCannotCrossRoundsEvenWithEqualNonce() = runTest {
-        val http = CoreTransport()
-        val owner = Job(backgroundScope.coroutineContext[Job])
-        val page = http.bind(CoroutineScope(backgroundScope.coroutineContext + owner), 1)
-        runCurrent()
-        val oldHistory = CompletableDeferred<Unit>()
-        http.historyReply = oldHistory
-        val staleRead = async {
-            assertFailsWith<CacheNonceMismatch> { page.storage.countCommitsIn(0..0, AgentCommitType.IndexTypes) }
-        }
-        runCurrent()
-        assertEquals(1, http.count(1, "history/count"))
-        http.disconnect(1)
-        advanceTimeBy(2_000)
-        runCurrent()
-        assertEquals(AgentCoreSyncState.Ready, page.coreSync.value)
-        assertEquals(100L, page.storage.cacheNonce.value)
-        oldHistory.complete(Unit)
-        staleRead.await()
-        owner.cancelAndJoin()
-    }
-
-    @Test fun renewalLossUsesReadOnlyProbeAndConfirmedInactivityAdmitsOneExplicitActivation() = runTest {
-        val http = CoreTransport()
-        val owner = Job(backgroundScope.coroutineContext[Job])
-        val page = http.bind(CoroutineScope(backgroundScope.coroutineContext + owner), 1)
-        runCurrent()
-        http.loseNextActivation = true
-        advanceTimeBy(20_000)
-        runCurrent()
-        assertEquals(AgentCoreSyncState.Reconnecting, page.coreSync.value)
-        val afterLoss = http.seen.size
-        http.rejectNextSettingsRead = true
-        advanceTimeBy(3_000)
-        runCurrent()
-        assertEquals(AgentCoreSyncState.Ready, page.coreSync.value)
-        assertTrue(http.seen.drop(afterLoss).first().target.endsWith("/history/cache-nonce"))
-        assertEquals(2, http.count(1, "keep-alive"))
-        assertTrue(http.count(1, "history/cache-nonce") >= 3) // Failed A10 started another round.
-
-        http.inactive += 1
-        http.loseNextActivation = true
-        http.disconnect(1)
-        runCurrent()
-        val beforeRead = http.seen.size
-        advanceTimeBy(8_000)
-        runCurrent()
-        assertEquals(AgentCoreSyncState.Ready, page.coreSync.value)
-        assertEquals(3, http.count(1, "keep-alive"))
-        assertEquals(
-            listOf("history/cache-nonce", "keep-alive", "history/cache-nonce"),
-            http.seen.drop(beforeRead).take(3).map { it.target.substringAfter("/agents/1/") },
-        )
-        val renewals = http.seen.filter { it.target.endsWith("/keep-alive") }
-        assertTrue(renewals.all { it.nonReplayable })
-        assertEquals(renewals.size, renewals.distinctBy { it.commandNonce }.size)
-        owner.cancelAndJoin()
     }
 
     @Test fun malformedSnapshotAndConfirmedDenialStopInsteadOfRetrying() = runTest {
@@ -270,7 +159,6 @@ class BuiltInSessionCoreRecoveryTest {
             advanceTimeBy(2_000)
             runCurrent()
             assertTrue(terminal.isCompleted)
-            if (malformed) assertIs<InvalidSessionHttpReply>(terminal.await())
             assertEquals(AgentCoreSyncState.Reconnecting, page.coreSync.value)
             val count = http.seen.size
             advanceTimeBy(60_000)
@@ -299,29 +187,35 @@ private class CoreTransport : BusinessHttpTransport {
     private val global = httpGlobalBusiness(client, httpOAuthAttemptBusiness(client))
     val seen = mutableListOf<BusinessHttpRequest>()
     val nonces = mutableMapOf<Int, Long>()
-    val inactive = mutableSetOf<Int>()
     var busy = false
     var malformed = false
     var denial: BusinessErrorCode? = null
-    var loseNextActivation = false
-    var rejectNextSettingsRead = false
-    var historyReply: CompletableDeferred<Unit>? = null
-    var onControl: () -> ControlAdmission = { ControlAdmission.Accepted }
-    val controlSubmissions = mutableListOf<BusinessRequests.ControlSubmission>()
+    val turnErrors = MutableSharedFlow<TurnError>(extraBufferCapacity = 16)
+    var onResume: (TurnControlRequests.AtEpoch) -> TurnControlAccepted = { TurnControlAccepted(it.commandId) }
     private val streams = mutableMapOf<String, CompletableDeferred<Unit>>()
 
     suspend fun bind(scope: CoroutineScope, id: Int, onInvalid: (Throwable) -> Unit = { throw it }): RpcSessionBinding =
-        RpcSessionBinding.createFromHttp(global, runtime, scope, AgentId(id), {}, onInvalid)
+        RpcSessionBinding.createFromHttp(
+            global = global,
+            runtime = runtime,
+            client = client,
+            turnErrors = TurnErrorSubscription { _, onReady -> turnErrors.onStart { onReady() } },
+            scope = scope,
+            agentId = AgentId(id),
+            unarchiveIfNeeded = {},
+            invalidate = onInvalid,
+        )
 
     fun count(id: Int, path: String) = seen.count { it.target == "/api/agents/$id/$path" }
     fun active(id: Int) = streams.keys.count { it.startsWith("/api/agents/$id/") }
     fun disconnect(id: Int) {
-        streams.getValue("/api/agents/$id/state/changes").complete(Unit)
+        streams.getValue("/api/agents/$id/history/head/changes").complete(Unit)
     }
 
     override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
         seen += request
-        val id = request.target.substringAfter("/agents/", "").substringBefore('/').toIntOrNull()
+        val path = request.target.substringBefore('?')
+        val id = path.substringAfter("/agents/", "").substringBefore('/').toIntOrNull()
         val nonce = nonces[id] ?: 100L
         fun raw(text: String, type: String, status: Int = 200, waitAtEnd: suspend () -> Unit = {}, close: () -> Unit = {}) =
             Reply(request, status, type, text, waitAtEnd, close)
@@ -335,55 +229,38 @@ private class CoreTransport : BusinessHttpTransport {
             if (id != null && busy) return error(BusinessErrorCode.BUSY)
             if (id != null) denial?.let { return error(it) }
             val end = CompletableDeferred<Unit>()
-            check(streams.put(request.target, end) == null) { "Overlapping observation: ${request.target}" }
+            check(streams.put(path, end) == null) { "Overlapping observation: $path" }
             val frame = if (id != null && malformed) "event: invalid\ndata: null\n\n"
                 else BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, value)
-            return raw(frame, BusinessSseContentType, waitAtEnd = { end.await() }, close = { streams.remove(request.target) })
+            return raw(frame, BusinessSseContentType, waitAtEnd = { end.await() }, close = { streams.remove(path) })
         }
-        return when (request.target.substringAfter("/agents/$id/")) {
-            "keep-alive" -> {
-                inactive.remove(checkNotNull(id))
-                if (loseNextActivation) {
-                    loseNextActivation = false
-                    throw BusinessTransportUnavailable()
-                }
-                raw("", BusinessJsonContentType, 204)
+        return when (path.substringAfter("/agents/$id/")) {
+            "history/head/changes" -> stream(S.headChanges, TimelineHead(RevertClock(nonce), 0))
+            "turn/state/changes" -> stream(S.turnState, TurnState.NotActive)
+            "controls/changes" -> stream(S.controlsSnapshot, ControlsSnapshot(0L, emptyList()))
+            "history/state" -> value(S.stateAt, AgentStateSnapshot.AssistantFinal)
+            "turn/resume" -> {
+                val req = BusinessJson.decode(TurnControlRequests.AtEpoch.serializer(), checkNotNull(request.body))
+                raw(BusinessJson.encode(TurnControlAccepted.serializer(), onResume(req)), BusinessJsonContentType, 202)
             }
-            "history/cache-nonce" -> if (checkNotNull(id) in inactive) error(BusinessErrorCode.AGENT_NOT_ACTIVE) else value(A.getCacheNonce, nonce)
-            "history/cache-nonce/changes" -> stream(A.getCacheNonceFlow, nonce)
-            "history/latest-index" -> value(A.getLatestIndex, 0)
-            "history/latest-index/changes" -> stream(A.getLatestIndexFlow, 0)
-            "state" -> value(A.getState, AgentStateSnapshot.AssistantMessage)
-            "state/changes" -> stream(A.getStateFlow, AgentStateSnapshot.AssistantMessage)
-            "turn/running" -> value(A.getRunningTurn, false)
-            "turn/running/changes" -> stream(A.getRunningTurnFlow, false)
-            "controls/changes" -> stream(A.observeControls, ControlQueueSnapshot(emptyList()))
-            "controls" -> {
-                controlSubmissions += BusinessJson.decode(BusinessRequests.ControlSubmission.serializer(), checkNotNull(request.body))
-                value(A.submitControl, onControl())
+            "messages" -> {
+                val req = BusinessJson.decode(TurnControlRequests.Submit.serializer(), checkNotNull(request.body))
+                raw(BusinessJson.encode(TurnControlAccepted.serializer(), TurnControlAccepted(req.commandId)), BusinessJsonContentType, 202)
             }
             "history/last" -> {
                 val body = BusinessJson.decode(BusinessRequests.HistoryPage.serializer(), checkNotNull(request.body))
                 if (AgentCommitType.SettingsSnapshot !in body.types) return value(A.getLastCommitsIn, emptyList())
-                if (rejectNextSettingsRead) {
-                    rejectNextSettingsRead = false
-                    throw BusinessTransportUnavailable()
-                }
                 val settings = KodexAgentSettings(
                     cwd = AgentCwd("local", "/fixture"),
                     name = "Settings for nonce $nonce",
-                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture"))),
+                    runner = AgentRunnerSettings.Responses(
+                        AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture")),
+                    ),
                 )
                 value(A.getLastCommitsIn, listOf(IndexedAgentCommit(0, settings, Instant.DISTANT_PAST)))
             }
-            "history/count" -> {
-                historyReply?.await()
-                value(A.countCommitsIn, 1)
-            }
             "workspace" -> value(A.getWorkspace, AgentCwd("local", "/fixture"))
-            "messages" -> raw("", BusinessJsonContentType, 204)
             "/api/environments/terminals/list" -> value(G.listEnvironmentTerminals, emptyList())
-            // The auxiliary terminal projection is intentionally not part of this test's stream accounting.
             "/api/environments/terminals/list/changes" -> error(BusinessErrorCode.BUSY)
             else -> error("Unexpected fixture path: ${request.target}")
         }
@@ -413,5 +290,7 @@ private class Reply(
         return count
     }
 
-    override fun close() = onClose()
+    override fun close() {
+        onClose()
+    }
 }

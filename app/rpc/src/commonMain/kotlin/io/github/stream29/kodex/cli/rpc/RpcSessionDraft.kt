@@ -6,6 +6,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.app.agent.contract.ComposerDependencies
 import io.github.stream29.kodex.app.agent.contract.ComposerFailureReporter
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
@@ -40,6 +42,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -95,7 +98,8 @@ public actual class RpcSessionDraft actual constructor(
         dependencies = object : ComposerDependencies {
             override val runtime = object : ComposerRuntimePort {
                 override val running = MutableStateFlow(false)
-                override val pendingSteer = MutableStateFlow(emptyList<io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit.Steerable>())
+                override val controlsSnapshot = MutableStateFlow(ControlsSnapshot(0L, emptyList()))
+                override val turnErrors = emptyFlow<TurnError>()
             }
             override val submit = ComposerSubmitPort { _, _ ->
                 error("A draft must be submitted through its New Session owner.")

@@ -7,13 +7,10 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.*
-import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
-import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.settings.contract.*
-import io.github.stream29.kodex.app.settings.createOpenAiLoginViewModel
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.createSettingsViewModel
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -21,37 +18,20 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.newsession.NewSessionAcpClientsPort
 import io.github.stream29.kodex.cli.rpc.*
-import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
-import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
-import io.github.stream29.kodex.rpc.client.RestoringRpcClient
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
 import io.github.stream29.kodex.rpc.client.http.httpOAuthAttemptBusiness
+import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.withFailureObserver
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.local.BackendConnectionState
-import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
-import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.*
-
-public actual suspend fun <R> withFrontendApplication(
-    connection: FrontendRpcConnection,
-    workingDirectory: String,
-    applicationWidth: Int?,
-    backendUrl: String?,
-    render: suspend CoroutineScope.(KodexApplication) -> R,
-): R = assembleFrontendApplication(
-    legacyFrontendServices(connection), workingDirectory, applicationWidth, backendUrl,
-    connection.state, connection.failureReason, render,
-)
 
 public actual suspend fun <R> withFrontendApplication(
     services: FrontendApplicationServices,
@@ -66,6 +46,7 @@ public actual suspend fun <R> withFrontendApplication(
     MutableStateFlow(null), render,
 )
 
+@OptIn(ExperimentalCoroutinesApi::class)
 public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendApplicationServices =
     FrontendApplicationServices { context ->
         val frontendScope = context.scope
@@ -75,6 +56,10 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
         val oauth = httpOAuthAttemptBusiness(observedClient)
         val global = httpGlobalBusiness(observedClient, oauth)
         val agent = httpAgentBusiness(observedClient, httpAgentPreview(observedClient))
+        val stateless = httpStatelessAgentBusiness(observedClient)
+        val turnErrors = TurnErrorSubscription { agentId, onReady ->
+            stateless.observeTurnErrors(agentId).onStart { onReady() }
+        }
         val domains = context.openFrontendGlobalDomains(global) { target, scope ->
             startHttpOAuth(oauth, target, scope)
         }
@@ -82,6 +67,8 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
             scope = frontendScope,
             global = global,
             agent = agent,
+            client = observedClient,
+            turnErrors = turnErrors,
             models = domains.settings.models,
             reportUnhandledError = context.reportUnhandledError,
             environments = domains.settings.environments,
@@ -119,13 +106,16 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
             sidebarSettings = domains.sidebarSettings,
             recentEnvironment = domains.recentEnvironment,
             reportFrontendError = global::reportFrontendError,
-            schedules = RpcSchedulesCatalog(globalBusinessViewPort(global), catalog, context.rpcReconnectNotifications()),
+            schedules = RpcSchedulesCatalog(global, catalog, context.rpcReconnectNotifications()),
             subagents = RpcSubagentsSidebar(global::listSubagents, global::unifiedSessionCatalogNonce, context.rpcReconnectNotifications()),
+            turnErrors = { tab ->
+                tab.agent.flatMapLatest { (it as? RpcAgentViewModel)?.binding?.turnErrors ?: emptyFlow() }
+            },
         )
     }
 
 private class RpcSchedulesCatalog(
-    private val global: GlobalRpc,
+    private val global: GlobalBusiness,
     private val reads: io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads,
     private val notifications: RpcReconnectNotifications,
 ) : SchedulesCatalogPort {
@@ -148,7 +138,6 @@ private suspend fun renameHttpRootSession(
     name: String,
 ) {
     check(global.isRootAgent(rootAgentId)) { "The original Session no longer exists." }
-    agent.keepAgentAlive(rootAgentId)
     agent.renameSession(rootAgentId, name)
 }
 
@@ -214,93 +203,6 @@ private fun resolveAncestorEnvironmentId(root: ApplicationViewModel, agent: Agen
     return found.orEmpty()
 }
 
-private fun legacyFrontendServices(connection: FrontendRpcConnection): FrontendApplicationServices =
-    FrontendApplicationServices { context ->
-        val (cwd, applicationWidth, backendUrl) = Triple(context.workingDirectory, context.applicationWidth, context.backendUrl)
-        val frontendScope = context.scope
-        val reportUnhandledError = context.reportUnhandledError
-        val services = RpcServices(RestoringRpcClient(connection))
-        val boundGlobalRpc = { RpcServices(RestoringRpcClient(connection.bindOperation())).global }
-        val accessBackendUrl = backendUrl?.let { url ->
-            try {
-                validateRemoteBackendUrl(url, allowInsecureLoopback = true)
-                parseNormalizedBackendEndpoint(url).httpBaseUrl
-            } catch (_: IllegalArgumentException) {
-                null
-            }
-        }
-        val notifications = context.rpcReconnectNotifications()
-        val settings = RpcGlobalSettings.open(services.global, frontendScope, applicationWidth ?: 0, notifications)
-        context.onClose { settings.close() }
-        val sessionViews = RpcSessionViews(
-            scope = frontendScope,
-            services = services,
-            models = settings.models,
-            reportUnhandledError = reportUnhandledError,
-            connectionAvailable = { connection.available },
-            environments = settings.environments,
-            providerCatalogs = settings.providerCatalogs,
-            acpClients = settings.acpClients,
-        )
-        context.onClose { sessionViews.close() }
-        connection.onReconnection { client, isConnected ->
-            sessionViews.reactivate(RpcServices(RestoringRpcClient(client)), isConnected)
-        }
-        val draftFactory = DefaultNewSessionViewModelFactory(sessionViews, sessionViews, settings, frontendScope)
-        val directoryPicker = { path: String, environmentId: String ->
-            val normalizedEnv = environmentId.trim()
-            val envDescriptor = settings.environments.value.firstOrNull { it.environmentId.value == normalizedEnv }
-            val envLabel = envDescriptor?.displayName?.takeIf(String::isNotBlank)
-                ?: envDescriptor?.hostname?.takeIf(String::isNotBlank)
-                ?: normalizedEnv.takeIf(String::isNotBlank)
-            val deps = object : DirectoryPickerDependencies {
-                override val browser = RpcDirectoryPickerBrowser(services.global, path, normalizedEnv)
-            }
-            createDirectoryPickerViewModel(path, deps, frontendScope, normalizedEnv, envLabel)
-        }
-        val onlineIds = settings.environments.value.filter { it.status == EnvironmentStatus.Online }
-            .mapTo(mutableSetOf()) { it.environmentId.value }
-        val recentEnvironment = if (onlineIds.isEmpty()) null else try {
-            services.global.listSessionGroupHeads()
-                .filter { it.environmentId in onlineIds }
-                .maxByOrNull { it.latestUpdatedAt?.toEpochMilliseconds() ?: Long.MIN_VALUE }?.environmentId
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            ApplicationLogger.debug(failure) { "Couldn't read recent session environment; using online inventory." }
-            null
-        }
-        val reads = RpcCatalogReads(frontendScope, services.global, settings.environments, notifications, settings.acpClients)
-        FrontendApplicationBinding(
-            sessions = sessionViews,
-            sessionGroups = RpcApplicationSessionCatalog(services, sessionViews, reads),
-            newSession = draftFactory,
-            settings = frontendSettingsFactory(
-                settings = settings,
-                frontendScope = frontendScope,
-                directoryPicker = directoryPicker,
-                editSettings = { RpcGlobalEditor(settings, services.global, frontendScope, cwd, boundGlobalRpc) },
-                editAccess = { createAccessSettingsViewModel(RpcAccessSettingsDataSource(boundGlobalRpc), frontendScope, accessBackendUrl) },
-                reportUnhandledError = reportUnhandledError,
-            ),
-            login = OpenAiLoginViewModelFactory { target ->
-                createOpenAiLoginViewModel(
-                    dependencies = OpenAiLoginDependencies {
-                        startRpcOAuth(boundGlobalRpc(), OAuthTarget.OpenAi(target), frontendScope)
-                    },
-                    ownerScope = frontendScope,
-                )
-            },
-            directoryPicker = directoryPicker,
-            newLineKey = settings.frontend.settings.projectState { it.newLineKey },
-            sidebarSettings = createSidebarSettingsViewModel(settings, frontendScope, applicationWidth != null),
-            recentEnvironment = recentEnvironment.orEmpty(),
-            reportFrontendError = services.global::reportFrontendError,
-            schedules = RpcSchedulesCatalog(services.global, reads, notifications),
-            subagents = RpcSubagentsSidebar(services.global::listSubagents, services.global::unifiedSessionCatalogNonce, notifications),
-        )
-    }
-
 private suspend fun <R> assembleFrontendApplication(
     services: FrontendApplicationServices,
     cwd: String,
@@ -357,6 +259,8 @@ private suspend fun <R> assembleFrontendApplication(
             sessionGroups = binding.sessionGroups,
             schedules = binding.schedules,
             subagents = binding.subagents,
+            turnErrors = binding.turnErrors,
+            toastHost = toasts,
         )
         application = root
         supervisedScope.launch(start = CoroutineStart.UNDISPATCHED) {

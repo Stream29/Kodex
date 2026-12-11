@@ -9,13 +9,17 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
@@ -40,6 +44,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataSource
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
+import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -50,28 +55,22 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
-import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.SuspendMutableStateFlow
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.rpc.RpcClient
 import kotlin.time.Instant
-
-/** Borrowed proxies from an already restoring client. This object owns no connection. */
-public expect class RpcServices(client: RpcClient) {
-    public val global: GlobalRpc
-    public val runtime: AgentRuntimeRpc
-}
 
 /** Independent backend observations, not a locally writable combined settings snapshot. */
 public expect class RpcGlobalSettings : AutoCloseable {
@@ -91,7 +90,7 @@ public expect class RpcGlobalSettings : AutoCloseable {
 
     public companion object {
         public suspend fun open(
-            rpc: GlobalRpc,
+            rpc: GlobalBusiness,
             scope: CoroutineScope,
             applicationWidth: Int,
         ): RpcGlobalSettings
@@ -101,10 +100,10 @@ public expect class RpcGlobalSettings : AutoCloseable {
 /** Stable child composition and host ports; accepted writes use the original application queue. */
 public expect class RpcGlobalEditor(
     global: RpcGlobalSettings,
-    rpc: GlobalRpc,
+    rpc: GlobalBusiness,
     applicationScope: CoroutineScope,
     launchBaseDirectory: String,
-    oauthRpc: () -> GlobalRpc = { rpc },
+    startLogin: (suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt)? = null,
 ) : GlobalSettingsViewModel {
     override val environmentSettings: EnvironmentSettingsViewModel
     override val contextSourceSettings: ContextSourceSettingsViewModel
@@ -135,8 +134,9 @@ public expect class RpcSessionBinding {
     public val agentId: AgentId
     public val storage: ObservableKodexAgentStorage
     public val latestIndex: StateFlow<Int>
-    public val state: StateFlow<AgentStateValue>
-    public val displayState: StateFlow<KodexAgentStateValue>
+    public val head: StateFlow<TimelineHead>
+    public val turnState: StateFlow<TurnState>
+    public val state: StateFlow<AgentStateSnapshot>
     public val running: StateFlow<Boolean>
     public val environmentTerminals: StateFlow<Map<Int, EnvironmentTerminalSummary>>
     public val settings: SuspendMutableStateFlow<KodexAgentSettings>
@@ -177,17 +177,7 @@ public sealed interface SessionViewStatus {
  * [reportUnhandledError] is the application-owned local error outlet, retained across rebinding.
  * Backend-reported run failures and cancellation never enter it.
  */
-public expect class RpcSessionViews(
-    scope: CoroutineScope,
-    services: RpcServices,
-    models: StateFlow<List<ModelInfo>>,
-    reportUnhandledError: (Throwable) -> Unit,
-    connectionAvailable: () -> Boolean = { true },
-    environments: StateFlow<List<EnvironmentDescriptor>> = defaultSessionCatalogEnvironmentsState(),
-    providerCatalogs: StateFlow<List<ProviderCatalogEntry>> = defaultAgentProviderCatalogState(),
-    acpClients: StateFlow<List<AcpClientConfig>>? = null,
-) : PersistedSessionViewModelRegistry, AutoCloseable {
-    public val services: RpcServices
+public expect class RpcSessionViews : PersistedSessionViewModelRegistry, AutoCloseable {
     public val environments: StateFlow<List<EnvironmentDescriptor>>
     override suspend fun open(rootAgentId: AgentId): RpcSessionView
     override suspend fun openAgent(agentId: AgentId): AgentTabViewModel
@@ -200,9 +190,6 @@ public expect class RpcSessionViews(
     override suspend fun unarchive(rootAgentId: AgentId): Unit
     override suspend fun delete(rootAgentId: AgentId): Boolean
     override suspend fun shutdown(): Unit
-
-    /** Reconnect activates still-open frontend tabs before publishing the new connection. */
-    public suspend fun reactivate(replacement: RpcServices, isConnected: () -> Boolean): Unit
 
     override fun close(): Unit
     public suspend fun join(): Unit
@@ -308,19 +295,17 @@ public expect class RpcSessionSettingsSource(
     scope: CoroutineScope,
 ) : SessionSettingsDataSource {
     override val state: StateFlow<SessionSettingsDataState>
+    override val controlsSnapshot: StateFlow<ControlsSnapshot?>
+    override val turnErrors: Flow<TurnError>
     override suspend fun tryUpdateSettings(
         expectedRevision: Long,
         settings: KodexAgentSettings,
     ): Boolean
-    override suspend fun tryReconfigureExecution(
+    override suspend fun submitExecutionConfiguration(
         expectedRevision: Long,
-        request: ReconfigureAgentExecutionRequest,
-    ): ReconfigureAgentExecutionResult
-    override suspend fun tryUpdateAcpConfigOption(
-        expectedRevision: Long,
-        optionId: String,
-        value: String,
-    ): ReconfigureAgentExecutionResult
+        commandId: String,
+        intent: ExecutionConfigurationIntent,
+    ): TurnControlAccepted?
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean
     override fun close(): Unit
 }
@@ -331,14 +316,17 @@ public expect class RpcSessionSettingsSource(
  */
 public expect object UnavailableSessionSettingsDataSource : SessionSettingsDataSource {
     override val state: StateFlow<SessionSettingsDataState>
+    override val controlsSnapshot: StateFlow<ControlsSnapshot?>
+    override val turnErrors: Flow<TurnError>
     override suspend fun tryUpdateSettings(
         expectedRevision: Long,
         settings: KodexAgentSettings,
     ): Boolean
-    override suspend fun tryReconfigureExecution(
+    override suspend fun submitExecutionConfiguration(
         expectedRevision: Long,
-        request: ReconfigureAgentExecutionRequest,
-    ): ReconfigureAgentExecutionResult
+        commandId: String,
+        intent: ExecutionConfigurationIntent,
+    ): TurnControlAccepted?
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean
     override fun close(): Unit
 }

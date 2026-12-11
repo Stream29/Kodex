@@ -13,8 +13,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.rpc.client.asSuspendMutableStateFlow
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.SuspendMutableStateFlow
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -80,7 +80,7 @@ public actual class RpcGlobalSettings private constructor(
         mutableAcpClients.value = clients
     }
 
-    internal fun refreshAcpClientsAsync(rpc: GlobalRpc) {
+    internal fun refreshAcpClientsAsync(rpc: GlobalBusiness) {
         if (!owner.isActive) return
         localScope.launch {
             try {
@@ -126,13 +126,13 @@ public actual class RpcGlobalSettings private constructor(
 
     public actual companion object {
         public actual suspend fun open(
-            rpc: GlobalRpc,
+            rpc: GlobalBusiness,
             scope: CoroutineScope,
             applicationWidth: Int,
         ): RpcGlobalSettings = open(rpc, scope, applicationWidth, RpcReconnectNotifications())
 
         internal suspend fun open(
-            rpc: GlobalRpc,
+            rpc: GlobalBusiness,
             scope: CoroutineScope,
             applicationWidth: Int,
             notifications: RpcReconnectNotifications,

@@ -1,4 +1,4 @@
-@file:OptIn(kotlinx.rpc.internal.utils.ExperimentalRpcApi::class, kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 
 package io.github.stream29.kodex.cli.rpc
 
@@ -8,30 +8,33 @@ import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerEffect
-import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerFailure
-import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadResult
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadState
-import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerValidationResult
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.client.http.OAuthAttemptBusiness
+import io.github.stream29.kodex.rpc.client.http.httpGlobalBusiness
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
+import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendChildDirectory
 import io.github.stream29.kodex.rpc.models.ContextPathQuery
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
+import io.github.stream29.kodex.rpc.models.OAuthAttemptState
+import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.io.IOException
-import kotlinx.io.files.Path
-import kotlinx.rpc.RpcCall
-import kotlinx.rpc.RpcClient
-import kotlinx.rpc.withService
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
@@ -49,9 +52,9 @@ val rpcPathAdaptersTest by testSuite {
             val requests = mutableListOf<DirectoryQuery>()
             val child = "$spelling-entry-token"
             val parent = "$spelling-parent-token"
-            val rpc = pathTestRpc { call ->
-                requests += call.parameters.single() as DirectoryQuery
-                when (call.callableName) {
+            val rpc = pathTestGlobal { method, body ->
+                requests += body as DirectoryQuery
+                when (method) {
                     "validateDirectory" -> DirectoryValidationResult.Directory(spelling)
                     "listDirectories" -> DirectoryListResult.Directories(
                         spelling, parent, listOf(BackendChildDirectory(child, "backend DISPLAY 名称")),
@@ -60,13 +63,12 @@ val rpcPathAdaptersTest by testSuite {
                 }
             }
             val browser = RpcDirectoryPickerBrowser(rpc, "C:\\captured-daemon-cwd", "fixture-win")
-            val validated = assertIs<DirectoryPickerValidationResult.Success>(browser.validate(spelling))
-            assertEquals(spelling, validated.directory)
-            val listing = assertIs<DirectoryPickerLoadResult.Success>(browser.load(spelling)).listing
+            val validated = assertIs<DirectoryValidationResult.Directory>(browser.validate(spelling))
+            assertEquals(spelling, validated.path)
+            val listing = assertIs<DirectoryListResult.Directories>(browser.load(spelling))
             assertEquals(spelling, listing.directory)
             assertEquals(parent, listing.parentDirectory)
-            assertEquals(listOf(child), listing.children)
-            assertEquals("backend DISPLAY 名称", listing.childNames.getValue(listing.children.single()))
+            assertEquals(listOf(BackendChildDirectory(child, "backend DISPLAY 名称")), listing.children)
             assertEquals(List(2) { DirectoryQuery(spelling, "C:\\captured-daemon-cwd", "fixture-win") }, requests)
         }
     }
@@ -82,10 +84,10 @@ val rpcPathAdaptersTest by testSuite {
             "\\\\server\\share\\folder\\",
             "//server/share/folder",
         )
-        val rpc = pathTestRpc { call ->
-            val query = call.parameters.single() as DirectoryQuery
+        val rpc = pathTestGlobal { method, body ->
+            val query = body as DirectoryQuery
             requests += query
-            when (call.callableName) {
+            when (method) {
                 "listDirectories" -> DirectoryListResult.Directories(
                     directory = query.path,
                     parentDirectory = "C:/",
@@ -101,75 +103,70 @@ val rpcPathAdaptersTest by testSuite {
                 launchBaseDirectory = "C:\\Users\\Alice",
                 environmentId = "remote-win",
             )
-            val loaded = assertIs<DirectoryPickerLoadResult.Success>(browser.load("~")).listing
+            val loaded = assertIs<DirectoryListResult.Directories>(browser.load("~"))
             assertEquals(DirectoryQuery("~", "C:\\Users\\Alice", "remote-win"), requests.single())
             assertEquals(crossOsFixtures.size, loaded.children.size)
 
             // Every cross-OS child spelling round-trips verbatim without host Path normalization!
-            for ((index, childCarrier) in loaded.children.withIndex()) {
+            for ((index, child) in loaded.children.withIndex()) {
                 val expectedRemoteSpelling = crossOsFixtures[index]
                 requests.clear()
-                val validated = assertIs<DirectoryPickerValidationResult.Success>(browser.validate(childCarrier))
+                val validated = assertIs<DirectoryValidationResult.Directory>(browser.validate(child.path))
                 assertEquals(DirectoryQuery(expectedRemoteSpelling, "C:\\Users\\Alice", "remote-win"), requests.single())
-                assertEquals(expectedRemoteSpelling, validated.directory)
+                assertEquals(expectedRemoteSpelling, validated.path)
             }
         }
     }
 
     test("listing order and parent are not recomputed by the frontend OS") {
-        val rpc = pathTestRpc {
+        val rpc = pathTestGlobal { _, _ ->
             DirectoryListResult.Directories(
                 "opaque-directory", "backend-parent-token",
                 listOf(BackendChildDirectory("z-token", "A"), BackendChildDirectory("a-token", "Z")),
             )
         }
-        val listing = assertIs<DirectoryPickerLoadResult.Success>(
+        val listing = assertIs<DirectoryListResult.Directories>(
             RpcDirectoryPickerBrowser(rpc, "captured-base").load("opaque-request"),
-        ).listing
-        assertEquals(listOf("z-token", "a-token"), listing.children)
+        )
+        assertEquals(listOf("z-token", "a-token"), listing.children.map { it.path })
         assertEquals("backend-parent-token", listing.parentDirectory)
     }
 
     test("opaque string paths preserve trailing separators and UNC roots verbatim") {
         for (spelling in listOf("C:/", "/fixture/trailing/", "//server/share/repo", "\\\\server\\share\\folder\\")) {
-            val rpc = pathTestRpc { call ->
-                if (call.callableName == "validateDirectory") DirectoryValidationResult.Directory(spelling)
+            val rpc = pathTestGlobal { method, _ ->
+                if (method == "validateDirectory") DirectoryValidationResult.Directory(spelling)
                 else DirectoryListResult.Directories("/fixture", null, listOf(BackendChildDirectory(spelling, "root")))
             }
             val browser = RpcDirectoryPickerBrowser(rpc, "/launch")
-            assertEquals(spelling, assertIs<DirectoryPickerValidationResult.Success>(browser.validate("/request")).directory)
-            val listing = assertIs<DirectoryPickerLoadResult.Success>(browser.load("/request")).listing
-            assertEquals(listOf(spelling), listing.children)
+            assertEquals(spelling, assertIs<DirectoryValidationResult.Directory>(browser.validate("/request")).path)
+            val listing = assertIs<DirectoryListResult.Directories>(browser.load("/request"))
+            assertEquals(listOf(spelling), listing.children.map { it.path })
         }
     }
 
-    test("all typed directory failures map safely and neither failure path makes extra RPCs") {
+    test("all typed directory failures pass through without extra calls") {
         for (reason in DirectoryQueryFailure.entries) {
             val calls = mutableListOf<String>()
-            val rpc = pathTestRpc { call ->
-                calls += call.callableName
-                if (call.callableName == "validateDirectory") DirectoryValidationResult.Failure(reason, "parent-token")
+            val rpc = pathTestGlobal { method, _ ->
+                calls += method
+                if (method == "validateDirectory") DirectoryValidationResult.Failure(reason, "parent-token")
                 else DirectoryListResult.Failure(reason, "parent-token")
             }
             val browser = RpcDirectoryPickerBrowser(rpc, "/captured")
-            val validation = assertIs<DirectoryPickerValidationResult.Failure>(browser.validate("requested"))
-            val listing = assertIs<DirectoryPickerLoadResult.Failure>(browser.load("requested"))
+            val validation = assertIs<DirectoryValidationResult.Failure>(browser.validate("requested"))
+            val listing = assertIs<DirectoryListResult.Failure>(browser.load("requested"))
             assertEquals(listOf("validateDirectory", "listDirectories"), calls)
             assertEquals("parent-token", validation.parentDirectory)
-            assertEquals(validation.failure, listing.failure)
-            when (reason) {
-                DirectoryQueryFailure.NotDirectory ->
-                    assertEquals("requested", assertIs<DirectoryPickerFailure.NotDirectory>(validation.failure).directory)
-                DirectoryQueryFailure.HomeDirectoryUnavailable ->
-                    assertSame(DirectoryPickerFailure.HomeDirectoryUnavailable, validation.failure)
-                else -> assertIs<DirectoryPickerFailure.FileSystem>(validation.failure)
-            }
+            assertEquals("parent-token", listing.parentDirectory)
+            assertEquals(reason, validation.reason)
+            assertEquals(reason, listing.reason)
         }
     }
 
     test("directory and Context cancellation transport failures and Errors are not swallowed") {
         for (failure in listOf(CancellationException("cancelled"), IOException("transport"), AssertionError("bug"))) {
-            val rpc = pathTestRpc { throw failure }
+            val rpc = pathTestGlobal { _, _ -> throw failure }
             val browser = RpcDirectoryPickerBrowser(rpc, "/captured")
             val policy = RpcContextSourcePathPolicy(rpc, "/captured")
             for (operation in listOf<suspend () -> Any>(
@@ -193,9 +190,9 @@ val rpcPathAdaptersTest by testSuite {
             val snapshot = originals.toList()
             val entered = CompletableDeferred<ContextPathQuery>()
             val reply = CompletableDeferred<ContextPathEvaluation>()
-            val rpc = pathTestRpc { call ->
-                assertEquals("evaluateContextPaths", call.callableName)
-                entered.complete(call.parameters.single() as ContextPathQuery)
+            val rpc = pathTestGlobal { method, body ->
+                assertEquals("evaluateContextPaths", method)
+                entered.complete(body as ContextPathQuery)
                 reply.await()
             }
             val policy = RpcContextSourcePathPolicy(rpc, "C:\\launch")
@@ -221,10 +218,10 @@ val rpcPathAdaptersTest by testSuite {
             val validateA = CompletableDeferred<DirectoryValidationResult>()
             val validateB = CompletableDeferred<DirectoryValidationResult>()
             val calls = mutableListOf<String>()
-            val rpc = pathTestRpc { call ->
-                val query = call.parameters.single() as DirectoryQuery
-                calls += "${call.callableName}:${query.path}"
-                when (call.callableName to query.path) {
+            val rpc = pathTestGlobal { method, body ->
+                val query = body as DirectoryQuery
+                calls += "$method:${query.path}"
+                when (method to query.path) {
                     "listDirectories" to "/a" -> listA.await()
                     "listDirectories" to "/b" -> listB.await()
                     "validateDirectory" to "/a" -> validateA.await()
@@ -273,8 +270,8 @@ val rpcPathAdaptersTest by testSuite {
         runTest {
             val pending = CompletableDeferred<DirectoryValidationResult>()
             val validationEnded = CompletableDeferred<Unit>()
-            val rpc = pathTestRpc { call ->
-                if (call.callableName == "listDirectories") {
+            val rpc = pathTestGlobal { method, _ ->
+                if (method == "listDirectories") {
                     DirectoryListResult.Failure(DirectoryQueryFailure.FileSystem)
                 } else try {
                     pending.await()
@@ -305,9 +302,9 @@ val rpcPathAdaptersTest by testSuite {
     test("failed child listing still permits independent Select and listing itself never selects") {
         runTest {
             val calls = mutableListOf<String>()
-            val rpc = pathTestRpc { call ->
-                calls += call.callableName
-                when (call.callableName) {
+            val rpc = pathTestGlobal { method, _ ->
+                calls += method
+                when (method) {
                     "listDirectories" -> DirectoryListResult.Failure(DirectoryQueryFailure.FileSystem)
                     "validateDirectory" -> DirectoryValidationResult.Directory("/confirmed")
                     else -> error("Path adapters must not call mutations or resolve a Current Session")
@@ -337,8 +334,26 @@ val rpcPathAdaptersTest by testSuite {
     }
 }
 
-private fun pathTestRpc(handler: suspend (RpcCall) -> Any?): GlobalRpc = object : RpcClient {
-    @Suppress("UNCHECKED_CAST")
-    override suspend fun <T> call(call: RpcCall): T = handler(call) as T
-    override fun <T> callServerStreaming(call: RpcCall): Flow<T> = error("Unexpected streaming call")
-}.withService<GlobalRpc>()
+private fun pathTestGlobal(handler: suspend (method: String, body: Any?) -> Any?): GlobalBusiness {
+    val client = object : BusinessHttpClient {
+        @Suppress("UNCHECKED_CAST")
+        override suspend fun <P, B, R> unary(
+            route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
+        ): R = handler(route.businessMethod, body) as R
+
+        override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> =
+            error("Unexpected streaming call")
+
+        override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
+        override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
+            error("Unexpected output request")
+    }
+    val unusedOAuth = object : OAuthAttemptBusiness {
+        override suspend fun startOAuthAttempt(target: OAuthTarget): OAuthAttemptStarted = error("Unused")
+        override suspend fun getOAuthAttempt(ref: AttemptRef): OAuthAttemptState = error("Unused")
+        override fun observeOAuthAttempt(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
+        override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = Unit
+        override suspend fun cancelOAuthAttempt(ref: AttemptRef) = Unit
+    }
+    return httpGlobalBusiness(client, unusedOAuth)
+}

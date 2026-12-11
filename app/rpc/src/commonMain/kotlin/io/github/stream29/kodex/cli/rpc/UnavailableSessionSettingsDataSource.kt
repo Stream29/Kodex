@@ -3,31 +3,35 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataSource
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.emptyFlow
 
 public actual object UnavailableSessionSettingsDataSource : SessionSettingsDataSource {
     actual override val state: StateFlow<SessionSettingsDataState> =
         MutableStateFlow<SessionSettingsDataState>(SessionSettingsDataState.Unavailable).asStateFlow()
+    actual override val controlsSnapshot: StateFlow<ControlsSnapshot?> =
+        MutableStateFlow<ControlsSnapshot?>(null).asStateFlow()
+    actual override val turnErrors: Flow<TurnError> = emptyFlow()
 
     actual override suspend fun tryUpdateSettings(
         expectedRevision: Long,
         settings: KodexAgentSettings,
     ): Boolean = false
 
-    actual override suspend fun tryReconfigureExecution(
+    actual override suspend fun submitExecutionConfiguration(
         expectedRevision: Long,
-        request: ReconfigureAgentExecutionRequest,
-    ): ReconfigureAgentExecutionResult = ReconfigureAgentExecutionResult.Rejected(
-        ReconfigureAgentExecutionRejection.Unsupported,
-        "No session selected.",
-    )
+        commandId: String,
+        intent: ExecutionConfigurationIntent,
+    ): TurnControlAccepted? = null
 
     actual override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean = false
 

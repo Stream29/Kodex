@@ -6,7 +6,7 @@ import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpServerDraft
 import io.github.stream29.kodex.mcp.contract.toConfiguration
 import io.github.stream29.kodex.mcp.contract.validatedName
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
@@ -14,7 +14,7 @@ import kotlinx.coroutines.flow.StateFlow
 
 internal class RpcMcpSettings(
     private val global: RpcGlobalSettings,
-    private val rpc: GlobalRpc,
+    private val rpc: GlobalBusiness,
     scope: CoroutineScope,
 ) : AutoCloseable {
     private val owner = Job(scope.coroutineContext[Job])

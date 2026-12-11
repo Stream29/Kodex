@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.SettingsAuthenticationState
@@ -9,16 +10,21 @@ import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as Global
 import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
-import io.github.stream29.kodex.rpc.server.defaultBackendSettings
+import io.github.stream29.kodex.utils.shellclient.Shell
+import io.github.stream29.kodex.utils.shellclient.ShellType
+import kotlinx.io.files.Path
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.awaitCancellation
@@ -97,7 +103,13 @@ class FrontendResilienceTest {
             Global.getSettings -> {
                 settingsReads++
                 if (failStartup) throw rejection(route.id, BusinessErrorCode.UNAVAILABLE, "initial")
-                defaultBackendSettings()
+                BackendSettings(
+                    shell = Shell(ShellType.Sh, Path("/bin/sh")),
+                    contextSources = AgentContextSourceSettings(),
+                    newSession = KodexNewSessionSettings(),
+                    sessionTitle = SessionTitleSettings(),
+                    mcpServers = emptyMap(),
+                )
             }
             Global.listProviders, Global.getProviderCatalogs, Global.listAcpClientConfigs, Global.getMcpServers, Global.getEnvironments -> emptyList<Nothing>()
             Global.reportFrontendError -> { hookReports++; FrontendErrorAdmission.Admitted }

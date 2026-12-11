@@ -37,6 +37,7 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.StreamingCursor
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
@@ -110,8 +111,8 @@ public actual class RpcSessionBinding private constructor(
     private val invalidate: (Throwable) -> Unit,
 ) {
     private val core = agent.core
-    public val head: StateFlow<TimelineHead> = agent.subscriptions.head
-    public val turnState: StateFlow<TurnState> = agent.subscriptions.turnState
+    public actual val head: StateFlow<TimelineHead> = agent.subscriptions.head
+    public actual val turnState: StateFlow<TurnState> = agent.subscriptions.turnState
     public actual val state: StateFlow<AgentStateSnapshot> = agent.state
     internal val timelineControls: AgentTimelineControls = agent.timelineControls
     internal val askUserUpdates = core.askUserUpdates
@@ -120,6 +121,8 @@ public actual class RpcSessionBinding private constructor(
     internal suspend fun admitAskUserAnswer(askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer) =
         command { agent.admitAskUserAnswer(askId, request) }
     internal suspend fun admitSubmit(request: TurnControlRequests.Submit) = command { agent.admitSubmit(request) }
+    internal suspend fun admitExecutionConfiguration(commandId: String, intent: ExecutionConfigurationIntent): TurnControlAccepted =
+        command { core.admit { core.runtime.switchLlm(agentId, TurnControlRequests.SwitchLlm(commandId, head.value.revertClock, intent)) } }
     public actual val llmRequestMeta: StateFlow<LlmRequestMeta?> = tokenCount
     public actual val acpConfigOptions: StateFlow<List<AcpConfigOption>> = core.acpConfigOptions
 

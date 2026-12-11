@@ -29,10 +29,9 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
     global: GlobalBusiness,
     startLogin: suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt,
 ): FrontendGlobalDomains {
-    val port = globalBusinessViewPort(global)
     val notifications = rpcReconnectNotifications()
-    val settings = RpcGlobalSettings.open(port, scope, applicationWidth ?: 0, notifications)
-    val reads = RpcCatalogReads(scope, port, settings.environments, notifications, settings.acpClients)
+    val settings = RpcGlobalSettings.open(global, scope, applicationWidth ?: 0, notifications)
+    val reads = RpcCatalogReads(scope, global, settings.environments, notifications, settings.acpClients)
     onClose { settings.close() }
     val accessBackendUrl = backendUrl?.let { url ->
         try {
@@ -62,12 +61,12 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
                 ?: env?.hostname?.takeIf(String::isNotBlank)
                 ?: normalized.takeIf(String::isNotBlank)
             val deps = object : DirectoryPickerDependencies {
-                override val browser = RpcDirectoryPickerBrowser(port, path, normalized)
+                override val browser = RpcDirectoryPickerBrowser(global, path, normalized)
             }
             createDirectoryPickerViewModel(path, deps, scope, normalized, label)
         },
-        editSettings = { RpcGlobalEditor(settings, port, scope, workingDirectory, startLogin) },
-        editAccess = { createAccessSettingsViewModel(RpcAccessSettingsDataSource { port }, scope, accessBackendUrl) },
+        editSettings = { RpcGlobalEditor(settings, global, scope, workingDirectory, startLogin) },
+        editAccess = { createAccessSettingsViewModel(RpcAccessSettingsDataSource { global }, scope, accessBackendUrl) },
         login = OpenAiLoginViewModelFactory { target ->
             createOpenAiLoginViewModel(OpenAiLoginDependencies { startLogin(OAuthTarget.OpenAi(target), scope) }, scope)
         },

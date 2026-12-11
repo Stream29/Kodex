@@ -1,32 +1,39 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
-import io.github.stream29.kodex.agentturn.contract.ControlQueueSnapshot
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
-import io.github.stream29.kodex.agentturn.contract.ControlRejection
-import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsDialog
+import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
+import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
+import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsDialog
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
-import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
+import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
 import io.github.stream29.kodex.cli.rpc.RpcAgentViewModel
 import io.github.stream29.kodex.cli.rpc.RpcSessionSettingsSource
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningContext
@@ -39,33 +46,39 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as Global
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as Stateless
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
-import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
-import io.github.stream29.kodex.rpc.server.defaultBackendSettings
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import io.github.stream29.kodex.utils.shellclient.Shell
+import io.github.stream29.kodex.utils.shellclient.ShellType
+import kotlinx.io.files.Path
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 
@@ -83,7 +96,7 @@ val httpFrontendAcpTest by testSuite {
                 route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
             ): R = when (route) {
                 Global.getFrontendSettings -> CliFrontendSettings()
-                Global.getSettings -> defaultBackendSettings()
+                Global.getSettings -> testBackendSettings()
                 Global.listProviders, Global.getProviderCatalogs, Global.getMcpServers, Global.getEnvironments -> emptyList<Nothing>()
                 Global.listDirectories -> DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
                 Global.listSessionGroupHeads -> emptyList<Nothing>()
@@ -146,8 +159,8 @@ val httpFrontendAcpTest by testSuite {
         }
     }
 
-    test("ACP runner sessions enable canRevertAndFork on history views, allow revert/fork, and rename via renameSession") {
-        withExecutionFixture(AgentRunnerSettings.Acp(AgentProviderConfig.Acp("test-client"))) { agent, fixture ->
+    test("ACP runner sessions enable canRevertAndFork on history views, allow revert/fork, rename, and surface turn errors to toasts") {
+        withExecutionFixture(AgentRunnerSettings.Acp(AgentProviderConfig.Acp("test-client"))) { app, agent, fixture ->
             assertTrue(agent.history.canRevertAndFork.value)
             assertTrue(agent.historyIndex.canRevertAndFork.value)
             val requestId = agent.requestHistoryRevert(1, 1L)
@@ -159,16 +172,21 @@ val httpFrontendAcpTest by testSuite {
             assertEquals(listOf(1 to 1L), fixture.revertedAt)
             agent.rename("Renamed ACP")
             assertEquals(listOf("Renamed ACP"), fixture.renamedTo)
+
+            fixture.emitError(TurnError("cmd-toast", "switchLlm", "AgentBusy", "Cannot switch right now"))
+            val toast = app.toasts.first { list -> list.any { it.severity == FrontendToastSeverity.Error } }
+                .first { it.severity == FrontendToastSeverity.Error }
+            assertContains(toast.message, "Cannot switch right now")
         }
     }
 
-    test("bound ACP config projects only live observations separately and writes a typed option with pending feedback") {
+    test("bound ACP config projects live observations separately and submits async 202 configuration intents") {
         val known = AcpConfigOption("model", "Model", "model", currentValue = "last-model")
         val runner = AgentRunnerSettings.Acp(
             AgentProviderConfig.Acp("test-client"),
             lastKnownConfigOptions = listOf(known),
         )
-        withExecutionFixture(runner) { agent, fixture ->
+        withExecutionFixture(runner) { _, agent, fixture ->
             val runtime = agent.runtimeConfiguration
             val projected = assertIs<RuntimeRunnerConfiguration.Acp>(runtime.state.value.runner)
             assertEquals(listOf(known), projected.lastKnownConfigOptions)
@@ -179,45 +197,52 @@ val httpFrontendAcpTest by testSuite {
                 val snapshot = assertIs<SessionSettingsDataState.Available>(settings.state.value).snapshot
                 assertEquals(runner, snapshot.settings.runner)
                 assertTrue(snapshot.liveAcpConfigOptions.isEmpty())
+                assertNotNull(settings.controlsSnapshot.value)
+
                 val runtimeChange = async { runtime.select(RuntimeMenuSelection.AcpOption("model", "new-model")) }
                 val pending = runtime.state.first { it.executionConfigurationQueued }
                 assertNotNull(pending.pendingConfigurationLabel)
                 settings.state.first { (it as? SessionSettingsDataState.Available)?.snapshot?.executionConfigurationQueued == true }
                 assertFalse(runtimeChange.isCompleted)
-                assertEquals(ExecutionConfigurationIntent.Patch.AcpOption("model", "new-model"), fixture.commands.single().intent)
-                fixture.settle()
-                assertEquals(fixture.rejection, assertIs<RuntimeConfigurationResult.Rejected>(runtimeChange.await()).rejection)
+                assertEquals(ExecutionConfigurationIntent.Patch.AcpOption("model", "new-model"), fixture.switches.single().intent)
+                fixture.rejectLatest()
+                val rejected = assertIs<RuntimeConfigurationResult.Rejected>(runtimeChange.await())
+                assertEquals(ReconfigureAgentExecutionRejection.AgentBusy, rejected.rejection.reason)
 
-                fixture.settleImmediately = true
-                val stale = assertIs<ReconfigureAgentExecutionResult.Rejected>(
-                    settings.tryUpdateAcpConfigOption(snapshot.revision + 1, "model", "stale"),
+                val stale = settings.submitExecutionConfiguration(
+                    snapshot.revision + 1, "cmd-stale", ExecutionConfigurationIntent.Patch.AcpOption("model", "stale"),
                 )
-                assertEquals(ReconfigureAgentExecutionRejection.BaselineMismatch, stale.reason)
-                assertEquals(1, fixture.commands.size)
-                assertEquals(fixture.rejection, settings.tryUpdateAcpConfigOption(snapshot.revision, "model", "settings-model"))
-                assertEquals(ExecutionConfigurationIntent.Patch.AcpOption("model", "settings-model"), fixture.commands.last().intent)
-                assertEquals(1L, fixture.commands.last().targetEpoch)
+                assertNull(stale)
+                assertEquals(1, fixture.switches.size)
+
+                val accepted = settings.submitExecutionConfiguration(
+                    snapshot.revision, "cmd-settings", ExecutionConfigurationIntent.Patch.AcpOption("model", "settings-model"),
+                )
+                assertEquals(TurnControlAccepted("cmd-settings"), accepted)
+                assertEquals(ExecutionConfigurationIntent.Patch.AcpOption("model", "settings-model"), fixture.switches.last().intent)
+                assertEquals(RevertClock(1L), fixture.switches.last().targetEpoch)
+
                 current = false
-                assertEquals(
-                    ReconfigureAgentExecutionRejection.BaselineMismatch,
-                    assertIs<ReconfigureAgentExecutionResult.Rejected>(
-                        settings.tryUpdateAcpConfigOption(snapshot.revision, "model", "closed"),
-                    ).reason,
+                assertNull(
+                    settings.submitExecutionConfiguration(
+                        snapshot.revision, "cmd-closed", ExecutionConfigurationIntent.Patch.AcpOption("model", "closed"),
+                    ),
                 )
-                assertEquals(2, fixture.commands.size)
+                assertEquals(2, fixture.switches.size)
             } finally {
                 settings.close()
             }
+            assertNull(settings.controlsSnapshot.value)
         }
     }
 
-    test("runtime uses patches for same-model effort and tier edits but Targets for explicit switches") {
+    test("runtime uses patches for same-model effort and tier edits and targets for explicit switches") {
         val provider = AgentProviderConfig.Responses("provider", OpenAiModelId("current"), ReasoningEffort.High)
         val runner = AgentRunnerSettings.Responses(
             provider, reasoningSummary = ReasoningSummary.Detailed, reasoningContext = ReasoningContext.AllTurns,
         )
-        withExecutionFixture(runner) { agent, fixture ->
-            fixture.settleImmediately = true
+        withExecutionFixture(runner) { _, agent, fixture ->
+            fixture.rejectImmediately = true
             val runtime = agent.runtimeConfiguration
             runtime.updateModelConfiguration(null, provider.model, ReasoningEffort.XHigh, ServiceTier.Default)
             runtime.updateModelConfiguration(provider.providerId, provider.model, provider.reasoningEffort, ServiceTier.Fast)
@@ -226,29 +251,42 @@ val httpFrontendAcpTest by testSuite {
                     ExecutionConfigurationIntent.Patch.ReasoningOptions(runner.reasoning.copy(effort = ReasoningEffort.XHigh)),
                     ExecutionConfigurationIntent.Patch.Tier(ServiceTier.Fast),
                 ),
-                fixture.commands.map { it.intent },
+                fixture.switches.map { it.intent },
             )
             val otherModel = OpenAiModelId("other")
             runtime.updateModelConfiguration(provider.providerId, otherModel, provider.reasoningEffort, ServiceTier.Default)
             runtime.updateModelConfiguration("other-provider", provider.model, provider.reasoningEffort, ServiceTier.Default)
+            val targets = fixture.switches.drop(2).map { assertIs<ExecutionConfigurationIntent.Target>(it.intent) }
             assertEquals(
-                listOf(provider.copy(model = otherModel), provider.copy(providerId = "other-provider")),
-                fixture.targets.map { it.targetProviderConfig },
+                listOf(otherModel to provider.providerId, provider.model to "other-provider"),
+                targets.map {
+                    val r = assertIs<ExecutionRunnerTarget.Responses>(it.runner)
+                    r.model to r.providerId
+                },
             )
 
             val settings = RpcSessionSettingsSource(agent, this, { true }, canRenameSession = true)
             try {
                 val snapshot = assertIs<SessionSettingsDataState.Available>(settings.state.value).snapshot
-                settings.tryReconfigureExecution(
-                    snapshot.revision, ReconfigureAgentExecutionRequest(targetCwd = snapshot.settings.cwd, targetProviderConfig = provider.copy(model = otherModel)),
+                val patchAccepted = settings.submitExecutionConfiguration(
+                    snapshot.revision, "cmd-model", ExecutionConfigurationIntent.Patch.Model(otherModel),
                 )
-                assertEquals(ExecutionConfigurationIntent.Patch.Model(otherModel), fixture.commands.last().intent)
+                assertEquals(TurnControlAccepted("cmd-model"), patchAccepted)
+                assertEquals(ExecutionConfigurationIntent.Patch.Model(otherModel), fixture.switches.last().intent)
+
                 val otherCwd = snapshot.settings.cwd.copy(path = "/another-workspace")
-                settings.tryReconfigureExecution(
-                    snapshot.revision, ReconfigureAgentExecutionRequest(targetCwd = otherCwd, targetProviderConfig = provider.copy(serviceTier = ServiceTier.Fast)),
+                val targetIntent = ExecutionConfigurationIntent.Target(
+                    otherCwd,
+                    ExecutionRunnerTarget.Responses(
+                        model = provider.model,
+                        providerId = provider.providerId,
+                        reasoning = runner.reasoning,
+                        serviceTier = ServiceTier.Fast,
+                    ),
                 )
-                assertEquals(otherCwd, fixture.targets.last().targetCwd)
-                assertEquals(3, fixture.commands.size)
+                val targetAccepted = settings.submitExecutionConfiguration(snapshot.revision, "cmd-cwd", targetIntent)
+                assertEquals(TurnControlAccepted("cmd-cwd"), targetAccepted)
+                assertEquals(targetIntent, fixture.switches.last().intent)
             } finally {
                 settings.close()
             }
@@ -256,138 +294,141 @@ val httpFrontendAcpTest by testSuite {
     }
 }
 
+private fun testBackendSettings(): BackendSettings = BackendSettings(
+    shell = Shell(ShellType.Sh, Path("/bin/sh")),
+    contextSources = AgentContextSourceSettings(),
+    newSession = KodexNewSessionSettings(),
+    sessionTitle = SessionTitleSettings(),
+    mcpServers = emptyMap(),
+)
+
 private class ExecutionFixture {
     val renamedTo = mutableListOf<String>()
     val forkedAt = mutableListOf<Pair<Int, Long>>()
     val revertedAt = mutableListOf<Pair<Int, Long>>()
-    val commands = mutableListOf<TurnControl.ReconfigureExecution>()
-    val targets = mutableListOf<ReconfigureAgentExecutionRequest>()
-    val controls = MutableStateFlow(ControlQueueSnapshot(emptyList()))
-    val rejection = ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy, "Busy")
-    val settlement = ControlResult.Rejected(ControlRejection.PreconditionFailed, "AgentBusy:Busy")
-    var settleImmediately = false
-    private var settledCommandId: String? = null
+    val switches = mutableListOf<TurnControlRequests.SwitchLlm>()
+    val head = MutableStateFlow(TimelineHead(RevertClock(1L), 1))
+    val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
+    val controls = MutableStateFlow(ControlsSnapshot(0L, emptyList()))
+    val turnErrors = MutableSharedFlow<TurnError>(extraBufferCapacity = 16)
+    var rejectImmediately = false
 
-    fun settle() {
-        settledCommandId = commands.single().commandId
-        controls.value = ControlQueueSnapshot(emptyList())
+    suspend fun emitError(error: TurnError) {
+        turnErrors.emit(error)
     }
 
-    fun result(commandId: String) = settlement.takeIf { commandId == settledCommandId }
+    suspend fun rejectLatest() {
+        val last = switches.last()
+        controls.value = ControlsSnapshot(controls.value.version + 1, emptyList())
+        turnErrors.emit(TurnError(last.commandId, "switchLlm", "AgentBusy", "Busy"))
+    }
 }
 
 private suspend fun withExecutionFixture(
     runner: AgentRunnerSettings,
-    run: suspend CoroutineScope.(RpcAgentViewModel, ExecutionFixture) -> Unit,
+    run: suspend CoroutineScope.(KodexApplication, RpcAgentViewModel, ExecutionFixture) -> Unit,
 ) {
-        val agentId = AgentId(42)
-        val ts = Instant.fromEpochMilliseconds(1_700_000_000_000L)
-        val settings = KodexAgentSettings(name = "Session", cwd = AgentCwd("desktop", "/workspace"), runner = runner)
-        val allCommits = listOf(
-            IndexedAgentCommit(0, settings, ts),
-            IndexedAgentCommit(1, StableUserMessage(listOf(ContentItem.InputText("hello acp"))), ts),
-        )
-        val profile = AcpClientConfig(
-            id = "test-client", name = "Test client", environmentId = "desktop", environmentName = "desktop",
-            command = "fixture-acp", defaults = emptyMap(), online = true,
-            updatedAt = Instant.fromEpochMilliseconds(0),
-        )
-        val fixture = ExecutionFixture()
-        val client = object : BusinessHttpClient {
-            @Suppress("UNCHECKED_CAST")
-            override suspend fun <P, B, R> unary(
-                route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
-            ): R = when (route) {
-                Global.getFrontendSettings -> CliFrontendSettings()
-                Global.getSettings -> defaultBackendSettings()
-                Global.listProviders, Global.getProviderCatalogs, Global.getMcpServers, Global.getEnvironments -> emptyList<Nothing>()
-                Global.listEnvironmentTerminals -> emptyList<Nothing>()
-                Global.listDirectories -> DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
-                Global.listSessionGroupHeads -> emptyList<Nothing>()
-                Global.listTaskSessions -> UnifiedTasksSnapshot(emptyList())
-                Global.listAcpClientConfigs -> listOf(profile)
-                Global.unarchiveSession -> Unit
-                Agent.keepAgentAlive -> Unit
-                Agent.getCacheNonce -> 1L
-                Agent.getLatestIndex -> 1
-                Agent.getRunningTurn -> false
-                Agent.getState -> AgentStateSnapshot.AssistantMessage
-                Agent.getWorkspace -> AgentCwd("desktop", "/workspace")
-                Agent.getAcpConfigOptions -> emptyList<Nothing>()
-                Agent.submitControl -> {
-                    val submission = body as BusinessRequests.ControlSubmission
-                    val command = assertIs<TurnControl.ReconfigureExecution>(submission.command)
-                    fixture.commands += command
-                    if (fixture.settleImmediately) {
-                        ControlAdmission.AlreadySettled(fixture.settlement)
-                    } else {
-                        fixture.controls.value = ControlQueueSnapshot(listOf(command))
-                        ControlAdmission.Accepted
-                    }
+    val agentId = AgentId(42)
+    val ts = Instant.fromEpochMilliseconds(1_700_000_000_000L)
+    val settings = KodexAgentSettings(name = "Session", cwd = AgentCwd("desktop", "/workspace"), runner = runner)
+    val allCommits = listOf(
+        IndexedAgentCommit(0, settings, ts),
+        IndexedAgentCommit(1, StableUserMessage(listOf(ContentItem.InputText("hello acp"))), ts),
+    )
+    val profile = AcpClientConfig(
+        id = "test-client", name = "Test client", environmentId = "desktop", environmentName = "desktop",
+        command = "fixture-acp", defaults = emptyMap(), online = true,
+        updatedAt = Instant.fromEpochMilliseconds(0),
+    )
+    val fixture = ExecutionFixture()
+    val client = object : BusinessHttpClient {
+        @Suppress("UNCHECKED_CAST")
+        override suspend fun <P, B, R> unary(
+            route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
+        ): R = when (route.id) {
+            Global.getFrontendSettings.id -> CliFrontendSettings()
+            Global.getSettings.id -> testBackendSettings()
+            Global.listProviders.id, Global.getProviderCatalogs.id, Global.getMcpServers.id, Global.getEnvironments.id -> emptyList<Nothing>()
+            Global.listEnvironmentTerminals.id -> emptyList<Nothing>()
+            Global.listDirectories.id -> DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
+            Global.listSessionGroupHeads.id -> emptyList<Nothing>()
+            Global.listTaskSessions.id -> UnifiedTasksSnapshot(emptyList())
+            Global.listAcpClientConfigs.id -> listOf(profile)
+            Global.unarchiveSession.id -> Unit
+            Stateless.stateAt.id -> AgentStateSnapshot.AssistantFinal
+            Agent.getWorkspace.id -> AgentCwd("desktop", "/workspace")
+            Agent.getAcpConfigOptions.id -> emptyList<Nothing>()
+            Stateless.switchLlm.id -> {
+                val req = body as TurnControlRequests.SwitchLlm
+                fixture.switches += req
+                val command = TurnControl.ReconfigureExecution(req.commandId, req.targetEpoch, req.intent)
+                if (fixture.rejectImmediately) {
+                    fixture.controls.value = ControlsSnapshot(fixture.controls.value.version + 2, emptyList())
+                    fixture.turnErrors.tryEmit(TurnError(req.commandId, "switchLlm", "AgentBusy", "Busy"))
+                } else {
+                    fixture.controls.value = ControlsSnapshot(fixture.controls.value.version + 1, listOf(command))
                 }
-                Agent.getControlResult -> fixture.result((parameters as BusinessParameters.ControlResult).commandId)
-                Agent.reconfigureAgentExecution -> {
-                    fixture.targets += body as ReconfigureAgentExecutionRequest
-                    fixture.rejection
-                }
-                Agent.countCommitsIn -> {
-                    val req = body as BusinessRequests.HistoryCount
-                    allCommits.count { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
-                }
-                Agent.getFirstCommitsIn -> {
-                    val req = body as BusinessRequests.HistoryPage
-                    allCommits
-                        .filter { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
-                        .take(req.limit)
-                }
-                Agent.getLastCommitsIn -> {
-                    val req = body as BusinessRequests.HistoryPage
-                    allCommits
-                        .filter { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
-                        .takeLast(req.limit)
-                }
-                Agent.summarizeWorkIntervals -> emptyList<WorkIntervalSummary>()
-                Global.forkAgentHistory -> {
-                    val req = body as BusinessRequests.HistoryBoundary
-                    fixture.forkedAt += req.untilExclusive to req.expectedCacheNonce
-                    AgentId(99)
-                }
-                Agent.revertHistory -> {
-                    val req = body as BusinessRequests.HistoryBoundary
-                    fixture.revertedAt += req.untilExclusive to req.expectedCacheNonce
-                    Unit
-                }
-                Agent.renameSession -> {
-                    val req = body as BusinessRequests.RenameSession
-                    fixture.renamedTo += req.name
-                    Unit
-                }
-                Agent.compareAndSetSettings -> error("Manual rename must never use compareAndSetSettings")
-                else -> error("Unexpected call ${route.id}")
-            } as R
-
-            @Suppress("UNCHECKED_CAST")
-            override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> = flow {
-                when (route) {
-                    Agent.getRunningTurnFlow -> emit(false as R)
-                    Agent.getStateFlow -> emit(AgentStateSnapshot.AssistantMessage as R)
-                    Agent.getLatestIndexFlow -> emit(1 as R)
-                    Agent.getCacheNonceFlow -> emit(1L as R)
-                    Agent.observeControls -> emitAll(fixture.controls as Flow<R>)
-                    Agent.getAcpConfigOptionsFlow -> emit(emptyList<Nothing>() as R)
-                    Global.listEnvironmentTerminalsFlow -> emit(emptyList<Nothing>() as R)
-                    else -> {}
-                }
-                awaitCancellation()
+                TurnControlAccepted(req.commandId)
             }
+            Stateless.revertTo.id -> {
+                val req = body as TurnControlRequests.RevertTo
+                fixture.revertedAt += req.untilExclusive to req.targetEpoch.value
+                fixture.controls.value = ControlsSnapshot(fixture.controls.value.version + 2, emptyList())
+                fixture.head.value = TimelineHead(RevertClock(fixture.head.value.revertClock.value + 1), req.untilExclusive - 1)
+                TurnControlAccepted(req.commandId)
+            }
+            Agent.countCommitsIn.id -> {
+                val req = body as BusinessRequests.HistoryCount
+                allCommits.count { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
+            }
+            Agent.getFirstCommitsIn.id -> {
+                val req = body as BusinessRequests.HistoryPage
+                allCommits
+                    .filter { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
+                    .take(req.limit)
+            }
+            Agent.getLastCommitsIn.id -> {
+                val req = body as BusinessRequests.HistoryPage
+                allCommits
+                    .filter { it.index in req.fromInclusive..req.toInclusive && it.commit.commitType in req.types }
+                    .takeLast(req.limit)
+            }
+            Agent.summarizeWorkIntervals.id -> emptyList<WorkIntervalSummary>()
+            Global.forkAgentHistory.id -> {
+                val req = body as BusinessRequests.HistoryBoundary
+                fixture.forkedAt += req.untilExclusive to req.expectedCacheNonce
+                AgentId(99)
+            }
+            Agent.renameSession.id -> {
+                val req = body as BusinessRequests.RenameSession
+                fixture.renamedTo += req.name
+                Unit
+            }
+            Agent.compareAndSetSettings.id -> error("Manual rename must never use compareAndSetSettings")
+            else -> error("Unexpected call ${route.id}")
+        } as R
 
-            override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
-            override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
-                error("Unexpected output request")
+        @Suppress("UNCHECKED_CAST")
+        override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> = flow {
+            when (route) {
+                Stateless.headChanges -> emitAll(fixture.head as Flow<R>)
+                Stateless.turnState -> emitAll(fixture.turnState as Flow<R>)
+                Stateless.controlsSnapshot -> emitAll(fixture.controls as Flow<R>)
+                Stateless.turnErrors -> emitAll(fixture.turnErrors as Flow<R>)
+                Agent.getAcpConfigOptionsFlow -> emit(emptyList<Nothing>() as R)
+                Global.listEnvironmentTerminalsFlow -> emit(emptyList<Nothing>() as R)
+                else -> {}
+            }
+            awaitCancellation()
         }
 
-        withFrontendApplication(httpFrontendServices(client), workingDirectory = "/workspace") { app ->
-            val session = app.viewModel.openSession(agentId)
-            run(assertIs<RpcAgentViewModel>(session.rootAgent.value), fixture)
-        }
+        override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
+        override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
+            error("Unexpected output request")
+    }
+
+    withFrontendApplication(httpFrontendServices(client), workingDirectory = "/workspace") { app ->
+        val session = app.viewModel.openSession(agentId)
+        run(app, assertIs<RpcAgentViewModel>(session.rootAgent.value), fixture)
+    }
 }
