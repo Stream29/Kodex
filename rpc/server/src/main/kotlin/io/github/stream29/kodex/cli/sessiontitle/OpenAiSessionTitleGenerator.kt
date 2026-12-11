@@ -136,8 +136,8 @@ internal fun sanitizeGeneratedSessionTitle(value: String): String? {
         .joinToString(" ")
         .trimEnd('.', '?', '!')
         .trim()
+    if (normalized.isEmpty()) return null
     val length = normalized.unicodeScalarCount()
-    if (length < SessionTitleMinimumLength) return null
     if (length <= SessionTitleMaximumLength) return normalized
     return normalized
         .takeUnicodeScalars(SessionTitleMaximumLength - 1)
@@ -193,7 +193,6 @@ private sealed interface TitleStreamTerminal {
 }
 
 internal const val SessionTitleInputLimit: Int = 2_000
-internal const val SessionTitleMinimumLength: Int = 18
 internal const val SessionTitleMaximumLength: Int = 36
 private const val SessionTitlePrefix: String = "title"
 

@@ -102,6 +102,10 @@ val openAiSessionTitleGeneratorTest by testSuite {
         val schema = captured.text.format?.schema ?: error("Missing title schema")
         assertEquals("object", schema.getValue("type").jsonPrimitive.content)
         assertEquals(false, schema.getValue("additionalProperties").jsonPrimitive.content.toBoolean())
+        val titleSchema = schema.getValue("properties").jsonObject.getValue("title").jsonObject
+        assertEquals("string", titleSchema.getValue("type").jsonPrimitive.content)
+        assertFalse("minLength" in titleSchema)
+        assertFalse("maxLength" in titleSchema)
         assertEquals("session_title", captured.text.format?.name)
         assertTrue(captured.instructions.contains("Write the title in the user's locale."))
         OpenAiSessionTitleGenerator(client).generateTitle(
@@ -189,8 +193,11 @@ val openAiSessionTitleGeneratorTest by testSuite {
     test("normalizes title prefix punctuation and length") {
         assertEquals("Investigate flaky test", sanitizeGeneratedSessionTitle("  \"Investigate flaky test.\"  "))
         assertEquals("Locate foo_bar creation", sanitizeGeneratedSessionTitle("TITLE  Locate foo_bar creation?"))
-        assertEquals(null, sanitizeGeneratedSessionTitle("Fix bug"))
-        assertEquals(null, sanitizeGeneratedSessionTitle("Fix TypeScript\nschema"))
+        assertEquals("Fix bug", sanitizeGeneratedSessionTitle("Fix bug"))
+        assertEquals("Fix TypeScript", sanitizeGeneratedSessionTitle("Fix TypeScript\nschema"))
+        assertEquals("排查线上400错误原因", sanitizeGeneratedSessionTitle("排查线上400错误原因"))
+        assertEquals(null, sanitizeGeneratedSessionTitle("   "))
+        assertEquals(null, sanitizeGeneratedSessionTitle("Title: \"...\""))
         assertEquals(
             "Refactor authentication middleware…",
             sanitizeGeneratedSessionTitle("Refactor authentication middleware configuration safely"),

@@ -8,9 +8,6 @@ internal val SessionTitleOutputSchema: ObjectPropertyDefinition =
         additionalProperties = false
         property("title") {
             required = true
-            string {
-                minLength = SessionTitleMinimumLength
-                maxLength = SessionTitleMaximumLength
-            }
+            string {}
         }
     }
