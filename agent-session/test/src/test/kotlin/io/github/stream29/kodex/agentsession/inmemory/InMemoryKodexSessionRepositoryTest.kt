@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.agentsession.inmemory
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
+
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
@@ -381,8 +384,13 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertEquals(listOf(StableSubagentCompletedEvent(child.agentId)), notice.events)
             assertEquals(parentStorage.currentHead().revertClock, notice.targetEpoch)
             assertEquals(TurnState.NotActive, repository.turnStore.getTurnState(root))
-            assertFailsWith<IllegalStateException> { repository.enqueue(child.agentId, TurnControl.Resume("completed")) }
-            assertFailsWith<IllegalStateException> { repository.newRuntime(child.agentId) }
+            assertEquals(ControlAdmission.Accepted,
+                repository.enqueue(child.agentId, TurnControl.ClearPending("completed", notice.targetEpoch)))
+            assertEquals(child.agentId, repository.newRuntime(child.agentId).agentId)
+            assertTrue(repository.reopenChildIfCompleted(child.agentId))
+            assertFalse(repository.reopenChildIfCompleted(child.agentId))
+            assertTrue(repository.markChildCompleted(child.agentId).transitioned)
+            assertEquals(2, repository.turnStore.listControlsWithVersion(root).commands.map { it.commandId }.distinct().size)
             assertFalse(repository.getEntry(root).archived)
             assertFalse(repository.completeAgent(root).completed)
             assertTrue(repository.getEntry(root).archived)
@@ -422,6 +430,34 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertTrue(timeout.isCancelled)
             assertEquals(listOf(setOf(root, child)), deleted)
             assertEquals(AgentId(2), repository.createInitialized())
+        }
+
+        test("child completion removes its delayed timeout and cancels pending AskUsers") {
+            val store = InMemorySessionStore()
+            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies(), store)
+            val root = repository.createInitialized()
+            val child = repository.spawnSubagent(root, fixtureSettings("child"), userMessage()).agentId
+            val storage = assertNotNull(repository.storageOrNull(child))
+            val ask = storage.createAskUser(RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Ask", "Proceed?"))))
+            storage.append(UnstableSnapshot(listOf(PendingAwait(
+                callId = "parked-child",
+                arguments = AwaitEventArguments("Wait for input", 60),
+                timeoutAt = Clock.System.now() + 60.seconds,
+            ))))
+            val timeouts = store.agents.getValue(child).timeouts
+            val timeout = timeouts.values.single()
+            assertTrue(timeout.isActive)
+
+            val result = repository.markChildCompleted(child)
+            assertTrue(result.transitioned)
+            assertTrue(result.askUsersCancelled)
+            assertTrue(timeouts.isEmpty())
+            assertTrue(timeout.isCancelled)
+            val cancelled = storage.getAskUsersAt(Int.MAX_VALUE).single()
+            assertEquals(ask.askId, cancelled.askId)
+            assertFalse(cancelled.isPending)
+            assertEquals(AskUserCancellationReason.AgentCompleted, cancelled.cancelled?.reason)
+            assertFalse(repository.markChildCompleted(child).askUsersCancelled)
         }
 
         test("draining a wakeup retains neither an execution owner nor a lease") {

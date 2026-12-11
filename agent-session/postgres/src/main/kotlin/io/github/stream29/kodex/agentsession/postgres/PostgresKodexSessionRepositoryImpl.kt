@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
+import io.github.stream29.kodex.agentsession.contract.ChildCompletionResult
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
@@ -21,6 +22,7 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.idsIn
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.isRootManuallyRenamed
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgent
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.markChildCompleted
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.reopenChildIfCompleted
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.markRootManuallyRenamed
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -227,10 +229,13 @@ public class PostgresKodexSessionRepository internal constructor(
         removed
     }
 
-    /** Marks an existing child completed; returns its direct parent only if the marker changed. */
-    public suspend fun markChildCompleted(agentId: AgentId): AgentId? =
+    public override suspend fun markChildCompleted(agentId: AgentId): ChildCompletionResult =
         dbTransaction { markChildCompleted(agentId) }
-            .also { if (it != null) publishCatalogChange() }
+            .also { if (it.transitioned || it.askUsersCancelled) publishCatalogChange() }
+
+    public override suspend fun reopenChildIfCompleted(agentId: AgentId): Boolean =
+        dbTransaction { reopenChildIfCompleted(agentId) }
+            .also { if (it) publishCatalogChange() }
 
     public override suspend fun completeAgent(agentId: AgentId): StoredAgent {
         val record = checkNotNull(getAgentRecord(agentId)) { "Agent $agentId does not exist." }
@@ -363,7 +368,7 @@ public class PostgresKodexSessionRepository internal constructor(
     /** Opens an uncached TurnRunner facade without taking or renewing session residency. */
     public suspend fun newRuntime(agentId: AgentId): AgentRuntime? = lifecycleMutex.withLock {
         val record = dbTransaction { get(agentId) } ?: return@withLock null
-        if (record.completed || record.rootAgentId in deletingRoots) return@withLock null
+        if (record.rootAgentId in deletingRoots) return@withLock null
         runtimeFor(openStorage(record, ::requireOpen))
     }
 

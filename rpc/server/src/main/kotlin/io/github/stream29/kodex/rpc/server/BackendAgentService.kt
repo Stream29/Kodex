@@ -12,8 +12,10 @@ import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
@@ -23,7 +25,9 @@ import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -66,7 +70,7 @@ import kotlin.time.Clock
 public class BackendAgentService internal constructor(
     private val sessions: SessionApplicationService,
     private val turnStore: TurnStore,
-    controls: AgentControlSubmission,
+    private val controls: AgentControlSubmission,
     answerTransaction: AskUserAnswerTransaction,
     streaming: StreamingContentReader,
     private val invocations: AgentInvocationVerifier,
@@ -81,7 +85,7 @@ public class BackendAgentService internal constructor(
 ) : StatelessAgentBusiness {
     private val access = AgentAccess(sessions, checkAdmission)
     private val streams = RuntimeStreams(access, turnStore, streaming)
-    internal val turns = BackendTurnService(access, controls, invocations)
+    internal val turns = BackendTurnService(access, sessions, controls, invocations)
     internal val asks = BackendAskUserService(access, answerTransaction, turnStore, onNotification)
 
     override suspend fun getHead(agentId: AgentId): TimelineHead = access.storage(agentId).currentHead()
@@ -220,13 +224,40 @@ public class BackendAgentService internal constructor(
         val record = access.record(agentId)
         invocations.requireLive(agentId, request.expectedInvocationId)
         withContext(NonCancellable) {
-            sessions.completeAgent(agentId)
-            if (record.parentAgentId != null) {
+            if (record.parentAgentId == null) {
+                sessions.completeAgent(agentId)
+                return@withContext
+            }
+            val completion = sessions.markChildCompleted(agentId)
+            if (completion.askUsersCancelled) {
+                sessions.getAgentStorage(agentId)?.let { turnStore.publishDurableHead(agentId, it) }
+            }
+            if (turnStore.getTurnState(agentId) == TurnState.NotActive) {
                 try {
                     acp?.closeAgent(agentId)
                 } catch (failure: Exception) {
                     // Completion already committed. A retirement failure must not turn it into a rejection.
                     AgentEffectsLogger.warn(failure) { "Could not retire the ACP bridge for completed Agent $agentId." }
+                }
+                val storage = sessions.getAgentStorage(agentId) ?: return@withContext
+                val frontier = storage.currentMainTrackFrontier()
+                if (frontier.mainTrackIndex < 0) return@withContext
+                val pending = try {
+                    storage.getLastCommitsIn(
+                        0..frontier.mainTrackIndex, AgentCommitType.UnstableTypes, limit = 1,
+                        expectedRevertClock = frontier.revertClock,
+                    ).singleOrNull()?.commit as? UnstableSnapshot
+                } catch (_: RevertClockMismatchException) {
+                    // A concurrent revert superseded this cleanup boundary.
+                    return@withContext
+                }
+                if (!pending?.events.isNullOrEmpty()) {
+                    val admission = controls.submitControl(agentId, TurnControl.ClearPending(
+                        commandId = "complete-clear-pending:${agentId.value}:${frontier.revertClock.value}:${frontier.mainTrackIndex}",
+                        targetEpoch = frontier.revertClock,
+                        includeAwaits = true,
+                    ))
+                    check(admission == ControlAdmission.Accepted) { "Completion cleanup command ID collision." }
                 }
             }
         }
@@ -242,6 +273,9 @@ public class BackendAgentService internal constructor(
 
     public suspend fun awaitAskUserAnswer(agentId: AgentId, askId: AskId): RequestUserInputResponse =
         asks.awaitAnswer(agentId, askId)
+
+    public suspend fun cancelAskUser(agentId: AgentId, askId: AskId, reason: AskUserCancellationReason): AskUserEntry? =
+        asks.cancel(agentId, askId, reason)
 
     public suspend fun runWebSearch(agentId: AgentId, commands: SearchCommands): SearchResponse {
         val record = access.record(agentId)
@@ -273,7 +307,7 @@ public class BackendAgentService internal constructor(
     public suspend fun getAcpConfigOptions(agentId: AgentId): List<AcpConfigOption> = observeAcpConfigOptions(agentId).first()
 
     public suspend fun setAcpConfigOption(agentId: AgentId, id: String, value: String): List<AcpConfigOption> {
-        access.incomplete(agentId)
+        access.record(agentId)
         val key = access.storage(agentId).getSettingsAtOrNull(Int.MAX_VALUE)?.acpBridgeKey(agentId)
             ?: throw AgentOperationRejected(BusinessErrorCode.INVALID_SETTINGS, "Agent has no ACP binding.")
         val registry = acp ?: throw AgentOperationRejected(BusinessErrorCode.UNAVAILABLE, "ACP is not available.")

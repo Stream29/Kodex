@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
+import io.github.stream29.kodex.agentsession.contract.ChildCompletionResult
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
@@ -20,12 +21,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentCreationMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
@@ -68,6 +72,7 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -93,6 +98,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Instant
+import kotlin.uuid.Uuid
 
 val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
     test("all six Turn mutations preserve caller identity, deduplicate, and detect payload conflicts") { runTest {
@@ -191,9 +197,132 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             assertEquals(AgentCompletionReceipt(receipt.agentId), f.agent.completeAgent(receipt.agentId, BusinessRequests.CompleteAgent()))
             assertTrue(f.repository.records.getValue(receipt.agentId).completed)
             assertEquals(listOf(receipt.agentId), f.repository.completedChildren)
-            assertFailsWith<AgentCompleted> {
-                f.agent.resume(receipt.agentId, TurnControlRequests.AtEpoch("resume-finished", null))
+            val child = receipt.agentId
+            val epoch = f.agent.getHead(child).revertClock
+            assertEquals(TurnControlAccepted("submit-finished"),
+                f.agent.submit(child, TurnControlRequests.Submit("submit-finished", listOf(ContentItem.InputText("continue")), epoch)))
+            assertFalse(f.repository.records.getValue(child).completed)
+            f.agent.completeAgent(child, BusinessRequests.CompleteAgent())
+            assertEquals(TurnControlAccepted("resume-finished"),
+                f.agent.resume(child, TurnControlRequests.AtEpoch("resume-finished", epoch)))
+            assertFalse(f.repository.records.getValue(child).completed)
+            f.agent.completeAgent(child, BusinessRequests.CompleteAgent())
+            val notices = f.store.listControlsWithVersion(f.root).commands.map { assertIs<TurnControl.Steer>(it) }
+            assertEquals(3, notices.map { it.commandId }.distinct().size)
+            assertTrue(notices.all { it.events == listOf(StableSubagentCompletedEvent(child)) })
+        }
+    } }
+
+    test("completed children accept each maintenance control without reopening") { runTest {
+        withAgentServices { f ->
+            val child = f.repository.spawnSubagent(f.root, f.repository.initial, StableUserMessage(emptyList())).agentId
+            f.agent.completeAgent(child, BusinessRequests.CompleteAgent())
+            val epoch = f.agent.getHead(child).revertClock
+            val workspace = ExecutionConfigurationIntent.Patch.Workspace(AgentCwd("other-env", "/work"))
+            val operations = listOf<suspend () -> TurnControlAccepted>(
+                { f.agent.clearPending(child, TurnControlRequests.AtEpoch("clear", epoch)) },
+                { f.agent.compact(child, TurnControlRequests.AtEpoch("compact", epoch)) },
+                { f.agent.revertTo(child, TurnControlRequests.RevertTo("revert", epoch, 1)) },
+                { f.agent.switchLlm(child, TurnControlRequests.SwitchLlm("switch", epoch, workspace)) },
+            )
+            for (operation in operations) {
+                operation()
+                assertTrue(f.repository.records.getValue(child).completed)
             }
+            assertEquals(listOf("clear", "compact", "revert", "switch"),
+                f.store.listControlsWithVersion(child).commands.map { it.commandId })
+        }
+    } }
+
+    test("parked child completion publishes cancellation and queues only await-inclusive cleanup") { runTest {
+        withAgentServices { f ->
+            val child = f.repository.spawnSubagent(f.root, f.repository.initial, StableUserMessage(emptyList())).agentId
+            val storage = f.repository.storage(child)
+            val initial = storage.currentMainTrackFrontier()
+            storage.commitIfAt(initial.revertClock, initial.turnClock, initial.mainTrackIndex,
+                listOf(UnstableSnapshot(listOf(PendingAwait("parked", arguments = AwaitEventArguments("deadline", 1),
+                    timeoutAt = f.now)))))
+            val frontier = storage.currentMainTrackFrontier()
+            val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?")))
+            val ask = f.agent.createAskUser(child, BusinessRequests.CreateAsk(args))
+            val waiter = async { assertFailsWith<AskAnswerRejected> { f.agent.awaitAskUserAnswer(child, ask.askId) } }
+            runCurrent()
+            assertFalse(waiter.isCompleted)
+            f.beforePublish = { id, head ->
+                assertEquals(child, id)
+                assertEquals(AskUserCancellationReason.AgentCompleted,
+                    storage.getAskUsersAt(head.headIndex).single().cancelled?.reason)
+            }
+            repeat(2) { f.agent.completeAgent(child, BusinessRequests.CompleteAgent()) }
+            runCurrent()
+            assertTrue(waiter.isCompleted)
+            assertFalse(waiter.await().alreadyAnswered)
+            assertEquals(listOf(child to storage.currentHead()), f.publishedHeads)
+            assertEquals(TurnControl.ClearPending(
+                "complete-clear-pending:${child.value}:${frontier.revertClock.value}:${frontier.mainTrackIndex}",
+                frontier.revertClock, includeAwaits = true,
+            ), f.store.listControlsWithVersion(child).commands.single())
+            assertEquals(listOf(StableSubagentCompletedEvent(child)),
+                assertIs<TurnControl.Steer>(f.store.listControlsWithVersion(f.root).commands.single()).events)
+            assertTrue(f.acp.retired.isNotEmpty())
+        }
+    } }
+
+    test("active child self-completion keeps its lease and ACP bridge and notifies its parent once") { runTest {
+        val runner = AgentRunnerSettings.fresh(AgentProviderConfig.Acp("profile"))
+        withAgentServices(runner = runner) { f ->
+            val child = f.repository.spawnSubagent(f.root, f.repository.initial, StableUserMessage(emptyList())).agentId
+            val lease = TurnLeaseId("self-complete")
+            f.store.startTurn(child, lease)
+            val active = assertIs<TurnState.Active>(f.store.getTurnState(child))
+            val storage = f.repository.storage(child)
+            val frontier = storage.currentMainTrackFrontier()
+            val pending = PendingInvalidToolCall(
+                "active-tool", invocation = PendingInvalidToolInvocation.Function("tool", arguments = "{"), message = "Invalid JSON",
+            )
+            storage.commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
+                listOf(UnstableSnapshot(listOf(pending))))
+            repeat(2) { f.agent.completeAgent(child, BusinessRequests.CompleteAgent("live")) }
+            assertEquals(active, f.store.getTurnState(child))
+            assertTrue(f.store.listControlsWithVersion(child).commands.isEmpty())
+            assertTrue(f.acp.retired.isEmpty())
+            assertEquals(listOf(StableSubagentCompletedEvent(child)),
+                assertIs<TurnControl.Steer>(f.store.listControlsWithVersion(f.root).commands.single()).events)
+            assertEquals("new", f.agent.setAcpConfigOption(child, "mode", "new").single().currentValue)
+            assertTrue(f.repository.records.getValue(child).completed)
+            assertTrue(f.store.finishTurnIfIdle(child, lease))
+        }
+    } }
+
+    test("AskUser cancel wakes a waiter and rejects late answers without writing or steering") { runTest {
+        withAgentServices { f ->
+            val child = f.repository.spawnSubagent(f.root, f.repository.initial, StableUserMessage(emptyList())).agentId
+            f.agent.completeAgent(child, BusinessRequests.CompleteAgent())
+            val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?")))
+            val ask = f.agent.createAskUser(child, BusinessRequests.CreateAsk(args, AskUserDeliveryMode.SteerTurn))
+            assertTrue(ask.isPending)
+            assertTrue(f.repository.records.getValue(child).completed)
+            val waiter = async { assertFailsWith<AskAnswerRejected> { f.agent.awaitAskUserAnswer(child, ask.askId) } }
+            runCurrent()
+            assertFalse(waiter.isCompleted)
+            val reason = AskUserCancellationReason.WaiterDisconnected
+            val cancelled = f.agent.cancelAskUser(child, ask.askId, reason)
+            assertEquals(reason, cancelled?.cancelled?.reason)
+            runCurrent()
+            assertTrue(waiter.isCompleted)
+            assertFalse(waiter.await().alreadyAnswered)
+            assertFailsWith<AskAnswerRejected> { f.agent.awaitAskUserAnswer(child, ask.askId) }
+            val head = f.agent.getHead(child)
+            assertNull(f.agent.cancelAskUser(child, ask.askId, reason))
+            val response = RequestUserInputResponse(mapOf("q" to RequestUserInputAnswer(listOf("answer"))))
+            assertFalse(assertFailsWith<AskAnswerRejected> {
+                f.agent.submitAskUserAnswer(child, ask.askId, TurnControlRequests.SubmitAskUserAnswer("late", response))
+            }.alreadyAnswered)
+            assertEquals(head, f.agent.getHead(child))
+            assertEquals(listOf(cancelled), f.repository.storage(child).getAskUsersAt(head.headIndex))
+            assertEquals(listOf(child to head), f.publishedHeads)
+            assertEquals(0, f.continuations)
+            assertTrue(f.store.listControlsWithVersion(child).commands.isEmpty())
         }
     } }
 
@@ -427,7 +556,8 @@ private class AgentServicesFixture(
     runner: AgentRunnerSettings, mode: RequestUserInputMode, childMode: SubagentCreationMode,
 ) : AutoCloseable {
     val root = AgentId(1)
-    val repository = LifecycleFixture(root, KodexAgentSettings(
+    private val inMemoryStore = InMemoryTurnStore()
+    val repository = LifecycleFixture(root, inMemoryStore, KodexAgentSettings(
         AgentCwd("env", "/root"), name = "Root", runner = runner,
         threadId = "source-thread", requestUserInputMode = mode, subagentCreationMode = childMode,
     ))
@@ -435,7 +565,6 @@ private class AgentServicesFixture(
     val publishedHeads = mutableListOf<Pair<AgentId, TimelineHead>>()
     var beforePublish: suspend (AgentId, TimelineHead) -> Unit = { _, _ -> }
     var beforeSubscribe: suspend () -> Unit = {}
-    private val inMemoryStore = InMemoryTurnStore()
     val store: TurnStore = object : TurnStore by inMemoryStore {
         override suspend fun publishHead(agentId: AgentId, head: TimelineHead) {
             beforePublish(agentId, head)
@@ -461,7 +590,7 @@ private class AgentServicesFixture(
         }
     }
     private val bus = AgentEventBus(repository, store, transaction)
-    private val invocations = AgentInvocationVerifier { id, value -> id == root && value == "live" }
+    private val invocations = AgentInvocationVerifier { id, value -> value == "live" && id in repository.records }
     private val creation = AgentCreationResolver()
     val sessions = BackendSessionManagement(repository, invocations, creation, { emptyList() }, flowOf(0L), {})
     val agent = BackendAgentService(
@@ -474,7 +603,7 @@ private class AgentServicesFixture(
     )
 }
 
-private class LifecycleFixture(root: AgentId, val initial: KodexAgentSettings) : SessionApplicationService {
+private class LifecycleFixture(root: AgentId, private val store: TurnStore, val initial: KodexAgentSettings) : SessionApplicationService {
     private val storages = mutableMapOf(root to InMemoryKodexAgentStorage(initial, root))
     val records = mutableMapOf(root to StoredAgent(root, root, null, false))
     private val archived = mutableSetOf<AgentId>()
@@ -508,8 +637,30 @@ private class LifecycleFixture(root: AgentId, val initial: KodexAgentSettings) :
             archived += agentId
             return record
         }
-        if (!record.completed) completedChildren += agentId
-        return record.copy(completed = true).also { records[agentId] = it }
+        markChildCompleted(agentId)
+        return records.getValue(agentId)
+    }
+    override suspend fun markChildCompleted(agentId: AgentId): ChildCompletionResult {
+        val child = records[agentId]
+        val parentId = child?.parentAgentId ?: return ChildCompletionResult(false, false)
+        val transitioned = !child.completed
+        if (transitioned) {
+            completedChildren += agentId
+            records[agentId] = child.copy(completed = true)
+            if (!records.getValue(parentId).completed) {
+                store.enqueueControl(parentId, TurnControl.Steer(
+                    "agent:${agentId.value}:completed:${Uuid.random()}", storage(parentId).currentHead().revertClock,
+                    listOf(StableSubagentCompletedEvent(agentId)),
+                ))
+            }
+        }
+        val cancelled = storage(agentId).cancelPendingAskUsers(AskUserCancellationReason.AgentCompleted)
+        return ChildCompletionResult(transitioned, cancelled.isNotEmpty())
+    }
+    override suspend fun reopenChildIfCompleted(agentId: AgentId): Boolean {
+        val record = records[agentId]?.takeIf { it.parentAgentId != null && it.completed } ?: return false
+        records[agentId] = record.copy(completed = false)
+        return true
     }
     override suspend fun createAgentFork(sourceAgentId: AgentId, untilExclusive: Int?, expectedRevertClock: RevertClock?): AgentForkCopy? {
         val source = storages[sourceAgentId] ?: return null

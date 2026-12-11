@@ -9,10 +9,16 @@ import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
+import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -49,11 +55,13 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.streamingCursor
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem as Fs
+import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -292,7 +300,33 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         val subagents = global.listSubagents(rootId)
                         assertEquals(listOf(childId), subagents.children.map { it.agentId })
 
+                        val storage = assertIs<MutableKodexAgentStorage>(backend.sessionRepository.getAgentStorage(childId))
+                        val parkedAsk = backend.agent.createAskUser(
+                            childId,
+                            BusinessRequests.CreateAsk(RequestUserInputArgs(listOf(RequestUserInputQuestion("parked", "Question", "Proceed?")))),
+                        )
+                        val awaitedCancellation = async(start = CoroutineStart.UNDISPATCHED) {
+                            assertFailsWith<AskAnswerRejected> { backend.agent.awaitAskUserAnswer(childId, parkedAsk.askId) }
+                        }
+                        val frontier = storage.currentMainTrackFrontier()
+                        val parkedIndex = storage.commitIfAt(
+                            frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
+                            listOf(UnstableSnapshot(listOf(PendingAwait("parked", arguments = AwaitEventArguments("Wait for deadline", 60),
+                                timeoutAt = kotlin.time.Clock.System.now() + 60.seconds)))),
+                        )
                         stateless.completeAgent(childId, BusinessRequests.CompleteAgent())
+                        awaitedCancellation.await()
+                        assertEquals(AskUserCancellationReason.AgentCompleted,
+                            storage.getAskUsersAt(Int.MAX_VALUE).single().cancelled?.reason)
+                        val settled = stateless.observeHead(childId).first {
+                            it.headIndex > parkedIndex && storage.getUnstableAtOrNull(it.headIndex)?.isEmpty() == true
+                        }
+                        stateless.observeTurnState(childId).first { it == TurnState.NotActive }
+                        assertTrue(storage.getLastCommitsIn(
+                            (parkedIndex + 1)..storage.currentHead().headIndex,
+                            AgentCommitType.LlmRequestMetaTypes + AgentCommitType.AssistantMessageFinal, limit = 1,
+                            expectedRevertClock = settled.revertClock,
+                        ).isEmpty())
                         assertTrue(checkNotNull(backend.sessionRepository.getAgentRecord(childId)).completed)
 
                         // 3. Fork creates an independent root session.

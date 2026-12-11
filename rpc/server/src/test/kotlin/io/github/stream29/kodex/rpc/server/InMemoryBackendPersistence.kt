@@ -2,6 +2,12 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentsession.contract.ChildCompletionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import kotlin.uuid.Uuid
+
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
@@ -421,19 +427,47 @@ internal class StatelessTestSessionRepository(
 
     override suspend fun completeAgent(agentId: AgentId): StoredAgent {
         checkAdmission()
-        val (updated, changedCwd) = mutex.withLock {
+        val (record, changedCwd) = mutex.withLock {
             val record = records[agentId] ?: error("Agent $agentId not found.")
-            if (record.parentAgentId == null) {
-                val added = archived.add(agentId)
-                record to (cwds[agentId].takeIf { added })
-            } else {
-                val next = record.copy(completed = true)
-                records[agentId] = next
-                next to null
-            }
+            record to cwds[agentId].takeIf { record.parentAgentId == null && archived.add(agentId) }
         }
         changedCwd?.let { onGroupsChanged(setOf(it)) }
-        return updated
+        if (record.parentAgentId == null) return record
+        markChildCompleted(agentId)
+        return checkNotNull(getAgentRecord(agentId))
+    }
+
+    override suspend fun markChildCompleted(agentId: AgentId): ChildCompletionResult {
+        checkAdmission()
+        val (result, cwd) = mutex.withLock {
+            val child = records[agentId]
+            val parentId = child?.parentAgentId ?: return@withLock ChildCompletionResult(false, false) to null
+            val transitioned = !child.completed
+            records[agentId] = child.copy(completed = true)
+            val cancelled = storages.getValue(agentId).cancelPendingAskUsers(AskUserCancellationReason.AgentCompleted)
+            if (transitioned && !records.getValue(parentId).completed) {
+                val epoch = storages.getValue(parentId).currentHead().revertClock
+                turnStore.enqueueControl(parentId, TurnControl.Steer(
+                    "agent:${agentId.value}:completed:${Uuid.random()}", epoch,
+                    listOf(StableSubagentCompletedEvent(agentId)),
+                ))
+            }
+            ChildCompletionResult(transitioned, cancelled.isNotEmpty()) to
+                cwds[parentId].takeIf { transitioned || cancelled.isNotEmpty() }
+        }
+        cwd?.let { onGroupsChanged(setOf(it)) }
+        return result
+    }
+
+    override suspend fun reopenChildIfCompleted(agentId: AgentId): Boolean {
+        checkAdmission()
+        val cwd = mutex.withLock {
+            val record = records[agentId]?.takeIf { it.parentAgentId != null && it.completed } ?: return false
+            records[agentId] = record.copy(completed = false)
+            cwds.getValue(checkNotNull(record.parentAgentId))
+        }
+        onGroupsChanged(setOf(cwd))
+        return true
     }
 
     override suspend fun createAgentFork(

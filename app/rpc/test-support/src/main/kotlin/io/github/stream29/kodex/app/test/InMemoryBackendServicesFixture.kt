@@ -586,7 +586,6 @@ internal class TestInMemoryBackendPersistence(
     private suspend fun drainAgentControls(agentId: AgentId) {
         if (stopping) return
         val record = delegateSessions.getAgentRecord(agentId) ?: return
-        if (record.completed) return
         if (ownedTurnStore.listControlsWithVersion(agentId).commands.isEmpty()) return
         val storage = sessionRepository.getAgentStorage(agentId) as? MutableObservableKodexAgentStorage ?: return
         val beforeHead = storage.currentHead()

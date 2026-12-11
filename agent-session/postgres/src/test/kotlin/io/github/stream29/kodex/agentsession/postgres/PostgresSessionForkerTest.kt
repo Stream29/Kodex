@@ -210,7 +210,7 @@ val postgresSessionForkerTest by testSuite(compartment = { TestCompartment.RealT
             val copiedAsks = historicStorage.getCommitsIn(0..awaitIndex, AgentCommitType.AskUserTypes)
                 .map { (it.commit as AskUserSnapshot).entries }
             assertTrue(copiedAsks.isNotEmpty())
-            assertTrue(copiedAsks.flatten().none { it.askId == pending.askId || it.answer == null })
+            assertTrue(copiedAsks.flatten().none { it.askId == pending.askId || it.isPending })
             assertEquals(listOf(answered), historicStorage.getAskUsersAt(awaitIndex))
             assertEquals(listOf(answerEvent), historicStorage.getCommitsIn(answerEventIndex..answerEventIndex).map { it.commit })
             assertEquals(

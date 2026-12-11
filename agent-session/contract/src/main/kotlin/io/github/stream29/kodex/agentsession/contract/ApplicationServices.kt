@@ -24,6 +24,12 @@ public interface AgentReadService {
     public suspend fun getAgentStorage(agentId: AgentId): KodexAgentStorage?
 }
 
+/** Result of a committed child completion transaction. */
+public data class ChildCompletionResult(
+    public val transitioned: Boolean,
+    public val askUsersCancelled: Boolean,
+)
+
 /** Entity operations return durable results, not Turn queue admission. */
 public interface SessionApplicationService : AgentReadService {
     public suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry
@@ -40,6 +46,16 @@ public interface SessionApplicationService : AgentReadService {
 
     /** Completes a child (including its parent notification obligation) or archives a root. */
     public suspend fun completeAgent(agentId: AgentId): StoredAgent
+
+    /**
+     * Marks a child completed, atomically settles its pending AskUsers and timeout obligations,
+     * and notifies an incomplete direct parent only on transition. Missing Agents and roots are no-ops.
+     * Publish a changed AskUser head only after this returns.
+     */
+    public suspend fun markChildCompleted(agentId: AgentId): ChildCompletionResult
+
+    /** Clears the completion marker only on a completed child and reports whether it changed. */
+    public suspend fun reopenChildIfCompleted(agentId: AgentId): Boolean
 
     /**
      * Copies the exact source as an independent root. A null boundary uses the current head,

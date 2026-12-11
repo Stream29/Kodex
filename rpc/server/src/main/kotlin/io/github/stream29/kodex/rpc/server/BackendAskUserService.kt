@@ -5,10 +5,12 @@ import io.github.stream29.kodex.agentsession.contract.AskUserApplicationService
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -19,10 +21,12 @@ import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.withContext
 
 internal class BackendAskUserService(
     private val access: AgentAccess,
@@ -35,7 +39,7 @@ internal class BackendAskUserService(
         questions: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode,
     ): AskUserEntry = mapRevertMismatch {
-        val record = access.incomplete(agentId)
+        val record = access.record(agentId)
         val storage = access.mutableStorage(agentId)
         val head = storage.currentHead()
         val settings = storage.getLastCommitsIn(
@@ -61,9 +65,18 @@ internal class BackendAskUserService(
             throw AskAnswerRejected(alreadyAnswered = false)
         } catch (_: AskUserAlreadyAnswered) {
             throw AskAnswerRejected(alreadyAnswered = true)
+        } catch (cancelled: AskUserAlreadyCancelled) {
+            throw AskAnswerRejected(alreadyAnswered = false).apply { initCause(cancelled) }
         }
         turnStore.publishDurableHead(agentId, storage)
         return answered
+    }
+
+    suspend fun cancel(agentId: AgentId, askId: AskId, reason: AskUserCancellationReason): AskUserEntry? {
+        val storage = access.mutableStorage(agentId)
+        return withContext(NonCancellable) {
+            storage.cancelAskUser(askId, reason)?.also { turnStore.publishDurableHead(agentId, storage) }
+        }
     }
 
     suspend fun submitAnswer(agentId: AgentId, askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer): TurnControlAccepted {
@@ -82,6 +95,9 @@ internal class BackendAskUserService(
             .mapNotNull {
                 val entry = storage.getAskUsersAt(Int.MAX_VALUE).firstOrNull { it.askId == askId }
                     ?: throw AskAnswerRejected(alreadyAnswered = false)
+                if (entry.cancelled != null) {
+                    throw AskAnswerRejected(alreadyAnswered = false).apply { initCause(AskUserAlreadyCancelled(askId)) }
+                }
                 entry.answer?.response
             }
             .first()

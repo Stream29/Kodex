@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentsession.postgres
 
+import io.github.stream29.kodex.agentsession.contract.ChildCompletionResult
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -171,26 +172,31 @@ internal object PostgresAgentRecords {
         return if (deleted != 0) AgentId(locked[AgentsTable.rootAgentId]) else null
     }
 
-    fun JdbcTransaction.markChildCompleted(agentId: AgentId): AgentId? {
+    fun JdbcTransaction.markChildCompleted(agentId: AgentId): ChildCompletionResult {
         val locked = AgentsTable
             .select(AgentsTable.parentAgentId, AgentsTable.completed)
             .where { AgentsTable.agentId eq agentId.value }
             .forUpdate()
-            .singleOrNull() ?: return null
-        val parentId = locked[AgentsTable.parentAgentId] ?: return null
-        if (locked[AgentsTable.completed]) return null
-        val updated = AgentsTable.update({
+            .singleOrNull() ?: return ChildCompletionResult(false, false)
+        val parentId = locked[AgentsTable.parentAgentId] ?: return ChildCompletionResult(false, false)
+        val transitioned = !locked[AgentsTable.completed] && updateChildCompletion(agentId, completed = true)
+        if (transitioned) enqueueChildCompletion(AgentId(parentId), agentId)
+        deleteChildAwaitTimeouts(agentId)
+        val cancelled = cancelChildAskUsers(agentId)
+        return ChildCompletionResult(transitioned, cancelled)
+    }
+
+    fun JdbcTransaction.reopenChildIfCompleted(agentId: AgentId): Boolean =
+        updateChildCompletion(agentId, completed = false)
+
+    private fun JdbcTransaction.updateChildCompletion(agentId: AgentId, completed: Boolean): Boolean =
+        AgentsTable.update({
             (AgentsTable.agentId eq agentId.value) and
                 AgentsTable.parentAgentId.isNotNull() and
-                (AgentsTable.completed eq false)
+                (AgentsTable.completed eq !completed)
         }) {
-            it[completed] = true
-        }
-        if (updated == 0) return null
-        val parent = AgentId(parentId)
-        enqueueChildCompletion(parent, agentId)
-        return parent
-    }
+            it[AgentsTable.completed] = completed
+        } != 0
 }
 
 private fun ResultRow.toStoredAgent(): StoredAgent = StoredAgent(

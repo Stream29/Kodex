@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
 import io.github.stream29.kodex.agentsession.contract.AskUserApplicationService
+import io.github.stream29.kodex.agentsession.contract.ChildCompletionResult
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
@@ -24,6 +25,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -82,6 +84,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.time.Duration
 import kotlin.time.Instant
+import kotlin.uuid.Uuid
 
 private val FixtureCwd = AgentCwd(TestDaemonId, ".")
 private val FixtureProvider = AgentProviderConfig.Responses("test-provider", OpenAiModelId("test-model"))
@@ -153,7 +156,7 @@ public class InMemoryKodexSessionRepository internal constructor(
     private suspend fun isRunning(id: AgentId) = turnStore.getTurnState(id) is TurnState.Active
 
     public override suspend fun enqueue(agentId: AgentId, control: TurnControl): ControlAdmission = locked {
-        check(store.agents[agentId]?.identity?.completed == false) { "Agent $agentId is missing or complete." }
+        check(agentId in store.agents) { "Missing Agent $agentId." }
         turnStore.enqueueControl(agentId, control)
     }
 
@@ -171,7 +174,6 @@ public class InMemoryKodexSessionRepository internal constructor(
     public suspend fun newRuntime(agentId: AgentId): AgentRuntime {
         val storage = locked {
             val node = checkNotNull(store.agents[agentId]) { "Missing Agent $agentId." }
-            check(!node.identity.completed) { "Agent $agentId is complete." }
             node.handle()
         }
         return buildMasterAgentRuntime(
@@ -243,29 +245,52 @@ public class InMemoryKodexSessionRepository internal constructor(
     }
 
     public override suspend fun completeAgent(agentId: AgentId): StoredAgent {
-        val (identity, group) = locked {
-            val node = checkNotNull(store.agents[agentId]) { "Missing Agent $agentId." }
-            val parentId = node.identity.parentAgentId
-            val cwd = when {
-                parentId == null && !node.archived -> {
-                    node.archived = true
-                    node.storage.getWorkspace()
-                }
-                parentId != null && !node.identity.completed -> {
-                    val parent = checkNotNull(store.agents[parentId])
-                    val epoch = parent.storage.currentHead().revertClock
-                    val eventKey = "agent:${agentId.value}:completed"
-                    node.identity = node.identity.copy(completed = true)
-                    turnStore.enqueueControl(parentId, TurnControl.Steer(eventKey, epoch,
-                        listOf(StableSubagentCompletedEvent(agentId))))
-                    parent.storage.getWorkspace()
-                }
-                else -> null
+        val record = checkNotNull(getAgentRecord(agentId)) { "Missing Agent $agentId." }
+        if (record.parentAgentId == null) {
+            getEntry(agentId).archive()
+            return record
+        }
+        if (markChildCompleted(agentId).askUsersCancelled) {
+            val storage = checkNotNull(getAgentStorage(agentId))
+            turnStore.publishHead(agentId, storage.currentHead())
+        }
+        return checkNotNull(getAgentRecord(agentId))
+    }
+
+    public override suspend fun markChildCompleted(agentId: AgentId): ChildCompletionResult {
+        val (result, group) = locked {
+            val node = store.agents[agentId]
+            val parentId = node?.identity?.parentAgentId
+                ?: return@locked ChildCompletionResult(false, false) to null
+            val parent = store.agents.getValue(parentId)
+            val transitioned = !node.identity.completed
+            val cancelled = node.pendingMutex.withLock {
+                node.identity = node.identity.copy(completed = true)
+                node.cancelTimeouts()
+                node.storage.cancelPendingAskUsers(AskUserCancellationReason.AgentCompleted).isNotEmpty()
             }
-            node.identity to cwd
+            if (transitioned && !parent.identity.completed) {
+                val epoch = parent.storage.currentHead().revertClock
+                val eventKey = "agent:${agentId.value}:completed:${Uuid.random()}"
+                turnStore.enqueueControl(parentId, TurnControl.Steer(eventKey, epoch,
+                    listOf(StableSubagentCompletedEvent(agentId))))
+            }
+            ChildCompletionResult(transitioned, cancelled) to
+                if (transitioned || cancelled) parent.storage.getWorkspace() else null
         }
         group?.let { onSessionGroupsChanged(setOf(it)) }
-        return identity
+        return result
+    }
+
+    public override suspend fun reopenChildIfCompleted(agentId: AgentId): Boolean {
+        val group = locked {
+            val node = store.agents[agentId]
+                ?.takeIf { it.identity.parentAgentId != null && it.identity.completed } ?: return@locked null
+            node.identity = node.identity.copy(completed = false)
+            store.agents.getValue(checkNotNull(node.identity.parentAgentId)).storage.getWorkspace()
+        } ?: return false
+        onSessionGroupsChanged(setOf(group))
+        return true
     }
 
     public override suspend fun createAgentFork(
@@ -421,7 +446,7 @@ public class InMemoryKodexSessionRepository internal constructor(
             val node = root(id)
             val entry = node.toEntry()
             val latest = node.storage.latestIndex()
-            val ask = latest >= 0 && node.storage.getAskUsersAt(latest).any { it.answer == null }
+            val ask = latest >= 0 && node.storage.getAskUsersAt(latest).any { it.isPending }
             val waiting = latest >= 0 && node.storage.getUnstableAtOrNull(latest).orEmpty().any { it is PendingAwaitRecord }
             val acp = entry.providerConfig as? AgentProviderConfig.Acp
             UnifiedSessionEntry(
