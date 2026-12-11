@@ -1,0 +1,353 @@
+package io.github.stream29.kodex.integrationtest
+
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.nio.file.Files
+import java.nio.file.Path
+import java.time.Duration
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+import kotlin.io.path.absolute
+import kotlin.io.path.exists
+import kotlin.io.path.readText
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+
+internal data class T21bCliResult(val exitCode: Int, val stdout: String, val stderr: String) {
+    fun ok(): String {
+        assertEquals(0, exitCode, "$stdout\n$stderr")
+        return stdout
+    }
+}
+
+/** A real server with UUID-owned Docker resources, with no access to caller credentials. */
+internal class T21bBackendFixture : AutoCloseable {
+    private val root = generateSequence(Path.of("").absolute()) { it.parent }
+        .first { it.resolve("settings.gradle.kts").exists() }
+    private val jar = artifact("KODEX_T21B_BACKEND_JAR", "app/cloud-backend/build/libs", "-dev.jar")
+    val cliBin = artifact("KODEX_T21B_CLI", "app/cli/build/bin/macosArm64/releaseExecutable", ".kexe")
+    private val id = "kodex-t21b-${UUID.randomUUID()}"
+    val pgContainer = "$id-pg"
+    val redisContainer = "$id-redis"
+    val turnKeyPrefix = "kodex:v7:turn"
+    private val adminPassword = UUID.randomUUID().toString()
+    private val ownerPassword = UUID.randomUUID().toString()
+    private val readerPassword = UUID.randomUUID().toString()
+    private val redisPassword = UUID.randomUUID().toString()
+    private val java = Path.of(System.getProperty("java.home"), "bin", "java").toString()
+    private val port = ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { it.localPort }
+    val baseUrl = "http://127.0.0.1:$port"
+    val scratch: Path = Files.createTempDirectory("kodex-t21b-")
+    private val log = scratch.resolve("supervisor.log")
+    private val backendLog = scratch.resolve("backend.log")
+    val client: HttpClient = HttpClient.newBuilder()
+        .connectTimeout(Duration.ofSeconds(2)).version(HttpClient.Version.HTTP_1_1).build()
+    private val backendEnv = mapOf(
+        "HOME" to scratch.toString(),
+        "KODEX_PG_PASSWORD" to ownerPassword,
+        "KODEX_PG_RO_PASSWORD" to readerPassword,
+        "KODEX_REDIS_PASSWORD" to redisPassword,
+    )
+    private val supervisor = try {
+        ProcessBuilder(listOf("bash", "-c", T21bSupervisor, "t21b-supervisor") + backendCommand(
+            "serve", "--host", "127.0.0.1", "--port", "$port", "--insecure-http",
+            "--redis-uri", "redis://127.0.0.1:56822/0", "--turn-key-prefix", turnKeyPrefix,
+            "--command-admission-namespace", id,
+        )).directory(scratch.toFile()).redirectErrorStream(true).redirectOutput(log.toFile()).apply {
+            environment().putAll(backendEnv + mapOf(
+                "T21B_PG" to pgContainer, "T21B_REDIS" to redisContainer, "T21B_ADMIN_PASSWORD" to adminPassword,
+            ))
+        }.start()
+    } catch (failure: Throwable) {
+        scratch.toFile().deleteRecursively()
+        client.close()
+        throw failure
+    }
+    val deviceToken: String
+
+    init {
+        try {
+            await("PG 17 and Redis 7") { scratch.resolve("services-ready").exists() }
+            assertEquals(17, sqlResult("SHOW server_version_num", "fixture_admin").ok().toInt() / 10000)
+            assertTrue(redis("INFO", "server").lineSequence().any { it.startsWith("redis_version:7.") })
+            sqlResult(
+                """
+                CREATE ROLE kodex_app LOGIN PASSWORD '$ownerPassword';
+                CREATE ROLE kodex_sql_ro LOGIN PASSWORD '$readerPassword';
+                ALTER ROLE kodex_sql_ro SET default_transaction_read_only = on;
+                CREATE SCHEMA kodex AUTHORIZATION kodex_app;
+                """.trimIndent(), "fixture_admin",
+            ).ok()
+            signal("start")
+            ready()
+            assertEquals("7", sql("SELECT version FROM kodex.schema_version"))
+            deviceToken = issueToken("frontend")
+        } catch (failure: Throwable) {
+            runCatching { close() }.exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
+        }
+    }
+
+    fun issueToken(role: String, environment: String? = null): String {
+        val args = listOf("token", "create", "--role", role, "--label", "T21b fixture") +
+            if (environment == null) emptyList() else listOf("--environment-id", environment)
+        val output = command(backendCommand(*args.toTypedArray()), env = backendEnv).ok()
+        val json = requireNotNull(Regex("(?ms)^\\{.*?^\\}").find(output)) { "No token receipt" }.value
+        return Json.parseToJsonElement(json).jsonObject.getValue("token").jsonPrimitive.content
+    }
+
+    fun initAdmin(password: String) {
+        command(backendCommand("user", "init", "--username", "admin", "--password-stdin"), "$password\n", backendEnv).ok()
+    }
+
+    fun requestBuilder(path: String, token: String? = deviceToken, cookie: String? = null): HttpRequest.Builder {
+        require(path.startsWith("/") && !path.startsWith("//"))
+        return HttpRequest.newBuilder(URI.create(baseUrl + path)).timeout(Duration.ofSeconds(150))
+            .header("X-Kodex-Protocol", "0.15.0").apply {
+                if (token != null) header("Authorization", "Bearer $token")
+                if (cookie != null) header("Cookie", cookie)
+            }
+    }
+
+    fun request(
+        method: String,
+        path: String,
+        body: String? = null,
+        token: String? = deviceToken,
+        cookie: String? = null,
+        headers: Map<String, String> = emptyMap(),
+    ): HttpResponse<String> = client.send(requestBuilder(path, token, cookie).apply {
+        for ((name, value) in headers) header(name, value)
+        method(method, if (body == null) HttpRequest.BodyPublishers.noBody() else {
+            header("Content-Type", "application/json")
+            HttpRequest.BodyPublishers.ofString(body)
+        })
+    }.build(), HttpResponse.BodyHandlers.ofString())
+
+    fun restart() {
+        stopBackend()
+        startBackend()
+    }
+
+    fun stopBackend() {
+        Files.deleteIfExists(scratch.resolve("backend-stopped"))
+        signal("kill")
+        await("backend SIGKILL and reap") { scratch.resolve("backend-stopped").exists() }
+    }
+
+    fun startBackend() {
+        signal("start")
+        ready()
+    }
+
+    /** Feed psql only via this fixture's UUID-owned container, never a configured host. */
+    fun sql(statement: String): String = sqlResult(statement).ok()
+
+    fun sqlResult(statement: String, role: String = "kodex_app"): T21bCliResult {
+        val password = when (role) {
+            "kodex_app" -> ownerPassword
+            "kodex_sql_ro" -> readerPassword
+            "fixture_admin" -> adminPassword
+            else -> error("Not a fixture database role: $role")
+        }
+        return command(listOf(
+            "docker", "exec", "-i", "-e", "PGPASSWORD=$password", pgContainer, "psql", "-XqAt",
+            "-h", "127.0.0.1", "-U", role, "-d", "t21b", "-v", "ON_ERROR_STOP=1", "-v", "VERBOSITY=verbose",
+        ), "SET search_path TO kodex, pg_temp;\n$statement\n")
+    }
+
+    fun redis(vararg args: String): String = command(listOf(
+        "docker", "exec", "-e", "REDISCLI_AUTH=$redisPassword", redisContainer, "redis-cli", "-e", "--raw", *args,
+    )).ok()
+
+    fun cli(
+        vararg args: String,
+        stdin: String? = null,
+        token: String = deviceToken,
+        env: Map<String, String> = emptyMap(),
+        timeoutSeconds: Long = 150,
+    ): T21bCliResult = command(listOf(cliBin.toString(), *args), stdin, mapOf(
+        "HOME" to scratch.toString(),
+        "KODEX_HOME" to scratch.toString(),
+        "PATH" to "${cliBin.parent}:/usr/bin:/bin",
+        "KODEX_BACKEND_URL" to "$baseUrl/api", "KODEX_BACKEND_TOKEN" to token,
+    ) + env, timeoutSeconds)
+
+    fun startCli(vararg args: String, token: String = deviceToken, pathPrefix: Path? = null): Process {
+        val output = Files.createTempFile(scratch, "cli-service-", ".log")
+        return ProcessBuilder(cliBin.toString(), *args).directory(scratch.toFile())
+            .redirectErrorStream(true).redirectOutput(output.toFile()).apply {
+                environment().clear()
+                environment().putAll(mapOf(
+                    "HOME" to scratch.toString(),
+                    "KODEX_HOME" to scratch.toString(),
+                    "PATH" to (pathPrefix?.let { "$it:" } ?: "") + "${cliBin.parent}:/usr/bin:/bin",
+                    "KODEX_BACKEND_URL" to baseUrl,
+                    "KODEX_BACKEND_TOKEN" to token,
+                ))
+            }.start().also { it.outputStream.close() }
+    }
+
+    private fun backendCommand(vararg args: String) = listOf(
+        java, "-Xmx384m", "-XX:ActiveProcessorCount=4", "-jar", jar.toString(), *args,
+        "--pg-host", "127.0.0.1", "--pg-port", "55822", "--pg-database", "t21b", "--pg-schema", "kodex",
+        "--pg-user", "kodex_app", "--pg-ro-user", "kodex_sql_ro",
+    )
+
+    private fun ready() = await("backend /readyz") {
+        try {
+            client.send(requestBuilder("/readyz", null).timeout(Duration.ofSeconds(2)).GET().build(),
+                HttpResponse.BodyHandlers.discarding()).statusCode() == 200
+        } catch (_: IOException) {
+            false
+        }
+    }
+
+    private fun await(stage: String, probe: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(35)
+        do {
+            check(supervisor.isAlive) { "Supervisor exited waiting for $stage\n${diagnostics()}" }
+            if (probe()) return
+            Thread.sleep(100)
+        } while (System.nanoTime() < deadline)
+        error("Timed out waiting for $stage\n${diagnostics()}")
+    }
+
+    private fun signal(action: String) {
+        supervisor.outputStream.write("$action\n".toByteArray())
+        supervisor.outputStream.flush()
+    }
+
+    private fun diagnostics() = listOf(log, backendLog).filter { it.exists() }
+        .joinToString("\n") { "${it.fileName}:\n${it.readText().takeLast(10000)}" }
+
+    override fun close() {
+        try {
+            supervisor.outputStream.close()
+            if (!supervisor.waitFor(45, TimeUnit.SECONDS)) {
+                supervisor.destroy()
+                check(supervisor.waitFor(45, TimeUnit.SECONDS)) { "EXIT cleanup timed out for $id" }
+            }
+            assertEquals(0, supervisor.exitValue(), diagnostics())
+            assertTrue(log.readText().contains("cleanup complete"), diagnostics())
+            println("T21b cleanup: $pgContainer and $redisContainer removed; backend reaped")
+        } finally {
+            client.shutdownNow()
+            scratch.toFile().deleteRecursively()
+        }
+    }
+
+    private fun command(
+        args: List<String>, input: String? = null, env: Map<String, String>? = null, timeoutSeconds: Long = 35,
+    ): T21bCliResult {
+        val stdout = Files.createTempFile(scratch, "command-", ".out")
+        val stderr = Files.createTempFile(scratch, "command-", ".err")
+        try {
+            val process = ProcessBuilder(args).directory(scratch.toFile())
+                .redirectOutput(stdout.toFile()).redirectError(stderr.toFile()).apply {
+                    if (env != null) {
+                        environment().clear()
+                        environment().putAll(env)
+                    }
+                }.start()
+            try {
+                process.outputStream.bufferedWriter().use { if (input != null) it.write(input) }
+                check(process.waitFor(timeoutSeconds, TimeUnit.SECONDS)) {
+                    "${Path.of(args.first()).fileName} timed out\n${stdout.readText()}\n${stderr.readText()}\n${diagnostics()}"
+                }
+                return T21bCliResult(process.exitValue(), stdout.readText().trimEnd(), stderr.readText().trimEnd())
+            } finally {
+                if (process.isAlive) {
+                    process.destroyForcibly()
+                    check(process.waitFor(5, TimeUnit.SECONDS)) { "Fixture command could not be reaped" }
+                }
+            }
+        } finally {
+            Files.deleteIfExists(stdout)
+            Files.deleteIfExists(stderr)
+        }
+    }
+
+    private fun artifact(variable: String, relativeDir: String, suffix: String): Path {
+        val configured = System.getenv(variable)?.let { Path.of(it).absolute() }
+        if (configured != null) return configured.also { require(Files.isRegularFile(it)) { "$variable: $it" } }
+        val dir = root.resolve(relativeDir)
+        val found = if (!dir.exists()) emptyList() else Files.list(dir).use { paths ->
+            paths.filter { Files.isRegularFile(it) && it.fileName.toString().endsWith(suffix) }.toList()
+        }
+        require(found.size == 1) { "Build the artifact or set $variable; candidates in $dir: $found" }
+        return found.single()
+    }
+}
+
+private val T21bSupervisor = """
+    set -euo pipefail
+    backend=
+    stop() {
+        if [ -n "${'$'}backend" ]; then
+            kill "-${'$'}1" "${'$'}backend" 2>/dev/null || true
+            for attempt in {1..60}; do
+                kill -0 "${'$'}backend" 2>/dev/null || break
+                sleep 0.25
+            done
+            kill -KILL "${'$'}backend" 2>/dev/null || true
+            wait "${'$'}backend" || true
+            backend=
+        fi
+    }
+    cleanup() {
+        status=${'$'}?
+        trap - EXIT
+        trap '' HUP INT TERM
+        stop TERM
+        for container in "${'$'}T21B_REDIS" "${'$'}T21B_PG"; do
+            if docker container inspect "${'$'}container" >/dev/null 2>&1; then
+                docker rm -fv "${'$'}container" || status=1
+            fi
+        done
+        remaining=${'$'}(docker ps -a --format '{{.Names}}') || status=1
+        if printf '%s\n' "${'$'}remaining" | grep -Fx -e "${'$'}T21B_REDIS" -e "${'$'}T21B_PG"; then status=1; fi
+        if [ "${'$'}status" -eq 0 ]; then echo 'cleanup complete'; fi
+        exit "${'$'}status"
+    }
+    trap cleanup EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    docker run -d --pull=never --name "${'$'}T21B_PG" -p 127.0.0.1:55822:5432 \
+        -e POSTGRES_DB=t21b -e POSTGRES_USER=fixture_admin -e POSTGRES_PASSWORD="${'$'}T21B_ADMIN_PASSWORD" postgres:17-alpine
+    docker run -d --pull=never --name "${'$'}T21B_REDIS" -p 127.0.0.1:56822:6379 redis:7-alpine \
+        redis-server --appendonly yes --maxmemory-policy noeviction --requirepass "${'$'}KODEX_REDIS_PASSWORD"
+    for attempt in {1..80}; do
+        if docker exec -e PGPASSWORD="${'$'}T21B_ADMIN_PASSWORD" "${'$'}T21B_PG" \
+               psql -XqAt -h 127.0.0.1 -U fixture_admin -d t21b -c 'SELECT 1' >/dev/null 2>&1 &&
+           docker exec -e REDISCLI_AUTH="${'$'}KODEX_REDIS_PASSWORD" "${'$'}T21B_REDIS" \
+               redis-cli -e PING >/dev/null 2>&1; then
+            touch services-ready
+            break
+        fi
+        sleep 0.25
+    done
+    test -f services-ready
+    while read -r action; do
+        case "${'$'}action" in
+            start)
+                test -z "${'$'}backend"
+                env -i HOME="${'$'}PWD" KODEX_PG_PASSWORD="${'$'}KODEX_PG_PASSWORD" \
+                    KODEX_PG_RO_PASSWORD="${'$'}KODEX_PG_RO_PASSWORD" KODEX_REDIS_PASSWORD="${'$'}KODEX_REDIS_PASSWORD" \
+                    "${'$'}@" </dev/null >>backend.log 2>&1 &
+                backend=${'$'}!
+                ;;
+            kill) stop KILL; touch backend-stopped ;;
+            *) exit 2 ;;
+        esac
+    done
+""".trimIndent()
