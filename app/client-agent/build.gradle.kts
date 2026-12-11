@@ -43,9 +43,6 @@ kotlin {
         jvmMain.dependencies {
             implementation(libs.ktor.client.cio)
         }
-        named("macosMain").dependencies {
-            implementation(libs.ktor.client.cio)
-        }
         commonTest.dependencies {
             implementation(libs.kotlinx.coroutines.test)
             implementation(libs.ktor.client.mock)

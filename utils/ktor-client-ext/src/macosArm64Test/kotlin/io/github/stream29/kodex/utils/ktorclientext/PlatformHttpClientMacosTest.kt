@@ -6,6 +6,7 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.ktor.client.plugins.HttpTimeoutCapability
 import io.ktor.client.plugins.sse.SSECapability
+import io.ktor.client.plugins.websocket.WebSocketCapability
 import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.utils.io.readLine
@@ -65,8 +66,10 @@ val platformHttpClientMacosTest by testSuite(compartment = { TestCompartment.Rea
     test("macosArm64 createPlatformHttpClient supports >6 concurrent HTTP/1.1 streaming connections without stalling") {
         val client = createPlatformHttpClient()
         try {
+            assertEquals("DarwinClientEngine", client.engine::class.simpleName)
             assertTrue(HttpTimeoutCapability in client.engine.supportedCapabilities)
             assertTrue(SSECapability in client.engine.supportedCapabilities)
+            assertTrue(WebSocketCapability in client.engine.supportedCapabilities)
 
             withContext(Dispatchers.IO) {
                 coroutineScope {

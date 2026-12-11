@@ -128,7 +128,7 @@ internal suspend fun preflightCloudBackendSession(
 ) {
     val endpoint = parseNormalizedBackendEndpoint(normalizeCloudBackendUrl(backendUrl))
     val validatedToken = validateBackendTokenValue(token)
-    val http = HttpClient {
+    val http = createPlatformHttpClient {
         followRedirects = false
         install(HttpTimeout) {
             connectTimeoutMillis = 10_000

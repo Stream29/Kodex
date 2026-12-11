@@ -2,8 +2,8 @@
 
 package io.github.stream29.kodex.clientagent
 
-import io.ktor.client.engine.cio.CIO
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.allocArray
@@ -63,10 +63,7 @@ internal actual fun isDaemonShutdownSignalRequested(): Boolean = macosShutdownRe
 
 internal actual fun createPlatformClientAgentHttpClient(
     block: io.ktor.client.HttpClientConfig<*>.() -> Unit,
-// Darwin's WebSocket upgrade errors don't expose the HTTP status (e.g. 426).
-): io.ktor.client.HttpClient = io.ktor.client.HttpClient(CIO) {
-    block()
-}
+): io.ktor.client.HttpClient = createPlatformHttpClient(block)
 
 internal actual fun acpExecutableAccessError(path: String): String? {
     if (access(path, X_OK) == 0) return null

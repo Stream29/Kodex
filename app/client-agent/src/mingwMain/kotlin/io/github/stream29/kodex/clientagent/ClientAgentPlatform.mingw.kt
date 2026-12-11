@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import kotlinx.cinterop.allocArray
 import kotlinx.cinterop.memScoped
@@ -76,8 +77,6 @@ internal actual fun isDaemonShutdownSignalRequested(): Boolean = mingwShutdownRe
 
 internal actual fun createPlatformClientAgentHttpClient(
     block: io.ktor.client.HttpClientConfig<*>.() -> Unit,
-): io.ktor.client.HttpClient = io.ktor.client.HttpClient {
-    block()
-}
+): io.ktor.client.HttpClient = createPlatformHttpClient(block)
 
 internal actual fun acpExecutableAccessError(path: String): String? = null
