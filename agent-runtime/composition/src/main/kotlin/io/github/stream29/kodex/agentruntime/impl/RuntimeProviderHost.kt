@@ -2,7 +2,7 @@ package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
-import io.github.stream29.kodex.agentstate.impl.AskUserWaiterCleanup
+import io.github.stream29.kodex.agentstate.contract.AskUserWaiterCleanup
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
