@@ -1,9 +1,8 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+
 package io.github.stream29.kodex.agentsession.inmemory
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentruntime.contract.AwaitTarget
-import io.github.stream29.kodex.agentruntime.contract.EventSelection
-import io.github.stream29.kodex.agentruntime.contract.EventSelectionRequest
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
@@ -72,6 +71,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.job
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -92,55 +92,50 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
     } closeWith {
         cancelAndJoin()
     } asContextForEach {
-        test("an armed timeout survives a host restart and wakes only its original Agent") {
-            val store = InMemorySessionStore()
-            val firstHost = supervisorChildScope()
-            var now = Clock.System.now()
-            val deadline = now + 1.seconds
-            val client = mockOpenAiClient {
-                createResponse { _ -> flowOf(ResponsesStreamEvent.Completed(Response(id = "after_wait", endTurn = true))) }
+        test("a timeout enqueued by one host wakes only its original Agent on another host") {
+            runTest {
+                val store = InMemorySessionStore()
+                val firstHost = backgroundScope.supervisorChildScope()
+                var now = Instant.fromEpochSeconds(1_700_000_000)
+                val deadline = now + 1.seconds
+                val client = mockOpenAiClient {
+                    createResponse { _ -> flowOf(ResponsesStreamEvent.Completed(Response(id = "after_wait", endTurn = true))) }
+                }
+                testKodexAgentDependencies(client, clock = object : Clock {
+                    override fun now(): Instant = now
+                }).use { dependencies ->
+                    val first = firstHost.InMemoryKodexSessionRepository(dependencies, store)
+                    val id = first.createInitialized()
+                    val storage = assertNotNull(first.storageOrNull(id))
+                    val wait = PendingAwait("deadline", arguments = AwaitEventArguments("Wait for deadline", 1), timeoutAt = deadline)
+                    val index = storage.append(UnstableSnapshot(listOf(wait)))
+                    assertEquals(TurnState.NotActive, first.turnStore.getTurnState(id))
+                    val peer = backgroundScope.InMemoryKodexSessionRepository(dependencies, store)
+                    val timeline = assertNotNull(peer.getAgentStorage(id))
+                    assertEquals(listOf(wait), timeline.getUnstableAtOrNull(index))
+                    val forkId = assertNotNull(peer.createAgentFork(id, untilExclusive = null)).rootAgentId
+                    assertTrue(peer.turnStore.listControlsWithVersion(id).commands.isEmpty())
+                    now = deadline
+                    testScheduler.advanceTimeBy(1.seconds)
+                    testScheduler.runCurrent()
+                    firstHost.cancelAndJoin()
+                    assertFailsWith<IllegalStateException> { storage.latestIndex() }
+
+                    val timeout = assertIs<TurnControl.AwaitTimeout>(peer.turnStore.listControlsWithVersion(id).commands.single())
+                    assertEquals(timeline.currentHead().revertClock, timeout.targetEpoch)
+                    assertEquals(wait.callId, timeout.callId)
+                    assertTrue(peer.turnStore.listControlsWithVersion(forkId).commands.isEmpty())
+                    peer.drainControls(id)
+
+                    val settled = timeline.getCommitsIn(0..timeline.latestIndex(), setOf(AgentCommitType.ToolAwaitEvent)).single()
+                    val result = assertIs<StableAwait>(settled.commit)
+                    assertEquals(wait.callId, result.callId)
+                    assertTrue(assertIs<StableAwaitEventResult.Output>(result.result).value.timedOut)
+                    assertEquals(emptyList(), timeline.getUnstableAtOrNull(settled.index))
+                    assertTrue(peer.turnStore.listControlsWithVersion(id).commands.isEmpty())
+                    assertEquals(TurnState.NotActive, peer.turnStore.getTurnState(id))
+                }
             }
-            val dependencies = testKodexAgentDependencies(client, clock = object : Clock {
-                override fun now(): Instant = now
-            })
-            val first = firstHost.InMemoryKodexSessionRepository(dependencies, store)
-            val id = first.createInitialized()
-            val storage = assertNotNull(first.storageOrNull(id))
-            val wait = PendingAwait(
-                callId = "deadline",
-                arguments = AwaitEventArguments(listOf(AwaitEventInput.Timeout(1000)), "Wait for deadline"),
-                timeoutAt = deadline,
-                armedForAgentId = id,
-            )
-            val index = storage.append(UnstableSnapshot(listOf(wait)))
-            first.drainControls(id)
-            assertEquals(TurnState.NotActive, first.turnStore.getTurnState(id))
-            firstHost.cancelAndJoin()
-            assertFailsWith<IllegalStateException> { storage.latestIndex() }
-
-            val restarted = InMemoryKodexSessionRepository(dependencies, store)
-            val timeline = assertNotNull(restarted.getAgentStorage(id))
-            assertEquals(listOf(wait), timeline.getUnstableAtOrNull(index))
-            val forkId = assertNotNull(restarted.createAgentFork(id, untilExclusive = null)).rootAgentId
-            restarted.eventRouter.fireDue()
-            assertTrue(restarted.turnStore.listControlsWithVersion(id).commands.isEmpty())
-            now = deadline
-            restarted.eventRouter.fireDue()
-            restarted.eventRouter.fireDue()
-
-            val wake = assertIs<TurnControl.Resume>(restarted.turnStore.listControlsWithVersion(id).commands.single())
-            assertEquals(timeline.currentHead().revertClock, wake.targetEpoch)
-            assertTrue(restarted.turnStore.listControlsWithVersion(forkId).commands.isEmpty())
-            assertEquals(TurnState.NotActive, restarted.turnStore.getTurnState(id))
-            restarted.drainControls(id)
-
-            val settled = timeline.getCommitsIn(0..timeline.latestIndex(), setOf(AgentCommitType.ToolAwaitEvent)).single()
-            val result = assertIs<StableAwait>(settled.commit)
-            assertEquals(wait.callId, result.callId)
-            assertTrue(assertIs<StableAwaitEventResult.Output>(result.result).value.timedOut)
-            assertEquals(emptyList(), timeline.getUnstableAtOrNull(settled.index))
-            assertTrue(restarted.turnStore.listControlsWithVersion(id).commands.isEmpty())
-            assertEquals(TurnState.NotActive, restarted.turnStore.getTurnState(id))
         }
 
         test("a sparse fork keeps the checkpoint but not a continuation or wait, and rewinds independently") {
@@ -393,26 +388,26 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertTrue(repository.getEntry(root).archived)
         }
 
-        test("deletion rejects leased descendants, then removes the family and cancels its waiters") {
+        test("deletion rejects leased descendants, then removes the family and cancels its timeouts") {
             val deleted = mutableListOf<Set<AgentId>>()
-            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies(), onDelete = { deleted += it })
+            val store = InMemorySessionStore()
+            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies(), store, onDelete = { deleted += it })
             val root = repository.createInitialized()
             val child = repository.spawnSubagent(root, fixtureSettings("child"), userMessage()).agentId
             val rootStorage = assertNotNull(repository.storageOrNull(root))
             val childStorage = assertNotNull(repository.storageOrNull(child))
-            val request = EventSelectionRequest(
-                groupId = "child-wait",
-                eventKeys = setOf("child-signal"),
-                timeoutAt = null,
-                target = AwaitTarget(child, childStorage.currentHead().revertClock, "child-call"),
-            )
-            assertEquals(EventSelection.Pending, repository.eventRouter.await(request))
+            childStorage.append(UnstableSnapshot(listOf(PendingAwait(
+                callId = "child-call",
+                arguments = AwaitEventArguments("Wait for input", 60),
+                timeoutAt = Clock.System.now() + 60.seconds,
+            ))))
+            val timeout = store.agents.getValue(child).timeouts.values.single()
             val lease = TurnLeaseId("child-lease")
             repository.turnStore.startTurn(child, lease)
             try {
                 assertFailsWith<RunningSubagentsPreventDeletion> { repository.delete(root) }
                 assertEquals(root, repository.getAgentRecord(child)?.rootAgentId)
-                assertEquals(EventSelection.Pending, repository.eventRouter.observe(request.groupId).first())
+                assertTrue(timeout.isActive)
                 assertTrue(deleted.isEmpty())
             } finally {
                 repository.turnStore.releaseAndWake(child, lease)
@@ -424,7 +419,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertNull(repository.storageOrNull(child))
             assertFailsWith<IllegalStateException> { rootStorage.latestIndex() }
             assertFailsWith<IllegalStateException> { childStorage.latestIndex() }
-            assertEquals(EventSelection.Cancelled, repository.eventRouter.observe(request.groupId).first())
+            assertTrue(timeout.isCancelled)
             assertEquals(listOf(setOf(root, child)), deleted)
             assertEquals(AgentId(2), repository.createInitialized())
         }

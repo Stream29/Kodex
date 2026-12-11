@@ -22,6 +22,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
@@ -38,6 +39,8 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -190,27 +193,16 @@ val postgresSessionForkerTest by testSuite(compartment = { TestCompartment.RealT
                 timeoutAt = Instant.fromEpochSeconds(260),
                 armedForAgentId = sourceId,
             )
-            val awaitIndex = source.appendForkFixture(timestamp, UnstableSnapshot(listOf(await)))
+            val terminal = PendingSpawnTerminalAwait(
+                callId = "source-terminal", arguments = SpawnTerminalArguments("true", "Run fixture", 60),
+                terminalId = EnvironmentTerminalRef.random(), startedAt = timestamp, timeoutAt = checkNotNull(await.timeoutAt),
+            )
+            val awaitIndex = source.appendForkFixture(timestamp, UnstableSnapshot(listOf(await, terminal)))
             val checkpoint = StableContextCompaction(encryptedContent = "checkpoint", retainedItems = listOf(answerEvent))
             val note = forkMessage("checkpoint group")
             val checkpointIndex = source.appendForkFixture(timestamp, checkpoint, note)
 
-            val waitGroup = "d2cb2ae3-b8d6-4074-9354-4515c333a446"
-            val waiter = "75ce39a9-0d35-4f04-81fe-ba0f97b77fe2"
             val (historical, compacted) = db.transaction {
-                exec(
-                    """
-                    INSERT INTO await_select_groups
-                        (select_group_id, agent_id, expected_cache_nonce, pending_call_id, status, created_at, updated_at)
-                    VALUES ('$waitGroup', ${sourceId.value}, ${source.cacheNonce.value}, '${await.callId}', 'PENDING', now(), now())
-                    """.trimIndent(),
-                )
-                exec(
-                    """
-                    INSERT INTO pending_event_waiters (id, select_group_id, event_key, awake_agent_id, created_at)
-                    VALUES ('$waiter', '$waitGroup', 'source-event', ${sourceId.value}, now())
-                    """.trimIndent(),
-                )
                 assertNotNull(fork(sourceId, untilExclusive = checkpointIndex)) to assertNotNull(fork(sourceId))
             }
 
@@ -236,10 +228,7 @@ val postgresSessionForkerTest by testSuite(compartment = { TestCompartment.RealT
             )
             assertEquals(listOf(answered, pending), source.getAskUsersAt(checkpointIndex))
             db.transaction {
-                assertEquals(listOf(sourceId.value), exec("SELECT agent_id FROM await_select_groups") { rs ->
-                    buildList { while (rs.next()) add(rs.getInt(1)) }
-                })
-                assertEquals(listOf(sourceId.value), exec("SELECT awake_agent_id FROM pending_event_waiters") { rs ->
+                assertEquals(listOf(sourceId.value, sourceId.value), exec("SELECT agent_id FROM pg_wakeup_outbox") { rs ->
                     buildList { while (rs.next()) add(rs.getInt(1)) }
                 })
             }

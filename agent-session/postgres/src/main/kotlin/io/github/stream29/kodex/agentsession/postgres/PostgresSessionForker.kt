@@ -280,7 +280,10 @@ private fun isolateForkSnapshot(wireType: String, payloadJson: String): String {
             // Completed forms remain readable, but an unanswered form cannot be answered on this fork.
             AgentCommitType.AskUserSnapshot -> item["answer"]?.let { it != JsonNull } == true
             // Keep the snapshot itself, including when emptied, so no previous wait can resurface.
-            else -> (item["type"] as? JsonPrimitive)?.contentOrNull != "await_event"
+            else -> when ((item["type"] as? JsonPrimitive)?.contentOrNull) {
+                "await_event", "spawn_terminal_await" -> false
+                else -> true
+            }
         }
     }
     return if (retained.size == items.size) payloadJson else OpenAiJsonCodec.encodeToString(JsonArray.serializer(), JsonArray(retained))

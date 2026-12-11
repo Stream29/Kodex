@@ -1,9 +1,8 @@
 package io.github.stream29.kodex.agentsession.inmemory
 
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
-import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
-import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserverContext
-import io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime
+import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
+import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
@@ -19,7 +18,6 @@ import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentsession.contract.TurnApplicationService
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentsession.test.withTestToolSet
-import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -37,7 +35,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCo
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
@@ -57,7 +55,6 @@ import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -68,10 +65,10 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -80,37 +77,35 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.JsonPrimitive
+import kotlin.time.Duration
 import kotlin.time.Instant
 
 private val FixtureCwd = AgentCwd(TestDaemonId, ".")
 private val FixtureProvider = AgentProviderConfig.Responses("test-provider", OpenAiModelId("test-model"))
 
-/** Timeline, metadata and event selections shared by peer or restarted fixture repositories. */
+/** Timeline, metadata and pending timeout jobs shared by peer fixture repositories. */
 public class InMemorySessionStore {
     internal val mutex = Mutex()
     internal val agents = linkedMapOf<AgentId, SessionNode>()
     internal var nextId = 0
     internal val roots = MutableStateFlow<List<AgentId>>(emptyList())
-    internal val events = InMemorySessionEventRouter.Store()
     internal val turnStore = InMemoryTurnStore()
 }
 
-/** The test host owns the scope and any injected dependencies; the repository owns no worker jobs. */
+/** The test host scope owns delayed timeout delivery jobs; no runtime or Turn lease is retained. */
 public class InMemoryKodexSessionRepository internal constructor(
     scope: CoroutineScope,
     dependencies: KodexAgentDependencies,
     private val store: InMemorySessionStore,
     private val onDelete: suspend (Set<AgentId>) -> Unit,
     private val onSessionGroupsChanged: suspend (Set<AgentCwd>) -> Unit,
+    private val executionReconfigureHooks: ExecutionReconfigureHooks,
 ) : SessionApplicationService, TurnApplicationService, AskUserApplicationService, CoroutineScope by scope {
     private val dependencies = dependencies.withTestToolSet()
     public val turnStore: TurnStore = dependencies.turnStore ?: store.turnStore
-    public val eventRouter: InMemorySessionEventRouter =
-        InMemorySessionEventRouter(store.events, turnStore, dependencies.clock)
 
     private suspend fun <T> locked(action: suspend () -> T): T = store.mutex.withLock {
         check(isActive) { "Session repository is closed." }
@@ -150,6 +145,7 @@ public class InMemoryKodexSessionRepository internal constructor(
         locked { store.agents[agentId]?.handle() }
 
     private fun SessionNode.handle(): MutableObservableKodexAgentStorage = SessionTimeline(
+        this,
         storage.withAccess({ check(isActive && !deleted.value) { "Agent timeline is closed." } }),
         if (identity.parentAgentId == null) onSessionGroupsChanged else { _ -> },
     )
@@ -178,24 +174,13 @@ public class InMemoryKodexSessionRepository internal constructor(
             check(!node.identity.completed) { "Agent $agentId is complete." }
             node.handle()
         }
-        return KodexAgentState(storage, { askId, response -> answer(agentId, askId, response) }, clock = dependencies.clock)
-            .buildMasterAgentRuntime(
-                dependencies = dependencies,
-                eventRouter = eventRouter,
-                turnStore = turnStore,
-                awaitLifecycleObserver = coroutineContext[AwaitLifecycleObserverContext]?.observer ?: lifecycleObserver,
-            )
-    }
-
-    private val lifecycleObserver = object : AwaitLifecycleObserver {
-        override suspend fun terminal(id: EnvironmentTerminalRef): AwaitLifecycleObserver.Terminal? = null
-        override fun observeTerminal(id: EnvironmentTerminalRef): Flow<AwaitLifecycleObserver.Terminal?> = flowOf(null)
-        override suspend fun agent(id: AgentId): AwaitLifecycleObserver.Agent? {
-            val frontier = getAgentStorage(id)?.currentMainTrackFrontier() ?: return null
-            return AwaitLifecycleObserver.Agent(isRunning(id), frontier.revertClock, frontier.turnClock)
-        }
-        override fun observeAgent(id: AgentId): Flow<AwaitLifecycleObserver.Agent?> =
-            turnStore.subscribeTurnState(id).map { agent(id) }
+        return buildMasterAgentRuntime(
+            storage = storage,
+            answerAskUser = { askId, response -> answer(agentId, askId, response) },
+            dependencies = dependencies,
+            turnStore = turnStore,
+            executionReconfigureHooks = executionReconfigureHooks,
+        )
     }
 
     public override suspend fun create(
@@ -219,8 +204,6 @@ public class InMemoryKodexSessionRepository internal constructor(
             val entry = storage.answerAskUser(askId, response, dependencies.clock.now())
             val head = storage.currentHead()
             turnStore.publishHead(agentId, head)
-            eventRouter.emit("ask_user:${agentId.value}:${askId.value}:answered",
-                TurnControlJson.encodeToJsonElement(RequestUserInputResponse.serializer(), response))
             if (entry.deliveryMode == AskUserDeliveryMode.SteerTurn) {
                 turnStore.enqueueControl(agentId, TurnControl.Steer(
                     "ask-answer:${agentId.value}:${head.revertClock.value}:${askId.value}", head.revertClock,
@@ -273,7 +256,6 @@ public class InMemoryKodexSessionRepository internal constructor(
                     val epoch = parent.storage.currentHead().revertClock
                     val eventKey = "agent:${agentId.value}:completed"
                     node.identity = node.identity.copy(completed = true)
-                    eventRouter.emit(eventKey, JsonPrimitive(agentId.value))
                     turnStore.enqueueControl(parentId, TurnControl.Steer(eventKey, epoch,
                         listOf(StableSubagentCompletedEvent(agentId))))
                     parent.storage.getWorkspace()
@@ -364,9 +346,11 @@ public class InMemoryKodexSessionRepository internal constructor(
             val cwd = root.storage.getWorkspace()
             val ids = family.mapTo(linkedSetOf()) { node ->
                 val id = node.identity.agentId
-                node.deleted.value = true
-                node.storage.currentHead() // Barrier for writes that already passed the guard.
-                eventRouter.cancelWaitersForAgent(id)
+                node.pendingMutex.withLock {
+                    node.deleted.value = true
+                    node.storage.currentHead() // Barrier for writes that already passed the guard.
+                    node.cancelTimeouts()
+                }
                 store.agents.remove(id)
                 id
             }
@@ -438,7 +422,7 @@ public class InMemoryKodexSessionRepository internal constructor(
             val entry = node.toEntry()
             val latest = node.storage.latestIndex()
             val ask = latest >= 0 && node.storage.getAskUsersAt(latest).any { it.answer == null }
-            val waiting = latest >= 0 && node.storage.getUnstableAtOrNull(latest).orEmpty().any { it is PendingAwait }
+            val waiting = latest >= 0 && node.storage.getUnstableAtOrNull(latest).orEmpty().any { it is PendingAwaitRecord }
             val acp = entry.providerConfig as? AgentProviderConfig.Acp
             UnifiedSessionEntry(
                 rootAgentId = id, runnerKind = if (acp == null) SessionRunnerKind.Responses else SessionRunnerKind.Acp,
@@ -458,6 +442,7 @@ public class InMemoryKodexSessionRepository internal constructor(
     }
 
     private inner class SessionTimeline(
+        private val node: SessionNode,
         private val storage: InMemoryKodexAgentStorage,
         private val notifyChange: suspend (Set<AgentCwd>) -> Unit,
     ) : MutableObservableKodexAgentStorage by storage {
@@ -467,32 +452,83 @@ public class InMemoryKodexSessionRepository internal constructor(
         }
 
         override suspend fun commitInitial(expectedRevertClock: RevertClock, commits: List<AgentCommit>, timestamp: Instant) =
-            mutation { storage.commitInitial(expectedRevertClock, commits, timestamp) }
+            mutation {
+                node.pendingMutex.withLock {
+                    storage.commitInitial(expectedRevertClock, commits, timestamp)
+                    scheduleTimeouts(expectedRevertClock, commits)
+                }
+            }
 
         override suspend fun commitIfAt(
             revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: MainTrackCommitIndex?,
             commits: List<AgentCommit>, timestamp: Instant,
-        ) = mutation { storage.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp) }
+        ) = mutation {
+            node.pendingMutex.withLock {
+                storage.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp).also {
+                    scheduleTimeouts(revertClock, commits)
+                }
+            }
+        }
+
+        private fun scheduleTimeouts(revertClock: RevertClock, commits: List<AgentCommit>) {
+            commits.filterIsInstance<UnstableSnapshot>().forEach { snapshot ->
+                snapshot.events.filterIsInstance<PendingAwaitRecord>().forEach { scheduleTimeout(revertClock, it) }
+            }
+        }
+
+        // Called with pendingMutex held so delivery cannot race settlement, replacement or revert.
+        private fun scheduleTimeout(revertClock: RevertClock, pending: PendingAwaitRecord) {
+            val deadline = pending.timeoutAt ?: return
+            val key = awaitTimeoutId(revertClock, pending.callId)
+            if (node.timeouts[key]?.isActive == true) return
+            val wait = (deadline - dependencies.clock.now()).coerceAtLeast(Duration.ZERO)
+            node.timeouts[key] = launch {
+                delay(wait)
+                node.pendingMutex.withLock {
+                    node.timeouts.remove(key)
+                    turnStore.enqueueControl(node.identity.agentId, TurnControl.AwaitTimeout(key, revertClock, pending.callId))
+                }
+            }
+        }
 
         override suspend fun settlePendingIfAt(
             revertClock: RevertClock, turnClock: TurnClock, pending: PendingRecord,
             completed: AgentCommit.CompletedTool?, timestamp: Instant,
         ) = mutation {
-            storage.settlePendingIfAt(revertClock, turnClock, pending, completed, timestamp).also {
-                if (pending is PendingAwait) withContext(NonCancellable) {
-                    eventRouter.cancelPending(checkNotNull(agentId), revertClock, pending.callId)
+            node.pendingMutex.withLock {
+                storage.settlePendingIfAt(revertClock, turnClock, pending, completed, timestamp).also {
+                    if (pending is PendingAwaitRecord) node.timeouts.remove(awaitTimeoutId(revertClock, pending.callId))?.cancel()
+                }
+            }
+        }
+
+        override suspend fun replacePendingIfAt(
+            revertClock: RevertClock, turnClock: TurnClock, oldPending: PendingRecord, newPending: PendingRecord,
+            timestamp: Instant,
+        ) = mutation {
+            node.pendingMutex.withLock {
+                storage.replacePendingIfAt(revertClock, turnClock, oldPending, newPending, timestamp).also {
+                    if (oldPending is PendingAwaitRecord) {
+                        node.timeouts.remove(awaitTimeoutId(revertClock, oldPending.callId))?.cancel()
+                    }
+                    if (newPending is PendingAwaitRecord) scheduleTimeout(revertClock, newPending)
                 }
             }
         }
 
         override suspend fun revertTo(expectedRevertClock: RevertClock, expectedTurnClock: TurnClock, commitIndex: Int): TimelineHead =
             mutation {
-                locked {
+                node.pendingMutex.withLock {
                     storage.revertTo(expectedRevertClock, expectedTurnClock, commitIndex).also {
-                        withContext(NonCancellable) {
-                            eventRouter.cancelGeneration(checkNotNull(agentId), expectedRevertClock)
-                        }
+                        node.cancelTimeouts()
                     }
+                }
+            }
+
+        override suspend fun appendMessageCommit(message: String, timestamp: Instant, expectedRevertClock: RevertClock?) =
+            mutation {
+                storage.appendMessageCommit(message, timestamp, expectedRevertClock).also {
+                    turnStore.publishHead(node.identity.agentId, storage.currentHead())
                 }
             }
 
@@ -513,13 +549,24 @@ public fun CoroutineScope.InMemoryKodexSessionRepository(
     store: InMemorySessionStore = InMemorySessionStore(),
     onDelete: suspend (Set<AgentId>) -> Unit = {},
     onSessionGroupsChanged: suspend (Set<AgentCwd>) -> Unit = {},
-): InMemoryKodexSessionRepository = InMemoryKodexSessionRepository(this, dependencies, store, onDelete, onSessionGroupsChanged)
+    executionReconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
+): InMemoryKodexSessionRepository =
+    InMemoryKodexSessionRepository(this, dependencies, store, onDelete, onSessionGroupsChanged, executionReconfigureHooks)
 
 internal class SessionNode(var identity: StoredAgent, val storage: InMemoryKodexAgentStorage) {
     val deleted = MutableStateFlow(false)
+    val pendingMutex = Mutex()
+    val timeouts = mutableMapOf<String, Job>()
     var archived = false
     var manuallyRenamed = false
+
+    fun cancelTimeouts() {
+        timeouts.values.forEach { it.cancel() }
+        timeouts.clear()
+    }
 }
+
+private fun awaitTimeoutId(epoch: RevertClock, callId: String) = "await-timeout:${epoch.value}:$callId"
 
 private fun forkRows(rows: List<IndexedAgentCommit>): List<IndexedAgentCommit> {
     val checkpoint = rows.lastOrNull { it.commit.commitType in AgentCommitType.CompactionCheckpointTypes }
@@ -527,7 +574,7 @@ private fun forkRows(rows: List<IndexedAgentCommit>): List<IndexedAgentCommit> {
     val retained = rows.filter { it.index == 0 || it.index >= from }
     val result = retained.mapNotNull { row ->
         val commit = when (val original = row.commit) {
-            is UnstableSnapshot -> UnstableSnapshot(original.events.filterNot { it is PendingAwait })
+            is UnstableSnapshot -> UnstableSnapshot(original.events.filterNot { it is PendingAwaitRecord })
             is AskUserSnapshot -> AskUserSnapshot(original.entries.filter { it.answer != null })
             else -> original.takeUnless {
                 it.commitType in AgentCommitType.ContinuationTypes || it.commitType == AgentCommitType.EventSubagentCreated
@@ -542,7 +589,7 @@ private fun forkRows(rows: List<IndexedAgentCommit>): List<IndexedAgentCommit> {
             if (group.any { it.commit.commitType == type }) continue
             val prior = rows.lastOrNull { it.index < from && it.commit.commitType == type } ?: continue
             val commit = when (val original = prior.commit) {
-                is UnstableSnapshot -> UnstableSnapshot(original.events.filterNot { it is PendingAwait })
+                is UnstableSnapshot -> UnstableSnapshot(original.events.filterNot { it is PendingAwaitRecord })
                 is AskUserSnapshot -> AskUserSnapshot(original.entries.filter { it.answer != null })
                 else -> original
             }

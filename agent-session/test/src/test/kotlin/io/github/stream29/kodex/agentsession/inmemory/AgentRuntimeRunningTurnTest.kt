@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentsession.inmemory
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentruntime.contract.EventSelectionRequest
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.AgentState
@@ -406,19 +405,19 @@ val agentRuntimeRunningTurnTest by testSuite {
         }
     }
 
-    test("synchronous AskUser answers select the event without queueing a Steer") {
+    test("synchronous AskUser answers publish a head without queueing a Steer") {
         coroutineScope {
             testKodexAgentDependencies().use { dependencies ->
                 val repo = InMemoryKodexSessionRepository(dependencies)
                 val id = repo.createInitialized()
                 val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion(id = "q1", header = "Test", question = "Proceed?")))
                 val ask = repo.create(id, questions, AskUserDeliveryMode.SynchronousCli)
-                val eventKey = "ask_user:${id.value}:${ask.askId.value}:answered"
-                val req = EventSelectionRequest("cli-wait", setOf(eventKey), timeoutAt = null, target = null)
-                repo.eventRouter.await(req)
+                val storage = checkNotNull(repo.getAgentStorage(id))
+                val before = storage.currentHead()
                 val answer = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
                 assertEquals(answer, repo.answer(id, ask.askId, answer).answer?.response)
-                assertIs<io.github.stream29.kodex.agentruntime.contract.EventSelection.Won.Event>(repo.eventRouter.await(req))
+                assertEquals(before.headIndex + 1, storage.currentHead().headIndex)
+                assertEquals(storage.currentHead(), repo.turnStore.subscribeHead(id).first())
                 assertTrue(repo.turnStore.listControlsWithVersion(id).commands.isEmpty())
             }
         }

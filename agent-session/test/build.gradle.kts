@@ -18,4 +18,5 @@ dependencies {
     implementation(project(":openai-models"))
     implementation(libs.kotlinx.serialization.json)
     testImplementation(project(":utils-coroutines"))
+    testImplementation(libs.kotlinx.coroutines.test)
 }

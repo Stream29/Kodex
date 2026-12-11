@@ -14,8 +14,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
@@ -33,7 +35,9 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
@@ -72,6 +76,7 @@ import org.jetbrains.exposed.v1.jdbc.selectAll
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
@@ -162,6 +167,45 @@ private suspend fun isolatedPgFixture(block: suspend CoroutineScope.(PostgresDat
 val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val shared = testFixture { openSessionTestDatabase() } closeWith { close() }
 
+    test("runtime AskUser answers publish the committed head and only SteerTurn answers enqueue a wakeup") {
+        shared().pgFixture { db ->
+            withPgDependencies { dependencies ->
+                PostgresKodexSessionRepository(db, dependencies).use { repo ->
+                    val id = repo.createFixture()
+                    val storage = repo.fixtureStorage(id)
+                    storage.initialize(settings("asking"))
+                    val runtime = assertNotNull(repo.newRuntime(id))
+                    val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q1", "Confirm", "Proceed?")))
+                    val response = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
+
+                    val sync = storage.createAskUser(questions, Instant.fromEpochSeconds(10), AskUserDeliveryMode.SynchronousCli)
+                    val syncAnswer = runtime.answerAskUser(sync.askId, response)
+                    assertEquals(response, syncAnswer.answer?.response)
+                    assertEquals(storage.currentHead(), withTimeout(5_000) { repo.turnStore.subscribeHead(id).first() })
+                    assertEquals(0, db.transaction { exec("SELECT count(*) FROM pg_wakeup_outbox") { it.next(); it.getInt(1) } })
+
+                    val steer = storage.createAskUser(questions, Instant.fromEpochSeconds(11), AskUserDeliveryMode.SteerTurn)
+                    val applied = runtime.answerAskUser(steer.askId, response)
+                    val head = storage.currentHead()
+                    assertEquals(head, withTimeout(5_000) { repo.turnStore.subscribeHead(id).first() })
+                    assertEquals(listOf(syncAnswer, applied), storage.getAskUsersAt(head.headIndex))
+                    db.transaction {
+                        exec("SELECT agent_id, payload_json FROM pg_wakeup_outbox") { rows ->
+                            assertTrue(rows.next())
+                            assertEquals(id.value, rows.getInt(1))
+                            val wake = assertIs<TurnControl.Steer>(
+                                TurnControlJson.decodeFromString(TurnControl.serializer(), rows.getString(2)),
+                            )
+                            assertEquals(head.revertClock, wake.targetEpoch)
+                            assertEquals(listOf(StableAskUserEvent(steer.askId, questions, response)), wake.events)
+                            assertFalse(rows.next())
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     test("subagent neighborhood reads direct Responses and ACP children and immediate parent without opening") {
         shared().pgFixture { db ->
             withPgDependencies { dependencies ->
@@ -225,8 +269,10 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                             val (oldBaseline, newBaseline) = withTimeout(5_000) {
                                 oldChanges.receive() to newChanges.receive()
                             }
-                            val timestamp = Instant.fromEpochSeconds(20)
-                            assertTrue(storage.compareAndSetWorkspace(previous, target, timestamp))
+                            val epoch = storage.currentHead().revertClock
+                            repo.runControl(owner, TurnControl.ReconfigureExecution(
+                                "move-root", epoch, ExecutionConfigurationIntent.Patch.Workspace(target),
+                            ))
                             assertEquals(target, storage.getWorkspace())
                             val index = storage.latestIndex()
                             withTimeout(5_000) {
@@ -236,7 +282,9 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                             repo.resync()
                             assertEquals(index, owner.storage.latestIndexFlow.value)
                             assertEquals(renamed.copy(cwd = target), owner.storage.getSettingsAt(index))
-                            assertFalse(storage.compareAndSetWorkspace(previous, target, timestamp))
+                            repo.runControl(owner, TurnControl.ReconfigureExecution(
+                                "repeat-move", epoch, ExecutionConfigurationIntent.Patch.Workspace(target),
+                            ))
                             assertEquals(index, storage.latestIndex())
                             assertEquals(target, repo.getEntry(id).cwd)
                             assertEquals(listOf(target), repo.listSessionGroups().map { it.cwd })
@@ -245,7 +293,10 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                             assertEquals(child, repo.getAgentRecord(child.agentId))
                             assertEquals(childCwd, childStorage.getWorkspace())
                             val childNext = AgentCwd("child-next", "/new")
-                            assertTrue(childStorage.compareAndSetWorkspace(childCwd, childNext, timestamp))
+                            repo.runControl(childOwner, TurnControl.ReconfigureExecution(
+                                "move-child", childStorage.currentHead().revertClock,
+                                ExecutionConfigurationIntent.Patch.Workspace(childNext),
+                            ))
                             assertEquals(childNext, repo.getAgentCwd(child.agentId))
                             assertEquals(target, repo.getEntry(id).cwd)
                             childStorage.revertThrough(0)

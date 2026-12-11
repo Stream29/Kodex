@@ -3,14 +3,9 @@ package io.github.stream29.kodex.agentsession.postgres
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
-import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
-import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserverContext
-import io.github.stream29.kodex.agentruntime.contract.EventRouter
-import io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
-import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
@@ -77,7 +72,6 @@ import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
-import kotlinx.serialization.json.JsonElement
 import kotlin.time.Duration
 import kotlin.time.TimeMark
 
@@ -86,15 +80,11 @@ private val RepositoryLogger = KotlinLogging.logger {}
 public class PostgresKodexSessionRepository internal constructor(
     scope: CoroutineScope,
     private val database: PostgresDatabase,
-    private val dependencies: KodexAgentDependencies,
+    private val dependencies: PostgresKodexSessionRepositoryDependencies,
     override val turnStore: TurnStore,
     private val dispatcher: CoroutineDispatcher,
     private val catalogNotifier: SessionCatalogNotifier,
-    private val emitCompletionInTransaction: JdbcTransaction.(String, JsonElement) -> Unit,
     private val answerAskUser: AskUserAnswerTransaction,
-    private val eventRouter: EventRouter,
-    private val acpBridgeRegistry: AcpBridgeRegistry?,
-    private val streamPublisher: TurnStreamPublisher?,
     sessionTtl: Duration,
     origin: TimeMark,
     onTurnActiveRenewal: suspend () -> Unit,
@@ -239,7 +229,7 @@ public class PostgresKodexSessionRepository internal constructor(
 
     /** Marks an existing child completed; returns its direct parent only if the marker changed. */
     public suspend fun markChildCompleted(agentId: AgentId): AgentId? =
-        dbTransaction { markChildCompleted(agentId, emitCompletionInTransaction) }
+        dbTransaction { markChildCompleted(agentId) }
             .also { if (it != null) publishCatalogChange() }
 
     public override suspend fun completeAgent(agentId: AgentId): StoredAgent {
@@ -261,7 +251,7 @@ public class PostgresKodexSessionRepository internal constructor(
         val parent = checkNotNull(get(parentAgentId))
         check(!parent.completed) { "Parent Agent $parentAgentId is complete." }
         val agent = createChild(parentAgentId, settings.cwd, settings.runner.providerConfig)
-        val timestamp = dependencies.clock.now()
+        val timestamp = dependencies.agent.clock.now()
         val maxIndex = AgentCommitsTable.commitIndex.max()
         val parentHead = AgentCommitsTable.select(maxIndex)
             .where { AgentCommitsTable.agentId eq parentAgentId.value }.single()[maxIndex]
@@ -380,13 +370,12 @@ public class PostgresKodexSessionRepository internal constructor(
     private fun runtimeFor(storage: PostgresAgentStorage): AgentRuntime = buildMasterAgentRuntime(
         storage = storage,
         answerAskUser = { askId, response -> answerAskUser.answer(storage, askId, response) },
-        dependencies = dependencies,
-        eventRouter = eventRouter,
+        dependencies = dependencies.agent,
         turnStore = turnStore,
         recoverInterruptedTurns = true,
-        awaitLifecycleObserver = coroutineContext[AwaitLifecycleObserverContext]?.observer,
-        acpBridgeRegistry = acpBridgeRegistry,
-        streamPublisher = streamPublisher,
+        acpBridgeRegistry = dependencies.acpBridgeRegistry,
+        streamPublisher = dependencies.streamPublisher,
+        executionReconfigureHooks = dependencies.executionReconfigureHooks,
     )
 
     private suspend fun openLocked(record: StoredAgent): KodexAgentSession {

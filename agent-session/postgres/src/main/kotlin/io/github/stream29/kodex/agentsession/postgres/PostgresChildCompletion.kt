@@ -3,12 +3,14 @@ package io.github.stream29.kodex.agentsession.postgres
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.outboxReadyChannel
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
+import org.jetbrains.exposed.v1.core.TextColumnType
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
 
-internal fun JdbcTransaction.enqueueChildCompletion(parent: AgentId, child: AgentId, eventKey: String) {
+internal fun JdbcTransaction.enqueueChildCompletion(parent: AgentId, child: AgentId) {
     val jdbc = connection.connection as Connection
     val parentEpoch = jdbc.prepareStatement("SELECT cache_nonce FROM agents WHERE agent_id = ?").use {
         it.setInt(1, parent.value)
@@ -17,7 +19,9 @@ internal fun JdbcTransaction.enqueueChildCompletion(parent: AgentId, child: Agen
             RevertClock(rows.getLong(1))
         }
     }
-    enqueueTurnWakeup(parent, TurnControl.Steer(eventKey, parentEpoch, listOf(StableSubagentCompletedEvent(child))))
+    enqueueTurnWakeup(parent, TurnControl.Steer(
+        "agent:${child.value}:completed", parentEpoch, listOf(StableSubagentCompletedEvent(child)),
+    ))
 }
 
 internal fun JdbcTransaction.enqueueTurnWakeup(agent: AgentId, command: TurnControl) {
@@ -34,4 +38,5 @@ internal fun JdbcTransaction.enqueueTurnWakeup(agent: AgentId, command: TurnCont
         it.setString(3, TurnControlJson.encodeToString(TurnControl.serializer(), command))
         it.executeUpdate()
     }
+    exec("SELECT pg_notify(?, '')", args = listOf(TextColumnType() to outboxReadyChannel(jdbc.schema)))
 }

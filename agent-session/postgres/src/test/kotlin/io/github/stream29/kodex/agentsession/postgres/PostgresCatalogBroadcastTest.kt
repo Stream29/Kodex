@@ -9,6 +9,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.utils.coroutines.use
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
@@ -57,7 +59,10 @@ val postgresCatalogBroadcastTest by testSuite(compartment = { TestCompartment.Re
                                         )
                                         next { it.singleOrNull()?.name == "renamed" }
                                         val target = AgentCwd("daemon", "/moved")
-                                        assertTrue(storage.compareAndSetWorkspace(cwd, target, Instant.fromEpochSeconds(11)))
+                                        a.turnStore.enqueueControl(id, TurnControl.ReconfigureExecution(
+                                            "move", frontier.revertClock, ExecutionConfigurationIntent.Patch.Workspace(target),
+                                        ))
+                                        checkNotNull(a.newRuntime(id)).drainControls()
                                         next { it.singleOrNull()?.cwd == target }
                                         a.getEntry(id).archive()
                                         next { it.singleOrNull()?.archived == true }

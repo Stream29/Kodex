@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentsession.test
 
+import io.github.stream29.kodex.agentsession.contract.AcpProviderFactory
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentturn.contract.TurnStore
@@ -27,6 +28,7 @@ public fun testKodexAgentDependencies(
     clock: Clock = Clock.System,
     turnStore: TurnStore? = null,
     execClient: UnifiedExecClient? = null,
+    acpProviderFactory: AcpProviderFactory? = null,
 ): KodexAgentDependencies {
     val model = ModelInfo(
         slug = OpenAiModelId(TestModel),
@@ -41,6 +43,7 @@ public fun testKodexAgentDependencies(
         shellSettings = TestAgentContextSettings,
         clock = clock,
         turnStore = turnStore,
+        acpProviderFactory = acpProviderFactory,
         toolSetFactory = execClient?.let { fake -> { _, _, _ -> emptyList<io.github.stream29.kodex.tool.contract.Tool>() to fake } },
     ).withTestToolSet()
 }
