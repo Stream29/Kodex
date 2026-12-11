@@ -14,6 +14,7 @@ import io.github.stream29.kodex.app.faketest.startFakeRpcFrontendFixture as star
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
@@ -32,8 +33,9 @@ import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -41,6 +43,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 
 val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("busy recovery replaces metrics and disables the displayed Stop control") {
@@ -102,9 +105,18 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
             val pending = AgentStateSnapshot.ToolPending(listOf(PendingReadMedia(
                 "media", arguments = ReadMediaToolArguments("sample.png"),
             )))
-            val await = AgentStateSnapshot.AwaitPending(listOf(PendingAwait(
-                "await", arguments = AwaitEventArguments(listOf(AwaitEventInput.UserMessage), "test wait"),
-            )))
+            val startedAt = Instant.fromEpochSeconds(100)
+            val await = AgentStateSnapshot.AwaitPending(listOf(
+                PendingAwait(
+                    "await", arguments = AwaitEventArguments(message = "Wait for work", timeoutSeconds = 10),
+                    timeoutAt = startedAt + 10.seconds,
+                ),
+                PendingSpawnTerminalAwait(
+                    "spawn", arguments = SpawnTerminalArguments("printf ok", "Check output", timeout = 10),
+                    terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+                    startedAt = startedAt, timeoutAt = startedAt + 10.seconds,
+                ),
+            ))
             val idle = TurnState.NotActive
             val active = TurnState.Active(TurnLeaseId("status-test"), TurnClock(1), TurnPhase.Compacting)
             val resume = "Resume" to "resume"

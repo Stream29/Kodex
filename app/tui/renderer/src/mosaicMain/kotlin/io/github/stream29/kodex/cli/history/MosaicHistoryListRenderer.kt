@@ -10,10 +10,13 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import com.jakewharton.mosaic.focus.FocusRequester
+import com.jakewharton.mosaic.layout.drawBehind
 import com.jakewharton.mosaic.layout.fillMaxSize
 import com.jakewharton.mosaic.layout.fillMaxWidth
+import com.jakewharton.mosaic.layout.padding
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Color
+import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
@@ -174,6 +177,18 @@ internal class MosaicHistoryListRenderer(
 
 private val LocalHistoryEntryFocus = staticCompositionLocalOf<MutableMap<HistoryItemViewModel, FocusRequester>> {
     error("History list focus registry is not mounted")
+}
+
+/** Each expanded ancestor contributes one guide without inserting extra focus targets. */
+@Composable
+internal fun HistoryNestedItems(content: @Composable () -> Unit) {
+    Column(Modifier.fillMaxWidth().drawBehind {
+        if (width > 0) {
+            for (row in 0 until height) drawText(row, 0, "│", textStyle = TextStyle.Dim)
+        }
+    }.padding(left = 2)) {
+        content()
+    }
 }
 
 private class MosaicHistoryListScope(private val original: io.github.stream29.kodex.cli.components.LazyListScope) : HistoryListScope {

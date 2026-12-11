@@ -4,13 +4,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
+import com.jakewharton.mosaic.focus.focusable
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.terminal.AnsiLevel
+import com.jakewharton.mosaic.terminal.KeyboardEvent
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.SnapshotStrategy
+import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -30,6 +33,9 @@ import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexWindow
 import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryAction
 import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryResult
+import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ReasoningHistoryItemViewModel
@@ -51,6 +57,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestionOption
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -72,6 +79,57 @@ private val ansiSnapshots = SnapshotStrategy { mosaic ->
 }
 
 val agentHistoryEntryInteractionTest by testSuite {
+    test("Tab and activation reach each fold and the exact nested storage menu targets") {
+        val action = FakeTool(25)
+        val note = FoldingNote(24, listOf(action))
+        val group = FakeWorkGroup(24..25, listOf(note))
+        val targets = mutableListOf<Triple<Long, Int, HistoryItemViewModel>>()
+        runMosaicTest {
+            val initial = setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                    Column(Modifier.width(40)) {
+                        Text("Before history", Modifier.focusable(autoFocus = true))
+                        HistoryItemContent(group, MosaicHistoryItemRenderer(group, 12, null) { generation, index, item, _, _ ->
+                            targets += Triple(generation, index, item)
+                        })
+                    }
+                }
+            }
+            assertFalse(note.message.lineSequence().first() in initial)
+            suspend fun awaitFold(expected: String): String = withTimeout(5.seconds) {
+                var snapshot: String
+                do { snapshot = awaitSnapshot() } while (expected !in snapshot)
+                snapshot
+            }
+
+            sendKeyEvent(KeyboardEvent(9))
+            sendKeyEvent(KeyboardEvent(13))
+            val groupExpanded = awaitFold("│ > First line")
+            assertTrue("│ > First line\n│   Second line\n│   (1 action) +2s" in groupExpanded, groupExpanded)
+            assertFalse("> demo" in groupExpanded)
+
+            sendKeyEvent(KeyboardEvent(9))
+            sendKeyEvent(KeyboardEvent(13))
+            val noteExpanded = awaitFold("│ │ > demo")
+            assertTrue("│ v First line" in noteExpanded, noteExpanded)
+            assertTrue("│ │ > demo" in noteExpanded, noteExpanded)
+
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.F10, modifiers = KeyboardEvent.ModifierShift))
+            sendKeyEvent(KeyboardEvent(9))
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.Menu))
+            sendKeyEvent(KeyboardEvent(9, modifiers = KeyboardEvent.ModifierShift))
+            sendKeyEvent(KeyboardEvent(32))
+            val noteClosed = awaitFold("│ > First line")
+            assertTrue("│ > First line" in noteClosed, noteClosed)
+            assertFalse("> demo" in noteClosed)
+            assertEquals(listOf<Triple<Long, Int, HistoryItemViewModel>>(Triple(12L, 24, note), Triple(12L, 25, action)), targets)
+
+            sendKeyEvent(KeyboardEvent(9, modifiers = KeyboardEvent.ModifierShift))
+            sendKeyEvent(KeyboardEvent(13))
+            assertFalse("First line" in awaitFold("> Take 1 action"))
+        }
+    }
+
     test("parent History aligns creation and completion, with separate prompt and Enter hit targets") {
         val child = AgentId(37)
         val created = StableSubagentCreatedEvent(child, "Reviewer", "**First prompt line**\n\nSecond prompt line")
@@ -169,23 +227,34 @@ val agentHistoryEntryInteractionTest by testSuite {
 
     for (grouped in listOf(false, true)) {
         test("terminal exit is a one-line disclosure, grouped=$grouped") {
-            val code = if (grouped) 23 else 0
             val name = if (grouped) "检查作业" else "Inspect job"
+            val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+            val command = "first\n${"x".repeat(96)}\nlast"
+            val event = if (grouped) {
+                StableTerminalExitedEvent(
+                    terminalId = terminal, name = name, command = command,
+                    status = StableTerminalExitedEvent.Status.Disconnected,
+                )
+            } else {
+                StableTerminalExitedEvent(sessionId = 37, name = name, command = command, exitCode = 0)
+            }
             val child = FakeMessage(4, MessageHistoryItemState.Ready(
-                StableTerminalExitedEvent(37, name, "first\n${"x".repeat(96)}\nlast", code),
-                Duration.ZERO,
+                event, Duration.ZERO,
             ))
             val item = if (grouped) FakeWorkGroup(4..4, listOf(child)) else child
             runMosaicTest {
                 var snapshot = setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                        Column(Modifier.width(24)) {
+                        Column(Modifier.width(82)) {
                             HistoryItemContent(item, MosaicHistoryItemRenderer(item, 1, null, null))
                         }
                     }
                 }
                 val line = if (grouped) 1 else 0
-                val title = "$name (exit $code)"
+                val x = if (grouped) 3 else 1
+                val terminalLabel = if (grouped) terminal.value else "#37"
+                val outcome = if (grouped) "disconnected (exit code unknown)" else "exit 0"
+                val title = "$name (terminal $terminalLabel: $outcome)"
                 suspend fun waitUntil(predicate: (String) -> Boolean): String = kotlinx.coroutines.withTimeout(5_000) {
                     var draw: String
                     do { draw = awaitSnapshot() } while (!predicate(draw))
@@ -198,18 +267,19 @@ val agentHistoryEntryInteractionTest by testSuite {
                     sendMouseEvent(MouseEvent(1, 0, MouseEvent.Type.Release))
                     snapshot = waitUntil { title in it }
                 }
-                assertEquals("> $title", snapshot.lines().filter(String::isNotBlank)[line].trimEnd())
+                assertEquals("${if (grouped) "│ " else ""}> $title", snapshot.lines()[line].trimEnd())
                 assertEquals(line + 1, snapshot.lines().count(String::isNotBlank))
-                sendMouseEvent(MouseEvent(1, line, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                sendMouseEvent(MouseEvent(x, line, MouseEvent.Type.Press, MouseEvent.Button.Left))
                 awaitSnapshot()
-                sendMouseEvent(MouseEvent(1, line, MouseEvent.Type.Release))
+                sendMouseEvent(MouseEvent(x, line, MouseEvent.Type.Release))
                 val expanded = waitUntil { "first" in it && "last" in it }
-                assertTrue("first" in expanded && "last" in expanded, expanded)
-                assertEquals(name, expanded.lines().filter(String::isNotBlank)[line + 1].trim())
-                assertEquals(97, expanded.count { it == 'x' }) // command plus the x in the title
-                sendMouseEvent(MouseEvent(1, line, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                assertTrue("Terminal: $terminalLabel" in expanded, expanded)
+                assertTrue("Status: $outcome" in expanded, expanded)
+                val cmd = expanded.lines().drop(line + 4).joinToString("") { it.trimStart('│', ' ').trimEnd() }
+                assertEquals(command.replace("\n", ""), cmd)
+                sendMouseEvent(MouseEvent(x, line, MouseEvent.Type.Press, MouseEvent.Button.Left))
                 awaitSnapshot()
-                sendMouseEvent(MouseEvent(1, line, MouseEvent.Type.Release))
+                sendMouseEvent(MouseEvent(x, line, MouseEvent.Type.Release))
                 assertEquals(snapshot, waitUntil { it == snapshot })
             }
         }
@@ -546,7 +616,8 @@ private class FakeWorkGroup(
     override val indexRange: IntRange = 23..29,
     private val children: List<WorkGroupChildHistoryItemViewModel>,
 ) : WorkGroupHistoryItemViewModel {
-    override val itemCount: Int = children.size
+    override val itemCount: Int = children.sumOf { if (it is MessageCommitHistoryItemViewModel) it.workItemCount else 1 }
+    override val messageCommitCount: Int = children.count { it is MessageCommitHistoryItemViewModel }
     override val state = MutableStateFlow<WorkGroupHistoryItemState>(
         WorkGroupHistoryItemState.Collapsed(Duration.ZERO),
     )
@@ -557,6 +628,21 @@ private class FakeWorkGroup(
 
     override fun collapse() {
         state.value = WorkGroupHistoryItemState.Collapsed(Duration.ZERO)
+    }
+}
+
+private class FoldingNote(
+    override val commitIndex: Int,
+    private val actions: List<WorkGroupChildHistoryItemViewModel>,
+) : MessageCommitHistoryItemViewModel {
+    override val message = "First line\nSecond line"
+    override val workItemCount = actions.size
+    override val elapsed = 2.seconds
+    override val state = MutableStateFlow<MessageCommitHistoryItemState>(MessageCommitHistoryItemState.Collapsed)
+
+    override fun toggle() {
+        state.value = if (state.value is MessageCommitHistoryItemState.Expanded) MessageCommitHistoryItemState.Collapsed
+        else MessageCommitHistoryItemState.Expanded(actions)
     }
 }
 

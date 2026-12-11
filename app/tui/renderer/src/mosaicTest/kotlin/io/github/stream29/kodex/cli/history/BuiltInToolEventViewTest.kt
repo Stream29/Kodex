@@ -5,10 +5,12 @@ import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.runMosaicTest
+import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.ui.Box
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
@@ -18,8 +20,11 @@ import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
 import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.unifiedexec.TerminalExecutionStatus
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
 import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -264,10 +269,7 @@ val builtInToolEventViewTest by testSuite {
     }
 
     test("await uses the same title when pending, completed, and failed") {
-        val arguments = AwaitEventArguments(
-            events = listOf(AwaitEventInput.TerminalExited(7), AwaitEventInput.Timeout(3000)),
-            name = "等待作业完成",
-        )
+        val arguments = AwaitEventArguments(message = "等待作业完成", timeoutSeconds = 3)
         val pending = PendingAwait("await", arguments = arguments, timeoutAt = Instant.fromEpochMilliseconds(3000))
         runMosaicTest {
             val text = setContentAndSnapshot {
@@ -275,7 +277,10 @@ val builtInToolEventViewTest by testSuite {
                     Box(Modifier.width(100)) { pending.render() }
                 }
             }
-            assertEquals("> ${arguments.name}", text)
+            assertEquals("> ${arguments.displayMessage}", text)
+            val opened = clickHistoryLine(text, "> ${arguments.displayMessage}", "Tool: await_event")
+            val details = clickHistoryLine(opened, "> Arguments", "Timeout: 3 seconds")
+            assertFalse("Event:" in details, details)
             for ((outcome, detail) in listOf(
                 StableAwaitEventResult.Output(AwaitEventOutput(Instant.fromEpochMilliseconds(0))) to "timestamp: 1970-01-01T00:00:00Z",
                 StableAwaitEventResult.Failure("fixture wait failed") to "error: fixture wait failed",
@@ -284,9 +289,54 @@ val builtInToolEventViewTest by testSuite {
                 val expanded = setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers { ExpandedEvent(event) }
                 }
-                assertEquals("v ${arguments.name}", expanded.lineSequence().first())
+                assertEquals("v ${arguments.displayMessage}", expanded.lineSequence().first())
+                assertTrue("timeout: 3 seconds" in expanded, expanded)
                 assertTrue(detail in expanded, expanded)
+                assertFalse("events:" in expanded, expanded)
             }
+            val legacy = StableAwait(
+                "historical",
+                arguments = AwaitEventArguments(events = listOf(AwaitEventInput.TerminalExited(7)), name = "Historical wait"),
+                result = StableAwaitEventResult.Output(AwaitEventOutput(Instant.fromEpochSeconds(0))),
+            )
+            val history = setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers { ExpandedEvent(legacy) }
+            }
+            assertTrue("v Historical wait" in history && "events: Terminal #7 exits" in history, history)
+        }
+    }
+
+    test("pending and recorded spawn_terminal show the same intent and terminal reference") {
+        val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val arguments = SpawnTerminalArguments("printf ok", "Check output", timeout = 10, notifyOnExit = false)
+        val deadline = Instant.fromEpochSeconds(110)
+        val pending = PendingSpawnTerminalAwait(
+            "spawn", arguments = arguments, terminalId = terminal,
+            startedAt = Instant.fromEpochSeconds(100), timeoutAt = deadline,
+        )
+        val committed = StableCommandExecution(
+            pending.callId, action = StableCommandExecutionAction.SpawnTerminal(arguments),
+            result = StableCommandExecutionResult.Output(
+                UnifiedExecOutput("chunk", 0.1, 0, 1, "ok", terminal, TerminalExecutionStatus.Exited),
+            ),
+        )
+        runMosaicTest {
+            val collapsed = setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                    Box(Modifier.width(100)) { pending.render() }
+                }
+            }
+            assertEquals("> Check output", collapsed)
+            val running = clickHistoryLine(collapsed, "> Check output", "Tool: spawn_terminal")
+            val process = clickHistoryLine(running, "> Process", "Terminal: ${terminal.value}")
+            clickHistoryLine(process, "> Deadline", "Deadline: $deadline")
+            val recorded = setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers { ExpandedEvent(committed) }
+            }
+            assertTrue(recorded.startsWith("v Check output\nTool: spawn_terminal"), recorded)
+            assertTrue("timeout=10 seconds; notify_on_exit=false" in recorded, recorded)
+            assertTrue("cmd:\nprintf ok" in recorded, recorded)
+            assertTrue("terminal_id=${terminal.value}; status=exited; exit_code=0" in recorded, recorded)
         }
     }
 
@@ -356,6 +406,18 @@ private fun commandEvent(arguments: ExecCommandArguments): StableCommandExecutio
         "command",
         action = StableCommandExecutionAction.ExecCommand(arguments),
         result = StableCommandExecutionResult.Output(
-            UnifiedExecOutput("chunk-secret", 0.0, 0, 0, "[output truncated]", EnvironmentTerminalRef.random()),
+            UnifiedExecOutput("chunk-secret", 0.0, 0, 0, "[output truncated]"),
         ),
     )
+
+private suspend fun TestMosaic<String>.clickHistoryLine(screen: String, label: String, expected: String): String {
+    val row = screen.lines().indexOfFirst { it.trimEnd() == label }
+    check(row >= 0) { "Missing '$label' in:\n$screen" }
+    sendMouseEvent(MouseEvent(1, row, MouseEvent.Type.Press, MouseEvent.Button.Left))
+    sendMouseEvent(MouseEvent(1, row, MouseEvent.Type.Release))
+    return withTimeout(5_000) {
+        var snapshot: String
+        do { snapshot = awaitSnapshot() } while (expected !in snapshot)
+        snapshot
+    }
+}

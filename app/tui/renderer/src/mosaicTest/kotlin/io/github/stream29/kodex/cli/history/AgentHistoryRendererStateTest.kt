@@ -15,10 +15,14 @@ import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
@@ -28,6 +32,8 @@ import io.github.stream29.kodex.app.history.contract.HistoryScrollEffect
 import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ReasoningHistoryItemViewModel
@@ -58,6 +64,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotSame
 import kotlin.test.assertNull
 import kotlin.test.assertSame
@@ -68,6 +75,57 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val agentHistoryRendererStateTest by testSuite {
+    test("a real sealed group nests its actions while the unsealed tail stays flat") {
+        fun action(name: String) = StableFallbackJsonTool(
+            callId = name, name = name, arguments = JsonObject(emptyMap()), result = JsonPrimitive("ok"),
+        )
+        val storage = InMemoryKodexAgentStorage.importCommits(null, listOf(
+            StableMessageCommit("Sealed note\nSecond line"),
+            action("Folded action"),
+            StableAssistantMessage(listOf(ContentItem.OutputText("Finished group"))),
+            StableMessageCommit("Unsealed tail\nMore to come"),
+            action("Tail action"),
+        ).mapIndexed { index, commit -> IndexedAgentCommit(index + 1, commit, Instant.fromEpochSeconds(index.toLong())) })
+        val model = createAgentHistoryViewModel(storage.mosaicHistorySource(), supervisorChildScope(), MutableStateFlow(false))
+        try {
+            val window = withContext(Dispatchers.Default) { withTimeout(5.seconds) { model.historyItems.first { it.size == 4 } } }
+            val group = (0 until window.size).map(window::peek).filterIsInstance<WorkGroupHistoryItemViewModel>().single()
+            val tail = assertIs<MessageCommitHistoryItemViewModel>(window.peek(1))
+            assertIs<MessageCommitHistoryItemState.Leaf>(tail.state.value)
+            runMosaicTest {
+                val initial = setContentAndSnapshot {
+                    io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                        Column(Modifier.width(44).height(20)) { AgentHistoryView(model, RendererShellSessions) }
+                    }
+                }
+                val collapsed = settleRendererFrames() ?: initial
+                assertTrue("\nUnsealed tail\nMore to come\n(0 actions)" in collapsed, collapsed)
+                assertTrue("\n> Tail action" in collapsed, collapsed)
+                assertFalse("Sealed note" in collapsed || "Folded action" in collapsed, collapsed)
+
+                group.expand()
+                val note = withContext(Dispatchers.Default) {
+                    withTimeout(5.seconds) { group.state.first { it is WorkGroupHistoryItemState.Expanded } }
+                }.let { assertIs<WorkGroupHistoryItemState.Expanded>(it) }
+                    .children.single().let { assertIs<MessageCommitHistoryItemViewModel>(it) }
+                val groupExpanded = settleRendererFrames() ?: awaitSnapshot()
+                assertTrue("│ > Sealed note\n│   Second line\n│   (1 action)" in groupExpanded, groupExpanded)
+                assertFalse("Folded action" in groupExpanded, groupExpanded)
+
+                note.toggle()
+                withContext(Dispatchers.Default) {
+                    withTimeout(5.seconds) { note.state.first { it is MessageCommitHistoryItemState.Expanded } }
+                }
+                val expanded = settleRendererFrames() ?: awaitSnapshot()
+                assertTrue("│ │ > Folded action" in expanded, expanded)
+                assertTrue("\nUnsealed tail\nMore to come\n(0 actions)" in expanded, expanded)
+                assertTrue("\n> Tail action" in expanded, expanded)
+            }
+        } finally {
+            model.close()
+        }
+    }
+
     for (newer in listOf(false, true)) {
         val direction = if (newer) "newer" else "older"
         test("published $direction window cannot borrow old provider readiness before anchored edge input") {

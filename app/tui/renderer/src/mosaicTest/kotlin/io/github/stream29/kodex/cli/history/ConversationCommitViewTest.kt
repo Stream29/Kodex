@@ -364,6 +364,7 @@ val cleanEventViewTest by testSuite {
     }
 
     test("recordedCommandDoesNotObserveLiveProcessCompletionOrRegistryRemoval") {
+        val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
         val session = TestUnifiedExecProcessSession(
             sessionId = 7,
             arguments = ExecCommandArguments(command = "sleep 5", name = "Check background exit", yieldTimeMillis = 10_000),
@@ -375,7 +376,7 @@ val cleanEventViewTest by testSuite {
                 UnifiedExecOutput(
                     chunkId = "chunk",
                     wallTimeSeconds = 0.1,
-                    terminalId = EnvironmentTerminalRef.random(),
+                    terminalId = terminal,
                     originalTokenCount = 0,
                     output = "",
                 ),
@@ -384,7 +385,7 @@ val cleanEventViewTest by testSuite {
         val registry = object : AgentShellSessionRegistry {
             override val activeSessions = MutableStateFlow(mapOf<Int, AgentShellSession>(7 to session))
         }
-        var width by mutableIntStateOf(80)
+        var width by mutableIntStateOf(100)
 
         runMosaicTest {
             assertEquals(
@@ -397,15 +398,15 @@ val cleanEventViewTest by testSuite {
             )
 
             session.completed.value = true
-            width = 81 // Request a draw without relying on a forbidden live-state subscription.
+            width = 101 // Request a draw without relying on a forbidden live-state subscription.
             assertEquals("> Check background exit", awaitSnapshot())
 
             val expanded = clickFirstRow()
-            assertTrue("output(wall_time=0.1s; original_token_count=0):" in expanded)
+            assertTrue("output(terminal_id=${terminal.value}; wall_time=0.1s; original_token_count=0):" in expanded, expanded)
             assertFalse("Process" in expanded)
             assertFalse("session" in expanded)
             registry.activeSessions.value = emptyMap()
-            width = 82
+            width = 102
             assertEquals(expanded, awaitSnapshot())
         }
     }
