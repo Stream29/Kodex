@@ -36,7 +36,12 @@ val cliFailureLoggingTest by testSuite(compartment = { TestCompartment.RealTime 
 
     test("early errors do not create fresh Home directories and write diagnostics only into existing Homes") {
         val home = Path(SystemTemporaryDirectory, "cli-failure-logging-${Random.nextLong()}")
-        val failure = IllegalStateException("outer failure marker", IllegalArgumentException("cause marker"))
+        val fixtureCredential = "opaque-fixture-credential"
+        val failure = CliCredentialFailure(
+            "outer failure marker",
+            IllegalArgumentException("cause marker: $fixtureCredential"),
+            fixtureCredential,
+        )
         val fs = SystemCoroutineFileSystem
         val previousLevel = KotlinLoggingConfiguration.direct.logLevel
         try {
@@ -44,11 +49,15 @@ val cliFailureLoggingTest by testSuite(compartment = { TestCompartment.RealTime 
             val messages = mutableListOf<String>()
             val result = runCliSafely({ logCliFailure(it, home) }, messages::add) { throw failure }
             assertEquals(1, result)
-            assertEquals(listOf("Unable to run Kodex: outer failure marker"), messages)
+            assertContains(messages.single(), "Unable to run Kodex: outer failure marker")
+            assertContains(messages.single(), "Caused by: IllegalArgumentException: cause marker")
+            assertFalse(fixtureCredential in messages.single())
             val stderr = mutableListOf<String>()
             createCliCoroutineExceptionHandler(home = { home }, stderrOutput = stderr::add)
                 .handleException(kotlin.coroutines.EmptyCoroutineContext, failure)
-            assertEquals(listOf("Unhandled CLI coroutine failure: outer failure marker"), stderr)
+            assertContains(stderr.single(), "Unhandled CLI coroutine failure: outer failure marker")
+            assertContains(stderr.single(), "Caused by: IllegalArgumentException: cause marker")
+            assertFalse(fixtureCredential in stderr.single())
             assertFalse(fs.exists(home))
 
             fs.createDirectories(home, mustCreate = true)
@@ -58,6 +67,7 @@ val cliFailureLoggingTest by testSuite(compartment = { TestCompartment.RealTime 
             val diagnostic = fs.readString(failureLog)
             assertContains(diagnostic, "outer failure marker")
             assertContains(diagnostic, "cause marker")
+            assertFalse(fixtureCredential in diagnostic)
         } finally {
             KotlinLoggingConfiguration.direct.logLevel = previousLevel
             suspend fun removeTree(path: Path) {

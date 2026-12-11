@@ -30,7 +30,7 @@ internal suspend fun writeCliTerminalFailure(kodexHome: Path, processId: Long, f
         SystemCoroutineFileSystem.useSink(path, mustCreate = true) { sink ->
             created = true
             SystemCoroutineFileSystem.protectPrivateFile(path)
-            sink.writeBytes(("CLI invocation failed\n" + failure.stackTraceToString() + "\n").encodeToByteArray())
+            sink.writeBytes(("CLI invocation failed\n" + failure.cliDiagnostic(stack = true) + "\n").encodeToByteArray())
             sink.flush()
         }
     } catch (writeFailure: Throwable) {

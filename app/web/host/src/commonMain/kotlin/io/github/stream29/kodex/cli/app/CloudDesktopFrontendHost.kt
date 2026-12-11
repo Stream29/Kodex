@@ -11,8 +11,8 @@ import io.github.stream29.kodex.utils.localstorage.openClientLocalStore
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.header as clientHeader
-import io.ktor.client.request.request as clientRequest
-import io.ktor.client.statement.bodyAsText
+import io.ktor.client.request.prepareRequest
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
 import io.ktor.http.Cookie
 import io.ktor.http.HttpHeaders
@@ -46,8 +46,8 @@ import kotlinx.coroutines.job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
@@ -57,11 +57,6 @@ internal const val DesktopSessionCookieName: String = "kodex_desktop_session"
 private const val MaxSessionBodyBytes: Int = 65_536
 internal val SecretHexPattern = Regex("[0-9a-f]{64}")
 private val AssetSegmentPattern = Regex("[A-Za-z0-9_@.-]+")
-
-private data class RelayTerminalRejection(
-    val status: HttpStatusCode,
-    val message: String,
-)
 
 private class RelayBackend(backendUrl: String, token: String, backendLabel: String?) {
     val endpoint = parseNormalizedBackendEndpoint(backendUrl)
@@ -101,77 +96,132 @@ private fun desktopErrorJson(message: String): String =
         put("hostManagedAuth", true)
     }.toString()
 
-private fun sanitizeUpstreamRejection(rejection: HttpUpgradeRejection): RelayTerminalRejection = when (rejection) {
-    HttpUpgradeRejection.Unauthorized -> RelayTerminalRejection(
-        HttpStatusCode.Unauthorized,
-        "Cloud backend rejected host authentication (HTTP 401).",
-    )
-    HttpUpgradeRejection.Forbidden -> RelayTerminalRejection(
-        HttpStatusCode.Forbidden,
-        "Cloud backend refused host access (HTTP 403).",
-    )
-    HttpUpgradeRejection.UpgradeRequired -> RelayTerminalRejection(
-        HttpStatusCode.UpgradeRequired,
-        "Cloud backend protocol mismatch (HTTP 426). Expected protocol $BackendBusinessProtocol.",
-    )
+private val SessionDiagnosticFields = listOf("error", "message", "detail", "details", "description", "cause", "requestId", "request_id")
+
+private fun JsonObject.sessionDiagnostic(secrets: List<String>, rejected: Boolean): String =
+    (if (rejected) this else JsonObject(filterKeys { it in SessionDiagnosticFields }))
+        .redactDesktopCredentials(secrets).entries.mapNotNull { (key, value) ->
+        val rendered = value.desktopDiagnosticText()
+        rendered.takeIf(String::isNotBlank)?.let { "$key: $it" }
+    }.joinToString("; ")
+
+private class SessionProbe(
+    val status: Int,
+    val requestId: String?,
+    val root: JsonObject?,
+    val bodyDiagnostic: String,
+) {
+    val context: String get() = "HTTP $status" + (requestId?.let { ", requestId: $it" } ?: "")
+
+    fun rejection(): String {
+        val headline = when (classifyHttpUpgradeStatus(status)) {
+            HttpUpgradeRejection.Unauthorized -> "Cloud backend rejected host authentication"
+            HttpUpgradeRejection.Forbidden -> "Cloud backend refused host access"
+            HttpUpgradeRejection.UpgradeRequired -> "Cloud backend protocol mismatch; expected $BackendBusinessProtocol"
+            null -> "Cloud backend rejected the session probe"
+        }
+        return "$headline ($context)" + if (bodyDiagnostic.isEmpty()) "." else ": $bodyDiagnostic"
+    }
 }
 
-private fun parseUpstreamSessionObject(body: String): JsonObject {
-    check(body.encodeToByteArray().size <= MaxSessionBodyBytes) { "Upstream session response is too large." }
-    return (runCatching { Json.parseToJsonElement(body) }.getOrNull() as? JsonObject)
-        ?: error("Upstream session response is not a valid JSON object.")
-}
+private val JsonObject.sessionAuthenticated: Boolean?
+    get() = (get("authenticated") as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
 
-private fun validatePreflightSession(root: JsonObject) {
-    val authenticated = (root["authenticated"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
-    if (authenticated == false) throw DesktopFrontendAuthenticationRequiredException(
-        "Cloud backend rejected host authentication.",
-    )
-    check(authenticated == true) { "Cloud backend rejected host authentication." }
-    val protocol = (root["business_protocol"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
-    if (protocol != BackendBusinessProtocol) {
-        throw BackendPreflightProtocolMismatch(
-            "Cloud backend business protocol (${protocol ?: "missing"}) is incompatible with this client ($BackendBusinessProtocol).",
-        )
+private suspend fun probeRelayBackend(
+    http: HttpClient,
+    backend: RelayBackend,
+    secrets: List<String> = listOf(backend.token),
+): SessionProbe = withContext(Dispatchers.Default) {
+    var observed: SessionProbe? = null
+    try {
+        http.prepareRequest(backend.sessionUrl) {
+            method = HttpMethod.Get
+            clientHeader(HttpHeaders.Authorization, "Bearer ${backend.token}")
+        }.execute { response ->
+            val status = response.status.value
+            val id = response.headers.getAll(HttpHeaders.XRequestId)?.singleOrNull()
+                ?.takeIf { it.isNotBlank() }?.redactDesktopCredentials(secrets)
+            val contentType = response.headers[HttpHeaders.ContentType]?.substringBefore(';')?.trim()
+            observed = SessionProbe(status, id, null, "")
+            val success = status in 200..299
+            val bytes = try {
+                response.bodyAsChannel().readBounded(MaxSessionBodyBytes)
+                    ?: error("Upstream session response exceeds $MaxSessionBodyBytes bytes.")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                return@execute SessionProbe(status, id, null, "Could not read response body: ${failure.desktopDiagnostic(secrets)}")
+            }
+            if (bytes.isEmpty() && !success) return@execute requireNotNull(observed)
+            try {
+                val text = bytes.decodeToString(throwOnInvalidSequence = true)
+                if (!success && (contentType == null || contentType.equals("text/plain", ignoreCase = true)) &&
+                    text.trimStart().firstOrNull() !in listOf('{', '[', '<')
+                ) {
+                    return@execute SessionProbe(status, id, null, text.redactDesktopCredentials(secrets))
+                }
+                val root = DesktopDiagnosticJson.parseToJsonElement(text) as? JsonObject
+                    ?: error("Expected a JSON object for the upstream session response.")
+                val diagnostic = root.sessionDiagnostic(secrets, rejected = !success || root.sessionAuthenticated == false)
+                val bodyDiagnostic = if (success && root.sessionAuthenticated == null) {
+                    "Expected a boolean 'authenticated' field in the session response." +
+                        if (diagnostic.isEmpty()) "" else " $diagnostic"
+                } else diagnostic
+                SessionProbe(status, id, root, bodyDiagnostic)
+            } catch (failure: Exception) {
+                SessionProbe(status, id, null, "Could not decode session response: ${failure.desktopDiagnostic(secrets)}")
+            }
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        val detail = failure.desktopDiagnostic(secrets)
+        val reply = observed ?: error("Session request to ${backend.sessionUrl.redactDesktopCredentials(secrets)} failed: $detail")
+        SessionProbe(reply.status, reply.requestId, null, "Session exchange failed: $detail")
     }
 }
 
 private suspend fun preflightRelayBackend(http: HttpClient, backend: RelayBackend) {
-    val response = withContext(Dispatchers.Default) {
-        try {
-            http.clientRequest(backend.sessionUrl) {
-                method = HttpMethod.Get
-                clientHeader(HttpHeaders.Authorization, "Bearer ${backend.token}")
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Throwable) {
-            throw IllegalStateException("Could not reach cloud backend at ${backend.endpoint.httpBaseUrl}.", failure)
-        }
-    }
-    classifyHttpUpgradeStatus(response.status.value)?.let { rejection ->
-        val message = sanitizeUpstreamRejection(rejection).message
+    val probe = probeRelayBackend(http, backend)
+    classifyHttpUpgradeStatus(probe.status)?.let { rejection ->
+        val message = probe.rejection()
         if (rejection == HttpUpgradeRejection.Unauthorized) throw DesktopFrontendAuthenticationRequiredException(message)
         if (rejection == HttpUpgradeRejection.UpgradeRequired) throw BackendPreflightProtocolMismatch(message)
         throw IllegalStateException(message)
     }
-    check(response.status.value in 200..299) {
-        "Cloud backend preflight failed (HTTP ${response.status.value})."
+    check(probe.status in 200..299) { probe.rejection() }
+    val root = checkNotNull(probe.root) { "Cloud backend preflight (${probe.context}): ${probe.bodyDiagnostic}" }
+    if (root.sessionAuthenticated == false) {
+        throw DesktopFrontendAuthenticationRequiredException(
+            "Cloud backend rejected host authentication (${probe.context}). ${probe.bodyDiagnostic}".trimEnd(),
+        )
     }
-    validatePreflightSession(parseUpstreamSessionObject(response.bodyAsText()))
+    check(root.sessionAuthenticated == true) { "Cloud backend preflight (${probe.context}): ${probe.bodyDiagnostic}" }
+    val protocol = (root["business_protocol"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+    if (protocol != BackendBusinessProtocol) {
+        val observed = protocol?.redactDesktopCredentials(listOf(backend.token)) ?: "missing"
+        throw BackendPreflightProtocolMismatch(
+            "Cloud backend business protocol ($observed) is incompatible with this client ($BackendBusinessProtocol) (${probe.context}).",
+        )
+    }
 }
 
 private fun mergeHostManagedSessionJson(
     root: JsonObject,
     fallbackLabel: String?,
     publicBackendUrl: String,
+    secrets: List<String>,
 ): String = buildJsonObject {
     for (key in listOf("authenticated", "business_protocol", "backend_instance_id", "token_label")) {
-        root[key]?.let { put(key, it) }
+        val value = root[key] as? JsonPrimitive ?: continue
+        when {
+            value.isString -> put(key, value.content.redactDesktopCredentials(secrets))
+            key == "authenticated" || value == JsonNull -> put(key, value)
+        }
     }
     val existingLabel = (root["token_label"] as? JsonPrimitive)?.takeIf { it.isString }?.content
     if (existingLabel.isNullOrBlank() && fallbackLabel != null) {
-        put("token_label", fallbackLabel)
+        put("token_label", fallbackLabel.redactDesktopCredentials(secrets))
     }
     put("hostManagedAuth", true)
     put("backend_url", publicBackendUrl)
@@ -220,6 +270,7 @@ private suspend fun <R> withDesktopRelay(
     // Short-lived HTTP client for session probes.
     val probeHttp = createPlatformHttpClient {
         followRedirects = false
+        expectSuccess = false
         install(HttpTimeout) {
             connectTimeoutMillis = 10_000
             requestTimeoutMillis = 15_000
@@ -241,8 +292,20 @@ private suspend fun <R> withDesktopRelay(
             relayLaunchPath = relayLaunchPath,
             activateRelay = { endpoint, token ->
                 val backend = RelayBackend(endpoint, token, parseNormalizedBackendEndpoint(endpoint).authority)
-                preflightRelayBackend(probeHttp, backend)
-                connectOptions.login.save(backend.endpoint.httpBaseUrl, backend.token)
+                try {
+                    preflightRelayBackend(probeHttp, backend)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    throw IllegalStateException("Backend session preflight failed.", failure)
+                }
+                try {
+                    connectOptions.login.save(backend.endpoint.httpBaseUrl, backend.token)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    throw IllegalStateException("Could not save desktop credentials.", failure)
+                }
                 relayBackend.value = backend
             },
         )
@@ -279,7 +342,7 @@ private suspend fun <R> withDesktopRelay(
                         call.respondDesktopJson(HttpStatusCode.Unauthorized, desktopErrorJson("Desktop host session required."))
                         return@handle
                     }
-                    call.serveDesktopLocalState(localStore, backend.endpoint.httpBaseUrl)
+                    call.serveDesktopLocalState(localStore, backend.endpoint.httpBaseUrl, listOf(sessionSecret, backend.token))
                 }
             }
             installDesktopBusinessRoutes(
@@ -300,7 +363,7 @@ private suspend fun <R> withDesktopRelay(
                         respondDesktopJson(HttpStatusCode.Unauthorized, desktopErrorJson("Desktop host session required."))
                         null
                     } else {
-                        DesktopBusinessUpstream(backend.endpoint.httpBaseUrl, backend.token)
+                        DesktopBusinessUpstream(backend.endpoint.httpBaseUrl, backend.token, sessionSecret)
                     }
                 }
             }
@@ -370,66 +433,53 @@ private suspend fun <R> withDesktopRelay(
                     )
                     return@get
                 }
-                val upstreamResponse = try {
-                    withContext(Dispatchers.Default) {
-                        probeHttp.clientRequest(backend.sessionUrl) {
-                            method = HttpMethod.Get
-                            clientHeader(HttpHeaders.Authorization, "Bearer ${backend.token}")
-                        }
-                    }
+                val secrets = listOf(backend.token, sessionSecret, ticket)
+                val probe = try {
+                    probeRelayBackend(probeHttp, backend, secrets)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (_: Throwable) {
+                } catch (failure: Exception) {
                     call.respondDesktopJson(
                         HttpStatusCode.BadGateway,
-                        desktopErrorJson("Cloud backend is temporarily unreachable."),
+                        desktopErrorJson(failure.desktopDiagnostic(secrets)),
                     )
                     return@get
                 }
-                val statusCode = upstreamResponse.status.value
+                probe.requestId?.takeIf { it.all { ch -> ch in '!'..'~' } && '<' !in it }?.let {
+                    call.response.header(HttpHeaders.XRequestId, it)
+                }
+                val statusCode = probe.status
                 val rejection = classifyHttpUpgradeStatus(statusCode)
-                if (rejection != null) {
-                    val sanitized = sanitizeUpstreamRejection(rejection)
-                    call.respondDesktopJson(sanitized.status, desktopErrorJson(sanitized.message))
-                    return@get
-                }
-                if (statusCode in 500..599) {
-                    call.respondDesktopJson(
-                        HttpStatusCode.ServiceUnavailable,
-                        desktopErrorJson("Cloud backend is temporarily unavailable (HTTP $statusCode)."),
-                    )
-                    return@get
-                }
                 if (statusCode !in 200..299) {
+                    val status = when {
+                        rejection != null -> HttpStatusCode.fromValue(statusCode)
+                        statusCode in 500..599 -> HttpStatusCode.ServiceUnavailable
+                        else -> HttpStatusCode.BadGateway
+                    }
                     call.respondDesktopJson(
-                        HttpStatusCode.BadGateway,
-                        desktopErrorJson("Cloud backend returned unexpected status (HTTP $statusCode)."),
+                        status,
+                        desktopErrorJson(probe.rejection()),
                     )
                     return@get
                 }
-                val root = try {
-                    parseUpstreamSessionObject(upstreamResponse.bodyAsText())
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Throwable) {
+                val root = probe.root
+                if (root == null || root.sessionAuthenticated == null) {
                     call.respondDesktopJson(
                         HttpStatusCode.BadGateway,
-                        desktopErrorJson("Cloud backend returned an invalid session payload."),
+                        desktopErrorJson("Cloud backend session probe (${probe.context}): ${probe.bodyDiagnostic}"),
                     )
                     return@get
                 }
-                val authenticated = (root["authenticated"] as? JsonPrimitive)
-                    ?.takeUnless { it.isString }?.booleanOrNull == true
-                if (!authenticated) {
+                if (root.sessionAuthenticated == false) {
                     call.respondDesktopJson(
                         HttpStatusCode.Unauthorized,
-                        desktopErrorJson("Cloud backend rejected host authentication."),
+                        desktopErrorJson("Cloud backend rejected host authentication (${probe.context}). ${probe.bodyDiagnostic}".trimEnd()),
                     )
                     return@get
                 }
                 call.respondDesktopJson(
                     HttpStatusCode.OK,
-                    mergeHostManagedSessionJson(root, backend.label, backend.endpoint.httpBaseUrl),
+                    mergeHostManagedSessionJson(root, backend.label, backend.endpoint.httpBaseUrl, secrets),
                 )
             }
 
@@ -477,7 +527,7 @@ private suspend fun <R> withDesktopRelay(
                     call.respondDesktopJson(HttpStatusCode.Forbidden, desktopErrorJson("Desktop host session required."))
                     return@asset
                 }
-                staticProxy.serve(call, backend.endpoint.httpBaseUrl, assetPath)
+                staticProxy.serve(call, backend.endpoint.httpBaseUrl, assetPath, listOf(backend.token, sessionSecret, ticket))
             }
             get("/", serveAsset).install(HttpRequestLifecycle) { cancelCallOnClose = true }
             get("/{path...}", serveAsset).install(HttpRequestLifecycle) { cancelCallOnClose = true }

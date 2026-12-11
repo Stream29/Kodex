@@ -7,6 +7,8 @@ import io.github.stream29.kodex.cli.app.cinterop.kodex_desktop_random
 import io.github.stream29.kodex.cli.app.cinterop.kodex_desktop_stop_signal
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.usePinned
+import platform.posix.fputs
+import platform.posix.stderr
 
 public actual fun newDesktopSecret(): String {
     val bytes = ByteArray(32)
@@ -27,3 +29,7 @@ public actual fun installDesktopSignals() {
 }
 
 public actual fun desktopStopSignalReceived(): Boolean = kodex_desktop_stop_signal() != 0
+
+internal actual fun logDesktopDiagnostic(message: String) {
+    fputs("Desktop host: $message\n", stderr)
+}

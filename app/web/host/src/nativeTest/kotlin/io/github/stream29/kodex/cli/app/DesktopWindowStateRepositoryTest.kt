@@ -99,18 +99,25 @@ val desktopWindowStateRepositoryTest by testSuite {
     test("uses the default and reports an unsuccessful save when the store is unavailable") {
         val store = inMemoryClientLocalStore()
         store.close()
-        val repository = DesktopWindowStateRepository(store)
+        val messages = mutableListOf<String>()
+        val repository = DesktopWindowStateRepository(store) { messages += it }
         assertEquals(DefaultPlacement, repository.load())
         assertFalse(repository.save(WindowPlacement(WindowSize(800, 600))))
+        assertEquals(2, messages.size)
+        assertTrue("load window placement" in messages[0] && "closed" in messages[0])
+        assertTrue("save window placement" in messages[1] && "closed" in messages[1])
     }
 }
 
 private suspend fun assertFallback(vararg payloads: String) {
     inMemoryClientLocalStore().use { store ->
-        val repository = DesktopWindowStateRepository(store)
+        val messages = mutableListOf<String>()
+        val repository = DesktopWindowStateRepository(store) { messages += it }
         for (payload in payloads) {
             store.put(LocalStorageScope.Device, "desktop.window", "main", payload)
             assertEquals(DefaultPlacement, repository.load(), payload)
         }
+        assertEquals(payloads.size, messages.size)
+        assertTrue(messages.all { "load window placement (desktop.window/main)" in it })
     }
 }

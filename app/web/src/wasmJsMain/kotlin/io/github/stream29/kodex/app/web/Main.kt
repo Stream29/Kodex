@@ -31,7 +31,6 @@ import io.github.stream29.kodex.cli.app.withFrontendApplication
 import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
 import io.github.stream29.kodex.rpc.browser.CloudSessionException
 import io.github.stream29.kodex.rpc.browser.CloudSessionStatus
-import io.github.stream29.kodex.rpc.browser.fetchCloudSession
 import io.github.stream29.kodex.rpc.browser.withCloudBrowserBusinessClient
 import io.github.stream29.kodex.rpc.local.BackendConnectionState
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
@@ -40,6 +39,8 @@ import io.github.stream29.kodex.utils.localstorage.openClientLocalStore
 import kotlinx.browser.document
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.await
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -65,7 +66,7 @@ internal fun openWebClientLocalStore(hostManagedAuth: Boolean): ClientLocalStore
 public actual fun main(args: Array<String>) {
     val app = document.getElementById("kodex-app") as HTMLElement
     ComposeViewport(app) {
-        val host = remember { BrowserCloudHost(browserBaseUrl()) }
+        val host = remember { BrowserCloudHost() }
         WithBrowserComponentRenderers { UiTheme { CloudBrowserApplication(host) } }
     }
 }
@@ -88,9 +89,13 @@ internal class CloudWorkspace(
     val content: @Composable (SettingsHostCapabilities, BrowserSessionDisplay) -> Unit,
 )
 
-private class BrowserCloudHost(private val baseUrl: String) : CloudBrowserHost {
+private class BrowserCloudHost : CloudBrowserHost {
     override fun isHostManaged() = isBrowserHostManaged()
-    override suspend fun fetchSession() = fetchCloudSession(baseUrl)
+    override suspend fun fetchSession(): CloudSessionStatus {
+        val result = fetchBrowserSession().await()
+        result.failure?.let { throw CloudSessionException(it, hostManagedAuth = result.hostManaged) }
+        return CloudSessionStatus(result.authenticated, result.protocol, result.tokenLabel, result.hostManaged, result.backendUrl)
+    }
     override suspend fun withWorkspace(status: CloudSessionStatus, show: suspend (CloudWorkspace) -> Unit) {
         withCloudBrowserBusinessClient { http ->
             withFrontendApplication(httpFrontendServices(http), backendUrl = status.backendUrl) { app ->
@@ -108,9 +113,24 @@ private class BrowserCloudHost(private val baseUrl: String) : CloudBrowserHost {
             }
         }
     }
-    override suspend fun signOut() { signOutBrowserSession().await() }
+    override suspend fun signOut() {
+        signOutBrowserSession().await()?.let { throw IllegalStateException(it.toString()) }
+    }
     override suspend fun waitForSignIn(reason: String?) { waitForBrowserSignIn(reason).await() }
     override fun reloadPage() = reloadBrowserPage()
+}
+
+private fun Throwable.browserDiagnostic(): String = buildString {
+    val visited = mutableSetOf<Throwable>()
+    fun appendFailure(failure: Throwable, prefix: String) {
+        if (!visited.add(failure)) return
+        if (isNotEmpty()) append('\n')
+        append(prefix).append(failure::class.simpleName ?: "Error")
+        failure.message?.takeIf(String::isNotBlank)?.let { append(": ").append(protectBrowserDiagnostic(it)) }
+        failure.cause?.let { appendFailure(it, "Caused by: ") }
+        failure.suppressedExceptions.forEach { appendFailure(it, "Suppressed: ") }
+    }
+    appendFailure(this@browserDiagnostic, "")
 }
 
 @Composable
@@ -128,23 +148,28 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
     LaunchedEffect(retry) {
         message = null
         phase = CloudAuthPhase.CheckingSession
+        var workspaceFailure: String? = null
         try {
             var status = host.fetchSession()
             while (true) {
                 hostManagedAuth = hostManagedAuth || status.hostManagedAuth || host.isHostManaged()
                 if (!status.authenticated) {
                     if (hostManagedAuth) {
+                        message = "The desktop host did not confirm an authenticated session."
                         phase = CloudAuthPhase.Unavailable
                         break
                     }
                     phase = CloudAuthPhase.BrowserSignIn
-                    host.waitForSignIn()
+                    host.waitForSignIn(workspaceFailure)
+                    workspaceFailure = null
                     phase = CloudAuthPhase.CheckingSession
                     status = host.fetchSession()
                     continue
                 }
                 if (status.businessProtocol != BackendBusinessProtocol) {
-                    message = "Cloud backend business protocol (${status.businessProtocol}) is incompatible with this Web client ($BackendBusinessProtocol)."
+                    message = protectBrowserDiagnostic(
+                        "Cloud backend business protocol (${status.businessProtocol}) is incompatible with this Web client ($BackendBusinessProtocol).",
+                    )
                     phase = CloudAuthPhase.Unavailable
                     break
                 }
@@ -154,7 +179,7 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
                 tokenLabel = status.tokenLabel
                 phase = CloudAuthPhase.Authenticated
                 var expired: String? = null
-                val connectionFailure = try {
+                workspaceFailure = try {
                     host.withWorkspace(status) { app ->
                         application = app
                         try {
@@ -166,18 +191,19 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
                     null
                 } catch (cancelled: CancellationException) {
                     throw cancelled
-                } catch (failure: Exception) {
+                } catch (failure: Throwable) {
+                    currentCoroutineContext().ensureActive()
                     if (failure is CloudSessionException && failure.hostManagedAuth) {
                         hostManagedAuth = true
                     }
-                    failure.message
+                    failure.browserDiagnostic()
                 } finally {
                     application = null
                     tokenLabel = null
                 }
 
                 expired?.let { diagnostic ->
-                    message = "Authentication expired. Sign in again.\n$diagnostic"
+                    message = "Authentication expired. Sign in again.\n${protectBrowserDiagnostic(diagnostic)}"
                     phase = if (hostManagedAuth) CloudAuthPhase.Unavailable else CloudAuthPhase.BrowserSignIn
                 }
                 if (expired != null) {
@@ -195,17 +221,18 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
                     status = host.fetchSession()
                     if (!status.authenticated) continue
                 }
-                message = connectionFailure ?: "Could not connect to the cloud backend."
+                message = workspaceFailure ?: "The cloud connection closed before establishing a workspace."
                 phase = CloudAuthPhase.Unavailable
                 break
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (failure: Exception) {
+        } catch (failure: Throwable) {
+            currentCoroutineContext().ensureActive()
             if (failure is CloudSessionException && failure.hostManagedAuth) {
                 hostManagedAuth = true
             }
-            message = failure.message ?: "Unable to reach the cloud backend."
+            message = listOfNotNull(workspaceFailure, failure.browserDiagnostic()).joinToString("\n")
             phase = CloudAuthPhase.Unavailable
         }
     }
@@ -221,8 +248,9 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
                 retry++
             } catch (cancelled: CancellationException) {
                 throw cancelled
-            } catch (_: Throwable) {
-                signOutFailure = "Sign-out request failed."
+            } catch (failure: Throwable) {
+                currentCoroutineContext().ensureActive()
+                signOutFailure = failure.browserDiagnostic()
                 signingOut = false
             }
         }
@@ -235,6 +263,7 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
     val connectionFailure = app?.connectionFailureReason?.collectAsState()?.value
     val isDisconnected = connectionState == BackendConnectionState.Failed || phase == CloudAuthPhase.Unavailable
     val bannerMessage = message ?: connectionFailure?.takeIf { connectionState == BackendConnectionState.Failed }
+        ?.let(::protectBrowserDiagnostic)
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val viewportHeight = maxHeight
@@ -366,14 +395,26 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
     }
 }
 
-@JsFun("() => globalThis.kodexBrowserAuth.baseUrl")
-private external fun browserBaseUrl(): String
+private external interface BrowserSessionResult : JsAny {
+    val authenticated: Boolean
+    val protocol: String
+    val tokenLabel: String?
+    val hostManaged: Boolean
+    val backendUrl: String?
+    val failure: String?
+}
+
+@JsFun("() => globalThis.kodexBrowserAuth.workspaceSession()")
+private external fun fetchBrowserSession(): Promise<BrowserSessionResult>
 
 @JsFun("() => globalThis.kodexBrowserAuth.isHostManaged()")
 private external fun isBrowserHostManaged(): Boolean
 
-@JsFun("() => globalThis.kodexBrowserAuth.signOut()")
-private external fun signOutBrowserSession(): Promise<JsAny?>
+@JsFun("(text) => globalThis.kodexBrowserAuth?.diagnosticText(text) ?? text")
+private external fun protectBrowserDiagnostic(text: String): String
+
+@JsFun("() => globalThis.kodexBrowserAuth.signOutDiagnostic()")
+private external fun signOutBrowserSession(): Promise<JsString?>
 
 @JsFun("(reason) => globalThis.kodexBrowserAuth.waitForSignIn(reason)")
 private external fun waitForBrowserSignIn(reason: String?): Promise<JsAny?>

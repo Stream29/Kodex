@@ -19,6 +19,37 @@ import kotlin.test.assertTrue
 import kotlin.test.fail
 
 val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("config status reports the auth YAML syntax location without exposing either token") {
+        withCliSandbox { root ->
+            val fs = SystemCoroutineFileSystem
+            val auth = Path(root, "auth.yml")
+            val yaml = """
+                backend_url: https://example.test
+                client_token: client-fixture-secret
+                daemon:
+                  token: daemon-fixture-secret
+                  environment_id: [runner
+            """.trimIndent()
+            fs.writeString(auth, yaml)
+            val stderr = mutableListOf<String>()
+            val exit = dispatchCli(listOf("config", "status"), { text, _ -> fail(text) }, forward = { fail("Not local") }) {
+                runCliSafely({}, stderr::add) {
+                    executeCliConfigCommand(
+                        assertIs<ConfigLeafCommand>(it), env = { null }, defaultHome = { root }, fileSystem = fs,
+                        writeStdout = { fail("Invalid auth cannot produce a status receipt") },
+                    )
+                }
+            }
+            assertEquals(1, exit)
+            val diagnostic = stderr.single()
+            for (detail in listOf(auth.toString(), "line ", "column ", "Caused by:")) {
+                assertContains(diagnostic, detail)
+            }
+            assertFalse("client-fixture-secret" in diagnostic || "daemon-fixture-secret" in diagnostic)
+            assertEquals(yaml, fs.readString(auth))
+        }
+    }
+
     test("config login, status, and logout manage local auth without printing the bearer") {
         withCliSandbox { root ->
             val fs = SystemCoroutineFileSystem

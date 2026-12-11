@@ -52,13 +52,16 @@ internal val cloudBrowserApplicationTest by testSuite {
             renderAccess = false
             scene.await { host.visibleSession == null }
             assertFalse(host.logoutRequests.single().isCancelled)
-            host.logoutRequests.single().completeExceptionally(IllegalStateException("simulated transport error"))
+            host.logoutRequests.single().completeExceptionally(
+                IllegalStateException("sign-out transport failed", IllegalArgumentException("simulated transport error")),
+            )
             renderAccess = true
             scene.await { host.visibleSession?.signOut?.failure != null }
-            assertEquals("Sign-out request failed.", host.visibleSession?.signOut?.failure)
+            val signOutDiagnostic = "IllegalStateException: sign-out transport failed\nCaused by: IllegalArgumentException: simulated transport error"
+            assertEquals(signOutDiagnostic, host.visibleSession?.signOut?.failure)
             assertFalse(assertNotNull(host.visibleSession?.signOut).pending)
             assertEquals(listOf("open"), host.lifecycle)
-            assertFalse(scene.has("Sign-out request failed.")) // Only the actual Settings Access renderer may show it.
+            assertFalse(scene.has(signOutDiagnostic)) // Only the actual Settings Access renderer may show it.
 
             assertNotNull(host.visibleSession?.signOut).request()
             scene.await { host.visibleSession?.signOut?.pending == true && host.logoutRequests.size == 2 }
@@ -148,9 +151,12 @@ internal val cloudBrowserApplicationTest by testSuite {
             hostScene(host) { scene ->
                 host.probe.complete(Unit)
                 scene.await { scene.has("Connecting to the cloud backend…") }
-                host.connect.completeExceptionally(IllegalStateException("Fixture connection failure"))
+                host.connect.completeExceptionally(
+                    IllegalStateException("Fixture connection failure", IllegalArgumentException("Transport unavailable")),
+                )
                 val title = if (desktop) "Desktop Host Connection Unavailable" else "Cloud Connection Unavailable"
-                scene.await { scene.has(title) && scene.has("Fixture connection failure") }
+                val diagnostic = "IllegalStateException: Fixture connection failure\nCaused by: IllegalArgumentException: Transport unavailable"
+                scene.await { scene.has(title) && scene.has(diagnostic) }
                 scene.assertNoWorkspace()
                 assertTrue(scene.has("Retry"))
                 assertEquals(!desktop, scene.has("刷新页面"))

@@ -36,7 +36,7 @@ private val mockBackend = CloudBackendConfig("https://example.test/edge", "mock-
 private val fs = SystemCoroutineFileSystem
 
 val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("short commands and help pass through POST /cli with exact text and authoritative exits") {
+    test("short commands and help pass through POST /api/cli with exact text and authoritative exits") {
         val commands = listOf(
             listOf("tool", "list"),
             listOf("schedule", "list", "--agent", "42"),
@@ -46,7 +46,7 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
         var requests = 0
         withMockClient(MockEngine { request ->
             assertEquals(HttpMethod.Post, request.method)
-            assertEquals("${mockBackend.backendUrl}/cli", request.url.toString())
+            assertEquals("${mockBackend.backendUrl}/api/cli", request.url.toString())
             val index = requests++
             assertEquals(CliRequest(commands[index], tty = false, stdin = "piped\n"), request.decodeCli())
             val success = index % 2 == 0
@@ -142,6 +142,47 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals("partial" to false, lines.first())
             assertTrue(lines.last().second)
             assertContains(lines.last().first, "outcome is unknown")
+            if (tail.isEmpty()) assertContains(lines.last().first, "CLI stream ended without an exit frame")
+        }
+    }
+
+    test("no exit header reports HTTP status, correlation and non-credential response text on stderr") {
+        for (status in listOf(401, 403, 404, 500, 502)) {
+            val detail = "backend detail for HTTP $status"
+            val reply = """{"error":"$detail (${mockBackend.token})","requestId":"req-body","refresh_token":"new-secret"}"""
+            val messages = mutableListOf<Pair<String, Boolean>>()
+            var reported: Throwable? = null
+            var requests = 0
+            withMockClient(MockEngine {
+                requests++
+                respond(reply, HttpStatusCode.fromValue(status), headersOf("X-Request-Id", "req-header"))
+            }) { client ->
+                val exit = runCliSafely({ reported = it }, { messages += it to true }) {
+                    mockForward(client, listOf("tool", "list"), output = { text, error -> messages += text to error })
+                }
+                assertEquals(1, exit)
+            }
+            assertEquals(1, requests)
+            val (message, error) = messages.single()
+            assertTrue(error)
+            for (expected in listOf("POST /api/cli", "HTTP $status", detail, "req-header", "req-body", CliWireProtocol.ExitCodeHeader)) {
+                assertContains(message, expected)
+            }
+            assertFalse(mockBackend.token in message || "new-secret" in message)
+            assertEquals(status >= 500, reported is CliOutcomeUnknown)
+        }
+    }
+
+    test("an oversized response reports its status and body limit without echoing partial data") {
+        val body = "private-partial-body-marker".padEnd(64 * 1024 + 1, 'x')
+        withMockClient(MockEngine { respond(body, HttpStatusCode.BadGateway) }) { client ->
+            val messages = mutableListOf<String>()
+            val exit = runCliSafely({}, messages::add) { mockForward(client, listOf("tool", "list")) }
+            assertEquals(1, exit)
+            val diagnostic = messages.single()
+            assertContains(diagnostic, "HTTP 502")
+            assertContains(diagnostic, "65536-byte diagnostic limit")
+            assertFalse("private-partial-body-marker" in diagnostic)
         }
     }
 
@@ -195,7 +236,7 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("oversized UTF-8 stdin never reaches POST /cli") {
+    test("oversized UTF-8 stdin never reaches POST /api/cli") {
         withMockClient(MockEngine { fail("POST sent oversize stdin") }) { client ->
             assertFailsWith<IllegalArgumentException> {
                 mockForward(client, listOf("dynamic", "tool"), readStdin = { "é".repeat(CliWireProtocol.MaxStdinBytes / 2 + 1) })
@@ -220,7 +261,7 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
             var calls = 0
             withMockClient(MockEngine { request ->
                 val expected = listOf("file-secret", "env-secret", "explicit-secret", "env-secret")[calls++]
-                assertEquals("https://example.test/edge/cli", request.url.toString())
+                assertEquals("https://example.test/edge/api/cli", request.url.toString())
                 assertEquals("Bearer $expected", request.headers[HttpHeaders.Authorization])
                 assertEquals("42", request.headers[CliWireProtocol.AgentIdHeader])
                 assertEquals("inv-x", request.headers[CliWireProtocol.InvocationIdHeader])
@@ -253,14 +294,15 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
         var calls = 0
         withMockClient(MockEngine {
             when (calls++) {
-                0 -> respond("", HttpStatusCode.TemporaryRedirect, headersOf(HttpHeaders.Location, "/wrong-base/cli"))
+                0 -> respond("Unexpected gateway redirect.", HttpStatusCode.TemporaryRedirect,
+                    headersOf(HttpHeaders.Location, "/wrong-base/api/cli"))
                 1 -> respond("success-looking text", headers = headersOf(HttpHeaders.ContentType, "text/plain"))
                 else -> fail("Unexpected additional request")
             }
         }) { client ->
-            assertContains(
-                assertFailsWith<IllegalStateException> { mockForward(client, listOf("tool", "list")) }.message.orEmpty(), "redirected",
-            )
+            val failure = assertFailsWith<IllegalStateException> { mockForward(client, listOf("tool", "list")) }
+            assertContains(failure.message.orEmpty(), "redirected")
+            assertContains(failure.message.orEmpty(), "Unexpected gateway redirect.")
             assertFailsWith<CliOutcomeUnknown> { mockForward(client, listOf("tool", "list")) }
         }
         assertEquals(2, calls)

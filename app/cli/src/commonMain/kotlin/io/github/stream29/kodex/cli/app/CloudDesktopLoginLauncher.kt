@@ -41,11 +41,14 @@ private suspend fun serveDesktopFrontendWithLogin(
                     token = config.token,
                     backendLabel = cloudBackendDisplayLabel(config.backendUrl),
                     newSecret = ::newDesktopSecret,
-                ) { openFrontend(it) }
+                ) { launchUrl ->
+                    openPrivateDesktopUrl(launchUrl, "Could not open the desktop frontend.", openFrontend)
+                }
             }
-        } catch (_: DesktopFrontendAuthenticationRequiredException) {
+        } catch (rejected: DesktopFrontendAuthenticationRequiredException) {
             // Only an authentication rejection from the existing host's startup preflight
             // switches to sign-in; network, forbidden and protocol failures keep their diagnosis.
+            reportCliRelogin(rejected, config.token) { printCliMessage(it, true) }
         }
     }
 
@@ -67,5 +70,12 @@ private suspend fun serveDesktopFrontendWithLogin(
             save = { url, token -> ClientConfigStore.save(configPath, url, token) },
         ),
         newSecret = ::newDesktopSecret,
-    ) { openFrontend(it) }
+    ) { launchUrl ->
+        openPrivateDesktopUrl(launchUrl, "Could not open desktop sign-in.", openFrontend)
+    }
+}
+
+internal suspend fun openPrivateDesktopUrl(url: String, failureMessage: String, open: suspend (String) -> Int): Int {
+    val ticket = url.substringAfter("?ticket=", missingDelimiterValue = url)
+    return withCliCredentialDiagnostics(failureMessage, ticket) { open(url) }
 }

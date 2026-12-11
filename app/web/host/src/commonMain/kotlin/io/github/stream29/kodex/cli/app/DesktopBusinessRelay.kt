@@ -34,6 +34,7 @@ import io.ktor.server.response.header
 import io.ktor.server.response.respond
 import io.ktor.server.response.respondBytes
 import io.ktor.server.response.respondBytesWriter
+import io.ktor.server.response.respondText
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.route
 import io.ktor.util.AttributeKey
@@ -53,6 +54,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.readByteArray
+import kotlinx.serialization.json.JsonObject
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -67,7 +69,7 @@ private val DesktopSse = ContentType.Text.EventStream.withParameter("charset", "
 private val RequestId = Regex("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 // Deliberately not a data class: never include the credential in a diagnostic string.
-internal class DesktopBusinessUpstream(val baseUrl: String, val token: String)
+internal class DesktopBusinessUpstream(val baseUrl: String, val token: String, val sessionSecret: String)
 
 internal fun newDesktopUpstreamHttpClient(): HttpClient = createPlatformHttpClient {
     followRedirects = false
@@ -127,6 +129,8 @@ internal fun Route.installDesktopBusinessRoutes(
             }
             val upstream = call.authorize() ?: return@handle
             val headers = call.request.headers
+            val secrets = listOf(upstream.token, upstream.sessionSecret)
+            val target = "$verb $uri".redactDesktopCredentials(secrets)
             val protocol = headers.getAll(BusinessProtocolHeader)?.singleOrNull()
             if (post && protocol != BackendBusinessProtocol) {
                 call.respond(HttpStatusCode.Forbidden)
@@ -146,22 +150,31 @@ internal fun Route.installDesktopBusinessRoutes(
                     call.readRelayBody(if (post) DesktopBusinessMaxBodyBytes else 0)
                 }
             } catch (rejected: RelayInputRejected) {
-                call.respond(rejected.status)
+                call.respondText(requireNotNull(rejected.message), status = rejected.status)
                 return@handle
-            } catch (_: TimeoutCancellationException) {
+            } catch (failure: TimeoutCancellationException) {
                 currentCoroutineContext().ensureActive()
-                call.respond(HttpStatusCode.GatewayTimeout)
+                call.respondRelayDiagnostic("Timed out reading relay request for $target: ${failure.desktopDiagnostic(secrets)}",
+                    HttpStatusCode.GatewayTimeout)
                 return@handle
-            } catch (_: Exception) {
+            } catch (failure: Exception) {
                 currentCoroutineContext().ensureActive()
-                call.respond(HttpStatusCode.BadRequest)
+                call.respondRelayDiagnostic("Could not read relay request for $target: ${failure.desktopDiagnostic(secrets)}",
+                    HttpStatusCode.BadRequest)
                 return@handle
             }
             // A fresh engine avoids native Curl's stale-connection resend for commands.
             val isolated = nonces != null || (post && !acceptsSse)
-            val client = if (isolated) newClient() else shared
+            val client = try {
+                if (isolated) newClient() else shared
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                call.respondRelayDiagnostic("Could not initialize upstream relay for $target: ${failure.desktopDiagnostic(secrets)}",
+                    HttpStatusCode.BadGateway)
+                return@handle
+            }
             try {
-                call.relayBusinessResponse(acceptsSse, deadline) { deliver ->
+                call.relayBusinessResponse(acceptsSse, deadline, target, secrets) { deliver ->
                     client.prepareRequest(upstream.baseUrl + uri) {
                         method = verb
                         header(HttpHeaders.Authorization, "Bearer ${upstream.token}")
@@ -254,7 +267,7 @@ private fun String.decodeTargetComponent(): String? {
     return runCatching { bytes.decodeToString(endIndex = count, throwOnInvalidSequence = true) }.getOrNull()
 }
 
-private class RelayInputRejected(val status: HttpStatusCode) : Exception()
+private class RelayInputRejected(val status: HttpStatusCode, message: String) : Exception(message)
 
 private fun String?.isRelayMediaType(expected: ContentType): Boolean {
     val parsed = this?.let { runCatching { ContentType.parse(it) }.getOrNull() } ?: return false
@@ -265,100 +278,157 @@ private fun String?.isRelayMediaType(expected: ContentType): Boolean {
 private suspend fun ApplicationCall.readRelayBody(limit: Int): ByteArray {
     val headers = request.headers
     val media = headers.getAll(HttpHeaders.ContentType)
-    if (headers.getAll(HttpHeaders.ContentEncoding)?.let { it != listOf("identity") } == true ||
-        (limit != 0 && media != null && !media.singleOrNull().isRelayMediaType(DesktopJson))
-    ) throw RelayInputRejected(HttpStatusCode.UnsupportedMediaType)
+    if (headers.getAll(HttpHeaders.ContentEncoding)?.let { it != listOf("identity") } == true) {
+        throw RelayInputRejected(HttpStatusCode.UnsupportedMediaType, "Relay requests only support identity Content-Encoding.")
+    }
+    if (limit != 0 && media != null && !media.singleOrNull().isRelayMediaType(DesktopJson)) {
+        throw RelayInputRejected(HttpStatusCode.UnsupportedMediaType, "Relay requests require a single UTF-8 application/json Content-Type.")
+    }
     val count = headers[HttpHeaders.ContentLength]?.toLongOrNull()
-    val tooLarge = if (limit == 0) HttpStatusCode.BadRequest else HttpStatusCode.PayloadTooLarge
-    if (count != null && count > limit) throw RelayInputRejected(tooLarge)
-    val bytes = receiveChannel().readBounded(limit) ?: throw RelayInputRejected(tooLarge)
+    fun oversized() = if (limit == 0) {
+        RelayInputRejected(HttpStatusCode.BadRequest, "GET relay requests cannot carry a request body.")
+    } else {
+        RelayInputRejected(HttpStatusCode.PayloadTooLarge, "Relay request body exceeds $limit bytes.")
+    }
+    if (count != null && count > limit) throw oversized()
+    val bytes = receiveChannel().readBounded(limit) ?: throw oversized()
     // Existing bodyless commands omit Content-Type. A non-empty POST still requires JSON.
     if (limit != 0 && bytes.isNotEmpty() && media == null) {
-        throw RelayInputRejected(HttpStatusCode.UnsupportedMediaType)
+        throw RelayInputRejected(HttpStatusCode.UnsupportedMediaType, "Relay POST with a body requires Content-Type application/json.")
     }
     return bytes
 }
 
-internal suspend fun ByteReadChannel.readBounded(limit: Int): ByteArray? =
-    readBuffer(limit.toLong() + 1).readByteArray().takeIf { it.size <= limit }
+internal suspend fun ByteReadChannel.readBounded(limit: Int): ByteArray? {
+    val bytes = readBuffer(limit.toLong() + 1).readByteArray()
+    if (bytes.size > limit) return null
+    closedCause?.let { throw it }
+    return bytes
+}
 
 private class RelayReply(val response: HttpResponse, val body: ByteReadChannel)
+
+private suspend fun ApplicationCall.respondRelayDiagnostic(message: String, status: HttpStatusCode) {
+    val bytes = message.encodeToByteArray()
+    val suffix = "\n[Relay diagnostic exceeds $ErrorBytes bytes.]"
+    val text = if (bytes.size <= ErrorBytes) message
+        else bytes.decodeToString(endIndex = ErrorBytes - suffix.length - 2) + suffix
+    respondText(text, status = status)
+}
 
 private suspend fun ApplicationCall.relayBusinessResponse(
     acceptsSse: Boolean,
     deadline: TimeSource.Monotonic.ValueTimeMark,
+    target: String,
+    secrets: List<String>,
     exchange: suspend ((RelayReply) -> Unit) -> Unit,
 ) = coroutineScope {
-    val headers = CompletableDeferred<RelayReply?>()
+    val headers = CompletableDeferred<Result<RelayReply>>()
     val reader = launch {
         try {
-            exchange { headers.complete(it) }
-        } catch (_: Exception) {
+            exchange { headers.complete(Result.success(it)) }
+        } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
+            if (!headers.complete(Result.failure(failure))) {
+                logDesktopDiagnostic("Upstream relay exchange failed for $target: ${failure.desktopDiagnostic(secrets)}")
+            }
         } finally {
-            headers.complete(null)
+            if (!headers.isCompleted) headers.complete(Result.failure(IllegalStateException("No response headers received.")))
         }
     }
     try {
-        val reply = withTimeoutOrNull(deadline - TimeSource.Monotonic.markNow()) { headers.await() }
-        if (reply == null) {
-            respond(if (deadline.hasPassedNow()) HttpStatusCode.GatewayTimeout else HttpStatusCode.BadGateway)
+        val outcome = withTimeoutOrNull(deadline - TimeSource.Monotonic.markNow()) { headers.await() }
+        if (outcome == null) {
+            respondRelayDiagnostic("Timed out waiting for upstream relay headers for $target.", HttpStatusCode.GatewayTimeout)
+            return@coroutineScope
+        }
+        val reply = outcome.getOrElse { failure ->
+            respondRelayDiagnostic("Upstream relay exchange failed for $target: ${failure.desktopDiagnostic(secrets)}",
+                HttpStatusCode.BadGateway)
             return@coroutineScope
         }
         val status = HttpStatusCode.fromValue(reply.response.status.value)
         val upstream = reply.response.headers
-        val mediaType = upstream.getAll(HttpHeaders.ContentType)?.singleOrNull()
+        val mediaTypes = upstream.getAll(HttpHeaders.ContentType)
+        val mediaType = mediaTypes?.singleOrNull()
         // In particular, never forward Location, Set-Cookie, Authorization, other origin's
         // policies, transfer framing, or a redirect response body. Status descriptions are local.
         val success = status == HttpStatusCode.OK || status == HttpStatusCode.NoContent ||
             status.value == BusinessControlAcceptedStatus
         val error = status.value in 400..599
         val encodings = upstream.getAll(HttpHeaders.ContentEncoding).orEmpty() + reply.response.engineDecompressions
-        if ((!success && !error) || (encodings.isNotEmpty() && encodings != listOf("identity"))) {
-            respond(HttpStatusCode.BadGateway)
+        val requestId = upstream.getAll(HttpHeaders.XRequestId)?.singleOrNull()?.takeIf {
+            RequestId.matches(it) && it.redactDesktopCredentials(secrets) == it
+        }
+        requestId?.let { response.header(HttpHeaders.XRequestId, it) }
+        val context = "$target (upstream HTTP ${status.value}${requestId?.let { ", requestId: $it" } ?: ""})"
+        if (!success && !error) {
+            respondRelayDiagnostic("Unexpected upstream relay response status for $context.", HttpStatusCode.BadGateway)
             return@coroutineScope
         }
-        fun copyRequestId() {
-            upstream.getAll(HttpHeaders.XRequestId)?.singleOrNull()?.takeIf(RequestId::matches)?.let {
-                response.header(HttpHeaders.XRequestId, it)
+        if (encodings.isNotEmpty() && encodings != listOf("identity")) {
+            val encoding = encodings.joinToString().redactDesktopCredentials(secrets)
+            respondRelayDiagnostic("Unsupported upstream Content-Encoding for $context: $encoding.", HttpStatusCode.BadGateway)
+            return@coroutineScope
+        }
+        val limit = if (error) ErrorBytes else DesktopBusinessMaxBodyBytes
+        suspend fun readBody(): ByteArray? = try {
+            withTimeout(deadline - TimeSource.Monotonic.markNow()) {
+                reply.body.readBounded(limit) ?: error("Upstream response body exceeds $limit bytes.")
             }
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            val localStatus = when {
+                error -> status
+                failure is TimeoutCancellationException -> HttpStatusCode.GatewayTimeout
+                else -> HttpStatusCode.BadGateway
+            }
+            respondRelayDiagnostic("Could not read upstream response body for $context: ${failure.desktopDiagnostic(secrets)}",
+                localStatus)
+            null
         }
         when {
-            success && status == HttpStatusCode.NoContent -> {
-                copyRequestId()
-                respond(status)
-            }
+            success && status == HttpStatusCode.NoContent -> respond(status)
             status == HttpStatusCode.OK && acceptsSse && mediaType.isRelayMediaType(DesktopSse) -> {
-                copyRequestId()
                 respondBytesWriter(DesktopSse, status) {
                     try {
                         relaySse(reply.body, DesktopBusinessMaxBodyBytes, SseIdle)
-                    } catch (_: Exception) {
+                    } catch (failure: Exception) {
                         currentCoroutineContext().ensureActive()
                         // End the stream without appending a synthetic frame after a partial one.
+                        logDesktopDiagnostic("Upstream SSE interrupted for $context: ${failure.desktopDiagnostic(secrets)}")
                     }
                 }
             }
             !mediaType.isRelayMediaType(DesktopJson) -> {
-                copyRequestId()
-                respond(if (error) status else HttpStatusCode.BadGateway)
+                val expected = if (acceptsSse && success) "text/event-stream or application/json" else "application/json"
+                val actual = mediaTypes?.joinToString()?.redactDesktopCredentials(secrets) ?: "missing"
+                val message = "Unexpected upstream Content-Type for $context: expected $expected, got $actual."
+                val detail = if (error && mediaType.isRelayMediaType(ContentType.Text.Plain)) {
+                    (readBody() ?: return@coroutineScope).decodeToString().redactDesktopCredentials(secrets)
+                } else ""
+                respondRelayDiagnostic(if (detail.isBlank()) message else "$message $detail",
+                    if (error) status else HttpStatusCode.BadGateway)
             }
             else -> {
-                val bytes = try {
-                    withTimeout(deadline - TimeSource.Monotonic.markNow()) {
-                        reply.body.readBounded(if (error) ErrorBytes else DesktopBusinessMaxBodyBytes)
+                val bytes = readBody() ?: return@coroutineScope
+                if (!error) {
+                    respondBytes(bytes, DesktopJson, status)
+                } else {
+                    val safe = try {
+                        val root = DesktopDiagnosticJson.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true))
+                        check(root is JsonObject) { "Expected a JSON error object." }
+                        val redacted = root.redactDesktopCredentials(secrets)
+                        if (root == redacted) bytes else redacted.toString().encodeToByteArray()
+                    } catch (failure: Exception) {
+                        respondRelayDiagnostic("Could not decode upstream relay error for $context: ${failure.desktopDiagnostic(secrets)}",
+                            status)
+                        return@coroutineScope
                     }
-                } catch (_: Exception) {
-                    currentCoroutineContext().ensureActive()
-                    null
+                    // Redaction and re-encoding must also stay inside the original wire limit.
+                    if (safe.size <= ErrorBytes) respondBytes(safe, DesktopJson, status)
+                    else respondRelayDiagnostic("Redacted upstream error body for $context exceeds $ErrorBytes bytes.", status)
                 }
-                copyRequestId()
-                if (bytes != null) respondBytes(bytes, DesktopJson, status)
-                else respond(when {
-                    error -> status
-                    deadline.hasPassedNow() -> HttpStatusCode.GatewayTimeout
-                    else -> HttpStatusCode.BadGateway
-                })
             }
         }
     } finally {
@@ -381,7 +451,11 @@ private suspend fun ByteWriteChannel.relaySse(
     var errorPrefix = true
     while (true) {
         val count = withTimeout(until - TimeSource.Monotonic.markNow()) { body.readAvailable(buffer, 0, buffer.size) }
-        if (count < 0) return
+        if (count < 0) {
+            body.closedCause?.let { throw it }
+            check(frameBytes == 0) { "Upstream SSE ended mid-frame after $frameBytes bytes." }
+            return
+        }
         if (count == 0) continue
         for (i in 0 until count) {
             val byte = buffer[i]
@@ -392,7 +466,7 @@ private suspend fun ByteWriteChannel.relaySse(
             }
             if (++frameBytes > currentLimit) {
                 if (i != 0) withTimeout(BusinessSseWriteTimeout) { writeFully(buffer, 0, i); flush() }
-                return
+                error("Upstream SSE frame exceeds $currentLimit bytes.")
             }
             if (lf && previousLf) {
                 frameBytes = 0

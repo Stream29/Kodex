@@ -16,12 +16,11 @@ internal fun createCliCoroutineExceptionHandler(
 ): CoroutineExceptionHandler = CoroutineExceptionHandler { context, failure ->
     val directActive = KotlinLoggingConfiguration.direct.logLevel != Level.OFF
     if (directActive) {
-        CliLogger.error(failure) { "Unhandled CLI coroutine failure in $context" }
+        CliLogger.error { "Unhandled CLI coroutine failure in $context\n${failure.cliDiagnostic(stack = true)}" }
     }
     runCatching { reportFailure(failure, home()) }
     if (!directActive) {
-        val summary = failure.message ?: failure::class.simpleName ?: "unknown failure"
-        stderrOutput("Unhandled CLI coroutine failure: $summary")
+        stderrOutput("Unhandled CLI coroutine failure: ${failure.cliDiagnostic()}")
     }
 }
 

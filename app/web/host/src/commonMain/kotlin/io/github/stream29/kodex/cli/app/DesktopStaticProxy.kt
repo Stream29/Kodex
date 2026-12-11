@@ -48,19 +48,19 @@ internal expect class DesktopGzipInflater(limit: Int) : AutoCloseable {
 }
 
 internal class DesktopStaticHeaders(status: Int, headers: Headers) {
-    val status = status.also { check(it == 200 || it == 304 || it == 404) { "Unexpected static asset status." } }
+    val status = status.also { check(it == 200 || it == 304 || it == 404) { "Unexpected static asset HTTP status $it." } }
     val gzip = headers.getAll(HttpHeaders.ContentEncoding)?.let { encodings ->
         when (encodings.singleOrNull()?.trim()?.lowercase()) {
             "", "identity" -> false
             "gzip" -> true
-            else -> error("Unexpected asset encoding.")
+            else -> error("Unexpected static asset Content-Encoding: ${encodings.joinToString()}.")
         }
     } ?: false
     val length = headers.getAll(HttpHeaders.ContentLength)?.let { lengths ->
         val value = lengths.singleOrNull()?.takeIf { it.isNotEmpty() && it.all { ch -> ch in '0'..'9' } }
-        val size = checkNotNull(value?.toIntOrNull()) { "Invalid static asset length." }
+        val size = checkNotNull(value?.toIntOrNull()) { "Invalid static asset Content-Length (expected one integer)." }
         check(size <= DesktopAssetMaxWireBytes && (status != 200 || gzip || size <= DesktopAssetMaxBytes)) {
-            "Oversized static asset."
+            "Static asset Content-Length $size exceeds the allowed limit."
         }
         size
     }
@@ -97,7 +97,8 @@ internal class DesktopStaticProxy(
 
     suspend fun closeAndJoin() = owner.cancelAndJoin()
 
-    suspend fun serve(call: ApplicationCall, baseUrl: String, path: String) {
+    suspend fun serve(call: ApplicationCall, baseUrl: String, path: String, secrets: List<String> = emptyList()) {
+        val asset = "$baseUrl/$path".redactDesktopCredentials(secrets)
         val key = baseUrl to path
         val flight = flightsLock.withLock {
             flights.getOrPut(key) {
@@ -111,9 +112,13 @@ internal class DesktopStaticProxy(
         }
         try {
             when (val first = flight.progress.first { it != Progress.Pending }) {
-                is Progress.Failed -> call.respondText(
-                    "Could not load the web asset from the cloud backend.", status = HttpStatusCode.BadGateway,
-                )
+                is Progress.Failed -> {
+                    currentCoroutineContext().ensureActive()
+                    call.respondText(
+                        "Could not load web asset $asset: ${first.cause.desktopDiagnostic(secrets)}",
+                        status = HttpStatusCode.BadGateway,
+                    )
+                }
                 Progress.NotFound -> call.respondText("Not found.", status = HttpStatusCode.NotFound)
                 is Progress.Complete -> {
                     // The browser sees validators for the decoded representation.
@@ -123,11 +128,11 @@ internal class DesktopStaticProxy(
                         call.respond(HttpStatusCode.NotModified)
                     } else {
                         call.respondBytesWriter(ContentType.parse(first.entry.contentType), contentLength = first.size.toLong()) {
-                            flight.copyTo(this)
+                            flight.copyTo(this, asset, secrets)
                         }
                     }
                 }
-                is Progress.Live -> call.respondBytesWriter(first.type) { flight.copyTo(this) }
+                is Progress.Live -> call.respondBytesWriter(first.type) { flight.copyTo(this, asset, secrets) }
                 Progress.Pending -> error("Unexpected pending static asset.")
             }
         } finally {
@@ -159,7 +164,7 @@ internal class DesktopStaticProxy(
         var reader: DesktopAssetReader? = null
         private val readLock = Mutex()
 
-        suspend fun copyTo(channel: ByteWriteChannel) {
+        suspend fun copyTo(channel: ByteWriteChannel, asset: String, secrets: List<String>) {
             val chunk = ByteArray(DesktopAssetChunkBytes)
             var offset = 0
             try {
@@ -180,9 +185,16 @@ internal class DesktopStaticProxy(
                     channel.flush()
                     offset += count
                 }
-            } catch (failure: Throwable) {
-                channel.cancel(failure)
-                throw failure
+            } catch (cancelled: CancellationException) {
+                channel.cancel(cancelled)
+                throw cancelled
+            } catch (failure: Exception) {
+                val diagnostic = "Web asset stream interrupted for $asset: ${failure.desktopDiagnostic(secrets)}"
+                logDesktopDiagnostic(diagnostic)
+                // A response may already be committed. Abort with a safe cause, not a second response.
+                val safeFailure = IllegalStateException(diagnostic)
+                channel.cancel(safeFailure)
+                throw safeFailure
             }
         }
     }
@@ -230,7 +242,7 @@ internal class DesktopStaticProxy(
         part.use {
             fun decode(bytes: ByteArray, count: Int) {
                 context.ensureActive()
-                check(count <= DesktopAssetMaxBytes - decodedBytes) { "Oversized static asset." }
+                check(count <= DesktopAssetMaxBytes - decodedBytes) { "Decoded static asset exceeds $DesktopAssetMaxBytes bytes." }
                 if (decodedBytes < prefix.size) {
                     bytes.copyInto(prefix, decodedBytes, endIndex = minOf(count, prefix.size - decodedBytes))
                 }
@@ -254,12 +266,15 @@ internal class DesktopStaticProxy(
                     }
                 }, receiveBody = { bytes, count ->
                     wireBytes += count
-                    check(wireBytes <= (response.length ?: DesktopAssetMaxWireBytes)) { "Oversized static asset." }
+                    val limit = response.length ?: DesktopAssetMaxWireBytes
+                    check(wireBytes <= limit) { "Static asset transfer exceeds $limit bytes." }
                     val gzip = inflater
                     if (gzip == null) decode(bytes, count) else gzip.push(bytes, count, ::decode)
                 })
                 if (response.status == 200) {
-                    check(response.length == null || response.length == wireBytes) { "Incomplete static asset." }
+                    check(response.length == null || response.length == wireBytes) {
+                        "Incomplete static asset: received $wireBytes of ${response.length} bytes."
+                    }
                     inflater?.finish()
                 }
             } finally {

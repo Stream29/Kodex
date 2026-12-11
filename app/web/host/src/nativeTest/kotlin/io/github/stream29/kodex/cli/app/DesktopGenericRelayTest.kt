@@ -93,6 +93,7 @@ internal suspend fun launchDesktopTestSession(browser: HttpClient, launch: Strin
 
 private const val FuturePath = "/api/future-probe"
 private const val FutureEvent = "event: future\ndata: {\"ready\":true}\n\n"
+private const val RelayRequestId = "12345678-1234-4321-8123-123456789abc"
 
 val desktopGenericRelayTest by testSuite {
     test("same-origin browser can relay 0.15 controls but never forwards CLI paths") {
@@ -268,7 +269,9 @@ val desktopGenericRelayTest by testSuite {
                         val oversized = browser.get("$future?x=${"a".repeat(BusinessMaxUrlBytes)}") { admit() }
                         // CIO can reject a request line over its parser limit before routing.
                         assertTrue(oversized.status in listOf(HttpStatusCode.PayloadTooLarge, HttpStatusCode.BadRequest))
-                        assertLocal(HttpStatusCode.BadRequest, browser.get(future) { admit(); setBody("unexpected") })
+                        val getWithBody = browser.get(future) { admit(); setBody("unexpected") }
+                        assertLocal(HttpStatusCode.BadRequest, getWithBody)
+                        assertTrue("cannot carry a request body" in getWithBody.bodyAsText())
                         assertLocal(HttpStatusCode.UnsupportedMediaType, browser.post(future) {
                             json(); header(HttpHeaders.ContentEncoding, "gzip")
                         })
@@ -323,12 +326,71 @@ val desktopGenericRelayTest by testSuite {
                             assertEquals(ContentType.Text.EventStream, stream.contentType()?.withoutParameters())
                             assertEquals(FutureEvent, stream.bodyAsText())
                         }
-                        assertLocal(HttpStatusCode.BadGateway, browser.get("$future?mode=sse") { admit() })
-                        assertLocal(HttpStatusCode.BadGateway, browser.get("$future?mode=encoding") { admit() })
+                        val wrongType = browser.get("$future?mode=sse") { admit() }
+                        assertLocal(HttpStatusCode.BadGateway, wrongType)
+                        assertTrue("text/event-stream" in wrongType.bodyAsText())
+                        val wrongEncoding = browser.get("$future?mode=encoding") { admit() }
+                        assertLocal(HttpStatusCode.BadGateway, wrongEncoding)
+                        assertTrue("Content-Encoding" in wrongEncoding.bodyAsText())
                         assertLocal(HttpStatusCode.BadGateway, browser.get("$future?mode=unknown") { admit() })
                         val error = browser.get("$future?mode=error") { admit() }
                         assertLocal(HttpStatusCode.ServiceUnavailable, error)
                         assertEquals("""{"error":"retry later"}""", error.bodyAsText())
+                    }
+                }
+            }
+        }
+    }
+
+    test("relay preserves bounded error details and never appends an event to a partial SSE frame") {
+        withContext(Dispatchers.Default) {
+            val partial = "event: snapshot\ndata: {"
+            withDesktopTestBackend({
+                get(FuturePath) {
+                    call.response.header(HttpHeaders.XRequestId, RelayRequestId)
+                    when (call.request.queryParameters["mode"]) {
+                        "partial" -> call.respondText(partial, ContentType.Text.EventStream)
+                        "large" -> call.respondText("x".repeat(16 * 1024 + 1), ContentType.Application.Json,
+                            HttpStatusCode.ServiceUnavailable)
+                        "invalid" -> call.respondText("""{"password":"private-malformed-password""", ContentType.Application.Json,
+                            HttpStatusCode.ServiceUnavailable)
+                        else -> {
+                            call.response.header(HttpHeaders.SetCookie, "session=private-upstream-cookie")
+                            call.respondText(
+                                """{"details":{"message":"Bearer fixture-token denied by policy","api_key":"private-api-key"},"requestId":"$RelayRequestId"}""",
+                                ContentType.Application.Json, HttpStatusCode.Forbidden,
+                            )
+                        }
+                    }
+                }
+            }) { backend ->
+                HttpClient(ClientCIO) { followRedirects = false }.use { browser ->
+                    withCloudDesktopFrontendHost(backend, "fixture-token", "fixture", ::newDesktopSecret) { launch ->
+                        val origin = launch.substringBefore(DesktopRelayLaunchRoute)
+                        val cookie = launchDesktopTestSession(browser, launch)
+                        suspend fun get(mode: String, sse: Boolean = false) = browser.get("$origin$FuturePath?mode=$mode") {
+                            header(HttpHeaders.Cookie, cookie)
+                            header(HttpHeaders.Origin, origin)
+                            if (sse) header(HttpHeaders.Accept, "text/event-stream")
+                        }
+                        val forbidden = get("forbidden")
+                        assertEquals(HttpStatusCode.Forbidden, forbidden.status)
+                        assertEquals(RelayRequestId, forbidden.headers[HttpHeaders.XRequestId])
+                        assertNull(forbidden.headers[HttpHeaders.SetCookie])
+                        val diagnostic = forbidden.bodyAsText()
+                        assertTrue("denied by policy" in diagnostic && RelayRequestId in diagnostic)
+                        assertFalse("fixture-token" in diagnostic || "private-api-key" in diagnostic)
+                        val invalid = get("invalid")
+                        assertEquals(HttpStatusCode.ServiceUnavailable, invalid.status)
+                        val invalidDiagnostic = invalid.bodyAsText()
+                        assertTrue("JsonDecodingException" in invalidDiagnostic && RelayRequestId in invalidDiagnostic)
+                        assertFalse("private-malformed-password" in invalidDiagnostic)
+                        val large = get("large")
+                        assertEquals(HttpStatusCode.ServiceUnavailable, large.status)
+                        assertTrue("exceeds 16384 bytes" in large.bodyAsText())
+                        val interrupted = get("partial", sse = true)
+                        assertEquals(HttpStatusCode.OK, interrupted.status)
+                        assertEquals(partial, interrupted.bodyAsText())
                     }
                 }
             }

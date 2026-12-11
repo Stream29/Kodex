@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.app
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
 import kotlinx.coroutines.withContext
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
@@ -12,8 +13,9 @@ import kotlin.test.fail
 val cliLauncherRecoveryTest by testSuite {
     test("read-only HTTP 426 preflight requests one forced launcher handoff with original arguments") {
         val failure = assertFailsWith<BackendPreflightProtocolMismatch> {
-            checkCloudBackendSessionResponse(426) { fail("A 426 must not require a response body") }
+            checkCloudBackendSessionResponse(426) { """{"error":"Server requires v-next."}""" }
         }
+        assertContains(failure.message.orEmpty(), "Server requires v-next.")
         val args = listOf("config", "login", "--token", "fixture token")
         val env = mutableMapOf("KODEX_LAUNCHER_BIN" to "/test/.local/bin/kodex")
         val handoffReached = IllegalStateException("test process boundary")
@@ -52,7 +54,7 @@ val cliLauncherRecoveryTest by testSuite {
         withContext(recovery) {
             assertFailsWith<CloudBackendAuthenticationRequiredException> {
                 withLauncherPreflight("https://backend.example") {
-                    checkCloudBackendSessionResponse(401) { fail("Unexpected read") }
+                    checkCloudBackendSessionResponse(401) { "" }
                 }
             }
         }

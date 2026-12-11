@@ -166,6 +166,10 @@ val desktopWebCacheTest by testSuite {
                                 val rejected = browser.get(firstOrigin + path) { header(HttpHeaders.Cookie, cookie) }
                                 assertEquals(HttpStatusCode.BadGateway, rejected.status, path)
                                 assertNull(rejected.headers[HttpHeaders.Location])
+                                val diagnostic = rejected.bodyAsText()
+                                assertTrue(path in diagnostic && "Exception:" in diagnostic)
+                                if (path == "/redirect.js") assertTrue("HTTP status 302" in diagnostic)
+                                if (path == "/unsupported.js") assertTrue("Content-Encoding: unsupported" in diagnostic)
                             }
                             assertTrue(requests.value.none { it.first == "/outside" })
                         }

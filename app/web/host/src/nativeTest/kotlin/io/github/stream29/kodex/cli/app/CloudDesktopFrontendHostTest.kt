@@ -221,6 +221,7 @@ val desktopBusinessRelayBoundaryTest by testSuite {
 
 private data class UpstreamBehavior(
     val sessionStatus: MutableStateFlow<HttpStatusCode> = MutableStateFlow(HttpStatusCode.OK),
+    val sessionBody: MutableStateFlow<String?> = MutableStateFlow(null),
     val sessionProtocol: MutableStateFlow<String> = MutableStateFlow(BackendBusinessProtocol),
     val sessionAuthenticated: MutableStateFlow<Boolean> = MutableStateFlow(true),
     val lastSessionAuthHeader: MutableStateFlow<String?> = MutableStateFlow(null),
@@ -250,6 +251,11 @@ private suspend fun <R> withFakeUpstreamCloudBackend(
                 behavior.lastSessionOriginHeader.value = call.request.headers[HttpHeaders.Origin]
                 call.response.header(HttpHeaders.SetCookie, "upstream_leak=should_not_reflect; HttpOnly")
                 val status = behavior.sessionStatus.value
+                behavior.sessionBody.value?.let {
+                    call.response.header(HttpHeaders.XRequestId, "session-probe-fixture")
+                    call.respondText(it, ContentType.Application.Json, status)
+                    return@get
+                }
                 if (status != HttpStatusCode.OK) {
                     call.respondText(
                         buildJsonObject { put("error", "Upstream status ${status.value}") }.toString(),
@@ -430,12 +436,32 @@ val cloudDesktopFrontendHostTest by testSuite {
 
                     // Upstream terminal 403 maps to 403 with hostManagedAuth=true.
                     behavior.sessionStatus.value = HttpStatusCode.Forbidden
+                    behavior.sessionBody.value = """
+                        {"error":"Bearer host-bearer-secret-token cannot use frontend role",
+                         "detail":{"cause":"role denied by policy","token":"other-fixture-secret"},
+                         "cookie":"private-upstream-cookie","requestId":"body-fixture-request"}
+                    """.trimIndent()
                     val forbiddenReply = http.get("$origin/api/v1/auth/session") {
                         header(HttpHeaders.Cookie, cookie)
                     }
                     assertEquals(HttpStatusCode.Forbidden, forbiddenReply.status)
-                    assertEquals(true, parseJsonObject(forbiddenReply.bodyAsText())["hostManagedAuth"]?.jsonPrimitive?.booleanOrNull)
+                    val forbiddenBody = forbiddenReply.bodyAsText()
+                    assertEquals(true, parseJsonObject(forbiddenBody)["hostManagedAuth"]?.jsonPrimitive?.booleanOrNull)
+                    assertEquals("session-probe-fixture", forbiddenReply.headers[HttpHeaders.XRequestId])
+                    for (detail in listOf("HTTP 403", "cannot use frontend role", "role denied by policy", "body-fixture-request")) {
+                        assertTrue(detail in forbiddenBody)
+                    }
+                    for (secret in listOf("host-bearer-secret-token", "other-fixture-secret", "private-upstream-cookie")) {
+                        assertFalse(secret in forbiddenBody)
+                    }
                     behavior.sessionStatus.value = HttpStatusCode.OK
+                    behavior.sessionBody.value = """{"password":"unclosed-fixture-password"""
+                    val malformed = http.get("$origin/api/v1/auth/session") { header(HttpHeaders.Cookie, cookie) }
+                    assertEquals(HttpStatusCode.BadGateway, malformed.status)
+                    val diagnostic = malformed.bodyAsText()
+                    assertTrue("HTTP 200" in diagnostic && "JsonDecodingException" in diagnostic)
+                    assertFalse("unclosed-fixture-password" in diagnostic)
+                    behavior.sessionBody.value = null
                 } finally {
                     http.close()
                 }
@@ -523,7 +549,7 @@ val cloudDesktopFrontendHostTest by testSuite {
 
             behavior.sessionAuthenticated.value = true
             behavior.sessionStatus.value = HttpStatusCode.Unauthorized
-            assertFailsWith<DesktopFrontendAuthenticationRequiredException> {
+            val rejected = assertFailsWith<DesktopFrontendAuthenticationRequiredException> {
                 withCloudDesktopFrontendHost(
                     backendUrl = upstreamUrl,
                     token = "host-token",
@@ -533,6 +559,7 @@ val cloudDesktopFrontendHostTest by testSuite {
                     launched = true
                 }
             }
+            assertTrue("HTTP 401" in rejected.message.orEmpty() && "Upstream status 401" in rejected.message.orEmpty())
             assertFalse(launched)
         }
         }
@@ -704,14 +731,18 @@ val cloudDesktopConnectHostTest by testSuite {
                         val attempt = browser.post("start", input)
                         assertEquals(HttpStatusCode.Accepted, attempt.status)
                         assertFalse(PasswordFixture in attempt.bodyAsText())
-                        browser.awaitStatus("failed")
+                        val diagnostic = browser.awaitStatus("failed")["message"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                        assertTrue("incompatible" in diagnostic && "HTTP 200" in diagnostic)
+                        assertFalse(TokenFixture in diagnostic || PasswordFixture in diagnostic)
                         assertFalse(saving.isCompleted, "Do not save credentials after a protocol rejection.")
                         upstream.sessionProtocol.value = BackendBusinessProtocol
 
                         assertEquals(HttpStatusCode.Accepted, browser.post("start", input).status)
                         withTimeout(5.seconds) { saving.await() }
                         assertEquals(setOf("phase"), browser.awaitStatus("working").keys)
-                        assertEquals(HttpStatusCode.Conflict, browser.post("start", input).status)
+                        val conflict = browser.post("start", input)
+                        assertEquals(HttpStatusCode.Conflict, conflict.status)
+                        assertTrue("Sign-in is already in progress." in conflict.bodyAsText())
                         assertEquals(HttpStatusCode.Forbidden, http.get(browser.origin).status)
                         finishSave.complete(Unit)
                         val ready = browser.awaitStatus("ready")
@@ -737,6 +768,41 @@ val cloudDesktopConnectHostTest by testSuite {
                         assertEquals(true, parseJsonObject(raw)["hostManagedAuth"]?.jsonPrimitive?.booleanOrNull)
                         assertEquals(2, passwordCalls.value)
                     }
+                }
+            }
+        }
+    }
+
+    test("sign-in exposes rejection and nested causes without echoing the password or malformed input") {
+        withContext(Dispatchers.Default) {
+            val backendUrl = "https://fixture.example"
+            withCloudDesktopConnectHost(
+                defaultBackendUrl = backendUrl,
+                login = DesktopConnectLogin(
+                    withPassword = { _, _, password ->
+                        throw IllegalStateException(
+                            "Login HTTP 429 requestId: fixture-request",
+                            IllegalArgumentException("Password $password was rejected by the login rate limiter"),
+                        )
+                    },
+                    requestApproval = { error("Unexpected approval") },
+                    save = { _, _ -> error("Unexpected save") },
+                ),
+                newSecret = sequentialConnectSecrets(),
+            ) { launchUrl ->
+                HttpClient(ClientCIO) { followRedirects = false }.use { http ->
+                    val browser = ConnectBrowser(launchUrl, http)
+                    browser.launch()
+                    val malformed = browser.post("start", """{"password":"unclosed-fixture-password""")
+                    assertEquals(HttpStatusCode.BadRequest, malformed.status)
+                    val parseDiagnostic = malformed.bodyAsText()
+                    assertTrue("JsonDecodingException" in parseDiagnostic)
+                    assertFalse("unclosed-fixture-password" in parseDiagnostic)
+                    assertEquals(HttpStatusCode.Accepted, browser.post("start", connectInput(backendUrl, "password")).status)
+                    val message = browser.awaitStatus("failed")["message"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                    assertTrue("HTTP 429" in message && "fixture-request" in message)
+                    assertTrue("IllegalArgumentException" in message && "login rate limiter" in message)
+                    assertFalse(PasswordFixture in message)
                 }
             }
         }
@@ -831,7 +897,9 @@ val cloudDesktopConnectHostTest by testSuite {
                         browser.launch()
                         assertEquals(HttpStatusCode.Accepted, browser.post("start", connectInput(backendUrl, "approval")).status)
                         assertEquals(PollCodeFixture, withTimeout(5.seconds) { polled.await() })
-                        assertEquals(PublicCodeFixture, browser.awaitStatus("approval")["userCode"]?.jsonPrimitive?.contentOrNull)
+                        val approval = browser.awaitStatus("approval")
+                        assertEquals(PublicCodeFixture, approval["userCode"]?.jsonPrimitive?.contentOrNull)
+                        assertTrue("System launcher unavailable." in approval["message"]?.jsonPrimitive?.contentOrNull.orEmpty())
                         assertFalse(saved.isCompleted)
                         approved.complete(TokenFixture)
                         val handoff = assertNotNull(browser.awaitStatus("ready")["launchPath"]?.jsonPrimitive?.contentOrNull)

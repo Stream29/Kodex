@@ -16,6 +16,6 @@ internal inline fun runCliSafely(
     } catch (_: Throwable) {
         // The original terminal diagnostic and status must survive a broken logger.
     }
-    output("Unable to run Kodex: " + (failure.message ?: "operation failed"))
+    output("Unable to run Kodex: ${failure.cliDiagnostic()}")
     1
 }

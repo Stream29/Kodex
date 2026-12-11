@@ -49,16 +49,9 @@ private suspend fun runLeafCommand(
     home: Path,
 ): Int {
     var result = 0
-    val errorToStderr = command is ConfigLeafCommand ||
-        command is DaemonLeafCommand || command is DaemonEnrollCommand
-    val outputHandler: (String) -> Unit = if (errorToStderr) {
-        { message -> printCliMessage(message, true) }
-    } else {
-        ::println
-    }
     return runCliSafely(
         reportFailure = { logCliFailure(it, home) },
-        output = outputHandler,
+        output = { printCliMessage(it, true) },
     ) {
         when (command) {
             is TuiCommand -> {

@@ -15,6 +15,7 @@ import io.github.stream29.kodex.utils.externalurl.openExternalUrl
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
@@ -63,11 +64,7 @@ internal class CliCloudLogin(
     private val terminal: CliLoginTerminal = CliLoginTerminal(),
     private val browserLogin: suspend (String, CloudDeviceLoginTarget, Boolean) -> String = { url, target, allowInsecure ->
         val challenge = requestCloudDeviceLogin(url, target, allowInsecure)
-        terminal.write("Open this address to approve sign-in: ${challenge.verificationUri}")
-        terminal.write("Verification code: ${challenge.userCode}")
-        if (openExternalUrl(challenge.verificationUri) is OpenExternalUrlResult.Failed) {
-            terminal.write("Could not open a browser here. Open the address on any device and use the code above.")
-        }
+        presentCliBrowserApproval(challenge.verificationUri, challenge.userCode, terminal.write)
         awaitCloudDeviceLogin(challenge)
     },
     private val passwordLogin: suspend (String, String, String, CloudDeviceLoginTarget, Boolean) -> String =
@@ -99,8 +96,13 @@ internal class CliCloudLogin(
         require(!username.isNullOrBlank()) { "Sign-in requires a username." }
         val secret = if (fromStdin) terminal.readStdinPassword() else terminal.readHiddenPassword()
         require(!secret.isNullOrEmpty()) { "Sign-in requires a password." }
-        return passwordLogin(backendUrl, username, secret, target, allowInsecureLoopback)
+        return withCliCredentialDiagnostics("Password sign-in failed.", secret) {
+            passwordLogin(backendUrl, username, secret, target, allowInsecureLoopback)
+        }
     }
+
+    fun reportRelogin(rejected: Throwable, credential: String) =
+        reportCliRelogin(rejected, credential, terminal.write)
 
     private suspend fun choosePassword(): Boolean {
         if (!terminal.isInteractive()) return false
@@ -112,6 +114,34 @@ internal class CliCloudLogin(
             else -> error("Choose browser or password to sign in.")
         }
     }
+}
+
+internal suspend fun presentCliBrowserApproval(
+    verificationUri: String,
+    userCode: String,
+    output: (String) -> Unit,
+    openBrowser: suspend (String) -> OpenExternalUrlResult = ::openExternalUrl,
+) {
+    // These are the public operator approval values, not the private device polling credential.
+    output("Open this address to approve sign-in: $verificationUri")
+    output("Verification code: $userCode")
+    val diagnostic = try {
+        when (val opened = openBrowser(verificationUri)) {
+            OpenExternalUrlResult.Started -> null
+            is OpenExternalUrlResult.Failed -> opened.message.redactCliDiagnostic(listOf(verificationUri, userCode))
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        failure.cliDiagnostic(verificationUri).redactCliDiagnostic(listOf(userCode))
+    }
+    if (diagnostic != null) {
+        output("Could not open a browser here: $diagnostic\nOpen the address on any device and use the code above.")
+    }
+}
+
+internal fun reportCliRelogin(rejected: Throwable, credential: String, output: (String) -> Unit) {
+    output("The existing cloud credential was rejected; starting sign-in again.\n${rejected.cliDiagnostic(credential)}")
 }
 
 internal suspend fun resolveClientLoginBackendUrl(
@@ -146,6 +176,7 @@ internal suspend fun resolveTuiCloudBackendConfig(
             return configured
         } catch (rejected: CloudBackendAuthenticationRequiredException) {
             if (target?.token != null) throw rejected
+            login.reportRelogin(rejected, configured.token)
         }
     }
     val path = resolveClientConfigPath(env = env, defaultHome = { home })

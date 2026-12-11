@@ -59,23 +59,20 @@ internal object ClientConfigStore {
     ): PartialClientConfig {
         val yamlText = fileSystem.readString(path)
         if (yamlText.isBlank()) return PartialClientConfig()
-        val parsed = try {
-            ClientAgentConfigStore.decodeAuth(yamlText, path)
-        } catch (_: Exception) {
-            throw IllegalStateException("Invalid auth configuration YAML at $path.")
-        }
+        // The auth store already retains parser kind, field, line and column without the raw YAML.
+        val parsed = ClientAgentConfigStore.decodeAuth(yamlText, path)
         val validatedUrl = parsed.backendUrl?.trim()?.takeIf(String::isNotEmpty)?.let { rawUrl ->
             try {
                 parseCloudBackendUrl(rawUrl)
             } catch (e: IllegalArgumentException) {
-                throw IllegalStateException("Invalid backend_url in $path: ${e.message}")
+                throw CliCredentialFailure("Invalid backend_url in $path.", e, parsed.clientToken)
             }
         }
         val validatedToken = parsed.clientToken?.let { rawToken ->
             try {
                 validateBackendTokenValue(rawToken)
             } catch (e: IllegalArgumentException) {
-                throw IllegalStateException("Invalid client_token in $path: ${e.message}")
+                throw CliCredentialFailure("Invalid client_token in $path.", e, rawToken)
             }
         }
         return PartialClientConfig(backendUrl = validatedUrl, token = validatedToken)

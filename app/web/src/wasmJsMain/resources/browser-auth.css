@@ -52,6 +52,8 @@ html, body, #kodex-app {
     background: light-dark(#FFDAD6, #410002);
     color: light-dark(#410002, #FFDAD6);
     font-size: .875rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
 }
 .auth-card details, #auth-retry { margin-top: 1rem; }
 .auth-card details form { margin-top: .75rem; }

@@ -7,8 +7,12 @@ import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginTarget
 import io.github.stream29.kodex.clientagent.KodexAuthConfigEnvironmentVariable
+import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.utils.externalurl.OpenExternalUrlResult
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.MockEngine
 import kotlinx.coroutines.CancellationException
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
@@ -18,6 +22,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.test.fail
 
@@ -140,20 +145,66 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
         assertEquals("Username:", prompts.last())
     }
 
+    test("browser launch failures keep OS details and allow manual approval without echoing the URL in the diagnostic") {
+        val url = "$BackendUrl/auth/device?user_code=ABCD-EFGH"
+        val output = mutableListOf<String>()
+        presentCliBrowserApproval(url, "ABCD-EFGH", output::add) { requested ->
+            assertEquals(url, requested)
+            OpenExternalUrlResult.Failed("System URL opener exited with status 7: $requested")
+        }
+        assertContains(output.first(), url)
+        val warning = output.last()
+        assertContains(warning, "exited with status 7")
+        assertContains(warning, "use the code above")
+        assertFalse(url in warning || "ABCD-EFGH" in warning)
+    }
+
+    test("desktop fallback report retains backend and nested causes without printing the old credential") {
+        val output = mutableListOf<String>()
+        reportCliRelogin(
+            IllegalStateException("HTTP 401 requestId=desktop-7", IllegalArgumentException("device-expired: old-secret")),
+            "old-secret",
+            output::add,
+        )
+        val diagnostic = output.single()
+        assertContains(diagnostic, "starting sign-in again")
+        assertContains(diagnostic, "HTTP 401 requestId=desktop-7")
+        assertContains(diagnostic, "device-expired")
+        assertFalse("old-secret" in diagnostic)
+    }
+
+    test("desktop launcher reports an opener failure without exposing a private loopback ticket") {
+        val ticket = "fixture-private-desktop-ticket"
+        val url = "http://127.0.0.1:47321/_kodex/connect?ticket=$ticket"
+        val openerFailure = IllegalStateException("System URL opener exited with status 5 for $url ($ticket)")
+        val failure = assertFailsWith<IllegalStateException> {
+            openPrivateDesktopUrl(url, "Could not open desktop sign-in.") { throw openerFailure }
+        }
+        assertSame(openerFailure, failure.cause)
+        val diagnostic = failure.cliDiagnostic()
+        assertContains(diagnostic, "exited with status 5")
+        assertContains(diagnostic, "127.0.0.1:47321")
+        assertFalse(ticket in diagnostic)
+    }
+
     test("TUI only starts recovery for missing or rejected implicit credentials and saves only after preflight succeeds") {
         withLoginSandbox { sandbox ->
             val path = Path(sandbox, "auth.yml")
             val selectedTargets = mutableListOf<CloudDeviceLoginTarget>()
+            val events = mutableListOf<String>()
             val unexpectedLogin = CliCloudLogin(
                 terminal = CliLoginTerminal(isInteractive = { true }, prompt = { fail("Unexpected sign-in prompt") }),
                 browserLogin = { _, _, _ -> fail("Unexpected browser authorization") },
             )
             val promptAnswers = ArrayDeque(listOf(BackendUrl, "", "", ""))
             val recovery = CliCloudLogin(
-                terminal = CliLoginTerminal(isInteractive = { true }, prompt = { promptAnswers.removeFirst() }),
+                terminal = CliLoginTerminal(
+                    isInteractive = { true }, prompt = { promptAnswers.removeFirst() }, write = events::add,
+                ),
                 browserLogin = { url, target, _ ->
                     assertEquals(BackendUrl, url)
                     selectedTargets += target
+                    events += "opening sign-in"
                     IssuedToken
                 },
             )
@@ -163,18 +214,26 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 assertFalse(SystemCoroutineFileSystem.exists(path))
             })
             assertEquals(CloudBackendConfig(BackendUrl, IssuedToken), missing)
+            assertEquals(listOf("opening sign-in"), events)
             ClientConfigStore.save(path, BackendUrl, "old-token")
             var preflightCalls = 0
             val replaced = resolveTuiCloudBackendConfig(null, sandbox, env = { null }, login = recovery, preflight = { url, token ->
                 assertEquals(BackendUrl, url)
                 preflightCalls++
-                if (token == "old-token") throw CloudBackendAuthenticationRequiredException("HTTP 401")
+                if (token == "old-token") throw CloudBackendAuthenticationRequiredException(
+                    "HTTP 401 requestId=tui-old: rejected old-token",
+                    IllegalArgumentException("credential was revoked"),
+                )
                 assertEquals(IssuedToken, token)
                 assertEquals(PartialClientConfig(BackendUrl, "old-token"), ClientConfigStore.load(path))
             })
             assertEquals(2, preflightCalls)
             assertEquals(missing, replaced)
             assertEquals(PartialClientConfig(BackendUrl, IssuedToken), ClientConfigStore.load(path))
+            assertEquals("opening sign-in", events[2])
+            assertContains(events[1], "HTTP 401 requestId=tui-old")
+            assertContains(events[1], "credential was revoked")
+            assertFalse("old-token" in events[1])
 
             val env = mapOf(KodexBackendUrlEnvironmentVariable to BackendUrl, KodexBackendTokenEnvironmentVariable to "env-token")
             assertEquals(
@@ -208,23 +267,60 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
     }
 
     test("preflight distinguishes an explicit 401 or false session from network and protocol errors") {
-        assertFailsWith<CloudBackendAuthenticationRequiredException> {
-            checkCloudBackendSessionResponse(401) { fail("Must not read an unauthorized body") }
+        val rejected = assertFailsWith<CloudBackendAuthenticationRequiredException> {
+            checkCloudBackendSessionResponse(401, credential = "fixture-secret", requestId = "req-1") {
+                """{"error":"Token was revoked: fixture-secret","cookie":"sid=private-cookie; csrf=private-csrf"}"""
+            }
         }
-        assertFailsWith<CloudBackendAuthenticationRequiredException> {
-            checkCloudBackendSessionResponse(200) { """{"authenticated":false}""" }
+        val diagnostic = rejected.cliDiagnostic()
+        for (detail in listOf("HTTP 401", "req-1", "Token was revoked")) assertContains(diagnostic, detail)
+        assertFalse(listOf("fixture-secret", "private-cookie", "private-csrf").any { it in diagnostic })
+        val sessionRejected = assertFailsWith<CloudBackendAuthenticationRequiredException> {
+            checkCloudBackendSessionResponse(200) { """{"authenticated":false,"detail":"operator revoked access"}""" }
         }
+        assertContains(sessionRejected.message.orEmpty(), "operator revoked access")
         for (status in listOf(302, 403, 426, 500)) {
             val failure = assertFailsWith<IllegalStateException> {
-                checkCloudBackendSessionResponse(status) { fail("Must not read body for HTTP $status") }
+                checkCloudBackendSessionResponse(status) { """{"error":"Preflight detail for $status"}""" }
             }
             assertFalse(failure is CloudBackendAuthenticationRequiredException)
+            assertContains(failure.message.orEmpty(), "HTTP $status")
+            assertContains(failure.message.orEmpty(), "Preflight detail for $status")
         }
-        for (body in listOf("invalid", "{}", """{"authenticated":"false"}""", """{"authenticated":true,"business_protocol":"incompatible"}""")) {
+        for (body in listOf("{}", """{"authenticated":"false"}""")) {
             val failure = assertFailsWith<IllegalStateException> { checkCloudBackendSessionResponse(200) { body } }
             assertFalse(failure is CloudBackendAuthenticationRequiredException)
+            assertContains(failure.message.orEmpty(), "boolean 'authenticated'")
         }
+        val parserFailure = assertFailsWith<IllegalStateException> {
+            checkCloudBackendSessionResponse(200) { """{"authenticated":true,"token":"private-data","unfinished":[}""" }
+        }.cliDiagnostic()
+        assertContains(parserFailure, "JsonDecodingException")
+        assertFalse("private-data" in parserFailure)
+        val mismatch = assertFailsWith<BackendPreflightProtocolMismatch> {
+            checkCloudBackendSessionResponse(200) { """{"authenticated":true,"business_protocol":"incompatible-v42"}""" }
+        }
+        assertContains(mismatch.message.orEmpty(), "incompatible-v42")
+        assertContains(mismatch.message.orEmpty(), BackendBusinessProtocol)
         checkCloudBackendSessionResponse(200) { """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol"}""" }
+    }
+
+    test("preflight startup network error preserves the original cause and hides the request token") {
+        val fixture = "private-bearer-test"
+        val networkFailure = IllegalArgumentException("Name lookup failed while sending $fixture")
+        val engine = MockEngine { throw networkFailure }
+        val http = HttpClient(engine)
+        try {
+            val failure = assertFailsWith<IllegalStateException> { checkCloudBackendSession(http, BackendUrl, fixture) }
+            assertSame(networkFailure, failure.cause)
+            val diagnostic = failure.cliDiagnostic()
+            assertContains(diagnostic, "Could not reach cloud backend at $BackendUrl")
+            assertContains(diagnostic, "Name lookup failed")
+            assertFalse(fixture in diagnostic)
+        } finally {
+            http.close()
+            engine.close()
+        }
     }
 
     test("daemon auto-mints for the exact environment, respects insecure loopback policy, and preserves daemon store") {

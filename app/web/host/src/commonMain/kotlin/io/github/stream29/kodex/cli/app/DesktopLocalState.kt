@@ -16,7 +16,6 @@ import io.ktor.server.response.respondText
 import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.io.readByteArray
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -31,12 +30,18 @@ private val localAddress = Regex("$DesktopLocalStatePath/(device|backend)/([a-z]
 // A 64 KiB string can expand sixfold in JSON when every byte is an escaped control character.
 private const val MaxValueBodyBytes = 6 * 65_536L + 64
 
-internal suspend fun ApplicationCall.serveDesktopLocalState(store: ClientLocalStore, normalizedBackendUrl: String) {
+internal suspend fun ApplicationCall.serveDesktopLocalState(
+    store: ClientLocalStore,
+    normalizedBackendUrl: String,
+    secrets: List<String>,
+) {
     val address = localAddress.matchEntire(request.uri)
-        ?: return respond(HttpStatusCode.BadRequest)
+        ?: return respondText("Invalid local-state address: expected a device or backend scope, namespace and optional key.",
+            status = HttpStatusCode.BadRequest)
     val (scopeKind, namespace, key) = address.destructured
     if (namespace.startsWith("desktop.")) return respond(HttpStatusCode.Forbidden)
-    if (key == "." || key == "..") return respond(HttpStatusCode.BadRequest)
+    if (key == "." || key == "..") return respondText("Invalid local-state key: '.' and '..' are reserved.",
+        status = HttpStatusCode.BadRequest)
     val scope = if (scopeKind == "device") LocalStorageScope.Device
         else LocalStorageScope.Backend(desktopAssetSha256(normalizedBackendUrl.encodeToByteArray()))
     try {
@@ -52,12 +57,22 @@ internal suspend fun ApplicationCall.serveDesktopLocalState(store: ClientLocalSt
                 if (request.contentType().withoutParameters() != ContentType.Application.Json) {
                     return respond(HttpStatusCode.UnsupportedMediaType)
                 }
-                val bytes = receiveChannel().readBuffer(MaxValueBodyBytes + 1).readByteArray()
-                if (bytes.size > MaxValueBodyBytes) return respond(HttpStatusCode.PayloadTooLarge)
-                val value = runCatching {
-                    val root = Json.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true)) as? JsonObject
-                    (root?.get("value") as? JsonPrimitive)?.takeIf { it.isString && root.size == 1 }?.content
-                }.getOrNull() ?: return respond(HttpStatusCode.BadRequest)
+                val value = try {
+                    val bytes = receiveChannel().readBuffer(MaxValueBodyBytes + 1).readByteArray()
+                    if (bytes.size > MaxValueBodyBytes) {
+                        return respondText("Local-state request body exceeds $MaxValueBodyBytes bytes.",
+                            status = HttpStatusCode.PayloadTooLarge)
+                    }
+                    val root = DesktopDiagnosticJson.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true)) as? JsonObject
+                    val field = root?.get("value") as? JsonPrimitive
+                    require(root?.size == 1 && field?.isString == true) { "Expected a JSON object containing only a string 'value'." }
+                    field.content
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    return respondText("Invalid local-state request body: ${failure.desktopDiagnostic(secrets)}",
+                        status = HttpStatusCode.BadRequest)
+                }
                 store.put(scope, namespace, key, value)
                 respond(HttpStatusCode.NoContent)
             }
@@ -70,11 +85,14 @@ internal suspend fun ApplicationCall.serveDesktopLocalState(store: ClientLocalSt
         }
     } catch (cancelled: CancellationException) {
         throw cancelled
-    } catch (_: LocalStorageValidationException) {
-        respond(HttpStatusCode.BadRequest)
-    } catch (_: LocalStorageCapacityException) {
-        respond(HttpStatusCode.Conflict)
-    } catch (_: Exception) {
-        respond(HttpStatusCode.ServiceUnavailable)
+    } catch (failure: Exception) {
+        val status = when (failure) {
+            is LocalStorageValidationException -> HttpStatusCode.BadRequest
+            is LocalStorageCapacityException -> HttpStatusCode.Conflict
+            else -> HttpStatusCode.ServiceUnavailable
+        }
+        val target = "${request.local.method} $scopeKind/$namespace" + if (key.isEmpty()) "" else "/$key"
+        respondText("Local-state operation failed for ${target.redactDesktopCredentials(secrets)}: ${failure.desktopDiagnostic(secrets)}",
+            status = status)
     }
 }

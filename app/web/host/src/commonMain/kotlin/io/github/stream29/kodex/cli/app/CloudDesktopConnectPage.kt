@@ -94,17 +94,64 @@ internal val DesktopConnectScript = """
       });
     }
 
+    function describe(error) {
+      const chain = [];
+      const seen = new Set();
+      for (let entry = error; entry != null && !seen.has(entry); entry = entry.cause) {
+        seen.add(entry);
+        chain.push(entry.name && entry.message ? entry.name + ': ' + entry.message :
+          entry.message || entry.name || String(entry));
+      }
+      return chain.join('; caused by ');
+    }
+
+    async function responseDiagnostic(response) {
+      const requestId = response.headers.get('X-Request-Id');
+      const summary = 'HTTP ' + response.status + (response.statusText ? ' ' + response.statusText : '') +
+        (requestId ? '; requestId: ' + requestId : '');
+      try {
+        const detail = await response.text();
+        return detail.trim() ? summary + ': ' + detail : summary;
+      } catch (failure) {
+        return summary + ': Could not read response: ' + describe(failure);
+      }
+    }
+
     async function refresh() {
       try {
-        const response = await request('status');
-        if (response.status === 403) {
-          setMessage(status, 'This sign-in page is no longer active. Reopen Kodex if needed.');
-          closed = true;
-          updateControls();
+        let response;
+        try {
+          response = await request('status');
+        } catch (failure) {
+          if (!submitting) setMessage(status, 'Could not reach the local sign-in host: ' + describe(failure) + '. Retrying…');
           return;
         }
-        if (!response.ok) throw new Error('Status unavailable');
-        const state = await response.json();
+        if (!response.ok) {
+          const detail = await responseDiagnostic(response);
+          if (response.status === 403) {
+            setMessage(status, 'This sign-in page is no longer active. Reopen Kodex if needed. ' + detail);
+            closed = true;
+            updateControls();
+          } else if (!submitting) {
+            setMessage(status, 'Sign-in status request failed: ' + detail + '. Retrying…');
+          }
+          return;
+        }
+        let state;
+        try {
+          state = await response.json();
+          if (!state || !['idle', 'working', 'approval', 'failed', 'ready', 'finished'].includes(state.phase)) {
+            throw new TypeError('Expected a sign-in state object with a known phase.');
+          }
+        } catch (failure) {
+          // A JSON parser can include a snippet of the raw response in its message.
+          const offset = failure instanceof SyntaxError &&
+            /(?:at position \d+|line \d+ column \d+)(?=\s*(?:\(|${'$'}))/i.exec(failure.message)?.[0];
+          const reason = failure instanceof SyntaxError ?
+            ('SyntaxError: Invalid JSON' + (offset ? ' (' + offset + ')' : '') + '.') : describe(failure);
+          if (!submitting) setMessage(status, 'Could not decode sign-in status (HTTP ' + response.status + '): ' + reason + ' Retrying…');
+          return;
+        }
         if (submitting) return; // The status may predate the current form submission.
         if (state.phase === 'ready' && /^\/_kodex\/connect\/relay\?ticket=[0-9a-f]{64}${'$'}/.test(state.launchPath)) {
           closed = true;
@@ -119,9 +166,7 @@ internal val DesktopConnectScript = """
         if (verification.value !== verificationUri) verification.value = verificationUri;
         setMessage(status, state.phase === 'failed' ? state.message :
           state.phase === 'working' ? 'Signing in and verifying the backend…' :
-          state.phase === 'approval' ? 'Waiting for browser approval…' : '');
-      } catch {
-        setMessage(status, 'Could not reach the local sign-in host. Retrying…');
+          state.phase === 'approval' ? 'Waiting for browser approval…' + (state.message ? ' ' + state.message : '') : '');
       } finally {
         if (!closed) setTimeout(refresh, 800);
       }
@@ -143,13 +188,13 @@ internal val DesktopConnectScript = """
       try {
         const response = await request('start', data);
         if (!response.ok) {
-          setMessage(error, response.status === 400 ? await response.text() : 'Could not start sign-in.');
+          setMessage(error, 'Could not start sign-in: ' + await responseDiagnostic(response));
         } else {
           working = true;
           setMessage(status, 'Signing in…');
         }
-      } catch {
-        setMessage(error, 'Could not reach the local sign-in host.');
+      } catch (failure) {
+        setMessage(error, 'Could not reach the local sign-in host: ' + describe(failure));
       } finally {
         submitting = false;
         updateControls();

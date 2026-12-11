@@ -2,8 +2,6 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
-import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
-import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeStatus
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
@@ -13,14 +11,10 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSys
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
-import io.ktor.client.request.get
+import io.ktor.client.plugins.expectSuccess
 import io.ktor.client.request.header
-import io.ktor.client.statement.bodyAsText
+import io.ktor.client.request.prepareGet
 import io.ktor.http.HttpHeaders
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.booleanOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -28,6 +22,12 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
+import kotlinx.serialization.ExperimentalSerializationApi
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonDecodingException
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 
 internal data class CloudBackendConfig(
     val backendUrl: String,
@@ -37,7 +37,11 @@ internal data class CloudBackendConfig(
 }
 
 internal class MissingCloudBackendConfigurationException(message: String) : IllegalStateException(message)
-internal class CloudBackendAuthenticationRequiredException(message: String) : IllegalStateException(message)
+internal class CloudBackendAuthenticationRequiredException(
+    message: String,
+    cause: Exception? = null,
+    credential: String? = null,
+) : CliCredentialFailure(message, cause, credential)
 
 internal suspend fun resolveCloudBackendConfig(
     target: CliBackendTarget?,
@@ -99,29 +103,21 @@ internal fun normalizeCloudBackendUrl(value: String): String {
 internal fun cloudBackendDisplayLabel(backendUrl: String): String =
     parseNormalizedBackendEndpoint(backendUrl).authority
 
-private class CloudTerminalRejection(message: String) : IllegalStateException(message)
-
-internal fun terminalRejectionMessageForStatus(statusCode: Int): String? =
-    when (classifyHttpUpgradeStatus(statusCode)) {
-        HttpUpgradeRejection.Unauthorized -> "Cloud backend rejected authentication (HTTP 401). Check your device token."
-        HttpUpgradeRejection.Forbidden -> "Cloud backend refused access (HTTP 403)."
-        HttpUpgradeRejection.UpgradeRequired -> "Cloud backend protocol mismatch (HTTP 426). Expected protocol $BackendBusinessProtocol."
-        null -> null
-    }
-
 /** HTTP foundation entry for the coordinated cutover; no legacy WS preflight or reconnect owner. */
 internal suspend fun <R> withCloudNativeBusinessClient(
     backendUrl: String,
     token: String,
     multiplexSubscriptions: Boolean = false,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
-): R = withBearerBusinessHttpClient(
-    normalizeCloudBackendUrl(backendUrl),
-    validateBackendTokenValue(token),
-    ::createPlatformHttpClient,
-    multiplexSubscriptions = multiplexSubscriptions,
-    block = block,
-)
+): R = withCliCredentialDiagnostics("Cloud backend session failed at $backendUrl.", token) {
+    withBearerBusinessHttpClient(
+        normalizeCloudBackendUrl(backendUrl),
+        validateBackendTokenValue(token),
+        ::createPlatformHttpClient,
+        multiplexSubscriptions = multiplexSubscriptions,
+        block = block,
+    )
+}
 
 /**
  * Verifies authentication and the business protocol via `GET <backendUrl>/api/v1/auth/session`.
@@ -140,18 +136,9 @@ internal suspend fun preflightCloudBackendSession(
         }
     }
     try {
-        val response = withContext(Dispatchers.Default) {
-            try {
-                http.get("${endpoint.httpBaseUrl}/api/v1/auth/session") {
-                    header(HttpHeaders.Authorization, "Bearer $validatedToken")
-                }
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (failure: Throwable) {
-                throw IllegalStateException("Could not reach cloud backend at ${endpoint.httpBaseUrl}.", failure)
-            }
+        withContext(Dispatchers.Default) {
+            checkCloudBackendSession(http, endpoint.httpBaseUrl, validatedToken)
         }
-        checkCloudBackendSessionResponse(response.status.value) { response.bodyAsText() }
     } finally {
         withContext(NonCancellable) {
             http.close()
@@ -164,25 +151,101 @@ internal suspend fun preflightCloudBackendSession(
     }
 }
 
-internal suspend fun checkCloudBackendSessionResponse(statusCode: Int, readBody: suspend () -> String) {
-    if (statusCode == 401) {
-        throw CloudBackendAuthenticationRequiredException("Cloud backend rejected authentication (HTTP 401). Check your device token.")
+private const val CloudSessionPath = "/api/v1/auth/session"
+
+internal suspend fun checkCloudBackendSession(http: HttpClient, backendUrl: String, token: String) {
+    var receivedHeaders = false
+    try {
+        http.prepareGet(backendUrl + CloudSessionPath) {
+            expectSuccess = false
+            header(HttpHeaders.Authorization, "Bearer $token")
+        }.execute { response ->
+            receivedHeaders = true
+            checkCloudBackendSessionResponse(response.status.value, token, response.headers["X-Request-Id"]) {
+                response.readCliDiagnosticBody()
+            }
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        if (receivedHeaders) throw failure
+        throw CliCredentialFailure("Could not reach cloud backend at $backendUrl.", failure, token)
     }
-    if (statusCode == 426) throw BackendPreflightProtocolMismatch(checkNotNull(terminalRejectionMessageForStatus(statusCode)))
-    terminalRejectionMessageForStatus(statusCode)?.let { throw CloudTerminalRejection(it) }
-    check(statusCode in 200..299) { "Cloud backend session preflight failed (HTTP $statusCode)." }
-    val body = readBody()
-    val root = (runCatching { Json.parseToJsonElement(body) }.getOrNull() as? JsonObject)
-        ?: error("Cloud backend returned an invalid session payload.")
+}
+
+@OptIn(ExperimentalSerializationApi::class)
+private val SessionDiagnosticJson = Json { exceptionsWithDebugInfo = false }
+
+@OptIn(ExperimentalSerializationApi::class)
+internal suspend fun checkCloudBackendSessionResponse(
+    statusCode: Int,
+    credential: String? = null,
+    requestId: String? = null,
+    readBody: suspend () -> String,
+) {
+    val correlation = requestId?.let { "; requestId=$it".redactCliDiagnostic(listOfNotNull(credential)) }.orEmpty()
+    val summary = "Cloud backend session preflight GET $CloudSessionPath (HTTP $statusCode$correlation)"
+    fun rejection(detail: String, cause: Exception? = null): IllegalStateException = when (statusCode) {
+        401 -> CloudBackendAuthenticationRequiredException(
+            "$summary rejected authentication. Check your device token.$detail", cause, credential,
+        )
+        426 -> BackendPreflightProtocolMismatch(
+            "$summary rejected this client's protocol. Expected protocol $BackendBusinessProtocol.$detail",
+        ).apply {
+            if (cause != null) addSuppressed(CliCredentialFailure("Response body read failed.", cause, credential))
+        }
+        403 -> CliCredentialFailure("$summary refused access.$detail", cause, credential)
+        else -> CliCredentialFailure("$summary failed.$detail", cause, credential)
+    }
+    val body = try {
+        readBody()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        throw rejection(" Could not read response body.", failure)
+    }
+    if (statusCode !in 200..299) {
+        val detail = "".withCliResponseDetail(body, credential)
+        throw rejection(detail)
+    }
+    val parsed = try {
+        SessionDiagnosticJson.parseToJsonElement(body)
+    } catch (failure: JsonDecodingException) {
+        // A parser message may quote an unlabelled credential from the auth payload.
+        val location = if (failure.offset >= 0) " at offset ${failure.offset}" else ""
+        val reason = when {
+            failure.shortMessage.startsWith("Unexpected end") || failure.shortMessage == "EOF" -> "unexpected end of JSON"
+            failure.shortMessage.startsWith("Expected") -> "unexpected JSON token"
+            failure.shortMessage.startsWith("Failed to parse") -> "invalid JSON literal"
+            else -> "invalid JSON syntax"
+        }
+        throw IllegalStateException(
+            "$summary could not decode the session payload.",
+            IllegalArgumentException("JsonDecodingException$location: $reason"),
+        )
+    }
+    val root = parsed as? JsonObject ?: error("$summary expected a JSON object for the session payload.")
     val authenticated = (root["authenticated"] as? JsonPrimitive)?.takeUnless { it.isString }?.booleanOrNull
-        ?: error("Cloud backend returned an invalid session payload.")
+        ?: error("$summary expected a boolean 'authenticated' field in the session payload.")
     if (!authenticated) {
-        throw CloudBackendAuthenticationRequiredException("Cloud backend rejected authentication. Check your device token.")
+        val details = JsonObject(root.filterKeys { it in SessionErrorFields })
+        val detail = if (details.isEmpty()) "" else "".withCliResponseDetail(details.toString(), credential)
+        throw CloudBackendAuthenticationRequiredException(
+            "$summary rejected authentication. Check your device token.$detail",
+        )
     }
-    val protocol = (root["business_protocol"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
+    val observed = root["business_protocol"]
+    val protocol = (observed as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
     if (protocol != BackendBusinessProtocol) {
+        val received = when {
+            protocol != null -> protocol.redactCliDiagnostic(listOfNotNull(credential))
+            observed == null -> "<missing>"
+            else -> "<not a string>"
+        }
         throw BackendPreflightProtocolMismatch(
-            "Cloud backend business protocol is missing or incompatible with this client ($BackendBusinessProtocol).",
+            "$summary observed business protocol '$received'; expected '$BackendBusinessProtocol'.",
         )
     }
 }
+
+private val SessionErrorFields = setOf("error", "message", "detail", "details", "cause", "requestId", "request_id")

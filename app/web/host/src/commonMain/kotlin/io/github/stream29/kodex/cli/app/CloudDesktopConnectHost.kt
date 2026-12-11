@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.env.protocol.validateRemoteBackendUrl
+import io.github.stream29.kodex.utils.externalurl.OpenExternalUrlResult
 import io.github.stream29.kodex.utils.externalurl.openExternalUrl
 import io.ktor.http.ContentType
 import io.ktor.http.Cookie
@@ -19,13 +20,14 @@ import io.ktor.server.routing.post
 import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.readByteArray
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -44,7 +46,7 @@ internal class DesktopConnectOptions(val defaultBackendUrl: String?, val login: 
 private sealed interface ConnectState {
     data object Idle : ConnectState
     data object SigningIn : ConnectState
-    class Approval(val code: String, val uri: String) : ConnectState
+    class Approval(val code: String, val uri: String, val browserFailure: String? = null) : ConnectState
     class Failed(val message: String) : ConnectState
     data object Ready : ConnectState
     data object Finished : ConnectState
@@ -80,7 +82,15 @@ internal class DesktopConnect(
         }
         get(DesktopConnectPath) {
             if (!call.authorize(call.port())) return@get
-            call.respondText(desktopConnectPage(options.defaultBackendUrl.orEmpty(), csrfSecret), ContentType.Text.Html)
+            val backend = options.defaultBackendUrl?.let {
+                try {
+                    validatedConnectBackend(it)
+                } catch (failure: IllegalArgumentException) {
+                    logDesktopDiagnostic("Could not prefill Desktop backend URL: ${failure.desktopDiagnostic()}")
+                    null
+                }
+            }
+            call.respondText(desktopConnectPage(backend.orEmpty(), csrfSecret), ContentType.Text.Html)
         }
         get("$DesktopConnectPath/script.js") {
             if (!call.authorize(call.port())) return@get
@@ -96,6 +106,7 @@ internal class DesktopConnect(
                         put("phase", "approval")
                         put("userCode", current.code)
                         put("verificationUri", current.uri)
+                        current.browserFailure?.let { put("message", it) }
                     }
                     is ConnectState.Failed -> {
                         put("phase", "failed")
@@ -112,12 +123,18 @@ internal class DesktopConnect(
         }
         post("$DesktopConnectPath/start") {
             if (!call.authorize(call.port(), post = true)) return@post
-            val input = call.readConnectInput()
-            val url = input?.string("backendUrl")?.let(::validatedConnectBackend)
-            val method = input?.string("method")
-            if (input == null || url == null || (method != "password" && method != "approval")) {
+            val input: JsonObject
+            val url: String
+            val method: String
+            try {
+                input = call.readConnectInput()
+                url = validatedConnectBackend(requireNotNull(input.string("backendUrl")) { "Missing backendUrl string." })
+                method = requireNotNull(input.string("method")) { "Missing sign-in method string." }
+                require(method == "password" || method == "approval") { "Expected password or approval sign-in method." }
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
                 call.respondText(
-                    "Enter a valid HTTPS backend URL (HTTP is allowed only on loopback).",
+                    "Could not read sign-in request. ${failure.desktopDiagnostic()}",
                     status = HttpStatusCode.BadRequest,
                 )
                 return@post
@@ -151,15 +168,12 @@ internal class DesktopConnect(
                     awaitApproval(url)
                 }
             } ?: error("Sign-in timed out.")
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (failure is CancellationException && failure !is TimeoutCancellationException) throw failure
             state.value = ConnectState.Failed(
-                if (username != null) {
-                    "Password sign-in failed. Check the backend URL and your credentials."
-                } else {
-                    "Browser approval failed, was denied or expired. Check the backend URL and try again."
-                },
+                "${if (username != null) "Password sign-in" else "Browser approval"} failed at $url. " +
+                    failure.desktopDiagnostic(listOfNotNull(password, cookieSecret, csrfSecret)),
             )
             return
         }
@@ -168,11 +182,12 @@ internal class DesktopConnect(
             currentCoroutineContext().ensureActive()
             activateRelay(url, token)
             state.value = ConnectState.Ready
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (failure is CancellationException && failure !is TimeoutCancellationException) throw failure
             state.value = ConnectState.Failed(
-                "Could not verify the backend session or save the credentials. Check your backend and client configuration.",
+                "Could not verify the backend session or save the credentials at $url. " +
+                    failure.desktopDiagnostic(listOfNotNull(token, password, cookieSecret, csrfSecret)),
             )
         }
     }
@@ -187,14 +202,19 @@ internal class DesktopConnect(
         state.value = ConnectState.Approval(approval.userCode, uri)
         // A failed system launcher does not end the attempt: the operator can copy the public URL.
         try {
-            withTimeoutOrNull(8.seconds) {
+            withTimeout(8.seconds) {
                 val open = options.login.openApprovalBrowser
-                if (open != null) open(uri) else openExternalUrl(uri)
+                if (open != null) open(uri) else when (val result = openExternalUrl(uri)) {
+                    OpenExternalUrlResult.Started -> Unit
+                    is OpenExternalUrlResult.Failed -> error(result.message)
+                }
             }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: Exception) {
-            // Leave the copy-and-paste instructions visible.
+        } catch (failure: Exception) {
+            currentCoroutineContext().ensureActive()
+            state.value = ConnectState.Approval(
+                approval.userCode, uri,
+                "Could not open the approval browser. ${failure.desktopDiagnostic(listOf(cookieSecret, csrfSecret))}",
+            )
         }
         return approval.awaitToken()
     }
@@ -249,31 +269,26 @@ private fun ApplicationCall.connectSecurityHeaders() {
     )
 }
 
-private suspend fun ApplicationCall.readConnectInput(): JsonObject? {
-    if (request.contentType().withoutParameters() != ContentType.Application.Json) return null
-    return try {
-        withTimeoutOrNull(5.seconds) {
-            val bytes = receiveChannel().readBuffer(MaxConnectBodyBytes + 1).readByteArray()
-            if (bytes.size > MaxConnectBodyBytes) return@withTimeoutOrNull null
-            Json.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true)) as? JsonObject
-        }
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (_: Exception) {
-        null
+private suspend fun ApplicationCall.readConnectInput(): JsonObject {
+    require(request.contentType().withoutParameters() == ContentType.Application.Json) { "Expected application/json." }
+    return withTimeout(5.seconds) {
+        val bytes = receiveChannel().readBuffer(MaxConnectBodyBytes + 1).readByteArray()
+        require(bytes.size <= MaxConnectBodyBytes) { "Sign-in request exceeds $MaxConnectBodyBytes bytes." }
+        DesktopDiagnosticJson.parseToJsonElement(bytes.decodeToString(throwOnInvalidSequence = true)) as? JsonObject
+            ?: error("Sign-in request must be a JSON object.")
     }
 }
 
 private fun JsonObject.string(name: String): String? =
     (get(name) as? JsonPrimitive)?.takeIf { it.isString }?.content
 
-private fun validatedConnectBackend(input: String): String? = try {
+private fun validatedConnectBackend(input: String): String {
     val raw = input.trim()
-    require(raw.length in 1..2048)
-    require(raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true))
+    require(raw.length in 1..2048) { "Backend URL must contain 1–2048 characters." }
+    require(raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
+        "Backend URL must use HTTPS (HTTP is allowed only on loopback)."
+    }
     val endpoint = parseNormalizedBackendEndpoint(raw, stripAgentConnectSuffix = true)
     validateRemoteBackendUrl(endpoint.httpBaseUrl, allowInsecureLoopback = true)
-    endpoint.httpBaseUrl
-} catch (_: IllegalArgumentException) {
-    null
+    return endpoint.httpBaseUrl
 }

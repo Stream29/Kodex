@@ -7,6 +7,7 @@ import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import kotlinx.coroutines.CancellationException
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertSame
 import kotlin.test.assertContains
 
@@ -16,15 +17,39 @@ val cliFailureBoundaryTest by testSuite {
     }
 
     test("failure is reported with original cause and existing terminal diagnostic") {
-        val cause = IllegalArgumentException("cause marker")
-        val failure = IllegalStateException("failure marker", cause)
+        val root = IllegalArgumentException("root marker")
+        val cause = IllegalStateException("cause marker", root)
+        val failure = IllegalStateException("failure marker", cause).apply {
+            addSuppressed(IllegalStateException("cleanup marker"))
+        }
         var reported: Throwable? = null
         val output = mutableListOf<String>()
         val code = runCliSafely({ reported = it }, { output += it }) { throw failure }
         assertEquals(1, code)
         assertSame(failure, reported)
         assertSame(cause, reported?.cause)
-        assertEquals(listOf("Unable to run Kodex: failure marker"), output)
+        val diagnostic = output.single()
+        assertContains(diagnostic, "Unable to run Kodex: failure marker")
+        assertContains(diagnostic, "Caused by: IllegalStateException: cause marker")
+        assertContains(diagnostic, "Caused by: IllegalArgumentException: root marker")
+        assertContains(diagnostic, "Suppressed: IllegalStateException: cleanup marker")
+    }
+
+    test("only actual credential material is removed from rendered causes") {
+        val root = IllegalArgumentException(
+            "requestId=wire-7, failed for some-exact-secret with Bearer separate-secret\n" +
+                """{"cookie":"session=a-secret; csrf=another-secret","requestId":"wire-8","message":"bad role"}""",
+        )
+        val failure = CliOutcomeUnknown(root, "some-exact-secret")
+        val output = mutableListOf<String>()
+        assertEquals(1, runCliSafely({}, output::add) { throw failure })
+        val diagnostic = output.single()
+        for (secret in listOf("some-exact-secret", "separate-secret", "a-secret", "another-secret")) {
+            assertFalse(secret in diagnostic, diagnostic)
+        }
+        for (detail in listOf("outcome is unknown", "requestId=wire-7", "wire-8", "bad role")) {
+            assertContains(diagnostic, detail)
+        }
     }
 
     test("diagnostic survives logger failure") {
@@ -53,7 +78,7 @@ val cliFailureBoundaryTest by testSuite {
             throw IllegalStateException()
         }
         assertEquals(1, code)
-        assertEquals(listOf("Unable to run Kodex: operation failed"), output)
+        assertEquals(listOf("Unable to run Kodex: IllegalStateException"), output)
     }
 
     test("cancellation remains status 130 without reporting or output") {

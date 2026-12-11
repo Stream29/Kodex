@@ -7,18 +7,20 @@ import dev.kauri.framework.WindowSize
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
 import io.github.stream29.kodex.utils.localstorage.LocalStorageScope
 import kotlinx.coroutines.CancellationException
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
-internal class DesktopWindowStateRepository(private val store: ClientLocalStore) {
+internal class DesktopWindowStateRepository(
+    private val store: ClientLocalStore,
+    private val reportFailure: (String) -> Unit = ::logDesktopDiagnostic,
+) {
     suspend fun load(): WindowPlacement =
-        onFailure(null) { store.get(LocalStorageScope.Device, Namespace, Key)?.let(::decode) } ?: DefaultPlacement
+        onFailure("load", null) { store.get(LocalStorageScope.Device, Namespace, Key)?.let(::decode) } ?: DefaultPlacement
 
     /** Returns false on storage failure so the caller can retry the latest placement at shutdown. */
-    suspend fun save(placement: WindowPlacement): Boolean = onFailure(false) {
+    suspend fun save(placement: WindowPlacement): Boolean = onFailure("save", false) {
         val value = buildJsonObject {
             put("version", Version)
             put("width", placement.normalSize.width)
@@ -32,6 +34,15 @@ internal class DesktopWindowStateRepository(private val store: ClientLocalStore)
         store.put(LocalStorageScope.Device, Namespace, Key, value.toString())
         true
     }
+
+    private inline fun <T> onFailure(operation: String, fallback: T, action: () -> T): T = try {
+        action()
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        reportFailure("Could not $operation window placement ($Namespace/$Key): ${failure.desktopDiagnostic()}")
+        fallback
+    }
 }
 
 private const val Namespace = "desktop.window"
@@ -41,20 +52,25 @@ private val DefaultPlacement = WindowPlacement(WindowSize(1180, 860))
 private val PlacementFields = setOf("version", "width", "height", "x", "y", "maximized")
 private val JsonInteger = Regex("-?(0|[1-9][0-9]*)")
 
-private fun decode(value: String): WindowPlacement? {
-    val fields = Json.parseToJsonElement(value) as? JsonObject ?: return null
-    if (!PlacementFields.containsAll(fields.keys) || fields.integer("version") != Version) return null
-    val width = fields.integer("width")?.takeIf { it > 0 } ?: return null
-    val height = fields.integer("height")?.takeIf { it > 0 } ?: return null
+private fun decode(value: String): WindowPlacement {
+    val fields = DesktopDiagnosticJson.parseToJsonElement(value) as? JsonObject
+        ?: error("Expected a window placement JSON object.")
+    require(PlacementFields.containsAll(fields.keys)) { "Window placement has unknown fields." }
+    fun integer(key: String): Int = requireNotNull(fields.integer(key)) { "Expected an integer '$key' field." }
+    val version = integer("version")
+    require(version == Version) { "Unsupported window placement version $version (expected $Version)." }
+    val width = integer("width")
+    val height = integer("height")
+    require(width > 0 && height > 0) { "Window placement width and height must be positive ($width × $height)." }
     val position = if ("x" in fields || "y" in fields) {
-        WindowPosition(fields.integer("x") ?: return null, fields.integer("y") ?: return null)
+        WindowPosition(integer("x"), integer("y"))
     } else {
         null
     }
     val mode = when (fields.literal("maximized")) {
         "true" -> WindowDisplayMode.Maximized
         "false" -> WindowDisplayMode.Normal
-        else -> return null
+        else -> error("Expected a boolean 'maximized' field.")
     }
     return WindowPlacement(WindowSize(width, height), position, mode)
 }
@@ -64,11 +80,3 @@ private fun JsonObject.literal(key: String): String? =
 
 private fun JsonObject.integer(key: String): Int? =
     literal(key)?.takeIf(JsonInteger::matches)?.toIntOrNull()
-
-private inline fun <T> onFailure(fallback: T, action: () -> T): T = try {
-    action()
-} catch (cancelled: CancellationException) {
-    throw cancelled
-} catch (_: Exception) {
-    fallback
-}

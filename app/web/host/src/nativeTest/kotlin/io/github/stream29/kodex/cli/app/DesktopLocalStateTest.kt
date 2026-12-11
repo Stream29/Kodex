@@ -2,7 +2,11 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreLocation
+import io.github.stream29.kodex.utils.localstorage.LocalStorageCapacityException
+import io.github.stream29.kodex.utils.localstorage.LocalStorageScope
+import io.github.stream29.kodex.utils.localstorage.inMemoryClientLocalStore
 import io.github.stream29.kodex.utils.localstorage.openClientLocalStore
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
@@ -32,12 +36,50 @@ import kotlinx.io.files.Path
 import kotlinx.io.files.SystemFileSystem
 import kotlinx.io.files.SystemTemporaryDirectory
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.uuid.Uuid
 
 val desktopLocalStateTest by testSuite {
+    test("reports invalid input, capacity and store outage without echoing credentials") {
+        withDesktopTestBackend({}) { endpoint ->
+            inMemoryClientLocalStore().use { memory ->
+                val store = object : ClientLocalStore by memory {
+                    override suspend fun put(scope: LocalStorageScope, namespace: String, key: String, value: String) {
+                        throw LocalStorageCapacityException()
+                    }
+
+                    override suspend fun getNamespace(scope: LocalStorageScope, namespace: String): Map<String, String> {
+                        throw IllegalStateException("SQLite read unavailable", IllegalArgumentException("disk locked for fixture-token"))
+                    }
+                }
+                HttpClient(CIO) { followRedirects = false }.use { browser ->
+                    withCloudDesktopFrontendHost(endpoint, "fixture-token", "fixture", ::newDesktopSecret, store) { launch ->
+                        val origin = launch.substringBefore(DesktopRelayLaunchRoute)
+                        val cookie = launchDesktopTestSession(browser, launch)
+                        val address = "$DesktopLocalStatePath/device/ui"
+                        val invalid = browser.localState(origin, "$address/key", cookie, HttpMethod.Put,
+                            """{"value":"private-invalid-value""")
+                        assertEquals(HttpStatusCode.BadRequest, invalid.status)
+                        val invalidBody = invalid.bodyAsText()
+                        assertTrue("JsonDecodingException" in invalidBody)
+                        assertFalse("private-invalid-value" in invalidBody)
+                        val conflict = browser.localState(origin, "$address/key", cookie, HttpMethod.Put, """{"value":"value"}""")
+                        assertEquals(HttpStatusCode.Conflict, conflict.status)
+                        assertTrue("namespace capacity exceeded" in conflict.bodyAsText())
+                        val unavailable = browser.localState(origin, address, cookie)
+                        assertEquals(HttpStatusCode.ServiceUnavailable, unavailable.status)
+                        val diagnostic = unavailable.bodyAsText()
+                        assertTrue("SQLite read unavailable" in diagnostic && "disk locked" in diagnostic)
+                        assertFalse("fixture-token" in diagnostic)
+                    }
+                }
+            }
+        }
+    }
+
     test("local state persists across host ports and never reaches the upstream") {
         val upstreamHits = MutableStateFlow(0)
         val upstream = embeddedServer(ServerCIO, host = "127.0.0.1", port = 0) {
