@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.rpc.models
 
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -14,7 +16,7 @@ public data class DirectoryQuery(
     public val environmentId: String? = null,
 )
 
-/** Safe classification only; no exception text, file contents or stack traces cross this boundary. */
+/** Structured failure classification; non-credential diagnostic details travel in `Failure.details`. */
 @Serializable
 public enum class DirectoryQueryFailure {
     InvalidPath, InvalidLaunchBase, HomeDirectoryUnavailable, NotDirectory, FileSystem, LimitExceeded,
@@ -36,6 +38,9 @@ public sealed interface DirectoryValidationResult {
     public data class Failure(
         public val reason: DirectoryQueryFailure,
         public val parentDirectory: String? = null,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        public val details: String? = null,
     ) : DirectoryValidationResult
 }
 
@@ -56,5 +61,8 @@ public sealed interface DirectoryListResult {
     public data class Failure(
         public val reason: DirectoryQueryFailure,
         public val parentDirectory: String? = null,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        public val details: String? = null,
     ) : DirectoryListResult
 }

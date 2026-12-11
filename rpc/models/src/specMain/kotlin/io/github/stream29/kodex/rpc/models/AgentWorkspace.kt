@@ -14,7 +14,12 @@ public sealed interface AgentWorkspaceUpdateResult {
     public data class Updated(public val workspace: AgentCwd) : AgentWorkspaceUpdateResult
 
     @Serializable
-    public data class Rejected(public val reason: AgentWorkspaceRejection) : AgentWorkspaceUpdateResult
+    public data class Rejected(
+        public val reason: AgentWorkspaceRejection,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        public val details: String? = null,
+    ) : AgentWorkspaceUpdateResult
 }
 
 @Serializable
