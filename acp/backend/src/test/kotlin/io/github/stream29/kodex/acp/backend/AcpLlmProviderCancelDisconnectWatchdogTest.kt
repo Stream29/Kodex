@@ -10,16 +10,26 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -39,6 +49,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcpLlmProviderCancelDisconnectWatchdogTest {
@@ -58,8 +69,23 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
     }
 
     @Test
-    fun terminalExitPreempts() = runTest {
-        assertSteerPreempts(StableTerminalExitedEvent(sessionId = 4, name = "build", command = "gradle test", exitCode = 0))
+    fun legacyTerminalExitPreemptsAndForwardsTheNotice() = runTest {
+        assertSteerPreempts(
+            StableTerminalExitedEvent(sessionId = 4, name = "build", command = "gradle test", exitCode = 0),
+            forwardedText = "[terminal #4 (build) exited with code 0: gradle test]",
+        )
+    }
+
+    @Test
+    fun disconnectedTerminalPreemptsAndForwardsItsOpaqueId() = runTest {
+        val terminal = EnvironmentTerminalRef.random()
+        assertSteerPreempts(
+            StableTerminalExitedEvent(
+                terminalId = terminal, name = "build", command = "gradle test",
+                status = StableTerminalExitedEvent.Status.Disconnected,
+            ),
+            forwardedText = "[terminal ${terminal.value} (build) disconnected (exit code unknown): gradle test]",
+        )
     }
 
     @Test
@@ -75,7 +101,11 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
         assertSteerPreempts(StableAgentMessage("/root", "/root/child", listOf(AgentMessageInputContent.InputText("Peer message"))))
     }
 
-    private suspend fun TestScope.assertSteerPreempts(event: AgentCommit.Steerable, pendingAsk: AskUserDeliveryMode? = null) {
+    private suspend fun TestScope.assertSteerPreempts(
+        event: AgentCommit.Steerable,
+        pendingAsk: AskUserDeliveryMode? = null,
+        forwardedText: String? = null,
+    ) {
         val host = seededHost("ext-live")
         if (pendingAsk != null) host.createAskUser(testAskQuestion, pendingAsk)
         val wire = ProviderWire()
@@ -109,10 +139,73 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
             val following = async { request(provider, host, followingTurn) }
             val next = wire.prompts.receive()
             assertEquals(first.sid, next.sid)
-            assertEquals(formatSteerAsPromptParts(listOf(event)), next.texts.map { AcpPromptPart.Text(it) })
+            val expectedParts = forwardedText?.let { listOf(AcpPromptPart.Text(it)) } ?: formatSteerAsPromptParts(listOf(event))
+            assertEquals(expectedParts, next.texts.map { AcpPromptPart.Text(it) })
             wire.answer(next, "Done")
             assertEquals(RequestFinish.Finish, following.await())
             assertEquals(listOf(first.sid), wire.cancellations)
+        }
+    }
+
+    @Test
+    fun reconfigurePreemptsWithoutFinalOutputAndHandsOffToNewSession() = runTest {
+        val host = seededHost("ext-live")
+        val firstWire = ProviderWire()
+        val nextWire = ProviderWire(createdSessionId = "ext-reconfigured")
+        val wires = ArrayDeque(listOf(firstWire, nextWire))
+        withProvider(host, wires::removeFirst) { provider ->
+            val running = async { request(provider, host, host.accept(user("Build the project"))) }
+            val prompt = firstWire.prompts.receive()
+            firstWire.update(prompt.sid, """{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Starting the build"}}""")
+            val reconfigure = TurnControl.ReconfigureExecution(
+                "change-directory", RevertClock(host.currentFrontier().revertClock.value + 1),
+                ExecutionConfigurationIntent.Patch.WorkingDirectory("/next"),
+            )
+            host.leadingReconfigure = reconfigure
+            host.signalControl()
+            runCurrent()
+            assertTrue(firstWire.cancellations.isEmpty())
+            val valid = reconfigure.copy(targetEpoch = host.currentFrontier().revertClock)
+            host.leadingReconfigure = valid
+            host.signalControl()
+            runCurrent()
+            assertFalse(host.hasValidLeadingSteer())
+            assertEquals(listOf(prompt.sid), firstWire.cancellations)
+            firstWire.complete(prompt, "cancelled")
+            assertEquals(RequestFinish.Continue, running.await())
+            assertEquals(valid, host.leadingReconfigure)
+            assertEquals(MessagePhase.Commentary, host.history().filterIsInstance<StableAssistantMessage>().single().phase)
+            assertTrue(host.history().none { it is StableError })
+
+            // Simulate the runtime applying the queued change after the prompt yields.
+            host.leadingReconfigure = null
+            val settings = host.settings()
+            host.storage.commit(listOf(settings.copy(cwd = settings.cwd.copy(path = "/next")), StableContinuationInvalid("switch_llm")))
+            closeAgent(AgentId(1))
+            val resumed = async { request(provider, host, host.accept().copy(resumeReason = ResumeReason.ExecutionReconfigured)) }
+            val next = nextWire.prompts.receive()
+            assertEquals("ext-reconfigured", next.sid)
+            assertEquals(JsonPrimitive("/next"), nextWire.newSessionParams.single()["cwd"])
+            assertTrue(next.texts.any { "execution configuration was updated mid-turn" in it && "Continue the task under the new configuration" in it })
+            assertFalse(next.texts.any { "Connection was briefly interrupted" in it })
+            nextWire.answer(next, "Build complete")
+            assertEquals(RequestFinish.Finish, resumed.await())
+        }
+    }
+
+    @Test
+    fun clearingPendingWithoutAwaitsLeavesSpawnedTerminalPending() = runTest {
+        val host = seededHost("ext-live")
+        val started = Instant.parse("2026-12-11T12:00:00Z")
+        val awaiting = PendingSpawnTerminalAwait(
+            callId = "spawn", arguments = SpawnTerminalArguments("gradle test", "build", timeout = 30),
+            terminalId = EnvironmentTerminalRef.random(), startedAt = started, timeoutAt = started + 30.seconds,
+        )
+        host.storage.commit(listOf(UnstableSnapshot(listOf(awaiting, PendingAcpToolCall("remote", "Read")))))
+        withProvider(host, { error("Clearing persisted state must not attach") }) { provider ->
+            val cleared = provider.clearPending(host, "Recovering", includeAwaits = false) {}
+            assertEquals(listOf(awaiting), host.storage.getUnstableAtOrNull(cleared))
+            assertEquals("failed", host.history().filterIsInstance<StableAcpToolCall>().single().status)
         }
     }
 

@@ -125,6 +125,34 @@ public class DefaultAcpBridgeRegistry(
         }
     }.distinctUntilChanged()
 
+    /**
+     * Reconciles desired overrides on a reusable live session at a Turn safe point.
+     * Returns null if that session is not attached; never opens a bridge or writes Agent history.
+     */
+    public suspend fun reconcileLiveConfigOptions(
+        key: AcpBridgeKey,
+        externalSessionId: String,
+        overrides: Map<String, String>,
+    ): List<AcpConfigOption>? {
+        val entry = synchronized(lock) {
+            entries.value[key]?.also { pin(it) }
+        } ?: return null
+        try {
+            return entry.promptMutex.withLock {
+                entry.configMutex.withLock {
+                    requireCurrent(key, entry)
+                    val handle = entry.handle
+                    if (!handle.isAttachedTo(key.clientConfigId, key.cwd, externalSessionId)) return null
+                    handle.reconcileConfigOverrides(key.clientConfigId, key.cwd.path, externalSessionId, overrides) {
+                        requireCurrent(key, entry)
+                    }
+                }
+            }
+        } finally {
+            release(key, entry)
+        }
+    }
+
     override suspend fun setConfigOption(key: AcpBridgeKey, configId: String, value: String): List<AcpConfigOption> {
         val client = resolveClient(key)
         ensureEnvironmentOnline(client)
@@ -307,15 +335,19 @@ public class DefaultAcpBridgeRegistry(
                 )
                 val replaced = existing?.takeIf { it !== entry }
                 replaced?.idleLease?.cancel()
-                entry.pins++
-                entry.idleLease?.cancel()
-                entry.idleLease = null
+                pin(entry)
                 if (entry !== existing) entries.value = entries.value + (key to entry)
                 entry to replaced
             } ?: continue
             replaced?.handle?.retire(AcpEnvironmentOfflineException(envId, "The ACP environment connection changed."))
             return entry
         }
+    }
+
+    private fun pin(entry: Entry) {
+        entry.pins++
+        entry.idleLease?.cancel()
+        entry.idleLease = null
     }
 
     private fun release(key: AcpBridgeKey, entry: Entry) {

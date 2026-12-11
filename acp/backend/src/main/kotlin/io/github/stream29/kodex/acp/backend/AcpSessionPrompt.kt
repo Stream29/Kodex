@@ -39,6 +39,9 @@ internal fun renderAcpSessionRuntimeInstructions(): String = """
     - Do not use the ACP host's native subagent tools to delegate work; they do not create Kodex children.
     - Your shell tool runs on this host. For another environment, use `kodex terminal spawn --env <env> [--cwd <dir>] <command>`. Backend MCP servers can also be hosted on other environments.
     - `kodex ask` and `kodex schedule create`/`list` use `KODEX_AGENT_ID` when no `--agent` is given. To ask the operator and wait for their answer, use `kodex ask create --wait` with `--json JSON` or `--stdin`.
+    - Before starting a new step or running a tool, record a concise progress note with `kodex agent commit --message "<concise step note>"`. In the shell you can put it first: `kodex agent commit -m "<note>" && <command>`.
+    - Do not put `kodex agent commit` in the same parallel tool batch as fast local file tools such as `read_file` or `edit_file`. Wait for the note to be recorded so the actions appear under the right step.
+    - Do not wrap `kodex agent commit` itself in another commit.
     </acp_session_runtime_instructions>
 """.trimIndent()
 

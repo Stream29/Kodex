@@ -78,6 +78,39 @@ class AcpBridgeHandleTest {
     }
 
     @Test
+    fun reusedAttachmentReconcilesChangedOverridesWithoutRestartingTheSession() = runTest {
+        val transport = HandleCompactTransport(
+            advertiseCompact = false,
+            openConfig = mapOf("model" to "old", "thought_level" to "low", "mode" to "normal"),
+            manualConfig = true,
+        )
+        val (handle, client) = createHandle(backgroundScope, transport)
+        handle.use {
+            handle.ensureAttached(client, "/repo", "external", emptyMap())
+            val desired = mapOf("mode" to "normal", "model" to "new", "thought_level" to "high")
+            val attaching = async { handle.ensureAttached(client, "/repo", "external", desired) }
+            val model = transport.configCalls.receive()
+            assertEquals("model", model.params.getValue("configId").jsonPrimitive.content)
+            assertEquals("new", model.params.getValue("value").jsonPrimitive.content)
+            transport.replyConfig(model, "model" to "new", "thought_level" to "low", "mode" to "normal")
+            val thought = transport.configCalls.receive()
+            assertEquals("thought_level", thought.params.getValue("configId").jsonPrimitive.content)
+            assertEquals("high", thought.params.getValue("value").jsonPrimitive.content)
+            transport.replyConfig(thought, "model" to "new", "thought_level" to "high", "mode" to "normal")
+
+            val reused = assertIs<AcpAttachResult.Reused>(attaching.await())
+            assertEquals("external", reused.externalSessionId)
+            assertEquals(desired, reused.configOptions.associate { it.id to it.currentValue })
+            assertEquals(reused.configOptions, handle.sessionConfig.value?.options)
+            assertEquals(reused, handle.ensureAttached(client, "/repo", "external", desired))
+            assertEquals(
+                listOf("initialize", "session/resume", "session/set_config_option", "session/set_config_option"),
+                transport.calls.map { it.first },
+            )
+        }
+    }
+
+    @Test
     fun busyLiveWriteSignalsFallbackAndIdleWriteSucceedsAfterStop() = runTest {
         // Complete the stopped prompt with its ACP cancelled reply; idle modification is a separate request.
         val transport = HandleCompactTransport(advertiseCompact = false, hangPrompt = true, manualConfig = true)
@@ -85,7 +118,7 @@ class AcpBridgeHandleTest {
         handle.use {
             handle.ensureAttached(client, "/repo", "external", emptyMap())
             val steers = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
-            val prompt = async { handle.prompt("external", emptyList(), steers, canCancelForSteer = { true }) }
+            val prompt = async { handle.prompt("external", emptyList(), steers, canPreempt = { true }) }
             transport.promptSent.await()
             val live = async {
                 assertFailsWith<AcpLiveConfigRequiresIdleException> {
@@ -147,7 +180,7 @@ class AcpBridgeHandleTest {
             assertFalse(handle.supportsNativeCompact)
             val steers = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
             val prompt = async {
-                handle.prompt("external", emptyList(), steers, canCancelForSteer = { true })
+                handle.prompt("external", emptyList(), steers, canPreempt = { true })
             }
             transport.promptSent.await()
             steers.subscriptionCount.first { it > 0 }
@@ -172,7 +205,7 @@ class AcpBridgeHandleTest {
             val steers = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
             val prompt = async {
                 runCatching {
-                    handle.prompt("external", emptyList(), steers, canCancelForSteer = { true })
+                    handle.prompt("external", emptyList(), steers, canPreempt = { true })
                 }
             }
             transport.promptSent.await()

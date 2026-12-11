@@ -27,6 +27,7 @@ import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
@@ -51,6 +52,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -114,12 +116,24 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost {
     override val storage: MutableKodexAgentStorage = InMemoryKodexAgentStorage(initial, AgentId(1))
     val outputs = mutableListOf<List<AgentStreamEvent>>()
     var leading: AgentCommit.Steerable? = null
+    var leadingReconfigure: TurnControl.ReconfigureExecution? = null
     var active = true
-    private val observations = MutableStateFlow(0)
+    var beforeSettlePending: suspend () -> Unit = {}
+    private val steerObservations = MutableStateFlow(0)
+    private val controlObservations = MutableStateFlow(0)
 
-    fun signalSteer() { observations.value++ }
-    override fun observeLeadingSteer() = observations.map { Unit }
+    fun signalSteer() {
+        steerObservations.value++
+        signalControl()
+    }
+    fun signalControl() { controlObservations.value++ }
+    override fun observeLeadingSteer() = steerObservations.map { Unit }
     override suspend fun hasValidLeadingSteer() = leading != null
+    override fun observePreemptingControl() = controlObservations.map { Unit }
+    override suspend fun hasValidPreemptingControl(): Boolean {
+        val reconfigure = leadingReconfigure ?: return hasValidLeadingSteer()
+        return reconfigure.targetEpoch == null || reconfigure.targetEpoch == currentFrontier().revertClock
+    }
     override suspend fun requireActiveTurn() {
         currentCoroutineContext().ensureActive()
         if (!active) throw CancellationException("Runtime stopped this turn")
@@ -140,8 +154,14 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost {
     override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int =
         storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits)
 
-    override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int =
-        currentFrontier().let { storage.settlePendingIfAt(it.revertClock, it.turnClock, pending, completed) }
+    override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int {
+        val expected = currentFrontier()
+        beforeSettlePending()
+        return storage.settlePendingIfAt(expected.revertClock, expected.turnClock, pending, completed)
+    }
+
+    override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int =
+        currentFrontier().let { storage.replacePendingIfAt(it.revertClock, it.turnClock, oldPending, newPending, Clock.System.now()) }
 
     override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode): AskUserEntry =
         storage.createAskUser(questions, deliveryMode = deliveryMode)

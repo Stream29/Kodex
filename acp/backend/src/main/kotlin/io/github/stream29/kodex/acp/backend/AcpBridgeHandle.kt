@@ -246,7 +246,8 @@ public class AcpBridgeHandle(
             expectedExternalSessionId != null &&
             current.externalSessionId == expectedExternalSessionId
         ) {
-            return AcpAttachResult.Reused(current.externalSessionId, sessionConfig.value?.options.orEmpty())
+            val options = reconcileConfigOverrides(current, configOverrides) {}
+            return AcpAttachResult.Reused(current.externalSessionId, options)
         }
 
         closeAttachmentLocked()
@@ -363,14 +364,7 @@ public class AcpBridgeHandle(
                     }
                 }
                 if (expectedExternalSessionId != null) {
-                    val latest = bridge.observedConfigOptions(opened.externalSessionId).orEmpty().associateBy { it.id }
-                    for ((id, value) in configOverrides) {
-                        if (isAgy && id == "mode") continue
-                        val observed = latest[id]?.currentValue?.takeIf { it.isNotBlank() } ?: continue
-                        check(observed == value) {
-                            "ACP session did not restore persisted config option '$id': expected '$value', observed '$observed'."
-                        }
-                    }
+                    checkReconciledOverrides(bridge, opened.externalSessionId, configOverrides, isAgy)
                 }
             }
             val active = LiveAttachment(
@@ -449,9 +443,9 @@ public class AcpBridgeHandle(
     internal suspend fun prompt(
         externalSessionId: String,
         parts: List<AcpPromptPart>,
-        steerChanges: Flow<Unit>,
+        preemptingControlChanges: Flow<Unit>,
         beforePrompt: suspend () -> Unit = {},
-        canCancelForSteer: suspend () -> Boolean,
+        canPreempt: suspend () -> Boolean,
     ): AcpV1PromptResult = coroutineScope {
         val active = mutex.withLock {
             attachment?.takeIf { it.externalSessionId == externalSessionId && isAttachmentCurrent(it) }
@@ -515,10 +509,10 @@ public class AcpBridgeHandle(
                     awaitingResponse = waiting
                 }
                 observer = launch {
-                    steerChanges.collect {
+                    preemptingControlChanges.collect {
                         mutex.withLock {
                             if (!cancelAttempted && awaitingResponse?.invoke() == true &&
-                                attachment === active && canCancelForSteer()
+                                attachment === active && canPreempt()
                             ) {
                                 cancelPromptLocked()
                             }
@@ -564,10 +558,38 @@ public class AcpBridgeHandle(
         requireConfirmation: Boolean = false,
         beforeWrite: suspend () -> Unit,
     ): List<AcpConfigOption> {
-        val active = attachment?.takeIf {
+        val active = requireAttachment(clientConfigId, cwd, externalSessionId)
+        return writeConfigOptions(active, overrides, requireConfirmation, beforeWrite)
+    }
+
+    internal suspend fun reconcileConfigOverrides(
+        clientConfigId: String,
+        cwd: String,
+        externalSessionId: String,
+        overrides: Map<String, String>,
+        beforeWrite: suspend () -> Unit,
+    ): List<AcpConfigOption> =
+        reconcileConfigOverrides(requireAttachment(clientConfigId, cwd, externalSessionId), overrides, beforeWrite)
+
+    private fun requireAttachment(clientConfigId: String, cwd: String, externalSessionId: String): LiveAttachment =
+        attachment?.takeIf {
             it.externalSessionId == externalSessionId && it.client.id == clientConfigId && it.cwd == cwd
         } ?: error("ACP session is no longer attached to the expected binding.")
-        return writeConfigOptions(active, overrides, requireConfirmation, beforeWrite)
+
+    private suspend fun reconcileConfigOverrides(
+        active: LiveAttachment,
+        overrides: Map<String, String>,
+        beforeWrite: suspend () -> Unit,
+    ): List<AcpConfigOption> = try {
+        // Agy's mode is fixed when the attachment opens; it is not a user override.
+        val desired = if (isAgyCommand(active.client.command)) overrides - "mode" else overrides
+        writeConfigOptions(active, desired, requireConfirmation = false, beforeWrite, reconcile = true)
+    } catch (failure: Exception) {
+        if (failure is CancellationException || failure is RecoverableTurnInterruptionException) throw failure
+        if (!isAttachmentCurrent(active) || isDisconnectError(failure)) {
+            throw attachmentInterrupted(active.externalSessionId, failure)
+        }
+        throw failure
     }
 
     private suspend fun writeConfigOptions(
@@ -575,6 +597,7 @@ public class AcpBridgeHandle(
         overrides: Map<String, String>,
         requireConfirmation: Boolean,
         beforeWrite: suspend () -> Unit,
+        reconcile: Boolean = false,
     ): List<AcpConfigOption> = configMutex.withLock {
         val isAgy = isAgyCommand(active.client.command)
         require(!(isAgy && "mode" in overrides)) { "Mode is fixed to accept-edits for agy sessions." }
@@ -583,7 +606,11 @@ public class AcpBridgeHandle(
         }
         requireCurrent()
         var confirmedInventory: List<AcpConfigOption>? = null
+        var wroteOption = false
         for ((id, value) in overrides) {
+            if (reconcile && active.bridge.observedConfigOptions(active.externalSessionId)
+                    ?.any { it.id == id && it.currentValue == value } == true
+            ) continue
             beforeWrite()
             currentCoroutineContext().ensureActive()
             requireCurrent()
@@ -603,6 +630,7 @@ public class AcpBridgeHandle(
                 throw RecoverableTurnInterruptionException("ACP config write timed out.", timeout)
             }
             requireCurrent()
+            wroteOption = true
             if (requireConfirmation) {
                 val confirmedValue = observed.firstOrNull { it.id == id }?.currentValue
                 // An inventory supplied by the peer can normalize the requested value. An
@@ -613,7 +641,26 @@ public class AcpBridgeHandle(
                 confirmedInventory = filterVisibleAcpConfigOptions(observed, isAgy)
             }
         }
-        (confirmedInventory ?: sessionConfig.value?.options.orEmpty()).also { cacheOptions(active.client, it) }
+        if (reconcile) checkReconciledOverrides(active.bridge, active.externalSessionId, overrides, isAgy)
+        (confirmedInventory ?: sessionConfig.value?.options.orEmpty()).also {
+            if (!reconcile || wroteOption) cacheOptions(active.client, it)
+        }
+    }
+
+    private fun checkReconciledOverrides(
+        bridge: AcpV1Bridge,
+        externalSessionId: String,
+        overrides: Map<String, String>,
+        isAgy: Boolean,
+    ) {
+        val latest = bridge.observedConfigOptions(externalSessionId).orEmpty().associateBy { it.id }
+        for ((id, value) in overrides) {
+            if (isAgy && id == "mode") continue
+            val observed = latest[id]?.currentValue?.takeIf { it.isNotBlank() } ?: continue
+            check(observed == value) {
+                "ACP session did not restore persisted config option '$id': expected '$value', observed '$observed'."
+            }
+        }
     }
 
     private suspend fun cacheOptions(client: AcpClientConfig, options: List<AcpConfigOption>) {

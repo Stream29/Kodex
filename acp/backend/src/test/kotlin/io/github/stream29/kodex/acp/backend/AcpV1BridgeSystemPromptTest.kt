@@ -197,6 +197,9 @@ class AcpV1BridgeSystemPromptTest {
         assertTrue("ORDER BY commit_index, type" in instruction)
         assertTrue("agent_commits" in instruction)
         assertFalse("kodex agent history" in instruction)
+        val excluded = instruction.substringAfter("type NOT IN (").substringBefore(")")
+        assertContains(excluded, "'reasoning'")
+        assertFalse("'message_commit'" in excluded)
     }
 
     @Test
@@ -211,6 +214,11 @@ class AcpV1BridgeSystemPromptTest {
             "Your shell tool runs on this host", "kodex terminal spawn --env",
             "Backend MCP servers can also be hosted on other environments",
             "kodex ask create --wait", "kodex schedule",
+            "Before starting a new step or running a tool",
+            """`kodex agent commit --message "<concise step note>"`""",
+            """`kodex agent commit -m "<note>" && <command>`""",
+            "same parallel tool batch as fast local file tools such as `read_file` or `edit_file`",
+            "Do not wrap `kodex agent commit` itself in another commit.",
         )) {
             assertContains(runtime, text)
         }

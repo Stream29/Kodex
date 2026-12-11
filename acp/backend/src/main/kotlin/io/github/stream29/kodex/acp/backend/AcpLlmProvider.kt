@@ -37,7 +37,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCo
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
@@ -161,7 +161,10 @@ public class AcpLlmProvider(
                         historyInstruction?.let { add(AcpPromptPart.Text(it)) }
                     }
                     val reason = turn.resumeReason ?: ResumeReason.RecoveryAfterDisconnect
-                    addAll(inputs.ifEmpty { listOf(AcpPromptPart.Text(continuationPrompt(reason))) })
+                    if (inputs.isEmpty() || reason == ResumeReason.ExecutionReconfigured) {
+                        add(AcpPromptPart.Text(continuationPrompt(reason)))
+                    }
+                    addAll(inputs)
                 }
                 // Never publish a stream or send a prompt for a turn that lost ownership on attach.
                 writes.requireCurrent()
@@ -193,7 +196,7 @@ public class AcpLlmProvider(
         private var hasNativeAsk = false
 
         suspend fun execute(parts: List<AcpPromptPart>, created: Boolean): RequestFinish {
-            var steerCancelArmed = false
+            var controlCancelArmed = false
             var bound = !created
             val result = try {
                 coroutineScope {
@@ -205,7 +208,7 @@ public class AcpLlmProvider(
                             val result = handle.prompt(
                                 cursor.externalSessionId,
                                 parts,
-                                steerChanges = writes.host.observeLeadingSteer(),
+                                preemptingControlChanges = writes.host.observePreemptingControl(),
                                 beforePrompt = {
                                     writes.requireCurrent()
                                     val nextSettings = observedSettings()
@@ -217,7 +220,7 @@ public class AcpLlmProvider(
                                 },
                             ) {
                                 writes.host.requireActiveTurn()
-                                writes.host.hasValidLeadingSteer().also { steerCancelArmed = it }
+                                writes.host.hasValidPreemptingControl().also { controlCancelArmed = it }
                             }
                             Result.success(result)
                         } catch (cancelled: CancellationException) {
@@ -260,9 +263,9 @@ public class AcpLlmProvider(
                 throw failure
             }
 
-            // A normal reply can win the race against the steer cancel observer.
+            // A normal reply can win the race against the preemption observer.
             val stopReason = result.stopReason.withoutNul()
-            val preempted = steerCancelArmed && stopReason == "cancelled"
+            val preempted = controlCancelArmed && stopReason == "cancelled"
             if (activePendingTools.isNotEmpty()) {
                 flush(finalMessage = false)
                 retirePendingTools("Tool call did not complete before ACP turn ended (stopReason=$stopReason).")
@@ -613,7 +616,7 @@ public class AcpLlmProvider(
         val active = host.storage.activeAcpContinuation(settings, writes.frontier)
         val detail = message.withoutNul()
         for (pending in writes.pending()) {
-            if (pending is PendingAwait && !includeAwaits) continue
+            if (pending is PendingAwaitRecord && !includeAwaits) continue
             val completed = when (pending) {
                 is PendingToolCall -> pending.toFailedToolEvent(detail)
                 is PendingServerToolSearch -> null
@@ -640,6 +643,9 @@ public class AcpLlmProvider(
         public fun continuationPrompt(reason: ResumeReason = ResumeReason.RecoveryAfterDisconnect): String = when (reason) {
             ResumeReason.UserRequested -> "Please continue where you left off and review the latest session state."
             ResumeReason.RecoveryAfterDisconnect -> AcpRecoveryContinuationPrompt
+            ResumeReason.ExecutionReconfigured ->
+                "The execution configuration was updated mid-turn (for example, the working directory, runner, " +
+                    "or ACP options). Continue the task under the new configuration."
         }
     }
 }
@@ -679,7 +685,7 @@ private class AcpTurnWrites(val host: ProviderHost, expected: MainTrackFrontier)
         val runner = before.acpRunner
         val changes = host.storage.getLastCommitsIn(
             (index + 1)..actual.mainTrackIndex,
-            AgentCommitType.All - AgentCommitType.AskUserTypes,
+            AgentCommitType.MainTrackTypes,
             expectedRevertClock = frontier.revertClock,
         )
         var latest = before
@@ -757,7 +763,7 @@ private class AcpTurnWrites(val host: ProviderHost, expected: MainTrackFrontier)
         // settlePending deliberately merges at the live pending snapshot. Don't advance this
         // writer past an unrelated main-track append that raced with that settlement.
         if (committed > before + 1 && host.storage.countCommitsIn(
-                (before + 1)..<committed, AgentCommitType.All - AgentCommitType.AskUserTypes, frontier.revertClock,
+                (before + 1)..<committed, AgentCommitType.MainTrackTypes, frontier.revertClock,
             ) > 0
         ) throw MainTrackFrontierMismatchException(frontier.turnClock, before, host.currentFrontier())
         frontier = frontier.copy(mainTrackIndex = committed)
@@ -819,8 +825,7 @@ internal fun formatSteerAsPromptParts(events: List<AgentCommit.Steerable>): List
             is StableScheduleEvent ->
                 add(AcpPromptPart.Text("[Scheduled event #${event.scheduleId}]\n${event.description}"))
             is StableSubagentCompletedEvent -> add(AcpPromptPart.Text("[${event.notice}]"))
-            is StableTerminalExitedEvent ->
-                add(AcpPromptPart.Text("[Terminal #${event.sessionId} (${event.name}) exited with code ${event.exitCode}]"))
+            is StableTerminalExitedEvent -> add(AcpPromptPart.Text("[${event.notice}]"))
             is StableAgentMessage -> {
                 val text = event.content.filterIsInstance<AgentMessageInputContent.InputText>().joinToString("\n") { it.text }
                 if (text.isNotEmpty()) add(AcpPromptPart.Text(text))
