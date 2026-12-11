@@ -31,6 +31,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuati
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
@@ -149,6 +150,7 @@ val switchLlmTest by testSuite {
                 test("$label switch with cursor=$hasCursor and $checkpointLabel checkpoint replays the original window") {
                     val window = listOf(checkpoint ?: user, reasoning, tool, assistant)
                     withSwitchFixture(before = window, cursor = responsesCursor.takeIf { hasCursor }) {
+                        append(StableMessageCommit("not included in switch preflight or replay"))
                         val switched = apply(target)
                         assertFalse(switched.continuationReused)
                         assertSwitchBatch(switched, invalidated = hasCursor)
@@ -510,6 +512,8 @@ internal class ProjectionTestHost(override val storage: InMemoryKodexAgentStorag
 
     override fun observeLeadingSteer() = emptyFlow<Unit>()
     override suspend fun hasValidLeadingSteer() = false
+    override fun observePreemptingControl() = emptyFlow<Unit>()
+    override suspend fun hasValidPreemptingControl() = false
 
     override suspend fun <T> withStreamingOutput(
         expected: MainTrackFrontier,
@@ -527,6 +531,9 @@ internal class ProjectionTestHost(override val storage: InMemoryKodexAgentStorag
 
     override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int =
         error("Unexpected pending settlement")
+
+    override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int =
+        error("Unexpected pending replacement")
 
     override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode) =
         storage.createAskUser(questions, deliveryMode = deliveryMode)

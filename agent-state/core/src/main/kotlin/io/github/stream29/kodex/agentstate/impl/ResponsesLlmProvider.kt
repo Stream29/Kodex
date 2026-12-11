@@ -52,7 +52,7 @@ public class ResponsesLlmProvider(
     private val client: OpenAiClient,
     private val toolSpecs: List<ToolSpec> = emptyList(),
     private val providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
-    private val environmentNames: () -> Map<String, String> = { emptyMap() },
+    @Suppress("UNUSED_PARAMETER") environmentNames: () -> Map<String, String> = { emptyMap() },
     private val contextBudgetTokens: (AgentProviderConfig.Responses) -> Long? = { null },
     replayPrefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem> = { emptyList() },
     private val clock: Clock = Clock.System,
@@ -69,16 +69,17 @@ public class ResponsesLlmProvider(
         turn: ProviderTurn,
         prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
     ): RequestFinish = coroutineScope {
+        if (host.hasValidPreemptingControl()) return@coroutineScope RequestFinish.Continue
         val inFlight = async { observeTurnWork { request(host, turn, prefix) } }
-        val leadingSteer = async {
-            host.observeLeadingSteer().firstOrNull() ?: awaitCancellation()
+        val preemptingControl = async {
+            host.observePreemptingControl().firstOrNull() ?: awaitCancellation()
         }
         select {
             inFlight.onAwait { result ->
-                leadingSteer.cancel()
+                preemptingControl.cancel()
                 result
             }
-            leadingSteer.onAwait {
+            preemptingControl.onAwait {
                 inFlight.cancel()
                 inFlight.join()
                 RequestFinish.Continue
@@ -155,6 +156,7 @@ public class ResponsesLlmProvider(
                 host.recordError(frontier, failure)
                 throw failure
             }
+            if (host.hasValidPreemptingControl()) return RequestFinish.Continue
             // Publish the closed call set, model output, cursor and observations in one fenced batch.
             // A failed attempt therefore cannot hand off a partial call set or duplicate history on replay.
             val commits = host.observingErrors(frontier) {
@@ -311,7 +313,7 @@ public class ResponsesLlmProvider(
                 StableSummaryCompaction(
                     requestLocalCompactionSummary(
                         client, target?.target, mode.summaryModel ?: runner.providerConfig.model,
-                        projectPlaintextHistoryForCompaction(history, environmentNames()),
+                        projectPlaintextHistoryForCompaction(history),
                     ),
                     retained,
                 )
@@ -363,7 +365,7 @@ public class ResponsesLlmProvider(
         var frontier = host.captureFrontier()
         var index = frontier.mainTrackIndex
         for (pending in host.storage.pendingAt(frontier)) {
-            if (!includeAwaits && pending is PendingAwait) continue
+            if (!includeAwaits && pending is PendingAwaitRecord) continue
             index = when (pending) {
                 is PendingToolCall -> host.settlePending(pending, pending.toFailedToolEvent(message))
                 is PendingServerToolSearch -> host.settlePending(pending, null)
@@ -380,7 +382,7 @@ public class ResponsesLlmProvider(
     }
 
     private fun project(commits: List<AgentCommit>): List<ResponseItem.HistoryItem> =
-        ModelHistoryProjection(environmentNames()).project(commits)
+        ModelHistoryProjection().project(commits)
 
     private suspend fun resolveTarget(providerId: String): ProviderExecutionTarget? =
         providerResolver?.let { it(providerId) ?: throw ProviderUnavailableException(providerId) }
@@ -625,6 +627,7 @@ private fun PendingToolCall.matches(completed: AgentCommit.CompletedTool): Boole
     is PendingPatch -> completed is StablePatch
     is PendingReadMedia -> completed is StableReadMedia
     is PendingAwait -> completed is StableAwait
-    is PendingSetCwd -> completed is StableSetCwd
+    is PendingSpawnTerminalAwait -> completed is StableCommandExecution &&
+        completed.action is StableCommandExecutionAction.SpawnTerminal
     is PendingInvalidToolCall -> completed is StableInvalidToolCall
 }

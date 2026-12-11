@@ -118,11 +118,12 @@ private fun xaNamedEdgeCases(): Map<String, List<XaAction>> = mapOf(
         XaAction.CommitObservationOnly(ObservationKind.Retry),
         XaAction.CommitMainTrack(MainTrackBatchKind.SubagentCreated(1)), // still Empty
         XaAction.CommitMainTrack(MainTrackBatchKind.UserText(2)), // UserMessage
-        XaAction.CommitObservationOnly(ObservationKind.Usage), // still UserMessage
+        XaAction.CommitObservationOnly(ObservationKind.MessageCommit), // still UserMessage, no main-track advance
         XaAction.CommitMainTrack(MainTrackBatchKind.AssistantCommentary(3)), // AssistantCommentary
         XaAction.CommitMainTrack(MainTrackBatchKind.AssistantFinal(4)), // AssistantFinal
         XaAction.CommitMainTrack(MainTrackBatchKind.PendingMixed(5, 6)), // ToolPending
         XaAction.ClearPending(includeAwaits = false), // AwaitPending
+        XaAction.CommitObservationOnly(ObservationKind.MessageCommit), // still awaiting both records
         XaAction.ClearPending(includeAwaits = true), // ToolCompleted
         XaAction.CommitMainTrack(MainTrackBatchKind.CompactionSummary(7)), // Compacted
         XaAction.CommitObservationOnly(ObservationKind.Error), // still Compacted
@@ -213,8 +214,12 @@ private suspend fun assertFiveTrackAndFrontierInvariants(model: XaOracleModel, s
     assertEquals(model.mainTrackIndex, frontier.mainTrackIndex, "frontier.mainTrackIndex mismatch")
     assertTrue(frontier.mainTrackIndex <= head.headIndex, "MainTrackCommitIndex must never exceed HeadIndex")
 
-    // A-track writes advance HeadIndex by 1 while keeping MainTrackCommitIndex strictly unchanged.
+    // Ask-user writes and progress notes advance HeadIndex without advancing the main frontier.
     when (model.lastAction) {
+        XaAction.CommitObservationOnly(ObservationKind.MessageCommit) -> {
+            assertEquals(model.previousHeadIndex + 1, head.headIndex)
+            assertEquals(model.previousMainTrackIndex, frontier.mainTrackIndex)
+        }
         is XaAction.CreateAskUser -> {
             assertEquals(model.previousHeadIndex + 1, head.headIndex, "CreateAskUser must advance HeadIndex by 1")
             assertEquals(model.previousMainTrackIndex, frontier.mainTrackIndex, "CreateAskUser must not advance MainTrackCommitIndex")
@@ -376,4 +381,3 @@ private suspend fun shrinkMutantFailure(
     }
     return minimal to failure
 }
-

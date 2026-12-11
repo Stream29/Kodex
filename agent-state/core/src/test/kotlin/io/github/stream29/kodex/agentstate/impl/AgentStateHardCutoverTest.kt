@@ -49,7 +49,6 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.flow.emptyFlow
@@ -71,7 +70,8 @@ val agentStateHardCutoverTest by testSuite {
         val commentaryAt = storage.append(assistant(MessagePhase.Commentary))
         val finalAt = storage.append(assistant(MessagePhase.FinalAnswer))
         val tool = PendingPlanUpdate("plan", arguments = plan)
-        val await = PendingAwait("wait", arguments = AwaitEventArguments(listOf(AwaitEventInput.UserMessage), "wait"))
+        val arguments = AwaitEventArguments(message = "wait", timeoutSeconds = 5)
+        val await = PendingAwait("wait", arguments = arguments, timeoutAt = arguments.timeoutAt(OracleTimestamp)!!)
         val mixedAt = storage.append(UnstableSnapshot(listOf(await, tool)))
         val awaitingAt = storage.append(UnstableSnapshot(listOf(await)), StablePlanUpdate(tool.callId, arguments = plan))
         val completedAt = storage.append(UnstableSnapshot(emptyList()))
@@ -228,6 +228,8 @@ private class TestStateHost(
     }
     override fun observeLeadingSteer() = emptyFlow<Unit>()
     override suspend fun hasValidLeadingSteer() = false
+    override fun observePreemptingControl() = emptyFlow<Unit>()
+    override suspend fun hasValidPreemptingControl() = false
     override suspend fun <T> withStreamingOutput(
         expected: MainTrackFrontier, block: suspend ProviderStreamSink.() -> T,
     ): T = error("Unexpected output streaming")
@@ -237,6 +239,8 @@ private class TestStateHost(
     }
     override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int =
         error("Unexpected pending settlement")
+    override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int =
+        error("Unexpected pending replacement")
     override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode) =
         storage.createAskUser(questions, deliveryMode = deliveryMode)
 }

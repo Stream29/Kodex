@@ -264,7 +264,7 @@ internal class XaSut(
             if (source != null) {
                 val window = storage.activeMessageWindowAt(frontier.mainTrackIndex, frontier.revertClock)
                 val estimated = estimateResponsesInputTokens(
-                    ModelHistoryProjection(emptyMap()).project(window),
+                    ModelHistoryProjection().project(window),
                     source.instructions,
                     emptyList(),
                 )
@@ -477,6 +477,8 @@ internal class OracleProviderHost(
 
     override fun observeLeadingSteer() = emptyFlow<Unit>()
     override suspend fun hasValidLeadingSteer() = false
+    override fun observePreemptingControl() = emptyFlow<Unit>()
+    override suspend fun hasValidPreemptingControl() = false
 
     override suspend fun <T> withStreamingOutput(
         expected: MainTrackFrontier,
@@ -496,6 +498,12 @@ internal class OracleProviderHost(
         requireActiveTurn()
         val bound = checkNotNull(owner)
         return storage.settlePendingIfAt(bound.revertClock, bound.turnClock, pending, completed, OracleTimestamp)
+    }
+
+    override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int {
+        requireActiveTurn()
+        val bound = checkNotNull(owner)
+        return storage.replacePendingIfAt(bound.revertClock, bound.turnClock, oldPending, newPending, OracleTimestamp)
     }
 
     override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode): AskUserEntry =
@@ -557,4 +565,3 @@ private class WrongQueueJumpTurnStoreMutant(
         return delegate.dequeueHead(agentId, leaseId, claim)
     }
 }
-

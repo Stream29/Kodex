@@ -8,7 +8,7 @@ import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecTools
 
 private val StaticToolSpecs: List<ToolSpec> = listOf(
-    UnifiedExecTools.execCommandSpec,
+    UnifiedExecTools.spawnTerminalSpec,
     ApplyPatchTools.spec,
     ReadMediaTools.spec,
     PlanTools.spec,

@@ -24,7 +24,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuati
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.ext.appendCompaction
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
@@ -123,7 +122,7 @@ val reconfigureExecutionTest by testSuite {
             assertEquals(listOf(ask), storage.getAskUsersAt(moved.commitIndex))
             assertNull(ask.answer)
 
-            val pending = PendingSetCwd(callId = "c1", rawCwd = "dev:/tmp")
+            val pending = oraclePendingReadMedia(1)
             storage.appendTestCommits(UnstableSnapshot(listOf(pending)))
             val pendingHead = storage.currentHead()
             assertEquals(AgentState.ToolPending(listOf(pending)), storage.testState())

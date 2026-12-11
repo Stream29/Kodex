@@ -7,6 +7,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -23,7 +25,8 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.canonicalIdentity
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
@@ -81,7 +84,7 @@ internal fun classifyTrack(commit: AgentCommit): TrackKind = when (commit.commit
     AgentCommitTrack.Observation -> TrackKind.O
 }
 
-internal enum class ObservationKind { Retry, Error, Usage }
+internal enum class ObservationKind { Retry, Error, Usage, MessageCommit }
 
 internal sealed interface MainTrackBatchKind {
     data class UserText(val tag: Int) : MainTrackBatchKind
@@ -198,7 +201,7 @@ internal fun generateXaTrace(random: Random): List<XaAction> {
 internal data class XaRow(val index: Int, val ordinal: Int, val commit: AgentCommit, val track: TrackKind)
 
 internal data class XaGroup(val index: Int, val rows: List<XaRow>) {
-    val isMainTrack: Boolean get() = rows.any { it.track != TrackKind.A }
+    val isMainTrack: Boolean get() = rows.any { it.track != TrackKind.A && it.commit !is StableMessageCommit }
 }
 
 internal data class XaObservation(
@@ -367,14 +370,14 @@ internal class XaOracleModel {
                 var cleared = 0
                 val snapshotAtStart = currentPendingRecords()
                 for (record in snapshotAtStart) {
-                    if (!action.includeAwaits && record is PendingAwait) continue
+                    if (!action.includeAwaits && record is PendingAwaitRecord) continue
                     val current = currentPendingRecords()
                     val pos = current.indexOf(record)
                     if (pos >= 0) {
                         val remaining = current.toMutableList().apply { removeAt(pos) }
                         val failed = when (record) {
                             is PendingReadMedia -> record.toFailedToolEvent(INTERRUPTED_MESSAGE)
-                            is PendingAwait -> record.toFailedToolEvent(INTERRUPTED_MESSAGE)
+                            is PendingAwaitRecord -> record.toFailedToolEvent(INTERRUPTED_MESSAGE)
                             else -> error("Unexpected pending record in oracle: $record")
                         }
                         appendGroup(listOf(UnstableSnapshot(remaining), failed))
@@ -556,7 +559,7 @@ internal class XaOracleModel {
         require(commitIndex >= -1)
         val latestPending = (pTrack.lastOrNull { it.index <= commitIndex }?.commit as? UnstableSnapshot)?.events.orEmpty()
         if (latestPending.isNotEmpty()) {
-            val awaits = latestPending.filterIsInstance<PendingAwait>()
+            val awaits = latestPending.filterIsInstance<PendingAwaitRecord>()
             return if (awaits.size == latestPending.size) AgentState.AwaitPending(awaits) else AgentState.ToolPending(latestPending)
         }
         val latestState = hState.lastOrNull { it.index <= commitIndex && it.commit !is StableSubagentCreatedEvent }?.commit
@@ -584,7 +587,6 @@ internal class XaOracleModel {
             is StableAwait,
             is StablePatch,
             is StableReadMedia,
-            is StableSetCwd,
             is StableFallbackJsonTool,
             is StableAcpToolCall,
             is StableInvalidToolCall,
@@ -702,6 +704,7 @@ internal fun buildObservationCommit(kind: ObservationKind): AgentCommit = when (
     ObservationKind.Retry -> StableRetry(1, "transient")
     ObservationKind.Error -> StableError("observed-error")
     ObservationKind.Usage -> LlmRequestMeta.Usage(128L)
+    ObservationKind.MessageCommit -> StableMessageCommit("progress note")
 }
 
 internal fun buildMainTrackBatch(
@@ -770,10 +773,10 @@ internal fun buildMainTrackBatch(
         UnstableSnapshot(listOf(oraclePendingReadMedia(kind.tag1), oraclePendingReadMedia(kind.tag2))),
     )
     is MainTrackBatchKind.PendingMixed -> listOf(
-        UnstableSnapshot(listOf(oraclePendingReadMedia(kind.toolTag), oraclePendingAwait(kind.awaitTag))),
+        UnstableSnapshot(listOf(oraclePendingReadMedia(kind.toolTag), oraclePendingAwait(kind.awaitTag), oracleSpawnAwait(kind.awaitTag))),
     )
     is MainTrackBatchKind.PendingAwaitOnly -> listOf(
-        UnstableSnapshot(listOf(oraclePendingAwait(kind.awaitTag))),
+        UnstableSnapshot(listOf(oraclePendingAwait(kind.awaitTag), oracleSpawnAwait(kind.awaitTag))),
     )
     is MainTrackBatchKind.CompactionNative -> listOf(
         StableContextCompaction(
@@ -876,7 +879,16 @@ internal fun oracleCompletedTool(pending: PendingReadMedia) = StableReadMedia(
 internal fun oraclePendingAwait(tag: Int) = PendingAwait(
     callId = "await-$tag",
     itemId = ResponseItemId("item-await-$tag"),
-    arguments = AwaitEventArguments(listOf(AwaitEventInput.UserMessage), "wait-$tag"),
+    arguments = AwaitEventArguments(message = "wait-$tag", timeoutSeconds = 10),
+    timeoutAt = Instant.fromEpochSeconds(OracleTimestamp.epochSeconds + 10),
+)
+
+internal fun oracleSpawnAwait(tag: Int) = PendingSpawnTerminalAwait(
+    callId = "spawn-$tag",
+    arguments = SpawnTerminalArguments(cmd = "pwd", name = "spawn-$tag", timeout = 5),
+    terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+    startedAt = OracleTimestamp,
+    timeoutAt = Instant.fromEpochSeconds(OracleTimestamp.epochSeconds + 5),
 )
 
 internal fun oracleAskQuestions(id: Int) = RequestUserInputArgs(

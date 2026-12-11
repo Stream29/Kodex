@@ -49,10 +49,8 @@ import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.time.Clock
@@ -89,7 +87,6 @@ internal class TestProviderHost(
     private val clock: Clock = Clock.System,
 ) : ProviderHost {
     private lateinit var owner: MainTrackFrontier
-    val leadingSteer = MutableStateFlow(false)
     val streams = mutableListOf<List<AgentStreamEvent>>()
 
     suspend fun acquire() {
@@ -104,8 +101,10 @@ internal class TestProviderHost(
         check(actual.revertClock == owner.revertClock && actual.turnClock == owner.turnClock) { "Turn ownership changed" }
     }
 
-    override fun observeLeadingSteer() = leadingSteer.filter { it }.map { Unit }
-    override suspend fun hasValidLeadingSteer() = leadingSteer.value
+    override fun observeLeadingSteer() = emptyFlow<Unit>()
+    override suspend fun hasValidLeadingSteer() = false
+    override fun observePreemptingControl() = emptyFlow<Unit>()
+    override suspend fun hasValidPreemptingControl() = false
 
     override suspend fun <T> withStreamingOutput(
         expected: MainTrackFrontier, block: suspend ProviderStreamSink.() -> T,
@@ -125,6 +124,11 @@ internal class TestProviderHost(
     override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int {
         requireActiveTurn()
         return storage.settlePendingIfAt(owner.revertClock, owner.turnClock, pending, completed, clock.now())
+    }
+
+    override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int {
+        requireActiveTurn()
+        return storage.replacePendingIfAt(owner.revertClock, owner.turnClock, oldPending, newPending, clock.now())
     }
 
     override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode) =

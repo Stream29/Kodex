@@ -12,7 +12,7 @@ val kodexVisibleToolSpecsTest by testSuite {
     test("exposes exact 5 static model tools in deterministic order") {
         assertEquals(
             listOf(
-                UnifiedExecTools.execCommandSpec,
+                UnifiedExecTools.spawnTerminalSpec,
                 ApplyPatchTools.spec,
                 ReadMediaTools.spec,
                 PlanTools.spec,

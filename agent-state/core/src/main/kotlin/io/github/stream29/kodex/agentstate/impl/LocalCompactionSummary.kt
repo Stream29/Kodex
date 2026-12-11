@@ -80,10 +80,8 @@ internal suspend fun readPlaintextCommitsForHandoff(
  */
 public fun projectPlaintextHistoryForCompaction(
     commits: List<AgentCommit>,
-    environmentNames: Map<String, String> = emptyMap(),
 ): List<ResponseItem.HistoryItem> =
     ModelHistoryProjection(
-        environmentNames = environmentNames,
         includeEncryptedReasoning = false,
         includeNativeCompaction = false,
     ).project(commits)

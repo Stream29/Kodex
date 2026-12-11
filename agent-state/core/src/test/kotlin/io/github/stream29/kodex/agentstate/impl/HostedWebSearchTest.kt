@@ -75,7 +75,7 @@ val hostedWebSearchTest by testSuite {
         )
         assertEquals(AgentState.AssistantFinal, storage.testState())
         assertTrue(group.none { it is UnstableSnapshot })
-        assertEquals(listOf(webSearchCall, assistantMessage), ModelHistoryProjection(emptyMap()).project(
+        assertEquals(listOf(webSearchCall, assistantMessage), ModelHistoryProjection().project(
             storage.activeMessageWindowAt(resultIndex),
         ).takeLast(2))
     }
