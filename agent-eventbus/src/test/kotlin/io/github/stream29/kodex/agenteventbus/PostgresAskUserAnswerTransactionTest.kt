@@ -1,0 +1,192 @@
+package io.github.stream29.kodex.agenteventbus
+
+import de.infix.testBalloon.framework.core.TestCompartment
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
+import io.github.stream29.kodex.agentstorage.contract.getCommitExact
+import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.agentstorage.postgres.PostgresChannelBinding
+import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
+import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
+import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
+import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.outboxReadyChannel
+import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnControlJson
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import org.postgresql.PGConnection
+import java.sql.Connection
+import kotlin.random.Random
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+val postgresAskUserAnswerTransactionTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    for (mode in AskUserDeliveryMode.entries) {
+        test("$mode publishes a committed answer head; only SteerTurn inserts and notifies the outbox") {
+            withPostgresAgent { db, storage ->
+                val ask = storage.createAskUser(pgQuestions, deliveryMode = mode)
+                val before = storage.currentHead()
+                val expectedHead = before.copy(headIndex = before.headIndex + 1)
+                val channel = outboxReadyChannel(db.config.schema)
+                val published = mutableListOf<TimelineHead>()
+                db.jdbcDataSource.connection.use { listener ->
+                    val pg = listener.listen(channel)
+                    val transaction = postgresAskUserAnswerTransaction(onAfterCommit = { agentId, head ->
+                        assertEquals(storage.agentId, agentId)
+                        assertEquals(expectedHead, head)
+                        // Read from a fresh transaction, not the connection that wrote the answer.
+                        val snapshot = storage.getCommitExact(head.headIndex).single().commit as AskUserSnapshot
+                        assertEquals(pgResponse, snapshot.entries.single().answer?.response)
+                        if (mode == AskUserDeliveryMode.SteerTurn) {
+                            val id = "ask-answer:${agentId.value}:${head.revertClock.value}:${ask.askId.value}"
+                            assertEquals(
+                                listOf(OutboxRow(agentId, id, TurnControl.Steer(
+                                    commandId = id,
+                                    targetEpoch = head.revertClock,
+                                    events = listOf(StableAskUserEvent(ask.askId, pgQuestions, pgResponse)),
+                                ), deliverImmediately = true)),
+                                db.readOutbox(),
+                            )
+                            val notification = pg.getNotifications(2_000).orEmpty().single()
+                            assertEquals(channel, notification.name)
+                            assertEquals("", notification.parameter)
+                        } else {
+                            assertTrue(db.readOutbox().isEmpty())
+                            listener.assertNoNotification(pg)
+                        }
+                        published += head
+                    })
+
+                    assertEquals(pgResponse, transaction.answer(storage, ask.askId, pgResponse).answer?.response)
+                    assertEquals(listOf(expectedHead), published)
+                    assertFailsWith<AskUserAlreadyAnswered> { transaction.answer(storage, ask.askId, pgResponse) }
+                    assertEquals(listOf(expectedHead), published)
+                    assertEquals(expectedHead, storage.currentHead())
+                    listener.assertNoNotification(pg)
+                }
+            }
+        }
+    }
+
+    test("a failure at commit rolls back the answer, outbox, and notification without publishing a head") {
+        withPostgresAgent { db, storage ->
+            val ask = storage.createAskUser(pgQuestions, deliveryMode = AskUserDeliveryMode.SteerTurn)
+            val before = storage.currentHead()
+            db.transaction {
+                exec(
+                    """
+                    CREATE FUNCTION reject_answer_wakeup() RETURNS trigger LANGUAGE plpgsql AS
+                    'BEGIN RAISE EXCEPTION ''reject answer wakeup at commit''; END;'
+                    """.trimIndent(),
+                )
+                exec(
+                    """
+                    CREATE CONSTRAINT TRIGGER reject_answer_wakeup
+                    AFTER INSERT ON pg_wakeup_outbox DEFERRABLE INITIALLY DEFERRED
+                    FOR EACH ROW EXECUTE FUNCTION reject_answer_wakeup()
+                    """.trimIndent(),
+                )
+            }
+
+            var publications = 0
+            val transaction = postgresAskUserAnswerTransaction(onAfterCommit = { _, _ -> publications++ })
+            db.jdbcDataSource.connection.use { listener ->
+                val pg = listener.listen(outboxReadyChannel(db.config.schema))
+                val failure = assertFailsWith<PostgresFailure> { transaction.answer(storage, ask.askId, pgResponse) }
+                assertTrue(failure.message.orEmpty().contains("reject answer wakeup at commit"))
+                assertEquals(0, publications)
+                assertEquals(before, storage.currentHead())
+                assertNull(storage.getAskUsersAt(before.headIndex).single().answer)
+                assertTrue(db.readOutbox().isEmpty())
+                listener.assertNoNotification(pg)
+            }
+        }
+    }
+}
+
+private val pgQuestions = RequestUserInputArgs(listOf(RequestUserInputQuestion("choice", "Color", "Pick a color")))
+private val pgResponse = RequestUserInputResponse(mapOf("choice" to RequestUserInputAnswer(listOf("blue"))))
+
+private data class OutboxRow(
+    val agentId: AgentId,
+    val commandId: String,
+    val control: TurnControl,
+    val deliverImmediately: Boolean,
+)
+
+private suspend fun PostgresDatabase.readOutbox(): List<OutboxRow> = suspendTransaction {
+    checkNotNull(exec(
+        "SELECT agent_id, command_id, payload_json, deliver_after = created_at FROM pg_wakeup_outbox",
+    ) { rows ->
+        buildList {
+            while (rows.next()) add(OutboxRow(
+                AgentId(rows.getInt(1)),
+                rows.getString(2),
+                TurnControlJson.decodeFromString(TurnControl.serializer(), rows.getString(3)),
+                rows.getBoolean(4),
+            ))
+        }
+    })
+}
+
+private fun Connection.listen(channel: String): PGConnection {
+    createStatement().use { it.execute("LISTEN $channel") }
+    return unwrap(PGConnection::class.java)
+}
+
+private fun Connection.assertNoNotification(pg: PGConnection) {
+    // A round trip also processes any notification already queued on the connection.
+    createStatement().use { it.execute("SELECT 1") }
+    assertTrue(pg.notifications.orEmpty().isEmpty())
+}
+
+private suspend fun withPostgresAgent(block: suspend (PostgresDatabase, PostgresAgentStorage) -> Unit) {
+    val config = PostgresConfig(
+        host = System.getenv("KODEX_TEST_PG_HOST") ?: "127.0.0.1",
+        port = System.getenv("KODEX_TEST_PG_PORT")?.toIntOrNull()
+            ?: error("KODEX_TEST_PG_PORT must be set to run PostgreSQL eventbus tests."),
+        database = System.getenv("KODEX_TEST_PG_DB") ?: "kodex_test",
+        sslMode = PostgresSslMode.Disable,
+        channelBinding = PostgresChannelBinding.Disable,
+        appPool = PostgresPoolConfig(maximumPoolSize = 2, minimumIdle = 0),
+    )
+    val credentials = PostgresCredentials(
+        System.getenv("KODEX_TEST_PG_USER") ?: "kodex_app",
+        System.getenv("KODEX_TEST_PG_PASSWORD") ?: "kodex_app_secret_pw",
+    )
+    val schema = "test_eventbus_${Random.nextLong().toULong().toString(16)}"
+    PostgresDatabase.open(config, credentials).use { admin ->
+        admin.transaction { exec("CREATE SCHEMA $schema") }
+        try {
+            PostgresDatabase.open(config.copy(schema = schema), credentials).use { db ->
+                initializeKodexPostgresSchema(db)
+                db.transaction {
+                    exec(
+                        """
+                        INSERT INTO agents (agent_id, root_agent_id, cwd_environment, cwd_path, provider_config)
+                        VALUES (17, 17, 'test-env', '/work', '{"type":"acp","clientConfigId":"test-acp"}')
+                        """.trimIndent(),
+                    )
+                    exec("INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path) VALUES (17, 'test-env', '/work')")
+                }
+                block(db, PostgresAgentStorage.open(db, AgentId(17)))
+            }
+        } finally {
+            admin.transaction { exec("DROP SCHEMA $schema CASCADE") }
+        }
+    }
+}

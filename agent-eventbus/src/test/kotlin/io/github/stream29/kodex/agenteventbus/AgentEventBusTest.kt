@@ -21,7 +21,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
@@ -47,14 +48,11 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonElement
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -66,7 +64,11 @@ val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
     test("ToolPending --wait observes the answer without resuming or settling the pending tool") {
         runTest {
             AskUserFixture().use { fixture ->
-                val pending = PendingSetCwd(callId = "pending-cwd", rawCwd = "/work/next")
+                val pending = PendingInvalidToolCall(
+                    callId = "pending-tool",
+                    invocation = PendingInvalidToolInvocation.Function(name = "example", arguments = "{}"),
+                    message = "Unknown tool",
+                )
                 val lease = TurnLeaseId("executing-tool")
                 fixture.turnStore.startTurn(fixture.agentId, lease)
                 val (_, initial) = fixture.storage.beginTurn()
@@ -95,7 +97,7 @@ val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
                 val answeredAt = fixture.assertAnswerWrite(beforeAnswer, ask)
                 assertEquals(pendingState, fixture.storage.getStateAt(answeredAt.revertClock, answeredAt.headIndex))
                 assertEquals(turn, fixture.observeTurn())
-                assertNull(fixture.assertAnswerEvent(ask).steer)
+                assertEquals(listOf(answeredAt), fixture.publishedHeads)
                 assertTrue(fixture.transaction.outbox.isEmpty())
                 assertTrue(fixture.wakeups.isEmpty())
             }
@@ -139,7 +141,7 @@ val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
                 assertEquals(nativeAsk, asks.single { it.askId == nativeAsk.askId })
                 assertNull(nativeAsk.answer)
                 assertEquals(turn, fixture.observeTurn())
-                assertNull(fixture.assertAnswerEvent(cliAsk).steer)
+                assertEquals(listOf(answeredAt), fixture.publishedHeads)
                 assertTrue(fixture.transaction.outbox.isEmpty())
                 assertTrue(fixture.wakeups.isEmpty())
 
@@ -164,7 +166,7 @@ val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
                 assertNull(ask.answer)
                 val beforeAnswer = fixture.assertNextAskSnapshot(beforeCreate, listOf(ask))
                 assertEquals(turn, fixture.observeTurn())
-                assertTrue(fixture.transaction.effects.isEmpty())
+                assertTrue(fixture.publishedHeads.isEmpty())
 
                 fixture.bus.submitAskUserAnswer(fixture.agentId, ask.askId, answer)
                 val answeredAt = fixture.assertAnswerWrite(beforeAnswer, ask)
@@ -174,8 +176,7 @@ val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
                     targetEpoch = epoch,
                     events = listOf(StableAskUserEvent(ask.askId, questions, answer)),
                 )
-                val effects = fixture.assertAnswerEvent(ask)
-                assertEquals(expected, effects.steer)
+                assertEquals(listOf(answeredAt), fixture.publishedHeads)
                 assertEquals(listOf(expected), fixture.transaction.outbox.toList())
                 assertEquals(turn, fixture.observeTurn())
                 assertTrue(fixture.wakeups.isEmpty())
@@ -184,7 +185,7 @@ val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
                     fixture.bus.submitAskUserAnswer(fixture.agentId, ask.askId, answer)
                 }
                 assertEquals(answeredAt, fixture.storage.currentHead())
-                assertEquals(listOf(effects), fixture.transaction.effects)
+                assertEquals(listOf(answeredAt), fixture.publishedHeads)
                 assertEquals(listOf(expected), fixture.transaction.outbox.toList())
                 assertEquals(turn, fixture.observeTurn())
 
@@ -199,7 +200,7 @@ val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
                 }
                 assertEquals(answeredAt, fixture.storage.currentHead())
                 assertEquals(answer, fixture.storage.getAskUsersAt(answeredAt.headIndex).single().answer?.response)
-                assertEquals(listOf(effects), fixture.transaction.effects)
+                assertEquals(listOf(answeredAt), fixture.publishedHeads)
                 assertTrue(fixture.transaction.outbox.isEmpty())
                 assertEquals(queued, fixture.observeTurn())
                 assertEquals(listOf(fixture.agentId), fixture.wakeups)
@@ -207,7 +208,7 @@ val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
         }
     }
 
-    test("a late answer for a question removed by revert writes neither snapshot nor effects") {
+    test("a late answer for a question removed by revert writes no snapshot or wakeup and publishes no head") {
         runTest {
             AskUserFixture().use { fixture ->
                 val frontier = fixture.storage.currentMainTrackFrontier()
@@ -225,7 +226,7 @@ val agentEventBusTest by testSuite(testConfig = TestConfig.testScope(isEnabled =
                 assertEquals(reverted, fixture.storage.currentHead())
                 assertTrue(fixture.storage.getAskUsersAt(reverted.headIndex).isEmpty())
                 assertEquals(turn, fixture.observeTurn())
-                assertTrue(fixture.transaction.effects.isEmpty())
+                assertTrue(fixture.publishedHeads.isEmpty())
                 assertTrue(fixture.transaction.outbox.isEmpty())
                 assertTrue(fixture.wakeups.isEmpty())
             }
@@ -254,7 +255,12 @@ private class AskUserFixture(
     val storage = InMemoryKodexAgentStorage(settings, agentId)
     val wakeups = mutableListOf<AgentId>()
     val turnStore = InMemoryTurnStore(nowMs = nowMs, onWakeup = { wakeups += it })
-    val transaction = InMemoryAskUserAnswerTransaction()
+    val publishedHeads = mutableListOf<TimelineHead>()
+    val transaction = InMemoryAskUserAnswerTransaction { id, head ->
+        assertEquals(agentId, id)
+        publishedHeads += head
+        turnStore.publishHead(id, head)
+    }
     private val agents = object : AgentReadService {
         override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? =
             if (agentId == this@AskUserFixture.agentId) StoredAgent(agentId, agentId, null, completed = false) else null
@@ -278,15 +284,15 @@ private class AskUserFixture(
         assertEquals(questions, ask.questions)
         assertNull(ask.answer)
         assertNextAskSnapshot(before, storage.getAskUsersAt(before.headIndex) + ask)
-        assertTrue(transaction.effects.isEmpty())
+        assertTrue(publishedHeads.isEmpty())
         assertTrue(transaction.outbox.isEmpty())
         return ask
     }
 
-    // Observe the routed answer, not timeline changes or TurnStore wakeups.
     suspend fun awaitAnswer(askId: AskId): RequestUserInputResponse =
-        transaction.events.mapNotNull { it["ask_user:${agentId.value}:${askId.value}:answered"] }.first()
-            .let { Json.decodeFromJsonElement(RequestUserInputResponse.serializer(), it) }
+        turnStore.subscribeHead(agentId).mapNotNull { head ->
+            storage.getAskUsersAt(head.headIndex).single { it.askId == askId }.answer?.response
+        }.first()
 
     suspend fun assertNextAskSnapshot(before: TimelineHead, entries: List<AskUserEntry>): TimelineHead {
         val expected = before.copy(headIndex = before.headIndex + 1)
@@ -306,11 +312,6 @@ private class AskUserFixture(
         })
     }
 
-    fun assertAnswerEvent(ask: AskUserEntry): AskUserAnswerEffects = transaction.effects.single().also { effects ->
-        assertEquals("ask_user:${agentId.value}:${ask.askId.value}:answered", effects.eventKey)
-        assertEquals(Json.parseToJsonElement("""{"answers":{"choice":{"answers":["blue"]}}}"""), effects.payload)
-    }
-
     suspend fun drainOutbox() {
         while (transaction.outbox.isNotEmpty()) {
             assertEquals(ControlAdmission.Accepted, turnStore.enqueueControl(agentId, transaction.outbox.first()))
@@ -321,10 +322,10 @@ private class AskUserFixture(
     override fun close() = turnStore.close()
 }
 
-// Models successful answer/effect persistence; no worker sees the outbox until the test drains it.
-private class InMemoryAskUserAnswerTransaction : AskUserAnswerTransaction {
-    val effects = mutableListOf<AskUserAnswerEffects>()
-    val events = MutableStateFlow<Map<String, JsonElement>>(emptyMap())
+// No worker sees the outbox until the test drains it.
+private class InMemoryAskUserAnswerTransaction(
+    private val onAfterCommit: suspend (AgentId, TimelineHead) -> Unit,
+) : AskUserAnswerTransaction {
     val outbox = ArrayDeque<TurnControl.Steer>()
 
     override suspend fun answer(
@@ -336,10 +337,8 @@ private class InMemoryAskUserAnswerTransaction : AskUserAnswerTransaction {
         val agentId = requireNotNull(storage.agentId)
         val epoch = storage.currentHead().revertClock
         val answered = storage.answerAskUser(askId, response, expectedRevertClock = epoch)
-        val committed = askUserAnswerEffects(agentId, answered, epoch)
-        effects += committed
-        committed.steer?.let(outbox::addLast)
-        events.value = events.value + (committed.eventKey to committed.payload)
+        askUserAnswerSteer(agentId, answered, epoch)?.let(outbox::addLast)
+        onAfterCommit(agentId, storage.currentHead())
         return answered
     }
 }

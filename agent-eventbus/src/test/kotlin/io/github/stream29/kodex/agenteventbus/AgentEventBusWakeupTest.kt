@@ -11,6 +11,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent.Status
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -24,6 +26,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -36,6 +39,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
@@ -200,6 +204,53 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     }
 
+    test("terminal exits and disconnects go directly to the owner's FIFO and outbox retries deduplicate") {
+        runTest {
+            val rootId = AgentId(1)
+            val ownerId = AgentId(2)
+            val agents = WakeupTestAgents(rootAgent(rootId), StoredAgent(ownerId, rootId, rootId, completed = false))
+            val wakeups = mutableListOf<AgentId>()
+            InMemoryTurnStore(nowMs = { 1_000L }, onWakeup = { wakeups += it }).use { store ->
+                val submission = AgentControlSubmission(agents, store)
+                val exited = terminalEvent(Status.Exited, exitCode = 0)
+                val disconnected = terminalEvent(Status.Disconnected)
+                val exitId = "terminal-exit:${exited.terminalId?.value}"
+                val disconnectId = "terminal-exit:${disconnected.terminalId?.value}"
+                assertEquals(ControlAdmission.Accepted, submission.submitTerminalExited(ownerId, exitId, exited))
+                assertEquals(ControlAdmission.Accepted, submission.submitTerminalExited(ownerId, disconnectId, disconnected))
+                val queued = store.listControlsWithVersion(ownerId)
+                assertEquals(
+                    listOf(TurnControl.Steer(exitId, events = listOf(exited)), TurnControl.Steer(disconnectId, events = listOf(disconnected))),
+                    queued.commands,
+                )
+                assertEquals(ControlAdmission.Accepted, submission.submitTerminalExited(ownerId, exitId, exited))
+                assertEquals(ControlAdmission.PayloadConflict, submission.submitTerminalExited(ownerId, exitId, exited.copy(exitCode = 1)))
+                assertEquals(queued, store.listControlsWithVersion(ownerId))
+                assertTrue(store.listControlsWithVersion(rootId).commands.isEmpty())
+                assertEquals(listOf(ownerId), wakeups)
+                assertEquals(TurnState.NotActive, store.getTurnState(ownerId))
+            }
+        }
+    }
+
+    test("terminal delivery can drop entries for missing owners and completed children") {
+        runTest {
+            val parentId = AgentId(1)
+            val childId = AgentId(2)
+            val missingId = AgentId(3)
+            val agents = WakeupTestAgents(StoredAgent(childId, parentId, parentId, completed = true))
+            InMemoryTurnStore(onWakeup = { error("Unexpected wakeup for $it") }).use { store ->
+                val submission = AgentControlSubmission(agents, store)
+                val event = terminalEvent(Status.Disconnected)
+                val commandId = "terminal-exit:${event.terminalId?.value}"
+                assertNull(submission.submitTerminalExited(childId, commandId, event))
+                assertNull(submission.submitTerminalExited(missingId, commandId, event))
+                assertTrue(store.listControlsWithVersion(childId).commands.isEmpty())
+                assertTrue(store.listControlsWithVersion(missingId).commands.isEmpty())
+            }
+        }
+    }
+
     test("user, schedule and child completion events route to epoch-fenced steers without writing history") {
         runTest {
             val agentId = AgentId(1)
@@ -257,3 +308,11 @@ private class WakeupTestAgents(
 private fun rootAgent(id: AgentId) = StoredAgent(id, id, parentAgentId = null, completed = false)
 
 private fun userMessage(text: String) = StableUserMessage(listOf(ContentItem.InputText(text)))
+
+private fun terminalEvent(status: Status, exitCode: Int? = null) = StableTerminalExitedEvent(
+    terminalId = EnvironmentTerminalRef.random(),
+    name = "Run test",
+    command = "test-command",
+    status = status,
+    exitCode = exitCode,
+)

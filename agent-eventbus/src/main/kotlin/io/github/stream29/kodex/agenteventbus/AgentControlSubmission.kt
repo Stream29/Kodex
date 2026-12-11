@@ -1,8 +1,10 @@
 package io.github.stream29.kodex.agenteventbus
 
 import io.github.stream29.kodex.agentsession.contract.AgentReadService
+import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
@@ -46,7 +48,26 @@ public class AgentControlSubmission(
 
     private suspend fun canSubmitSteer(agentId: AgentId, event: AgentCommit.Steerable): Boolean {
         val record = requireNotNull(agents.getAgentRecord(agentId)) { "Agent $agentId does not exist." }
-        return event is StableUserMessage || record.parentAgentId == null || !record.completed
+        return record.canReceiveSteer(event)
+    }
+
+    private fun StoredAgent.canReceiveSteer(event: AgentCommit.Steerable): Boolean =
+        event is StableUserMessage || parentAgentId == null || !completed
+
+    /**
+     * Delivers a terminal outbox event. Returns `null` when the owner is gone or a completed subagent.
+     * Retry with the same [commandId] and [event]; the mailbox deduplicates within its admission window.
+     * Terminal notices are not epoch-fenced, so a revert cannot change the retry's payload.
+     */
+    public suspend fun submitTerminalExited(
+        agentId: AgentId,
+        commandId: String,
+        event: StableTerminalExitedEvent,
+    ): ControlAdmission? {
+        checkAdmission()
+        val record = agents.getAgentRecord(agentId) ?: return null
+        if (!record.canReceiveSteer(event)) return null
+        return admitControl(agentId, TurnControl.Steer(commandId, targetEpoch = null, events = listOf(event)))
     }
 
     /** Returns admission for [command]'s ID, not a settlement or proof of execution. */

@@ -1,33 +1,42 @@
 package io.github.stream29.kodex.agenteventbus
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.outboxReadyChannel
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
-import kotlinx.serialization.json.JsonElement
+import kotlinx.coroutines.CancellationException
+import org.jetbrains.exposed.v1.core.TextColumnType
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import java.sql.Connection
 import kotlin.time.Clock
 
-/**
- * The EventRouter's transaction-bound `emit` operation. It must use the supplied transaction,
- * not publish externally or open a separate transaction.
- */
-public fun interface TransactionalEventEmitter {
-    public fun emit(transaction: JdbcTransaction, key: String, payload: JsonElement)
-}
+private val logger = System.getLogger("io.github.stream29.kodex.agenteventbus.PostgresAskUserAnswerTransaction")
 
-/** Composes PostgreSQL A-track storage with the host's transaction-bound EventRouter. */
+/**
+ * Persists the answer and any wakeup in one transaction. If provided, [onAfterCommit] receives the
+ * current durable head after a successful commit. Publication is best-effort; the saved answer
+ * remains authoritative if publication fails.
+ */
 public fun postgresAskUserAnswerTransaction(
-    eventRouter: TransactionalEventEmitter,
     clock: Clock = Clock.System,
+    onAfterCommit: (suspend (AgentId, TimelineHead) -> Unit)? = null,
 ): AskUserAnswerTransaction = AskUserAnswerTransaction { storage, askId, response ->
     require(storage is PostgresAgentStorage) { "The PostgreSQL answer transaction requires PostgreSQL agent storage." }
-    storage.answerAskUser(askId, response, clock.now(), expectedRevertClock = null) { answered, revertClock ->
-        val effects = askUserAnswerEffects(storage.agentId, answered, revertClock)
-        eventRouter.emit(this, effects.eventKey, effects.payload)
-        effects.steer?.let { insertAskAnswerWakeup(storage.agentId, it) }
+    val answered = storage.answerAskUser(askId, response, clock.now(), expectedRevertClock = null) { entry, revertClock ->
+        askUserAnswerSteer(storage.agentId, entry, revertClock)?.let { insertAskAnswerWakeup(storage.agentId, it) }
     }
+    if (onAfterCommit != null) {
+        try {
+            onAfterCommit(storage.agentId, storage.currentHead())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            logger.log(System.Logger.Level.WARNING, "Could not publish the AskUser answer head for ${storage.agentId}.", failure)
+        }
+    }
+    answered
 }
 
 private fun JdbcTransaction.insertAskAnswerWakeup(agentId: AgentId, steer: TurnControl.Steer) {
@@ -46,4 +55,5 @@ private fun JdbcTransaction.insertAskAnswerWakeup(agentId: AgentId, steer: TurnC
         insert.setString(3, payload)
         insert.executeUpdate()
     }
+    exec("SELECT pg_notify(?, '')", args = listOf(TextColumnType() to outboxReadyChannel(jdbc.schema)))
 }

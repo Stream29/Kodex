@@ -12,6 +12,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 
 /** Stateless ingress for external Agent events. Admission never creates an execution owner. */
 public interface AgentEventBus {
+    /** Queue ingress, including [AgentControlSubmission.submitTerminalExited] for terminal outbox delivery. */
     public val controlSubmission: AgentControlSubmission
 
     /** An empty [content] is a no-op. */
@@ -28,7 +29,7 @@ public interface AgentEventBus {
     ): AskUserEntry
 
     /**
-     * Atomically records the first answer and emits its event. Only an asynchronous
+     * Atomically records the first answer. Only an asynchronous
      * ([AskUserDeliveryMode.SteerTurn]) question records a continuation control in the outbox.
      *
      * @throws AskUserEntryNotFound if [askId] does not exist in the current generation.
