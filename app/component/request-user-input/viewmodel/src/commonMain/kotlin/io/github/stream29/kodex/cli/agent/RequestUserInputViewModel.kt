@@ -191,7 +191,7 @@ internal class RequestUserInputViewModelImpl(
 
     internal fun synchronize(snapshot: AskUserSnapshot?) {
         if (closed) return
-        val pending = snapshot?.entries?.asSequence()?.filter { it.answer == null }?.minByOrNull { it.askId }
+        val pending = snapshot?.entries?.asSequence()?.filter(AskUserEntry::isPending)?.minByOrNull(AskUserEntry::askId)
         if (pendingEntry?.askId == pending?.askId && pendingEntry?.createdAt == pending?.createdAt) return
         val previous = state.value as? RequestUserInputState.Pending
         if (previous != null) nextPendingRevision = previous.nextRevision()

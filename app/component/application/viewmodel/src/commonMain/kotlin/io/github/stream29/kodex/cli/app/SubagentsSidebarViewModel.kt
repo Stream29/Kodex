@@ -149,15 +149,19 @@ internal fun SubagentsSnapshot.sidebarState(agentId: AgentId): SubagentsSidebarS
     return SubagentsSidebarState.Ready(agentId, parent?.takeUnless { it.agentId == agentId }?.let { it.toRow(it.title()) }, groups)
 }
 
-private fun SubagentSummary.groupKind(): SubagentGroupKind = when (status) {
-    TaskSessionStatus.AwaitingReply -> SubagentGroupKind.AwaitingReply
-    TaskSessionStatus.Running -> SubagentGroupKind.Running
-    TaskSessionStatus.AwaitingEvent -> SubagentGroupKind.AwaitingEvent
-    TaskSessionStatus.Idle -> if (completed) SubagentGroupKind.Completed else SubagentGroupKind.Idle
+private fun SubagentSummary.groupKind(): SubagentGroupKind {
+    // A self-completing child can finish its current turn. Wait status may lag completion.
+    if (completed) return if (running) SubagentGroupKind.Running else SubagentGroupKind.Completed
+    return when (status) {
+        TaskSessionStatus.AwaitingReply -> SubagentGroupKind.AwaitingReply
+        TaskSessionStatus.Running -> SubagentGroupKind.Running
+        TaskSessionStatus.AwaitingEvent -> SubagentGroupKind.AwaitingEvent
+        TaskSessionStatus.Idle -> SubagentGroupKind.Idle
+    }
 }
 
 private fun SubagentSummary.title(): String = name?.takeIf(String::isNotBlank) ?: "Agent #${agentId.value}"
 
 private fun SubagentSummary.toRow(title: String) = SubagentSidebarRow(
-    agentId, title, cwd.path.takeIf(String::isNotBlank), updatedAt, running, completed && status != TaskSessionStatus.Idle,
+    agentId, title, cwd.path.takeIf(String::isNotBlank), updatedAt, running, completed && running,
 )

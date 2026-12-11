@@ -1,9 +1,15 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -26,6 +32,8 @@ import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -41,10 +49,35 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.time.Instant
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class HttpAgentRuntimeBindingTest {
+    @Test fun headUpdatesClearCancelledPendingAsksWithoutReconnect() = runTest {
+        val http = SessionKernelFixture()
+        http.registered.complete(Unit)
+        http.queueReady.complete(Unit)
+        val core = BuiltInSessionCore(backgroundScope, AgentId(7), http, http.tap, invalidate = { throw it })
+        core.awaitInitial()
+        for ((index, reason) in AskUserCancellationReason.entries.withIndex()) {
+            val request = AskUserEntry(
+                askId = AskId(index + 1),
+                questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("scope", "Scope", "Which scope?"))),
+                createdAt = Instant.fromEpochMilliseconds(1000),
+            )
+            http.publishAsk(request)
+            runCurrent()
+            assertEquals(request, core.pendingAskUser.value, reason.name)
+
+            val cancellation = request.copy(cancelled = AskUserCancellation(reason, Instant.fromEpochMilliseconds(2000)))
+            http.publishAsk(cancellation)
+            runCurrent()
+            assertEquals(listOf(cancellation), core.askUserUpdates.value?.entries)
+            assertNull(core.pendingAskUser.value, reason.name)
+        }
+    }
+
     @Test fun waitsForQueueAndRegisteredErrorTapAndCorrelatesEarlyRejection() = runTest {
         val http = SessionKernelFixture()
         val opening = async { backgroundScope.bindHttpAgentRuntime(AgentId(7), http, http.tap) { throw it } }
@@ -96,11 +129,18 @@ private class SessionKernelFixture : BusinessHttpClient {
         emitAll(errors.receiveAsFlow())
     } }
     private val head = MutableStateFlow(TimelineHead(RevertClock(7), 0))
+    private val asks = mutableListOf<IndexedAgentCommit>()
     private val turn = MutableStateFlow<TurnState>(TurnState.NotActive)
     private val settings = KodexAgentSettings(
         cwd = AgentCwd("env", "/repo"),
         runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("provider", OpenAiModelId("model"))),
     )
+
+    fun publishAsk(entry: AskUserEntry) {
+        val next = head.value.headIndex + 1
+        asks += IndexedAgentCommit(next, AskUserSnapshot(listOf(entry)))
+        head.value = head.value.copy(headIndex = next)
+    }
 
     @Suppress("UNCHECKED_CAST")
     override suspend fun <P, B, R> unary(
@@ -109,9 +149,13 @@ private class SessionKernelFixture : BusinessHttpClient {
         StatelessAgentRoutes.stateAt.id -> AgentStateSnapshot.Empty
         AgentBusinessRoutes.getLastCommitsIn.id -> {
             val page = body as BusinessRequests.HistoryPage
-            if (io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType.SettingsSnapshot in page.types) {
-                listOf(IndexedAgentCommit(index = 0, ordinal = 0, commit = settings, createdAt = Instant.DISTANT_PAST))
-            } else emptyList()
+            when {
+                AgentCommitType.SettingsSnapshot in page.types -> listOf(IndexedAgentCommit(0, settings))
+                page.types == AgentCommitType.AskUserTypes -> asks
+                    .filter { it.index in page.fromInclusive..page.toInclusive }
+                    .takeLast(page.limit)
+                else -> emptyList()
+            }
         }
         StatelessAgentRoutes.submit.id -> {
             val request = body as TurnControlRequests.Submit

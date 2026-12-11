@@ -498,7 +498,7 @@ internal class FakeGlobalBackend(
         private suspend fun taskInputs(agent: FakeAgent): Pair<Boolean, Boolean> {
             val latest = agent.storage.latestIndex()
             val ask = (agent.storage.getLastCommitsIn(0..latest, AgentCommitType.AskUserTypes, 1)
-                .lastOrNull()?.commit as? AskUserSnapshot)?.entries?.any { it.answer == null } == true
+                .lastOrNull()?.commit as? AskUserSnapshot)?.entries?.any { it.isPending } == true
             val wait = (agent.storage.getLastCommitsIn(0..latest, setOf(AgentCommitType.UnstableSnapshot), 1)
                 .lastOrNull()?.commit as? UnstableSnapshot)?.events?.any { it is PendingAwaitRecord } == true
             return ask to wait

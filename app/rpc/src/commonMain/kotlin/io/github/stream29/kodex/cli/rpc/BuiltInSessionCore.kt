@@ -118,7 +118,7 @@ internal class BuiltInSessionCore(
     val settings = derived.projectState { checkNotNull(it).settings }
     val askUserUpdates = derived.projectState { checkNotNull(it).ask }
     val pendingAskUser = askUserUpdates.projectState { snapshot ->
-        snapshot?.entries?.filter { it.answer == null }?.minByOrNull(AskUserEntry::askId)
+        snapshot?.entries?.filter(AskUserEntry::isPending)?.minByOrNull(AskUserEntry::askId)
     }
 
     init {

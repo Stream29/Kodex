@@ -3,6 +3,8 @@ package io.github.stream29.kodex.cli.agent
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
@@ -135,6 +137,33 @@ val requestUserInputViewModelTest by testSuite {
             assertTrue(model.pending().answers.isEmpty())
             assertFalse(model.updateFreeForm(AskId(1), "scope", "late"))
             model.close()
+        }
+    }
+
+    AskUserCancellationReason.entries.forEach { reason ->
+        test("cancellation by $reason dismisses the card before an in-flight answer returns") {
+            runTest {
+                val request = requestEntry()
+                val receipt = CompletableDeferred<Unit>()
+                val ports = RequestPorts(request).apply { submissionHook = { receipt.await() } }
+                val model = createRequestUserInputViewModel(ports, backgroundScope)
+                runCurrent()
+                assertTrue(model.selectOption(request.askId, "scope", "Current module"))
+                val edited = model.pending()
+                val submission = async { model.submit(edited.askId, edited.revision) }
+                runCurrent()
+                assertIs<RequestUserInputSubmissionState.Submitting>(model.pending().submission)
+
+                ports.publish(request.copy(cancelled = AskUserCancellation(reason, Instant.fromEpochMilliseconds(2000))))
+                runCurrent()
+                assertEquals(RequestUserInputState.Idle, model.state.value)
+                assertFalse(model.selectOption(request.askId, "scope", "Whole workspace"))
+
+                receipt.complete(Unit)
+                submission.await()
+                assertEquals(RequestUserInputState.Idle, model.state.value)
+                model.close()
+            }
         }
     }
 

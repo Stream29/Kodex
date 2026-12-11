@@ -163,6 +163,38 @@ class UnifiedApplicationViewModelTest {
     }
 
     @Test
+    fun completedSubagentsLeaveBothWaitingGroupsOnCatalogRefresh() = runTest {
+        val root = AgentId(1)
+        val registry = FakeSessionRegistry(mapOf(root to FakePersistedSession(root, subagentSettings())))
+        val waiting = listOf(
+            subagent(2, status = TaskSessionStatus.AwaitingReply),
+            subagent(3, status = TaskSessionStatus.AwaitingEvent),
+        )
+        var children = waiting
+        val port = TestSubagentsPort { SubagentsSnapshot(children, null) }
+        val vm = sidebarApplication(registry, port, backgroundScope)
+        try {
+            val sidebar = assertNotNull(vm.subagentsSidebar)
+            vm.openSession(root)
+            sidebar.setVisible(true)
+            runCurrent()
+            val before = assertIs<SubagentsSidebarState.Ready>(sidebar.state.value)
+            assertEquals(listOf(SubagentGroupKind.AwaitingReply, SubagentGroupKind.AwaitingEvent), before.groups.map { it.kind })
+
+            // Completion arrives before the wait statuses have cleared.
+            children = waiting.map { it.copy(completed = true) }
+            port.frames.emit(SubagentsCatalogEvent.Refresh)
+            runCurrent()
+            val group = assertIs<SubagentsSidebarState.Ready>(sidebar.state.value).groups.single()
+            assertEquals(SubagentGroupKind.Completed, group.kind)
+            assertEquals(waiting.map { it.agentId }, group.rows.map { it.agentId })
+            assertTrue(group.rows.none { it.running || it.completedBadge })
+        } finally {
+            vm.shutdown()
+        }
+    }
+
+    @Test
     fun subagentsDiscardLateReadsOnSwitchCloseAndReconnectAndAllowRetry() = runTest {
         val first = AgentId(1)
         val second = AgentId(2)

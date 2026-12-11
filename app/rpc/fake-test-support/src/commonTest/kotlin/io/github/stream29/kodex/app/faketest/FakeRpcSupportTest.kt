@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.faketest
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
@@ -13,6 +14,7 @@ import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.openai.ContentItem
@@ -33,6 +35,8 @@ import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingDelta
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.streamingCursor
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -61,6 +65,26 @@ import kotlin.uuid.Uuid
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class FakeRpcSupportTest {
+    @Test
+    fun taskCatalogStopsAwaitingReplyWhenAllAsksAreCancelled() = runTest {
+        withFakeBackendServices(Path(".")) { backend ->
+            val id = backend.seedHistory(Path("."), "Work", emptyMap())
+            val storage = backend.kernel.requireAgent(id).storage
+            val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("scope", "Scope", "Which scope?")))
+            val first = storage.createAskUser(questions)
+            storage.createAskUser(questions)
+            assertEquals(TaskSessionStatus.AwaitingReply, backend.global.listTaskSessions().entries.single().taskStatus)
+
+            storage.cancelAskUser(first.askId, AskUserCancellationReason.WaiterDisconnected)
+            assertEquals(TaskSessionStatus.AwaitingReply, backend.global.listTaskSessions().entries.single().taskStatus)
+
+            assertEquals(1, storage.cancelPendingAskUsers(AskUserCancellationReason.AgentCompleted).size)
+            val entry = backend.global.listTaskSessions().entries.single()
+            assertFalse(entry.hasPendingAsk)
+            assertEquals(TaskSessionStatus.Idle, entry.taskStatus)
+        }
+    }
+
     @Test
     fun taskCatalogRecognizesSpawnTerminalWaits() = runTest {
         withFakeBackendServices(Path(".")) { backend ->
