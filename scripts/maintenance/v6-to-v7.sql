@@ -32,10 +32,14 @@ BEGIN
     IF EXISTS (SELECT 1 FROM agent_await_deadlines) OR EXISTS (
         SELECT 1
         FROM (
-            SELECT DISTINCT ON (agent_id) payload_json
-            FROM agent_commits
-            WHERE type = 'unstable_snapshot'
-            ORDER BY agent_id, commit_index DESC
+            SELECT payload_json
+            FROM (
+                SELECT DISTINCT ON (agent_id) payload_json
+                FROM agent_commits
+                WHERE type = 'unstable_snapshot'
+                ORDER BY agent_id, commit_index DESC
+            ) AS latest
+            WHERE strpos(latest.payload_json, '"armed_for_agent_id"') > 0
         ) AS pending
         CROSS JOIN LATERAL jsonb_array_elements(pending.payload_json::jsonb) AS item(record)
         WHERE record->>'type' = 'await_event' AND record->>'armed_for_agent_id' IS NOT NULL
@@ -125,7 +129,9 @@ SET payload_json = (
     FROM jsonb_array_elements(c.payload_json::jsonb) WITH ORDINALITY AS item(record, position)
 )::text
 WHERE c.type = 'unstable_snapshot'
-  AND c.payload_json::jsonb @> '[{"type":"set_cwd"}]';
+  AND CASE WHEN strpos(c.payload_json, '"set_cwd"') > 0
+           THEN c.payload_json::jsonb @> '[{"type":"set_cwd"}]'
+           ELSE FALSE END;
 
 -- The latest surviving settings win, even if they explicitly cleared a cursor.
 -- Same-index checkpoints/model output are part of the snapshot's own write.
