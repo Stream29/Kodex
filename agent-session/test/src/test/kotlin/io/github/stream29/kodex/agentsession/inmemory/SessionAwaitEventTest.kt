@@ -10,6 +10,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -45,6 +47,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
@@ -55,9 +58,9 @@ private val secondTerminal = EnvironmentTerminalRef.random()
 private val running = AwaitLifecycleObserver.Terminal(AwaitLifecycleObserver.TerminalState.Running)
 
 val sessionAwaitEventTest by testSuite {
-    test("single opaque terminal wait parks without a lease or watchdog, then an event wakes one fresh runner") {
+    test("terminal or user input parks without a lease or watchdog, then a terminal edge wakes one fresh runner") {
         val clock = FixtureClock()
-        awaitFixture(listOf("terminal" to terminalWait()), clock = clock) { repo, id, storage, requests ->
+        awaitFixture(listOf("terminal" to terminalWait(AwaitEventInput.UserMessage)), clock = clock) { repo, id, storage, requests ->
             val fixtureJob = checkNotNull(currentCoroutineContext()[Job])
             val childrenBeforeDrain = fixtureJob.children.toSet()
             repo.drainControls(id)
@@ -93,12 +96,12 @@ val sessionAwaitEventTest by testSuite {
         }
     }
 
-    test("a duplicated opaque ID with no current terminal level can still wake on a routed exit") {
+    test("a historical duplicated opaque ID with another event can still wake on a routed exit") {
         val exit = AwaitEventInput.TerminalExited(terminal)
-        val wait = AwaitEventArguments(listOf(exit, exit), "Wait for duplicated terminal")
-        awaitFixture(listOf("duplicate" to wait), levels = emptyMap()) { repo, id, storage, requests ->
+        val wait = AwaitEventArguments(listOf(exit, exit, AwaitEventInput.UserMessage), "Wait for terminal or input")
+        awaitFixture(listOf("duplicate" to wait), levels = emptyMap(), persisted = true) { repo, id, storage, requests ->
             repo.drainControls(id)
-            assertEquals(1, requests())
+            assertEquals(0, requests())
             assertEquals("duplicate", assertIs<AgentState.AwaitPending>(storage.projectState()).events.single().callId)
             assertTrue(storage.awaitResults().isEmpty())
 
@@ -106,7 +109,7 @@ val sessionAwaitEventTest by testSuite {
             assertIs<TurnControl.Resume>(repo.turnStore.listControlsWithVersion(id).commands.single())
             repo.drainControls(id)
 
-            assertEquals(2, requests())
+            assertEquals(1, requests())
             assertEquals(
                 listOf(AwaitEventTrigger.TerminalExited(terminal, AwaitEventTrigger.TerminalExited.Status.Exited, 3)),
                 storage.awaitResults().single().output().triggered,
@@ -121,6 +124,8 @@ val sessionAwaitEventTest by testSuite {
         )
         awaitFixture(listOf("either" to wait)) { repo, id, storage, requests ->
             repo.drainControls(id)
+            assertEquals("either", assertIs<AgentState.AwaitPending>(storage.projectState()).events.single().callId)
+            assertEquals(EventSelection.Pending, repo.eventRouter.observe(groupId(id, storage, "either")).first())
             repo.emitTerminalExit(secondTerminal, exitCode = 12)
             repo.emitTerminalExit(terminal, exitCode = 13)
             assertIs<TurnControl.Resume>(repo.turnStore.listControlsWithVersion(id).commands.single())
@@ -150,9 +155,90 @@ val sessionAwaitEventTest by testSuite {
                 val output = storage.awaitResults().single().output()
                 assertFalse(output.timedOut)
                 assertEquals(listOf(AwaitEventTrigger.TerminalExited(terminal, expected, level.exitCode)), output.triggered)
+                assertNull(repo.eventRouter.observe(groupId(id, storage, "ready")).first())
                 assertTrue(repo.turnStore.listControlsWithVersion(id).commands.isEmpty())
                 assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
             }
+        }
+    }
+
+    test("a running or unknown single terminal without a timeout fails without a router registration") {
+        for (levels in listOf(mapOf(terminal to running), emptyMap())) {
+            awaitFixture(listOf("unsafe" to terminalWait()), levels = levels) { repo, id, storage, requests ->
+                repo.drainControls(id)
+                assertEquals(2, requests())
+                assertEquals(AgentState.AssistantFinal, storage.projectState())
+                assertTerminalLint(storage.awaitResults().single())
+                assertNull(repo.eventRouter.observe(groupId(id, storage, "unsafe")).first())
+            }
+        }
+    }
+
+    test("a historical duplicated single terminal cannot bypass the no-timeout lint") {
+        val duplicate = terminalWait(AwaitEventInput.TerminalExited(terminal))
+        awaitFixture(listOf("historic" to duplicate), persisted = true) { repo, id, storage, requests ->
+            repo.drainControls(id)
+            assertEquals(1, requests())
+            val result = storage.awaitResults().single()
+            assertEquals(duplicate, result.arguments)
+            assertTerminalLint(result)
+            assertNull(repo.eventRouter.observe(groupId(id, storage, "historic")).first())
+        }
+    }
+
+    test("ask and schedule alternatives allow a running terminal wait to park without a timeout") {
+        for (other in listOf(AwaitEventInput.AskUserAnswered, AwaitEventInput.ScheduleTriggered)) {
+            awaitFixture(listOf("alternative" to terminalWait(other))) { repo, id, storage, requests ->
+                repo.drainControls(id)
+                assertEquals(1, requests())
+                assertEquals("alternative", assertIs<AgentState.AwaitPending>(storage.projectState()).events.single().callId)
+                assertEquals(EventSelection.Pending, repo.eventRouter.observe(groupId(id, storage, "alternative")).first())
+            }
+        }
+    }
+
+    test("the lint settles only the unsafe parallel call while the bounded wait parks and then times out") {
+        val clock = FixtureClock()
+        val safe = AwaitEventArguments(
+            listOf(AwaitEventInput.TerminalExited(secondTerminal), AwaitEventInput.Timeout(1_000)),
+            "Wait for the second terminal with a timeout",
+        )
+        awaitFixture(listOf("unsafe" to terminalWait(), "safe" to safe), clock = clock) { repo, id, storage, requests ->
+            repo.drainControls(id)
+            assertEquals(1, requests())
+            val pending = assertIs<AgentState.AwaitPending>(storage.projectState()).events.single()
+            assertEquals("safe", pending.callId)
+            assertEquals(clock.instant + 1.seconds, pending.timeoutAt)
+            assertTerminalLint(storage.awaitResults().single())
+            assertNull(repo.eventRouter.observe(groupId(id, storage, "unsafe")).first())
+            assertEquals(EventSelection.Pending, repo.eventRouter.observe(groupId(id, storage, "safe")).first())
+            assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
+
+            clock.instant += 1.seconds
+            repo.eventRouter.fireDue()
+            repo.drainControls(id)
+            assertEquals(2, requests())
+            val results = storage.awaitResults()
+            assertEquals(listOf("unsafe", "safe"), results.map { it.callId })
+            assertTrue(results.last().output().timedOut)
+            assertEquals(AgentState.AssistantFinal, storage.projectState())
+        }
+    }
+
+    test("valid leading Steer completes a single running terminal wait before lint or registration") {
+        awaitFixture(listOf("steered" to terminalWait()), persisted = true) { repo, id, storage, requests ->
+            val followUp = userMessage("Follow up before the await is resolved")
+            val epoch = storage.currentHead().revertClock
+            repo.enqueue(id, TurnControl.Steer("follow-up", targetEpoch = epoch, events = listOf(followUp)))
+            repo.drainControls(id)
+            assertEquals(1, requests())
+            val output = storage.awaitResults().single().output()
+            assertTrue(output.triggered.isEmpty())
+            assertFalse(output.timedOut)
+            assertNull(repo.eventRouter.observe(groupId(id, storage, "steered")).first())
+            assertTrue(storage.getCommitsIn(0..storage.latestIndex(), setOf(AgentCommitType.UserMessage)).any {
+                it.commit == followUp
+            })
         }
     }
 
@@ -162,7 +248,7 @@ val sessionAwaitEventTest by testSuite {
             listOf(AwaitEventInput.TerminalExited(secondTerminal), AwaitEventInput.Timeout(1_000)),
             "Wait with timeout",
         )
-        awaitFixture(listOf("event" to terminalWait(), "timeout" to timeout), clock = clock) { repo, id, storage, requests ->
+        awaitFixture(listOf("event" to terminalWait(AwaitEventInput.UserMessage), "timeout" to timeout), clock = clock) { repo, id, storage, requests ->
             repo.drainControls(id)
             val pending = assertIs<AgentState.AwaitPending>(storage.projectState()).events.associateBy { it.callId }
             assertEquals(setOf("event", "timeout"), pending.keys)
@@ -228,7 +314,7 @@ val sessionAwaitEventTest by testSuite {
     }
 
     test("revert removes a parked call and prevents its old registration from waking the agent") {
-        awaitFixture(listOf("reverted" to terminalWait())) { repo, id, storage, requests ->
+        awaitFixture(listOf("reverted" to terminalWait(AwaitEventInput.UserMessage))) { repo, id, storage, requests ->
             repo.drainControls(id)
             val group = groupId(id, storage, "reverted")
             val before = storage.currentHead()
@@ -340,18 +426,25 @@ val sessionAwaitEventTest by testSuite {
     }
 }
 
-private fun terminalWait() = AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(terminal)), "Wait for terminal")
+private fun terminalWait(vararg alternatives: AwaitEventInput) =
+    AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(terminal), *alternatives), "Wait for terminal")
+
+private fun assertTerminalLint(await: StableAwait) {
+    val failure = assertIs<StableAwaitEventResult.Failure>(await.result)
+    assertEquals("Awaiting only terminal ${terminal.value} can wait indefinitely. Add a timeout event.", failure.message)
+}
 
 private suspend fun awaitFixture(
     calls: List<Pair<String, AwaitEventArguments>>,
     levels: Map<EnvironmentTerminalRef, AwaitLifecycleObserver.Terminal> = mapOf(terminal to running, secondTerminal to running),
     clock: FixtureClock = FixtureClock(),
+    persisted: Boolean = false,
     block: suspend (InMemoryKodexSessionRepository, AgentId, KodexAgentStorage, () -> Int) -> Unit,
 ) = coroutineScope {
     var requests = 0
     val client = mockOpenAiClient {
         createResponse {
-            if (++requests == 1) {
+            if (++requests == 1 && !persisted) {
                 val output = calls.mapIndexed { index, (callId, args) ->
                     ResponsesStreamEvent.OutputItemDone(index.toLong(), ResponseItem.FunctionCall(
                         name = "await_event", callId = callId, arguments = Json.encodeToString(args),
@@ -381,7 +474,15 @@ private suspend fun awaitFixture(
             val repo = (this + AwaitLifecycleObserverContext(observer)).InMemoryKodexSessionRepository(dependencies)
             val id = repo.createInitialized()
             val storage = assertNotNull(repo.storageOrNull(id))
-            repo.enqueue(id, TurnControl.Steer("initial", events = listOf(userMessage())))
+            if (persisted) {
+                // Historical rows enter through storage, not the strict decoder for new model calls.
+                val pending = calls.map { (callId, args) ->
+                    PendingAwait(callId, arguments = args, timeoutAt = args.timeoutAt(clock.now()))
+                }
+                storage.append(userMessage(), UnstableSnapshot(pending))
+            } else {
+                repo.enqueue(id, TurnControl.Steer("initial", events = listOf(userMessage())))
+            }
             block(repo, id, storage) { requests }
         }
     }

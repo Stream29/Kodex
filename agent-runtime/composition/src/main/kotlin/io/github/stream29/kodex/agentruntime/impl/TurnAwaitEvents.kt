@@ -37,11 +37,6 @@ internal class TurnAwaitEvents(
         var completed = false
         for (call in pending) {
             host.requireActiveTurn()
-            val target = AwaitTarget(agentId, frontier.revertClock, call.callId)
-            val groupId = UUID.nameUUIDFromBytes(
-                "${agentId.value}:${frontier.revertClock.value}:${call.callId}".encodeToByteArray(),
-            ).toString()
-            val terminalsByKey = call.arguments.terminalIds.associateBy { "terminal:${it.value}:exited" }
             val stopped = call.arguments.events.filterIsInstance<AwaitEventInput.AgentStopped>()
             val invalid = when {
                 stopped.any { it.agentId == agentId.value } -> "An Agent cannot await its own stop."
@@ -54,6 +49,22 @@ internal class TurnAwaitEvents(
                 completed = true
                 continue
             }
+            val terminalIds = call.arguments.terminalIds
+            val singleTerminal = terminalIds.singleOrNull()
+                ?.takeIf { call.arguments.events.all { event -> event is AwaitEventInput.TerminalExited } }
+            if (singleTerminal != null) {
+                val settled = terminalLevel(terminalIds) ?: StableAwaitEventResult.Failure(
+                    "Awaiting only terminal ${singleTerminal.value} can wait indefinitely. Add a timeout event.",
+                )
+                host.settlePending(call, call.completed(settled))
+                completed = true
+                continue
+            }
+            val target = AwaitTarget(agentId, frontier.revertClock, call.callId)
+            val groupId = UUID.nameUUIDFromBytes(
+                "${agentId.value}:${frontier.revertClock.value}:${call.callId}".encodeToByteArray(),
+            ).toString()
+            val terminalsByKey = terminalIds.associateBy { "terminal:${it.value}:exited" }
             val stopLevels = stopped.associateWith { lifecycle?.agent(AgentId(it.agentId)) }
             val keys = terminalsByKey.keys + stopLevels.mapNotNull { (event, level) ->
                 level?.let { stoppedEdge(AgentId(event.agentId), it.turnClock) }
@@ -79,7 +90,7 @@ internal class TurnAwaitEvents(
                         ?: (payload?.get("exit_code") as? JsonPrimitive)?.intOrNull
                     success(AwaitEventTrigger.TerminalExited(terminal, status, code))
                 } ?: stoppedLevel(stopped)
-                EventSelection.Pending -> terminalLevel(call.arguments.terminalIds) ?: stoppedLevel(stopped)
+                EventSelection.Pending -> terminalLevel(terminalIds) ?: stoppedLevel(stopped)
             }
             if (result != null) {
                 host.settlePending(call, call.completed(result))

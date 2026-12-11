@@ -19,7 +19,8 @@ public val AwaitEventParametersSchema: ObjectPropertyDefinition =
             required = true
             array {
                 minItems = 1
-                description = "Any listed event can finish the wait."
+                description = "Any listed event can finish the wait. Do not repeat an event without an ID, " +
+                    "a terminal_id, or an agent_id. Specify at most one timeout."
                 items {
                     oneOf {
                         obj { eventType("user_message") }
@@ -60,7 +61,7 @@ public val AwaitEventParametersSchema: ObjectPropertyDefinition =
                         }
                     }
                 }
-            }
+            }.copy(uniqueItems = true)
         }
     }
 

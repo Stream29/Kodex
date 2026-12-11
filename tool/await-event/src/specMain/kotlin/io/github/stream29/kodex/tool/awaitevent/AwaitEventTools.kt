@@ -8,7 +8,8 @@ public object AwaitEventTools {
 
     public const val Description: String =
         "Suspend until any event in `events` happens. Direct user messages, ask_user answers, " +
-            "and schedules can also wake the agent when not listed. Add a timeout to bound the wait."
+            "and schedules can also wake the agent when not listed. List each event target once and specify at most one timeout. " +
+            "If waiting only for one terminal to exit, include a timeout."
 
     public val spec: ResponsesApiTool =
         ResponsesApiTool(

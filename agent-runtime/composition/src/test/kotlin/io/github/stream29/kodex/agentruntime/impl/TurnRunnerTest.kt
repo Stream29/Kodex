@@ -315,5 +315,8 @@ val turnRunnerTest by testSuite {
 
 private fun waitingFor(terminal: EnvironmentTerminalRef) = PendingAwait(
     "await-call",
-    arguments = AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(terminal)), "wait for terminal"),
+    arguments = AwaitEventArguments(
+        listOf(AwaitEventInput.TerminalExited(terminal), AwaitEventInput.UserMessage),
+        "wait for terminal or user input",
+    ),
 )

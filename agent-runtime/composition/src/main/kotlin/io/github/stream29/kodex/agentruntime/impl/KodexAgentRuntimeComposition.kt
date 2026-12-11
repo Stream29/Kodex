@@ -356,7 +356,7 @@ private class ComposedRuntime(
             while (true) {
                 val frontier = host.currentFrontier()
                 val phase = storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)
-                if (phase is AgentState.AwaitPending && awaits.resolve(host, phase.events)) {
+                if (phase is AgentState.AwaitPending && !host.hasValidLeadingSteer() && awaits.resolve(host, phase.events)) {
                     continuation = true
                     continue
                 }

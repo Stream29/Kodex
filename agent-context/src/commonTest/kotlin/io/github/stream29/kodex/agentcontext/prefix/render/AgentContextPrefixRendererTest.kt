@@ -157,12 +157,18 @@ val agentContextPrefixRendererTest by testSuite {
         assertContains(shared, "`list [--env <env>]`")
         assertContains(shared, "kodex terminal read --follow <terminal-id>")
         assertContains(shared, "kodex event await (--json JSON | --stdin)")
+        assertContains(shared, "List each event target at most once and specify at most one `timeout`")
+        assertFalse("shortest" in shared)
         assertFalse("kodex ask" in shared)
         assertFalse("kodex terminal await" in shared)
         for (mode in RequestUserInputMode.entries) {
             val instructions = renderToolCliInstructions(mode)
             assertEquals(shared + "\n\n" + renderBuiltInSessionRuntimeInstructions(mode), instructions)
             assertContains(instructions, "use the opaque `terminal_id` from `exec_command` or `ref` from `kodex terminal spawn`")
+            val runtime = renderBuiltInSessionRuntimeInstructions(mode)
+            assertContains(runtime, "List each event target at most once. Specify at most one `timeout`")
+            assertContains(runtime, "include it when waiting only for one terminal to exit")
+            assertFalse("shortest" in runtime)
             assertFalse(instructions.contains("\"session_id\":123"))
         }
     }

@@ -583,7 +583,7 @@ private class TurnRunnerSut(
                         val wait = PendingAwait(
                             callId = action.callId,
                             arguments = AwaitEventArguments(
-                                listOf(AwaitEventInput.TerminalExited(terminals[action.terminalSlot])),
+                                listOf(AwaitEventInput.TerminalExited(terminals[action.terminalSlot]), AwaitEventInput.UserMessage),
                                 "wait-${action.callId}",
                             ),
                         )
@@ -724,7 +724,7 @@ private fun createTurnRunnerSut(infra: SharedTestInfra): TurnRunnerSut {
                 val wait = PendingAwait(
                     callId = outcome.callId,
                     arguments = AwaitEventArguments(
-                        listOf(AwaitEventInput.TerminalExited(terminals[outcome.terminalSlot])),
+                        listOf(AwaitEventInput.TerminalExited(terminals[outcome.terminalSlot]), AwaitEventInput.UserMessage),
                         "park-${outcome.callId}",
                     ),
                 )

@@ -214,6 +214,23 @@ val pendingToolEventProjectionTest by testSuite {
         }
     }
 
+    test("duplicate await events project an actionable invalid call rather than a pending wait") {
+        for ((events, diagnostic) in listOf(
+            """{"type":"user_message"},{"type":"user_message"}""" to "Duplicate `user_message` event",
+            """{"type":"agent_stopped","agent_id":7,"expected_cache_nonce":1},
+                {"type":"agent_stopped","agent_id":7,"expected_cache_nonce":2}""" to "Duplicate `agent_stopped` event for agent 7",
+            """{"type":"timeout","duration_ms":10},{"type":"timeout","duration_ms":20}""" to "specify at most one timeout",
+        )) {
+            val call = ResponseItem.FunctionCall(
+                name = AwaitEventTools.Name, callId = "duplicate-await",
+                arguments = """{"name":"Wait for work","events":[$events]}""",
+            )
+            val invalid = assertIs<PendingInvalidToolCall>(call.toPendingToolEvent(CallTimestamp))
+            assertEquals(call.callId, invalid.callId)
+            assertTrue(diagnostic in invalid.message, invalid.message)
+        }
+    }
+
     test("rejects unnamed or malformed await calls as invalid instead of arming a deadline") {
         val events = """"events":[{"type":"timeout","duration_ms":1000}]"""
         for (name in listOf("", ""","name":null""", ""","name":123""", ""","name":"line\u2029break"""")) {

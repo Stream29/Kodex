@@ -290,7 +290,7 @@ internal class AwaitEventsCoordinator private constructor(
 
 private val ExternalGroupRetention = 3.minutes
 
-private fun AwaitEventsRequest.inputs() = events.distinct().filterNot { it is CliAwaitEventInput.Timeout }
+private fun AwaitEventsRequest.inputs() = events.filterNot { it is CliAwaitEventInput.Timeout }
 
 private fun AwaitEventsRequest.checkedDeadline(now: Instant): Instant? =
     try {

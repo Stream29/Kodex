@@ -59,8 +59,10 @@ private val EventAwaitHelpEpilog: String = """
       terminal_exited: terminal_id (opaque 128-bit base64url string)
       agent_stopped: agent_id, optional expected_cache_nonce (require an advanced cache epoch)
       ask_user_answered: agent_id, ask_id
-      timeout: duration_ms (positive JSON integer); the shortest timeout wins
+      timeout: duration_ms (positive JSON integer)
     IDs other than terminal_id are JSON integers. Unknown fields are rejected.
+    List each terminal_id, each agent_id for agent_stopped, and each (agent_id, ask_id) pair at most once.
+    Specify at most one timeout.
     Omit timeout to wait without a deadline. The command prints one JSON result, including on timeout.
 
     Example:

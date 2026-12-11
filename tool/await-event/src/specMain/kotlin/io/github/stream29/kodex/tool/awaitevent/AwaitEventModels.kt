@@ -12,13 +12,14 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlin.time.Duration
 import kotlin.time.Instant
 
-/** Any listed event can finish the wait. Existing direct user, ask and schedule wakes also participate. */
+/** Any listed event can finish the wait. New calls may list each event target once and at most one timeout. */
 @Serializable
 public data class AwaitEventArguments(
     public val events: List<AwaitEventInput>,
     public val name: String,
 ) {
     init {
+        // Stored calls can contain duplicates. Enforce uniqueness only in the new-call decoder.
         require(events.isNotEmpty()) { "await_event requires at least one event." }
         require(name.isValidIntentName()) { "`name` must be nonblank, single-line text." }
     }
@@ -31,7 +32,7 @@ public data class AwaitEventArguments(
             .minOfOrNull { it.durationMillis }
             ?.let(::checkedAwaitDuration)
 
-    /** Anchors the shortest timeout to the timestamp of the initial pending commit. */
+    /** Anchors the timeout (the shortest for historical calls with multiple) to the initial pending commit. */
     public fun timeoutAt(timestamp: Instant): Instant? = awaitDeadline(timestamp, timeoutDelay)
 }
 
@@ -84,7 +85,7 @@ public sealed interface AwaitEventInput {
     }
 }
 
-/** Parses a new model call, not a historical record. Unknown fields and quoted integers are invalid. */
+/** Parses a new model call; duplicate targets, unknown fields, and quoted integers are invalid. */
 public fun decodeAwaitEventArguments(input: String): AwaitEventArguments {
     val json = Json.parseToJsonElement(input)
     val fields = json as? JsonObject

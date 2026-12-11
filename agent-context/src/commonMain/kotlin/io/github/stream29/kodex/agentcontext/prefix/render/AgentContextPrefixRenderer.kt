@@ -105,7 +105,7 @@ internal fun renderBuiltInSessionRuntimeInstructions(mode: RequestUserInputMode)
             "Use `exec_command` with `workdir`, or use explicit paths, without changing the Agent's cwd.",
     )
     appendLine("Every `exec_command` subprocess automatically inherits `KODEX_AGENT_ID` and `KODEX_HOME`. Run the `kodex` CLI inside `exec_command`, and inspect local images with `read_media(path)`.")
-    appendLine("- Use `await_event` to suspend instead of polling. For `terminal_exited`, use the opaque `terminal_id` from `exec_command` or `ref` from `kodex terminal spawn`. Add a `timeout` event with `duration_ms` to bound a wait.")
+    appendLine("- Use `await_event` to suspend instead of polling. For `terminal_exited`, use the opaque `terminal_id` from `exec_command` or `ref` from `kodex terminal spawn`. List each event target at most once. Specify at most one `timeout` with `duration_ms`, and include it when waiting only for one terminal to exit.")
     when (mode) {
         RequestUserInputMode.AskUser -> {
             appendLine("- `kodex ask (create | list | get)`: Create a non-blocking structured question (`--json` / `--stdin`), then wait with the model tool `await_event` and `{\"name\":\"Wait for the user's answer\",\"events\":[{\"type\":\"ask_user_answered\"}]}`. A shell script can instead use `kodex ask create --wait` to create and wait on one question, or `kodex event await` with `agent_id` and `ask_id` to wait on an existing question.")
