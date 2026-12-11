@@ -123,9 +123,6 @@ val postgresSchemaTest by testSuite {
                     "acp_client_configs",
                     "sessions",
                     "schedules",
-                    "event_promises",
-                    "await_select_groups",
-                    "pending_event_waiters",
                     "pg_wakeup_outbox",
                 ),
                 tables,
@@ -331,21 +328,18 @@ val postgresSchemaTest by testSuite {
         }
     }
 
-    test("event and outbox tables revoke PUBLIC defaults and are inaccessible to the SQL role") {
+    test("outbox tables revoke PUBLIC defaults and are inaccessible to the SQL role") {
         withIsolatedPostgresDatabase(initializeSchema = false, withReadOnlyPool = true) { db ->
-            val tables = listOf("event_promises", "await_select_groups", "pending_event_waiters", "pg_wakeup_outbox")
             val role = readPgTestEnv().roCredentials.username
             db.transaction { exec("ALTER DEFAULT PRIVILEGES IN SCHEMA ${quotePostgresIdentifier(db.config.schema)} GRANT SELECT ON TABLES TO PUBLIC") }
             initializeKodexPostgresSchema(db)
             grantReadOnlySqlRole(db, role, enforceReadOnlyRole = false)
             db.readOnlyDataSource!!.connection.use { connection ->
-                for (table in tables) {
-                    connection.createStatement().use { stmt ->
-                        val rejected = assertFailsWith<java.sql.SQLException> { stmt.executeQuery("SELECT * FROM $table").close() }
-                        assertEquals("42501", rejected.sqlState, table)
-                    }
-                    connection.rollback()
+                connection.createStatement().use { stmt ->
+                    val rejected = assertFailsWith<java.sql.SQLException> { stmt.executeQuery("SELECT * FROM pg_wakeup_outbox").close() }
+                    assertEquals("42501", rejected.sqlState)
                 }
+                connection.rollback()
                 connection.createStatement().use { stmt ->
                     stmt.executeQuery("SELECT * FROM agent_timeline_preview_view").use { assertFalse(it.next()) }
                 }

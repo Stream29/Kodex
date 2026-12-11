@@ -24,6 +24,7 @@ dependencies {
     api(libs.exposed.kotlin.datetime)
     api(libs.kotlinx.coroutines.core)
     api(libs.kotlinx.serialization.json)
+    implementation(project(":agent-turn-contract"))
     implementation(project(":openai-json-codec"))
     implementation(libs.postgresql)
     implementation(libs.hikaricp)
@@ -48,7 +49,7 @@ val pgTestEnvNames = listOf(
 )
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
-    for (name in listOf("agent-control-settlements", "agent-cwd-and-provider-config", "require-responses-provider-id", "continuation-and-timeline-preview")) {
+    for (name in listOf("agent-control-settlements", "agent-cwd-and-provider-config", "require-responses-provider-id", "v6-to-v7")) {
         val migration = rootProject.layout.projectDirectory.file("scripts/maintenance/$name.sql")
         inputs.file(migration).withPathSensitivity(PathSensitivity.RELATIVE)
         systemProperty("kodex.test.migration.$name", migration.asFile.absolutePath)

@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.outboxReadyChannel
 import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
@@ -42,9 +43,7 @@ import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.postgresql.PGConnection
-import java.security.MessageDigest
 import java.sql.Connection
-import java.util.HexFormat
 import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -165,7 +164,7 @@ private fun wakeupFor(schedule: ScheduleRecord): WakeupRow = WakeupRow(
 )
 
 private suspend fun PostgresDatabase.readWakeups(): List<WakeupRow> = suspendTransaction {
-    checkNotNull(exec("SELECT agent_id, command_id, payload_json FROM pg_wakeup_outbox ORDER BY id") { rows ->
+    checkNotNull(exec("SELECT agent_id, command_id, payload_json, deliver_after = created_at FROM pg_wakeup_outbox ORDER BY id") { rows ->
         buildList {
             while (rows.next()) {
                 val commandId = rows.getString(2)
@@ -173,6 +172,7 @@ private suspend fun PostgresDatabase.readWakeups(): List<WakeupRow> = suspendTra
                     TurnControlJson.decodeFromString(TurnControl.serializer(), rows.getString(3)),
                 )
                 assertEquals(commandId, control.commandId)
+                assertTrue(rows.getBoolean(4), "Schedule wakeups must use the immediate delivery default")
                 add(
                     WakeupRow(
                         AgentId(rows.getInt(1)),
@@ -656,10 +656,7 @@ val postgresScheduleRepositoryTest by testSuite(compartment = { TestCompartment.
                     try {
                         // Catch a change committed before LISTEN, then observe a change sent after LISTEN.
                         withTimeout(5.seconds) { reader.nextTriggerAt.first { it == due } }
-                        val suffix = HexFormat.of().formatHex(
-                            MessageDigest.getInstance("SHA-256").digest(db.config.schema.encodeToByteArray()),
-                        ).take(24)
-                        val channel = "kodex_event_outbox_$suffix"
+                        val channel = outboxReadyChannel(db.config.schema)
                         db.jdbcDataSource.connection.use { outboxListener ->
                             outboxListener.createStatement().use { it.execute("LISTEN $channel") }
                             try {
@@ -669,7 +666,7 @@ val postgresScheduleRepositoryTest by testSuite(compartment = { TestCompartment.
                                     withContext(db.ioDispatcher) {
                                         val pg = outboxListener.unwrap(PGConnection::class.java)
                                         while (pg.getNotifications(250).orEmpty().none {
-                                                it.name == channel && it.parameter == wakeupFor(saved).commandId
+                                                it.name == channel && it.parameter.isEmpty()
                                             }
                                         ) {
                                             currentCoroutineContext().ensureActive()

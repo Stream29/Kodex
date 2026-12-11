@@ -21,7 +21,10 @@ BEGIN
 END $$;
 
 LOCK TABLE agents, agent_commits, agent_await_deadlines, agent_control_settlements IN ACCESS EXCLUSIVE MODE;
+LOCK TABLE acp_client_configs IN SHARE MODE;
 DO $$
+DECLARE
+    invalid_acp_agent INTEGER;
 BEGIN
     IF EXISTS (SELECT 1 FROM agents WHERE owner_lease_id IS NOT NULL) THEN
         RAISE EXCEPTION 'Drain v6 owner fences before migrating';
@@ -38,6 +41,16 @@ BEGIN
         WHERE record->>'type' = 'await_event' AND record->>'armed_for_agent_id' IS NOT NULL
     ) THEN
         RAISE EXCEPTION 'Drain v6 armed awaits before migrating';
+    END IF;
+    SELECT a.agent_id INTO invalid_acp_agent
+    FROM agents a
+    LEFT JOIN acp_client_configs c ON c.config_id = a.provider_config->>'clientConfigId'
+    WHERE a.provider_config->>'type' = 'acp'
+      AND a.cwd_environment IS DISTINCT FROM c.environment_id
+    ORDER BY a.agent_id
+    LIMIT 1;
+    IF FOUND THEN
+        RAISE EXCEPTION 'ACP environment parity check failed for Agent %: cwd_environment must match acp_client_configs.environment_id (an ACP client config must exist)', invalid_acp_agent;
     END IF;
 END $$;
 
@@ -67,6 +80,52 @@ ALTER TABLE agent_commits
 
 DROP INDEX idx_agent_commits_agent_type_index;
 CREATE INDEX idx_agent_commits_agent_type_index ON agent_commits(agent_id, type, commit_index, ordinal);
+
+-- The typed v6 payload stored target/legacy and a discriminated result rather than raw arguments
+-- or a success flag. Archive both typed fields, preserving explicit arguments/success if present.
+WITH legacy_calls AS (
+    SELECT id, payload_json::jsonb AS payload
+    FROM agent_commits
+    WHERE type = 'tool_set_cwd'
+)
+UPDATE agent_commits c
+SET type = 'fallback_json_tool',
+    payload_json = jsonb_build_object(
+        'type', 'fallback_json_tool',
+        'call_id', payload->'call_id',
+        'item_id', payload->'item_id',
+        'name', 'set_cwd',
+        'arguments', COALESCE(payload->'arguments',
+            (CASE WHEN payload ? 'target' THEN jsonb_build_object('target', payload->'target') ELSE '{}'::jsonb END)
+            || (CASE WHEN payload ? 'legacy' THEN jsonb_build_object('legacy', payload->'legacy') ELSE '{}'::jsonb END)),
+        'result', payload->'result',
+        'success', COALESCE(payload->'success', to_jsonb(CASE payload #>> '{result,type}'
+            WHEN 'success' THEN TRUE WHEN 'failure' THEN FALSE END))
+    )::text
+FROM legacy_calls
+WHERE c.id = legacy_calls.id;
+
+-- Rewrite only affected snapshots, retaining the order and payload of every other pending record.
+UPDATE agent_commits c
+SET payload_json = (
+    SELECT jsonb_agg(
+        CASE WHEN record->>'type' = 'set_cwd' THEN jsonb_build_object(
+            'type', 'invalid_tool_call',
+            'call_id', record->'call_id',
+            'item_id', record->'item_id',
+            'invocation', jsonb_build_object(
+                'type', 'function',
+                'name', 'set_cwd',
+                'arguments', jsonb_build_object('cwd', record->'raw_cwd')::text
+            ),
+            'message', 'The built-in set_cwd tool has been retired.'
+        ) ELSE record END
+        ORDER BY position
+    )
+    FROM jsonb_array_elements(c.payload_json::jsonb) WITH ORDINALITY AS item(record, position)
+)::text
+WHERE c.type = 'unstable_snapshot'
+  AND c.payload_json::jsonb @> '[{"type":"set_cwd"}]';
 
 -- The latest surviving settings win, even if they explicitly cleared a cursor.
 -- Same-index checkpoints/model output are part of the snapshot's own write.
@@ -137,51 +196,16 @@ SET payload_json = (payload_json::jsonb
 WHERE type = 'settings_snapshot'
   AND (payload_json::jsonb->'runner') ?| ARRAY['turnState', 'previousResponseId', 'externalSessionId'];
 
-CREATE TABLE event_promises (
-    event_key TEXT PRIMARY KEY,
-    status TEXT NOT NULL CHECK (status IN ('PENDING', 'RESOLVED')),
-    payload JSONB,
-    expires_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL
-);
-
-CREATE TABLE await_select_groups (
-    select_group_id UUID PRIMARY KEY,
-    agent_id INTEGER REFERENCES agents(agent_id) ON DELETE CASCADE,
-    expected_cache_nonce BIGINT,
-    pending_call_id TEXT,
-    status TEXT NOT NULL CHECK (status IN ('PENDING', 'WON', 'CANCELLED')),
-    winner_event_key TEXT,
-    winner_payload JSONB,
-    timeout_at TIMESTAMPTZ,
-    expires_at TIMESTAMPTZ,
-    created_at TIMESTAMPTZ NOT NULL,
-    updated_at TIMESTAMPTZ NOT NULL
-);
-CREATE INDEX idx_await_select_groups_pending_timeout ON await_select_groups(timeout_at)
-    WHERE status = 'PENDING' AND timeout_at IS NOT NULL;
-
-CREATE TABLE pending_event_waiters (
-    id UUID PRIMARY KEY,
-    select_group_id UUID NOT NULL REFERENCES await_select_groups(select_group_id) ON DELETE CASCADE,
-    event_key TEXT NOT NULL,
-    awake_agent_id INTEGER REFERENCES agents(agent_id) ON DELETE CASCADE,
-    created_at TIMESTAMPTZ NOT NULL,
-    UNIQUE (select_group_id, event_key)
-);
-CREATE INDEX idx_pending_event_waiters_event_key ON pending_event_waiters(event_key);
-CREATE INDEX idx_pending_event_waiters_select_group ON pending_event_waiters(select_group_id);
-CREATE INDEX idx_pending_event_waiters_awake_agent ON pending_event_waiters(awake_agent_id) WHERE awake_agent_id IS NOT NULL;
-
 CREATE TABLE pg_wakeup_outbox (
     id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
     agent_id INTEGER NOT NULL REFERENCES agents(agent_id) ON DELETE CASCADE,
     command_id TEXT NOT NULL,
     payload_json TEXT NOT NULL,
+    deliver_after TIMESTAMPTZ NOT NULL DEFAULT statement_timestamp(),
     created_at TIMESTAMPTZ NOT NULL,
     UNIQUE (agent_id, command_id)
 );
+CREATE INDEX idx_pg_wakeup_outbox_deliver_after ON pg_wakeup_outbox (deliver_after, id);
 
 -- Match the fresh v7 schema. The constant join keeps the view read-only and allows index pushdown.
 CREATE VIEW :"target_schema".agent_timeline_preview_view AS
@@ -191,18 +215,15 @@ SELECT agent_id, commit_index, type, created_at,
                            '[data:image redacted]', 'gi'), 1200) AS preview
 FROM agent_commits CROSS JOIN (SELECT 1) AS read_only;
 
-REVOKE ALL PRIVILEGES ON TABLE event_promises, await_select_groups, pending_event_waiters, pg_wakeup_outbox FROM PUBLIC;
+REVOKE ALL PRIVILEGES ON TABLE pg_wakeup_outbox FROM PUBLIC;
 REVOKE ALL PRIVILEGES ON SEQUENCE pg_wakeup_outbox_id_seq FROM PUBLIC;
 SELECT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'read_only_role') AS has_read_only_role \gset
 \if :has_read_only_role
-    REVOKE ALL PRIVILEGES ON TABLE event_promises, await_select_groups, pending_event_waiters, pg_wakeup_outbox FROM :"read_only_role";
+    REVOKE ALL PRIVILEGES ON TABLE pg_wakeup_outbox FROM :"read_only_role";
     REVOKE ALL PRIVILEGES ON SEQUENCE pg_wakeup_outbox_id_seq FROM :"read_only_role";
     GRANT SELECT ON TABLE agent_timeline_preview_view TO :"read_only_role";
     -- Fail closed on inherited grants, including grants from ALTER DEFAULT PRIVILEGES.
     SELECT NOT (
-        has_any_column_privilege(:'read_only_role', 'event_promises', 'SELECT') OR
-        has_any_column_privilege(:'read_only_role', 'await_select_groups', 'SELECT') OR
-        has_any_column_privilege(:'read_only_role', 'pending_event_waiters', 'SELECT') OR
         has_any_column_privilege(:'read_only_role', 'pg_wakeup_outbox', 'SELECT') OR
         has_sequence_privilege(:'read_only_role', 'pg_wakeup_outbox_id_seq', 'SELECT, USAGE, UPDATE')
     ) AS internal_relations_private \gset

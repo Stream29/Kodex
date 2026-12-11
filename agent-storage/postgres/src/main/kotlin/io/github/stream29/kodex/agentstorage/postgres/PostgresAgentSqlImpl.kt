@@ -680,6 +680,7 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
         "continuation_invalid" to listOf("$.reason"),
         "retry" to listOf("$.attempt", "$.message"),
         "error" to listOf("$.message"),
+        "message_commit" to listOf("$.message"),
         "event_terminal_exited" to listOf("$.session_id", "$.exit_code"),
         "llm_request_meta_response" to listOf("$.total_tokens", "$.latency_ms"),
     ),

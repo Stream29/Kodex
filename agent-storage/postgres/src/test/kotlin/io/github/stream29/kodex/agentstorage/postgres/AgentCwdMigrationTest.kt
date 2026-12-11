@@ -8,9 +8,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentCreationMode
-import io.github.stream29.kodex.agentstorage.contract.StorageOwnerFence
-import io.github.stream29.kodex.agentturn.contract.ControlResult
-import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningContext
@@ -33,7 +30,7 @@ import kotlin.test.assertTrue
 // Restore exactly the v4 layout at the relations changed by this migration. All other tables
 // (including control settlements and owner fencing) are unchanged from the v4 baseline.
 private fun PostgresDatabase.restoreV4(writeVersionMarker: Boolean) = transaction {
-    restoreV6Layout()
+    createV6Layout()
     exec("ALTER TABLE agent_commits DROP CONSTRAINT agent_commits_responses_provider_id_check")
     exec("DROP VIEW session_catalog_view")
     exec("ALTER TABLE agents DROP COLUMN cwd_environment, DROP COLUMN cwd_path, DROP COLUMN provider_config")
@@ -54,6 +51,7 @@ internal fun PostgresDatabase.psqlMigration(name: String, backfill: String? = nu
     val process = ProcessBuilder(buildList {
         addAll(listOf("psql", "-X", "-w", "-h", env.host, "-p", env.port.toString(),
             "-d", env.database, "-U", env.appCredentials.username, "-v", "target_schema=${config.schema}"))
+        addAll(listOf("-v", "read_only_role=${env.roCredentials.username}"))
         if (backfill != null) addAll(listOf("-v", "backfill_provider_id=$backfill"))
         addAll(listOf("-f", script.absolutePath))
     }).redirectErrorStream(true).apply {
@@ -74,7 +72,7 @@ internal const val providerIdMigration = "require-responses-provider-id"
 
 val agentCwdMigrationTest by testSuite {
     test("v3 snapshot history, ACP/Responses projections, control owners, defaults and read-only role migrate through v4 v5 v6 v7") {
-        withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
+        withIsolatedPostgresDatabaseSuspend(initializeSchema = false, withReadOnlyPool = true) { db ->
             db.restoreV4(writeVersionMarker = true)
             db.transaction {
                 exec("DROP TABLE agent_control_settlements")
@@ -125,9 +123,36 @@ val agentCwdMigrationTest by testSuite {
                 ) { it.next(); it.getLong(1) }
             }
             assertEquals(0L, missingCount)
-            db.migrate(continuationMigration)
+            db.transaction {
+                assertEquals(3L to "active-lease", exec("SELECT owner_revision, owner_lease_id FROM agents WHERE agent_id = 11") {
+                    check(it.next()); it.getLong(1) to it.getString(2)
+                })
+                assertEquals(
+                    Json.parseToJsonElement("""{"type":"applied","epoch":1,"commitIndex":3}"""),
+                    exec("SELECT result_json FROM agent_control_settlements WHERE agent_id = 11 AND command_id = 'command' AND payload_fingerprint = 'fingerprint'") {
+                        check(it.next()); Json.parseToJsonElement(it.getString(1))
+                    },
+                )
+                val legacyCursors = exec("""
+                    SELECT payload_json::jsonb->'runner' FROM agent_commits
+                    WHERE type = 'settings_snapshot' ORDER BY agent_id, commit_index
+                """.trimIndent()) { rows ->
+                    buildList { while (rows.next()) add(Json.parseToJsonElement(rows.getString(1)).jsonObject) }
+                }.orEmpty()
+                assertEquals("turn-state", legacyCursors[1].getValue("turnState").jsonPrimitive.content)
+                assertEquals("response", legacyCursors[1].getValue("previousResponseId").jsonPrimitive.content)
+                assertEquals("external", legacyCursors[3].getValue("externalSessionId").jsonPrimitive.content)
+                exec("UPDATE agents SET owner_lease_id = NULL WHERE agent_id = 11")
+                exec("""
+                    INSERT INTO acp_client_configs (config_id, name, environment_id, command, updated_at)
+                    VALUES ('acp-child', 'Child', 'child-env', 'acp', now()),
+                           ('acp-root', 'Root', 'acp-env', 'acp', now())
+                """.trimIndent())
+            }
+            db.migrate(v6ToV7Migration)
             assertEquals(7, version())
             requireKodexPostgresSchema(db)
+            grantReadOnlySqlRole(db, readPgTestEnv().roCredentials.username, enforceReadOnlyRole = false)
 
             val sql = PostgresAgentSql(db)
             val agents = sql.query("SELECT agent_id, cwd_environment, cwd_path, provider_config::text FROM agents ORDER BY agent_id")
@@ -180,13 +205,6 @@ val agentCwdMigrationTest by testSuite {
             assertEquals(ReasoningContext.AllTurns, responses.reasoningContext)
             assertEquals(listOf("cache", "install", "session"), listOf(responses.promptCacheKey, responses.installationId, responses.sessionId))
             assertTrue(responses.parallelToolCalls)
-            val legacyRunners = historicalRows.map { Json.parseToJsonElement(it.single().jsonPrimitive.content).jsonObject.getValue("runner").jsonObject }
-            assertEquals("turn-state", legacyRunners[1].getValue("turnState").jsonPrimitive.content)
-            assertEquals("response", legacyRunners[1].getValue("previousResponseId").jsonPrimitive.content)
-            assertEquals("external", legacyRunners[3].getValue("externalSessionId").jsonPrimitive.content)
-            val childStorage = PostgresAgentStorage(db, AgentId(11))
-            assertEquals(StorageOwnerFence(3, TurnLeaseId("active-lease")), childStorage.currentOwnerFence())
-            assertEquals(ControlResult.Applied(1, 3), childStorage.getControlResult("command"))
 
             val catalog = sql.query("SELECT cwd_environment, cwd_path, provider_config::text FROM session_catalog_view ORDER BY root_agent_id")
             assertNull(catalog.error)
@@ -200,7 +218,6 @@ val agentCwdMigrationTest by testSuite {
                 assertEquals(listOf(expectedProviders[0], expectedProviders[2]), rows.map { it.providerConfig })
                 assertTrue(rows[1].archived)
                 assertEquals(true, exec("SELECT manually_renamed FROM sessions WHERE root_agent_id = 10") { it.next(); it.getBoolean(1) })
-                assertEquals("fingerprint", exec("SELECT payload_fingerprint FROM agent_control_settlements WHERE agent_id = 11 AND command_id = 'command'") { it.next(); it.getString(1) })
                 val defaultSettings = exec("SELECT backend_json::jsonb->'newSession' FROM cloud_settings") {
                     it.next()
                     Json.decodeFromString<KodexNewSessionSettings>(it.getString(1))
@@ -218,7 +235,7 @@ val agentCwdMigrationTest by testSuite {
     }
 
     test("invalid historical snapshots roll back the whole migration") {
-        withIsolatedPostgresDatabase { db ->
+        withIsolatedPostgresDatabase(initializeSchema = false) { db ->
             db.restoreV4(writeVersionMarker = false)
             db.transaction {
                 exec("INSERT INTO agents(agent_id, root_agent_id) VALUES (10, 10)")
@@ -234,7 +251,7 @@ val agentCwdMigrationTest by testSuite {
     }
 
     test("v3 to v7 cutover can retry earlier migrations before v7") {
-        withIsolatedPostgresDatabase { db ->
+        withIsolatedPostgresDatabase(initializeSchema = false) { db ->
             db.restoreV4(writeVersionMarker = true)
             db.transaction {
                 exec("DROP TABLE agent_control_settlements")
@@ -247,7 +264,7 @@ val agentCwdMigrationTest by testSuite {
                 db.migrate(cwdMigration)
                 db.migrate(providerIdMigration)
             }
-            db.migrate(continuationMigration)
+            db.migrate(v6ToV7Migration)
             requireKodexPostgresSchema(db)
         }
     }

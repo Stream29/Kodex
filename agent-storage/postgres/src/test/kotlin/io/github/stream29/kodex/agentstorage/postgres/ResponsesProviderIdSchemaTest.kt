@@ -25,16 +25,16 @@ private fun PostgresDatabase.assertProviderChecks() {
     transaction {
         insertTestAgent(1)
         exec("""UPDATE agents SET provider_config = '${responsesConfig(idField("deleted-upstream"))}' WHERE agent_id = 1""")
-        exec("""INSERT INTO agent_commits VALUES (1,0,'settings_snapshot',now(),'${responsesSettings(idField("deleted-upstream"))}')""")
+        exec("""INSERT INTO agent_commits (agent_id, commit_index, type, created_at, payload_json) VALUES (1,0,'settings_snapshot',now(),'${responsesSettings(idField("deleted-upstream"))}')""")
         exec("""UPDATE agents SET provider_config = '{"type":"acp","clientConfigId":"acp-client"}' WHERE agent_id = 1""")
-        exec("""INSERT INTO agent_commits VALUES (1,1,'settings_snapshot',now(),'{"cwd":{"environmentId":"test","path":"/home"},"runner":{"type":"acp","providerConfig":{"clientConfigId":"acp-client"}}}')""")
+        exec("""INSERT INTO agent_commits (agent_id, commit_index, type, created_at, payload_json) VALUES (1,1,'settings_snapshot',now(),'{"cwd":{"environmentId":"test","path":"/home"},"runner":{"type":"acp","providerConfig":{"clientConfigId":"acp-client"}}}')""")
     }
     for (id in invalidIds) {
         assertEquals("23514", assertFailsWith<PostgresFailure> {
             transaction { exec("""UPDATE agents SET provider_config = '${responsesConfig(id)}' WHERE agent_id = 1""") }
         }.sqlState, id)
         assertEquals("23514", assertFailsWith<PostgresFailure> {
-            transaction { exec("""INSERT INTO agent_commits VALUES (1,2,'settings_snapshot',now(),'${responsesSettings(id)}')""") }
+            transaction { exec("""INSERT INTO agent_commits (agent_id, commit_index, type, created_at, payload_json) VALUES (1,2,'settings_snapshot',now(),'${responsesSettings(id)}')""") }
         }.sqlState, id)
         assertFails(id) { Json.decodeFromString<AgentProviderConfig>(responsesConfig(id)) }
         assertFails(id) { Json.decodeFromString<KodexAgentSettings>(responsesSettings(id)) }
@@ -59,9 +59,9 @@ val responsesProviderIdSchemaTest by testSuite {
     }
 
     test("v5 upgrade diagnoses missing IDs, backfills only invalid rows, and preserves strict decoding") {
-        withIsolatedPostgresDatabaseSuspend { db ->
+        withIsolatedPostgresDatabaseSuspend(initializeSchema = false) { db ->
             db.transaction {
-                restoreV6Layout()
+                createV6Layout()
                 exec("UPDATE schema_version SET version = 5")
                 exec("ALTER TABLE agent_commits DROP CONSTRAINT agent_commits_responses_provider_id_check")
                 exec("ALTER TABLE agents DROP CONSTRAINT agents_provider_config_check")
@@ -87,7 +87,7 @@ val responsesProviderIdSchemaTest by testSuite {
 
             db.migrate(providerIdMigration, "explicit-backfill")
             db.migrate(providerIdMigration)
-            db.migrate(continuationMigration)
+            db.migrate(v6ToV7Migration)
             requireKodexPostgresSchema(db)
             for ((agent, id) in listOf(10 to "explicit-backfill", 99 to "must-keep")) {
                 val bound = PostgresAgentStorage(db, AgentId(agent)).getSettingsAt(0).runner.providerConfig

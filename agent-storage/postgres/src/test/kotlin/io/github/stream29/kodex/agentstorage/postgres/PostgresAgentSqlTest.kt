@@ -65,7 +65,7 @@ internal suspend fun assertV7InternalReadsDenied(db: PostgresDatabase) {
     }
 }
 
-private val V7PrivateRelations = listOf("event_promises", "await_select_groups", "pending_event_waiters", "pg_wakeup_outbox")
+private val V7PrivateRelations = listOf("pg_wakeup_outbox")
 
 val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("connection diagnostics retain pool and TLS reasons without credentials") {
@@ -131,6 +131,7 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             val agents = schema.relations.single { it.name == "agents" }
             assertTrue(agents.columns.contains(PostgresAgentSqlColumn("turn_clock", "BIGINT", false)))
             assertTrue(schema.payloadPaths.keys.containsAll(listOf("continuation", "continuation_invalid", "retry", "error")))
+            assertEquals(listOf("$.message"), schema.payloadPaths["message_commit"])
             val preview = schema.relations.single { it.name == "agent_timeline_preview_view" }
             assertEquals(emptyList(), preview.primaryKey)
             assertTrue(schema.examples.isNotEmpty())
@@ -138,6 +139,25 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
                 val res = engine.query(example.sql)
                 assertNull(res.error, "Example '${example.title}' failed: ${res.error}")
             }
+        }
+    }
+
+    test("message commits are readable through the SQL role and timeline preview") {
+        withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
+            db.transaction {
+                insertTestAgent(12)
+                insertTestSession(12)
+            }
+            val message = PostgresAgentStorage.open(db, AgentId(12)).appendMessageCommit("Configure\nthen verify")
+            val engine = PostgresAgentSql(db)
+            assertEquals(
+                listOf(listOf(JsonPrimitive("Configure\nthen verify"))),
+                engine.query("SELECT payload_json::json->>'message' FROM agent_commits WHERE agent_id = 12 AND type = 'message_commit'").rows,
+            )
+            assertEquals(
+                listOf(listOf(JsonPrimitive(message.index.toString()))),
+                engine.query("SELECT commit_index::text FROM agent_timeline_preview_view WHERE agent_id = 12 AND type = 'message_commit'").rows,
+            )
         }
     }
 

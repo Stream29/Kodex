@@ -17,7 +17,14 @@ INSERT INTO agent_control_settlements VALUES (12, 'settled', 'hash', '{}', now()
 
 -- A historical armed snapshot remains valid to decode; index 3 cleared it via v6.
 INSERT INTO agent_commits (agent_id, commit_index, type, created_at, payload_json) VALUES
-    (12, 2, 'unstable_snapshot', now(), '[{"type":"await_event","call_id":"old-await","arguments":{"name":"Old await","events":[{"type":"timeout","duration_ms":1000}]},"timeout_at":"2026-12-10T00:00:00Z","armed_for_agent_id":12}]'),
+    (12, 2, 'unstable_snapshot', now(), '[
+        {"type":"set_cwd","call_id":"pending-cwd","item_id":"item-pending","raw_cwd":"env:/repo/quoted \"dir\""},
+        {"type":"await_event","call_id":"old-await","arguments":{"name":"Old await","events":[{"type":"timeout","duration_ms":1000}]},"timeout_at":"2026-12-10T00:00:00Z","armed_for_agent_id":12},
+        {"type":"set_cwd","call_id":"pending-cwd-relative","raw_cwd":"../relative"}
+    ]'),
+    (12, 1, 'tool_set_cwd', now(), '{"type":"set_cwd_tool_event","call_id":"completed-cwd","item_id":"item-completed","target":{"environment_id":"env","path":"/new"},"result":{"type":"success","previous":{"environment_id":"env","path":"/old"},"updated":{"environment_id":"env","path":"/new"}},"legacy":false}'),
+    (12, 2, 'tool_set_cwd', now(), '{"type":"set_cwd_tool_event","call_id":"failed-cwd","result":{"type":"failure","failure":"NotDirectory","message":"Not a directory"},"legacy":true}'),
+    (12, 3, 'tool_set_cwd', now(), '{"call_id":"raw-cwd","arguments":{"cwd":"env:/somewhere","nested":{"keep_null":null}},"result":{"error":"missing"},"success":false}'),
     (12, 3, 'unstable_snapshot', now(), '[]'),
     (12, 4, 'ask_user_snapshot', now(), '[{"ask_id":7,"questions":{"questions":[{"id":"q","header":"Question","question":"Continue?"}]},"created_at":"2026-12-10T00:00:00Z"}]'),
     (12, 4, 'summary_compaction', now(), '{"type":"summary_compaction","summary":"same-group checkpoint"}'),

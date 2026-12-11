@@ -27,8 +27,10 @@ val pgScheduleTestEnvNames = listOf(
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     for (envName in pgScheduleTestEnvNames) {
-        providers.environmentVariable(envName).orNull?.let { value ->
+        val configured = providers.environmentVariable(envName)
+        configured.orNull?.let { value ->
             environment(envName, value)
         }
+        inputs.property(envName, configured.orElse(""))
     }
 }

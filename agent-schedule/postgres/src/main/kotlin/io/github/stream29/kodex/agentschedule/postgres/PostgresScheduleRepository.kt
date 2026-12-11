@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.outboxReadyChannel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -44,9 +45,7 @@ import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import org.postgresql.PGConnection
-import java.security.MessageDigest
 import java.sql.SQLException
-import java.util.HexFormat
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -67,10 +66,7 @@ public class PostgresScheduleRepository internal constructor(
     private val requireAccess: () -> Unit,
     initialNextTriggerAt: Instant?,
 ) : ScheduleRepository, ScheduleTriggerStore {
-    // Match the schema-scoped EventRouter.outboxReadyChannel consumed by T11a.
-    private val outboxReadyChannel = "kodex_event_outbox_" + HexFormat.of().formatHex(
-        MessageDigest.getInstance("SHA-256").digest(database.config.schema.encodeToByteArray()),
-    ).take(24)
+    private val wakeupChannel = outboxReadyChannel(database.config.schema)
 
     /** Serializes canonical reads with their local publication; never held across a mutation. */
     private val projectionMutex = Mutex()
@@ -207,7 +203,7 @@ public class PostgresScheduleRepository internal constructor(
 
         val commandId = "schedule:${claimed.scheduleId}:${claimed.triggerAt}"
         enqueueScheduleWakeup(claimed, commandId)
-        notify(outboxReadyChannel, commandId)
+        notify(wakeupChannel, "")
         Unit
     } != null
 
@@ -349,7 +345,7 @@ private fun JdbcTransaction.enqueueScheduleWakeup(claimed: ScheduleRecord, comma
     exec(
         """
         INSERT INTO pg_wakeup_outbox (agent_id, command_id, payload_json, created_at)
-        VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+        VALUES (?, ?, ?, statement_timestamp())
         ON CONFLICT (agent_id, command_id) DO NOTHING
         """.trimIndent(),
         args = listOf(

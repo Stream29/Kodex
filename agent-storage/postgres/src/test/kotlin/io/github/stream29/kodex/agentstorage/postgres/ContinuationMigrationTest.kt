@@ -11,7 +11,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuati
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
-import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.openai.ContentItem
@@ -26,19 +27,10 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-internal const val continuationMigration = "continuation-and-timeline-preview"
+internal const val v6ToV7Migration = "v6-to-v7"
 
-internal fun JdbcTransaction.restoreV6Layout() {
-    val v6Types = (AgentCommitType.All - AgentCommitType.ContinuationTypes).joinToString { "'${it.wireName}'" }
-    exec("DROP VIEW agent_timeline_preview_view")
-    exec(
-        """
-        ALTER TABLE agent_commits
-            DROP CONSTRAINT agent_commits_type_check,
-            ADD CONSTRAINT agent_commits_type_check CHECK (type IN ($v6Types))
-        """.trimIndent(),
-    )
-    exec("UPDATE schema_version SET version = 6 WHERE singleton")
+internal fun JdbcTransaction.createV6Layout() {
+    exec(checkNotNull(PostgresDatabase::class.java.getResource("/postgres-v6-schema.sql")).readText())
 }
 
 private fun JdbcTransaction.responsesSnapshot(agent: Int, index: Int, fields: String) {
@@ -67,23 +59,23 @@ private fun JdbcTransaction.checkpoint(agent: Int, index: Int, commit: Compactio
 
 val continuationMigrationTest by testSuite {
     test("v6 cutover backfills only active cursors and makes oversized image history safe to preview") {
-        withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
+        withIsolatedPostgresDatabaseSuspend(initializeSchema = false, withReadOnlyPool = true) { db ->
             val invalidators = AgentCommitType.CompactionCheckpointTypes + AgentCommitType.ContinuationInvalidatingTypes
             val blocked = (10..<(10 + invalidators.size)).zip(invalidators)
             db.transaction {
-                restoreV6Layout()
+                createV6Layout()
                 for (id in (1..5) + blocked.map { it.first }) {
                     insertTestAgent(id, path = if (id in setOf(2, 4)) "/acp" else "/responses")
                     insertTestSession(id)
                 }
                 exec(
                     """
-                    UPDATE agents SET cache_nonce = CASE WHEN agent_id = 1 THEN 7 ELSE 3 END,
-                        cwd_environment = 'env', provider_config = CASE WHEN agent_id IN (2, 4)
+                    UPDATE agents SET cwd_environment = 'env', provider_config = CASE WHEN agent_id IN (2, 4)
                         THEN '{"type":"acp","clientConfigId":"client"}'::jsonb
                         ELSE '{"type":"responses","providerId":"provider","model":"model"}'::jsonb END
                     """.trimIndent(),
                 )
+                exec("INSERT INTO acp_client_configs (config_id, name, environment_id, command, updated_at) VALUES ('client', 'ACP', 'env', 'acp', now())")
                 responsesSnapshot(1, 1, ""","turnState":"stale"""")
                 responsesSnapshot(1, 4, ""","turnState":"turn","previousResponseId":"response"""")
                 // A checkpoint in the same group does not invalidate the snapshot.
@@ -103,32 +95,35 @@ val continuationMigrationTest by testSuite {
                 }
             }
             val base64 = "Ab+/".repeat(PostgresAgentSqlCellBytes / 4 + 1)
-            val responses = PostgresAgentStorage(db, AgentId(1))
-            assertEquals(5, responses.commit(StableUserMessage(listOf(ContentItem.InputImage("DATA:IMAGE/PNG;BASE64,$base64")))))
+            val image = StableUserMessage(listOf(ContentItem.InputImage("DATA:IMAGE/PNG;BASE64,$base64")))
+            db.transaction {
+                exec("INSERT INTO agent_commits VALUES (1, 5, 'user_message', now(), '${image.encodePayloadJson()}')")
+            }
             assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
 
-            db.migrate(continuationMigration)
+            db.migrate(v6ToV7Migration)
             requireKodexPostgresSchema(db)
-            val (retryCode, retryOutput) = db.psqlMigration(continuationMigration)
+            grantReadOnlySqlRole(db, readPgTestEnv().roCredentials.username, enforceReadOnlyRole = false)
+            val (retryCode, retryOutput) = db.psqlMigration(v6ToV7Migration)
             assertTrue(retryCode != 0 && "Expected PostgreSQL schema_version = 6, found 7" in retryOutput, retryOutput)
 
             val expected = mapOf(
-                1 to (6 to StableContinuation(ContinuationCursor.Responses("provider", OpenAiModelId("model"), AgentCwd("env", "/responses"), "turn", "response"), 7)),
-                2 to (1 to StableContinuation(ContinuationCursor.Acp("client", AgentCwd("env", "/acp"), "external"), 3)),
-                5 to (3 to StableContinuation(ContinuationCursor.Responses("provider", OpenAiModelId("model"), AgentCwd("env", "/responses"), previousResponseId = "response-only"), 3)),
+                1 to (6 to StableContinuation(ContinuationCursor.Responses("provider", OpenAiModelId("model"), AgentCwd("env", "/responses"), "turn", "response"), 1)),
+                2 to (1 to StableContinuation(ContinuationCursor.Acp("client", AgentCwd("env", "/acp"), "external"), 1)),
+                5 to (3 to StableContinuation(ContinuationCursor.Responses("provider", OpenAiModelId("model"), AgentCwd("env", "/responses"), previousResponseId = "response-only"), 1)),
             )
             for ((id, entry) in expected) {
                 val (index, continuation) = entry
                 val storage = PostgresAgentStorage(db, AgentId(id))
-                assertEquals(StorageFrontier(continuation.revertClock, index), storage.currentFrontier())
+                assertEquals(TimelineHead(RevertClock(continuation.revertClock), index), storage.currentHead())
                 assertEquals(continuation, storage.latestActiveContinuation(continuation.revertClock, index))
             }
             for (id in listOf(3, 4) + blocked.map { it.first }) {
                 val storage = PostgresAgentStorage(db, AgentId(id))
-                val frontier = storage.currentFrontier()
-                assertNull(storage.latestActiveContinuation(frontier.epoch, frontier.latestIndex))
+                val head = storage.currentHead()
+                assertNull(storage.latestActiveContinuation(head.revertClock.value, head.headIndex))
             }
-            assertEquals(AgentCwd("env", "/responses"), responses.getSettingsAt(6).cwd)
+            assertEquals(AgentCwd("env", "/responses"), PostgresAgentStorage(db, AgentId(1)).getSettingsAt(6).cwd)
 
             val sql = PostgresAgentSql(db)
             val preview = sql.query("SELECT payload_bytes, preview FROM agent_timeline_preview_view WHERE agent_id = 1 AND commit_index = 5")

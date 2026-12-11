@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.ColumnType
+import org.jetbrains.exposed.v1.core.CustomFunction
 import org.jetbrains.exposed.v1.core.ReferenceOption
 import org.jetbrains.exposed.v1.core.Table
 import org.jetbrains.exposed.v1.core.datetime.OffsetDateTimeColumnType
@@ -134,4 +135,22 @@ public object SchedulesTable : Table("schedules") {
     public val createdAt: Column<Instant> = instantWithTimeZone("created_at")
 
     override val primaryKey: PrimaryKey = PrimaryKey(scheduleId)
+}
+
+/** Canonical Exposed mapping for immediate and delayed wakeups. */
+public object WakeupOutboxTable : Table("pg_wakeup_outbox") {
+    public val id: Column<Long> = long("id").autoIncrement()
+    public val agentId: Column<Int> = integer("agent_id").references(AgentsTable.agentId, onDelete = ReferenceOption.CASCADE)
+    public val commandId: Column<String> = text("command_id")
+    public val payloadJson: Column<String> = text("payload_json")
+    public val deliverAfter: Column<Instant> = instantWithTimeZone("deliver_after")
+        .defaultExpression(CustomFunction("statement_timestamp", PostgresInstantColumnType()))
+    public val createdAt: Column<Instant> = instantWithTimeZone("created_at")
+
+    init {
+        uniqueIndex(agentId, commandId)
+        index("idx_pg_wakeup_outbox_deliver_after", false, deliverAfter, id)
+    }
+
+    override val primaryKey: PrimaryKey = PrimaryKey(id)
 }

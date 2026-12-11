@@ -629,40 +629,34 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("revert atomically cancels the agent's pending waiters, preserving other agents and winners") {
+    test("revert rolls back timeline truncation and clock advance if timeout cleanup fails") {
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seedRootZero()
             val storage = PostgresAgentStorage(db, AgentId(0))
-            val owned = "00000000-0000-0000-0000-000000000001"
-            val won = "00000000-0000-0000-0000-000000000002"
-            val other = "00000000-0000-0000-0000-000000000003"
+            storage.commit(UnstableSnapshot(listOf(PendingAwait(
+                callId = "timer",
+                arguments = AwaitEventArguments("wait", timeoutSeconds = 60),
+                timeoutAt = Instant.parse("2040-01-01T00:00:00Z"),
+            ))))
             db.transaction {
-                insertTestAgent(1, 0, 0)
-                exec("""
-                    INSERT INTO await_select_groups (select_group_id, agent_id, status, created_at, updated_at)
-                    VALUES ('$owned', 0, 'PENDING', now(), now()), ('$won', 0, 'WON', now(), now()),
-                           ('$other', 1, 'PENDING', now(), now())
-                """.trimIndent())
-                exec("""
-                    INSERT INTO pending_event_waiters (id, select_group_id, event_key, awake_agent_id, created_at)
-                    VALUES (gen_random_uuid(), '$owned', 'one', 0, now()),
-                           (gen_random_uuid(), '$owned', 'two', 0, now()),
-                           (gen_random_uuid(), '$other', 'one', 1, now())
-                """.trimIndent())
-                exec("ALTER TABLE await_select_groups ADD CONSTRAINT reject_cancel CHECK (status <> 'CANCELLED')")
+                exec(
+                    """
+                    CREATE FUNCTION reject_timeout_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+                    BEGIN RAISE EXCEPTION 'injected timeout cleanup failure'; END;
+                    $$
+                    """.trimIndent(),
+                )
+                exec("CREATE TRIGGER reject_timeout_delete BEFORE DELETE ON pg_wakeup_outbox FOR EACH ROW EXECUTE FUNCTION reject_timeout_delete()")
             }
-            storage.commit(message("retained on failure"))
             assertFailsWith<PostgresFailure> { storage.revertKeeping(-1) }
             assertEquals(TimelineHead(RevertClock(1), 0), storage.currentHead())
-            db.transaction { exec("ALTER TABLE await_select_groups DROP CONSTRAINT reject_cancel") }
+            db.transaction {
+                assertEquals(1, exec("SELECT count(*) FROM pg_wakeup_outbox") { it.next(); it.getInt(1) })
+                exec("DROP TRIGGER reject_timeout_delete ON pg_wakeup_outbox")
+            }
             assertEquals(TimelineHead(RevertClock(2), -1), storage.revertKeeping(-1))
             db.transaction {
-                assertEquals(listOf("CANCELLED", "WON", "PENDING"), exec(
-                    "SELECT status FROM await_select_groups ORDER BY select_group_id",
-                ) { rs -> buildList { while (rs.next()) add(rs.getString(1)) } })
-                assertEquals(listOf(other), exec("SELECT select_group_id FROM pending_event_waiters") { rs ->
-                    buildList { while (rs.next()) add(rs.getString(1)) }
-                })
+                assertEquals(0, exec("SELECT count(*) FROM pg_wakeup_outbox") { it.next(); it.getInt(1) })
             }
         }
     }

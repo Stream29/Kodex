@@ -7,9 +7,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
-import kotlinx.serialization.Serializable
-import kotlinx.serialization.json.Json
-import java.util.UUID
+import kotlinx.serialization.json.JsonElement
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
@@ -21,36 +19,28 @@ import kotlin.time.TimeSource
 public sealed interface EventWaitFrame<out T> {
     public data class Result<T>(public val value: T) : EventWaitFrame<T>
     public data object KeepAlive : EventWaitFrame<Nothing>
-    public data class Reconnect(
-        public val selectGroupId: UUID,
-        public val remainingMs: Long?,
-    ) : EventWaitFrame<Nothing>
+    public data class Reconnect(public val payload: JsonElement) : EventWaitFrame<Nothing>
 }
 
 /** Serialize only the transport frames; the route retains its existing result serializer. */
 public fun EventWaitFrame<Nothing>.toSse(): String = when (this) {
     EventWaitFrame.KeepAlive -> ": keepalive\n\n"
-    is EventWaitFrame.Reconnect -> "event: reconnect\ndata: ${
-        Json.encodeToString(ReconnectData(selectGroupId.toString(), remainingMs))
-    }\n\n"
+    is EventWaitFrame.Reconnect -> "event: reconnect\ndata: $payload\n\n"
     is EventWaitFrame.Result -> error("A result is serialized by its route")
 }
 
-@Serializable
-private data class ReconnectData(val selectGroupId: String, val remainingMs: Long?)
-
 /**
- * Emits keepalives and cuts the connection on [shutdown] or [maxSegment], without cancelling
- * or replacing the durable select group. A reconnect opens another segment with the same ID.
+ * Emits keepalives and cuts the connection on [shutdown] or [maxSegment]. Only this segment's
+ * [awaitResult] is cancelled; the caller owns the durable wait and builds its reconnect payload.
  */
 @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
 public fun <T> eventWaitSegment(
-    selectGroupId: UUID,
     timeoutAt: Instant?,
     shutdown: Deferred<Unit>?,
     clock: Clock = Clock.System,
     maxSegment: Duration = 5.minutes,
     heartbeat: Duration = 17.seconds,
+    reconnectPayload: (remainingMs: Long?) -> JsonElement,
     awaitResult: suspend () -> T,
 ): Flow<EventWaitFrame<T>> {
     require(maxSegment.isFinite() && maxSegment.isPositive())
@@ -60,8 +50,7 @@ public fun <T> eventWaitSegment(
             val result = async { awaitResult() }
             val started = TimeSource.Monotonic.markNow()
             fun reconnect() = EventWaitFrame.Reconnect(
-                selectGroupId,
-                timeoutAt?.let { (it - clock.now()).inWholeMilliseconds.coerceAtLeast(0L) },
+                reconnectPayload(timeoutAt?.let { (it - clock.now()).inWholeMilliseconds.coerceAtLeast(0L) }),
             )
             try {
                 while (true) {
