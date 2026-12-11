@@ -22,8 +22,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -44,8 +46,9 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -69,9 +72,19 @@ private val samplePendingMedia: PendingRecord = PendingReadMedia(
     arguments = ReadMediaToolArguments(path = "/tmp/sample.png"),
 )
 
-private val samplePendingAwait: PendingAwait = PendingAwait(
-    callId = "await-1",
-    arguments = AwaitEventArguments(listOf(AwaitEventInput.UserMessage), "wait for input"),
+private val samplePendingAwaits: List<PendingAwaitRecord> = listOf(
+    PendingAwait(
+        callId = "await-1",
+        arguments = AwaitEventArguments(message = "wait for input", timeoutSeconds = 5),
+        timeoutAt = Instant.fromEpochSeconds(6),
+    ),
+    PendingSpawnTerminalAwait(
+        callId = "terminal-1",
+        arguments = SpawnTerminalArguments(cmd = "echo done", name = "finish", timeout = 5),
+        terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+        startedAt = Instant.fromEpochSeconds(1),
+        timeoutAt = Instant.fromEpochSeconds(6),
+    ),
 )
 
 private data class DurableStateRow(
@@ -149,9 +162,9 @@ private val eightStateRows: List<DurableStateRow> = listOf(
     ),
     DurableStateRow(
         name = "AwaitPending",
-        state = AgentState.AwaitPending(listOf(samplePendingAwait)),
-        snapshot = AgentStateSnapshot.AwaitPending(listOf(samplePendingAwait)),
-        commits = listOf(UnstableSnapshot(listOf(samplePendingAwait))),
+        state = AgentState.AwaitPending(samplePendingAwaits),
+        snapshot = AgentStateSnapshot.AwaitPending(samplePendingAwaits),
+        commits = listOf(UnstableSnapshot(samplePendingAwaits)),
         canRequestLlm = false,
         canCompact = false,
         hasPending = true,
@@ -239,7 +252,7 @@ val agentStateTurnStateMatrixTest by testSuite {
             }
 
             // Mixed pending batch (ordinary + await) remains ToolPending; subagent creation never pulls out of AssistantFinal.
-            val mixed = listOf(samplePendingAwait, samplePendingMedia)
+            val mixed = samplePendingAwaits + samplePendingMedia
             val mixedStorage = MatrixStorage(clock = RevertClock(1), commits = listOf(UnstableSnapshot(mixed)))
             assertEquals(AgentState.ToolPending(mixed), mixedStorage.getStateAt(RevertClock(1), 0))
 
@@ -470,11 +483,13 @@ val agentStateTurnStateMatrixTest by testSuite {
     test("AgentState, AgentStateSnapshot, TurnState, and contract model constructor invariants") {
         // AgentState & AgentStateSnapshot invariants.
         assertFailsWith<IllegalArgumentException> { AgentState.ToolPending(emptyList()) }
-        assertFailsWith<IllegalArgumentException> { AgentState.ToolPending(listOf(samplePendingAwait)) }
         assertFailsWith<IllegalArgumentException> { AgentState.AwaitPending(emptyList()) }
         assertFailsWith<IllegalArgumentException> { AgentStateSnapshot.ToolPending(emptyList()) }
-        assertFailsWith<IllegalArgumentException> { AgentStateSnapshot.ToolPending(listOf(samplePendingAwait)) }
         assertFailsWith<IllegalArgumentException> { AgentStateSnapshot.AwaitPending(emptyList()) }
+        for (await in samplePendingAwaits) {
+            assertFailsWith<IllegalArgumentException> { AgentState.ToolPending(listOf(await)) }
+            assertFailsWith<IllegalArgumentException> { AgentStateSnapshot.ToolPending(listOf(await)) }
+        }
 
         // TurnState.Active invariants.
         val lease = TurnLeaseId("lease-ok")

@@ -2,7 +2,9 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
@@ -12,11 +14,28 @@ import io.github.stream29.kodex.cli.agent.AgentRuntimeControl.*
 import io.github.stream29.kodex.cli.agent.runtimeControls
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Instant
+
+private val awaits: List<PendingAwaitRecord> = listOf(
+    PendingAwait(
+        callId = "await-1",
+        arguments = AwaitEventArguments(message = "wait", timeoutSeconds = 5),
+        timeoutAt = Instant.fromEpochSeconds(5),
+    ),
+    PendingSpawnTerminalAwait(
+        callId = "terminal-1",
+        arguments = SpawnTerminalArguments(cmd = "echo done", name = "finish", timeout = 5),
+        terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+        startedAt = Instant.fromEpochSeconds(0),
+        timeoutAt = Instant.fromEpochSeconds(5),
+    ),
+)
 
 private val matrix = mapOf(
     AgentStateSnapshot.Empty to emptyList(),
@@ -28,14 +47,15 @@ private val matrix = mapOf(
     AgentStateSnapshot.ToolPending(listOf(PendingReadMedia(
         "media-1", arguments = ReadMediaToolArguments(path = "/tmp/example.png"),
     ))) to listOf(Resume, ClearPending),
-    AgentStateSnapshot.AwaitPending(listOf(PendingAwait(
-        "await-1", arguments = AwaitEventArguments(listOf(AwaitEventInput.UserMessage), "wait"),
-    ))) to listOf(ClearPending),
-)
+) + awaits.associate { AgentStateSnapshot.AwaitPending(listOf(it)) to listOf(ClearPending) }
 
 val agentRuntimeControlTest by testSuite {
     matrix.forEach { (state, expected) ->
-        test("idle ${state::class.simpleName} projects $expected") {
+        val phase = when (state) {
+            is AgentStateSnapshot.AwaitPending -> "AwaitPending (${state.events.single().toolName})"
+            else -> state::class.simpleName
+        }
+        test("idle $phase projects $expected") {
             assertEquals(expected, state.runtimeControls(TurnState.NotActive))
         }
     }

@@ -11,6 +11,7 @@ import io.github.stream29.kodex.app.agent.contract.ComposerRequestInputPresentat
 import io.github.stream29.kodex.app.agent.contract.ComposerState
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
@@ -33,10 +34,32 @@ val composerPresentationTest by testSuite {
         assertEquals(emptyList(), pendingSteerPreviewContent(pending, 0))
         assertEquals(listOf("Pending steer (1)"), pendingSteerPreviewContent(pending, 1))
     }
-    test("terminal exit preview identifies the intent and keeps the command on one line") {
+    test("terminal exit preview includes the terminal ID, intent, and exit code on one line") {
+        val id = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val exit = StableTerminalExitedEvent(
+            terminalId = id, name = "build", command = "compile\n --offline",
+            status = StableTerminalExitedEvent.Status.Exited, exitCode = 1,
+        )
+        assertEquals(
+            listOf("Pending steer (1)", "  ↳ Terminal ${id.value} (build) exited with code 1: compile --offline"),
+            pendingSteerPreviewContent(listOf(exit), 2),
+        )
+    }
+    test("disconnected terminal preview shows that the exit code is unknown") {
+        val id = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val exit = StableTerminalExitedEvent(
+            terminalId = id, name = "build", command = "compile",
+            status = StableTerminalExitedEvent.Status.Disconnected,
+        )
+        assertEquals(
+            listOf("Pending steer (1)", "  ↳ Terminal ${id.value} (build) disconnected (exit code unknown): compile"),
+            pendingSteerPreviewContent(listOf(exit), 2),
+        )
+    }
+    test("legacy terminal exit preview uses the session ID") {
         val exit = StableTerminalExitedEvent(7, "build", "compile\n --offline", 1)
         assertEquals(
-            listOf("Pending steer (1)", "  ↳ Terminal build exited (1): compile --offline"),
+            listOf("Pending steer (1)", "  ↳ Terminal #7 (build) exited with code 1: compile --offline"),
             pendingSteerPreviewContent(listOf(exit), 2),
         )
     }

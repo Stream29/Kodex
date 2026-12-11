@@ -130,7 +130,15 @@ private fun AgentCommit.Steerable.previewText(): String = when (this) {
     is StableAskUserEvent -> "Answer for ask #$askId"
     is StableScheduleEvent -> "Schedule #$scheduleId: ${description.singleLine()}"
     is StableSubagentCompletedEvent -> notice
-    is StableTerminalExitedEvent -> "Terminal $name exited ($exitCode): ${command.singleLine()}"
+    is StableTerminalExitedEvent -> {
+        val id = terminalId?.value ?: "#$sessionId"
+        val outcome = when (status) {
+            StableTerminalExitedEvent.Status.Exited -> exitCode?.let { "exited with code $it" }
+                ?: "exited (exit code unknown)"
+            StableTerminalExitedEvent.Status.Disconnected -> "disconnected (exit code unknown)"
+        }
+        "Terminal $id ($name) $outcome: ${command.singleLine()}"
+    }
 }.ifBlank { "[empty message]" }
 
 private fun List<ContentItem>.previewContentText(): String =
