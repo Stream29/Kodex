@@ -283,10 +283,12 @@ public class ResponsesLlmProvider(
         val frontier = host.captureFrontier()
         val settings = host.storage.responsesSettings(frontier)
         return host.observingErrors(frontier) {
-            compactAt(
-                host, frontier, settings, resolveTarget(settings.responsesRunner().providerConfig.providerId),
-                trigger, reason, phase,
-            )
+            observeTurnWork {
+                compactAt(
+                    host, frontier, settings, resolveTarget(settings.responsesRunner().providerConfig.providerId),
+                    trigger, reason, phase,
+                )
+            }
         }
     }
 
