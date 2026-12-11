@@ -3,6 +3,8 @@ package io.github.stream29.kodex.agentturn.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -142,8 +144,9 @@ public sealed interface TurnControl {
     ) : TurnControl
 
     /**
-     * Resolve each pending item with its native cancellation result. Completed items stay committed
-     * if a later item fails, so a subsequent request converges on the remaining items.
+     * Resolve pending tools with their native cancellation results. When [includeAwaits] is false,
+     * leave pending awaits intact. Completed items stay committed if a later item fails, so a
+     * subsequent request converges on the remaining items.
      */
     @Serializable
     @SerialName("clear_pending")
@@ -152,6 +155,10 @@ public sealed interface TurnControl {
         override val targetEpoch: RevertClock?,
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,
+        // Keep the legacy wire payload and admission fingerprint for the default scope.
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("include_awaits") public val includeAwaits: Boolean = true,
     ) : TurnControl
 }
 

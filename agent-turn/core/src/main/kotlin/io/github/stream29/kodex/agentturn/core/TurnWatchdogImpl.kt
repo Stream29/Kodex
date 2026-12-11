@@ -66,20 +66,29 @@ private class TurnWatchdogImpl(
         // Claiming evicts the expired lease and publishes NotActive. Later effects are fenced
         // by the same claim so a new Turn or another Watchdog can supersede this inspection.
         val snapshot = inspectAgent(entry.agentId)
+        val cancelling = entry.expiredTurn?.phase == TurnPhase.Cancelling
         val removed = when {
-            snapshot == null || snapshot.isCompletedChild -> turnStore.discardWatchdogWorkIfClaimed(entry)
-            entry.expiredTurn?.phase == TurnPhase.Cancelling -> turnStore.removeWatchdogIfClaimed(entry)
+            snapshot == null -> turnStore.discardWatchdogWorkIfClaimed(entry)
+            cancelling && snapshot.phase != WatchdogAgentPhase.ToolPending -> turnStore.removeWatchdogIfClaimed(entry)
             else -> {
-                val recovery = if (snapshot.isLegallyParked) null else TurnControl.Resume(
-                    commandId = Uuid.generateV7().toString(),
-                    targetEpoch = snapshot.frontier.revertClock,
-                    interruptedAtIndex = snapshot.frontier.mainTrackIndex,
-                    reason = ResumeReason.RecoveryAfterDisconnect,
-                )
+                val recovery = when (snapshot.phase) {
+                    WatchdogAgentPhase.Parked -> null
+                    WatchdogAgentPhase.ToolPending -> if (cancelling) {
+                        TurnControl.ClearPending(
+                            commandId = Uuid.generateV7().toString(),
+                            targetEpoch = snapshot.frontier.revertClock,
+                            includeAwaits = false,
+                        )
+                    } else {
+                        snapshot.recoveryResume()
+                    }
+                    WatchdogAgentPhase.NeedsResume -> snapshot.recoveryResume()
+                }
                 if (turnStore.wakeWatchdogWorkIfClaimed(entry, recovery)) {
                     watchdogLogger.info { "Watchdog woke work for agent=${entry.agentId.value}" }
                     return true
                 }
+                if (recovery != null) return false
                 turnStore.removeWatchdogIfClaimed(entry)
             }
         }
@@ -99,6 +108,13 @@ private class TurnWatchdogImpl(
         }
         return removed
     }
+
+    private fun TurnAgentSnapshot.recoveryResume(): TurnControl.Resume = TurnControl.Resume(
+        commandId = Uuid.generateV7().toString(),
+        targetEpoch = frontier.revertClock,
+        interruptedAtIndex = frontier.mainTrackIndex,
+        reason = ResumeReason.RecoveryAfterDisconnect,
+    )
 
     override suspend fun runLoop(intervalMs: Long) {
         require(intervalMs > 0L) { "intervalMs must be positive, got $intervalMs." }

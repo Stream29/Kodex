@@ -413,14 +413,26 @@ public class InMemoryTurnStore(
             slot.active == null && slot.claim == entry && now < entry.expectedDeadlineMs
         }
 
-    override suspend fun wakeWatchdogWorkIfClaimed(entry: WatchdogEntry, recovery: TurnControl.Resume?): Boolean {
+    override suspend fun wakeWatchdogWorkIfClaimed(entry: WatchdogEntry, recovery: TurnControl?): Boolean {
         val wake = access {
             val now = nowMs()
             val slot = claimedSlot(entry, now) ?: return false
-            if (entry.expiredTurn?.phase == TurnPhase.Cancelling) return false
-            val added = recovery != null && slot.controls.none {
-                it is TurnControl.Resume && (it.targetEpoch == null || it.targetEpoch == recovery.targetEpoch)
-            } && appendUnseen(entry.agentId, slot, recovery, fingerprint(recovery), now) == AdmissionResult.Appended
+            val stopped = entry.expiredTurn?.phase == TurnPhase.Cancelling
+            if (stopped && recovery !is TurnControl.ClearPending) return false
+            val covered = when (recovery) {
+                null -> false
+                is TurnControl.Resume -> slot.controls.any {
+                    it is TurnControl.Resume && (it.targetEpoch == null || it.targetEpoch == recovery.targetEpoch)
+                }
+                is TurnControl.ClearPending -> slot.controls.any {
+                    it is TurnControl.ClearPending && it.targetEpoch == recovery.targetEpoch &&
+                            it.includeAwaits == recovery.includeAwaits
+                }
+                else -> return false
+            }
+            val added = recovery != null && !covered &&
+                    appendUnseen(entry.agentId, slot, recovery, fingerprint(recovery), now) == AdmissionResult.Appended
+            if (stopped && !covered && !added) return false
             if (slot.controls.isEmpty()) return false
             val wake = slot.requestWakeup(now)
             if (added) slot.controlsChanged()

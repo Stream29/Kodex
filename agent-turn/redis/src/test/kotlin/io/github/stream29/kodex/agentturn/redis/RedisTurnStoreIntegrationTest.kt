@@ -448,6 +448,20 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         }
     }
 
+    test("Watchdog writes a stream wakeup only for tools-only ClearPending recovery after Stop") {
+        val keys = uniqueKeys()
+        val now = AtomicLong(1_000_000L)
+        redis().openClient().use { client ->
+            client.connectStrings().use { connection ->
+                RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, nowMs = now::get).use { store ->
+                    contract.testStoppedWatchdogClearPending(store, { now.addAndGet(it) }) {
+                        connection.async().xlen(keys.wakeupStreamKey).awaitRedisCancellable()
+                    }
+                }
+            }
+        }
+    }
+
     test("a store wakeup reclaimed by its own worker is dispatched only once") {
         val keys = uniqueKeys()
         val agent = AgentId(95)

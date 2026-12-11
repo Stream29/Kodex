@@ -141,14 +141,17 @@ public interface TurnStore : AutoCloseable {
 
     /**
      * Under this exact unexpired claim and with no active lease, atomically request a coalesced
-     * wakeup for queued work. Optionally append a RecoveryAfterDisconnect [recovery] through the
-     * same deduplication and versioning rules, after existing FIFO entries, unless a Resume for
-     * that revert clock already covers it. Never wake or add recovery for an explicit Stop.
-     * Returns `false` when there is no work to wake, the claim is stale, or a new lease exists.
+     * wakeup for queued work. [recovery] may be a `Resume` or `ClearPending`, appended after
+     * existing FIFO entries under the ordinary deduplication and versioning rules. A queued
+     * `Resume` covering the revert clock or `ClearPending` with the same epoch and await scope
+     * already satisfies the corresponding recovery. After an explicit Stop, only a
+     * `ClearPending` recovery can wake the queue, and only if it is queued.
+     * Returns `false` when recovery is disallowed, there is no work to wake, the claim is stale,
+     * or a new lease exists.
      */
     public suspend fun wakeWatchdogWorkIfClaimed(
         entry: WatchdogEntry,
-        recovery: TurnControl.Resume? = null,
+        recovery: TurnControl? = null,
     ): Boolean
 
     /**
@@ -159,7 +162,7 @@ public interface TurnStore : AutoCloseable {
     public suspend fun removeWatchdogIfClaimed(entry: WatchdogEntry): Boolean
 
     /**
-     * For a missing or terminal Agent, under this exact unexpired claim and with no active lease,
+     * For a missing Agent, under this exact unexpired claim and with no active lease,
      * atomically discard queued work and disarm Watchdog. Notify observers if the FIFO changed.
      * Do not wake work or clear bounded deduplication markers. A stale claim changes nothing.
      */

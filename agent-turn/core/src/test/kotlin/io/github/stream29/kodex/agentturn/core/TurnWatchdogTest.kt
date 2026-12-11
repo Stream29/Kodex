@@ -22,6 +22,7 @@ import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.launch
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -47,8 +48,8 @@ private class WatchdogFixture(onWakeup: (AgentId) -> Unit = {}) : AutoCloseable 
         return lease
     }
 
-    fun snapshot(parked: Boolean, index: Int = 5, durableClock: TurnClock = turnClock) =
-        TurnAgentSnapshot(MainTrackFrontier(revertClock, durableClock, index), isLegallyParked = parked)
+    fun snapshot(phase: WatchdogAgentPhase, durableClock: TurnClock = turnClock) =
+        TurnAgentSnapshot(MainTrackFrontier(revertClock, durableClock, 5), phase)
 
     fun watchdog(inspect: suspend (AgentId) -> TurnAgentSnapshot?) = TurnWatchdog(
         turnStore = store,
@@ -64,31 +65,28 @@ private class WatchdogFixture(onWakeup: (AgentId) -> Unit = {}) : AutoCloseable 
 val turnWatchdogTest by testSuite(
     testConfig = TestConfig.testScope(isEnabled = false),
 ) {
-    // These values come from the storage adapter's state projection; core sees only the predicate.
-    for (state in listOf("Empty", "AssistantFinal", "AwaitPending", "Compacted")) {
-        test("expired Turn at $state is removed without resuming and reports the evicted clock") {
-            WatchdogFixture().use { fixture ->
-                with(fixture) {
-                    startBoundTurn()
-                    nowMs += 501L
-                    val watchdog = watchdog {
-                        assertEquals(TurnState.NotActive, store.getTurnState(it))
-                        snapshot(parked = true, index = if (state == "Empty") -1 else 5, durableClock = TurnClock(99L))
-                    }
-                    assertEquals(1, watchdog.reconcileExpired())
-                    assertEquals(listOf(agentId to turnClock), evictions)
-                    assertTrue(controls().isEmpty())
-                    assertTrue(wakeups.isEmpty())
-                    nowMs += 1_001L
-                    assertEquals(0, watchdog.reconcileExpired())
-                    assertEquals(listOf(agentId to turnClock), evictions)
+    test("expired parked Turn without queued work is removed and reports the evicted clock") {
+        WatchdogFixture().use { fixture ->
+            with(fixture) {
+                startBoundTurn()
+                nowMs += 501L
+                val watchdog = watchdog {
+                    assertEquals(TurnState.NotActive, store.getTurnState(it))
+                    snapshot(WatchdogAgentPhase.Parked, durableClock = TurnClock(99L))
                 }
+                assertEquals(1, watchdog.reconcileExpired())
+                assertEquals(listOf(agentId to turnClock), evictions)
+                assertTrue(controls().isEmpty())
+                assertTrue(wakeups.isEmpty())
+                nowMs += 1_001L
+                assertEquals(0, watchdog.reconcileExpired())
+                assertEquals(listOf(agentId to turnClock), evictions)
             }
         }
     }
 
-    for (state in listOf("UserMessage", "AssistantCommentary", "ToolPending", "ToolCompleted")) {
-        test("expired Turn at $state publishes NotActive then wakes a standard recovery Resume") {
+    for (phase in listOf(WatchdogAgentPhase.ToolPending, WatchdogAgentPhase.NeedsResume)) {
+        test("expired non-Cancelling Turn at $phase publishes NotActive then wakes a recovery Resume") {
             val order = mutableListOf<String>()
             WatchdogFixture(onWakeup = { order += "wake" }).use { fixture ->
                 with(fixture) {
@@ -106,7 +104,7 @@ val turnWatchdogTest by testSuite(
                             }
                         }
                         nowMs += 501L
-                        val watchdog = watchdog { snapshot(parked = false) }
+                        val watchdog = watchdog { snapshot(phase) }
                         assertEquals(1, watchdog.reconcileExpired())
                         assertEquals(listOf("active", "idle", "resume", "wake"), order)
                         val resume = assertIs<TurnControl.Resume>(controls().single())
@@ -121,17 +119,15 @@ val turnWatchdogTest by testSuite(
         }
     }
 
-    for (completed in listOf(false, true)) {
-        val terminal = if (completed) "completed child" else "missing Agent"
-        test("expired Turn for $terminal discards queued controls and reports the evicted clock") {
+    for (cancelling in listOf(false, true)) {
+        test("expired Turn for a missing Agent discards queued controls (Cancelling=$cancelling)") {
             WatchdogFixture().use { fixture ->
                 with(fixture) {
-                    startBoundTurn()
+                    val lease = startBoundTurn()
                     store.enqueueControl(agentId, TurnControl.Compact("stale", revertClock))
+                    if (cancelling) assertEquals(StopResult.Requested, store.signalCancel(agentId, lease))
                     nowMs += 501L
-                    val watchdog = watchdog {
-                        if (completed) snapshot(parked = false).copy(isCompletedChild = true) else null
-                    }
+                    val watchdog = watchdog { null }
                     assertEquals(1, watchdog.reconcileExpired())
                     assertEquals(TurnState.NotActive, store.getTurnState(agentId))
                     assertEquals(listOf(agentId to turnClock), evictions)
@@ -144,18 +140,21 @@ val turnWatchdogTest by testSuite(
         }
     }
 
-    test("parked queued controls are woken without adding recovery or reporting a stopped edge") {
-        WatchdogFixture().use { fixture ->
-            with(fixture) {
-                val compact = TurnControl.Compact("queued", revertClock)
-                store.enqueueControl(agentId, compact)
-                wakeups.clear()
-                nowMs += 1_001L
+    for (expiredLease in listOf(false, true)) {
+        test("parked queued controls are woken without recovery (expired lease=$expiredLease)") {
+            WatchdogFixture().use { fixture ->
+                with(fixture) {
+                    if (expiredLease) startBoundTurn()
+                    val compact = TurnControl.Compact("queued", revertClock)
+                    store.enqueueControl(agentId, compact)
+                    wakeups.clear()
+                    nowMs += 1_001L
 
-                assertEquals(1, watchdog { snapshot(parked = true) }.reconcileExpired())
-                assertEquals(listOf(compact), controls())
-                assertEquals(listOf(agentId), wakeups)
-                assertTrue(evictions.isEmpty())
+                    assertEquals(1, watchdog { snapshot(WatchdogAgentPhase.Parked) }.reconcileExpired())
+                    assertEquals(listOf(compact), controls())
+                    assertEquals(listOf(agentId), wakeups)
+                    assertTrue(evictions.isEmpty())
+                }
             }
         }
     }
@@ -171,7 +170,7 @@ val turnWatchdogTest by testSuite(
                 store.enqueueControl(agentId, queued)
                 nowMs += 501L
 
-                val watchdog = watchdog { snapshot(parked = false) }
+                val watchdog = watchdog { snapshot(WatchdogAgentPhase.NeedsResume) }
                 assertEquals(1, watchdog.reconcileExpired())
                 val firstQueue = controls()
                 assertEquals(2, firstQueue.size)
@@ -184,22 +183,51 @@ val turnWatchdogTest by testSuite(
         }
     }
 
-    test("expired explicit Stop parks the untouched FIFO instead of resuming it") {
+    for (phase in listOf(WatchdogAgentPhase.Parked, WatchdogAgentPhase.NeedsResume)) {
+        test("expired explicit Stop at $phase disarms Watchdog without waking the FIFO") {
+            WatchdogFixture().use { fixture ->
+                with(fixture) {
+                    val lease = startBoundTurn()
+                    val queued = TurnControl.Compact("keep-queued", revertClock)
+                    store.enqueueControl(agentId, queued)
+                    assertEquals(StopResult.Requested, store.signalCancel(agentId, lease))
+                    nowMs += 501L
+
+                    val watchdog = watchdog { snapshot(phase) }
+                    assertEquals(1, watchdog.reconcileExpired())
+                    assertEquals(listOf(queued), controls())
+                    assertEquals(listOf(agentId to turnClock), evictions)
+                    assertTrue(wakeups.isEmpty())
+                    nowMs += 1_001L
+                    assertEquals(0, watchdog.reconcileExpired())
+                }
+            }
+        }
+    }
+
+    test("expired explicit Stop at ToolPending wakes only ClearPending with awaits excluded") {
         WatchdogFixture().use { fixture ->
             with(fixture) {
                 val lease = startBoundTurn()
-                val queued = TurnControl.Compact("keep-queued", revertClock)
-                store.enqueueControl(agentId, queued)
                 assertEquals(StopResult.Requested, store.signalCancel(agentId, lease))
                 nowMs += 501L
 
-                val watchdog = watchdog { snapshot(parked = false) }
+                val watchdog = watchdog {
+                    assertEquals(TurnState.NotActive, store.getTurnState(it))
+                    snapshot(WatchdogAgentPhase.ToolPending)
+                }
                 assertEquals(1, watchdog.reconcileExpired())
-                assertEquals(listOf(queued), controls())
-                assertEquals(listOf(agentId to turnClock), evictions)
-                assertTrue(wakeups.isEmpty())
+                val clear = assertIs<TurnControl.ClearPending>(controls().single())
+                assertEquals(revertClock, clear.targetEpoch)
+                assertFalse(clear.includeAwaits)
+                assertEquals(listOf(agentId), wakeups)
+                assertTrue(evictions.isEmpty())
+
+                // If the wakeup is lost, re-claim and wake the same queued cleanup.
                 nowMs += 1_001L
-                assertEquals(0, watchdog.reconcileExpired())
+                assertEquals(1, watchdog.reconcileExpired())
+                assertEquals(listOf(clear), controls())
+                assertEquals(listOf(agentId, agentId), wakeups)
             }
         }
     }
@@ -209,7 +237,7 @@ val turnWatchdogTest by testSuite(
             with(fixture) {
                 store.startTurn(agentId, TurnLeaseId("unbound"))
                 nowMs += 501L
-                assertEquals(1, watchdog { snapshot(parked = true) }.reconcileExpired())
+                assertEquals(1, watchdog { snapshot(WatchdogAgentPhase.Parked) }.reconcileExpired())
                 assertTrue(evictions.isEmpty())
             }
         }
@@ -225,7 +253,7 @@ val turnWatchdogTest by testSuite(
                 val inspecting = watchdog {
                     inspectEntered.complete(Unit)
                     finishInspect.await()
-                    snapshot(parked = true)
+                    snapshot(WatchdogAgentPhase.Parked)
                 }
                 val competing = watchdog { error("competing Watchdog should not inspect the claimed Agent") }
                 coroutineScope {
@@ -248,7 +276,7 @@ val turnWatchdogTest by testSuite(
                 val freshLease = TurnLeaseId("fresh")
                 val watchdog = watchdog {
                     store.startTurn(it, freshLease)
-                    snapshot(parked = true)
+                    snapshot(WatchdogAgentPhase.Parked)
                 }
                 assertEquals(0, watchdog.reconcileExpired())
                 assertEquals(freshLease, assertIs<TurnState.Active>(store.getTurnState(agentId)).leaseId)

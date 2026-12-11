@@ -377,6 +377,7 @@ public object TurnStoreContractTests {
         val before = store.listControlsWithVersion(agent)
         val recovery = TurnControl.Resume("recover", RevertClock(1), interruptedAtIndex = 3)
         assertFalse(store.wakeWatchdogWorkIfClaimed(stopped, recovery))
+        assertFalse(store.wakeWatchdogWorkIfClaimed(stopped))
         assertTrue(store.removeWatchdogIfClaimed(stopped))
         assertEquals(before, store.listControlsWithVersion(agent))
         advanceMs(10_000L)
@@ -390,5 +391,41 @@ public object TurnStoreContractTests {
         assertFalse(store.removeWatchdogIfClaimed(stale), "new idle admission supersedes a parking claim")
         assertFalse(store.discardWatchdogWorkIfClaimed(stale))
         assertEquals(listOf("parked", "explicit"), store.listControlsWithVersion(agent).commands.map { it.commandId })
+    }
+
+    public suspend fun testStoppedWatchdogClearPending(
+        store: TurnStore,
+        advanceMs: suspend (Long) -> Unit,
+        wakeupCount: suspend () -> Long,
+    ) {
+        val agent = AgentId(116)
+        val epoch = RevertClock(9_007_199_254_740_993L)
+        val queued = steer("parked", epoch)
+        val alreadyQueuedResume = TurnControl.Resume("explicit", epoch)
+        val alreadyQueuedClearAll = TurnControl.ClearPending("clear-all", epoch)
+        val lease = store.startTurn(agent, TurnLeaseId("stopped-with-tools"))
+        for (command in listOf(queued, alreadyQueuedResume, alreadyQueuedClearAll)) {
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, command))
+        }
+        assertEquals(StopResult.Requested, store.signalCancel(agent, lease.leaseId))
+        advanceMs(5_000L)
+        val stopped = store.claimExpiredWatchdog().single()
+        assertEquals(TurnPhase.Cancelling, stopped.expiredTurn?.phase)
+        val before = store.listControlsWithVersion(agent)
+        val initialWakeups = wakeupCount()
+        val resume = TurnControl.Resume("recover", epoch, interruptedAtIndex = 3)
+        val clear = TurnControl.ClearPending("clear-tools", epoch, includeAwaits = false)
+        assertFalse(store.wakeWatchdogWorkIfClaimed(stopped))
+        assertFalse(store.wakeWatchdogWorkIfClaimed(stopped, resume))
+        assertFalse(store.wakeWatchdogWorkIfClaimed(stopped, clear.copy(commandId = queued.commandId)))
+        assertEquals(before, store.listControlsWithVersion(agent))
+        assertEquals(initialWakeups, wakeupCount(), "the existing FIFO must not be woken without cleanup")
+
+        assertTrue(store.wakeWatchdogWorkIfClaimed(stopped, clear))
+        val after = ControlsSnapshot(before.version + 1, before.commands + clear)
+        assertEquals(after, store.listControlsWithVersion(agent), "neither Resume nor clear-all covers tools-only cleanup")
+        assertTrue(store.wakeWatchdogWorkIfClaimed(stopped, clear.copy(commandId = "repeated-clear")))
+        assertEquals(after, store.listControlsWithVersion(agent))
+        assertEquals(initialWakeups + 1, wakeupCount(), "cleanup wakes exactly once while the marker is live")
     }
 }

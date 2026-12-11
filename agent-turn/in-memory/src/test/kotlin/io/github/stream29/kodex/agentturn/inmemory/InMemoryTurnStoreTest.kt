@@ -127,6 +127,14 @@ val inMemoryTurnStoreTest by testSuite(
         }
     }
 
+    test("Watchdog wakes tools-only ClearPending after Stop, but rejects Resume and bare wakeups") {
+        val clock = FakeClock()
+        var wakeups = 0L
+        InMemoryTurnStore(nowMs = clock::now, onWakeup = { wakeups++ }).use {
+            TurnStoreContractTests.testStoppedWatchdogClearPending(it, clock::advance) { wakeups }
+        }
+    }
+
     test("idle wakeups are coalesced; conflicts, active enqueues, and Stop do not wake") {
         val clock = FakeClock()
         val wakes = mutableListOf<AgentId>()

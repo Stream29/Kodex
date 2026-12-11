@@ -2,15 +2,22 @@ package io.github.stream29.kodex.agentturn.core
 
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 
-/**
- * Read-only projection at [frontier]. The storage adapter supplies [isLegallyParked] for exactly
- * Empty, AssistantFinal, AwaitPending and Compacted; other states require recovery. A completed
- * child is terminal regardless of its last state. A missing Agent is represented by no snapshot.
- */
+/** Durable Agent state as seen by Watchdog recovery. */
+public enum class WatchdogAgentPhase {
+    /** Empty, AssistantFinal, AwaitPending, or Compacted. */
+    Parked,
+
+    /** Ordinary tools are still pending. */
+    ToolPending,
+
+    /** UserMessage, AssistantCommentary, or ToolCompleted. */
+    NeedsResume,
+}
+
+/** Read-only projection at [frontier]. A missing Agent is represented by no snapshot. */
 public data class TurnAgentSnapshot(
     public val frontier: MainTrackFrontier,
-    public val isLegallyParked: Boolean,
-    public val isCompletedChild: Boolean = false,
+    public val phase: WatchdogAgentPhase,
 )
 
 /**
@@ -20,7 +27,8 @@ public data class TurnAgentSnapshot(
 public interface TurnWatchdog {
     /**
      * Claims up to [limit] expired Watchdog entries. Wakes queued controls and adds a recovery
-     * `Resume` for interrupted work when needed. Explicit Stop does not resume the Turn.
+     * `Resume` for interrupted work when needed. After an explicit Stop, it only wakes work
+     * to clear outstanding ordinary tools, without scheduling a `Resume`.
      *
      * @return Number of expired entries reconciled (removed or woken).
      */

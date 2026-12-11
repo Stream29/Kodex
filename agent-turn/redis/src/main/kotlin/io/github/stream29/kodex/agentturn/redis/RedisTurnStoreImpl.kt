@@ -246,11 +246,11 @@ internal class RedisTurnStoreImpl(
         }
     }
 
-    override suspend fun wakeWatchdogWorkIfClaimed(entry: WatchdogEntry, recovery: TurnControl.Resume?): Boolean =
+    override suspend fun wakeWatchdogWorkIfClaimed(entry: WatchdogEntry, recovery: TurnControl?): Boolean =
         runTurnScript<Long>(
             entry.agentId, LUA_WAKE_WATCHDOG, ScriptOutputType.INTEGER, entry.claimId,
             entry.expectedDeadlineMs.toString(), recovery?.let(::encodeControl).orEmpty(),
-            recovery?.let(::controlFingerprint).orEmpty(), recovery?.targetEpoch?.value?.toString().orEmpty(),
+            recovery?.let(::controlFingerprint).orEmpty(),
             commandId = recovery?.commandId.orEmpty(),
         ) == 1L
 

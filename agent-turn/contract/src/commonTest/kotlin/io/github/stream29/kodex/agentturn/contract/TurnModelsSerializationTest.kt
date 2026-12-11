@@ -18,6 +18,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
@@ -69,6 +70,26 @@ val turnModelsSerializationTest by testSuite {
                 assertFalse(encoded.contains("\"targetEpoch\""), encoded)
             }
         }
+    }
+
+    test("ClearPending defaults to including awaits on the legacy wire and can explicitly exclude them") {
+        val serializer = TurnControl.serializer()
+        val legacy = """{"type":"clear_pending","commandId":"clear","targetEpoch":2}"""
+        val default = TurnControl.ClearPending("clear", RevertClock(2))
+        val decoded = assertIs<TurnControl.ClearPending>(TurnControlJson.decodeFromString(serializer, legacy))
+        assertEquals(default, decoded)
+        assertTrue(decoded.includeAwaits)
+        assertEquals(
+            TurnControlJson.parseToJsonElement(legacy),
+            TurnControlJson.encodeToJsonElement(serializer, decoded),
+        )
+        assertEquals("""{"commandId":"clear","targetEpoch":2,"type":"clear_pending"}""", decoded.canonicalIdentity())
+
+        val toolsOnly = default.copy(includeAwaits = false)
+        val encoded = TurnControlJson.encodeToJsonElement(serializer, toolsOnly)
+        assertEquals(JsonPrimitive(false), encoded.jsonObject["include_awaits"])
+        assertEquals(toolsOnly, TurnControlJson.decodeFromJsonElement(serializer, encoded))
+        assertNotEquals(default.canonicalIdentity(), toolsOnly.canonicalIdentity())
     }
 
     test("traceparent queue compatibility, identity, and wakeups") {

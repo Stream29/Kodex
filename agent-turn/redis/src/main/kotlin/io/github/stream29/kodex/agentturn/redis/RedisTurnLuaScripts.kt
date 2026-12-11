@@ -306,17 +306,30 @@ internal val LUA_CLAIM_EXPIRED_WATCHDOG = RedisLuaScript("""
 """.trimIndent())
 
 internal val LUA_WAKE_WATCHDOG = turnScript("""
-    if not currentClaim(ARGV[7], ARGV[8]) or wasStopped() then return 0 end
-    if ARGV[9] ~= '' then
+    if not currentClaim(ARGV[7], ARGV[8]) then return 0 end
+    local stopped = wasStopped()
+    local recovery = ARGV[9] ~= '' and decodeRoutingControl(ARGV[9]) or nil
+    local kind = recovery and recovery.type
+    if stopped and kind ~= 'clear_pending' then return 0 end
+    if recovery then
+      if kind ~= 'resume' and kind ~= 'clear_pending' then return 0 end
       local covered = false
       for _, raw in ipairs(redis.call('LRANGE', controls, 0, -1)) do
         local command = decodeRoutingControl(raw)
-        if command.type == 'resume' and (not command.targetEpoch or command.targetEpoch == ARGV[11]) then
+        local sameEpoch = command.targetEpoch == recovery.targetEpoch
+        if command.type == kind and (
+            (kind == 'resume' and (not command.targetEpoch or sameEpoch))
+            or (kind == 'clear_pending' and sameEpoch
+                and (command.include_awaits ~= false) == (recovery.include_awaits ~= false))) then
           covered = true
           break
         end
       end
-      if not covered then appendUnseen(ARGV[9], ARGV[10]) end
+      if not covered then
+        -- A deduplication marker alone does not mean there is a ClearPending to run.
+        if stopped and redis.call('EXISTS', admission) == 1 then return 0 end
+        appendUnseen(ARGV[9], ARGV[10])
+      end
     end
     if redis.call('LLEN', controls) == 0 then return 0 end
     queueWakeup()

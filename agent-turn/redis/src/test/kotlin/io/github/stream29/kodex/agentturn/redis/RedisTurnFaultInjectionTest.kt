@@ -229,13 +229,13 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
         }
     }
 
-    test("completed subagent discard clears queue and Watchdog while concurrent new admission supersedes stale claim") {
+    test("missing Agent discard clears queue and Watchdog while concurrent new admission supersedes stale claim") {
         val client = sharedClient()
         val keys = faultKeys()
         val now = AtomicLong(4_000_000L)
         val leaseTtlMs = 5_000L
         val claimTtlMs = 2_000L
-        val completedChild = AgentId(304)
+        val deletedAgent = AgentId(304)
         val racingAgent = AgentId(305)
 
         try {
@@ -243,10 +243,10 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                 client, keys.prefix, keys.wakeupStreamKey,
                 leaseTtlMs = leaseTtlMs, claimTtlMs = claimTtlMs, nowMs = now::get,
             ).use { store ->
-                // Completed subagent has stale queued controls; Watchdog discards them atomically.
-                assertEquals(ControlAdmission.Accepted, store.enqueueControl(completedChild, faultSteer("stale-1")))
-                assertEquals(ControlAdmission.Accepted, store.enqueueControl(completedChild, faultSteer("stale-2")))
-                val versionBefore = store.listControlsWithVersion(completedChild).version
+                // A deleted Agent has stale queued controls; Watchdog discards them atomically.
+                assertEquals(ControlAdmission.Accepted, store.enqueueControl(deletedAgent, faultSteer("stale-1")))
+                assertEquals(ControlAdmission.Accepted, store.enqueueControl(deletedAgent, faultSteer("stale-2")))
+                val versionBefore = store.listControlsWithVersion(deletedAgent).version
                 now.addAndGet(claimTtlMs)
 
                 val winners = coroutineScope {
@@ -258,10 +258,10 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                         }
                     }.also { start.complete(Unit) }.awaitAll().flatten()
                 }
-                val childClaim = winners.single()
-                assertEquals(completedChild, childClaim.agentId)
-                assertTrue(store.discardWatchdogWorkIfClaimed(childClaim))
-                val afterDiscard = store.listControlsWithVersion(completedChild)
+                val deletedClaim = winners.single()
+                assertEquals(deletedAgent, deletedClaim.agentId)
+                assertTrue(store.discardWatchdogWorkIfClaimed(deletedClaim))
+                val afterDiscard = store.listControlsWithVersion(deletedAgent)
                 assertEquals(emptyList(), afterDiscard.commands)
                 assertEquals(versionBefore + 1, afterDiscard.version)
 
@@ -291,7 +291,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                 assertTrue(store.wakeWatchdogWorkIfClaimed(reclaimed))
             }
         } finally {
-            cleanupAgentKeys(client, keys, listOf(completedChild, racingAgent))
+            cleanupAgentKeys(client, keys, listOf(deletedAgent, racingAgent))
         }
     }
 
@@ -393,6 +393,56 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                 // Older big RevertClock with larger headIndex must NOT overwrite newer big RevertClock.
                 store.publishHead(agent, stale)
                 assertEquals(bigB, store.subscribeHead(agent).first())
+            }
+        } finally {
+            cleanupAgentKeys(client, keys, listOf(agent))
+        }
+    }
+
+    test("crash during Stop and loss of the first Watchdog claim allow only the new claim to wake tool cleanup") {
+        val client = sharedClient()
+        val keys = faultKeys()
+        val now = AtomicLong(6_000_000L)
+        val leaseTtlMs = 5_000L
+        val claimTtlMs = 2_000L
+        val agent = AgentId(309)
+        val epoch = RevertClock(4)
+        val resume = TurnControl.Resume("recovery", epoch, interruptedAtIndex = 1)
+        val clear = TurnControl.ClearPending("clear-tools", epoch, includeAwaits = false)
+
+        try {
+            client.connectStrings().use { conn ->
+                val raw = conn.async()
+                RedisTurnStore(
+                    client, keys.prefix, keys.wakeupStreamKey,
+                    leaseTtlMs = leaseTtlMs, claimTtlMs = claimTtlMs, nowMs = now::get,
+                ).use { store ->
+                    val lease = store.startTurn(agent, TurnLeaseId("tool-owner")).leaseId
+                    val executing = TurnState.Active(lease, TurnClock(5), TurnPhase.ExecuteTool)
+                    assertTrue(store.transitionTurnState(agent, TurnState.Active(lease), executing))
+                    assertEquals(StopResult.Requested, store.signalCancel(agent, lease))
+
+                    now.addAndGet(leaseTtlMs)
+                    val stale = store.claimExpiredWatchdog().single()
+                    now.addAndGet(claimTtlMs)
+                    val current = store.claimExpiredWatchdog().single()
+                    assertEquals(executing.copy(phase = TurnPhase.Cancelling), current.expiredTurn)
+                    assertFalse(store.wakeWatchdogWorkIfClaimed(stale, clear))
+                    assertFalse(store.wakeWatchdogWorkIfClaimed(current, resume))
+                    assertFalse(store.wakeWatchdogWorkIfClaimed(current))
+                    assertTrue(store.listControlsWithVersion(agent).commands.isEmpty())
+                    assertEquals(0L, raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+
+                    assertTrue(store.wakeWatchdogWorkIfClaimed(current, clear))
+                    assertEquals(1L, raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                    val replacement = store.startTurn(agent, TurnLeaseId("cleanup-owner")).leaseId
+                    val cleanup = assertNotNull(store.claimHead(agent, replacement))
+                    assertEquals(clear, cleanup.control)
+                    assertTrue(store.dequeueHead(agent, replacement, cleanup))
+                    assertFalse(store.wakeWatchdogWorkIfClaimed(current, clear))
+                    assertNull(store.claimHead(agent, replacement), "no Resume was enqueued")
+                    assertTrue(store.finishTurnIfIdle(agent, replacement))
+                }
             }
         } finally {
             cleanupAgentKeys(client, keys, listOf(agent))
