@@ -2,10 +2,13 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdFailure
-import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -15,12 +18,10 @@ import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.server.BackendServices
-import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.time.Clock
@@ -41,7 +42,7 @@ internal suspend fun KodexAgentState.captureWorkspace(): AgentCwd = workspaceSto
  * Apply an already authorized change using the workspace captured by the caller, not a fresh
  * baseline. A null [targetEnvironment] means the expected environment. The caller supplies the
  * affected live terminal registry's retirement hook; it runs only after a successful environment
- * switch, inside the Agent's write boundary. New operations route via the updated durable workspace.
+ * switch while the target admission lock is still held. New operations route via durable storage.
  */
 internal suspend fun CloudEnvironmentRuntimeBridge.changeWorkspace(
     state: KodexAgentState,
@@ -51,8 +52,19 @@ internal suspend fun CloudEnvironmentRuntimeBridge.changeWorkspace(
     clock: Clock,
     hub: EnvironmentConnectionHub? = currentHub(),
     retireEnvironment: (EnvironmentId) -> Unit,
+): WorkspaceChange = changeWorkspace(
+    state.workspaceStorage(), expected, path, targetEnvironment, clock, hub, retireEnvironment,
+)
+
+private suspend fun CloudEnvironmentRuntimeBridge.changeWorkspace(
+    storage: PostgresAgentStorage,
+    expected: AgentCwd,
+    path: String,
+    targetEnvironment: EnvironmentId?,
+    clock: Clock,
+    hub: EnvironmentConnectionHub?,
+    retireEnvironment: (EnvironmentId) -> Unit,
 ): WorkspaceChange {
-    val storage = state.workspaceStorage()
     val previousEnvironment = try {
         EnvironmentId(expected.environmentId)
     } catch (_: IllegalArgumentException) {
@@ -87,33 +99,72 @@ internal suspend fun CloudEnvironmentRuntimeBridge.changeWorkspace(
         }
     }
 
+    val updated = AgentCwd(target.value, canonicalCwd)
     return hub.admissionLockFor(target).withLock {
-        state.modify {
-            currentCoroutineContext().ensureActive()
+        fun checkAdmission() {
             val targetDescriptor = hub.listEnvironments().firstOrNull { it.environmentId == target }
-            if (targetDescriptor?.status == EnvironmentStatus.Revoked) {
-                throw WorkspaceChangeRejected(SetCwdFailure.Revoked)
-            }
+            if (targetDescriptor?.status == EnvironmentStatus.Revoked) throw WorkspaceChangeRejected(SetCwdFailure.Revoked)
             if (currentHub() !== hub || generation == null || hub.activeGeneration(target) != generation) {
                 throw WorkspaceChangeRejected(SetCwdFailure.ConnectionChanged)
             }
-            if (storage.getWorkspace() != expected) throw WorkspaceChangeRejected(SetCwdFailure.WorkspaceChanged)
-            // A workspace-only operation cannot move an ACP profile to another host.
-            // Use A38 to switch both the workspace and the execution provider atomically.
-            if (crossEnvironment && storage.getSettingsAt(storage.latestIndex()).runner.providerConfig is AgentProviderConfig.Acp) {
+        }
+        currentCoroutineContext().ensureActive()
+        checkAdmission()
+        if (crossEnvironment) {
+            storage.switchWorkspaceEnvironment(expected, updated, clock, ::checkAdmission) {
+                retireEnvironment(previousEnvironment)
+            }
+        } else withContext(NonCancellable) {
+            val committed = try {
+                storage.compareAndSetWorkspace(expected, updated, clock.now())
+            } catch (_: IllegalArgumentException) {
                 throw WorkspaceChangeRejected(SetCwdFailure.Rejected)
             }
+            if (!committed) throw WorkspaceChangeRejected(SetCwdFailure.WorkspaceChanged)
+        }
+        WorkspaceChange(previous = expected, updated = updated)
+    }
+}
+
+private suspend fun PostgresAgentStorage.switchWorkspaceEnvironment(
+    expected: AgentCwd,
+    updated: AgentCwd,
+    clock: Clock,
+    checkAdmission: () -> Unit,
+    retireEnvironment: () -> Unit,
+) {
+    while (true) {
+        val frontier = currentMainTrackFrontier()
+        try {
+            val settings = getLastCommitsIn(
+                0..frontier.mainTrackIndex, AgentCommitType.SettingsTypes, limit = 1,
+                expectedRevertClock = frontier.revertClock,
+            ).lastOrNull()?.commit as? KodexAgentSettings
+                ?: throw WorkspaceChangeRejected(SetCwdFailure.WorkspaceChanged)
+            if (settings.cwd != expected) throw WorkspaceChangeRejected(SetCwdFailure.WorkspaceChanged)
+            // A workspace-only change cannot move an ACP profile to another host. Fence this check
+            // and the cwd write together so a concurrent SwitchLlm cannot change the binding between them.
+            if (settings.runner.providerConfig is AgentProviderConfig.Acp) {
+                throw WorkspaceChangeRejected(SetCwdFailure.Rejected)
+            }
+            currentCoroutineContext().ensureActive()
+            checkAdmission()
             withContext(NonCancellable) {
-                val updated = AgentCwd(target.value, canonicalCwd)
-                val committed = try {
-                    storage.compareAndSetWorkspace(expected, updated, clock.now())
+                try {
+                    commitIfAt(
+                        frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
+                        listOf(settings.copy(cwd = updated)), clock.now(),
+                    )
                 } catch (_: IllegalArgumentException) {
                     throw WorkspaceChangeRejected(SetCwdFailure.Rejected)
                 }
-                if (!committed) throw WorkspaceChangeRejected(SetCwdFailure.WorkspaceChanged)
-                if (crossEnvironment) retireEnvironment(previousEnvironment)
-                WorkspaceChange(previous = expected, updated = updated)
+                retireEnvironment()
             }
+            return
+        } catch (_: RevertClockMismatchException) {
+            // Reread the binding, but keep the caller's baseline.
+        } catch (_: MainTrackFrontierMismatchException) {
+            // Unrelated commits may advance the frontier without changing cwd.
         }
     }
 }
@@ -147,9 +198,7 @@ internal class CloudAgentWorkspaceService(
         expect: AgentCwd,
         update: AgentCwd,
     ): AgentWorkspaceUpdateResult {
-        val open = services.sessionRepository.openSessions.value[agentId]?.takeIf { it.runtime.isActive }
-        services.sessionRepository.getAgentRecord(agentId) ?: throw AgentNotFound()
-        if (open == null) throw AgentNotActive()
+        val storage = services.sessionRepository.getAgentStorage(agentId) ?: throw AgentNotFound()
         val targetEnv = try {
             EnvironmentId(update.environmentId)
         } catch (_: IllegalArgumentException) {
@@ -157,22 +206,22 @@ internal class CloudAgentWorkspaceService(
         }
         val bridge = environmentBridge
             ?: return AgentWorkspaceUpdateResult.Rejected(AgentWorkspaceRejection.Unsupported)
-        val current = try {
-            open.runtime.captureWorkspace()
-        } catch (rejected: WorkspaceChangeRejected) {
-            return AgentWorkspaceUpdateResult.Rejected(rejected.reason.toAgentWorkspaceRejection())
+        if (storage !is PostgresAgentStorage) {
+            return AgentWorkspaceUpdateResult.Rejected(AgentWorkspaceRejection.Unsupported)
         }
-        if (current != expect) {
+        if (storage.getWorkspace() != expect) {
             return AgentWorkspaceUpdateResult.Rejected(AgentWorkspaceRejection.BaselineMismatch)
         }
+        val hub = bridge.currentHub()
         return try {
             val change = bridge.changeWorkspace(
-                state = open.runtime,
+                storage = storage,
                 expected = expect,
                 path = update.path,
                 targetEnvironment = targetEnv,
                 clock = clock,
-                retireEnvironment = { prev -> (open.runtime.unifiedExecToolClient as? RemoteUnifiedExecClient)?.retireEnvironment(prev) },
+                hub = hub,
+                retireEnvironment = { previous -> hub?.retireAgentEnvironment(agentId, previous) },
             )
             AgentWorkspaceUpdateResult.Updated(change.updated)
         } catch (rejected: WorkspaceChangeRejected) {

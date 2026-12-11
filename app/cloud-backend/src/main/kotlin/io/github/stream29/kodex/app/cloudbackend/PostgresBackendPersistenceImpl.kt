@@ -3,29 +3,31 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpClientConfigStore
+import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
 import io.github.stream29.kodex.acp.backend.PostgresAcpClientConfigStore
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
+import io.github.stream29.kodex.agenteventbus.postgresAskUserAnswerTransaction
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserver
 import io.github.stream29.kodex.agentruntime.contract.AwaitLifecycleObserverContext
+import io.github.stream29.kodex.agentruntime.contract.EventRouter as RuntimeEventRouter
+import io.github.stream29.kodex.agentruntime.impl.TurnStreamPublisher
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
-import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
-import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.contract.getAgentAncestry
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import io.github.stream29.kodex.agentsession.postgres.SessionGroupNonces
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.contract.StorageFrontier
-import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventRouter
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
@@ -41,6 +43,7 @@ import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
 import io.github.stream29.kodex.rpc.server.BackendPersistence
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupPage
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupSummary
+import io.github.stream29.kodex.rpc.server.AgentInvocationVerifier
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
@@ -77,6 +80,9 @@ public suspend fun createPostgresBackendPersistence(
     acpConfigStore: AcpClientConfigStore = PostgresAcpClientConfigStore(database.jdbcDataSource),
     injectKodexSystemPromptForAcp: Boolean = true,
     emitCompletionInTransaction: (org.jetbrains.exposed.v1.jdbc.JdbcTransaction.(String, kotlinx.serialization.json.JsonElement) -> Unit)? = null,
+    router: EventRouter = EventRouter(database),
+    runtimeEventRouter: RuntimeEventRouter? = null,
+    streamPublisher: TurnStreamPublisher? = null,
 ): BackendPersistence {
     val activeBridge = environmentBridge ?: CloudEnvironmentRuntimeBridge(
         dispatcher = dispatcher,
@@ -89,22 +95,27 @@ public suspend fun createPostgresBackendPersistence(
     val lifecycle = PostgresAwaitLifecycleObserver(
         terminals = activeBridge::currentTerminalStore,
         repository = { sessions },
-        frontier = { agentId -> readCloudAgentFrontier(database, dispatcher, agentId) },
+        database = database,
     )
     val persistenceScope = CoroutineScope(
         owner.coroutineContext.minusKey(Job) + SupervisorJob() +
             AwaitLifecycleObserverContext(lifecycle) + (CloudTelemetry.active()?.turnObserver ?: kotlin.coroutines.EmptyCoroutineContext),
     )
-    val acpEnvironments = HubAcpEnvironmentBridgeProvider(activeBridge) { id ->
-        sessions.openSessions.value[id]?.runtime?.invocationId
-    }
+    val acpEnvironments = HubAcpEnvironmentBridgeProvider(activeBridge)
     val acpClientConfigService = AcpClientConfigService(persistenceScope, acpConfigStore, acpEnvironments)
+    val storageForAgent: suspend (AgentId) -> PostgresAgentStorage =
+        { agentId -> PostgresAgentStorage.open(database, agentId, dispatcher) }
+    val acpBridges = DefaultAcpBridgeRegistry(
+        persistenceScope, acpClientConfigService, acpEnvironments, storageForAgent,
+        injectKodexSystemPrompt = injectKodexSystemPromptForAcp,
+        loadAgentPath = { agentId ->
+            val agent = checkNotNull(sessions.getAgentRecord(agentId)) { "Missing ACP agent $agentId." }
+            sessions.getAgentAncestry(agent).map { it.value }
+        },
+    )
     val effectiveDependencies = activeBridge.wrapDependencies(
-        dependencies, acpClientConfigService, acpEnvironments, injectKodexSystemPromptForAcp,
-    ) { agentId ->
-        val agent = checkNotNull(sessions.getAgentRecord(agentId)) { "Missing ACP agent $agentId." }
-        sessions.getAgentAncestry(agent).map { it.value }
-    }
+        dependencies, acpBridges, storageForAgent,
+    )
     lateinit var schedules: PostgresScheduleRepository
     sessions = try {
         persistenceScope.PostgresKodexSessionRepository(
@@ -112,7 +123,13 @@ public suspend fun createPostgresBackendPersistence(
             dependencies = effectiveDependencies,
             dispatcher = dispatcher,
             catalogNotifier = SessionGroupNonces(activeBridge.terminalRedis),
-            emitCompletionInTransaction = emitCompletionInTransaction,
+            postgresEventRouter = router,
+            eventRouter = runtimeEventRouter,
+            acpBridgeRegistry = acpBridges,
+            streamPublisher = streamPublisher,
+            emitCompletionInTransaction = emitCompletionInTransaction ?: { key, payload ->
+                router.emitInTransaction(this, key, payload)
+            },
             onDeleteInTransaction = { _, _ ->
                 { schedules.refreshNextTriggerAt() }
             },
@@ -148,13 +165,15 @@ public suspend fun createPostgresBackendPersistence(
         dispatcher = dispatcher,
         environmentBridge = activeBridge,
         acpClientConfigService = acpClientConfigService,
+        acpBridgeRegistry = acpBridges,
+        router = router,
     )
 }
 
 private class PostgresAwaitLifecycleObserver(
     private val terminals: () -> EnvironmentTerminalStore?,
     private val repository: () -> PostgresKodexSessionRepository,
-    private val frontier: suspend (AgentId) -> StorageFrontier?,
+    private val database: PostgresDatabase,
 ) : AwaitLifecycleObserver {
     override suspend fun terminal(id: EnvironmentTerminalRef): AwaitLifecycleObserver.Terminal? =
         terminals()?.get(id)?.awaitState()
@@ -163,8 +182,16 @@ private class PostgresAwaitLifecycleObserver(
         terminals()?.observe(id)?.map { it?.awaitState() } ?: flowOf(null)
 
     override suspend fun agent(id: AgentId): AwaitLifecycleObserver.Agent? {
-        val nonce = frontier(id)?.epoch ?: return null
-        return AwaitLifecycleObserver.Agent(repository().turnStore.getTurnState(id) is TurnState.Active, nonce)
+        val storage = try {
+            PostgresAgentStorage.open(database, id)
+        } catch (_: NoSuchElementException) {
+            return null
+        }
+        val frontier = storage.currentMainTrackFrontier()
+        val turn = repository().turnStore.getTurnState(id) as? TurnState.Active
+        return AwaitLifecycleObserver.Agent(
+            turn != null, frontier.revertClock, TurnClock(maxOf(frontier.turnClock.value, turn?.turnClock?.value ?: 0L)),
+        )
     }
 
     override fun observeAgent(id: AgentId): Flow<AwaitLifecycleObserver.Agent?> =
@@ -197,6 +224,8 @@ internal class PostgresBackendPersistence(
     private val dispatcher: CoroutineDispatcher,
     private val environmentBridge: CloudEnvironmentRuntimeBridge,
     override val acpClientConfigService: AcpClientConfigService,
+    override val acpBridgeRegistry: DefaultAcpBridgeRegistry,
+    router: EventRouter,
 ) : BackendPersistence {
     private val runnerMutex = Mutex()
     private val drainMutex = Mutex()
@@ -205,27 +234,22 @@ internal class PostgresBackendPersistence(
     @Volatile
     private var stopping: Boolean = false
     private var scheduleRunnerJob: Job? = null
-    private var awaitDeadlineRunnerJob: Job? = null
 
     override val sessionRepository: KodexSessionRepository = sessions
     override val scheduleRepository: ScheduleRepository = schedules
     override val runnerFailure: CompletableDeferred<Throwable> = CompletableDeferred()
+    override val answerTransaction = postgresAskUserAnswerTransaction(router::emitInTransaction, dependencies.clock)
+    override val invocationVerifier = AgentInvocationVerifier { agentId, invocationId ->
+        val hub = environmentBridge.currentHub() ?: return@AgentInvocationVerifier false
+        val liveness = AgentCliHostLiveness(
+            database, hub, sessions.turnStore, acpBridgeRegistry, environmentBridge.currentTerminalStore(),
+        )
+        hub.agentCliRegistry.hasLiveInvocation(agentId, invocationId, liveness::isLiveHost)
+    }
     override val agentSql: BackendAgentSqlService = PostgresBackendAgentSqlService(
         database = database,
         dispatcher = dispatcher,
     )
-    override suspend fun onAgentEnvironmentChanged(
-        agentId: AgentId,
-        previousEnvironmentId: String,
-        nextEnvironmentId: String,
-    ) {
-        val open = sessions.openSessions.value[agentId] ?: return
-        runCatching {
-            (open.runtime.unifiedExecToolClient as? RemoteUnifiedExecClient)
-                ?.retireEnvironment(EnvironmentId(previousEnvironmentId))
-        }
-    }
-
     private val catalog = PostgresUnifiedSessionCatalog(database, dispatcher, sessions, environmentBridge)
 
     override val unifiedSessionCatalogNonce: Flow<Long> = flow {
@@ -253,26 +277,6 @@ internal class PostgresBackendPersistence(
     override fun ensureAdmission() {
         ensureOpen()
         checkAdmission()
-    }
-
-    override suspend fun createChild(
-        parentAgentId: AgentId,
-        cwd: AgentCwd,
-        providerConfig: AgentProviderConfig,
-        expectedOwner: KodexAgentSession?,
-    ): StoredAgent {
-        ensureAdmission()
-        return sessions.createChild(parentAgentId, cwd, providerConfig, expectedOwner)
-    }
-
-    override suspend fun discardUninitializedChild(agentId: AgentId): Boolean {
-        ensureAdmission()
-        return sessions.discardUninitializedChild(agentId)
-    }
-
-    override suspend fun markChildCompleted(agentId: AgentId): AgentId? {
-        ensureAdmission()
-        return sessions.markChildCompleted(agentId)
     }
 
     override val sessionGroupsNonce: Flow<Long> get() = sessions.sessionGroupsNonce
@@ -335,16 +339,6 @@ internal class PostgresBackendPersistence(
         return environmentBridge.renameEnvironment(environmentId, displayName)
     }
 
-    override suspend fun readAgentFrontier(agentId: AgentId): StorageFrontier? {
-        ensureAdmission()
-        return readCloudAgentFrontier(database, dispatcher, agentId)
-    }
-
-    override suspend fun readAgentControlStorage(agentId: AgentId): KodexAgentStorage? {
-        ensureAdmission()
-        return sessions.openAgentStorage(agentId, ::ensureAdmission)
-    }
-
     override suspend fun validateEnvironmentDirectory(
         environmentId: String,
         query: DirectoryQuery,
@@ -365,24 +359,10 @@ internal class PostgresBackendPersistence(
         scheduleRunnerJob = launchCloudScheduleRunner(
             scope = persistenceScope,
             schedules = schedules,
-            sessions = sessions,
             clock = dependencies.clock,
             isStopping = { stopping },
             ensureOpen = ::ensureOpen,
             admissionOpen = ::admissionOpen,
-            fatal = runnerFailure,
-        )
-    }
-
-    override fun startAwaitDeadlineRunner(eventBus: AgentEventBus) {
-        environmentBridge.agentEventBus = eventBus
-        awaitDeadlineRunnerJob = launchCloudAwaitDeadlineRunner(
-            scope = persistenceScope,
-            sessions = sessions,
-            eventBus = eventBus,
-            clock = dependencies.clock,
-            isStopping = { stopping },
-            ensureAdmission = ::ensureAdmission,
             fatal = runnerFailure,
         )
     }
@@ -397,25 +377,20 @@ internal class PostgresBackendPersistence(
     }
 
     override suspend fun shutdownSessions(): Unit = withContext(NonCancellable) {
-        val (schedJob, awaitJob) = runnerMutex.withLock {
+        val schedJob = runnerMutex.withLock {
             stopping = true
-            scheduleRunnerJob?.cancel()
-            awaitDeadlineRunnerJob?.cancel()
-            scheduleRunnerJob to awaitDeadlineRunnerJob
+            scheduleRunnerJob?.also { it.cancel() }
         }
         schedJob?.join()
-        awaitJob?.join()
         sessions.closeAllSessions()
     }
 
     override suspend fun closeAndDrain(): Unit = withContext(NonCancellable) {
         drainMutex.withLock {
             val result = drainResult ?: runCatching {
-                val (schedJob, awaitJob) = runnerMutex.withLock {
+                val schedJob = runnerMutex.withLock {
                     stopping = true
-                    scheduleRunnerJob?.cancel()
-                    awaitDeadlineRunnerJob?.cancel()
-                    scheduleRunnerJob to awaitDeadlineRunnerJob
+                    scheduleRunnerJob?.also { it.cancel() }
                 }
                 var firstError: Throwable? = null
                 suspend fun runStep(step: suspend () -> Unit) {
@@ -426,10 +401,8 @@ internal class PostgresBackendPersistence(
                     }
                 }
                 runStep { schedJob?.join() }
-                runStep { awaitJob?.join() }
                 runStep { sessions.closeAndJoin() }
                 runStep { persistenceScope.cancelAndJoin() }
-                environmentBridge.agentEventBus = null
                 firstError?.let { throw it }
                 Unit
             }.also { drainResult = it }

@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantM
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
@@ -59,6 +60,14 @@ internal sealed interface CloudNotificationHookEvent {
         override val revertClock: RevertClock,
         val error: TurnError,
     ) : CloudNotificationHookEvent
+}
+
+internal suspend fun Notification.toCloudAskHookEvent(agents: AgentReadService): CloudNotificationHookEvent? {
+    if (this !is Notification.AskUserCreated) return null
+    val storage = agents.getAgentStorage(agentId) ?: return null
+    val head = storage.currentHead()
+    if (head.headIndex < 0 || storage.getAskUsersAt(head.headIndex).none { it == entry }) return null
+    return CloudNotificationHookEvent.AskUserCreated(agentId, head.revertClock, entry.askId)
 }
 
 private val CloudNotificationHookEvent.hookType: NotificationHookType

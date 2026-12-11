@@ -15,7 +15,6 @@ import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventRouter
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventSelectResult
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
-import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
 import io.github.stream29.kodex.rpc.models.AwaitAgentPhase
 import io.github.stream29.kodex.rpc.models.AwaitTriggeredEvent
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
@@ -26,11 +25,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.merge
-import kotlinx.coroutines.isActive
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -52,14 +48,7 @@ internal fun KodexSessionRepository.observeAwaitAgentChanges(agentId: AgentId): 
         (it as? TurnState.Active)?.let { turn -> turn.leaseId to turn.turnClock }
     }.distinctUntilChanged().map { Unit },
     turnStore.subscribeHead(agentId).map { it.revertClock }.distinctUntilChanged().map { Unit },
-    awaitResident(agentId).flatMapLatest { session ->
-        session?.storage?.cacheNonce?.map { Unit } ?: flowOf(Unit)
-    },
 )
-
-private fun KodexSessionRepository.awaitResident(agentId: AgentId) = openSessions
-    .map { it[agentId]?.takeIf { session -> session.isActive } }
-    .distinctUntilChanged()
 
 @OptIn(ExperimentalCoroutinesApi::class)
 internal class CloudAwaitEventSources(
@@ -68,13 +57,6 @@ internal class CloudAwaitEventSources(
     private val database: PostgresDatabase,
     val router: EventRouter = EventRouter(database),
 ) {
-    constructor(
-        terminals: EnvironmentTerminalStore?,
-        repository: KodexSessionRepository,
-        @Suppress("UNUSED_PARAMETER") runtime: AgentRuntimeRpc,
-        database: PostgresDatabase,
-    ) : this(terminals, repository, database)
-
     /** Producer hooks borrow the router; the server owns scheduling and shutdown. */
     suspend fun emitTerminalEvent(key: String, payload: JsonElement) {
         router.emit(key, payload)
@@ -184,12 +166,7 @@ internal class CloudAwaitEventSources(
         is CliAwaitEventInput.AgentStopped -> repository.observeAwaitAgentChanges(AgentId(input.agentId))
         is CliAwaitEventInput.AskUserAnswered -> {
             val agentId = AgentId(input.agentId)
-            merge(
-                repository.turnStore.subscribeHead(agentId).map { Unit },
-                repository.awaitResident(agentId).flatMapLatest { session ->
-                    session?.storage?.latestIndexFlow?.map { Unit } ?: flowOf(Unit)
-                },
-            )
+            repository.turnStore.subscribeHead(agentId).map { _ -> }
         }
         else -> kotlinx.coroutines.flow.emptyFlow()
     }
@@ -213,12 +190,11 @@ internal class CloudAwaitEventSources(
     }
 
     private suspend fun storage(agentId: AgentId): KodexAgentStorage =
-        repository.openSessions.value[agentId]?.takeIf { it.isActive }?.storage
-            ?: try {
-                PostgresAgentStorage.open(database, agentId)
-            } catch (_: NoSuchElementException) {
-                rejectBusiness(AGENT_NOT_FOUND)
-            }
+        try {
+            PostgresAgentStorage.open(database, agentId)
+        } catch (_: NoSuchElementException) {
+            rejectBusiness(AGENT_NOT_FOUND)
+        }
 
     private data class StopSnapshot(val turnClock: Long, val event: AwaitTriggeredEvent.AgentStopped? = null)
 

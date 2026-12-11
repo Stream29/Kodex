@@ -3,9 +3,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepository
-import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineName
@@ -25,11 +23,9 @@ import kotlin.time.Duration.Companion.milliseconds
 private val runnerLogger = KotlinLogging.logger {}
 
 @OptIn(ExperimentalCoroutinesApi::class)
-@Suppress("UNUSED_PARAMETER") // The existing persistence composition still passes sessions.
 internal fun launchCloudScheduleRunner(
     scope: CoroutineScope,
     schedules: PostgresScheduleRepository,
-    sessions: PostgresKodexSessionRepository,
     clock: Clock,
     isStopping: () -> Boolean,
     ensureOpen: () -> Unit,
@@ -61,18 +57,6 @@ internal fun launchCloudScheduleRunner(
         }
     }
 }
-
-/** Compatibility with the existing persistence start hook; T11a owns await timeout execution. */
-@Suppress("UNUSED_PARAMETER")
-internal fun launchCloudAwaitDeadlineRunner(
-    scope: CoroutineScope,
-    sessions: PostgresKodexSessionRepository,
-    eventBus: AgentEventBus,
-    clock: Clock,
-    isStopping: () -> Boolean,
-    ensureAdmission: () -> Unit,
-    fatal: CompletableDeferred<Throwable>,
-): Job = Job().apply { complete() }
 
 private fun CoroutineScope.launchRunner(
     name: String,

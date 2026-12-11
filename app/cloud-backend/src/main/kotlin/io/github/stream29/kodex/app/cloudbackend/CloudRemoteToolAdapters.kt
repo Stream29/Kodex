@@ -6,9 +6,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.acp.backend.AcpClientConfigService
-import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
 import io.github.stream29.kodex.acp.backend.AcpLlmProvider
+import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextDocument
 import io.github.stream29.kodex.agentcontext.contract.RemoteContextScan
@@ -16,7 +15,9 @@ import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
@@ -24,6 +25,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaR
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
+import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.env.protocol.DisconnectReason
@@ -48,7 +50,6 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.contract.typedTool
-import io.github.stream29.kodex.tool.plan.updatePlanTool
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
@@ -67,7 +68,6 @@ import io.github.stream29.kodex.utils.applypatch.Patch
 import io.github.stream29.kodex.utils.applypatch.PatchAffectedPaths
 import io.github.stream29.kodex.utils.applypatch.PatchApplyResult
 import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
-import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.images.PromptImageMode
 import io.github.stream29.kodex.utils.images.PromptImages
 import io.github.stream29.kodex.utils.images.codec.HostPromptImageTransformer
@@ -81,7 +81,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.cancel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -131,9 +130,6 @@ public class CloudEnvironmentRuntimeBridge(
     initialHub: EnvironmentConnectionHub? = null,
     sharedRedis: SharedRedisClient? = null,
 ) {
-    @Volatile
-    internal var agentEventBus: io.github.stream29.kodex.agenteventbus.AgentEventBus? = null
-
     @Volatile
     internal var isSessionManuallyRenamed: suspend (AgentId) -> Boolean = { false }
 
@@ -237,10 +233,8 @@ public class CloudEnvironmentRuntimeBridge(
 
     internal fun wrapDependencies(
         base: KodexAgentDependencies,
-        configService: AcpClientConfigService,
-        envProvider: AcpEnvironmentBridgeProvider,
-        injectKodexSystemPrompt: Boolean,
-        loadAgentPath: suspend (AgentId) -> List<Int>,
+        acpBridgeRegistry: DefaultAcpBridgeRegistry,
+        storageForAgent: suspend (AgentId) -> MutableKodexAgentStorage,
     ): KodexAgentDependencies = KodexAgentDependencies(
         client = base.client,
         modelCatalog = base.modelCatalog,
@@ -248,30 +242,31 @@ public class CloudEnvironmentRuntimeBridge(
         shellSettings = base.shellSettings,
         clock = base.clock,
         turnStore = base.turnStore,
-        additionalToolSpecs = if (base.toolSetFactory == null) base.additionalToolSpecs + SetCwdSpec else base.additionalToolSpecs,
+        additionalToolSpecs = base.additionalToolSpecs,
         toolSetFactory = { state, dependencies, invocationId ->
             base.toolSetFactory?.invoke(state, dependencies, invocationId)
                 ?: createRemoteToolSet(state, invocationId, dependencies.clock)
         },
-        acpProviderFactory = { state, agentId, cwd, config, dependencies ->
-            base.acpProviderFactory?.create(state, agentId, cwd, config, dependencies)
+        acpProviderFactory = { agentId, cwd, config, dependencies ->
+            base.acpProviderFactory?.create(agentId, cwd, config, dependencies)
                 ?: AcpLlmProvider(
-                    scope = state,
                     agentId = agentId,
-                    configService = configService,
-                    envProvider = envProvider,
-                    injectKodexSystemPrompt = injectKodexSystemPrompt,
+                    registry = acpBridgeRegistry,
                     onAutoTitleUpdate = updateTitle@{ title ->
-                        val id = agentId ?: return@updateTitle
-                        if (isSessionManuallyRenamed(id)) return@updateTitle
-                        val latest = state.storage.latestIndex()
-                        if (latest < 0) return@updateTitle
-                        val current = state.storage.getSettingsAt(latest)
-                        if (current.name != title) {
-                            state.compareAndSetSettings(current, current.copy(name = title))
-                        }
+                        if (isSessionManuallyRenamed(agentId)) return@updateTitle
+                        val storage = storageForAgent(agentId)
+                        val frontier = storage.currentMainTrackFrontier()
+                        if (frontier.mainTrackIndex < 0) return@updateTitle
+                        val current = storage.getLastCommitsIn(
+                            0..frontier.mainTrackIndex, AgentCommitType.SettingsTypes, limit = 1,
+                            expectedRevertClock = frontier.revertClock,
+                        ).lastOrNull()?.commit as? KodexAgentSettings ?: return@updateTitle
+                        if (current.name == title || isSessionManuallyRenamed(agentId)) return@updateTitle
+                        storage.commitIfAt(
+                            frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
+                            listOf(current.copy(name = title)), dependencies.clock.now(),
+                        )
                     },
-                    loadAgentPath = { if (agentId == null) emptyList() else loadAgentPath(agentId) },
                 )
         },
         remoteContextProvider = { agentId, cwd, sources ->
@@ -290,7 +285,7 @@ public class CloudEnvironmentRuntimeBridge(
         invocationId: String,
         clock: Clock,
     ): Pair<List<Tool>, UnifiedExecClient> {
-        val agentId = checkNotNull(state.agentId) { "Remote execution requires a stored agent." }
+        val agentId = checkNotNull(state.storage.agentId) { "Remote execution requires a stored agent." }
         val workspaceStorage = state.storage as? PostgresAgentStorage
         val targetProvider: suspend () -> RemoteWorkspaceTarget = {
             val workspace = workspaceStorage?.getWorkspace()
@@ -307,7 +302,6 @@ public class CloudEnvironmentRuntimeBridge(
             RemoteWorkspaceTarget(environmentId, workspace.path, gateway)
         }
         val execClient = RemoteUnifiedExecClient(
-            parentScope = state,
             targetProvider = targetProvider,
             terminalStoreProvider = ::currentTerminalStore,
         )
@@ -315,7 +309,6 @@ public class CloudEnvironmentRuntimeBridge(
             RemoteApplyPatchTool(targetProvider),
             createRemoteReadMediaTool(targetProvider),
             createSetCwdTool(state, clock, execClient),
-            state.updatePlanTool(),
             UnifiedExecTools.createTool(execClient),
         )
         return tools to execClient
@@ -463,12 +456,18 @@ internal data class RemoteWorkspaceTarget(
     val gateway: RemoteEnvironmentExecutionGateway?,
 )
 
+/** Retires only this Agent's tools on the previous environment's current connection. */
+internal fun EnvironmentConnectionHub.retireAgentEnvironment(agentId: AgentId, environmentId: EnvironmentId) {
+    val terminals = synchronized(stateLock) {
+        liveSessions[environmentId]?.terminals?.values?.filterIsInstance<RemoteUnifiedExecProcessSession>().orEmpty()
+    }
+    terminals.filter { it.agentId == agentId }.forEach { it.retireIfBoundTo(environmentId) }
+}
+
 internal class RemoteUnifiedExecClient(
-    parentScope: CoroutineScope,
     private val targetProvider: suspend () -> RemoteWorkspaceTarget,
     private val terminalStoreProvider: () -> EnvironmentTerminalStore? = { null },
 ) : UnifiedExecClient {
-    private val clientScope: CoroutineScope = parentScope.supervisorChildScope()
     private val inFlightStarts: AtomicInt = AtomicInt(0)
     private val mutableSessions: MutableStateFlow<Map<EnvironmentTerminalRef, RemoteUnifiedExecProcessSession>> =
         MutableStateFlow(emptyMap())
@@ -548,7 +547,7 @@ internal class RemoteUnifiedExecClient(
                             ),
                         )
                         val remoteSession = RemoteUnifiedExecProcessSession(
-                            ownerScope = clientScope,
+                            ownerScope = live.wsSession,
                             environmentId = environmentId,
                             hub = gateway.hub,
                             ownerSession = live,
@@ -631,7 +630,6 @@ internal class RemoteUnifiedExecClient(
                 }
             }
         }
-        clientScope.cancel()
     }
 }
 
@@ -649,6 +647,7 @@ internal class RemoteUnifiedExecProcessSession(
     override val terminalId: EnvironmentTerminalRef,
     private val onEvict: (RemoteUnifiedExecProcessSession) -> Unit,
 ) : UnifiedExecProcessSession, RemoteTerminalHandle {
+    val agentId: AgentId? get() = gateway.agentId
     private val terminalStateLock = Any()
     private val mutableExitCode: MutableStateFlow<Int?> = MutableStateFlow(null)
     override val exitCode: StateFlow<Int?> = mutableExitCode.asStateFlow()
@@ -673,7 +672,7 @@ internal class RemoteUnifiedExecProcessSession(
         markUnavailable("Remote environment '${environmentId.value}' disconnected ($reason); terminal ${terminalId.value} is unavailable.")
     }
 
-    private fun markUnavailable(reasonText: String) {
+    private fun markUnavailable(reasonText: String): Boolean {
         val changed = synchronized(terminalStateLock) {
             mutableExitCode.value == null && mutableUnavailable.compareAndSet(null, reasonText)
         }
@@ -681,13 +680,22 @@ internal class RemoteUnifiedExecProcessSession(
             unregisterFromOwnerSession()
             scheduleRetentionEviction()
         }
+        return changed
     }
 
     fun retireIfBoundTo(previousEnvironment: EnvironmentId) {
-        if (environmentId != previousEnvironment || unavailableReason != null) return
-        val closeRemote = isAlive
-        markUnavailable("Agent changed environments; terminal ${terminalId.value} on '${environmentId.value}' is unavailable.")
-        if (closeRemote) ownerScope.launch { requestRemoteClose() }
+        if (environmentId != previousEnvironment) return
+        if (markUnavailable("Agent changed environments; terminal ${terminalId.value} on '${environmentId.value}' is unavailable.")) {
+            ownerScope.launch {
+                try {
+                    requestRemoteClose()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    remoteToolLogger.warn(failure) { "Could not close retired terminal ${terminalId.value}." }
+                }
+            }
+        }
     }
 
     private fun unregisterFromOwnerSession() {
@@ -702,7 +710,8 @@ internal class RemoteUnifiedExecProcessSession(
         if (retentionJob != null) return
         retentionJob = ownerScope.launch {
             delay(UnifiedExecCompletedSessionRetentionMillis.milliseconds)
-            onEvict(this@RemoteUnifiedExecProcessSession)
+        }.also { job ->
+            job.invokeOnCompletion { onEvict(this) }
         }
     }
 

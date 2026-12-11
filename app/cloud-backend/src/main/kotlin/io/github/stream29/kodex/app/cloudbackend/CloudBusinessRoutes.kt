@@ -17,18 +17,20 @@ import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.backend.http.BusinessMaxUrlBytes
 import io.github.stream29.kodex.backend.http.BusinessSseWriteTimeout
 import io.github.stream29.kodex.backend.http.BusinessUtf8
-import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
 import io.github.stream29.kodex.rpc.contract.http.BusinessFrontendErrorMaxTextBytes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
-import io.github.stream29.kodex.rpc.contract.http.BusinessHttpResponse
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.BusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.BusinessUrl
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
+import io.github.stream29.kodex.rpc.contract.http.TurnControlRoute
 import io.github.stream29.kodex.rpc.contract.http.decode
 import io.github.stream29.kodex.rpc.contract.http.encodeValue
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.server.CloudAccessOperations
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -46,7 +48,6 @@ import io.ktor.server.request.httpMethod
 import io.ktor.server.response.respondBytes
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.RoutingCall
-import io.ktor.server.routing.method
 import io.ktor.server.routing.route
 import io.ktor.util.toMap
 import io.ktor.util.cio.ChannelWriteException
@@ -56,6 +57,7 @@ import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.KSerializer
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
@@ -71,8 +73,6 @@ internal class BusinessRejected(
 
 internal fun rejectBusiness(code: BusinessErrorCode): Nothing = throw BusinessRejected(code, BusinessEffect.NotApplied)
 
-internal data class BusinessLegacyServices(val global: GlobalRpc, val agent: AgentRuntimeRpc)
-
 internal fun interface BusinessAuthenticator {
     suspend fun authenticate(call: RoutingCall): CloudBusinessIdentity
 }
@@ -84,9 +84,9 @@ internal fun interface BusinessCommandAdmission {
 internal class CloudBusinessCall(
     private val observation: BusinessObservation,
     val identity: CloudBusinessIdentity,
-    legacyServices: () -> BusinessLegacyServices,
+    accessOperations: () -> CloudAccessOperations,
 ) {
-    val legacy by lazy(LazyThreadSafetyMode.SYNCHRONIZED, legacyServices)
+    val access by lazy(LazyThreadSafetyMode.SYNCHRONIZED, accessOperations)
 
     /** A directory adapter may time the real daemon operation (not the HTTP caller's path). */
     suspend fun <T> daemon(block: suspend () -> T): T = observation.measure(BusinessStage.Daemon, block)
@@ -100,13 +100,13 @@ internal fun Route.installCloudBusinessRoutes(
     authentication: BusinessAuthenticator,
     subscriptions: CloudBusinessSubscriptions,
     commandAdmission: BusinessCommandAdmission,
-    legacy: (RoutingCall, CloudBusinessIdentity) -> BusinessLegacyServices,
+    access: (RoutingCall) -> CloudAccessOperations,
     timing: BusinessIoTiming = BusinessIoTiming(),
     observe: (BusinessObservationEvent) -> Unit = ::logBusinessObservation,
     register: CloudBusinessRoutes.() -> Unit,
 ) {
     route(BusinessHttpPrefix) {
-        CloudBusinessRoutes(this, authentication, subscriptions, commandAdmission, legacy, timing, observe).register()
+        CloudBusinessRoutes(this, authentication, subscriptions, commandAdmission, access, timing, observe).register()
     }
 }
 
@@ -120,11 +120,11 @@ internal class CloudBusinessRoutes(
     private val authentication: BusinessAuthenticator,
     private val subscriptions: CloudBusinessSubscriptions,
     private val commandAdmission: BusinessCommandAdmission,
-    private val legacy: (RoutingCall, CloudBusinessIdentity) -> BusinessLegacyServices,
+    private val access: (RoutingCall) -> CloudAccessOperations,
     private val timing: BusinessIoTiming,
     private val observe: (BusinessObservationEvent) -> Unit,
 ) {
-    private val registered = mutableSetOf<BusinessHttpRoute<*, *, *>>()
+    private val registered = mutableSetOf<String>()
     private val streamHandlersById = mutableMapOf<String, RegisteredBusinessStream<*, *, *>>()
 
     /**
@@ -134,37 +134,67 @@ internal class CloudBusinessRoutes(
     fun <P, B, R> unary(spec: BusinessHttpRoute<P, B, R>, handle: suspend CloudBusinessCall.(P, B) -> R) {
         require(spec.response.event == null)
         endpoint(spec) { observation ->
-            val call = this
-            observation.beginUnary(call.businessHttpProtocol())
-            val finished = withTimeoutOrNull(spec.wait) {
-                val (context, parameters, body) = prepare(spec, observation)
-                if (spec.recovery == BusinessRecovery.NeverReplay) {
-                    observation.measure(BusinessStage.Admission) {
-                        commandAdmission.requireFirst(request.headers.getAll(BusinessCommandNonceHeader))
-                        observation.commandAdmitted()
-                    }
-                }
-                // A process credential can expire or lose its host while decoding or admitting a command.
-                context.identity.recheckProcessCredential()
-                val value = observation.measure(BusinessStage.Handler) {
-                    withClientDisconnectCancellation { context.handle(parameters, body) }
-                }
-                if (spec.response == BusinessHttpResponse.NoContent) {
-                    observation.respond(call, 0) { respond(HttpStatusCode.NoContent) }
-                } else {
-                    val json = spec.encodeValue(value)
-                    if (BusinessUtf8.byteCount(json) > spec.budget.responseBytes.toUInt()) {
-                        throw BusinessRejected(BusinessErrorCode.RESPONSE_LIMIT)
-                    }
-                    val payload = json.encodeToByteArray()
-                    observation.respond(call, payload.size.toLong()) {
-                        respond(BusinessJsonContent(payload, ::abortBusinessTransport, observation::writeCompleted))
-                    }
-                }
-                true
-            }
-            if (finished == null) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
+            serveUnary(
+                observation, spec.wait, spec.recovery == BusinessRecovery.NeverReplay,
+                HttpStatusCode.fromValue(spec.successStatus), spec.budget.responseBytes,
+                { prepare(spec, observation) }, { spec.encodeValue(it) }, handle,
+            )
         }
+    }
+
+    fun <P, B> control(spec: TurnControlRoute<P, B>, handle: suspend CloudBusinessCall.(P, B) -> TurnControlAccepted) {
+        check(spec in StatelessAgentRoutes.controls) { "Unknown turn control route: ${spec.id}" }
+        // Durable admission is keyed by the body's command ID. A transport nonce must not
+        // preempt the owner's deduplication or payload-conflict check on a repeated command.
+        endpoint(spec.id, spec.relativePath, spec.method, sse = false, requiresCommandNonce = false) { observation ->
+            serveUnary(
+                observation, spec.budget.wait, false, HttpStatusCode.fromValue(spec.status), spec.budget.responseBytes,
+                { prepare(spec.url, spec.requestSerializer, spec.budget.requestBytes, false, observation) },
+                { BusinessJson.encode(spec.responseSerializer, it) }, handle,
+            )
+        }
+    }
+
+    private suspend fun <P, B, R> RoutingCall.serveUnary(
+        observation: BusinessObservation,
+        wait: Duration,
+        requiresCommandNonce: Boolean,
+        status: HttpStatusCode,
+        responseBytes: Int,
+        prepare: suspend () -> Triple<CloudBusinessCall, P, B>,
+        encode: (R) -> String,
+        handle: suspend CloudBusinessCall.(P, B) -> R,
+    ) {
+        val call = this
+        observation.beginUnary(call.businessHttpProtocol())
+        val finished = withTimeoutOrNull(wait) {
+            val (context, parameters, body) = prepare()
+            if (requiresCommandNonce) {
+                observation.measure(BusinessStage.Admission) {
+                    commandAdmission.requireFirst(request.headers.getAll(BusinessCommandNonceHeader))
+                    observation.commandAdmitted()
+                }
+            }
+            // A process credential can expire or lose its host while decoding or admitting a command.
+            context.identity.recheckProcessCredential()
+            val value = observation.measure(BusinessStage.Handler) {
+                withClientDisconnectCancellation { context.handle(parameters, body) }
+            }
+            if (status == HttpStatusCode.NoContent) {
+                observation.respond(call, 0) { respond(status) }
+            } else {
+                val json = encode(value)
+                if (BusinessUtf8.byteCount(json) > responseBytes.toUInt()) {
+                    throw BusinessRejected(BusinessErrorCode.RESPONSE_LIMIT)
+                }
+                val payload = json.encodeToByteArray()
+                observation.respond(call, payload.size.toLong()) {
+                    respond(BusinessJsonContent(payload, status, ::abortBusinessTransport, observation::writeCompleted))
+                }
+            }
+            true
+        }
+        if (finished == null) throw BusinessRejected(BusinessErrorCode.DEADLINE_EXCEEDED)
     }
 
     /**
@@ -219,13 +249,28 @@ internal class CloudBusinessRoutes(
     }
 
     private fun endpoint(spec: BusinessHttpRoute<*, *, *>, serve: suspend RoutingCall.(BusinessObservation) -> Unit) {
-        check(spec in BusinessRoutes.all && registered.add(spec)) { "Duplicate or unknown business route: ${spec.id}" }
-        routeAt(spec) {
+        check(spec in BusinessRoutes.all || spec in StatelessAgentRoutes.routes) { "Unknown business route: ${spec.id}" }
+        endpoint(spec.id, spec.relativePath, spec.method, spec.response.event != null,
+            spec.recovery == BusinessRecovery.NeverReplay, serve)
+    }
+
+    private fun endpoint(
+        id: String,
+        path: String,
+        method: BusinessHttpMethod,
+        sse: Boolean,
+        requiresCommandNonce: Boolean,
+        serve: suspend RoutingCall.(BusinessObservation) -> Unit,
+    ) {
+        check(registered.add(id)) { "Duplicate business route: $id" }
+        root.route(path, if (method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post) {
             install(HttpRequestLifecycle) { cancelCallOnClose = true }
             handle {
                 val requestId = call.callId ?: UUID.randomUUID().toString().also { call.response.header(HttpHeaders.XRequestId, it) }
                 call.response.header(HttpHeaders.CacheControl, BusinessCacheControl)
-                val observation = BusinessObservation(spec, requestId, call.request.httpMethod.value, observe)
+                val observation = BusinessObservation(
+                    id, BusinessHttpPrefix + path, requestId, call.request.httpMethod.value, sse, requiresCommandNonce, observe,
+                )
                 try {
                     observation.inContext { call.serve(observation) }
                 } catch (failure: CancellationException) {
@@ -234,7 +279,7 @@ internal class CloudBusinessRoutes(
                 } catch (failure: Exception) {
                     val committed = call.response.isCommitted
                     val error = observation.classifyBusinessFailure(failure)
-                    if (spec.response.event != null) {
+                    if (sse) {
                         observation.finishFailure(failure, error, if (committed) call.response.status()?.value else error.code.status)
                     }
                     try {
@@ -256,14 +301,17 @@ internal class CloudBusinessRoutes(
         }
     }
 
-    private fun routeAt(spec: BusinessHttpRoute<*, *, *>, build: Route.() -> Unit) {
-        root.route(spec.relativePath) {
-            method(if (spec.method == BusinessHttpMethod.GET) HttpMethod.Get else HttpMethod.Post, build)
-        }
-    }
-
     private suspend fun <P, B, R> RoutingCall.prepare(
         spec: BusinessHttpRoute<P, B, R>,
+        observation: BusinessObservation,
+    ): Triple<CloudBusinessCall, P, B> =
+        prepare(spec.url, spec.requestSerializer, spec.requestBytes, spec.requiresBearer, observation)
+
+    private suspend fun <P, B> RoutingCall.prepare(
+        url: BusinessUrl<P>,
+        serializer: KSerializer<B>?,
+        requestBytes: Int,
+        requiresBearer: Boolean,
         observation: BusinessObservation,
     ): Triple<CloudBusinessCall, P, B> {
         val identity = observation.measure(BusinessStage.Auth) {
@@ -271,7 +319,7 @@ internal class CloudBusinessRoutes(
             when (identity.caller) {
                 BusinessCaller.Unauthenticated -> rejectBusiness(BusinessErrorCode.UNAUTHENTICATED)
                 BusinessCaller.EnvironmentAgent -> rejectBusiness(BusinessErrorCode.FORBIDDEN)
-                BusinessCaller.OperatorCookie -> if (spec.requiresBearer) {
+                BusinessCaller.OperatorCookie -> if (requiresBearer) {
                     rejectBusiness(BusinessErrorCode.SQL_REQUIRES_OPERATOR_BEARER)
                 }
                 BusinessCaller.OperatorBearer, BusinessCaller.AgentCli -> Unit
@@ -280,13 +328,13 @@ internal class CloudBusinessRoutes(
         }
         if (request.uri.encodeToByteArray().size > BusinessMaxUrlBytes) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
         val parameters = decodeRequest {
-            spec.url.decode(pathParameters.toMap(), request.queryParameters.toMap())
+            url.decode(pathParameters.toMap(), request.queryParameters.toMap())
         }
-        val body = readBody(spec)
+        val body = readBody(serializer, requestBytes)
         if (body is BusinessRequests.FrontendError &&
             body.message?.let { BusinessUtf8.byteCount(it) > BusinessFrontendErrorMaxTextBytes.toUInt() } == true
         ) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
-        return Triple(CloudBusinessCall(observation, identity) { legacy(this, identity) }, parameters, body)
+        return Triple(CloudBusinessCall(observation, identity) { access(this) }, parameters, body)
     }
 }
 
@@ -296,12 +344,11 @@ private inline fun <T> decodeRequest(block: () -> T): T = try {
     rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
 }
 
-private suspend fun <P, B, R> RoutingCall.readBody(spec: BusinessHttpRoute<P, B, R>): B {
+private suspend fun <B> RoutingCall.readBody(serializer: KSerializer<B>?, requestBytes: Int): B {
     val length = request.headers.getAll(HttpHeaders.ContentLength)?.let {
         it.singleOrNull()?.toLongOrNull()?.takeIf { value -> value >= 0 }
             ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
     }
-    val serializer = spec.requestSerializer
     if (serializer == null) {
         if ((length ?: 0) > 0 || receiveChannel().readAvailable(ByteArray(1), 0, 1) != -1) {
             rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
@@ -309,7 +356,7 @@ private suspend fun <P, B, R> RoutingCall.readBody(spec: BusinessHttpRoute<P, B,
         @Suppress("UNCHECKED_CAST")
         return Unit as B
     }
-    if ((length ?: 0) > spec.requestBytes) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
+    if ((length ?: 0) > requestBytes) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
     val encoding = request.headers.getAll(HttpHeaders.ContentEncoding)
     if (encoding != null && !encoding.singleOrNull().equals("identity", ignoreCase = true)) {
         rejectBusiness(BusinessErrorCode.UNSUPPORTED_MEDIA_TYPE)
@@ -325,9 +372,9 @@ private suspend fun <P, B, R> RoutingCall.readBody(spec: BusinessHttpRoute<P, B,
     val output = ByteArrayOutputStream()
     val buffer = ByteArray(8192)
     while (true) {
-        val read = channel.readAvailable(buffer, 0, minOf(buffer.size, spec.requestBytes - output.size() + 1))
+        val read = channel.readAvailable(buffer, 0, minOf(buffer.size, requestBytes - output.size() + 1))
         if (read == -1) break
-        if (read > spec.requestBytes - output.size()) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
+        if (read > requestBytes - output.size()) rejectBusiness(BusinessErrorCode.REQUEST_TOO_LARGE)
         output.write(buffer, 0, read)
     }
     return decodeRequest { BusinessJson.decode(serializer, output.toByteArray()) }
@@ -335,12 +382,12 @@ private suspend fun <P, B, R> RoutingCall.readBody(spec: BusinessHttpRoute<P, B,
 
 private class BusinessJsonContent(
     private val payload: ByteArray,
+    override val status: HttpStatusCode,
     private val abort: () -> Unit,
     private val onWriteComplete: (Long, Throwable?) -> Unit,
 ) : OutgoingContent.WriteChannelContent() {
     override val contentType: ContentType = ContentType.Application.Json
     override val contentLength: Long = payload.size.toLong()
-    override val status: HttpStatusCode = HttpStatusCode.OK
     override suspend fun writeTo(channel: ByteWriteChannel) {
         val writeStart = TimeSource.Monotonic.markNow()
         var writeFailure: Throwable? = null
@@ -426,11 +473,24 @@ internal fun logBusinessObservation(event: BusinessObservationEvent) {
 }
 
 internal class BusinessObservation(
-    private val spec: BusinessHttpRoute<*, *, *>,
+    private val operation: String,
+    private val pathTemplate: String,
     val requestId: String,
-    private val method: String = spec.method.name,
+    private val method: String,
+    private val sse: Boolean,
+    private val requiresCommandNonce: Boolean,
     private val observe: (BusinessObservationEvent) -> Unit,
 ) {
+    constructor(
+        spec: BusinessHttpRoute<*, *, *>,
+        requestId: String,
+        method: String = spec.method.name,
+        observe: (BusinessObservationEvent) -> Unit,
+    ) : this(
+        spec.id, spec.pathTemplate, requestId, method, spec.response.event != null,
+        spec.recovery == BusinessRecovery.NeverReplay, observe,
+    )
+
     val start: TimeMark = TimeSource.Monotonic.markNow()
     private var terminal = false
     private var admitted = false
@@ -444,12 +504,12 @@ internal class BusinessObservation(
     private val jettyWriteFailure = AtomicReference<String?>(null)
     private var observingJettyWrite = false
     private val telemetry = CloudTelemetry.active()
-    private val serverSpan = telemetry?.tracer?.spanBuilder("HTTP $method ${spec.pathTemplate}")
+    private val serverSpan = telemetry?.tracer?.spanBuilder("HTTP $method $pathTemplate")
         ?.setNoParent()
         ?.setSpanKind(SpanKind.SERVER)
         ?.setAttribute("http.request.method", method)
-        ?.setAttribute("http.route", spec.pathTemplate)
-        ?.setAttribute("kodex.operation", spec.id)
+        ?.setAttribute("http.route", pathTemplate)
+        ?.setAttribute("kodex.operation", operation)
         ?.startSpan()
     private val spanContext = serverSpan?.storeInContext(Context.root())
     private var handshake: TimeMark? = null
@@ -557,7 +617,7 @@ internal class BusinessObservation(
     }
 
     fun classifyBusinessFailure(failure: Exception): BusinessError =
-        classifyBusinessException(failure, requestId, spec.recovery == BusinessRecovery.NeverReplay && !admitted)
+        classifyBusinessException(failure, requestId, requiresCommandNonce && !admitted)
 
     private fun record(
         stage: BusinessStage, outcome: BusinessOutcome, since: TimeMark,
@@ -572,10 +632,10 @@ internal class BusinessObservation(
             serverSpan.addEvent("business.observation", attributes.build())
         }
         val event = BusinessObservationEvent(
-                operation = spec.id,
-                route = spec.pathTemplate,
+                operation = operation,
+                route = pathTemplate,
                 method = method,
-                sse = spec.response.event != null,
+                sse = sse,
                 firstFrameObserved = firstFrameObserved,
                 requestId = requestId,
                 stage = stage,

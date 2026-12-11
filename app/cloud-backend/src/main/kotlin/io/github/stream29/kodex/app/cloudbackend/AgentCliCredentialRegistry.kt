@@ -129,6 +129,22 @@ public class AgentCliCredentialRegistry(
     private val byId = ConcurrentHashMap<String, StoredEntry>()
     private val revocationListener = AtomicReference<((Set<String>) -> Unit)?>(null)
 
+    internal suspend fun hasLiveInvocation(
+        agentId: AgentId,
+        invocationId: String,
+        isLiveHost: suspend (AgentCliHostKey) -> Boolean,
+    ): Boolean {
+        for (entry in byId.values) {
+            val host = entry.hostKey
+            if (host.agentId != agentId || host.invocationId != invocationId) continue
+            if (entry.revoked || entry.expiresAt <= clock.now()) continue
+            if (isLiveHost(host) && byId[entry.credentialId] === entry &&
+                !entry.revoked && entry.expiresAt > clock.now()
+            ) return true
+        }
+        return false
+    }
+
     /** Registers a callback invoked whenever one or more credential IDs are revoked. */
     public fun setRevocationListener(listener: ((Set<String>) -> Unit)?) {
         revocationListener.set(listener)

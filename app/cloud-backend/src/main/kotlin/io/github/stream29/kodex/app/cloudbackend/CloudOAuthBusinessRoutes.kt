@@ -32,7 +32,7 @@ internal fun CloudBusinessRoutes.registerOAuthDomains(
     }
 }
 
-private inline fun <T> oauthOutcome(call: () -> T): T = try {
+internal inline fun <T> oauthOutcome(call: () -> T): T = try {
     call()
 } catch (failure: IllegalArgumentException) {
     val original = generateSequence(failure) { it.cause as? IllegalArgumentException }.last()

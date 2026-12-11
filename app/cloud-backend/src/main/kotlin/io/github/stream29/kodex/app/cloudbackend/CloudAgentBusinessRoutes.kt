@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.agentruntime.contract.ConcurrentAgentRuntimeResumeException
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
@@ -10,14 +10,20 @@ import io.github.stream29.kodex.openai.client.OpenAiAuthenticationUnavailable
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
+import io.github.stream29.kodex.rpc.contract.http.TurnControlRoute
+import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.server.AgentAskDisabled
 import io.github.stream29.kodex.rpc.server.AgentHistoryBoundaryInvalid
 import io.github.stream29.kodex.rpc.server.AgentImageInputUnsupported
+import io.github.stream29.kodex.rpc.server.AgentOperationRejected
 import io.github.stream29.kodex.rpc.server.AgentPendingClearPartiallyCommitted
 import io.github.stream29.kodex.rpc.server.AgentProviderFailed
 import io.github.stream29.kodex.rpc.server.AgentProviderUnavailable
 import io.github.stream29.kodex.rpc.server.AgentTurnBusy
 import io.github.stream29.kodex.rpc.server.AgentWorkingDirectoryInvalid
+import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.withAuthenticatedAgentCaller
 import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
@@ -29,99 +35,65 @@ import io.github.stream29.kodex.utils.rpcexception.SubagentCompletionNoticeFaile
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 
-/** Reuse the same domain services after HTTP authentication.
- * A12–A14 are deliberately unregistered here; 07 composes its own real-state/preview routes. */
+/** Wire the durable Agent services while retaining the independent history, workspace and ACP routes. */
 internal fun CloudBusinessRoutes.registerAgentDomains(
-    workspaceService: CloudAgentWorkspaceService? = null,
+    services: BackendServices,
+    workspaceService: CloudAgentWorkspaceService,
 ) {
-    agentUnary(A.submit) { p, b ->
-        withVerifiedCaller {
-            legacy.agent.submit(p.agentId, b.content, b.expectedInvocationId)
-        }
+    val agent = services.agent
+
+    agentUnary(S.head) { p, _ -> agent.getHead(p.agentId) }
+    agentUnary(S.stateAt) { p, _ -> agent.getStateAt(p) }
+    registerStatelessAgentSubscriptions(agent)
+
+    agentControl(S.submit) { p, b -> withVerifiedCaller { agent.submit(p.agentId, b) } }
+    agentControl(S.submitAskUserAnswer) { p, b -> agent.submitAskUserAnswer(p.agentId, p.askId, b) }
+    agentControl(S.resume) { p, b -> agent.resume(p.agentId, b) }
+    agentControl(S.compact) { p, b -> agent.compact(p.agentId, b) }
+    agentControl(S.switchLlm) { p, b -> agent.switchLlm(p.agentId, b) }
+    agentControl(S.revertTo) { p, b -> agent.revertTo(p.agentId, b) }
+    agentControl(S.clearPending) { p, b -> agent.clearPending(p.agentId, b) }
+    agentUnary(S.stop) { p, b -> agent.stop(p.agentId, b) }
+    agentUnary(A.cancelRunningTurn) { p, _ ->
+        val turn = agent.observeTurnState(p.agentId).first() as? TurnState.Active ?: return@agentUnary
+        agent.stop(p.agentId, AgentControlStopRequest(turn.leaseId))
     }
-    agentUnary(A.cancelRunningTurn) { p, _ -> legacy.agent.cancelRunningTurn(p.agentId) }
 
     agentUnary(A.spawnSubagent) { _, b ->
         val host = identity.host
         val request = if (host?.agentId == b.source.agentId && b.source.invocationId.isBlank()) {
             b.copy(source = b.source.copy(invocationId = host.invocationId))
         } else b
-        legacy.agent.spawnSubagent(request)
+        agent.spawnSubagent(request)
     }
-    agentUnary(A.completeAgent) { p, b ->
+    agentUnary(S.completeAgent) { p, b ->
         val defaultInvocation = identity.host?.takeIf { it.agentId == p.agentId }?.invocationId
-        legacy.agent.completeAgent(p.agentId, b.expectedInvocationId ?: defaultInvocation)
+        agent.completeAgent(p.agentId, b.copy(expectedInvocationId = b.expectedInvocationId ?: defaultInvocation))
     }
-    agentUnary(A.keepAgentAlive) { p, _ -> legacy.agent.keepAgentAlive(p.agentId) }
 
-    agentUnary(A.getCacheNonce) { p, _ -> legacy.agent.getCacheNonce(p.agentId) }
-    agentStream(A.getCacheNonceFlow) { p, _ -> legacy.agent.getCacheNonceFlow(p.agentId) }
-    agentUnary(A.getLatestIndex) { p, _ -> legacy.agent.getLatestIndex(p.agentId) }
-    agentStream(A.getLatestIndexFlow) { p, _ -> legacy.agent.getLatestIndexFlow(p.agentId) }
-    agentUnary(A.countCommitsIn) { p, b ->
-        legacy.agent.countCommitsIn(p.agentId, b.cacheNonce, b.fromInclusive, b.toInclusive, b.types)
-    }
-    agentUnary(A.getFirstCommitsIn) { p, b ->
-        legacy.agent.getFirstCommitsIn(p.agentId, b.cacheNonce, b.fromInclusive, b.toInclusive, b.types, b.limit)
-    }
-    agentUnary(A.getLastCommitsIn) { p, b ->
-        legacy.agent.getLastCommitsIn(p.agentId, b.cacheNonce, b.fromInclusive, b.toInclusive, b.types, b.limit)
-    }
-    agentUnary(A.summarizeWorkIntervals) { p, b ->
-        legacy.agent.summarizeWorkIntervals(p.agentId, b.cacheNonce, b.ranges)
-    }
-    agentUnary(A.reconfigureAgentExecution) { p, b ->
-        legacy.agent.reconfigureAgentExecution(p.agentId, b)
-    }
-    agentUnary(A.renameSession) { p, b ->
-        legacy.agent.renameSession(p.agentId, b.name)
-    }
-    agentUnary(A.getAcpConfigOptions) { p, _ ->
-        legacy.agent.getAcpConfigOptions(p.agentId)
-    }
-    agentStream(A.getAcpConfigOptionsFlow) { p, _ ->
-        legacy.agent.getAcpConfigOptionsFlow(p.agentId)
-    }
-    agentUnary(A.setAcpConfigOption) { p, b ->
-        legacy.agent.setAcpConfigOption(p.agentId, b.configId, b.value)
-    }
-    agentUnary(A.compareAndSetSettings) { p, b -> legacy.agent.compareAndSetSettings(p.agentId, b.expect, b.update) }
-    agentUnary(A.revertHistory) { p, b -> legacy.agent.revertHistory(p.agentId, b.untilExclusive, b.expectedCacheNonce) }
+    agentUnary(A.countCommitsIn) { p, b -> agent.countCommitsIn(p.agentId, b) }
+    agentUnary(A.getFirstCommitsIn) { p, b -> agent.getFirstCommitsIn(p.agentId, b) }
+    agentUnary(A.getLastCommitsIn) { p, b -> agent.getLastCommitsIn(p.agentId, b) }
+    agentUnary(A.summarizeWorkIntervals) { p, b -> agent.summarizeWorkIntervals(p.agentId, b) }
+    agentUnary(A.renameSession) { p, b -> agent.renameSession(p.agentId, b.name) }
+    agentUnary(A.compareAndSetSettings) { p, b -> agent.compareAndSetSettings(p.agentId, b.expect, b.update) }
+    agentUnary(A.getAcpConfigOptions) { p, _ -> agent.getAcpConfigOptions(p.agentId) }
+    agentStream(A.getAcpConfigOptionsFlow) { p, _ -> agent.observeAcpConfigOptions(p.agentId) }
+    agentUnary(A.setAcpConfigOption) { p, b -> agent.setAcpConfigOption(p.agentId, b.configId, b.value) }
 
-    agentUnary(A.submitAskUserAnswer) { p, b -> legacy.agent.submitAskUserAnswer(p.agentId, p.askId, b.response) }
-    agentUnary(A.createAskUser) { p, b -> legacy.agent.createAskUser(p.agentId, b.arguments, b.deliveryMode) }
+    agentUnary(A.createAskUser) { p, b -> agent.createAskUser(p.agentId, b) }
     agentStream(A.awaitAskUserAnswer) { p, _ ->
-        kotlinx.coroutines.flow.flow { emit(legacy.agent.awaitAskUserAnswer(p.agentId, p.askId)) }
+        flow { emit(agent.awaitAskUserAnswer(p.agentId, p.askId)) }
     }
-    agentUnary(A.getPendingSteer) { p, _ -> legacy.agent.getPendingSteer(p.agentId) }
-    agentStream(A.getPendingSteerFlow) { p, _ -> legacy.agent.getPendingSteerFlow(p.agentId) }
-    agentUnary(A.runWebSearch) { p, b -> legacy.agent.runWebSearch(p.agentId, b.commands) }
-    agentUnary(A.generateImage) { p, b -> legacy.agent.generateImage(p.agentId, b.arguments) }
+    agentUnary(A.runWebSearch) { p, b -> agent.runWebSearch(p.agentId, b.commands) }
+    agentUnary(A.generateImage) { p, b -> agent.generateImage(p.agentId, b.arguments) }
 
-    agentUnary(A.resume) { p, _ -> legacy.agent.resume(p.agentId) }
-    agentUnary(A.requestResume) { p, _ -> legacy.agent.requestResume(p.agentId) }
-    agentUnary(A.forcedCompact) { p, _ -> legacy.agent.forcedCompact(p.agentId) }
-    agentUnary(A.clearPending) { p, _ -> legacy.agent.clearPending(p.agentId) }
-    agentUnary(A.getRunningTurn) { p, _ -> legacy.agent.getRunningTurn(p.agentId) }
-    agentStream(A.getRunningTurnFlow) { p, _ -> legacy.agent.getRunningTurnFlow(p.agentId) }
-    agentUnary(A.submitControl) { p, b ->
-        withVerifiedCaller {
-            legacy.agent.submitControl(p.agentId, b.command, b.expectedInvocationId)
-        }
-    }
-    agentStream(A.observeControls) { p, _ -> legacy.agent.observeControls(p.agentId) }
-    agentUnary(A.getControlResult) { p, _ -> legacy.agent.getControlResult(p.agentId, p.commandId) }
-    agentUnary(A.getControlLease) { p, _ -> legacy.agent.getControlLease(p.agentId) }
-    agentStream(A.observeControlLease) { p, _ -> legacy.agent.observeControlLease(p.agentId) }
-    agentUnary(A.stopTurn) { p, b -> legacy.agent.stopTurn(p.agentId, b.expectedLeaseId) }
-
-    agentUnary(A.getWorkspace) { p, _ ->
-        requireNotNull(workspaceService) { "Workspace service is not configured." }.getWorkspace(p.agentId)
-    }
+    agentUnary(A.getWorkspace) { p, _ -> workspaceService.getWorkspace(p.agentId) }
     agentUnary(A.compareAndSetWorkspace) { p, b ->
-        requireNotNull(workspaceService) { "Workspace service is not configured." }
-            .compareAndSetWorkspace(p.agentId, b.expect, b.update)
+        workspaceService.compareAndSetWorkspace(p.agentId, b.expect, b.update)
     }
 }
 
@@ -137,14 +109,27 @@ private fun <P, B, R> CloudBusinessRoutes.agentUnary(
     try {
         handle(p, b)
     } catch (failure: Exception) {
-        val mapped = failure.toAgentBusinessFailure(spec.domainErrors)
-        if (mapped === failure && spec.recovery == BusinessRecovery.NeverReplay &&
-            failure !is CancellationException &&
-            failure !is PostgresFailure && failure !is BusinessRejected) {
-            throw BusinessRejected(INTERNAL, BusinessEffect.Unknown)
-        }
-        throw mapped
+        throw failure.toAgentUnaryFailure(spec.domainErrors, spec.recovery == BusinessRecovery.NeverReplay)
     }
+}
+
+private fun <P, B> CloudBusinessRoutes.agentControl(
+    spec: TurnControlRoute<P, B>,
+    handle: suspend CloudBusinessCall.(P, B) -> TurnControlAccepted,
+) = control(spec) { p, b ->
+    try {
+        handle(p, b)
+    } catch (failure: Exception) {
+        throw failure.toAgentUnaryFailure(spec.domainErrors, command = true)
+    }
+}
+
+private fun Exception.toAgentUnaryFailure(allowed: Set<BusinessErrorCode>, command: Boolean): Throwable {
+    val mapped = toAgentBusinessFailure(allowed)
+    return if (mapped === this && command &&
+        this !is CancellationException && this !is PostgresFailure && this !is BusinessRejected) {
+        BusinessRejected(INTERNAL, BusinessEffect.Unknown)
+    } else mapped
 }
 
 private fun <P, B, R> CloudBusinessRoutes.agentStream(
@@ -161,15 +146,15 @@ private fun <P, B, R> CloudBusinessRoutes.agentStream(
 /** Only typed, domain-proven facts cross the wire. Cancellation and opaque failures stay opaque. */
 internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): Throwable {
     val (code, effect) = when (this) {
-        is AgentNotFound -> AGENT_NOT_FOUND to BusinessEffect.NotApplied
-        is AgentNotActive -> AGENT_NOT_ACTIVE to BusinessEffect.NotApplied
+        is AgentNotFound, is AgentNotActive -> AGENT_NOT_FOUND to BusinessEffect.NotApplied
+        is AgentOperationRejected -> this.code to BusinessEffect.NotApplied
         is AgentCompleted -> AGENT_COMPLETED to BusinessEffect.NotApplied
         is AgentAskDisabled -> ASK_DISABLED to BusinessEffect.NotApplied
         is AskAnswerRejected -> (if (alreadyAnswered) ASK_ALREADY_ANSWERED else ASK_NOT_FOUND) to BusinessEffect.NotApplied
         is CacheNonceMismatch -> CACHE_NONCE_MISMATCH to BusinessEffect.NotApplied
         is AgentWorkingDirectoryInvalid -> INVALID_ENVIRONMENT_OR_DIRECTORY to BusinessEffect.NotApplied
         is AgentHistoryBoundaryInvalid -> INVALID_HISTORY_BOUNDARY to BusinessEffect.NotApplied
-        is AgentTurnBusy, is ConcurrentAgentRuntimeResumeException -> TURN_BUSY to BusinessEffect.NotApplied
+        is AgentTurnBusy -> TURN_BUSY to BusinessEffect.NotApplied
         is AgentImageInputUnsupported -> UNSUPPORTED_IMAGE_INPUT to BusinessEffect.NotApplied
         is AgentProviderUnavailable -> PROVIDER_UNAVAILABLE to null
         is OpenAiAuthenticationUnavailable -> PROVIDER_UNAVAILABLE to BusinessEffect.NotApplied
@@ -179,5 +164,5 @@ internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): 
         is AgentPendingClearPartiallyCommitted -> return BusinessRejected(INTERNAL, BusinessEffect.Partial)
         else -> return this
     }
-    return if (code in allowed) BusinessRejected(code, effect) else this
+    return if (code in allowed || code == INVALID_REQUEST || code == UNAVAILABLE) BusinessRejected(code, effect) else this
 }

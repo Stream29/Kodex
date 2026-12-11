@@ -14,7 +14,11 @@ import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecDefaultMaxOutputTokens
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecMaximumYieldTimeMillis
 import kotlinx.coroutines.CancellationException
@@ -30,17 +34,31 @@ import kotlin.time.Duration.Companion.seconds
 private val terminalRoutesLogger = KotlinLogging.logger {}
 
 internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
-    hub: EnvironmentConnectionHub,
-    terminalStore: EnvironmentTerminalStore,
+    terminals: CloudTerminalOperations,
 ) {
     unary(G.spawnEnvironmentTerminal) { _, body ->
+        daemon { terminals.spawn(identity.host, body) }
+    }
+    unary(G.listEnvironmentTerminals) { _, body -> terminals.list(body.environmentName, body.agentId) }
+    stream(G.listEnvironmentTerminalsFlow) { _, body -> terminals.observeList(body.environmentName, body.agentId) }
+    unary(G.getEnvironmentTerminalDetails) { p, _ -> terminals.details(p.ref) }
+    unary(G.readEnvironmentTerminalOutput) { p, body -> terminals.read(p.ref, body.offset, body.limit) }
+    stream(G.followEnvironmentTerminalOutput) { p, _ -> terminals.follow(p.ref, p.offset) }
+    unary(G.writeEnvironmentTerminal) { p, body -> daemon { terminals.write(identity.host, p.ref, body) } }
+    unary(G.killEnvironmentTerminal) { p, _ -> daemon { terminals.kill(identity.host, p.ref) } }
+}
+
+internal class CloudTerminalOperations(
+    private val hub: EnvironmentConnectionHub,
+    private val terminalStore: EnvironmentTerminalStore,
+) {
+    suspend fun spawn(host: AgentCliHostKey?, body: EnvironmentTerminalSpawnRequest): EnvironmentTerminalOutputResult {
         if (body.command.isBlank() || body.yieldTimeMs < 0L || (body.ttlSeconds != null && body.ttlSeconds!! <= 0L)) {
             rejectBusiness(INVALID_REQUEST)
         }
-        val descriptor = resolveEnvironmentDescriptor(hub, body.environmentName, identity, requireOnline = true)
-        val gateway = RemoteEnvironmentExecutionGateway(hub, descriptor.environmentId, identity.host?.agentId, identity.host?.invocationId)
-        val (result, ownerSession) = daemon {
-            gateway.execCommandWithSession(
+        val descriptor = resolveEnvironmentDescriptor(hub, body.environmentName, host, requireOnline = true)
+        val gateway = RemoteEnvironmentExecutionGateway(hub, descriptor.environmentId, host?.agentId, host?.invocationId)
+        val (result, ownerSession) = gateway.execCommandWithSession(
                 EnvironmentOperation.ExecCommand(
                     command = body.command,
                     workingDirectory = body.cwd,
@@ -50,8 +68,7 @@ internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
                     yieldTimeMillis = body.yieldTimeMs.coerceIn(0L, UnifiedExecMaximumYieldTimeMillis),
                     maxOutputTokens = tokenBudget(body.maxOutputTokens),
                 ),
-            )
-        }
+        )
         val out = when (result) {
             is RemoteExecutionResult.Failure -> throw mapShellFailure(result.state)
             is RemoteExecutionResult.Success -> result.value
@@ -68,7 +85,7 @@ internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
                 environmentId = descriptor.environmentId,
                 environmentName = hub.resolveEnvironmentName(descriptor.environmentId),
                 generation = generation,
-                agentId = identity.host?.agentId,
+                agentId = host?.agentId,
                 sessionId = sessionId,
                 registrationNonce = nonce,
                 name = body.name?.takeIf { it.isNotBlank() } ?: body.command,
@@ -84,52 +101,39 @@ internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
             out.exitCode?.let { terminalStore.markExitedByRef(summary.ref, it) }
                 ?: terminalStore.markDisconnectedByRef(summary.ref)
             ) ?: rejectBusiness(SHELL_NOT_REGISTERED)
-        out.toTerminalResult(finalSummary)
+        return out.toTerminalResult(finalSummary)
     }
 
-    unary(G.listEnvironmentTerminals) { _, body ->
-        val envId = body.environmentName?.let { resolveEnvironmentDescriptor(hub, it, identity, requireOnline = false).environmentId }
-        terminalStore.list(envId, body.agentId)
-    }
+    suspend fun list(environmentName: String?, agentId: AgentId? = null) =
+        terminalStore.list(environmentName?.let { resolveEnvironmentDescriptor(hub, it, null, requireOnline = false).environmentId }, agentId)
 
-    stream(G.listEnvironmentTerminalsFlow) { _, body ->
-        val envId = body.environmentName?.let { resolveEnvironmentDescriptor(hub, it, identity, requireOnline = false).environmentId }
-        terminalStore.observeList(envId, body.agentId)
-    }
+    fun observeList(environmentName: String?, agentId: AgentId?) =
+        terminalStore.observeList(environmentName?.let { resolveEnvironmentDescriptor(hub, it, null, requireOnline = false).environmentId }, agentId)
 
-    unary(G.getEnvironmentTerminalDetails) { p, _ ->
-        terminalStore.get(p.ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
-    }
+    suspend fun details(ref: EnvironmentTerminalRef) = terminalStore.get(ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
 
-    unary(G.readEnvironmentTerminalOutput) { p, body ->
-        when (val res = terminalStore.readOutput(p.ref, body.offset, body.limit)) {
+    suspend fun read(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt) =
+        when (val res = terminalStore.readOutput(ref, offset, limit)) {
             ReadTerminalResult.NotFound -> rejectBusiness(SHELL_NOT_REGISTERED)
             ReadTerminalResult.NotRetained -> rejectBusiness(OUTPUT_NOT_RETAINED)
             is ReadTerminalResult.OffsetOutOfRange -> rejectBusiness(OFFSET_OUT_OF_RANGE)
             is ReadTerminalResult.Chunk -> res.slice
         }
+
+    suspend fun follow(ref: EnvironmentTerminalRef, offset: ULong): kotlinx.coroutines.flow.Flow<io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk> {
+        read(ref, offset, 0u)
+        return terminalStore.followOutput(ref, offset)
     }
 
-    stream(G.followEnvironmentTerminalOutput) { p, _ ->
-        when (terminalStore.readOutput(p.ref, p.offset, 0u)) {
-            ReadTerminalResult.NotFound -> rejectBusiness(SHELL_NOT_REGISTERED)
-            ReadTerminalResult.NotRetained -> rejectBusiness(OUTPUT_NOT_RETAINED)
-            is ReadTerminalResult.OffsetOutOfRange -> rejectBusiness(OFFSET_OUT_OF_RANGE)
-            is ReadTerminalResult.Chunk -> Unit
-        }
-        terminalStore.followOutput(p.ref, p.offset)
-    }
-
-    unary(G.writeEnvironmentTerminal) { p, body ->
+    suspend fun write(host: AgentCliHostKey?, ref: EnvironmentTerminalRef, body: EnvironmentTerminalWriteRequest): EnvironmentTerminalOutputResult {
         if (body.yieldTimeMs < 0L) rejectBusiness(INVALID_REQUEST)
-        val summary = terminalStore.get(p.ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
+        val summary = details(ref)
         if (summary.status != EnvironmentTerminalStatus.Running) rejectBusiness(SHELL_STDIN_CLOSED)
-        val binding = terminalStore.runningBinding(p.ref) ?: rejectBusiness(SHELL_STDIN_CLOSED)
+        val binding = terminalStore.runningBinding(ref) ?: rejectBusiness(SHELL_STDIN_CLOSED)
         val envId = binding.environmentId
         val live = hub.liveOwner(binding) ?: rejectBusiness(UNAVAILABLE)
-        val gateway = RemoteEnvironmentExecutionGateway(hub, envId, summary.agentId ?: identity.host?.agentId, identity.host?.invocationId)
-        val result = daemon {
-            gateway.writeStdinOnSession(
+        val gateway = RemoteEnvironmentExecutionGateway(hub, envId, summary.agentId ?: host?.agentId, host?.invocationId)
+        val result = gateway.writeStdinOnSession(
                 session = live,
                 operation = EnvironmentOperation.WriteStdin(
                     sessionId = binding.sessionId,
@@ -139,43 +143,39 @@ internal fun CloudBusinessRoutes.registerEnvironmentTerminalDomains(
                     maxOutputTokens = tokenBudget(body.maxOutputTokens),
                     closeInput = body.closeInput,
                 ),
-            )
-        }
+        )
         val out = when (result) {
             is RemoteExecutionResult.Failure -> throw mapShellFailure(result.state, defaultError = SHELL_STDIN_CLOSED)
             is RemoteExecutionResult.Success -> result.value
         }
-        if (body.closeInput) terminalStore.markStdinClosed(p.ref)
+        if (body.closeInput) terminalStore.markStdinClosed(ref)
         val latest = if (!out.running && out.exitCode != null) {
-            terminalStore.markExitedByRef(p.ref, out.exitCode!!) ?: summary
+            terminalStore.markExitedByRef(ref, out.exitCode!!) ?: summary
         } else {
-            terminalStore.get(p.ref) ?: summary
+            terminalStore.get(ref) ?: summary
         }
-        out.toTerminalResult(latest)
+        return out.toTerminalResult(latest)
     }
 
-    unary(G.killEnvironmentTerminal) { p, _ ->
-        val summary = terminalStore.get(p.ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
-        if (summary.status != EnvironmentTerminalStatus.Running) return@unary
-        val binding = terminalStore.runningBinding(p.ref) ?: return@unary
+    suspend fun kill(host: AgentCliHostKey?, ref: EnvironmentTerminalRef) {
+        val summary = details(ref)
+        if (summary.status != EnvironmentTerminalStatus.Running) return
+        val binding = terminalStore.runningBinding(ref) ?: return
         val envId = binding.environmentId
         val live = hub.liveOwner(binding) ?: rejectBusiness(UNAVAILABLE)
-        val gateway = RemoteEnvironmentExecutionGateway(hub, envId, summary.agentId ?: identity.host?.agentId, identity.host?.invocationId)
-        val result = daemon {
-            gateway.closeShellSessionOnSession(
+        val gateway = RemoteEnvironmentExecutionGateway(hub, envId, summary.agentId ?: host?.agentId, host?.invocationId)
+        val result = gateway.closeShellSessionOnSession(
                 session = live,
                 operation = EnvironmentOperation.CloseShellSession(binding.sessionId, binding.registrationNonce),
-            )
-        }
+        )
         when (result) {
             is RemoteExecutionResult.Failure -> throw mapShellFailure(result.state)
             is RemoteExecutionResult.Success -> {
                 val exitCode = result.value.exitCode
-                if (exitCode != null) terminalStore.markExitedByRef(p.ref, exitCode)
-                else terminalStore.markDisconnectedByRef(p.ref)
+                if (exitCode != null) terminalStore.markExitedByRef(ref, exitCode)
+                else terminalStore.markDisconnectedByRef(ref)
             }
         }
-        return@unary
     }
 }
 
@@ -205,7 +205,7 @@ private fun EnvironmentConnectionHub.liveOwner(binding: SessionLookupKey): LiveA
 private fun resolveEnvironmentDescriptor(
     hub: EnvironmentConnectionHub,
     requestedName: String?,
-    identity: CloudBusinessIdentity,
+    host: AgentCliHostKey?,
     requireOnline: Boolean,
 ): EnvironmentDescriptor {
     val all = hub.refreshEnvironments()
@@ -219,7 +219,7 @@ private fun resolveEnvironmentDescriptor(
         if (requireOnline && match.status != EnvironmentStatus.Online) rejectBusiness(UNAVAILABLE)
         return match
     }
-    identity.host?.environmentId?.let { boundEnv ->
+    host?.environmentId?.let { boundEnv ->
         val bound = all.firstOrNull { it.environmentId == boundEnv && it.status != EnvironmentStatus.Revoked }
             ?: rejectBusiness(INVALID_ENVIRONMENT_OR_DIRECTORY)
         if (requireOnline && bound.status != EnvironmentStatus.Online) rejectBusiness(UNAVAILABLE)

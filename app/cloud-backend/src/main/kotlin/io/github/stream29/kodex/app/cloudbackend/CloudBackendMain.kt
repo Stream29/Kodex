@@ -29,6 +29,11 @@ import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
+import io.github.stream29.kodex.rpc.server.StreamingContentReader
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventRouter
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventRouterNotifications
+import io.github.stream29.kodex.agentsession.postgres.PostgresRuntimeEventRouter
+import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTlsConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
@@ -460,50 +465,71 @@ internal open class ServeCommand(
                                     dispatcher = database.ioDispatcher,
                                     sharedRedis = sharedRedis,
                                 )
-                                withBackendServicesWithPersistence(
-                                    createClient = createClient,
-                                    checkAdmission = { check(!shutdownSignal.isCompleted) { "Backend is stopping." } },
-                                    turnStore = turnStore,
-                                    mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore),
-                                    providerRepository = PostgresProviderRepository(database),
-                                    executeFrontendErrorHook = environmentBridge::invokeEnvironmentHook,
-                                    settingsPersistence = PostgresUnifiedSettingsPersistence(database),
-                                    oauthCandidates = { target -> oauthHub.candidateRedirectUris(effectiveBase, target) },
-                                    openOAuthListener = { scope, target, candidates ->
-                                        oauthHub.openListener(scope, target, candidates)
-                                    },
-                                    createPersistence = { owner, dependencies, checkAdmission ->
-                                        createPostgresBackendPersistence(
-                                            owner = owner,
+                                val router = EventRouter(database)
+                                val streamingStore = RedisStreamingStore(
+                                    sharedRedis, turnStore, keyPrefix = "${serverConfig.turnKeyPrefix.trimEnd(':')}:streaming",
+                                )
+                                val streaming = CloudTurnStreaming(turnStore, streamingStore, database, this)
+                                val notifications = EventRouterNotifications(database, router, this)
+                                val runtimeRouter = PostgresRuntimeEventRouter(database, router, notifications)
+                                var acpBridges: AcpBridgeRegistry? = null
+                                try {
+                                    withBackendServicesWithPersistence(
+                                        createClient = createClient,
+                                        checkAdmission = { check(!shutdownSignal.isCompleted) { "Backend is stopping." } },
+                                        turnStore = streaming,
+                                        mcpRuntime = environmentBridge.cloudMcpRuntime(tokenStore),
+                                        providerRepository = PostgresProviderRepository(database),
+                                        executeFrontendErrorHook = environmentBridge::invokeEnvironmentHook,
+                                        settingsPersistence = PostgresUnifiedSettingsPersistence(database),
+                                        streamingContentReader = StreamingContentReader(streamingStore::follow),
+                                        oauthCandidates = { target -> oauthHub.candidateRedirectUris(effectiveBase, target) },
+                                        openOAuthListener = { scope, target, candidates ->
+                                            oauthHub.openListener(scope, target, candidates)
+                                        },
+                                        createPersistence = { owner, dependencies, checkAdmission ->
+                                            createPostgresBackendPersistence(
+                                                owner = owner,
+                                                database = database,
+                                                dependencies = dependencies,
+                                                checkAdmission = checkAdmission,
+                                                environmentBridge = environmentBridge,
+                                                injectKodexSystemPromptForAcp = serverConfig.injectKodexSystemPrompt,
+                                                router = router,
+                                                runtimeEventRouter = runtimeRouter,
+                                                streamPublisher = streaming,
+                                            ).also { acpBridges = it.acpBridgeRegistry }
+                                        },
+                                    ) { services ->
+                                        withCloudBackendServer(
+                                            config = serverConfig,
                                             database = database,
-                                            dependencies = dependencies,
-                                            checkAdmission = checkAdmission,
+                                            tokenStore = tokenStore,
+                                            services = services,
+                                            oauthCallbackHub = oauthHub,
+                                            checkRedisReady = { sharedRedis.ping() },
+                                            sharedRedis = sharedRedis,
                                             environmentBridge = environmentBridge,
-                                            injectKodexSystemPromptForAcp = serverConfig.injectKodexSystemPrompt,
-                                        )
-                                    },
-                                ) { services ->
-                                    withCloudBackendServer(
-                                        config = serverConfig,
-                                        database = database,
-                                        tokenStore = tokenStore,
-                                        services = services,
-                                        oauthCallbackHub = oauthHub,
-                                        checkRedisReady = { sharedRedis.ping() },
-                                        sharedRedis = sharedRedis,
-                                        environmentBridge = environmentBridge,
-                                        agentCliRegistry = agentCliRegistry,
-                                        turnStore = turnStore,
-                                        turnWakeupSource = turnWakeups.asTurnWakeupSource(),
-                                        enableTurnWakeupWorker = enableTurnWakeupWorker,
-                                        enableTurnWatchdog = enableTurnWatchdog,
-                                        drainSessionsOnShutdown = services::shutdownSessions,
-                                    ) { handle ->
-                                        cliLogger.info {
-                                            "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"
+                                            agentCliRegistry = agentCliRegistry,
+                                            turnStore = streaming,
+                                            turnWakeupSource = turnWakeups.asTurnWakeupSource(),
+                                            enableTurnWakeupWorker = enableTurnWakeupWorker,
+                                            enableTurnWatchdog = enableTurnWatchdog,
+                                            drainSessionsOnShutdown = services::shutdownSessions,
+                                            acpBridges = acpBridges,
+                                            router = router,
+                                            eventNotifications = notifications,
+                                        ) { handle ->
+                                            cliLogger.info {
+                                                "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"
+                                            }
+                                            shutdownSignal.await()
                                         }
-                                        shutdownSignal.await()
                                     }
+                                } finally {
+                                    streaming.close()
+                                    notifications.close()
+                                    streamingStore.close()
                                 }
                             }
                         }

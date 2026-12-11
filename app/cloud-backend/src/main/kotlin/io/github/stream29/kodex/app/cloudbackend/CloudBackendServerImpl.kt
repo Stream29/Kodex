@@ -5,13 +5,31 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.agentruntime.contract.AgentResumeNotAdmittedException
+import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventRouter
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventRouterNotifications
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventRouterWorkers
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
 import io.github.stream29.kodex.agentturn.core.TurnWakeupWorker
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
+import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
+import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliAgentSqlBackend
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliTerminalFollowBackend
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.asCliEventAwaitBackend
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.asCliTerminalFollowBackend
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.createPostgresCliAskWaitBackend
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliAgentSqlCommand
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliAskWaitCommands
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliEventAwaitCommand
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliImageCommand
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliOAuthCommands
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliTerminalFollowCommand
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.rpc.server.BackendServices
@@ -37,19 +55,23 @@ import io.ktor.server.websocket.pingPeriod
 import io.ktor.server.websocket.timeout
 import io.ktor.server.websocket.webSocket
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.merge
-import java.io.File
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.File
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.time.Duration.Companion.seconds
 
 private val serverLogger = KotlinLogging.logger {}
@@ -80,6 +102,9 @@ public suspend fun <R> withCloudBackendServer(
     enableTurnWatchdog: Boolean = true,
     sharedRedis: SharedRedisClient? = null,
     drainSessionsOnShutdown: suspend () -> Unit = {},
+    acpBridges: AcpBridgeRegistry? = null,
+    router: EventRouter = EventRouter(database),
+    eventNotifications: EventRouterNotifications? = null,
     block: suspend CoroutineScope.(CloudBackendHandle) -> R,
 ): R = coroutineScope {
     services.controlSubmission.observeEnqueue = CloudTelemetry.active()?.controlObserver
@@ -96,9 +121,6 @@ public suspend fun <R> withCloudBackendServer(
         cliAssetsDir = config.cliAssetsDir?.let(::File),
         releaseBaseUrl = config.cliReleaseBaseUrl,
     )
-    val activeTextStore = sharedRedis?.let {
-        RedisActiveTextStore(it, keyPrefix = "${config.turnKeyPrefix.trimEnd(':')}:active-text")
-    }
     val loadedTls = config.tls?.let(::loadPemKeyStore)
     val adminStore = CloudAdminStore(database)
     val bootstrapCode = withContext(database.ioDispatcher) {
@@ -140,31 +162,52 @@ public suspend fun <R> withCloudBackendServer(
 
     val backgroundScope = supervisorChildScope()
     // Only a lost environment connection is generation-wide. One ACP process exit is handled by its transport.
-    activeHub.onAcpEnvironmentDisconnected = { envId, generation ->
-        for (session in services.sessionRepository.openSessions.value.values) {
-            runCatching { session.runtime.onEnvironmentDisconnected(envId, generation) }
-        }
-    }
+    activeHub.onAcpEnvironmentDisconnected = acpBridges?.let { it::onEnvironmentDisconnected }
+    val activeTurnStore = turnStore ?: services.sessionRepository.turnStore
+    val routerNotifications = eventNotifications ?: EventRouterNotifications(database, router, backgroundScope)
     val awaitEventSources = CloudAwaitEventSources(
         environmentTerminalStore,
         services.sessionRepository,
-        services.runtime,
         database,
+        router,
     )
-    val awaitEvents = AwaitEventsCoordinator(awaitEventSources::observe, activeHub.clock)
+    val awaitEvents = AwaitEventsCoordinator(awaitEventSources, routerNotifications, activeHub.clock)
+    val terminalOperations = environmentTerminalStore?.let { CloudTerminalOperations(activeHub, it) }
+    val cliDraining = CompletableDeferred<Unit>()
     val businessSubscriptions = CloudBusinessSubscriptions(backgroundScope, config)
     val businessAuthentication = CloudBusinessAuthentication(
-        config, trustedProxies, database, tokenStore, effectiveRegistry,
-    ) { host ->
-        // Inspect the current owner, never open/renew an Agent for authentication. The credential
-        // already binds its environment; an older connection generation cannot authenticate.
-        val owner = services.sessionRepository.openSessions.value[host.agentId]
-        owner != null && owner.isActive && owner.runtime.invocationId == host.invocationId &&
-            activeHub.activeGeneration(host.environmentId) == host.connectionGeneration &&
-            services.sessionRepository.getAgentCwd(host.agentId)?.environmentId == host.environmentId.value &&
-            services.sessionRepository.openSessions.value[host.agentId] === owner && owner.isActive &&
-            activeHub.activeGeneration(host.environmentId) == host.connectionGeneration
-    }
+        config, trustedProxies, database, tokenStore, effectiveRegistry, activeHub, activeTurnStore,
+        acpBridges, environmentTerminalStore,
+    )
+    val cliBackend = CloudCliBackend(
+        services, activeTurnStore, terminalOperations, environmentConnectStore, oauthAttemptStore,
+        resolvedBackendUrl::get, activeHub.clock,
+    )
+    val cliEngine = createCliCoreEngine(cliBackend, configureStreaming = {
+        registerCliEventAwaitCommand(awaitEvents.asCliEventAwaitBackend(activeHub.clock))
+        registerCliTerminalFollowCommand(
+            environmentTerminalStore?.asCliTerminalFollowBackend(draining = cliDraining) ?: object : CliTerminalFollowBackend {
+                override suspend fun validateFollow(ref: io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef, offset: ULong) =
+                    rejectBusiness(BusinessErrorCode.UNAVAILABLE)
+                override fun follow(ref: io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef, offset: ULong) =
+                    rejectBusiness(BusinessErrorCode.UNAVAILABLE)
+            },
+        )
+        registerCliAskWaitCommands(createPostgresCliAskWaitBackend(
+            createAskUser = cliBackend::createAskUser,
+            findAskUser = { agentId, askId -> cliBackend.listAskUsers(agentId).firstOrNull { it.askId == askId } },
+            postgresEventRouter = router,
+            notifications = routerNotifications,
+            draining = cliDraining,
+            clock = activeHub.clock,
+        ))
+        registerCliOAuthCommands(cliBackend)
+        registerCliImageCommand { agentId, arguments ->
+            if (agentId == null) services.providerTools.generateGlobalImage(arguments)
+            else services.agent.generateImage(agentId, arguments)
+        }
+        registerCliAgentSqlCommand(CliAgentSqlBackend.fromPostgresDatabase(database))
+    })
 
     effectiveRegistry.setRevocationListener { revokedIds ->
         if (revokedIds.isEmpty()) return@setRevocationListener
@@ -253,17 +296,14 @@ public suspend fun <R> withCloudBackendServer(
                 cliAssets = cliAssetService,
             )
 
-            installCloudBusinessRoutes(businessAuthentication::authenticate, businessSubscriptions, commandAdmission, legacy = { call, _ ->
-                BusinessLegacyServices(services.globalWithAccess(cloudAccess(call)), services.runtime)
-            }) {
+            installCloudBusinessRoutes(businessAuthentication, businessSubscriptions, commandAdmission, access = ::cloudAccess) {
                 registerGlobalDomains(services)
-                registerAgentDomains(CloudAgentWorkspaceService(services, environmentBridge))
+                registerAgentDomains(services, CloudAgentWorkspaceService(services, environmentBridge, activeHub.clock))
                 registerOAuthDomains(services, oauthAttemptStore)
-                registerAwaitEventDomain(awaitEvents)
-                environmentTerminalStore?.let { registerEnvironmentTerminalDomains(activeHub, it) }
-                activeTextStore?.let { registerActiveTextDomains(services, it) }
+                terminalOperations?.let { registerEnvironmentTerminalDomains(it) }
                 registerSubscriptionMultiplexer(subscriptionMultiplexer)
             }
+            route(BusinessHttpPrefix) { installCloudCliRoute(businessAuthentication, cliEngine) }
 
             route("/rpc/v1") {
                 install(NoStoreHeadersPlugin)
@@ -295,16 +335,23 @@ public suspend fun <R> withCloudBackendServer(
     var primaryError: Throwable? = null
     var turnWorkerScope: CoroutineScope? = null
     var turnExecutionScope: CoroutineScope? = null
+    var routerWorkers: EventRouterWorkers? = null
     val notificationHookDispatcher = CloudNotificationHookDispatcher(
         parentScope = this,
-        notifications = services.notifications,
+        events = merge(
+            (activeTurnStore as? CloudTurnStreaming)?.hookEvents ?: emptyFlow(),
+            services.notifications.mapNotNull { notice -> notice.toCloudAskHookEvent(services.sessionRepository) },
+        ),
         hooksProvider = { services.settings.unified.current.backend.hooks },
-        database = database,
+        agents = services.sessionRepository,
         hub = activeHub,
     )
     try {
         // Register in-process bounded notification hook dispatcher BEFORE readiness (§2.3.4).
         notificationHookDispatcher.start()
+        routerWorkers = EventRouterWorkers(database, router, backgroundScope, routerNotifications, delivery = { entry ->
+            deliverCloudEventWakeup(entry, activeTurnStore, services.sessionRepository)
+        })
         engine.startSuspend(wait = false)
         if (bootstrapCode != null) {
             serverLogger.warn { "No administrator is configured. One-time browser setup code: $bootstrapCode" }
@@ -327,7 +374,7 @@ public suspend fun <R> withCloudBackendServer(
             }
         }
         environmentTerminalStore?.let {
-            startEnvironmentTerminalLeaseReaper(backgroundScope, activeHub, it, activeHub.clock)
+            startEnvironmentTerminalLeaseReaper(backgroundScope, activeHub, it, activeHub.clock, emitTerminalEvent = router::emit)
         }
         // Start bounded periodic PG re-verification for active persistent environment connections (§1.5.3).
         backgroundScope.launch(CoroutineName("cloud-auth-reverify")) {
@@ -346,7 +393,10 @@ public suspend fun <R> withCloudBackendServer(
         val activeTurnWatchdog = if (turnStore != null) {
             val workerScope = supervisorChildScope().also { turnWorkerScope = it }
             // Explicitly joined below: server cancellation must stop consumers before cancelling turns.
-            val turnScope = CoroutineScope(coroutineContext + SupervisorJob() + CoroutineName("cloud-turn-execution"))
+            val turnScope = CoroutineScope(
+                coroutineContext + SupervisorJob() + CoroutineName("cloud-turn-execution") +
+                    (CloudTelemetry.active()?.turnObserver ?: EmptyCoroutineContext),
+            )
                 .also { turnExecutionScope = it }
             startCloudTurnWorkers(
                 workerScope = workerScope,
@@ -379,11 +429,15 @@ public suspend fun <R> withCloudBackendServer(
     } finally {
         try {
             withContext(NonCancellable) {
+                awaitEvents.beginDrain()
+                cliDraining.complete(Unit)
                 businessSubscriptions.stop()
                 try {
                     try {
                         turnWorkerScope?.cancelAndJoin()
                         turnExecutionScope?.cancelAndJoin()
+                        routerWorkers?.close()
+                        if (eventNotifications == null) routerNotifications.close()
                         backgroundScope.cancelAndJoin()
                         drainSessionsOnShutdown()
                     } finally {
@@ -403,7 +457,6 @@ public suspend fun <R> withCloudBackendServer(
                         detachEnvTokenListener()
                         runCatching { oauthAttemptStore.close() }
                         runCatching { subscriptionMultiplexer.close() }
-                        runCatching { activeTextStore?.close() }
                         runCatching { environmentTerminalStore?.close() }
                     }
                 }
@@ -434,14 +487,12 @@ private fun startCloudTurnWorkers(
         val wakeupWorker = TurnWakeupWorker(
             source = turnWakeupSource,
             prefetch = config.turnWakeupPrefetch,
-            isTerminalRejection = { it is AgentResumeNotAdmittedException },
         ) { agentId ->
             handleCloudTurnWakeup(
                 agentId = agentId,
                 turnStore = turnStore,
                 sessionRepository = services.sessionRepository,
                 turnScope = turnScope,
-                configureControlExecutor = services::configureControlExecutor,
             )
         }
         activeWakeupWorkerRef.set(wakeupWorker)
