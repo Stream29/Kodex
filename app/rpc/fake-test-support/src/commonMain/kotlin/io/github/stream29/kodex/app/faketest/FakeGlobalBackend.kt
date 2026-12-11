@@ -17,7 +17,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
@@ -248,11 +248,11 @@ internal class FakeGlobalBackend(
         return runCatching { SystemFileSystem.resolve(candidate) }.getOrElse { candidate }
     }
 
-    private fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult {
+    internal fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult {
         val envId = query.environmentId ?: return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentRequired)
         directoryFailure(envId)?.let { return DirectoryValidationResult.Failure(it) }
         val raw = query.path.trim()
-        if (raw.isEmpty()) return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
+        if (raw.isEmpty() || '\u0000' in raw) return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
         val path = resolvePath(raw, query.launchBaseDirectory)
             ?: return DirectoryValidationResult.Failure(DirectoryQueryFailure.InvalidPath)
         if (SystemFileSystem.metadataOrNull(path)?.isDirectory == true) {
@@ -500,7 +500,7 @@ internal class FakeGlobalBackend(
             val ask = (agent.storage.getLastCommitsIn(0..latest, AgentCommitType.AskUserTypes, 1)
                 .lastOrNull()?.commit as? AskUserSnapshot)?.entries?.any { it.answer == null } == true
             val wait = (agent.storage.getLastCommitsIn(0..latest, setOf(AgentCommitType.UnstableSnapshot), 1)
-                .lastOrNull()?.commit as? UnstableSnapshot)?.events?.any { it is PendingAwait } == true
+                .lastOrNull()?.commit as? UnstableSnapshot)?.events?.any { it is PendingAwaitRecord } == true
             return ask to wait
         }
 

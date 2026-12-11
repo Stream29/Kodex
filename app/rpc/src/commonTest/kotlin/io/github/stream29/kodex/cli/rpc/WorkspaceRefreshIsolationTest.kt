@@ -69,7 +69,6 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
@@ -182,7 +181,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals(staged, agent.pendingWorkspace.value)
             assertEquals(initial, agent.workspace.value)
             assertEquals(acp, agent.settings.value.runner.providerConfig)
-            assertEquals(0, http.count("A38"))
+            assertEquals(0, http.count(S.switchLlm.id))
             withTimeout(5.seconds) {
                 agent.runtimeConfiguration.state.first { it.runner == RuntimeRunnerConfiguration.Unselected("remote") }
                 agent.composer.state.first { !it.submitEnabled }
@@ -194,24 +193,24 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             val selection = RuntimeMenuSelection.ResponsesModel(
                 "test-provider", OpenAiModelId("new-model"), ReasoningEffort.High, ServiceTier.Fast,
             )
-            http.a38Handler = { ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy) }
+            http.executionHandler = { ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy) }
             assertIs<RuntimeConfigurationResult.Rejected>(agent.runtimeConfiguration.select(selection))
             assertEquals(staged, agent.pendingWorkspace.value)
-            http.a38Handler = { request ->
+            http.executionHandler = { request ->
                 assertEquals(staged, request.targetCwd)
                 val provider = assertIs<AgentProviderConfig.Responses>(request.targetProviderConfig)
                 assertEquals(selection.model, provider.model)
                 ReconfigureAgentExecutionResult.Updated(http.latestIndexFlow.value, staged, AgentRunnerSettings.fresh(provider))
             }
             assertEquals(RuntimeConfigurationResult.Applied, agent.runtimeConfiguration.select(selection))
-            assertEquals(2, http.count("A38"))
+            assertEquals(2, http.count(S.switchLlm.id))
             assertEquals(staged, agent.workspace.value)
             assertNull(agent.pendingWorkspace.value)
             withTimeout(5.seconds) { agent.composer.state.first { it.submitEnabled } }
         }
     }
 
-    test("active ACP uses a typed patch for a single option and drops staging on a confirmed external workspace change") {
+    test("active ACP patches option sets and removals and drops staging on an external workspace change") {
         val initial = AgentCwd("local", "/workspace")
         val provider = AgentProviderConfig.Acp("local-acp", mapOf("mode" to "review"))
         val http = WorkspaceFaultHttpClient(
@@ -224,21 +223,16 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             withTimeout(5.seconds) { runtime.state.first { (it.runner as? RuntimeRunnerConfiguration.Acp)?.online == true } }
             assertEquals(RuntimeConfigurationResult.Applied,
                 runtime.select(RuntimeMenuSelection.AcpConfiguration("local-acp", mapOf("mode" to "code"))))
-            assertEquals(1, http.count("A44"))
+            assertEquals(1, http.count(S.switchLlm.id))
             assertEquals(ExecutionConfigurationIntent.Patch.AcpOption("mode", "code"), http.lastExecutionControl?.intent)
-            assertEquals(0, http.count("A38"))
-            assertEquals(0, http.count("A42"))
-            val multiple = mapOf("mode" to "plan", "model" to "fast")
-            http.a38Handler = { request ->
-                assertEquals(initial, request.targetCwd)
-                assertEquals(AgentProviderConfig.Acp("local-acp", multiple), request.targetProviderConfig)
-                ReconfigureAgentExecutionResult.Updated(http.latestIndexFlow.value, initial,
-                    AgentRunnerSettings.fresh(request.targetProviderConfig))
-            }
+            val multiple = mapOf("model" to "fast", "level" to "high")
             assertEquals(RuntimeConfigurationResult.Applied,
                 runtime.select(RuntimeMenuSelection.AcpConfiguration("local-acp", multiple)))
-            assertEquals(1, http.count("A44"))
-            assertEquals(1, http.count("A38"))
+            assertEquals(2, http.count(S.switchLlm.id))
+            assertEquals(
+                ExecutionConfigurationIntent.Patch.AcpOptions(multiple + ("mode" to null)),
+                http.lastExecutionControl?.intent,
+            )
 
             val staged = AgentCwd("remote", "/staged")
             agent.updateWorkspace(initial.environmentId, initial.path, staged.environmentId, staged.path)
@@ -247,7 +241,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
                 runtime.select(RuntimeMenuSelection.AcpConfiguration("local-acp", multiple))
             }
             assertEquals(staged, agent.pendingWorkspace.value)
-            assertEquals(1, http.count("A38"))
+            assertEquals(2, http.count(S.switchLlm.id))
             val external = initial.copy(path = "/external")
             http.commitWorkspace(external, AgentRunnerSettings.fresh(provider))
             withTimeout(5.seconds) {
@@ -297,7 +291,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             }
         }
     }
-    test("A38 model reconfiguration distinguishes rejection, unconfirmed receipt, cancellation and success") {
+    test("A61 model reconfiguration distinguishes rejection, unconfirmed receipt, cancellation and success") {
         val originalWorkspace = AgentCwd("local", "/workspace")
         val http = WorkspaceFaultHttpClient(originalWorkspace)
         http.enqueueG39Stream(initialNonce = 1L)
@@ -311,28 +305,28 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             )
             val originalRunner = agent.settings.value.runner
             val busy = ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy, "Server busy")
-            http.a38Handler = { busy }
+            http.executionHandler = { busy }
             val rejection = assertIs<RuntimeConfigurationResult.Rejected>(vm.select(selection))
             assertEquals(busy, rejection.rejection)
             assertEquals(originalRunner, agent.settings.value.runner)
             assertEquals(originalWorkspace, agent.workspace.value)
-            assertEquals(1, http.count("A38"))
+            assertEquals(1, http.count(S.switchLlm.id))
 
-            http.a38Handler = { throw BusinessCallException(BusinessCallFailure.Unconfirmed) }
+            http.executionHandler = { throw BusinessCallException(BusinessCallFailure.Unconfirmed) }
             val refreshed = AgentCwd("local", "/confirmed-by-read")
             http.backendWorkspace = refreshed
             val unknown = assertFailsWith<IllegalStateException> { vm.select(selection) }
             assertTrue(unknown.message.orEmpty().contains("Could not confirm"))
             assertEquals(refreshed, agent.workspace.value)
-            assertEquals(2, http.count("A38"))
+            assertEquals(2, http.count(S.switchLlm.id))
 
             val cancellation = CancellationException("Configuration caller cancelled")
-            http.a38Handler = { throw cancellation }
+            http.executionHandler = { throw cancellation }
             val observed = assertFailsWith<CancellationException> { vm.select(selection) }
             assertSame(cancellation, generateSequence(observed as Throwable) { it.cause }.last())
-            assertEquals(3, http.count("A38"))
+            assertEquals(3, http.count(S.switchLlm.id))
 
-            http.a38Handler = { request ->
+            http.executionHandler = { request ->
                 assertEquals(refreshed, request.targetCwd)
                 val runner = assertIs<AgentProviderConfig.Responses>(request.targetProviderConfig)
                 assertEquals(selection.model, runner.model)
@@ -340,11 +334,11 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
                 ReconfigureAgentExecutionResult.Updated(http.latestIndexFlow.value, refreshed, AgentRunnerSettings.fresh(runner))
             }
             assertEquals(RuntimeConfigurationResult.Applied, vm.select(selection))
-            assertEquals(4, http.count("A38"))
+            assertEquals(4, http.count(S.switchLlm.id))
         }
     }
 
-    test("workspace picker retains its original A38 target across failed, cancelled and successful attempts") {
+    test("workspace picker retains its original A61 target across failed, cancelled and successful attempts") {
         val original = AgentCwd("local", "/workspace")
         val http = WorkspaceFaultHttpClient(original)
         http.enqueueG39Stream(initialNonce = 1L)
@@ -358,28 +352,53 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             val picker = assertIs<WorkspaceDirectoryViewModel>(popup.viewModel)
 
             val busyMessage = "Cannot reconfigure execution while a turn is running."
-            http.a38Handler = { ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy, busyMessage) }
+            http.executionHandler = { ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy, busyMessage) }
             assertEquals(false, picker.select(picker.picker, "/busy"))
             assertEquals(busyMessage, picker.draft.value.error)
             assertEquals(original, agent.workspace.value)
             assertSame(popup, root.popup.value)
 
             val unexpected = IllegalStateException("Workspace transport failure")
-            http.a38Handler = { throw unexpected }
+            http.executionHandler = { throw unexpected }
             assertEquals(false, picker.select(picker.picker, "/failure"))
             assertEquals(unexpected.message, picker.draft.value.error)
 
             val cancellation = CancellationException("Workspace submission cancelled")
-            http.a38Handler = { throw cancellation }
+            http.executionHandler = { throw cancellation }
             val observed = assertFailsWith<CancellationException> { picker.select(picker.picker, "/cancelled") }
             assertSame(cancellation, generateSequence(observed as Throwable) { it.cause }.last())
             assertEquals(false, picker.draft.value.submitting)
             assertSame(popup, root.popup.value)
 
-            http.a38Handler = null
+            http.executionHandler = null
             assertTrue(picker.select(picker.picker, "/confirmed"))
             assertEquals(AgentCwd("local", "/confirmed"), agent.workspace.value)
-            assertEquals(4, http.count("A38"))
+            assertEquals(ExecutionConfigurationIntent.Patch.Workspace(AgentCwd("local", "/confirmed")), http.lastExecutionControl?.intent)
+            assertEquals(4, http.count(S.switchLlm.id))
+        }
+    }
+
+    test("a directory patch observes the daemon-canonical path without replacing the runner") {
+        val original = AgentCwd("local", "/workspace")
+        val canonical = original.copy(path = "/canonical/project")
+        val http = WorkspaceFaultHttpClient(original)
+        http.executionHandler = { request ->
+            assertEquals(original.copy(path = "../project"), request.targetCwd)
+            ReconfigureAgentExecutionResult.Updated(4, canonical, AgentRunnerSettings.fresh(request.targetProviderConfig))
+        }
+        http.directoryValidation = { query ->
+            assertEquals(DirectoryQuery("../project", original.path, original.environmentId), query)
+            DirectoryValidationResult.Directory(canonical.path)
+        }
+        withFrontendApplication(httpFrontendServices(http), workingDirectory = original.path) { app ->
+            val tab = app.viewModel.openSession(WorkspaceTestSessionId)
+            val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
+            val runner = agent.settings.value.runner
+            withTimeout(5.seconds) { agent.updateWorkingDirectory("../project") }
+            assertEquals(canonical, agent.workspace.value)
+            assertEquals(runner, agent.settings.value.runner)
+            assertEquals(ExecutionConfigurationIntent.Patch.WorkingDirectory("../project"), http.lastExecutionControl?.intent)
+            assertEquals(1, http.count(S.switchLlm.id))
         }
     }
 
@@ -456,7 +475,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             withTimeout(5.seconds) { agent.turnState.first { it == TurnState.NotActive } }
             withTimeout(5.seconds) { agent.state.first { it == AgentStateSnapshot.AssistantFinal } }
 
-            // Attempting workspace edits or opening directory picker while Unsynced is blocked with ZERO A36/A11 writes.
+            // Unsynced state blocks workspace edits without emitting any writes.
             val pageTarget = AgentPageActionTarget(tab, agent) { root.navigation.value.selectedTab === tab }
             assertFailsWith<IllegalStateException> {
                 agent.updateWorkspace("local", "/workspace-1", "local", "/workspace-edited")
@@ -471,7 +490,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
                 root.openWorkingDirectoryPopup(agent)
             }
             assertEquals(ApplicationPopupState.Closed, root.popup.value)
-            assertEquals(0, http.count("A38"))
+            assertEquals(0, http.count(S.switchLlm.id))
             assertEquals(0, http.count("A11"))
 
             // Recovery Path 1: Subsequent normal G39 change notification syncs the new workspace and returns to Synced.
@@ -486,7 +505,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertSame(agent, tab.rootAgent.value)
             assertEquals(initialDraft, agent.composer.state.value.text)
             assertEquals(initialHistory.size, agent.history.historyItems.value.size)
-            assertEquals(0, http.count("A38"))
+            assertEquals(0, http.count(S.switchLlm.id))
 
             // Recovery Path 2: Fail A35 with Unconfirmed, verify no background retry loop, then recover via retryWorkspaceSync().
             http.backendWorkspace = AgentCwd("local", "/workspace-3")
@@ -521,9 +540,9 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals("local", agent.environmentId.value)
             assertSame(agent, tab.rootAgent.value)
             assertEquals(initialDraft, agent.composer.state.value.text)
-            // Healthy G39 was not needlessly reopened; zero A36 writes emitted.
+            // Healthy G39 was not needlessly reopened, and no writes were emitted.
             assertEquals(1, http.g39Opens)
-            assertEquals(0, http.count("A38"))
+            assertEquals(0, http.count(S.switchLlm.id))
         }
     }
 
@@ -670,7 +689,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals(AgentCwd("remote", "/w4-coalesced-a"), agent.workspace.value)
             assertEquals(g39BeforeA + 1, http.g39Opens)
             assertEquals(a35BeforeA + 1, http.count("A35"))
-            assertEquals(0, http.count("A38"))
+            assertEquals(0, http.count(S.switchLlm.id))
 
             // 6. Coalescing test (Ordering B: A35 finishes BEFORE G39 emits SAME nonce 10L).
             stream4.fail(
@@ -714,7 +733,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals(AgentCwd("local", "/w5-coalesced-b"), agent.workspace.value)
             assertEquals(g39BeforeB + 1, http.g39Opens)
             assertEquals(a35BeforeB + 1, http.count("A35"))
-            assertEquals(0, http.count("A38"))
+            assertEquals(0, http.count(S.switchLlm.id))
             assertSame(agent, tab.rootAgent.value)
             assertEquals("keep-me-g39", agent.composer.state.value.text)
         }
@@ -864,7 +883,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
         }
     }
 
-    test("stale A35 responses never overwrite newer confirmed A36 updates or newer bindings, tab close cancels G39/A35 cleanly, popup confirm while unsynced is blocked, and retry emits zero A36 replays") {
+    test("stale A35 responses never overwrite confirmed A61 updates or newer bindings, and sync retry never replays a write") {
         val http = WorkspaceFaultHttpClient(AgentCwd("local", "/w1"))
         val stream1 = http.enqueueG39Stream(initialNonce = 1L)
 
@@ -875,7 +894,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             withTimeout(5.seconds) { tab1.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
             withTimeout(5.seconds) { stream1.subscribed.await() }
 
-            // 1. Stale/late A35 response arriving AFTER a newer confirmed updateWorkspace (A36) must NOT overwrite it.
+            // 1. A late A35 response cannot overwrite a confirmed workspace update.
             val staleSuccessGate = SimpleGate()
             var staleSuccessDelivered = false
             http.a35Handler = {
@@ -891,12 +910,12 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             stream1.emit(2L)
             withTimeout(5.seconds) { staleSuccessGate.entered.await() }
 
-            // While stale A35 is in flight, perform a confirmed A36 updateWorkspace.
+            // While stale A35 is in flight, perform a confirmed A61 workspace update.
             val confirmed2 = agent1.updateWorkspace("local", "/w1", "remote", "/w2-confirmed")
             assertEquals(AgentCwd("remote", "/w2-confirmed"), confirmed2)
             assertEquals(AgentCwd("remote", "/w2-confirmed"), agent1.workspace.value)
             assertEquals("remote", tab1.environmentId.value)
-            assertEquals(1, http.count("A38"))
+            assertEquals(1, http.count(S.switchLlm.id))
 
             // Release the stale A35 response -> MUST NOT overwrite /w2-confirmed!
             staleSuccessGate.release.complete(Unit)
@@ -906,7 +925,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals("remote", tab1.environmentId.value)
             assertEquals(AgentWorkspaceSyncState.Synced, agent1.workspaceSyncState.value)
 
-            // 2. Stale/late A35 FAILURE arriving AFTER a newer confirmed A36 update must NOT mark workspace Unsynced.
+            // 2. A late A35 failure cannot mark a newer confirmed workspace Unsynced.
             val staleFailGate = SimpleGate()
             var staleFailDelivered = false
             http.a35Handler = {
@@ -928,14 +947,14 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
 
             val confirmed3 = agent1.updateWorkspace("remote", "/w2-confirmed", "local", "/w3-confirmed")
             assertEquals(AgentCwd("local", "/w3-confirmed"), confirmed3)
-            assertEquals(2, http.count("A38"))
+            assertEquals(2, http.count(S.switchLlm.id))
 
             staleFailGate.release.complete(Unit)
             delay(60)
             assertEquals(AgentCwd("local", "/w3-confirmed"), agent1.workspace.value)
             assertEquals(AgentWorkspaceSyncState.Synced, agent1.workspaceSyncState.value)
 
-            // 3. Open directory popup while Synced, then become Unsynced BEFORE confirming -> confirm is rejected cleanly & ZERO A36!
+            // 3. A directory popup opened while Synced cannot submit after workspace sync is lost.
             val pageTarget = AgentPageActionTarget(tab1, agent1) { root.navigation.value.selectedTab === tab1 }
             val popup = assertNotNull(root.openAgentWorkingDirectoryPopup(pageTarget))
             val workspacePopup = assertIs<WorkspaceDirectoryViewModel>(popup.viewModel)
@@ -953,16 +972,16 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
                 "Workspace is unsynced. Retry workspace sync before changing the working directory.",
                 workspacePopup.draft.value.error,
             )
-            assertEquals(2, http.count("A38"))
+            assertEquals(2, http.count(S.switchLlm.id))
             root.dismissPopup(popup)
 
-            // Recover sync back to Synced before closing tab1 (zero A36 replay during retry!).
+            // Recover sync before closing tab1, without replaying a write.
             http.a35Handler = null
             agent1.retryWorkspaceSync()
             withTimeout(5.seconds) {
                 agent1.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
             }
-            assertEquals(2, http.count("A38"))
+            assertEquals(2, http.count(S.switchLlm.id))
 
             // 4. Closing tab cancels in-flight A35 AND G39 cleanly.
             val cancelGate = SimpleGate()
@@ -996,9 +1015,9 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             delay(50)
             assertEquals(a35BeforeClosedRetry, http.count("A35"))
             assertEquals(g39BeforeClosedRetry, http.g39Opens)
-            assertEquals(2, http.count("A38"))
+            assertEquals(2, http.count(S.switchLlm.id))
 
-            // 5. Reopen tab -> fresh binding with newer workspace, clean G39, and manual retry emits zero A36 replays.
+            // 5. Reopen the tab with a fresh binding and no replay of earlier updates.
             http.a35Handler = null
             http.backendWorkspace = AgentCwd("remote", "/w4-reopened")
             val stream2 = http.enqueueG39Stream(initialNonce = 20L)
@@ -1014,7 +1033,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             assertEquals(AgentWorkspaceSyncState.Synced, agent2.workspaceSyncState.value)
             assertEquals(1, http.activeG39Streams)
 
-            // Calling retryWorkspaceSync() on reopened tab refreshes A35 and never replays A36.
+            // Calling retryWorkspaceSync() on the reopened tab only reads A35.
             val a35BeforeReopenRetry = http.count("A35")
             agent2.retryWorkspaceSync()
             withTimeout(5.seconds) {
@@ -1023,7 +1042,7 @@ val workspaceRefreshIsolationTest by testSuite(compartment = { TestCompartment.R
             withTimeout(5.seconds) {
                 agent2.workspaceSyncState.first { it is AgentWorkspaceSyncState.Synced }
             }
-            assertEquals(2, http.count("A38"))
+            assertEquals(2, http.count(S.switchLlm.id))
 
             // Clean close of reopened tab releases all subscriptions.
             assertTrue(root.closeTab(tab2))
@@ -1148,7 +1167,8 @@ private class WorkspaceFaultHttpClient(
 
     var backendWorkspace: AgentCwd = initialWorkspace
     var a35Handler: (suspend () -> AgentCwd)? = null
-    var a38Handler: (suspend (ReconfigureAgentExecutionRequest) -> ReconfigureAgentExecutionResult)? = null
+    var executionHandler: (suspend (ReconfigureAgentExecutionRequest) -> ReconfigureAgentExecutionResult)? = null
+    var directoryValidation: (DirectoryQuery) -> DirectoryValidationResult = { DirectoryValidationResult.Directory(it.path) }
     val cacheNonceFlow = MutableStateFlow(100L)
     val latestIndexFlow = MutableStateFlow(2)
     val turnStateFlow = MutableStateFlow<TurnState>(TurnState.NotActive)
@@ -1243,10 +1263,7 @@ private class WorkspaceFaultHttpClient(
                     children = emptyList(),
                 )
             }
-            G.validateDirectory.id -> {
-                val query = body as DirectoryQuery
-                DirectoryValidationResult.Directory(query.path)
-            }
+            G.validateDirectory.id -> directoryValidation(body as DirectoryQuery)
             S.submit.id -> {
                 check(spawnRequest != null)
                 val req = body as TurnControlRequests.Submit
@@ -1265,28 +1282,26 @@ private class WorkspaceFaultHttpClient(
                 val req = body as TurnControlRequests.SwitchLlm
                 val targetCommits = if (isChild) childCommits else rootCommits
                 val targetTail = if (isChild) childTail else latestIndexFlow
+                val latestSettings = targetCommits.value.last { it.commit is KodexAgentSettings }.commit as KodexAgentSettings
+                lastExecutionControl = TurnControl.ReconfigureExecution(req.commandId, req.targetEpoch, req.intent)
                 when (val intent = req.intent) {
-                    is ExecutionConfigurationIntent.Patch.AcpOption -> {
-                        routeCounts.update { it + "A44" }
-                        lastExecutionControl = TurnControl.ReconfigureExecution(req.commandId, req.targetEpoch, intent)
-                        val latestSettings = targetCommits.value.last { it.commit is KodexAgentSettings }.commit as KodexAgentSettings
+                    is ExecutionConfigurationIntent.Patch.AcpOption, is ExecutionConfigurationIntent.Patch.AcpOptions -> {
                         val acp = latestSettings.runner as AgentRunnerSettings.Acp
+                        val overrides = acp.providerConfig.configOverrides.toMutableMap()
+                        requireNotNull(intent.acpOverrideChanges()).forEach { (id, value) ->
+                            if (value == null) overrides.remove(id) else overrides[id] = value
+                        }
                         val updatedSettings = latestSettings.copy(
-                            runner = acp.copy(
-                                providerConfig = acp.providerConfig.copy(
-                                    configOverrides = intent.value?.let {
-                                        acp.providerConfig.configOverrides + (intent.id to it)
-                                    } ?: (acp.providerConfig.configOverrides - intent.id),
-                                ),
-                            ),
+                            runner = acp.copy(providerConfig = acp.providerConfig.copy(configOverrides = overrides)),
                         )
                         val nextIndex = targetTail.value + 1
                         targetCommits.update { it + IndexedAgentCommit(nextIndex, updatedSettings, ts) }
                         targetTail.value = nextIndex
                     }
-                    is ExecutionConfigurationIntent.Target -> {
-                        routeCounts.update { it + "A38" }
-                        val provider = when (val runner = intent.runner) {
+                    is ExecutionConfigurationIntent.Target, is ExecutionConfigurationIntent.Patch.Workspace,
+                    is ExecutionConfigurationIntent.Patch.WorkingDirectory -> {
+                        val target = intent as? ExecutionConfigurationIntent.Target
+                        val provider = when (val runner = target?.runner) {
                             is ExecutionRunnerTarget.Acp -> AgentProviderConfig.Acp(runner.clientConfigId, runner.configOverrides)
                             is ExecutionRunnerTarget.Responses -> AgentProviderConfig.Responses(
                                 providerId = runner.providerId ?: "test-provider",
@@ -1294,26 +1309,32 @@ private class WorkspaceFaultHttpClient(
                                 reasoningEffort = runner.reasoning.effort,
                                 serviceTier = runner.serviceTier,
                             )
+                            null -> latestSettings.runner.providerConfig
+                        }
+                        val cwd = when (intent) {
+                            is ExecutionConfigurationIntent.Target -> intent.cwd
+                            is ExecutionConfigurationIntent.Patch.Workspace -> intent.cwd
+                            is ExecutionConfigurationIntent.Patch.WorkingDirectory -> latestSettings.cwd.copy(path = intent.value)
+                            else -> error("Expected a workspace intent.")
                         }
                         val compatReq = ReconfigureAgentExecutionRequest(
                             expectNonce = req.targetEpoch?.value?.toString(),
-                            targetCwd = intent.cwd,
+                            targetCwd = cwd,
                             targetProviderConfig = provider,
                         )
-                        val handler = a38Handler
+                        val handler = executionHandler
                         val outcome = if (handler != null) handler(compatReq) else {
                             if (isChild) childWorkspace.value = compatReq.targetCwd else backendWorkspace = compatReq.targetCwd
                             ReconfigureAgentExecutionResult.Updated(
                                 commitIndex = targetTail.value + 1,
                                 workspace = compatReq.targetCwd,
-                                runner = AgentRunnerSettings.fresh(compatReq.targetProviderConfig),
+                                runner = if (target == null) latestSettings.runner else AgentRunnerSettings.fresh(provider),
                                 compacted = false,
                             )
                         }
                         when (outcome) {
                             is ReconfigureAgentExecutionResult.Updated -> {
                                 if (isChild) childWorkspace.value = outcome.workspace else backendWorkspace = outcome.workspace
-                                val latestSettings = targetCommits.value.last { it.commit is KodexAgentSettings }.commit as KodexAgentSettings
                                 val updatedSettings = latestSettings.copy(cwd = outcome.workspace, runner = outcome.runner)
                                 val nextIndex = maxOf(targetTail.value + 1, outcome.commitIndex)
                                 targetCommits.update { it + IndexedAgentCommit(nextIndex, updatedSettings, ts) }
@@ -1327,26 +1348,12 @@ private class WorkspaceFaultHttpClient(
                         }
                     }
                     else -> {
-                        routeCounts.update { it + "A44" }
-                        lastExecutionControl = TurnControl.ReconfigureExecution(req.commandId, req.targetEpoch, intent)
-                        val latestSettings = targetCommits.value.last { it.commit is KodexAgentSettings }.commit as KodexAgentSettings
                         val nextIndex = targetTail.value + 1
                         targetCommits.update { it + IndexedAgentCommit(nextIndex, latestSettings, ts) }
                         targetTail.value = nextIndex
                     }
                 }
                 TurnControlAccepted(req.commandId)
-            }
-            A.compareAndSetWorkspace.id -> {
-                val req = body as BusinessRequests.CompareAndSet<AgentCwd>
-                if (req.expect == backendWorkspace) {
-                    backendWorkspace = req.update
-                    AgentWorkspaceUpdateResult.Updated(backendWorkspace)
-                } else {
-                    AgentWorkspaceUpdateResult.Rejected(
-                        io.github.stream29.kodex.rpc.models.AgentWorkspaceRejection.BaselineMismatch,
-                    )
-                }
             }
             A.summarizeWorkIntervals.id -> emptyList<WorkIntervalSummary>()
             A.countCommitsIn.id -> {

@@ -469,13 +469,13 @@ internal class RpcAgentViewModel(
             if (staged == null && targetCwd == current.cwd && previous?.clientConfigId == configuration.clientConfigId) {
                 val changed = (previous.configOverrides.keys + configuration.configOverrides.keys).filter {
                     previous.configOverrides[it] != configuration.configOverrides[it]
-                }
+                }.associateWith { configuration.configOverrides[it] }
                 if (changed.isEmpty()) return@withLock RuntimeConfigurationResult.Applied
-                val id = changed.singleOrNull()
-                val value = id?.let { configuration.configOverrides[it] }
-                if (id != null && value != null) {
-                    return@withLock applyExecutionPatch(ExecutionConfigurationIntent.Patch.AcpOption(id, value), targetCwd)
-                }
+                val single = changed.entries.singleOrNull()
+                val patch = if (single?.value != null) {
+                    ExecutionConfigurationIntent.Patch.AcpOption(single.key, single.value)
+                } else ExecutionConfigurationIntent.Patch.AcpOptions(changed)
+                return@withLock applyExecutionPatch(patch, targetCwd)
             }
         }
         if (staged == null) {
@@ -536,16 +536,17 @@ internal class RpcAgentViewModel(
     override suspend fun updateModel(model: OpenAiModelId): Unit =
         reconfigureResponses { it.copy(model = model) }
 
-    override suspend fun updateWorkingDirectory(workingDirectory: String) {
+    override suspend fun updateWorkingDirectory(workingDirectory: String): Unit = executionMutex.withLock {
         check(workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
             "Workspace is unsynced. Retry workspace sync before changing the working directory."
         }
         owner.ensureActive()
         binding.ensureActive()
-        val current = settings.value
-        reconfigureExecution(
-            targetCwd = (workspace.value ?: current.cwd).copy(path = workingDirectory),
-            targetProviderConfig = current.runner.providerConfig,
+        val current = workspace.value ?: settings.value.cwd
+        if (workingDirectory == current.path) return@withLock
+        updateWorkspaceThroughControl(
+            ExecutionConfigurationIntent.Patch.WorkingDirectory(workingDirectory),
+            current.copy(path = workingDirectory),
         )
     }
 
@@ -580,8 +581,14 @@ internal class RpcAgentViewModel(
             targetCwd = targetCwd,
             targetProviderConfig = targetProviderConfig,
         )
+        return observeWorkspaceWrite { binding.reconfigureExecution(request) }
+    }
+
+    private suspend fun observeWorkspaceWrite(
+        write: suspend () -> ReconfigureAgentExecutionResult,
+    ): ReconfigureAgentExecutionResult {
         val result = try {
-            binding.reconfigureExecution(request)
+            write()
         } catch (failure: BusinessCallException) {
             if (failure.failure is BusinessCallFailure.Unconfirmed && binding.hasWorkspaceApi) {
                 val refreshFailure = refreshWorkspaceAfterAmbiguousWrite()
@@ -659,10 +666,17 @@ internal class RpcAgentViewModel(
         }
         if (staged != null) pending.compareAndSet(staged, null)
         if (target == observed) return@withLock observed
-        reconfigureExecution(
-            targetCwd = target,
-            targetProviderConfig = current.runner.providerConfig,
-        ).cwd
+        updateWorkspaceThroughControl(ExecutionConfigurationIntent.Patch.Workspace(target), target)
+    }
+
+    private suspend fun updateWorkspaceThroughControl(
+        patch: ExecutionConfigurationIntent.Patch,
+        target: AgentCwd,
+    ): AgentCwd = when (val result = observeWorkspaceWrite {
+        binding.applyExecutionPatch(patch, checkOwner = owner::ensureActive)
+    }) {
+        is ReconfigureAgentExecutionResult.Updated -> result.workspace
+        is ReconfigureAgentExecutionResult.Rejected -> error(rejectionMessage(result, target.environmentId, target.path))
     }
 
     private suspend fun refreshWorkspaceAfterAmbiguousWrite(): Throwable? {

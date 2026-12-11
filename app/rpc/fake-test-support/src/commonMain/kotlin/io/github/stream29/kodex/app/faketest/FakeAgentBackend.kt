@@ -61,9 +61,10 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceRejection
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
 import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.StreamingDelta
@@ -143,6 +144,7 @@ internal class FakeAgentBackend(
     private val backendSettings: StateFlow<BackendSettings>,
     private val acpClientsFlow: StateFlow<List<AcpClientConfig>>,
     private val environmentsFlow: StateFlow<List<EnvironmentDescriptor>>,
+    private val validateDirectory: (DirectoryQuery) -> DirectoryValidationResult,
 ) {
     private val jobs = SupervisorJob(scope.coroutineContext[Job])
     private val turnScope = CoroutineScope(scope.coroutineContext + jobs)
@@ -282,7 +284,6 @@ internal class FakeAgentBackend(
         } }
         unary(A.compareAndSetSettings) { p, b -> compareAndSetSettings(p.agentId, b.expect, b.update) }
         unary(A.getWorkspace) { p, _ -> requireAgent(p.agentId).storage.getWorkspace() }
-        unary(A.compareAndSetWorkspace) { p, b -> compareAndSetWorkspace(p.agentId, b.expect, b.update) }
         unary(A.renameSession) { p, b -> rename(p.agentId, b.name) }
         unary(A.getAcpConfigOptions) { p, _ -> requireAgent(p.agentId).acpConfigOptions.value }
         stream(A.getAcpConfigOptionsFlow) { p, _ -> observeAgent(p.agentId) { it.acpConfigOptions } }
@@ -455,26 +456,6 @@ internal class FakeAgentBackend(
         }
     }
 
-    private suspend fun compareAndSetWorkspace(agentId: AgentId, expect: AgentCwd, update: AgentCwd): AgentWorkspaceUpdateResult {
-        val agent = requireAgent(agentId)
-        return agent.turnMutex.withLock {
-            val current = requireSettings(agent)
-            if (current.cwd != expect) return@withLock AgentWorkspaceUpdateResult.Rejected(AgentWorkspaceRejection.BaselineMismatch)
-            val reason = when (environmentsFlow.value.firstOrNull { it.environmentId.value == update.environmentId }?.status) {
-                null -> AgentWorkspaceRejection.UnknownEnvironment
-                EnvironmentStatus.Offline -> AgentWorkspaceRejection.EnvironmentOffline
-                EnvironmentStatus.Revoked -> AgentWorkspaceRejection.EnvironmentRevoked
-                EnvironmentStatus.Online -> null
-            }
-            if (reason != null) return@withLock AgentWorkspaceUpdateResult.Rejected(reason)
-            if (!providerMatchesEnvironment(current.runner.providerConfig, update)) {
-                return@withLock AgentWorkspaceUpdateResult.Rejected(AgentWorkspaceRejection.Unsupported)
-            }
-            writeSettings(agent, current, current.copy(cwd = update))
-            AgentWorkspaceUpdateResult.Updated(update)
-        }
-    }
-
     private suspend fun setAcpOption(agentId: AgentId, id: String, value: String): List<AcpConfigOption> {
         val agent = requireAgent(agentId)
         return agent.turnMutex.withLock {
@@ -644,6 +625,7 @@ internal class FakeAgentBackend(
                     invalidateGroup(agent, storage.getWorkspace())
                 }
             }
+            is TurnControl.AwaitTimeout -> controlFailure("Unsupported", "The fixture does not schedule await timeouts.")
             is TurnControl.Revert -> {
                 if (command.untilExclusive < 0 || command.untilExclusive.toLong() > index.toLong() + 1) {
                     controlFailure("INVALID_HISTORY_BOUNDARY", "Invalid exclusive history boundary: ${command.untilExclusive}.")
@@ -657,14 +639,26 @@ internal class FakeAgentBackend(
             is TurnControl.ReconfigureExecution -> {
                 val current = requireSettings(agent)
                 val next = current.applyIntent(command.intent)
-                    ?: controlFailure("INVALID_SETTINGS", "The execution configuration is not supported.")
+                    ?: controlFailure("Unsupported", "The execution configuration is not supported.")
+                if (command.intent is Patch.Workspace && current.runner is AgentRunnerSettings.Acp &&
+                    next.cwd.environmentId != current.cwd.environmentId
+                ) {
+                    controlFailure("AcpEnvironmentMismatch", "A workspace patch cannot move an ACP client to another environment.")
+                }
                 if (!providerMatchesEnvironment(next.runner.providerConfig, next.cwd)) {
-                    controlFailure("INVALID_SETTINGS", "The ACP client is configured for a different environment.")
+                    controlFailure("AcpEnvironmentMismatch", "The ACP client is configured for a different environment.")
                 }
-                if (environmentsFlow.value.none { it.environmentId.value == next.cwd.environmentId && it.status == EnvironmentStatus.Online }) {
+                val workspacePatch = command.intent is Patch.WorkingDirectory || command.intent is Patch.Workspace
+                if (workspacePatch && next.cwd != current.cwd) {
+                    val normalized = normalizeWorkspace(current.cwd, next.cwd)
+                    writeSettings(agent, current, next.copy(cwd = normalized))
+                } else if (environmentsFlow.value.none {
+                        it.environmentId.value == next.cwd.environmentId && it.status == EnvironmentStatus.Online
+                    }) {
                     controlFailure("INVALID_ENVIRONMENT_OR_DIRECTORY", "The requested environment is not online.")
+                } else {
+                    writeSettings(agent, current, next)
                 }
-                writeSettings(agent, current, next)
             }
         }
         return false
@@ -740,6 +734,24 @@ internal class FakeAgentBackend(
         if (state.phase is TurnPhase.RequestLlm) agent.turnState.value = state.copy(phase = TurnPhase.Running)
     }
 
+    private fun normalizeWorkspace(current: AgentCwd, target: AgentCwd): AgentCwd {
+        val base = current.path.takeIf { current.environmentId == target.environmentId }.orEmpty()
+        return when (val result = validateDirectory(DirectoryQuery(target.path, base, target.environmentId))) {
+            is DirectoryValidationResult.Directory -> target.copy(path = result.path)
+            is DirectoryValidationResult.Failure -> {
+                val code = when (result.reason) {
+                    DirectoryQueryFailure.InvalidPath, DirectoryQueryFailure.InvalidLaunchBase -> "InvalidPath"
+                    DirectoryQueryFailure.NotDirectory -> "NotDirectory"
+                    DirectoryQueryFailure.UnknownEnvironment -> "UnknownEnvironment"
+                    DirectoryQueryFailure.EnvironmentOffline -> "EnvironmentOffline"
+                    DirectoryQueryFailure.EnvironmentRevoked -> "EnvironmentRevoked"
+                    else -> "DirectoryUnavailable"
+                }
+                controlFailure(code, result.details ?: "The requested workspace directory is unavailable.")
+            }
+        }
+    }
+
     private fun KodexAgentSettings.applyIntent(intent: ExecutionConfigurationIntent): KodexAgentSettings? {
         val responses = runner as? AgentRunnerSettings.Responses
         val acp = runner as? AgentRunnerSettings.Acp
@@ -764,18 +776,24 @@ internal class FakeAgentBackend(
             is Patch.Includes -> responses?.copy(include = intent.value)
             is Patch.Text -> responses?.copy(text = intent.value)
             is Patch.PromptCacheKey -> responses?.copy(promptCacheKey = intent.value)
-            is Patch.AcpOption -> acp?.let {
+            is Patch.AcpOption, is Patch.AcpOptions -> acp?.let {
                 val config = it.providerConfig
-                val overrides = intent.value?.let { value -> config.configOverrides + (intent.id to value) }
-                    ?: config.configOverrides - intent.id
+                val changes = when (intent) {
+                    is Patch.AcpOption -> mapOf(intent.id to intent.value)
+                    is Patch.AcpOptions -> intent.overrides
+                }
+                val overrides = config.configOverrides.toMutableMap()
+                changes.forEach { (id, value) ->
+                    if (value == null) overrides.remove(id) else overrides[id] = value
+                }
                 it.copy(providerConfig = config.copy(configOverrides = overrides))
             }
-            is Patch.Environment, is Patch.WorkingDirectory -> runner
+            is Patch.Workspace, is Patch.WorkingDirectory -> runner
         } ?: return null
         val nextCwd = when (intent) {
             is ExecutionConfigurationIntent.Target -> intent.cwd
-            is Patch.Environment -> cwd.copy(environmentId = intent.value.takeIf(String::isNotBlank) ?: return null)
-            is Patch.WorkingDirectory -> cwd.copy(path = intent.value.takeIf(String::isNotBlank) ?: return null)
+            is Patch.Workspace -> intent.cwd
+            is Patch.WorkingDirectory -> cwd.copy(path = intent.value)
             else -> cwd
         }
         return copy(cwd = nextCwd, runner = nextRunner)
@@ -817,6 +835,7 @@ private fun TurnControl.kind(): String = when (this) {
     is TurnControl.Resume -> "resume"
     is TurnControl.Compact -> "compact"
     is TurnControl.ClearPending -> "clear_pending"
+    is TurnControl.AwaitTimeout -> "await_timeout"
     is TurnControl.ReconfigureExecution -> "reconfigure_execution"
     is TurnControl.Revert -> "revert"
 }

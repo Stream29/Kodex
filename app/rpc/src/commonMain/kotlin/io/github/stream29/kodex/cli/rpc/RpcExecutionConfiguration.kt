@@ -9,15 +9,17 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
 import io.github.stream29.kodex.app.runtimeconfiguration.configurationRejectionMessage
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
-import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import kotlinx.coroutines.flow.StateFlow
 import kotlin.uuid.Uuid
 
 internal fun KodexAgentSettings.singleResponsesPatch(
@@ -62,21 +64,28 @@ internal suspend fun BuiltInSessionCore.switchExecution(
     agentId: AgentId,
     intent: ExecutionConfigurationIntent,
     expectedEpoch: RevertClock,
-    acpOptions: StateFlow<List<AcpConfigOption>>,
+    validateDirectory: suspend (DirectoryQuery) -> DirectoryValidationResult,
 ): ReconfigureAgentExecutionResult {
     val commandId = Uuid.random().toString()
-    val optionsBefore = acpOptions.value
+    val optionsBefore = acpConfigOptions.value
+    // A live value can confirm a single set, but not the removal of a persisted override.
+    val liveOption = (intent as? Patch.AcpOption)?.takeIf { it.value != null }
     var applied: ReconfigureAgentExecutionResult.Updated? = null
     return try {
         observeCommand(commandId, { before ->
             if (before.revertClock != expectedEpoch) throw RevertClockMismatchException(expectedEpoch, before.revertClock)
             runtime.switchLlm(agentId, TurnControlRequests.SwitchLlm(commandId, expectedEpoch, intent))
-        }, extraObservation = if (intent is ExecutionConfigurationIntent.Patch.AcpOption) acpOptions else null) { before, now, _ ->
+        }, extraObservation = acpConfigOptions.takeIf { liveOption != null }) { before, now, _ ->
             if (now.headIndex > before.headIndex) {
                 val range = (before.headIndex + 1)..now.headIndex
                 val row = storage.getLastCommitsIn(range, AgentCommitType.SettingsTypes, 1, now.revertClock).lastOrNull()
                 val observed = row?.commit as? KodexAgentSettings
-                if (observed != null && observed.matchesExecution(intent)) {
+                val matches = observed?.matchesExecution(intent, validateDirectory) {
+                    (storage.getLastCommitsIn(
+                        0 until row.index, AgentCommitType.SettingsTypes, 1, now.revertClock,
+                    ).lastOrNull()?.commit as? KodexAgentSettings)?.cwd
+                }
+                if (observed != null && matches == true) {
                     applied = ReconfigureAgentExecutionResult.Updated(
                         row.index, observed.cwd, observed.runner,
                         storage.countCommitsIn(range, AgentCommitType.CompactionCheckpointTypes, now.revertClock) > 0,
@@ -84,9 +93,8 @@ internal suspend fun BuiltInSessionCore.switchExecution(
                     return@observeCommand true
                 }
             }
-            if (intent is ExecutionConfigurationIntent.Patch.AcpOption &&
-                acpOptions.value != optionsBefore &&
-                acpOptions.value.any { it.id == intent.id && it.currentValue == intent.value }
+            if (liveOption != null && acpConfigOptions.value != optionsBefore &&
+                acpConfigOptions.value.any { it.id == liveOption.id && it.currentValue == liveOption.value }
             ) {
                 val observed = settings.value
                 applied = ReconfigureAgentExecutionResult.Updated(now.headIndex, observed.cwd, observed.runner)
@@ -113,24 +121,65 @@ internal suspend fun BuiltInSessionCore.switchExecution(
     }
 }
 
-private fun KodexAgentSettings.matchesExecution(intent: ExecutionConfigurationIntent): Boolean {
+internal fun ExecutionConfigurationIntent.acpOverrideChanges(): Map<String, String?>? = when (this) {
+    is Patch.AcpOption -> mapOf(id to value)
+    is Patch.AcpOptions -> overrides
+    else -> null
+}
+
+private suspend fun KodexAgentSettings.matchesExecution(
+    intent: ExecutionConfigurationIntent,
+    validateDirectory: suspend (DirectoryQuery) -> DirectoryValidationResult,
+    previousCwd: suspend () -> AgentCwd?,
+): Boolean {
     val responses = runner as? AgentRunnerSettings.Responses
     val acp = runner as? AgentRunnerSettings.Acp
-    return when (intent) {
-        is ExecutionConfigurationIntent.Target -> cwd == intent.cwd && when (val target = intent.runner) {
-            is ExecutionRunnerTarget.Acp -> acp?.providerConfig == AgentProviderConfig.Acp(target.clientConfigId, target.configOverrides)
-            is ExecutionRunnerTarget.Responses -> responses != null &&
-                responses.providerConfig.model == target.model &&
-                (target.providerId == null || responses.providerConfig.providerId == target.providerId) &&
-                responses.reasoning == target.reasoning && responses.providerConfig.serviceTier == target.serviceTier &&
-                responses.toolChoice == target.toolChoice && responses.parallelToolCalls == target.parallelToolCalls &&
-                responses.include == target.include && responses.text == target.text &&
-                responses.promptCacheKey == target.promptCacheKey
+    fun matchesRunner(target: ExecutionRunnerTarget): Boolean = when (target) {
+        is ExecutionRunnerTarget.Acp -> acp?.providerConfig == AgentProviderConfig.Acp(target.clientConfigId, target.configOverrides)
+        is ExecutionRunnerTarget.Responses -> responses != null &&
+            responses.providerConfig.model == target.model &&
+            (target.providerId == null || responses.providerConfig.providerId == target.providerId) &&
+            responses.reasoning == target.reasoning && responses.providerConfig.serviceTier == target.serviceTier &&
+            responses.toolChoice == target.toolChoice && responses.parallelToolCalls == target.parallelToolCalls &&
+            responses.include == target.include && responses.text == target.text &&
+            responses.promptCacheKey == target.promptCacheKey
+    }
+    suspend fun matchesDirectory(target: AgentCwd, base: AgentCwd): Boolean {
+        if (cwd.environmentId != target.environmentId) return false
+        if (cwd.path == target.path) return true
+        // The daemon, not the frontend OS, resolves relative paths, ~, and symlinks.
+        val query = DirectoryQuery(
+            target.path, base.path.takeIf { base.environmentId == target.environmentId }.orEmpty(), target.environmentId,
+        )
+        val result = try {
+            validateDirectory(query)
+        } catch (_: BusinessCallException) {
+            return false
         }
-        is ExecutionConfigurationIntent.Patch.Model -> responses?.providerConfig?.model == intent.value
-        is ExecutionConfigurationIntent.Patch.ReasoningOptions -> responses?.reasoning == intent.value
-        is ExecutionConfigurationIntent.Patch.Tier -> responses?.providerConfig?.serviceTier == intent.value
-        is ExecutionConfigurationIntent.Patch.AcpOption -> acp != null && acp.providerConfig.configOverrides[intent.id] == intent.value
-        else -> error("Unsupported Agent/Session execution patch: $intent")
+        return (result as? DirectoryValidationResult.Directory)?.path == cwd.path
+    }
+    return when (intent) {
+        is ExecutionConfigurationIntent.Target -> cwd == intent.cwd && matchesRunner(intent.runner)
+        is Patch.WorkingDirectory -> {
+            val base = previousCwd() ?: return false
+            matchesDirectory(base.copy(path = intent.value), base)
+        }
+        is Patch.Workspace -> {
+            val base = previousCwd() ?: return false
+            (acp == null || base.environmentId == intent.cwd.environmentId) && matchesDirectory(intent.cwd, base)
+        }
+        is Patch.Runner -> matchesRunner(intent.value)
+        is Patch.Model -> responses?.providerConfig?.model == intent.value
+        is Patch.Provider -> responses != null && (intent.value == null || responses.providerConfig.providerId == intent.value)
+        is Patch.ReasoningOptions -> responses?.reasoning == intent.value
+        is Patch.Tier -> responses?.providerConfig?.serviceTier == intent.value
+        is Patch.Tools -> responses?.toolChoice == intent.value
+        is Patch.ParallelToolCalls -> responses?.parallelToolCalls == intent.value
+        is Patch.Includes -> responses?.include == intent.value
+        is Patch.Text -> responses?.text == intent.value
+        is Patch.PromptCacheKey -> responses != null && responses.promptCacheKey == intent.value
+        is Patch.AcpOption, is Patch.AcpOptions -> acp != null && intent.acpOverrideChanges().orEmpty().all { (id, value) ->
+            acp.providerConfig.configOverrides[id] == value
+        }
     }
 }

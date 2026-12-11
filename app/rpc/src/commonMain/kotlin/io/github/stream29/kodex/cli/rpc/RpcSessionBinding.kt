@@ -40,7 +40,6 @@ import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.rpc.models.AgentWorkspaceUpdateResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
@@ -85,10 +84,6 @@ internal interface SessionBindingActions {
     suspend fun setAcpConfigOption(configId: String, value: String): List<AcpConfigOption>
     val supportsWorkspaceApi: Boolean get() = false
     suspend fun getWorkspace(): AgentCwd = error("Workspace read is unavailable.")
-    suspend fun compareAndSetWorkspace(
-        expect: AgentCwd,
-        update: AgentCwd,
-    ): AgentWorkspaceUpdateResult = error("Workspace update is unavailable.")
 }
 
 public actual class RpcSessionBinding private constructor(
@@ -185,10 +180,6 @@ public actual class RpcSessionBinding private constructor(
         command { actions.forkHistory(untilExclusive, selectedCacheNonce) }
     internal val hasWorkspaceApi: Boolean get() = actions.supportsWorkspaceApi
     internal suspend fun getWorkspace(): AgentCwd = command(requiresCore = false) { actions.getWorkspace() }
-    internal suspend fun compareAndSetWorkspace(
-        expect: AgentCwd,
-        update: AgentCwd,
-    ): AgentWorkspaceUpdateResult = command(requiresCore = false) { actions.compareAndSetWorkspace(expect, update) }
     public actual suspend fun readCreatedAt(): Instant? =
         storage.getCommitAtOrBefore(0)?.createdAt?.takeIf { it != Instant.DISTANT_PAST }
     public actual suspend fun readUpdatedAt(): Instant? =
@@ -260,10 +251,10 @@ public actual class RpcSessionBinding private constructor(
                     core.switchExecution(
                         agentId, request.executionIntent(core.settings.value),
                         request.expectNonce?.toLong()?.let(::RevertClock) ?: core.subscriptions.head.value.revertClock,
-                        core.acpConfigOptions,
+                        global::validateDirectory,
                     )
                 override suspend fun applyExecutionPatch(patch: ExecutionConfigurationIntent.Patch, expectedEpoch: RevertClock) =
-                    core.switchExecution(agentId, patch, expectedEpoch, core.acpConfigOptions)
+                    core.switchExecution(agentId, patch, expectedEpoch, global::validateDirectory)
                 override suspend fun renameSession(name: String) = runtime.renameSession(agentId, name)
                 override suspend fun setAcpConfigOption(configId: String, value: String): List<AcpConfigOption> {
                     val result = applyExecutionPatch(
@@ -275,10 +266,6 @@ public actual class RpcSessionBinding private constructor(
                 }
                 override val supportsWorkspaceApi: Boolean get() = true
                 override suspend fun getWorkspace(): AgentCwd = runtime.getWorkspace(agentId)
-                override suspend fun compareAndSetWorkspace(
-                    expect: AgentCwd,
-                    update: AgentCwd,
-                ): AgentWorkspaceUpdateResult = runtime.compareAndSetWorkspace(agentId, expect, update)
             }
             return RpcSessionBinding(
                 agentId = agentId,

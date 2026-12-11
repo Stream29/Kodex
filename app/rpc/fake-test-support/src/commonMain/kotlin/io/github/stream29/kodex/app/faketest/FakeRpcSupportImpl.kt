@@ -123,8 +123,9 @@ public actual class FakeBackendServices internal constructor(
     home: Path,
 ) {
     private val globals = FakeGlobalBackend(defaults, models, home)
-    private val kernel = FakeAgentBackend(
+    internal val kernel = FakeAgentBackend(
         scope, response, search, globals.backendSettings, globals.acpClientsFlow, globals.environmentsFlow,
+        globals::validateDirectory,
     )
     private val routes = FakeBusinessRoutes().also {
         globals.registerGlobalRoutes(it, kernel)

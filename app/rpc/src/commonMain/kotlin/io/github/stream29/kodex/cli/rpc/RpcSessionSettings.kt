@@ -198,7 +198,7 @@ public actual class RpcSessionSettingsSource private constructor(
         if (!isCurrent()) return null
         val expected = (state.value as? SessionSettingsDataState.Available)?.snapshot ?: return null
         if (expected.revision != expectedRevision || !expected.editable) return null
-        if (intent is ExecutionConfigurationIntent.Patch.AcpOption && expected.settings.runner !is AgentRunnerSettings.Acp) {
+        if (intent.acpOverrideChanges() != null && expected.settings.runner !is AgentRunnerSettings.Acp) {
             return null
         }
         checkOwner()

@@ -1,8 +1,15 @@
 package io.github.stream29.kodex.app.faketest
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -14,15 +21,19 @@ import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.client.http.httpAgentBusiness
+import io.github.stream29.kodex.rpc.client.http.httpAgentPreview
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingDelta
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.streamingCursor
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -41,13 +52,68 @@ import kotlinx.io.files.SystemFileSystem
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class FakeRpcSupportTest {
+    @Test
+    fun taskCatalogRecognizesSpawnTerminalWaits() = runTest {
+        withFakeBackendServices(Path(".")) { backend ->
+            val id = backend.seedHistory(Path("."), "Waiting", emptyMap())
+            val storage = backend.kernel.requireAgent(id).storage
+            val (_, frontier) = storage.beginTurn()
+            val startedAt = Instant.fromEpochMilliseconds(1_000)
+            val arguments = SpawnTerminalArguments("echo ready", "Run fixture", timeout = 5)
+            val spawn = PendingCommandExecution("spawn", action = PendingCommandExecutionAction.SpawnTerminal(arguments))
+            storage.commitIfAt(
+                frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(UnstableSnapshot(listOf(spawn))),
+            )
+            assertFalse(backend.global.listTaskSessions().entries.single().awaitingEvent)
+
+            val wait = PendingSpawnTerminalAwait(
+                callId = spawn.callId,
+                arguments = arguments,
+                terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+                startedAt = startedAt,
+                timeoutAt = startedAt + 5.seconds,
+            )
+            storage.replacePendingIfAt(frontier.revertClock, frontier.turnClock, spawn, wait, startedAt)
+            assertTrue(backend.global.listTaskSessions().entries.single().awaitingEvent)
+        }
+    }
+
+    @Test
+    fun messageCommitAdvancesTheObservedHeadAndIsCountedSeparatelyOverHttp() = runTest {
+        withFakeBackendServices(Path(".")) { backend ->
+            val id = backend.seedHistory(Path("."), "Work", emptyMap())
+            val storage = backend.kernel.requireAgent(id).storage
+            val frontier = storage.currentMainTrackFrontier()
+            val headUpdates = async { backend.agent.observeHead(id).first { it.headIndex > frontier.mainTrackIndex } }
+            runCurrent()
+            val note = storage.appendMessageCommit("One step", expectedRevertClock = frontier.revertClock)
+            val head = headUpdates.await()
+            assertEquals(note.index, head.headIndex)
+            assertEquals(frontier, storage.currentMainTrackFrontier())
+
+            val history = httpAgentBusiness(backend.client, httpAgentPreview(backend.client))
+            val range = WorkIntervalRange(note.index, note.index)
+            val summary = history.summarizeWorkIntervals(id, head.revertClock.value, listOf(range)).single()
+            assertEquals(0, summary.itemCount)
+            assertEquals(1, summary.messageCommitCount)
+            assertEquals(note.index, summary.firstIndex)
+            assertEquals(note.index, summary.lastIndex)
+            val row = history.getFirstCommitsIn(
+                id, head.revertClock.value, note.index, note.index, AgentCommitType.MessageCommitTypes,
+            ).single()
+            assertEquals(StableMessageCommit("One step"), row.commit)
+        }
+    }
+
     @Test
     fun commandAdmissionDeduplicatesAndExecutionFailureUsesTurnErrors() = runTest {
         withFakeBackendServices(Path(".")) { backend ->

@@ -215,11 +215,12 @@ val httpFrontendAcpTest by testSuite {
                 assertNull(stale)
                 assertEquals(1, fixture.switches.size)
 
-                val accepted = settings.submitExecutionConfiguration(
-                    snapshot.revision, "cmd-settings", ExecutionConfigurationIntent.Patch.AcpOption("model", "settings-model"),
+                val batch = ExecutionConfigurationIntent.Patch.AcpOptions(
+                    mapOf("model" to "settings-model", "mode" to null),
                 )
+                val accepted = settings.submitExecutionConfiguration(snapshot.revision, "cmd-settings", batch)
                 assertEquals(TurnControlAccepted("cmd-settings"), accepted)
-                assertEquals(ExecutionConfigurationIntent.Patch.AcpOption("model", "settings-model"), fixture.switches.last().intent)
+                assertEquals(batch, fixture.switches.last().intent)
                 assertEquals(RevertClock(1L), fixture.switches.last().targetEpoch)
 
                 current = false
@@ -268,6 +269,11 @@ val httpFrontendAcpTest by testSuite {
             val settings = RpcSessionSettingsSource(agent, this, { true }, canRenameSession = true)
             try {
                 val snapshot = assertIs<SessionSettingsDataState.Available>(settings.state.value).snapshot
+                val writesBefore = fixture.switches.size
+                assertNull(settings.submitExecutionConfiguration(
+                    snapshot.revision, "cmd-acp-options", ExecutionConfigurationIntent.Patch.AcpOptions(mapOf("mode" to "code")),
+                ))
+                assertEquals(writesBefore, fixture.switches.size)
                 val patchAccepted = settings.submitExecutionConfiguration(
                     snapshot.revision, "cmd-model", ExecutionConfigurationIntent.Patch.Model(otherModel),
                 )
