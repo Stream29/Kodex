@@ -6,9 +6,9 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
-import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.ImageData
 import io.github.stream29.kodex.openai.ImageResponse
+import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiDeviceCodeAuthorization
 import io.github.stream29.kodex.openai.OpenAiDeviceCodeChallenge
@@ -23,10 +23,6 @@ import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.rpc.client.RestoringRpcClient
-import io.github.stream29.kodex.rpc.contract.AgentRuntimeRpc
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
-import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
@@ -39,7 +35,6 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
-import kotlinx.rpc.withService
 import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -55,7 +50,11 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                 home = Path(root, "home"),
                 codexHome = Path(root, "codex"),
                 agentsHome = Path(root, "agents"),
-                defaults = defaultBackendSettings().copy(newSession = KodexNewSessionSettings(providerConfig = FixtureProvider.toSelection().copy(providerId = null, model = OpenAiModelId("test-default")))),
+                defaults = defaultBackendSettings().copy(
+                    newSession = KodexNewSessionSettings(
+                        providerConfig = FixtureProvider.toSelection().copy(providerId = null, model = OpenAiModelId("test-default")),
+                    ),
+                ),
                 createLoginClient = { JvmTestLoginClient },
                 createClient = {
                     mockOpenAiClient {
@@ -85,7 +84,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
         }
     }
 
-    test("withBackendServicesWithPersistence serves GlobalRpc and AgentRuntimeRpc round-trip on JVM") {
+    test("withBackendServicesWithPersistence serves stateless global and agent services round-trip on JVM") {
         withTimeout(30.seconds) {
             val root = Path(SystemTemporaryDirectory, "kodex-rpc-server-jvm-${Random.nextLong()}")
             val workspace = Path(root, "workspace")
@@ -111,27 +110,24 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                         InMemoryBackendPersistence(owner, dependencies, checkAdmission)
                     },
                 ) { services ->
-                    withInMemoryRpc(services::register) { raw ->
-                        val client = RestoringRpcClient(raw)
-                        val global = client.withService<GlobalRpc>()
-                        val runtime = client.withService<AgentRuntimeRpc>()
+                    val global = services.global
+                    val agent = services.agent
 
-                        assertEquals(emptyList(), global.getSessionCatalog(includeArchived = true))
+                    assertEquals(emptyList(), global.getSessionCatalog(includeArchived = true))
 
-                        val sessionId = global.spawnTestSession(workspace.toString())
-                        assertTrue(global.isRootAgent(sessionId))
+                    val sessionId = global.spawnTestSession(workspace.toString())
+                    assertTrue(global.isRootAgent(sessionId))
 
-                        val catalog = global.getSessionCatalog(includeArchived = false)
-                        assertEquals(listOf(sessionId), catalog.map { it.rootAgentId })
+                    val catalog = global.getSessionCatalog(includeArchived = false)
+                    assertEquals(listOf(sessionId), catalog.map { it.rootAgentId })
 
-                        runtime.keepAgentAlive(sessionId)
-                        assertEquals(0, runtime.getLatestIndex(sessionId))
-                        assertTrue(runtime.getCacheNonce(sessionId) >= 0L)
+                    val head = agent.getHead(sessionId)
+                    assertEquals(0, head.headIndex)
+                    assertTrue(head.revertClock.value >= 0L)
 
-                        assertTrue(global.deleteSession(sessionId))
-                        assertFalse(global.isRootAgent(sessionId))
-                        assertEquals(emptyList(), global.getSessionCatalog(includeArchived = true))
-                    }
+                    assertTrue(global.deleteSession(sessionId))
+                    assertFalse(global.isRootAgent(sessionId))
+                    assertEquals(emptyList(), global.getSessionCatalog(includeArchived = true))
                 }
             } finally {
                 withContext(NonCancellable) { removeJvmTestTree(root) }
@@ -154,6 +150,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                             intervalSeconds = 1L,
                         ),
                     )
+
                 override suspend fun pollDeviceCodeAuthorization(
                     challenge: OpenAiDeviceCodeChallenge,
                 ): OpenAiLoginResult<OpenAiDeviceCodePoll> =
@@ -162,6 +159,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                             OpenAiDeviceCodeAuthorization("jvm-cloud-auth-code", "chal", "ver"),
                         ),
                     )
+
                 override suspend fun exchangeAuthorizationCode(
                     request: OpenAiAuthorizationCodeExchange,
                 ): OpenAiLoginResult<OpenAiSubscriptionTokens> {

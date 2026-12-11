@@ -40,9 +40,9 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.io.files.Path
 
 /**
- * Backend resources for the settings/models/MCP slice of GlobalRpc.
+ * Backend resources for the settings/models/MCP slice of global services.
  * The OpenAI client is borrowed from the backend authentication owner.
- * No frontend owns or closes these resources, and no partial GlobalRpc is registered.
+ * No frontend owns or closes these resources.
  */
 internal suspend fun <R> withBackendGlobalState(
     unified: UnifiedSettingsStore,

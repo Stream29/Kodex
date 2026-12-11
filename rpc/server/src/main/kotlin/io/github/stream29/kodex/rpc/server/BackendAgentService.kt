@@ -146,7 +146,14 @@ public class BackendAgentService internal constructor(
     }
 
     public suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings): Boolean =
-        writeSettings(agentId, expect, update, markManualRename = expect.name != update.name)
+        compareAndSetSettings(agentId, expect, update, markManualRename = expect.name != update.name)
+
+    internal suspend fun compareAndSetSettings(
+        agentId: AgentId,
+        expect: KodexAgentSettings,
+        update: KodexAgentSettings,
+        markManualRename: Boolean,
+    ): Boolean = writeSettings(agentId, expect, update, markManualRename = markManualRename)
 
     private suspend fun writeSettings(
         agentId: AgentId,

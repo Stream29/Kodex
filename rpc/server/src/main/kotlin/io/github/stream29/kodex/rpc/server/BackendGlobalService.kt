@@ -2,8 +2,6 @@
 
 package io.github.stream29.kodex.rpc.server
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
@@ -14,11 +12,15 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupSummary
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
 import io.github.stream29.kodex.app.settings.contract.CloudOpenAiCredentialSummary
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
@@ -41,11 +43,29 @@ import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.rpc.contract.GlobalRpc
-import io.github.stream29.kodex.rpc.models.*
-import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
+import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
+import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
+import io.github.stream29.kodex.rpc.models.AttemptRef
+import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.CliFrontendSettings
+import io.github.stream29.kodex.rpc.models.ContextPathQuery
+import io.github.stream29.kodex.rpc.models.DirectoryListResult
+import io.github.stream29.kodex.rpc.models.DirectoryQuery
+import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
+import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
+import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
+import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
+import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
+import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
+import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
+import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
+import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
@@ -55,7 +75,6 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
-import kotlinx.io.files.Path
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -63,30 +82,24 @@ import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
-/** Complete frozen GlobalRpc, delegating to the same owned backend graph. */
-internal class BackendGlobalRpc(
+/**
+ * Stateless application service for global backend capabilities: settings, providers,
+ * OAuth, MCP, ACP profiles, environments, directories, schedules, SQL, and session catalog.
+ *
+ * Transport-scoped access management ([CloudAccessOperations]) belongs to the authenticated
+ * HTTP layer rather than this business service.
+ */
+public class BackendGlobalService internal constructor(
     private val scope: CoroutineScope,
     private val settings: BackendGlobalState,
     private val account: BackendAccountState,
     private val effects: BackendFrontendEffects,
+    private val oauthAttempts: OAuthAttemptOwner,
     private val sessions: BackendSessionManagement,
     private val persistence: BackendPersistence,
     private val client: OpenAiClient,
-    private val home: Path? = null,
     private val clock: Clock = Clock.System,
-) : GlobalRpc, GlobalProviderTools {
-    // Cloud access operations belong to the authenticated transport, not the backend business graph.
-    override suspend fun listDeviceTokens(): List<AccessDeviceToken> = cloudAccessUnavailable()
-    override suspend fun createDeviceToken(request: CreateAccessDeviceToken): IssuedAccessDeviceToken = cloudAccessUnavailable()
-    override suspend fun revokeDeviceToken(id: String): Boolean = cloudAccessUnavailable()
-    override suspend fun createEnvironmentConnectCommand(
-        request: EnvironmentConnectRequest,
-    ): EnvironmentConnectCommand = cloudAccessUnavailable()
-    override suspend fun listPasskeys(): List<AccessPasskey> = cloudAccessUnavailable()
-    override suspend fun deletePasskey(id: String): Boolean = cloudAccessUnavailable()
-    override suspend fun changeAccessPassword(request: ChangeAccessPassword): AccessPasswordChangeResult = cloudAccessUnavailable()
-    override suspend fun logoutAllBrowserSessions(): Unit = cloudAccessUnavailable()
-
+) : GlobalProviderTools {
     private val operations: CoroutineScope = scope.supervisorChildScope()
     private val contextPaths by lazy {
         val roots = settings.contextSettings.value
@@ -122,7 +135,9 @@ internal class BackendGlobalRpc(
         }
     }
 
-    override suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult {
+    // --- Directories & Context Paths ---
+
+    public suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult {
         ensureAdmission()
         val envId = query.environmentId?.trim()?.takeIf(String::isNotEmpty)
             ?: return DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentRequired)
@@ -130,7 +145,7 @@ internal class BackendGlobalRpc(
             ?: DirectoryValidationResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
     }
 
-    override suspend fun listDirectories(query: DirectoryQuery): DirectoryListResult {
+    public suspend fun listDirectories(query: DirectoryQuery): DirectoryListResult {
         ensureAdmission()
         val envId = query.environmentId?.trim()?.takeIf(String::isNotEmpty)
             ?: return DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentRequired)
@@ -138,12 +153,90 @@ internal class BackendGlobalRpc(
             ?: DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
     }
 
-    override suspend fun evaluateContextPaths(query: ContextPathQuery): ContextPathEvaluation {
+    public suspend fun evaluateContextPaths(query: ContextPathQuery): ContextPathEvaluation {
         ensureAdmission()
         return contextPaths.evaluate(query)
     }
 
-    override suspend fun getSettings(): BackendSettings = observation { settings.settings.value }
+    // --- Settings ---
+
+    public suspend fun getFrontendSettings(): CliFrontendSettings = observation { settings.unified.current.frontend }
+
+    public fun getFrontendSettingsFlow(): Flow<CliFrontendSettings> = observation { settings.unified.frontendSettings }
+
+    public suspend fun compareAndSetFrontendSettings(
+        expect: CliFrontendSettings,
+        update: CliFrontendSettings,
+    ): Boolean = inBackend { settings.compareAndSetFrontendSettings(expect, update) }
+
+    public suspend fun getSettings(): BackendSettings = observation { settings.settings.value }
+
+    public fun getSettingsFlow(): Flow<BackendSettings> = observation { settings.settings }
+
+    public suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean =
+        inBackend {
+            if (settings.settings.value != expect) return@inBackend false
+            account.providerStore.validateNewSessionProvider(update, persistence.acpClientConfigService)
+            settings.compareAndSetSettings(expect, update)
+        }
+
+    // --- Models, Authentication & Default Usage ---
+
+    public suspend fun getModels(): List<ModelInfo> = observation { settings.models.value }
+    public fun getModelsFlow(): Flow<List<ModelInfo>> = observation { settings.models }
+    public suspend fun getModelCatalogStatus(): ModelCatalogStatus = observation { settings.modelCatalogStatus() }
+    public suspend fun refreshModelCatalog(): ModelCatalogRefreshResult = inBackend { settings.refreshModelCatalog() }
+    public suspend fun getAuthentication(): SettingsAuthenticationState = observation { account.authentication.value }
+    public fun getAuthenticationFlow(): Flow<SettingsAuthenticationState> = observation { account.authentication }
+    public suspend fun getAccountUsage(): SettingsAccountUsageState = observation { account.accountUsage.value }
+    public fun getAccountUsageFlow(): Flow<SettingsAccountUsageState> = observation { account.accountUsage }
+    public suspend fun refreshAccountUsage(): Unit = inBackend { account.refreshAccountUsage() }
+    public suspend fun consumeUsageReset(creditId: String): CodexRateLimitResetOutcome =
+        inBackend { account.consumeUsageReset(creditId) }
+
+    public suspend fun removeAuthentication(credentialId: String): Unit =
+        inBackend { effects.removeAuthentication(credentialId) }
+
+    public suspend fun listOpenAiCredentials(): List<CloudOpenAiCredentialSummary> =
+        observation { account.openAiCredentials.value }
+
+    public fun getOpenAiCredentialsFlow(): Flow<List<CloudOpenAiCredentialSummary>> =
+        observation { account.openAiCredentials }
+
+    public suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary =
+        inBackend { account.renameOpenAiCredential(id, label) }
+
+    // --- Providers Registry, Per-Provider Catalogs & Usage ---
+
+    public suspend fun listProviders(): List<ProviderSummary> = observation { account.providers.value }
+    public fun getProvidersFlow(): Flow<List<ProviderSummary>> = observation { account.providers }
+    public suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
+        inBackend { account.upsertCodexApiProvider(request) }
+    public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
+        inBackend { account.updateProvider(request) }
+    public suspend fun deleteProvider(providerId: String): Boolean =
+        inBackend { account.deleteProvider(providerId) }
+    public suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult =
+        inBackend { account.testProviderConnection(providerId) }
+    public suspend fun getProviderCatalogs(): List<ProviderCatalogEntry> =
+        observation { account.providerCatalogs.value }
+    public fun getProviderCatalogsFlow(): Flow<List<ProviderCatalogEntry>> =
+        observation { account.providerCatalogs }
+    public suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult =
+        inBackend { account.refreshProviderModelCatalog(providerId) }
+    public suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState =
+        inBackend { account.getProviderAccountUsage(providerId) }
+    public fun getProviderAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState> =
+        observation { account.getProviderAccountUsageFlow(providerId) }
+    public suspend fun refreshProviderAccountUsage(providerId: String): Unit =
+        inBackend { account.refreshProviderAccountUsage(providerId) }
+    public suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome =
+        inBackend {
+            require(creditId.isNotBlank()) { "Reset credit ID must not be blank." }
+            account.consumeProviderUsageReset(providerId, creditId)
+        }
+
+    // --- Global Provider Tools ---
 
     override suspend fun runGlobalWebSearch(commands: SearchCommands): SearchResponse = inBackend {
         val target = account.providerStore.resolveWebSearchTarget()
@@ -172,103 +265,51 @@ internal class BackendGlobalRpc(
         )
     }
 
-    override suspend fun getFrontendSettings(): CliFrontendSettings = observation { settings.unified.current.frontend }
-    override fun getFrontendSettingsFlow(): Flow<CliFrontendSettings> = observation { settings.unified.frontendSettings }
-    override suspend fun compareAndSetFrontendSettings(
-        expect: CliFrontendSettings,
-        update: CliFrontendSettings,
-    ): Boolean = inBackend { settings.compareAndSetFrontendSettings(expect, update) }
+    // --- OAuth & Frontend Errors ---
 
-    override fun getSettingsFlow(): Flow<BackendSettings> = observation { settings.settings }
-    override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean =
-        inBackend {
-            if (settings.settings.value != expect) return@inBackend false
-            account.providerStore.validateNewSessionProvider(update, persistence.acpClientConfigService)
-            settings.compareAndSetSettings(expect, update)
-        }
-
-    override suspend fun getModels(): List<ModelInfo> = observation { settings.models.value }
-    override fun getModelsFlow(): Flow<List<ModelInfo>> = observation { settings.models }
-    override suspend fun getModelCatalogStatus(): ModelCatalogStatus = observation { settings.modelCatalogStatus() }
-    override suspend fun refreshModelCatalog(): ModelCatalogRefreshResult = inBackend { settings.refreshModelCatalog() }
-    override suspend fun getAuthentication(): SettingsAuthenticationState = observation { account.authentication.value }
-    override fun getAuthenticationFlow(): Flow<SettingsAuthenticationState> = observation { account.authentication }
-    override suspend fun getAccountUsage(): SettingsAccountUsageState = observation { account.accountUsage.value }
-    override fun getAccountUsageFlow(): Flow<SettingsAccountUsageState> = observation { account.accountUsage }
-    override suspend fun refreshAccountUsage(): Unit = inBackend { account.refreshAccountUsage() }
-    override suspend fun consumeUsageReset(creditId: String): CodexRateLimitResetOutcome =
-        inBackend { account.consumeUsageReset(creditId) }
-
-    override fun startOAuthLogin(target: OAuthTarget): Flow<OAuthLoginEvent> = flow {
+    public fun startOAuthLogin(target: OAuthTarget): Flow<OAuthLoginEvent> = flow {
         ensureAdmission()
         emitAll(effects.startOAuth(target))
     }
 
-    override suspend fun reportFrontendError(message: String?): FrontendErrorAdmission =
-        inBackend { effects.reportFrontendError(message) }
-
-    override suspend fun cancelOAuthLogin(attemptId: Long): Unit =
+    public suspend fun cancelOAuthLogin(attemptId: Long): Unit =
         inBackend { effects.cancelOAuth(attemptId) }
 
-    override suspend fun removeAuthentication(credentialId: String): Unit =
-        inBackend { effects.removeAuthentication(credentialId) }
+    public suspend fun startOAuthAttempt(
+        target: OAuthTarget,
+        sink: OAuthAttemptProjectionSink,
+    ): OAuthAttemptStarted = inBackend { oauthAttempts.start(target, sink) }
 
-    override suspend fun listOpenAiCredentials(): List<CloudOpenAiCredentialSummary> =
-        observation { account.openAiCredentials.value }
+    public suspend fun releasePendingOAuthAttempt(
+        ref: AttemptRef,
+        sink: OAuthAttemptProjectionSink,
+    ): Unit = inBackend { oauthAttempts.releasePending(ref, sink) }
 
-    override fun getOpenAiCredentialsFlow(): Flow<List<CloudOpenAiCredentialSummary>> =
-        observation { account.openAiCredentials }
+    public suspend fun cancelOAuthAttempt(
+        ref: AttemptRef,
+        sink: OAuthAttemptProjectionSink,
+    ): Unit = inBackend { oauthAttempts.cancel(ref, sink) }
 
-    override suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary =
-        inBackend { account.renameOpenAiCredential(id, label) }
-
-    // --- Providers Registry, Per-Provider Catalogs & Usage ---
-
-    override suspend fun listProviders(): List<ProviderSummary> = observation { account.providers.value }
-    override fun getProvidersFlow(): Flow<List<ProviderSummary>> = observation { account.providers }
-    override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
-        inBackend { account.upsertCodexApiProvider(request) }
-    override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
-        inBackend { account.updateProvider(request) }
-    override suspend fun deleteProvider(providerId: String): Boolean =
-        inBackend { account.deleteProvider(providerId) }
-    override suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult =
-        inBackend { account.testProviderConnection(providerId) }
-    override suspend fun getProviderCatalogs(): List<ProviderCatalogEntry> =
-        observation { account.providerCatalogs.value }
-    override fun getProviderCatalogsFlow(): Flow<List<ProviderCatalogEntry>> =
-        observation { account.providerCatalogs }
-    override suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult =
-        inBackend { account.refreshProviderModelCatalog(providerId) }
-    override suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState =
-        inBackend { account.getProviderAccountUsage(providerId) }
-    override fun getProviderAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState> =
-        observation { account.getProviderAccountUsageFlow(providerId) }
-    override suspend fun refreshProviderAccountUsage(providerId: String) =
-        inBackend { account.refreshProviderAccountUsage(providerId) }
-    override suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome =
-        inBackend {
-            require(creditId.isNotBlank()) { "Reset credit ID must not be blank." }
-            account.consumeProviderUsageReset(providerId, creditId)
-        }
+    public suspend fun reportFrontendError(message: String?): FrontendErrorAdmission =
+        inBackend { effects.reportFrontendError(message) }
 
     // --- ACP Client Profiles ---
 
-    override suspend fun listAcpEnvironments(): List<AcpEnvironmentSummary> = observation {
+    public suspend fun listAcpEnvironments(): List<AcpEnvironmentSummary> = observation {
         persistence.acpClientConfigService?.listEnvironments().orEmpty()
     }
 
-    override suspend fun listAcpClientConfigs(): List<AcpClientConfig> = inBackend {
+    public suspend fun listAcpClientConfigs(): List<AcpClientConfig> = inBackend {
         persistence.acpClientConfigService?.listClientConfigs().orEmpty()
     }
 
-    override suspend fun upsertAcpClientConfig(
-        id: String?,
+    public suspend fun upsertAcpClientConfig(
+        id: String? = null,
         name: String,
         environmentId: String,
         command: String,
-        args: List<String>,
-        defaults: Map<String, String>,
+        args: List<String> = emptyList(),
+        defaults: Map<String, String> = emptyMap(),
     ): AcpClientConfig = inBackend {
         val service = persistence.acpClientConfigService.requireAcpClientConfigService()
         try {
@@ -278,7 +319,7 @@ internal class BackendGlobalRpc(
         }
     }
 
-    override suspend fun deleteAcpClientConfig(id: String): Boolean = inBackend {
+    public suspend fun deleteAcpClientConfig(id: String): Boolean = inBackend {
         val service = persistence.acpClientConfigService.requireAcpClientConfigService()
         try {
             service.deleteClientConfig(id)
@@ -287,7 +328,7 @@ internal class BackendGlobalRpc(
         }
     }
 
-    override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?): AcpClientConfig = inBackend {
+    public suspend fun probeAcpClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig = inBackend {
         val service = persistence.acpClientConfigService.requireAcpClientConfigService()
         try {
             service.probeClientConfigOptions(id, cwd)
@@ -298,31 +339,75 @@ internal class BackendGlobalRpc(
         }
     }
 
-    override suspend fun getMcpServers(): List<McpManagedServerState> = observation { settings.projectedMcpServers() }
-    override fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = observation { settings.projectedMcpServersFlow }
-    override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState =
-        inBackend { settings.setMcpServerEnabled(serverName, enabled) }
-    override suspend fun reconnectMcpServer(serverName: String): Unit =
-        inBackend { settings.reconnectMcpServer(serverName) }
+    // --- MCP Servers & Tools ---
 
-    override suspend fun logoutMcpServer(serverName: String): Unit =
+    public suspend fun getMcpServers(): List<McpManagedServerState> = observation { settings.projectedMcpServers() }
+    public fun getMcpServersFlow(): Flow<List<McpManagedServerState>> = observation { settings.projectedMcpServersFlow }
+    public suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState =
+        inBackend { settings.setMcpServerEnabled(serverName, enabled) }
+    public suspend fun reconnectMcpServer(serverName: String): Unit =
+        inBackend { settings.reconnectMcpServer(serverName) }
+    public suspend fun logoutMcpServer(serverName: String): Unit =
         inBackend { effects.logoutMcp(serverName) }
 
-    override suspend fun getEnvironments(): List<EnvironmentDescriptor> {
+    public suspend fun listMcpTools(): List<McpCatalogTool> = observation {
+        settings.mcpService.clients.value
+            .entries
+            .sortedBy { it.key }
+            .flatMap { (_, client) ->
+                client.listTools().map { tool ->
+                    McpCatalogTool(
+                        serverName = tool.serverName,
+                        serverInstructions = tool.serverInstructions,
+                        toolName = tool.toolName,
+                        description = tool.description,
+                        inputSchema = tool.inputSchema,
+                        outputSchema = tool.outputSchema,
+                    )
+                }
+            }
+    }
+
+    public suspend fun callMcpTool(
+        serverName: String,
+        toolName: String,
+        arguments: JsonObject = JsonObject(emptyMap()),
+    ): CallToolResult = inBackend(cancelWithCaller = true) {
+        val client = settings.mcpService.clients.value[serverName]
+            ?: run {
+                val code = when (settings.settings.value.mcpServers[serverName]?.enabled) {
+                    null -> BusinessErrorCode.MCP_SERVER_NOT_FOUND
+                    false -> BusinessErrorCode.MCP_SERVER_DISABLED
+                    true -> BusinessErrorCode.UNAVAILABLE
+                }
+                throw globalRejection(code, "MCP server '$serverName' is not enabled or does not exist.")
+            }
+        val tool = client.listTools().firstOrNull { it.toolName == toolName }
+            ?: throw globalRejection(
+                BusinessErrorCode.MCP_TOOL_NOT_FOUND, "MCP server '$serverName' has no tool named '$toolName'.",
+            )
+        val raw = tool.call(arguments)
+        raw.validateImagePayloadBudget()
+        raw
+    }
+
+    // --- Environments ---
+
+    public suspend fun getEnvironments(): List<EnvironmentDescriptor> {
         ensureAdmission()
         return persistence.getEnvironments()
     }
 
-    override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> = flow {
+    public fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> = flow {
         ensureAdmission()
         emitAll(persistence.getEnvironmentsFlow())
     }
 
-    override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean = inBackend {
+    public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean = inBackend {
         persistence.revokeEnvironment(environmentId)
     }
 
-    override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor = inBackend {
+    public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor = inBackend {
         val trimmed = displayName.trim()
         if (trimmed.isEmpty() || trimmed.length > 128) {
             throw globalRejection(
@@ -337,35 +422,39 @@ internal class BackendGlobalRpc(
             )
     }
 
-    override suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> =
+    // --- Session Catalog & Lifecycle ---
+
+    public suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> =
         sessions.getSessionCatalog(includeArchived)
 
-    override fun getSessionGroupsNonceFlow(): Flow<Long> = flow {
+    public fun getSessionGroupsNonceFlow(): Flow<Long> = flow {
         ensureAdmission()
         emitAll(persistence.sessionGroupsNonce)
     }
 
-    override fun unifiedSessionCatalogNonce(): Flow<Long> = flow {
+    public fun unifiedSessionCatalogNonce(): Flow<Long> = flow {
         ensureAdmission()
         emitAll(persistence.unifiedSessionCatalogNonce)
     }
 
-    override suspend fun listSessionGroupHeads() = inBackend { persistence.listSessionGroupHeads() }
+    public suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary> =
+        inBackend { persistence.listSessionGroupHeads() }
 
-    override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = inBackend {
+    public suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage = inBackend {
         if ((query.limit ?: 0) < 0 || query.cwd == "" || query.environmentId.isBlank()) {
             throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Invalid session group query.")
         }
         persistence.listUnifiedSessionsInGroup(query)
     }
 
-    override suspend fun listTaskSessions(query: UnifiedTasksQuery) = inBackend { persistence.listTaskSessions(query) }
+    public suspend fun listTaskSessions(query: UnifiedTasksQuery = UnifiedTasksQuery()): UnifiedTasksSnapshot =
+        inBackend { persistence.listTaskSessions(query) }
 
-    override suspend fun listSubagents(agentId: AgentId): SubagentsSnapshot = inBackend(cancelWithCaller = true) {
+    public suspend fun listSubagents(agentId: AgentId): SubagentsSnapshot = inBackend(cancelWithCaller = true) {
         persistence.listSubagents(agentId) ?: throw AgentNotFound()
     }
 
-    override suspend fun listSessionGroups(): List<SessionGroupSummary> {
+    public suspend fun listSessionGroups(): List<SessionGroupSummary> {
         ensureAdmission()
         return persistence.listSessionGroups().map {
             SessionGroupSummary(
@@ -377,16 +466,16 @@ internal class BackendGlobalRpc(
         }
     }
 
-    override fun getSessionGroupNonceFlow(cwd: String?, environmentId: String): Flow<Long> = flow {
+    public fun getSessionGroupNonceFlow(cwd: String?, environmentId: String = ""): Flow<Long> = flow {
         ensureAdmission()
         emitAll(persistence.sessionGroupNonce(sessionGroupCwd(cwd, environmentId)))
     }
 
-    override suspend fun listSessionsInGroup(
+    public suspend fun listSessionsInGroup(
         cwd: String?,
         includeArchived: Boolean,
-        limit: Int?,
-        environmentId: String,
+        limit: Int? = null,
+        environmentId: String = "",
     ): SessionGroupPage {
         ensureAdmission()
         val group = sessionGroupCwd(cwd, environmentId)
@@ -405,20 +494,33 @@ internal class BackendGlobalRpc(
         return AgentCwd(environmentId.trim(), cwd)
     }
 
-    override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult =
-        sessions.spawnSession(request) { providerId -> account.providerStore.modelsForProvider(providerId) }
+    public suspend fun isRootAgent(agentId: AgentId): Boolean = sessions.isRootAgent(agentId)
+    public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult = sessions.spawnSession(request)
+    public suspend fun archiveSession(rootAgentId: AgentId): Unit = sessions.archiveSession(rootAgentId)
+    public suspend fun unarchiveSession(rootAgentId: AgentId): Unit = sessions.unarchiveSession(rootAgentId)
+    public suspend fun forkAgent(agentId: AgentId): AgentId = sessions.forkAgent(agentId)
+    public suspend fun forkAgentHistory(
+        agentId: AgentId,
+        untilExclusive: Int,
+        expectedCacheNonce: Long,
+    ): AgentId = sessions.forkAgentHistory(agentId, untilExclusive, expectedCacheNonce)
+    public suspend fun deleteSession(rootAgentId: AgentId): Boolean = sessions.deleteSession(rootAgentId)
 
-    override suspend fun queryAgentSql(sql: String): AgentSqlQueryResult {
+    // --- Agent SQL ---
+
+    public suspend fun queryAgentSql(sql: String): AgentSqlQueryResult {
         ensureAdmission()
         return checkNotNull(persistence.agentSql) { "Agent SQL is not configured on BackendPersistence." }.query(sql)
     }
 
-    override suspend fun getAgentSqlSchema(): AgentSqlSchemaResult {
+    public suspend fun getAgentSqlSchema(): AgentSqlSchemaResult {
         ensureAdmission()
         return checkNotNull(persistence.agentSql) { "Agent SQL is not configured on BackendPersistence." }.schema()
     }
 
-    override suspend fun createSchedule(
+    // --- Schedules ---
+
+    public suspend fun createSchedule(
         agentId: AgentId,
         trigger: ScheduleTriggerSpec,
         description: String,
@@ -433,7 +535,7 @@ internal class BackendGlobalRpc(
         }
     }
 
-    override suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = inBackend {
+    public suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> = inBackend {
         rejectNonRootSchedule {
             if (persistence.sessionRepository.getAgentRecord(agentId)?.parentAgentId != null) {
                 throw NonRootScheduleTargetException(agentId)
@@ -448,18 +550,18 @@ internal class BackendGlobalRpc(
         throw globalRejection(BusinessErrorCode.INVALID_SCHEDULE, checkNotNull(failure.message))
     }
 
-    override suspend fun listAllSchedules(): List<ManagedScheduleEntry> {
+    public suspend fun listAllSchedules(): List<ManagedScheduleEntry> {
         ensureAdmission()
         return persistence.listManagedSchedules()
     }
 
-    override fun getSchedulesFlow(): Flow<List<ManagedScheduleEntry>> =
+    public fun getSchedulesFlow(): Flow<List<ManagedScheduleEntry>> =
         unifiedSessionCatalogNonce().map { listAllSchedules() }.distinctUntilChanged()
 
-    override suspend fun updateSchedule(
+    public suspend fun updateSchedule(
         scheduleId: Long,
-        trigger: ScheduleTriggerSpec?,
-        description: String?,
+        trigger: ScheduleTriggerSpec? = null,
+        description: String? = null,
     ): ScheduleRecord = inBackend {
         if (trigger == null && description == null) {
             throw globalRejection(BusinessErrorCode.INVALID_SCHEDULE, "Specify a trigger or a description.")
@@ -490,62 +592,9 @@ internal class BackendGlobalRpc(
             }
         }
 
-    override suspend fun deleteSchedule(scheduleId: Long): Boolean = inBackend {
+    public suspend fun deleteSchedule(scheduleId: Long): Boolean = inBackend {
         persistence.scheduleRepository.delete(scheduleId)
     }
-
-    override suspend fun listMcpTools(): List<McpCatalogTool> = observation {
-        settings.mcpService.clients.value
-            .entries
-            .sortedBy { it.key }
-            .flatMap { (_, client) ->
-                client.listTools().map { tool ->
-                    McpCatalogTool(
-                        serverName = tool.serverName,
-                        serverInstructions = tool.serverInstructions,
-                        toolName = tool.toolName,
-                        description = tool.description,
-                        inputSchema = tool.inputSchema,
-                        outputSchema = tool.outputSchema,
-                    )
-                }
-            }
-    }
-
-    override suspend fun callMcpTool(
-        serverName: String,
-        toolName: String,
-        arguments: JsonObject,
-    ): CallToolResult = inBackend(cancelWithCaller = true) {
-        val client = settings.mcpService.clients.value[serverName]
-            ?: run {
-                val code = when (settings.settings.value.mcpServers[serverName]?.enabled) {
-                    null -> BusinessErrorCode.MCP_SERVER_NOT_FOUND
-                    false -> BusinessErrorCode.MCP_SERVER_DISABLED
-                    true -> BusinessErrorCode.UNAVAILABLE
-                }
-                throw globalRejection(code, "MCP server '$serverName' is not enabled or does not exist.")
-            }
-        val tool = client.listTools().firstOrNull { it.toolName == toolName }
-            ?: throw globalRejection(
-                BusinessErrorCode.MCP_TOOL_NOT_FOUND, "MCP server '$serverName' has no tool named '$toolName'.",
-            )
-        val raw = tool.call(arguments)
-        raw.validateImagePayloadBudget()
-        raw
-    }
-
-    override suspend fun isRootAgent(agentId: AgentId): Boolean = sessions.isRootAgent(agentId)
-    override suspend fun archiveSession(rootAgentId: AgentId): Unit = sessions.archiveSession(rootAgentId)
-    override suspend fun unarchiveSession(rootAgentId: AgentId): Unit = sessions.unarchiveSession(rootAgentId)
-    override suspend fun forkAgent(agentId: AgentId): AgentId = sessions.forkAgent(agentId)
-    override suspend fun forkAgentHistory(
-        agentId: AgentId,
-        untilExclusive: Int,
-        expectedCacheNonce: Long,
-    ): AgentId = sessions.forkAgentHistory(agentId, untilExclusive, expectedCacheNonce)
-
-    override suspend fun deleteSession(rootAgentId: AgentId): Boolean = sessions.deleteSession(rootAgentId)
 }
 
 internal fun KodexSessionEntry.toCatalogEntry(): SessionCatalogEntry = SessionCatalogEntry(
@@ -555,7 +604,6 @@ internal fun KodexSessionEntry.toCatalogEntry(): SessionCatalogEntry = SessionCa
     updatedAt = lastActivityAt,
     archived = archived,
     running = running,
-    isActive = isActive,
     cwd = cwd,
     providerConfig = providerConfig,
 )
