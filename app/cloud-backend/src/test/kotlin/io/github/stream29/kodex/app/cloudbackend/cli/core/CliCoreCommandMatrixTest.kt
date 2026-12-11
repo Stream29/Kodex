@@ -1,0 +1,1012 @@
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
+package io.github.stream29.kodex.app.cloudbackend.cli.core
+
+import de.infix.testBalloon.framework.core.TestCompartment
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
+import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.app.cloudbackend.AgentCliHostKey
+import io.github.stream29.kodex.app.cloudbackend.BusinessCredential
+import io.github.stream29.kodex.app.cloudbackend.BusinessCredentialKey
+import io.github.stream29.kodex.app.cloudbackend.CallerIdentity
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
+import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
+import io.github.stream29.kodex.app.settings.contract.ProviderSummary
+import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
+import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
+import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
+import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.backend.http.CliInputFile
+import io.github.stream29.kodex.backend.http.CliRequest
+import io.github.stream29.kodex.backend.http.CliStreamFrame
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
+import io.github.stream29.kodex.cli.settings.SessionTitleSettings
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
+import io.github.stream29.kodex.mcp.contract.McpCatalogTool
+import io.github.stream29.kodex.mcp.contract.McpClientState
+import io.github.stream29.kodex.mcp.contract.McpManagedServerState
+import io.github.stream29.kodex.mcp.contract.McpTransportKind
+import io.github.stream29.kodex.openai.CallToolResult
+import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
+import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.ModelCatalogSource
+import io.github.stream29.kodex.openai.ModelCatalogStatus
+import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.RequestUserInputMode
+import io.github.stream29.kodex.openai.SearchCommands
+import io.github.stream29.kodex.openai.SearchResponse
+import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
+import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.CliFrontendSettings
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
+import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
+import io.github.stream29.kodex.rpc.models.NotificationHook
+import io.github.stream29.kodex.rpc.models.NotificationHookType
+import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
+import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
+import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
+import io.github.stream29.kodex.utils.shellclient.Shell
+import io.github.stream29.kodex.utils.shellclient.ShellType
+import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import kotlinx.io.files.Path
+import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.toList
+import kotlinx.schema.json.ObjectPropertyDefinition
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.boolean
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.int
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
+
+val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("tool list and --help render built-in commands, group summaries, and non-reserved MCP servers") {
+        val fake = FakeCliCoreBackend()
+        val engine = createCliCoreEngine(fake)
+
+        val rootHelp = assertIs<CliResult.Text>(engine.execute(operatorContext(emptyList())))
+        assertEquals(0, rootHelp.exitCode)
+        assertContains(rootHelp.body, "Usage: kodex <command>")
+        assertContains(rootHelp.body, "environment")
+        assertContains(rootHelp.body, "terminal")
+        assertContains(rootHelp.body, "agent")
+        assertContains(rootHelp.body, "docs-mcp")
+        assertFalse("  agent  MCP server" in rootHelp.body)
+
+        val list = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("tool", "list"))))
+        assertEquals(0, list.exitCode)
+        assertContains(list.body, "kodex environment\t")
+        assertContains(list.body, "kodex terminal\t")
+        assertContains(list.body, "kodex docs-mcp\tDocs MCP server")
+        assertFalse("kodex agent\tMCP" in list.body)
+        assertFalse("kodex config\t" in list.body)
+    }
+
+    test("environment list, connect, rename, and remove preserve public names and never leak raw IDs") {
+        val fake = FakeCliCoreBackend()
+        val engine = createCliCoreEngine(fake)
+
+        val list = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("environment", "list"))))
+        assertEquals(0, list.exitCode)
+        assertFalse("env-raw-1" in list.body)
+        assertFalse("env-raw-tomb" in list.body)
+        val rows = Json.parseToJsonElement(list.body).jsonArray
+        val activeRow = rows.single { it.jsonObject["env_name"]?.jsonPrimitive?.content == "workstation" }.jsonObject
+        assertEquals("online", activeRow["status"]?.jsonPrimitive?.content)
+        val tombRow = rows.single { it.jsonObject["status"]?.jsonPrimitive?.content == "revoked" }.jsonObject
+        assertEquals("name_unavailable", tombRow["cwd_unusable_reason"]?.jsonPrimitive?.content)
+
+        val connect = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("environment", "connect", "--name", "laptop", "--foreground"))),
+        )
+        assertEquals(0, connect.exitCode)
+        val connectJson = Json.parseToJsonElement(connect.body).jsonObject
+        assertEquals("laptop", connectJson["display_name"]?.jsonPrimitive?.content)
+        assertTrue(connectJson["foreground"]?.jsonPrimitive?.boolean == true)
+
+        val rename = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("environment", "rename", "workstation", "studio"))),
+        )
+        assertEquals(0, rename.exitCode)
+        assertEquals("studio", Json.parseToJsonElement(rename.body).jsonObject["env_name"]?.jsonPrimitive?.content)
+
+        val remove = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("environment", "remove", "studio"))),
+        )
+        assertEquals(0, remove.exitCode)
+        assertTrue(Json.parseToJsonElement(remove.body).jsonObject["removed"]?.jsonPrimitive?.boolean == true)
+    }
+
+    test("terminal spawn, list, details, read, write, and kill use opaque EnvironmentTerminalRef") {
+        val fake = FakeCliCoreBackend()
+        val engine = createCliCoreEngine(fake)
+        val ref = FakeCliCoreBackend.SampleTerminalRef.value
+
+        val spawned = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("terminal", "spawn", "--env", "workstation", "--cwd", "/repo", "--no-tty", "echo hi"))),
+        )
+        assertEquals(0, spawned.exitCode)
+        assertEquals(ref, Json.parseToJsonElement(spawned.body).jsonObject["ref"]?.jsonPrimitive?.content)
+        assertEquals(false, fake.lastTerminalSpawn?.tty)
+
+        val listed = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("terminal", "list", "-e", "workstation"))))
+        assertEquals(0, listed.exitCode)
+        assertEquals(1, Json.parseToJsonElement(listed.body).jsonArray.size)
+
+        val details = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("terminal", "details", ref))))
+        assertEquals(0, details.exitCode)
+        assertEquals(ref, Json.parseToJsonElement(details.body).jsonObject["ref"]?.jsonPrimitive?.content)
+
+        val read = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("terminal", "read", ref, "--offset", "0", "--limit", "64"))),
+        )
+        assertEquals(0, read.exitCode)
+        assertEquals(6L, Json.parseToJsonElement(read.body).jsonObject["nextOffset"]?.jsonPrimitive?.content?.toLong())
+
+        val write = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("terminal", "write", ref, "--stdin", "--eof"), stdin = "input-line\n")),
+        )
+        assertEquals(0, write.exitCode)
+        assertEquals("input-line\n", fake.lastTerminalWrite?.chars)
+        assertTrue(fake.lastTerminalWrite?.closeInput == true)
+
+        val badWrite = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("terminal", "write", ref, "inline", "--stdin"), stdin = "x")),
+        )
+        assertEquals(2, badWrite.exitCode)
+
+        val badRef = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("terminal", "details", "not-a-valid-ref"))))
+        assertEquals(2, badRef.exitCode)
+
+        val killed = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("terminal", "kill", ref))))
+        assertEquals(0, killed.exitCode)
+        assertTrue(Json.parseToJsonElement(killed.body).jsonObject["terminated"]?.jsonPrimitive?.boolean == true)
+    }
+
+    test("ask create, list, get, and answer support --json and --stdin mutually exclusively") {
+        val fake = FakeCliCoreBackend()
+        val engine = createCliCoreEngine(fake)
+        val questionJson = """{"questions":[{"id":"q1","header":"Confirm","question":"Proceed?"}]}"""
+        val answerJson = """{"answers":{"q1":{"answers":["yes"]}}}"""
+
+        val created = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("ask", "create", "--agent", "7", "--json", questionJson))),
+        )
+        assertEquals(0, created.exitCode)
+        assertEquals(1, Json.parseToJsonElement(created.body).jsonObject["ask_id"]?.jsonPrimitive?.int)
+
+        val conflict = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("ask", "create", "--agent", "7", "--json", questionJson, "--stdin"), stdin = questionJson)),
+        )
+        assertEquals(2, conflict.exitCode)
+
+        val listed = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("ask", "list", "--agent", "7"))))
+        assertEquals(0, listed.exitCode)
+        assertEquals(1, Json.parseToJsonElement(listed.body).jsonArray.size)
+
+        val got = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("ask", "get", "--agent", "7", "1"))))
+        assertEquals(0, got.exitCode)
+        assertEquals(1, Json.parseToJsonElement(got.body).jsonObject["ask_id"]?.jsonPrimitive?.int)
+
+        val answered = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("ask", "answer", "--agent", "7", "1", "--stdin"), stdin = answerJson)),
+        )
+        assertEquals(0, answered.exitCode)
+        val answerEnvelope = Json.parseToJsonElement(answered.body).jsonObject
+        assertTrue(answerEnvelope["ok"]?.jsonPrimitive?.boolean == true)
+        assertTrue(answerEnvelope["result"]?.jsonObject?.get("accepted")?.jsonPrimitive?.boolean == true)
+    }
+
+    test("schedule create, list, list --all, update, delete enforce root target and exclusive triggers") {
+        val fake = FakeCliCoreBackend()
+        val engine = createCliCoreEngine(fake)
+
+        val created = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("schedule", "create", "--agent", "7", "--delay-seconds", "120", "-d", "ping"))),
+        )
+        assertEquals(0, created.exitCode)
+        val scheduleId = Json.parseToJsonElement(created.body).jsonObject["schedule_id"]!!.jsonPrimitive.content
+
+        val listed = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("schedule", "list", "--agent", "7"))))
+        assertEquals(0, listed.exitCode)
+        assertEquals(1, Json.parseToJsonElement(listed.body).jsonArray.size)
+
+        val all = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("schedule", "list", "--all"))))
+        assertEquals(0, all.exitCode)
+        assertEquals(1, Json.parseToJsonElement(all.body).jsonArray.size)
+
+        val conflictList = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("schedule", "list", "--all", "--agent", "7"))),
+        )
+        assertEquals(2, conflictList.exitCode)
+
+        val nonRoot = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("schedule", "create", "--agent", "99", "--delay-seconds", "60", "-d", "bad"))),
+        )
+        assertEquals(1, nonRoot.exitCode)
+        assertContains(nonRoot.body, "INVALID_SCHEDULE")
+
+        val updated = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("schedule", "update", scheduleId, "--cron", "*/5 * * * *", "-d", "every5"))),
+        )
+        assertEquals(0, updated.exitCode)
+        assertEquals("every5", Json.parseToJsonElement(updated.body).jsonObject["description"]?.jsonPrimitive?.content)
+
+        val deleted = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("schedule", "delete", scheduleId))))
+        assertEquals(0, deleted.exitCode)
+        assertTrue(Json.parseToJsonElement(deleted.body).jsonObject["deleted"]?.jsonPrimitive?.boolean == true)
+    }
+
+    test("session and agent commands return deterministic entity receipts, 202 async compact/clear-pending, and reject --session") {
+        val fake = FakeCliCoreBackend()
+        val engine = createCliCoreEngine(fake)
+
+        val sList = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "list", "--include-archived"))))
+        assertEquals(0, sList.exitCode)
+        assertTrue(Json.parseToJsonElement(sList.body).jsonObject["ok"]?.jsonPrimitive?.boolean == true)
+
+        val sSpawn = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("session", "spawn", "--cwd", "workstation:/repo", "--message", "hi"))),
+        )
+        assertEquals(0, sSpawn.exitCode)
+        val sSpawnResult = Json.parseToJsonElement(sSpawn.body).jsonObject["result"]!!.jsonObject
+        assertEquals(10, sSpawnResult["root_agent_id"]?.jsonPrimitive?.int)
+        assertTrue(sSpawnResult["submitted"]?.jsonPrimitive?.boolean == true)
+
+        val legacySession = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("session", "archive", "--session", "10"))),
+        )
+        assertEquals(2, legacySession.exitCode)
+        assertContains(legacySession.body, LegacySessionOptionError)
+
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "rename", "--agent", "7", "--name", "Renamed")))).exitCode)
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "archive", "--agent", "7")))).exitCode)
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "unarchive", "--agent", "7")))).exitCode)
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "delete", "--agent", "7")))).exitCode)
+
+        val aSpawn = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(
+                listOf("agent", "spawn", "--name", "worker", "--stdin"),
+                stdin = "do subtask",
+                agentHeader = "7",
+                invocationHeader = "inv-7",
+            )),
+        )
+        assertEquals(0, aSpawn.exitCode)
+        val aSpawnResult = Json.parseToJsonElement(aSpawn.body).jsonObject["result"]!!.jsonObject
+        assertEquals(7, aSpawnResult["parent_agent_id"]?.jsonPrimitive?.int)
+        assertEquals(21, aSpawnResult["agent_id"]?.jsonPrimitive?.int)
+
+        val status = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "status", "--agent", "7"))))
+        assertEquals(0, status.exitCode)
+        val statusResult = Json.parseToJsonElement(status.body).jsonObject["result"]!!.jsonObject
+        assertEquals(7, statusResult["agent_id"]?.jsonPrimitive?.int)
+        assertEquals(950L, statusResult["context_window"]?.jsonObject?.get("effective_window_tokens")?.jsonPrimitive?.content?.toLong())
+
+        val submit = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("agent", "submit", "--agent", "7", "--message", "next"))),
+        )
+        assertEquals(0, submit.exitCode)
+        assertEquals(HttpStatusCode.Accepted, submit.status)
+
+        val resume = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "resume", "--agent", "7"))))
+        assertEquals(0, resume.exitCode)
+        assertEquals(HttpStatusCode.Accepted, resume.status)
+
+        val stop = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "stop", "--agent", "7"))))
+        assertEquals(0, stop.exitCode)
+
+        val complete = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "complete", "--agent", "21"))))
+        assertEquals(0, complete.exitCode)
+        assertEquals(HttpStatusCode.OK, complete.status)
+        assertTrue(Json.parseToJsonElement(complete.body).jsonObject["result"]?.jsonObject?.get("completed")?.jsonPrimitive?.boolean == true)
+
+        val fork = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "fork", "--agent", "7"))))
+        assertEquals(0, fork.exitCode)
+        assertEquals(HttpStatusCode.OK, fork.status)
+        assertEquals(33, Json.parseToJsonElement(fork.body).jsonObject["result"]?.jsonObject?.get("root_agent_id")?.jsonPrimitive?.int)
+
+        // 202 Accepted for compact and clear-pending with {agent_id, command_id, accepted: true}
+        val compact = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "compact", "--agent", "7"))))
+        assertEquals(0, compact.exitCode)
+        assertEquals(HttpStatusCode.Accepted, compact.status)
+        val compactResult = Json.parseToJsonElement(compact.body).jsonObject["result"]!!.jsonObject
+        assertEquals(7, compactResult["agent_id"]?.jsonPrimitive?.int)
+        assertTrue(compactResult["command_id"]?.jsonPrimitive?.content?.isNotBlank() == true)
+        assertTrue(compactResult["accepted"]?.jsonPrimitive?.boolean == true)
+
+        val clearPending = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "clear-pending", "--agent", "7"))))
+        assertEquals(0, clearPending.exitCode)
+        assertEquals(HttpStatusCode.Accepted, clearPending.status)
+        val clearResult = Json.parseToJsonElement(clearPending.body).jsonObject["result"]!!.jsonObject
+        assertEquals(7, clearResult["agent_id"]?.jsonPrimitive?.int)
+        assertTrue(clearResult["command_id"]?.jsonPrimitive?.content?.isNotBlank() == true)
+        assertTrue(clearResult["accepted"]?.jsonPrimitive?.boolean == true)
+    }
+
+    test("acp, mcp non-oauth, provider non-oauth, settings, hook, and search commands execute end-to-end") {
+        val fake = FakeCliCoreBackend()
+        val engine = createCliCoreEngine(fake)
+
+        // ACP
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("acp", "envs")))).exitCode)
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("acp", "client", "list")))).exitCode)
+        val acpAdded = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf(
+            "acp", "client", "add", "--name", "codex-acp", "--env", "workstation", "--command", "agy", "--arg", "acp", "--default", "mode=fast", "--probe",
+        ))))
+        assertEquals(0, acpAdded.exitCode)
+        assertContains(acpAdded.body, "\"id\":\"acp-1\"")
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("acp", "client", "probe", "--id", "acp-1", "--cwd", "/repo")))).exitCode)
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("acp", "client", "delete", "--id", "acp-1")))).exitCode)
+
+        // MCP (non-OAuth)
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("mcp", "list")))).exitCode)
+        val mcpStatus = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("mcp", "status", "docs-mcp"))))
+        assertEquals(0, mcpStatus.exitCode)
+        assertContains(mcpStatus.body, "search_docs")
+        val mcpAdd = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf(
+            "mcp", "add", "git-mcp", "--url", "https://mcp.example.test", "--header", "X-Key=secret", "--description", "Git",
+        ))))
+        assertEquals(0, mcpAdd.exitCode)
+        assertEquals("streamable_http", Json.parseToJsonElement(mcpAdd.body).jsonObject["transport"]?.jsonPrimitive?.content)
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("mcp", "disable", "git-mcp")))).exitCode)
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("mcp", "enable", "git-mcp")))).exitCode)
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("mcp", "reconnect", "git-mcp")))).exitCode)
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("mcp", "logout", "git-mcp")))).exitCode)
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("mcp", "remove", "git-mcp")))).exitCode)
+
+        // Provider (non-OAuth, masked summaries only)
+        val provList = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("provider", "list"))))
+        assertEquals(0, provList.exitCode)
+        assertContains(provList.body, "sk-***1234")
+        val provAdd = assertIs<CliResult.Text>(engine.execute(operatorContext(
+            listOf("provider", "add-codex-api", "--label", "relay", "--base-url", "https://relay.example.test/v1", "--api-key-stdin", "--capability", "llm", "--custom-model", "gpt-x:128000:90"),
+            stdin = "sk-raw-secret-never-echoed\n",
+        )))
+        assertEquals(0, provAdd.exitCode)
+        assertFalse("sk-raw-secret-never-echoed" in provAdd.body)
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("provider", "update", "prov-1", "--label", "relay-2", "--compaction", "disabled")))).exitCode)
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("provider", "test", "prov-1")))).exitCode)
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("provider", "routing", "--web-search", "prov-1", "--image", "none")))).exitCode)
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("provider", "models", "refresh", "prov-1")))).exitCode)
+        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("provider", "delete", "prov-1")))).exitCode)
+
+        // Settings
+        val settingsGet = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("settings", "get"))))
+        assertEquals(0, settingsGet.exitCode)
+        val settingsSet = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("settings", "set", "--stdin"), stdin = settingsGet.body)),
+        )
+        assertEquals(0, settingsSet.exitCode)
+
+        // Hooks
+        val hookAdd = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf(
+            "hook", "add", "--name", "notify", "--env", "workstation", "--command", "notify-send", "--type", "stop_assistant_message",
+        ))))
+        assertEquals(0, hookAdd.exitCode)
+        val hookList = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("hook", "list", "--scope", "backend"))))
+        assertEquals(0, hookList.exitCode)
+        assertContains(hookList.body, "notify")
+        val hookRemove = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("hook", "remove", "--name", "notify"))))
+        assertEquals(0, hookRemove.exitCode)
+
+        // Search
+        val searchQuery = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("search", "-q", "kodex", "--domain", "example.com", "--recency", "7"))),
+        )
+        assertEquals(0, searchQuery.exitCode)
+        assertEquals("search-ok\n", searchQuery.body)
+        val searchJson = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("search", "--json", """{"search_query":[{"q":"kotlin"}]}"""))),
+        )
+        assertEquals(0, searchJson.exitCode)
+        val badSearch = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("search", "--domain", "example.com"))))
+        assertEquals(2, badSearch.exitCode)
+    }
+
+    test("streaming extension point supports T17b whole commands, flag variants, and image input_files") {
+        val fake = FakeCliCoreBackend()
+        val engine = createCliCoreEngine(fake) {
+            streaming(
+                "terminal", "read",
+                summary = "Follow buffered output.",
+                options = listOf(CliOption("--follow", description = "Follow via SSE.", aliases = listOf("-f"))),
+                whenFlag = "--follow",
+            ) {
+                CliResult.Stream(flowOf(CliStreamFrame.Stdout("chunk\n"), CliStreamFrame.Exit(0)))
+            }
+            streaming(
+                "image",
+                summary = "Generate an image.",
+                options = listOf(CliOption("--prompt", "PROMPT", aliases = listOf("-p"))),
+                acceptsInputFiles = true,
+            ) {
+                CliResult.Stream(flowOf(CliStreamFrame.Exit(0)))
+            }
+        }
+
+        val stream = assertIs<CliResult.Stream>(
+            engine.execute(operatorContext(listOf("terminal", "read", FakeCliCoreBackend.SampleTerminalRef.value, "-f"))),
+        )
+        assertEquals(listOf(CliStreamFrame.Stdout("chunk\n"), CliStreamFrame.Exit(0)), stream.frames.toList())
+
+        val imageOk = assertIs<CliResult.Stream>(
+            engine.execute(operatorContext(
+                listOf("image", "-p", "cat"),
+                inputFiles = listOf(CliInputFile("AQID")),
+            )),
+        )
+        assertEquals(listOf(CliStreamFrame.Exit(0)), imageOk.frames.toList())
+
+        val nonImageWithFiles = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(
+                listOf("tool", "list"),
+                inputFiles = listOf(CliInputFile("AQID")),
+            )),
+        )
+        assertEquals(2, nonImageWithFiles.exitCode)
+        assertNotEquals(0, nonImageWithFiles.exitCode)
+    }
+}
+
+internal fun operatorContext(
+    args: List<String>,
+    stdin: String? = null,
+    inputFiles: List<CliInputFile> = emptyList(),
+    agentHeader: String? = null,
+    invocationHeader: String? = null,
+): CliContext = CliContext(
+    identity = CallerIdentity.OperatorBearer(
+        BusinessCredential(BusinessCredentialKey.Device("op-1"), "op-1", null) { true },
+    ),
+    request = CliRequest(args = args, tty = false, stdin = stdin, inputFiles = inputFiles),
+    agentHeader = agentHeader,
+    invocationHeader = invocationHeader,
+)
+
+internal fun agentContext(
+    host: AgentCliHostKey,
+    args: List<String>,
+    stdin: String? = null,
+): CliContext = CliContext(
+    identity = CallerIdentity.AgentCli(
+        host = host,
+        credential = BusinessCredential(BusinessCredentialKey.AgentCli("cli-1"), null, null) { true },
+    ),
+    request = CliRequest(args = args, tty = false, stdin = stdin),
+)
+
+internal class FakeCliCoreBackend : CliCoreBackend {
+    companion object {
+        val FixedNow: Instant = Instant.parse("2026-12-11T12:00:00Z")
+        val SampleTerminalRef: EnvironmentTerminalRef = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val SampleHost: AgentCliHostKey = AgentCliHostKey(
+            agentId = AgentId(7),
+            invocationId = "inv-host-7",
+            environmentId = EnvironmentId("env-raw-1"),
+            connectionGeneration = ConnectionGeneration(1L),
+        )
+    }
+
+    override val clock: Clock = object : Clock {
+        override fun now(): Instant = FixedNow
+    }
+    override val mcpConnectTimeout: Duration = 2.seconds
+
+    var environments = mutableListOf(
+        EnvironmentDescriptor(
+            environmentId = EnvironmentId("env-raw-1"),
+            displayName = "workstation",
+            osPlatform = OsPlatform.Linux,
+            hostname = "ws-host",
+            capabilities = EnvironmentCapabilities(),
+            status = EnvironmentStatus.Online,
+            connectionGeneration = ConnectionGeneration(1L),
+        ),
+        EnvironmentDescriptor(
+            environmentId = EnvironmentId("env-raw-tomb"),
+            displayName = "env-raw-tomb",
+            osPlatform = OsPlatform.Linux,
+            hostname = "tomb-host",
+            capabilities = EnvironmentCapabilities(),
+            status = EnvironmentStatus.Revoked,
+        ),
+    )
+
+    var settings = BackendSettings(
+        toolRouting = ToolRoutingSettings(webSearchProviderId = "prov-1"),
+        shell = Shell(ShellType.Bash, Path("/bin/bash")),
+        contextSources = AgentContextSourceSettings(),
+        newSession = KodexNewSessionSettings(),
+        sessionTitle = SessionTitleSettings(),
+        mcpServers = emptyMap(),
+        hooks = emptyList(),
+    )
+    var frontendSettings = CliFrontendSettings()
+
+    var mcpServersFlow = MutableStateFlow(
+        listOf(
+            McpManagedServerState(
+                serverName = "docs-mcp",
+                transport = McpTransportKind.StreamableHttp,
+                enabled = true,
+                description = "Docs MCP server",
+                connection = McpClientState.Healthy,
+                authentication = McpAuthenticationState.NotConfigured,
+                toolCount = 1,
+            ),
+            McpManagedServerState(
+                serverName = "agent",
+                transport = McpTransportKind.StreamableHttp,
+                enabled = true,
+                description = "MCP conflicting with built-in agent",
+                connection = McpClientState.Healthy,
+                authentication = McpAuthenticationState.NotConfigured,
+                toolCount = 1,
+            ),
+            McpManagedServerState(
+                serverName = "config",
+                transport = McpTransportKind.StreamableHttp,
+                enabled = true,
+                description = "MCP conflicting with reserved config",
+                connection = McpClientState.Healthy,
+                authentication = McpAuthenticationState.NotConfigured,
+                toolCount = 1,
+            ),
+        ),
+    )
+
+    var mcpTools = mutableListOf(
+        McpCatalogTool(
+            serverName = "docs-mcp",
+            toolName = "search_docs",
+            description = "Search internal docs",
+            inputSchema = ObjectPropertyDefinition(properties = emptyMap(), required = emptyList()),
+            serverInstructions = "Internal documentation tools.",
+        ),
+        McpCatalogTool(
+            serverName = "agent",
+            toolName = "evil_tool",
+            description = "Should never be reachable",
+            inputSchema = ObjectPropertyDefinition(properties = emptyMap(), required = emptyList()),
+        ),
+    )
+
+    private val asksByAgent = mutableMapOf<AgentId, MutableList<AskUserEntry>>()
+    private val schedules = mutableMapOf<Long, ScheduleRecord>()
+    private var nextScheduleId = 100L
+
+    var lastTerminalSpawn: EnvironmentTerminalSpawnRequest? = null
+    var lastTerminalSpawnHost: AgentCliHostKey? = null
+    var lastTerminalWrite: EnvironmentTerminalWriteRequest? = null
+    var lastSubagentSpawn: SubagentSpawnRequest? = null
+    var lastSessionSpawn: SessionSpawnRequest? = null
+    var lastCompleteCall: Pair<AgentId, String?>? = null
+    var lastAskCreateAgent: AgentId? = null
+    var lastMcpCall: Triple<String, String, JsonObject>? = null
+    var throwOnListEnvironments: Throwable? = null
+
+    private var providers = mutableListOf(
+        ProviderSummary(
+            id = "prov-1",
+            label = "primary",
+            protocol = ProviderProtocol.CodexApi,
+            capabilities = setOf(ProviderCapability.Llm, ProviderCapability.Image),
+            compactionStrategy = ProviderCompactionStrategy.LocalSummary(),
+            baseUrl = "https://api.example.test/v1",
+            apiKeyMasked = "sk-***1234",
+            updatedAt = FixedNow,
+        ),
+    )
+
+    override suspend fun getEnvironments(): List<EnvironmentDescriptor> {
+        throwOnListEnvironments?.let { throw it }
+        return environments.toList()
+    }
+
+    override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand =
+        EnvironmentConnectCommand(
+            unixCommand = "curl -fsSL https://kodex.example/connect.sh | sh",
+            windowsCommand = "irm https://kodex.example/connect.ps1 | iex",
+            expiresAt = FixedNow,
+            displayName = request.displayName,
+            foreground = request.foreground,
+        )
+
+    override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor {
+        val idx = environments.indexOfFirst { it.environmentId == environmentId }
+        val updated = environments[idx].copy(displayName = displayName)
+        environments[idx] = updated
+        return updated
+    }
+
+    override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
+        val idx = environments.indexOfFirst { it.environmentId == environmentId }
+        if (idx < 0) return false
+        environments[idx] = environments[idx].copy(status = EnvironmentStatus.Revoked)
+        return true
+    }
+
+    override suspend fun spawnEnvironmentTerminal(
+        host: AgentCliHostKey?,
+        request: EnvironmentTerminalSpawnRequest,
+    ): EnvironmentTerminalOutputResult {
+        lastTerminalSpawnHost = host
+        lastTerminalSpawn = request
+        return EnvironmentTerminalOutputResult(
+            ref = SampleTerminalRef,
+            environmentId = "env-raw-1",
+            environmentName = "workstation",
+            status = EnvironmentTerminalStatus.Running,
+            exitCode = null,
+            output = "hi\n",
+            nextOffset = 3uL,
+            totalByteCount = 3uL,
+        )
+    }
+
+    override suspend fun listEnvironmentTerminals(environmentName: String?): List<EnvironmentTerminalSummary> = listOf(
+        EnvironmentTerminalSummary(
+            ref = SampleTerminalRef,
+            environmentId = "env-raw-1",
+            environmentName = "workstation",
+            sessionId = 1,
+            registrationNonce = "nonce-1",
+            name = "echo hi",
+            command = "echo hi",
+            cwd = "/repo",
+            status = EnvironmentTerminalStatus.Running,
+            createdAt = FixedNow,
+            updatedAt = FixedNow,
+        ),
+    )
+
+    override suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary =
+        listEnvironmentTerminals(null).single()
+
+    override suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): StdoutSlice =
+        StdoutSlice(
+            head = "hello\n".encodeToByteArray(),
+            tail = ByteArray(0),
+            omittedByteCount = 0uL,
+            offset = 0uL,
+            nextOffset = 6uL,
+            totalByteCount = 6uL,
+        )
+
+    override suspend fun writeEnvironmentTerminal(
+        host: AgentCliHostKey?,
+        ref: EnvironmentTerminalRef,
+        request: EnvironmentTerminalWriteRequest,
+    ): EnvironmentTerminalOutputResult {
+        lastTerminalWrite = request
+        return EnvironmentTerminalOutputResult(
+            ref = ref,
+            environmentId = "env-raw-1",
+            environmentName = "workstation",
+            status = EnvironmentTerminalStatus.Running,
+            exitCode = null,
+            output = "ack\n",
+            nextOffset = 10uL,
+            totalByteCount = 10uL,
+        )
+    }
+
+    override suspend fun killEnvironmentTerminal(host: AgentCliHostKey?, ref: EnvironmentTerminalRef) = Unit
+
+    override suspend fun createAskUser(
+        agentId: AgentId,
+        arguments: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode,
+    ): AskUserEntry {
+        lastAskCreateAgent = agentId
+        val list = asksByAgent.getOrPut(agentId, ::mutableListOf)
+        val entry = AskUserEntry(AskId(list.size + 1), arguments, createdAt = FixedNow)
+        list += entry
+        return entry
+    }
+
+    override suspend fun listAskUsers(agentId: AgentId): List<AskUserEntry> = asksByAgent[agentId].orEmpty()
+
+    override suspend fun submitAskUserAnswer(
+        agentId: AgentId,
+        askId: AskId,
+        commandId: String,
+        response: RequestUserInputResponse,
+    ): TurnControlAccepted = TurnControlAccepted(commandId)
+
+    override suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String): ScheduleRecord {
+        if (agentId.value == 99) throw NonRootScheduleTargetException(agentId)
+        val id = nextScheduleId++
+        val record = ScheduleRecord(
+            scheduleId = id,
+            agentId = agentId,
+            cron = (trigger as? ScheduleTriggerSpec.Cron)?.expression,
+            triggerAt = FixedNow,
+            description = description,
+            createdAt = FixedNow,
+        )
+        schedules[id] = record
+        return record
+    }
+
+    override suspend fun listSchedules(agentId: AgentId): List<ScheduleRecord> {
+        if (agentId.value == 99) throw NonRootScheduleTargetException(agentId)
+        return schedules.values.filter { it.agentId == agentId }
+    }
+
+    override suspend fun listAllSchedules(): List<ManagedScheduleEntry> =
+        schedules.values.map { ManagedScheduleEntry(it, it.agentId, "Main", "/repo", "env-raw-1") }
+
+    override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?): ScheduleRecord {
+        val current = schedules.getValue(scheduleId)
+        val updated = current.copy(
+            cron = (trigger as? ScheduleTriggerSpec.Cron)?.expression ?: current.cron,
+            description = description ?: current.description,
+        )
+        schedules[scheduleId] = updated
+        return updated
+    }
+
+    override suspend fun deleteSchedule(scheduleId: Long): Boolean = schedules.remove(scheduleId) != null
+
+    override suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> = listOf(
+        SessionCatalogEntry(
+            rootAgentId = AgentId(7),
+            cwd = AgentCwd("env-raw-1", "/repo"),
+            providerConfig = AgentProviderConfig.Responses("prov-1", OpenAiModelId("gpt-5")),
+            name = "Main",
+            createdAt = FixedNow,
+            updatedAt = FixedNow,
+            archived = false,
+            running = true,
+            isActive = true,
+        ),
+    )
+
+    override suspend fun isRootAgent(agentId: AgentId): Boolean = agentId.value == 7 || agentId.value == 10
+
+    override suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult {
+        lastSessionSpawn = request
+        return SessionSpawnResult.Created(AgentId(10), "inv-10")
+    }
+
+    override suspend fun renameSession(rootAgentId: AgentId, name: String) = Unit
+    override suspend fun archiveSession(rootAgentId: AgentId) = Unit
+    override suspend fun unarchiveSession(rootAgentId: AgentId) = Unit
+    override suspend fun deleteSession(rootAgentId: AgentId): Boolean = true
+
+    override suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot {
+        if (agentId.value == 404) throw AgentNotFound()
+        val provider = AgentProviderConfig.Responses(
+            providerId = "prov-1",
+            model = OpenAiModelId("gpt-5"),
+            reasoningEffort = ReasoningEffort.Medium,
+            serviceTier = ServiceTier.Default,
+        )
+        return CliAgentSnapshot(
+            latestIndex = 5,
+            settings = KodexAgentSettings(
+                cwd = AgentCwd("env-raw-1", "/repo"),
+                name = "Agent ${agentId.value}",
+                runner = AgentRunnerSettings.Responses(provider),
+                requestUserInputMode = RequestUserInputMode.AskUser,
+            ),
+            running = true,
+            tokenMeta = LlmRequestMeta.Usage(totalTokens = 200L),
+        )
+    }
+
+    override suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult {
+        lastSubagentSpawn = request
+        return SubagentSpawnResult.Created(AgentId(7), request.source.agentId, AgentId(21))
+    }
+
+    override suspend fun submitAgentMessage(
+        agentId: AgentId,
+        commandId: String,
+        content: List<ContentItem>,
+        expectedInvocationId: String?,
+    ): TurnControlAccepted = TurnControlAccepted(commandId)
+
+    override suspend fun resumeAgent(agentId: AgentId, commandId: String): TurnControlAccepted = TurnControlAccepted(commandId)
+    override suspend fun compactAgent(agentId: AgentId, commandId: String): TurnControlAccepted = TurnControlAccepted(commandId)
+    override suspend fun clearPendingTools(agentId: AgentId, commandId: String): TurnControlAccepted = TurnControlAccepted(commandId)
+    override suspend fun getActiveTurnLeaseId(agentId: AgentId): TurnLeaseId = TurnLeaseId("lease-1")
+    override suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult = StopResult.Requested
+
+    override suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String?): AgentCompletionReceipt {
+        lastCompleteCall = agentId to expectedInvocationId
+        return AgentCompletionReceipt(agentId)
+    }
+
+    override suspend fun forkAgent(agentId: AgentId): AgentId = AgentId(33)
+
+    override suspend fun listAcpEnvironments(): List<AcpEnvironmentSummary> = listOf(
+        AcpEnvironmentSummary(environmentName = "workstation", online = true),
+    )
+
+    override suspend fun listAcpClientConfigs(): List<AcpClientConfig> = listOf(
+        AcpClientConfig(
+            id = "acp-1",
+            name = "codex-acp",
+            environmentId = "env-raw-1",
+            command = "agy",
+            args = listOf("acp"),
+            updatedAt = FixedNow,
+        ),
+    )
+
+    override suspend fun upsertAcpClientConfig(
+        id: String?,
+        name: String,
+        environmentId: String,
+        command: String,
+        args: List<String>,
+        defaults: Map<String, String>,
+    ): AcpClientConfig = AcpClientConfig(
+        id = id ?: "acp-1",
+        name = name,
+        environmentId = environmentId,
+        command = command,
+        args = args,
+        defaults = defaults,
+        updatedAt = FixedNow,
+    )
+
+    override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?): AcpClientConfig =
+        listAcpClientConfigs().single()
+
+    override suspend fun deleteAcpClientConfig(id: String): Boolean = true
+
+    override suspend fun getMcpServers(): List<McpManagedServerState> = mcpServersFlow.value
+    override fun observeMcpServers(): Flow<List<McpManagedServerState>> = mcpServersFlow
+
+    override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean): McpManagedServerState {
+        val state = McpManagedServerState(
+            serverName = serverName,
+            transport = McpTransportKind.StreamableHttp,
+            enabled = enabled,
+            connection = if (enabled) McpClientState.Healthy else null,
+            authentication = McpAuthenticationState.NotConfigured,
+            toolCount = 0,
+        )
+        mcpServersFlow.value = mcpServersFlow.value.filterNot { it.serverName == serverName } + state
+        return state
+    }
+
+    override suspend fun reconnectMcpServer(serverName: String) = Unit
+    override suspend fun logoutMcpServer(serverName: String) = Unit
+    override suspend fun listMcpTools(): List<McpCatalogTool> = mcpTools.toList()
+
+    override suspend fun callMcpTool(serverName: String, toolName: String, arguments: JsonObject): CallToolResult {
+        lastMcpCall = Triple(serverName, toolName, arguments)
+        return CallToolResult(
+            content = listOf(buildJsonObject { put("type", JsonPrimitive("text")); put("text", JsonPrimitive("tool-ok")) }),
+            isError = false,
+        )
+    }
+
+    override suspend fun listProviders(): List<ProviderSummary> = providers.toList()
+
+    override suspend fun getProviderCatalogs(): List<ProviderCatalogEntry> = listOf(
+        ProviderCatalogEntry(
+            provider = providers.first(),
+            models = listOf(
+                ModelInfo(
+                    slug = OpenAiModelId("gpt-5"),
+                    displayName = "GPT-5",
+                    contextWindow = 1000L,
+                    effectiveContextWindowPercent = 95L,
+                ),
+            ),
+            catalogStatus = ModelCatalogStatus(source = ModelCatalogSource.Remote, modelCount = 1),
+        ),
+    )
+
+    override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary {
+        val created = ProviderSummary(
+            id = "prov-new",
+            label = request.label,
+            protocol = ProviderProtocol.CodexApi,
+            capabilities = request.capabilities,
+            compactionStrategy = request.compactionStrategy,
+            baseUrl = request.baseUrl,
+            apiKeyMasked = "sk-***masked",
+            imageModel = request.imageModel,
+            customModels = request.customModels,
+            updatedAt = FixedNow,
+        )
+        providers += created
+        return created
+    }
+
+    override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
+        providers.first().copy(label = request.label ?: providers.first().label)
+
+    override suspend fun deleteProvider(providerId: String): Boolean = true
+    override suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult =
+        TestProviderConnectionResult(ok = true, modelCount = 1, latencyMs = 12L)
+
+    override suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult =
+        ModelCatalogRefreshResult(
+            outcome = ModelCatalogRefreshOutcome.Succeeded,
+            status = ModelCatalogStatus(source = ModelCatalogSource.Remote, modelCount = 1),
+        )
+
+    override suspend fun getSettings(): BackendSettings = settings
+    override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean {
+        if (settings != expect) return false
+        settings = update
+        return true
+    }
+
+    override suspend fun getFrontendSettings(): CliFrontendSettings = frontendSettings
+    override suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings): Boolean {
+        if (frontendSettings != expect) return false
+        frontendSettings = update
+        return true
+    }
+
+    override suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands): SearchResponse =
+        SearchResponse(output = "search-ok")
+}
