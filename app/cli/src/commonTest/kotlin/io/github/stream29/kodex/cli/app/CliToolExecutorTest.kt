@@ -75,10 +75,10 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
         assertEquals(commands.size, requests)
     }
 
-    test("event await resumes the existing select group") {
+    test("event await resumes with stateless remaining-timeout JSON args") {
         assertResumes(
             listOf("event", "await", "--stdin"),
-            listOf("event", "await", "--resume-group", "group-7"),
+            listOf("event", "await", "--json", """{"events":[{"type":"timeout","duration_ms":400}]}"""),
             remainingMs = 400,
         )
     }
