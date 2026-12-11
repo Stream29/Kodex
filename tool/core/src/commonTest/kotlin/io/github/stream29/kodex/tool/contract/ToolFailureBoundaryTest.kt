@@ -2,11 +2,12 @@ package io.github.stream29.kodex.tool.contract
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.ResponsesApiTool
 import io.github.stream29.kodex.openai.UpdatePlanArgs
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
@@ -15,6 +16,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.schema.json.PropertyBuilder
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.time.Instant
 
 private val testSpec = ResponsesApiTool(
     name = "test",
@@ -42,10 +44,11 @@ val toolFailureBoundaryTest by testSuite {
             spec = testSpec,
             select = { it as? PendingPlanUpdate },
         ) { error("must not run") }
-        val pending = PendingSetCwd(
+        val pending = PendingAwait(
             callId = "call-two",
             itemId = ResponseItemId("item-two"),
-            rawCwd = "local:/workspace",
+            arguments = AwaitEventArguments(message = "wait", timeoutSeconds = 10L),
+            timeoutAt = Instant.fromEpochSeconds(10),
         )
 
         assertFailsWith<IllegalArgumentException> { tool.handle(pending) }
