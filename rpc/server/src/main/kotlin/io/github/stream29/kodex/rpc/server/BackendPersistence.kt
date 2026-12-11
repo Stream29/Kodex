@@ -64,7 +64,7 @@ public interface BackendPersistence {
     /** Optional ACP bridge registry for live configOptions and child retirement. */
     public val acpBridgeRegistry: AcpBridgeRegistry? get() = null
 
-    /** Atomic parallel A-track AskUser answer + event/outbox transaction. */
+    /** Persists the AskUser answer and any Turn wakeup atomically. Returns after commit. */
     public val answerTransaction: AskUserAnswerTransaction
         get() = AskUserAnswerTransaction { storage, askId, response ->
             val mutable = checkNotNull(storage as? MutableKodexAgentStorage) {

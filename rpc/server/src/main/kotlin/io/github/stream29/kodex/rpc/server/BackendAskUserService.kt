@@ -7,10 +7,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
+import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
+import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
@@ -19,12 +20,14 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.flow.onStart
 
 internal class BackendAskUserService(
     private val access: AgentAccess,
     private val transaction: AskUserAnswerTransaction,
-    private val streams: RuntimeStreams,
+    private val turnStore: TurnStore,
     private val onNotification: (Notification) -> Unit,
 ) : AskUserApplicationService {
     override suspend fun create(
@@ -50,14 +53,18 @@ internal class BackendAskUserService(
         entry
     }
 
-    override suspend fun answer(agentId: AgentId, askId: AskId, response: RequestUserInputResponse): AskUserEntry =
-        try {
-            transaction.answer(access.storage(agentId), askId, response)
+    override suspend fun answer(agentId: AgentId, askId: AskId, response: RequestUserInputResponse): AskUserEntry {
+        val storage = access.storage(agentId)
+        val answered = try {
+            transaction.answer(storage, askId, response)
         } catch (_: AskUserEntryNotFound) {
             throw AskAnswerRejected(alreadyAnswered = false)
         } catch (_: AskUserAlreadyAnswered) {
             throw AskAnswerRejected(alreadyAnswered = true)
         }
+        turnStore.publishDurableHead(agentId, storage)
+        return answered
+    }
 
     suspend fun submitAnswer(agentId: AgentId, askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer): TurnControlAccepted {
         require(request.commandId.isNotBlank()) { "Command ID must not be blank." }
@@ -67,15 +74,16 @@ internal class BackendAskUserService(
 
     suspend fun awaitAnswer(agentId: AgentId, askId: AskId): RequestUserInputResponse {
         val storage = access.storage(agentId)
-        return streams.head(agentId).mapNotNull { head ->
-            val snapshot = mapRevertMismatch {
-                storage.getLastCommitsIn(
-                    0..head.headIndex, AgentCommitType.AskUserTypes, limit = 1, expectedRevertClock = head.revertClock,
-                ).lastOrNull()?.commit as? AskUserSnapshot
+        // The published head is a signal, not a read boundary. Its subscription replays the
+        // latest publication, including a write that races the initial durable check.
+        return turnStore.subscribeHead(agentId)
+            .map { Unit }
+            .onStart { emit(Unit) }
+            .mapNotNull {
+                val entry = storage.getAskUsersAt(Int.MAX_VALUE).firstOrNull { it.askId == askId }
+                    ?: throw AskAnswerRejected(alreadyAnswered = false)
+                entry.answer?.response
             }
-            val entry = snapshot?.entries?.firstOrNull { it.askId == askId }
-                ?: throw AskAnswerRejected(alreadyAnswered = false)
-            entry.answer?.response
-        }.first()
+            .first()
     }
 }

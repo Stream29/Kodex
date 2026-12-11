@@ -369,6 +369,7 @@ internal suspend fun <R> withBackendServicesCore(
                     checkAdmission = activePersistence::ensureAdmission,
                     onNotification = { notificationBus.tryEmit(it) },
                     markManuallyRenamed = activePersistence.sessionRepository::markManuallyRenamed,
+                    clock = clock,
                     client = api,
                     providerStore = providerStore,
                 )

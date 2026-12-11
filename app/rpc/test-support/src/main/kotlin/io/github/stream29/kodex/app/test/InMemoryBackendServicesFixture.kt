@@ -6,6 +6,7 @@ import com.sun.net.httpserver.HttpServer
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
+import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
@@ -16,7 +17,6 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryScheduleRepository
-import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionEventRouter
 import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionStore
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryUnifiedSessionCatalog
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
@@ -128,7 +128,7 @@ import kotlin.time.Instant
 
 /**
  * Creates a stateless in-memory [BackendPersistence] wired with T18a's in-memory session store,
- * [InMemoryTurnStore], [InMemorySessionEventRouter], and T16c's [InMemoryStreamingStore].
+ * [InMemoryTurnStore] and [InMemoryStreamingStore].
  */
 public fun createInMemoryBackendPersistence(
     owner: CoroutineScope,
@@ -313,6 +313,7 @@ internal class TestInMemoryBackendPersistence(
     private val checkAdmission: () -> Unit,
     additionalDaemons: List<String> = emptyList(),
     private val publishNotification: (Notification) -> Unit = {},
+    private val executionReconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
 ) : BackendPersistence {
     private val persistenceScope = CoroutineScope(owner.coroutineContext.minusKey(Job) + SupervisorJob())
     private val drainMutex = Mutex()
@@ -373,6 +374,7 @@ internal class TestInMemoryBackendPersistence(
     private val delegateSessions: InMemoryKodexSessionRepository = persistenceScope.InMemoryKodexSessionRepository(
         dependencies = effectiveDependencies,
         store = sessionStore,
+        executionReconfigureHooks = executionReconfigureHooks,
         onDelete = { deletedIds -> schedules.deleteForAgents(deletedIds) },
         onSessionGroupsChanged = { affectedGroups ->
             groupsNonceFlow.update { it + 1L }
@@ -385,8 +387,6 @@ internal class TestInMemoryBackendPersistence(
             }
         },
     )
-
-    internal val eventRouter: InMemorySessionEventRouter get() = delegateSessions.eventRouter
 
     override val sessionRepository: KodexSessionRepository = StatelessSessionRepositoryAdapter(
         delegate = delegateSessions,
@@ -594,9 +594,9 @@ internal class TestInMemoryBackendPersistence(
             storage = storage,
             answerAskUser = { askId, response -> delegateSessions.answer(agentId, askId, response) },
             dependencies = effectiveDependencies,
-            eventRouter = delegateSessions.eventRouter,
             turnStore = ownedTurnStore,
             streamPublisher = streamingStore,
+            executionReconfigureHooks = executionReconfigureHooks,
         )
         val errorCollector = persistenceScope.launch(start = CoroutineStart.UNDISPATCHED) {
             ownedTurnStore.subscribeTurnErrors(agentId).collect { turnError ->
@@ -800,6 +800,14 @@ private class PublishingStorage(
         completed: AgentCommit.CompletedTool?,
         timestamp: Instant,
     ): Int = delegate.settlePendingIfAt(revertClock, turnClock, pending, completed, timestamp).also { publish() }
+
+    override suspend fun replacePendingIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        oldPending: PendingRecord,
+        newPending: PendingRecord,
+        timestamp: Instant,
+    ): Int = delegate.replacePendingIfAt(revertClock, turnClock, oldPending, newPending, timestamp).also { publish() }
 
     override suspend fun revertTo(
         expectedRevertClock: RevertClock,

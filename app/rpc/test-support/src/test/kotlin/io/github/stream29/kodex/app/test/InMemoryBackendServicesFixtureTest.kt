@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -130,6 +131,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         global.spawnSession(SessionSpawnRequest(cwd = AgentCwd(TestDaemonId, resolvedHome.toString()))),
                     )
                     val agentId = spawned.rootAgentId
+                    assertEquals(AgentCwd(TestDaemonId, resolvedHome.toString()), agent.getWorkspace(agentId))
                     val notifications = mutableListOf<Notification>()
                     val notifJob = launch(start = CoroutineStart.UNDISPATCHED) {
                         backend.notifications.collect { notifications += it }
@@ -172,6 +174,15 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                             while (deltas.none { it is StreamingDelta.MessageDelta && it.text.contains("hello ") }) {
                                 kotlinx.coroutines.delay(10)
                             }
+                            val message = backend.agent.appendMessageCommit(agentId, "While streaming")
+                            val turnStore = backend.sessionRepository.turnStore
+                            val noteHead = turnStore.subscribeHead(agentId).first { it.headIndex >= message.index }
+                            assertEquals(message.index, noteHead.headIndex)
+                            assertEquals(activeTurn, turnStore.getTurnState(agentId))
+                            assertEquals(StableMessageCommit("While streaming"), agent.getFirstCommitsIn(
+                                agentId, noteHead.revertClock.value, message.index, message.index,
+                                AgentCommitType.MessageCommitTypes,
+                            ).single().commit)
                             releaseStream.complete(Unit)
                             val finalHead = stateless.observeHead(agentId).first { head ->
                                 stateless.getStateAt(AgentStatePosition(agentId, head.revertClock, head.headIndex)) ==
@@ -186,6 +197,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                             assertEquals(2, commits.size)
                             assertIs<StableUserMessage>(commits[0].commit)
                             assertIs<StableAssistantMessage>(commits[1].commit)
+                            assertTrue(commits[0].index < message.index && message.index < commits[1].index)
                             assertTrue(deltas.any { it is StreamingDelta.MessageDelta && it.text.contains("world") })
 
                             // T16e TurnCompleted notification emitted on backend.notifications.

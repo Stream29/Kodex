@@ -60,11 +60,12 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import kotlin.time.Clock
 
 /** The v0.15 facade. The narrower services own writes; reads never acquire an execution owner. */
 public class BackendAgentService internal constructor(
     private val sessions: SessionApplicationService,
-    turnStore: TurnStore,
+    private val turnStore: TurnStore,
     controls: AgentControlSubmission,
     answerTransaction: AskUserAnswerTransaction,
     streaming: StreamingContentReader,
@@ -74,15 +75,32 @@ public class BackendAgentService internal constructor(
     checkAdmission: () -> Unit,
     onNotification: (Notification) -> Unit,
     private val markManuallyRenamed: suspend (AgentId) -> Unit,
+    private val clock: Clock,
     private val client: OpenAiClient? = null,
     private val providerStore: BackendProviderStore? = null,
 ) : StatelessAgentBusiness {
     private val access = AgentAccess(sessions, checkAdmission)
     private val streams = RuntimeStreams(access, turnStore, streaming)
     internal val turns = BackendTurnService(access, controls, invocations)
-    internal val asks = BackendAskUserService(access, answerTransaction, streams, onNotification)
+    internal val asks = BackendAskUserService(access, answerTransaction, turnStore, onNotification)
 
     override suspend fun getHead(agentId: AgentId): TimelineHead = access.storage(agentId).currentHead()
+
+    public suspend fun appendMessageCommit(agentId: AgentId, message: String): IndexedAgentCommit {
+        access.incomplete(agentId)
+        val problem = when {
+            message.isBlank() -> "Commit message must not be blank."
+            '\u0000' in message -> "Commit message must not contain NUL."
+            message.encodeToByteArray().size > 65_536 -> "Commit message must not exceed 64 KiB in UTF-8."
+            else -> null
+        }
+        if (problem != null) throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, problem)
+
+        val storage = access.mutableStorage(agentId)
+        val commit = storage.appendMessageCommit(message, timestamp = clock.now())
+        turnStore.publishDurableHead(agentId, storage)
+        return commit
+    }
 
     override suspend fun getStateAt(position: AgentStatePosition): AgentStateSnapshot = mapRevertMismatch {
         val storage = access.storage(position.agentId)

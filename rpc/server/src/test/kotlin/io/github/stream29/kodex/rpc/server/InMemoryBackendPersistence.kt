@@ -18,7 +18,6 @@ import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -79,7 +78,6 @@ import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SubagentSummary
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CancellationException
@@ -315,15 +313,6 @@ internal class StatelessTestSessionRepository(
             deliveryMode: AskUserDeliveryMode,
             expectedRevertClock: RevertClock?,
         ): AskUserEntry = delegate.createAskUser(questions, timestamp, deliveryMode, expectedRevertClock).also {
-            turnStore.publishHead(agentIdValue, delegate.currentHead())
-        }
-
-        override suspend fun answerAskUser(
-            askId: AskId,
-            response: RequestUserInputResponse,
-            timestamp: Instant,
-            expectedRevertClock: RevertClock?,
-        ): AskUserEntry = delegate.answerAskUser(askId, response, timestamp, expectedRevertClock).also {
             turnStore.publishHead(agentIdValue, delegate.currentHead())
         }
     }

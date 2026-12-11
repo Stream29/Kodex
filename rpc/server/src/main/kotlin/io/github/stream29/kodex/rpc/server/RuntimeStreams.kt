@@ -1,10 +1,12 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -19,6 +21,17 @@ import kotlin.time.Duration.Companion.seconds
 /** Read side of the cloud streaming store. It owns flow identity, retention, and cursor validation. */
 public fun interface StreamingContentReader {
     public fun follow(agentId: AgentId, cursor: StreamingCursor): Flow<StreamingContentFrame>
+}
+
+/** Wake live readers after a durable write, without reporting a failed write if the wakeup fails. */
+internal suspend fun TurnStore.publishDurableHead(agentId: AgentId, storage: KodexAgentStorage) {
+    try {
+        publishHead(agentId, storage.currentHead())
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (failure: Exception) {
+        AgentEffectsLogger.warn(failure) { "Could not publish the durable head for Agent $agentId." }
+    }
 }
 
 internal class RuntimeStreams(
