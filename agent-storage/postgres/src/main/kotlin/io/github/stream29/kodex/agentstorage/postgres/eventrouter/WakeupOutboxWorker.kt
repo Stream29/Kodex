@@ -62,7 +62,7 @@ public class WakeupOutboxWorker(
                             val nextFuture = connection.nextFutureDelay()
                             val hadFailure = connection.drainDue()
                             val next = nextFuture?.let { it - started.elapsedNow() } ?: outboxSweepInterval
-                            val wait = if (hadFailure) minOf(outboxSweepInterval, next) else next
+                            val wait = minOf(outboxSweepInterval, next)
                             notifications.waitForChange(wait)
                         }
                     }

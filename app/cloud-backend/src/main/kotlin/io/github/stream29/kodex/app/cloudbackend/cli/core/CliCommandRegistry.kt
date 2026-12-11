@@ -276,7 +276,10 @@ internal fun parseCliArguments(args: List<String>, definitions: Map<String, CliO
             !optionsEnabled -> operands += word
             word == "--" -> optionsEnabled = false
             word == "-h" || word == "--help" -> return null
-            !word.startsWith('-') || word == "-" || word.matches(Regex("-[0-9]+")) -> operands += word
+            !word.startsWith('-') ||
+                word == "-" ||
+                word.matches(Regex("-[0-9]+")) ||
+                (!word.startsWith("--") && word.matches(Regex("-[A-Za-z0-9_-]{21}"))) -> operands += word
             else -> {
                 val name = word.substringBefore('=')
                 val option = definitions[name] ?: cliUsage("Unknown option.")

@@ -318,6 +318,28 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         assertEquals(1, oauthReconnect.startedTargets.size, "Reconnect must not start a second OAuth attempt")
     }
 
+    test("OAuth SSE stream emits keepalive frames before segment reconnect so idle HTTP connections survive") {
+        val oauth = FakeCliOAuthBackend()
+        val ref = testAttemptRef(8)
+        oauth.nextStarted = OAuthAttemptStarted(
+            ref = ref,
+            challenge = OAuthChallenge.BrowserRedirect("https://idp.example.test/authorize?state=ka"),
+        )
+        oauth.statesByRef[ref] = MutableStateFlow<OAuthAttemptState>(OAuthAttemptState.WaitingForCallback)
+
+        val registry = CliCommandRegistry()
+        registry.registerCliOAuthCommands(oauth, segmentDuration = 120.milliseconds, keepaliveInterval = 30.milliseconds)
+        val engine = CliEngine(registry)
+
+        val frames = assertIs<CliResult.Stream>(
+            engine.execute(operatorCtx(listOf("mcp", "login", "ka-mcp"))),
+        ).frames.toList()
+        assertIs<CliStreamFrame.Stderr>(frames.first())
+        assertTrue(frames.any { it == null }, "Expected at least one SSE keepalive frame before reconnect: $frames")
+        assertIs<CliStreamFrame.Reconnect>(frames.last())
+        assertTrue(oauth.releasedRefs.isEmpty())
+    }
+
     test("mcp login reports failed, expired, cancelled, and rejected start outcomes with exit code 1") {
         val oauth = FakeCliOAuthBackend()
         val engine = buildStreamingEngine(oauth = oauth)
