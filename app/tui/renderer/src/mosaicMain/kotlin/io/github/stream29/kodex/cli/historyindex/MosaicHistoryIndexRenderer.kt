@@ -77,7 +77,9 @@ internal class MosaicHistoryIndexRenderer(
     @Composable override fun rememberInteraction(target: HistoryIndexTarget, side: HistoryIndexSide): HistoryIndexRowInteraction {
         val anchor = rememberTuiPopupAnchor()
         val request = remember(target, side, anchor) {
-            HistoryIndexInteractionRequest(side, target.viewModel, target.generation, target.index, anchor, target.revision)
+            HistoryIndexInteractionRequest(
+                side, target.viewModel, target.generation, target.index, anchor, target.revision, target.ordinal,
+            )
         }
         val hover = rememberUpdatedState(onHoverChanged)
         val menu = rememberUpdatedState(onOpenMenu)
@@ -161,8 +163,8 @@ private class MosaicHistoryIndexListScope(private val original: LazyListScope) :
 
     override fun Rows(window: HistoryIndexWindow, content: @Composable (Int) -> Unit) {
         original.items(
-            window.entries,
-            key = { HistoryIndexRowKey(window.generation, window.revision, it.index) },
-        ) { entry -> content(entry.index) }
+            window.indexes,
+            key = { HistoryIndexRowKey(window.generation, window.revision, it) },
+        ) { index -> content(index) }
     }
 }

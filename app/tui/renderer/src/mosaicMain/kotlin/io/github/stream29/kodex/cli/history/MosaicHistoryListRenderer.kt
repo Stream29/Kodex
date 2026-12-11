@@ -25,6 +25,7 @@ import io.github.stream29.kodex.app.history.contract.HistoryScrollEffect
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import io.github.stream29.kodex.cli.components.LazyColumn
+import io.github.stream29.kodex.cli.components.LazyListItemInfo
 import io.github.stream29.kodex.cli.components.LazyListLayoutInfo
 import io.github.stream29.kodex.cli.components.LazyListState
 import io.github.stream29.kodex.cli.components.MutableScrollInteractionSource
@@ -63,13 +64,12 @@ internal class MosaicHistoryListRenderer(
             mutableMapOf<HistoryItemViewModel, FocusRequester>()
         }
 
-        HistoryPagingFocusEffect(
-            listState = listState,
-            interactionSource = interactionSource,
-            entryFocusRequesters = entryFocusRequesters,
-        )
-
         val displayedWindow = rememberUpdatedState(historyItems)
+        val displayedPrefix = rememberUpdatedState(transientPrefix)
+        HistoryPagingFocusEffect(listState, interactionSource) { layout, towardTop ->
+            layout.historyPageFocusItem(displayedWindow.value, displayedPrefix.value, towardTop)
+                ?.let(entryFocusRequesters::get)
+        }
         DisposableEffect(model, viewState) {
             // Classify on the input emitter before its following measure pass can locally follow.
             // Keep this listener across window replacement; unbind only the actual surface.
@@ -91,9 +91,9 @@ internal class MosaicHistoryListRenderer(
                 model.reportViewport(model.historyItems.value, emptyList())
             }
         }
-        LaunchedEffect(model, viewState, historyItems) {
+        LaunchedEffect(model, viewState, historyItems, transientPrefix) {
             snapshotFlow { listState.layoutInfo }.collect { layout ->
-                model.reportViewport(historyItems, layout.visibleHistoryItems())
+                model.reportViewport(historyItems, layout.visibleHistoryItems(historyItems, transientPrefix))
             }
         }
         LaunchedEffect(model, viewState, followsLatest, pendingScrollEffect) {
@@ -126,12 +126,13 @@ internal class MosaicHistoryListRenderer(
                     val position = (0 until historyItems.size).firstOrNull {
                         historyItems.peek(it) === target.item
                     } ?: return@LaunchedEffect
+                    val expectedKey = historyItems.keyAt(position)
                     val rowIndex = transientPrefix + position
                     listState.scrollToItem(rowIndex)
                     withFrameNanos {}
                     withFrameNanos {}
                     snapshotFlow { listState.layoutInfo }.first { layout ->
-                        layout.visibleItemsInfo.any { it.index == rowIndex && it.key === target.item }
+                        layout.visibleItemsInfo.any { it.index == rowIndex && it.key == expectedKey }
                     }
                 }
             }
@@ -179,12 +180,26 @@ private class MosaicHistoryListScope(private val original: io.github.stream29.ko
         window: HistoryItemWindow, contentType: (HistoryItemViewModel) -> Any,
         content: @Composable (HistoryItemViewModel) -> Unit,
     ) {
-        original.items(window.size, window::peek, { contentType(window.peek(it)) }) { content(window[it]) }
+        original.items(window.size, window::keyAt, { contentType(window.peek(it)) }) { content(window[it]) }
     }
 }
 
-private fun LazyListLayoutInfo.visibleHistoryItems(): List<HistoryItemViewModel> =
-    visibleItemsInfo.mapNotNull { it.key as? HistoryItemViewModel }
+private fun LazyListLayoutInfo.visibleHistoryItems(
+    window: HistoryItemWindow,
+    firstCommittedIndex: Int,
+): List<HistoryItemViewModel> = visibleItemsInfo.mapNotNull { info ->
+    info.historyItem(window, firstCommittedIndex)
+}
+
+private fun LazyListItemInfo.historyItem(
+    window: HistoryItemWindow,
+    firstCommittedIndex: Int,
+): HistoryItemViewModel? {
+    (key as? HistoryItemViewModel)?.let { return it }
+    val position = index - firstCommittedIndex
+    if (position in 0 until window.size && window.keyAt(position) == key) return window.peek(position)
+    return null
+}
 
 @Composable
 internal fun HistoryTurnTimeMarkerRow(duration: Duration) {
@@ -248,6 +263,25 @@ private fun LazyListLayoutInfo.matchesAnchor(
     val firstVisibleItem = visibleItemsInfo.firstOrNull() ?: return false
     return firstVisibleItem.index == index &&
         firstVisibleItem.offset == viewportStartOffset - scrollOffset
+}
+
+private fun LazyListLayoutInfo.historyPageFocusItem(
+    window: HistoryItemWindow,
+    firstCommittedIndex: Int,
+    towardTop: Boolean,
+): HistoryItemViewModel? {
+    val candidates = visibleItemsInfo.mapNotNull { info ->
+        val item = info.historyItem(window, firstCommittedIndex) ?: return@mapNotNull null
+        if (item is WorkGroupHistoryItemViewModel) return@mapNotNull null
+        if (info.offset < viewportStartOffset || info.offset + info.size > viewportEndOffset) return@mapNotNull null
+        info to item
+    }
+    val target = if (towardTop) {
+        candidates.minByOrNull { (info, _) -> info.offset }
+    } else {
+        candidates.maxByOrNull { (info, _) -> info.offset + info.size }
+    }
+    return target?.second
 }
 
 internal fun LazyListLayoutInfo.historyPageFocusItem(

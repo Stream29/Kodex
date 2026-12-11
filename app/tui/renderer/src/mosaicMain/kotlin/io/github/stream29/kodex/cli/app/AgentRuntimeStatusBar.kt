@@ -6,17 +6,19 @@ import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Text as MosaicText
 import com.jakewharton.mosaic.ui.TextStyle
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
-import io.github.stream29.kodex.rpc.models.AgentStateValue
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationStatusItemsWithoutSpacing
 import io.github.stream29.kodex.cli.runtimeconfiguration.runtimeConfigurationButtonWidths
 import io.github.stream29.kodex.cli.runtimeconfiguration.withExecutionUnavailable
-import io.github.stream29.kodex.cli.agent.runtimeControl
+import io.github.stream29.kodex.cli.agent.AgentRuntimeControl
 import io.github.stream29.kodex.cli.agent.label
+import io.github.stream29.kodex.cli.agent.runtimeControls
 import io.github.stream29.kodex.cli.components.SessionButtonBackground
 import io.github.stream29.kodex.cli.components.SessionButtonForeground
 import io.github.stream29.kodex.cli.components.SettingsLabel
@@ -51,7 +53,10 @@ internal class MosaicAgentStatusRenderer(
     }
 
     @Composable
-    override fun Text(value: String) { MosaicText(value.ellipsizeToTerminalWidth(statusBarWidth(columns))) }
+    override fun Text(value: String) {
+        val rendered = statusBarSingleLineText(value, statusBarWidth(columns))
+        if (rendered.isNotEmpty()) MosaicText(rendered)
+    }
 
     @Composable
     override fun Metrics(metrics: AgentStatusMetrics) {
@@ -183,10 +188,11 @@ internal fun agentEnvironmentBadgeText(
     return "env: $name$statusSuffix"
 }
 
-internal fun agentStatusActionWidths(state: AgentStateValue, running: Boolean): List<Int> = buildList {
-    add(buttonWidth(state.runtimeControl(running).label()))
-    if (compactVisible(running)) add(buttonWidth("Compact"))
-}
+internal fun agentStatusActionWidths(actions: List<AgentRuntimeControl>): List<Int> =
+    actions.map { buttonWidth(it.label()) }
+
+internal fun agentStatusActionWidths(state: AgentStateSnapshot, turnState: TurnState): List<Int> =
+    agentStatusActionWidths(state.runtimeControls(turnState))
 
 /** Preserve space for the actions and Settings before selecting the longest fitting metrics label. */
 internal fun terminalStatusMetricsLabel(
@@ -210,8 +216,8 @@ internal fun terminalStatusMetricsLabel(
 
 internal fun agentRuntimeStatusBarRows(
     columns: Int,
-    state: AgentStateValue,
-    running: Boolean,
+    state: AgentStateSnapshot,
+    turnState: TurnState,
     settings: KodexAgentSettings,
     metrics: AgentStatusMetrics?,
     environmentId: String = "",
@@ -221,8 +227,37 @@ internal fun agentRuntimeStatusBarRows(
     runtimeState: RuntimeConfigurationState? = null,
     executionUnavailable: ExecutionUnavailableReason? = null,
     pendingWorkspace: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd? = null,
+    timelineControlFeedback: String? = null,
+): Int = agentRuntimeStatusBarRows(
+    columns = columns,
+    actions = state.runtimeControls(turnState),
+    settings = settings,
+    metrics = metrics,
+    environmentId = environmentId,
+    environment = environment,
+    workspaceSyncState = workspaceSyncState,
+    coreSync = coreSync,
+    runtimeState = runtimeState,
+    executionUnavailable = executionUnavailable,
+    pendingWorkspace = pendingWorkspace,
+    timelineControlFeedback = timelineControlFeedback,
+)
+
+internal fun agentRuntimeStatusBarRows(
+    columns: Int,
+    actions: List<AgentRuntimeControl>,
+    settings: KodexAgentSettings,
+    metrics: AgentStatusMetrics?,
+    environmentId: String = "",
+    environment: EnvironmentDescriptor? = null,
+    workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
+    coreSync: AgentCoreSyncState = AgentCoreSyncState.Ready,
+    runtimeState: RuntimeConfigurationState? = null,
+    executionUnavailable: ExecutionUnavailableReason? = null,
+    pendingWorkspace: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd? = null,
+    timelineControlFeedback: String? = null,
 ): Int {
-    val resolvedEnvironmentId = environmentId.trim()
+    val resolvedEnvironmentId = pendingWorkspace?.environmentId ?: environmentId.trim()
     val width = statusBarWidth(columns)
     val settingsWidth = buttonWidth(SettingsLabel)
     val descriptor = environment?.takeIf { it.environmentId.value == resolvedEnvironmentId }
@@ -231,19 +266,33 @@ internal fun agentRuntimeStatusBarRows(
     } else {
         runtimeConfigurationButtonWidths(settings)
     }
+    val actionWidths = agentStatusActionWidths(actions)
     val widths = buildList {
         val reconnecting = agentCoreSyncStatusLabel(coreSync)
-        if (reconnecting != null) add(reconnecting.ellipsizeToTerminalWidth(width).terminalCellWidth())
-        else {
-            val actionWidths = agentStatusActionWidths(state, running)
+        if (reconnecting != null) {
+            val label = statusBarSingleLineText(reconnecting, width)
+            if (label.isNotEmpty()) add(label.terminalCellWidth())
+        } else {
             metrics?.let {
                 val label = terminalStatusMetricsLabel(it, width, actionWidths, settingsWidth)
                 if (label.isNotEmpty()) add(label.terminalCellWidth())
             }
-            addAll(actionWidths)
+        }
+        addAll(actionWidths)
+        timelineControlFeedback?.let {
+            val label = statusBarSingleLineText(it, width)
+            if (label.isNotEmpty()) add(label.terminalCellWidth())
         }
         addAll(configurationWidths)
-        add(buttonWidth(workspaceButtonLabel(descriptor?.displayName ?: pendingWorkspace?.environmentId, settings.cwd.path, columns)))
+        add(
+            buttonWidth(
+                workspaceButtonLabel(
+                    descriptor?.displayName ?: pendingWorkspace?.environmentId,
+                    pendingWorkspace?.path ?: settings.cwd.path,
+                    columns,
+                ),
+            ),
+        )
         workspaceSyncStatusLabel(workspaceSyncState, columns)?.let { label ->
             add(label.terminalCellWidth())
         }
@@ -257,6 +306,9 @@ internal fun agentRuntimeStatusBarRows(
         settingsWidth = settingsWidth,
     ).rowCount
 }
+
+private fun statusBarSingleLineText(value: String, width: Int): String =
+    value.replace('\r', ' ').replace('\n', ' ').ellipsizeToTerminalWidth(width)
 
 internal const val WorkspaceSyncRetryLabel: String = "Retry"
 

@@ -95,7 +95,7 @@ private class MosaicAgentPageRenderer(
             columns, layout, onOpenHistoryEntryContextMenu, composerFocusRequester, historyViewState,
             inputs.providerSelectionRequired,
         )
-        CompositionLocalProvider(LocalStatusMetricsActionWidths provides agentStatusActionWidths(inputs.state, inputs.running)) {
+        CompositionLocalProvider(LocalStatusMetricsActionWidths provides agentStatusActionWidths(inputs.runtimeControls)) {
             Column(Modifier.width(columns).height(rows)) { content(slots) }
         }
     }
@@ -165,8 +165,7 @@ private fun measureAgentPage(
         (if (inputs.providerSelectionRequired) 1 else 0)
     val statusBarRows = agentRuntimeStatusBarRows(
         columns = columns,
-        state = inputs.state,
-        running = inputs.running,
+        actions = inputs.runtimeControls,
         settings = inputs.settings,
         metrics = inputs.statusMetrics,
         environmentId = inputs.environmentId,
@@ -176,6 +175,7 @@ private fun measureAgentPage(
         runtimeState = runtimeState,
         executionUnavailable = executionUnavailable,
         pendingWorkspace = inputs.settings.cwd.takeIf { inputs.providerSelectionRequired },
+        timelineControlFeedback = inputs.timelineControlFeedback,
     )
     val flexibleRows =
         (rows - HistoryComposerSeparatorRows - statusBarRows - composerStatusRows).coerceAtLeast(0)

@@ -32,8 +32,9 @@ public actual class HistoryIndexInteractionRequest actual constructor(
     public actual val index: Int,
     public actual val anchor: TuiPopupAnchor,
     public actual val revision: Long,
+    public actual val ordinal: Int?,
 ) {
-    internal val sharedTarget = HistoryIndexTarget(viewModel, generation, index, revision)
+    internal val sharedTarget = HistoryIndexTarget(viewModel, generation, index, revision, ordinal)
 
     public actual fun isCurrent(): Boolean = sharedTarget.isCurrent()
 }

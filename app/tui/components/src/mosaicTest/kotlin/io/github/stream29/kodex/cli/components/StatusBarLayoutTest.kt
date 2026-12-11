@@ -3,13 +3,12 @@ package io.github.stream29.kodex.cli.components
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
-import kotlinx.io.files.Path
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 val statusBarLayoutTest by testSuite {
     test("workingDirectoryLabelPreservesThePathTailAndCollapsesOnNarrowSurfaces") {
-        val workingDirectory = Path("root", "projects", "very-long-project-directory", "workspace")
+        val workingDirectory = "root/projects/very-long-project-directory/workspace"
 
         assertEquals("cwd", workingDirectoryStatusLabel(workingDirectory, columns = 60))
 
