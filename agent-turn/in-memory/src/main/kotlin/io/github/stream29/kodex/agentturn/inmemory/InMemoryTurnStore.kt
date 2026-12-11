@@ -85,7 +85,9 @@ private class AgentSlot {
 
     fun candidateIndex(selection: ControlSelection): Int = when (selection) {
         ControlSelection.Head -> if (controls.isEmpty()) -1 else 0
-        ControlSelection.ResumeBehindSteers -> controls.indexOfFirst { it !is TurnControl.Steer }
+        ControlSelection.ResumeBehindSteers -> controls.indexOfFirst {
+            it !is TurnControl.Steer && it !is TurnControl.AwaitTimeout
+        }
             .takeIf { it > 0 && controls[it] is TurnControl.Resume } ?: -1
     }
 

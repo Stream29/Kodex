@@ -46,12 +46,16 @@ public enum class ResumeReason {
 
     @SerialName("recovery_after_disconnect")
     RecoveryAfterDisconnect,
+
+    @SerialName("execution_reconfigured")
+    ExecutionReconfigured,
 }
 
 /**
  * Command on the Agent's single FIFO. At a safe point, cancellation wins before any claim.
- * Ordinary pending tools block leading [Steer]s; only a [Resume] which is the first non-Steer
- * behind that prefix may pass it. Otherwise selection stays FIFO, subject to execution preconditions.
+ * With ordinary pending tools, only a [Resume] immediately after a nonempty prefix of [Steer]
+ * and [AwaitTimeout] commands may pass that prefix. Otherwise selection stays FIFO, subject to
+ * execution preconditions.
  * A command may execute only after atomic dequeue, and is never replayed as a result of a crash.
  */
 @Serializable
@@ -88,6 +92,16 @@ public sealed interface TurnControl {
         } else {
             ResumeReason.UserRequested
         },
+        override val traceparent: String? = null,
+        override val enqueuedAtEpochMs: Long? = null,
+    ) : TurnControl
+
+    @Serializable
+    @SerialName("await_timeout")
+    public data class AwaitTimeout(
+        override val commandId: String,
+        override val targetEpoch: RevertClock,
+        @SerialName("call_id") public val callId: String,
         override val traceparent: String? = null,
         override val enqueuedAtEpochMs: Long? = null,
     ) : TurnControl
@@ -144,6 +158,7 @@ public sealed interface TurnControl {
 public fun TurnControl.withQueueObservation(traceparent: String?, enqueuedAtEpochMs: Long?): TurnControl = when (this) {
     is TurnControl.Steer -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.Resume -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
+    is TurnControl.AwaitTimeout -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.ReconfigureExecution -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.Compact -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.Revert -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)

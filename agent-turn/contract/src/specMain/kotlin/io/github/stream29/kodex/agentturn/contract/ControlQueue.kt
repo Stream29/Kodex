@@ -19,7 +19,7 @@ public data class ControlsSnapshot(
 public enum class ControlSelection {
     Head,
 
-    /** Only for ordinary pending tools: first non-Steer after one or more Steers, and only if Resume. */
+    /** Only for ordinary pending tools: select a Resume immediately after a nonempty Steer/AwaitTimeout prefix. */
     ResumeBehindSteers,
 }
 

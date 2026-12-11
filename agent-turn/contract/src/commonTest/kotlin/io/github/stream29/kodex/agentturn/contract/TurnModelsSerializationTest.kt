@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentturn.contract
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
@@ -9,8 +10,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
+import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 val turnModelsSerializationTest by testSuite {
@@ -79,6 +87,76 @@ val turnModelsSerializationTest by testSuite {
 
         val wakeupJson = TurnControlJson.encodeToString(TurnWakeupEvent.serializer(), TurnWakeupEvent(AgentId(1)))
         assertFalse(wakeupJson.contains("traceparent"))
+    }
+
+    test("AwaitTimeout serializes its call and epoch and preserves identity when observed") {
+        val timeout = TurnControl.AwaitTimeout(
+            commandId = "cmd-timeout",
+            targetEpoch = RevertClock(9_007_199_254_740_993L),
+            callId = "call-42",
+        )
+        val parent = "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01"
+        val observed = timeout.withQueueObservation(parent, 123L)
+        assertEquals(timeout.copy(traceparent = parent, enqueuedAtEpochMs = 123L), observed)
+        assertEquals(timeout, observed.withQueueObservation(null, null))
+        assertEquals(timeout.canonicalIdentity(), observed.canonicalIdentity())
+        assertNotEquals(timeout.canonicalIdentity(), timeout.copy(callId = "call-43").canonicalIdentity())
+        assertNotEquals(timeout.canonicalIdentity(), timeout.copy(targetEpoch = RevertClock(1L)).canonicalIdentity())
+
+        val serializer = TurnControl.serializer()
+        val encoded = TurnControlJson.encodeToString(serializer, observed)
+        val fields = TurnControlJson.parseToJsonElement(encoded).jsonObject
+        assertEquals(JsonPrimitive("await_timeout"), fields["type"])
+        assertEquals(JsonPrimitive("call-42"), fields["call_id"])
+        assertEquals(JsonPrimitive(timeout.targetEpoch.value), fields["targetEpoch"])
+        assertEquals(JsonPrimitive(parent), fields["traceparent"])
+        assertEquals(JsonPrimitive(123L), fields["enqueuedAtEpochMs"])
+        assertEquals(observed, TurnControlJson.decodeFromString(serializer, encoded))
+    }
+
+    test("ExecutionReconfigured has a distinct resume reason wire value") {
+        val reason = ResumeReason.ExecutionReconfigured
+        val serializer = ResumeReason.serializer()
+        val encoded = TurnControlJson.encodeToString(serializer, reason)
+        assertEquals("\"execution_reconfigured\"", encoded)
+        assertEquals(reason, TurnControlJson.decodeFromString(serializer, encoded))
+    }
+
+    test("Workspace round-trips as an execution configuration intent") {
+        val patch = ExecutionConfigurationIntent.Patch.Workspace(AgentCwd("env-2", "/repo"))
+        val serializer = ExecutionConfigurationIntent.serializer()
+        val encoded = TurnControlJson.encodeToString(serializer, patch)
+        val fields = TurnControlJson.parseToJsonElement(encoded).jsonObject
+        assertEquals(JsonPrimitive("workspace"), fields["type"])
+        assertEquals(
+            JsonObject(mapOf("environmentId" to JsonPrimitive("env-2"), "path" to JsonPrimitive("/repo"))),
+            fields.getValue("cwd").jsonObject,
+        )
+        assertEquals(patch, TurnControlJson.decodeFromString(serializer, encoded))
+    }
+
+    test("AcpOptions round-trips set and unset overrides in one patch") {
+        val patch = ExecutionConfigurationIntent.Patch.AcpOptions(
+            mapOf("model" to "new-model", "old-override" to null),
+        )
+        val serializer = ExecutionConfigurationIntent.serializer()
+        val encoded = TurnControlJson.encodeToString(serializer, patch)
+        val fields = TurnControlJson.parseToJsonElement(encoded).jsonObject
+        assertEquals(JsonPrimitive("acp_options"), fields["type"])
+        assertEquals(
+            JsonObject(mapOf("model" to JsonPrimitive("new-model"), "old-override" to JsonNull)),
+            fields.getValue("overrides").jsonObject,
+        )
+        assertEquals(patch, TurnControlJson.decodeFromString(serializer, encoded))
+    }
+
+    test("The former environment-only patch is no longer accepted") {
+        assertFailsWith<SerializationException> {
+            TurnControlJson.decodeFromString(
+                ExecutionConfigurationIntent.serializer(),
+                """{"type":"environment","value":"env-2"}""",
+            )
+        }
     }
 
     test("TurnWakeupEvent, TurnLease, and WatchdogEntry round-trip") {

@@ -4,12 +4,15 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
+import io.github.stream29.kodex.openai.ContentItem
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -48,8 +51,16 @@ val inMemoryTurnStoreTest by testSuite(
         InMemoryTurnStore().use { TurnStoreContractTests.testDequeueCas(it) }
     }
 
-    test("Resume bypasses only a leading Steer prefix") {
+    test("Resume bypasses a leading Steer prefix but cannot cross a blocking control") {
         InMemoryTurnStore().use { TurnStoreContractTests.testResumeBehindSteers(it) }
+    }
+
+    test("Resume bypasses AwaitTimeout followed by Steer") {
+        assertResumeBypassesMixedPrefix(awaitTimeoutFirst = true)
+    }
+
+    test("Resume bypasses Steer followed by AwaitTimeout") {
+        assertResumeBypassesMixedPrefix(awaitTimeoutFirst = false)
     }
 
     test("Stop parks the FIFO without moving or restoring commands") {
@@ -172,5 +183,29 @@ val inMemoryTurnStoreTest by testSuite(
             assertFailsWith<IllegalStateException> { store.getTurnState(agent) }
             assertFailsWith<IllegalStateException> { store.startTurn(agent, TurnLeaseId("closed")) }
         }
+    }
+}
+
+private suspend fun assertResumeBypassesMixedPrefix(awaitTimeoutFirst: Boolean) {
+    InMemoryTurnStore().use { store ->
+        val agent = AgentId(1)
+        val lease = store.startTurn(agent, TurnLeaseId("mixed-prefix")).leaseId
+        val timeout = TurnControl.AwaitTimeout("timeout", RevertClock(1L), "call-1")
+        val steer = TurnControl.Steer(
+            commandId = "steer",
+            events = listOf(StableUserMessage(content = listOf(ContentItem.InputText("steer")))),
+        )
+        val prefix = if (awaitTimeoutFirst) listOf(timeout, steer) else listOf(steer, timeout)
+        val resume = TurnControl.Resume("resume")
+        val queue = prefix + resume
+        for (control in queue) assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, control))
+
+        val head = assertNotNull(store.claimHead(agent, lease))
+        assertEquals(prefix.first(), head.control)
+        val bypass = assertNotNull(store.claimHead(agent, lease, ControlSelection.ResumeBehindSteers))
+        assertEquals(resume, bypass.control)
+        assertEquals(queue, store.listControlsWithVersion(agent).commands)
+        assertTrue(store.dequeueHead(agent, lease, bypass))
+        assertEquals(prefix, store.listControlsWithVersion(agent).commands)
     }
 }

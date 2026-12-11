@@ -20,7 +20,7 @@ public sealed interface ExecutionConfigurationIntent {
         public val runner: ExecutionRunnerTarget,
     ) : ExecutionConfigurationIntent
 
-    /** Each subtype changes exactly one field; a nullable value can explicitly clear that field. */
+    /** Updates part of the current execution configuration without supplying a full target. */
     @Serializable
     public sealed interface Patch : ExecutionConfigurationIntent {
         @Serializable
@@ -64,13 +64,19 @@ public sealed interface ExecutionConfigurationIntent {
         @SerialName("acp_option")
         public data class AcpOption(public val id: String, public val value: String?) : Patch
 
+        /** A null map value removes that option override. Unlisted keys are unchanged. */
+        @Serializable
+        @SerialName("acp_options")
+        public data class AcpOptions(public val overrides: Map<String, String?>) : Patch
+
         @Serializable
         @SerialName("runner")
         public data class Runner(public val value: ExecutionRunnerTarget) : Patch
 
+        /** Replaces the environment and path together without changing the runner. */
         @Serializable
-        @SerialName("environment")
-        public data class Environment(public val value: String) : Patch
+        @SerialName("workspace")
+        public data class Workspace(public val cwd: AgentCwd) : Patch
 
         @Serializable
         @SerialName("working_directory")
