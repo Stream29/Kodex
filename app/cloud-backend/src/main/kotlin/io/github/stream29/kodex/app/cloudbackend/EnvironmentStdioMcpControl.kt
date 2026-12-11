@@ -41,14 +41,20 @@ internal class EnvironmentStdioMcpControl(
     private val stateLock: Any,
     private val liveSessions: Map<EnvironmentId, LiveAgentSession>,
 ) {
-    private var targets: Map<String, StdioMcpTarget> = emptyMap()
+    // Only an explicit detach clears the projection without reconciling daemon configuration.
+    private var targets: Map<String, StdioMcpTarget>? = emptyMap()
     private var readTargets: (() -> Map<String, StdioMcpTarget>)? = null
     private val mutableRuntimes = MutableStateFlow<Map<String, StdioMcpRuntime>>(emptyMap())
     val runtimes = mutableRuntimes.asStateFlow()
 
     fun bindTargets(source: (() -> Map<String, StdioMcpTarget>)?) = synchronized(stateLock) {
         readTargets = source
-        updateTargetsLocked(source?.invoke().orEmpty())
+        if (source == null) {
+            targets = null
+            publishLocked()
+        } else {
+            updateTargetsLocked(source())
+        }
     }
 
     fun refreshTargets() = synchronized(stateLock) {
@@ -58,7 +64,7 @@ internal class EnvironmentStdioMcpControl(
     private fun updateTargetsLocked(next: Map<String, StdioMcpTarget>) {
         if (targets == next) return
         targets = next
-        val byEnvironment = targets.entries.groupBy({ it.value.environmentId }, { it.key to it.value.spec })
+        val byEnvironment = next.entries.groupBy({ it.value.environmentId }, { it.key to it.value.spec })
         liveSessions.values.forEach { live ->
             if (!live.closed) syncLocked(live, byEnvironment[live.environmentId.value].orEmpty().toMap())
         }
@@ -70,6 +76,7 @@ internal class EnvironmentStdioMcpControl(
         // Sample the durable settings projection directly; the async settings collector
         // need not have observed the last commit for this handshake to send the right specs.
         readTargets?.let { updateTargetsLocked(it()) }
+        val targets = targets ?: return
         val specs = targets.filterValues { it.environmentId == live.environmentId.value }.mapValues { it.value.spec }
         syncLocked(live, specs)
         publishLocked()
@@ -112,7 +119,7 @@ internal class EnvironmentStdioMcpControl(
     private fun publishLocked() {
         val previous = mutableRuntimes.value
         val liveById = liveSessions.values.associateBy { it.environmentId.value }
-        mutableRuntimes.value = targets.mapValues { (name, target) ->
+        mutableRuntimes.value = targets.orEmpty().mapValues { (name, target) ->
             val live = liveById[target.environmentId]?.takeUnless { it.closed }
             val remote = live?.stdioStates?.get(name)
             val state = when {

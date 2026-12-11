@@ -145,6 +145,16 @@ class ClientAgentStdioMcpHostTest {
     }
 
     @Test
+    fun reusedGenerationWaitsForConfigThenKeepsTheHealthyServer(): Unit = runBlocking {
+        assertReusedGenerationKeepsHealthyStdioServer()
+    }
+
+    @Test
+    fun reusedGenerationRestartsAServerClearedInThePreviousSession(): Unit = runBlocking {
+        assertReusedGenerationRestartsClearedStdioServer()
+    }
+
+    @Test
     fun terminalHandshakeRejectionReapsPersistedStdioServers(): Unit = runBlocking {
         var rejectNext = false
         withFixture(handshakeDecider = { _, _ -> if (rejectNext) HandshakeErrorCode.ENVIRONMENT_REVOKED else null }) {
@@ -210,11 +220,8 @@ private class McpFixture(
     val backend: MockBackendWsServer,
     val daemon: ClientAgentDaemon,
 ) {
-    fun spec(label: String, changeDirectory: String = "", mode: String = "normal"): StdioMcpSpec {
-        val args = listOf(Path(root, "stdio-fixture.sh").toString(), root.toString(), label, mode)
-            .joinToString(" ") { "'${it.replace("'", "'\\''")}'" }
-        return StdioMcpSpec("${changeDirectory}export TEST_MCP_VALUE='ephemeral fixture value'; exec /bin/sh $args")
-    }
+    fun spec(label: String, changeDirectory: String = "", mode: String = "normal"): StdioMcpSpec =
+        stdioFixtureSpec(root, label, changeDirectory, mode)
 
     suspend fun probe(id: String): String {
         val result = assertIs<EnvironmentCallOutcome.Succeeded>(dispatch(id, toolCall())).result
@@ -263,34 +270,3 @@ private class McpFixture(
         while (SystemCoroutineFileSystem.exists(Path("/proc", pid))) delay(10)
     }
 }
-
-// Only PID and request-id markers go to files; the test-only environment value is sent over stdio.
-private val StdioFixtureScript = $$"""
-    root=$1
-    label=$2
-    mode=$3
-    printf '%s\n' "$$" > "$root/pid.$label"
-    while IFS= read -r line; do
-        id=$(printf '%s\n' "$line" | sed -n 's/.*"id":\("[^"]*"\|[0-9][0-9]*\).*/\1/p')
-        case "$line" in
-            *'"method":"initialize"'*)
-                if [ "$mode" != hung ]; then
-                    printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"fixture","version":"1"}}}\n' "$id"
-                fi
-                ;;
-            *'"method":"tools/list"'*)
-                printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"echo","description":"%s","inputSchema":{"type":"object"}}]}}\n' "$id" "$label"
-                ;;
-            *'"method":"tools/call"'*'"mode":"block"'*)
-                printf '%s\n' "$id" > "$root/blocked.$label"
-                ;;
-            *'"method":"tools/call"'*)
-                printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"%s:%s"}]}}\n' "$id" "$PWD" "$TEST_MCP_VALUE"
-                ;;
-            *'"method":"notifications/cancelled"'*)
-                request=$(printf '%s\n' "$line" | sed -n 's/.*"requestId":\("[^"]*"\|[0-9][0-9]*\).*/\1/p')
-                printf '%s\n' "$request" > "$root/cancelled.$label"
-                ;;
-        esac
-    done
-""".trimIndent()

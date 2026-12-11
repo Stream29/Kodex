@@ -157,6 +157,60 @@ val cloudMcpServiceTest by testSuite(compartment = { TestCompartment.RealTime })
         assertEquals(McpClientState.Initializing, control.runtime("one").state)
     }
 
+    test("detaching stdio targets clears runtimes without syncing connected or new sessions") {
+        val control = StdioControlTestRig()
+        val target = StdioMcpTarget("a", StdioMcpSpec("mcp-server"))
+        control.update(mapOf("one" to target))
+        val live = control.connect("a", 1)
+        val sync = live.nextSync()
+        assertEquals(mapOf("one" to target.spec), sync.servers)
+        val healthy = RemoteStdioMcpState(McpClientState.Healthy, 1, listOf(catalogTool("one")))
+        control.stdio.accept(
+            live,
+            EnvironmentControlFrame.McpStdioStatePush(sync.generation, sync.revision, mapOf("one" to healthy)),
+        )
+        assertEquals(McpClientState.Healthy, control.runtime("one").state)
+
+        control.stdio.bindTargets(null)
+        assertTrue(control.stdio.runtimes.value.isEmpty())
+        assertTrue(live.outgoing.tryReceive().isFailure, "Detach must not sync the live session")
+
+        control.stdio.refreshTargets()
+        val joinedWhileDetached = control.connect("b", 1)
+        assertTrue(joinedWhileDetached.outgoing.tryReceive().isFailure, "Connect while detached must not sync")
+        assertTrue(live.outgoing.tryReceive().isFailure, "Refresh and connect must not sync existing sessions while detached")
+        assertTrue(control.stdio.runtimes.value.isEmpty())
+
+        control.stdio.bindTargets { emptyMap() }
+        assertTrue(live.nextSync().servers.isEmpty())
+        assertTrue(joinedWhileDetached.nextSync().servers.isEmpty())
+
+        control.update(mapOf("one" to target.copy(environmentId = "b")))
+        assertEquals(mapOf("one" to target.spec), joinedWhileDetached.nextSync().servers)
+        assertEquals(McpClientState.Initializing, control.runtime("one").state)
+
+        control.disconnect(joinedWhileDetached)
+        val reconnected = control.connect("b", 2)
+        assertEquals(mapOf("one" to target.spec), reconnected.nextSync().servers)
+    }
+
+    test("binding explicitly empty stdio settings still syncs the live session") {
+        val control = StdioControlTestRig()
+        val target = StdioMcpTarget("a", StdioMcpSpec("mcp-server"))
+        control.update(mapOf("one" to target))
+        val live = control.connect("a", 1)
+        val configured = live.nextSync()
+        assertEquals(mapOf("one" to target.spec), configured.servers)
+
+        control.stdio.bindTargets { emptyMap() }
+
+        val cleared = live.nextSync()
+        assertEquals(live.generation, cleared.generation)
+        assertTrue(cleared.revision > configured.revision)
+        assertTrue(cleared.servers.isEmpty())
+        assertTrue(control.stdio.runtimes.value.isEmpty())
+    }
+
     test("proxy forwards operation arguments and maps all five terminal call states") {
         val environmentId = EnvironmentId("a")
         val generation = ConnectionGeneration(1)

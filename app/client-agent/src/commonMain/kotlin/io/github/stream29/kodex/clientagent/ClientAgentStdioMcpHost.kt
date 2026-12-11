@@ -56,9 +56,9 @@ internal class ClientAgentStdioMcpHost(
             for (ignored in changes) {
                 val session = activeSession.value ?: continue
                 val config = applied.value ?: continue
-                if (config.generation != session.generation) continue
+                if (config.session !== session) continue
                 val push = EnvironmentControlFrame.McpStdioStatePush(
-                    generation = config.generation,
+                    generation = session.generation,
                     revision = config.revision,
                     servers = config.servers.mapValues { (_, server) -> server.state.value },
                 )
@@ -100,9 +100,10 @@ internal class ClientAgentStdioMcpHost(
     /** Called by the active session's single frame reader, never by jobs handling concurrent dispatches. */
     fun apply(frame: EnvironmentControlFrame.McpStdioConfigSync) {
         val session = activeSession.value ?: return
-        val previous = applied.value
         if (frame.generation != session.generation) return
-        if (previous != null && previous.generation == frame.generation && frame.revision < previous.revision) return
+        val previous = applied.value
+        // The backend can reuse a generation after restarting; revisions belong to this binding.
+        if (previous != null && previous.session === session && frame.revision < previous.revision) return
 
         val previousServers = previous?.servers.orEmpty()
         for ((name, server) in previousServers) {
@@ -111,7 +112,7 @@ internal class ClientAgentStdioMcpHost(
         val servers = frame.servers.mapValues { (name, spec) ->
             previousServers[name]?.takeIf { it.spec == spec } ?: HostedServer(name, spec)
         }
-        applied.value = AppliedConfig(frame.generation, frame.revision, ++nextSyncNonce, servers)
+        applied.value = AppliedConfig(session, frame.revision, ++nextSyncNonce, servers)
         changes.trySend(Unit)
     }
 
@@ -134,7 +135,7 @@ internal class ClientAgentStdioMcpHost(
     suspend fun <T> withClient(name: String, block: suspend (McpClient) -> T): T {
         val session = activeSession.value
         val config = applied.value
-        val server = if (session != null && config != null && config.generation == session.generation) {
+        val server = if (session != null && config != null && config.session === session) {
             config.servers[name]
         } else {
             null
@@ -164,7 +165,7 @@ internal class ClientAgentStdioMcpHost(
     )
 
     private class AppliedConfig(
-        val generation: ConnectionGeneration,
+        val session: SessionBinding,
         val revision: Long,
         val syncNonce: Long,
         val servers: Map<String, HostedServer>,

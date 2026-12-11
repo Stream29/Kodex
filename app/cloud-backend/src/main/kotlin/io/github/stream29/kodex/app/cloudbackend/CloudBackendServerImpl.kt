@@ -448,8 +448,11 @@ public suspend fun <R> withCloudBackendServer(
                         runCatching { notificationHookDispatcher.closeAndJoin() }
                         environmentBridge?.attachTerminalStore(null)
                         activeHub.attachTerminalStore(null)
-                        environmentBridge?.detachHub(activeHub)
-                        activeHub.closeAll()
+                        try {
+                            activeHub.closeAll()
+                        } finally {
+                            environmentBridge?.detachHub(activeHub)
+                        }
                     }
                 } finally {
                     try {
