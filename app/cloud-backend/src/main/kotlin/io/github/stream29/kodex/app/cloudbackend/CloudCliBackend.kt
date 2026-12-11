@@ -4,12 +4,23 @@ import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.Validation
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliAgentConfigChange
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliOperationRejected
+import io.github.stream29.kodex.app.cloudbackend.cli.core.canBeUnqualifiedCwd
+import io.github.stream29.kodex.app.cloudbackend.cli.core.isTombstoneEnvironment
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliAgentSnapshot
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCoreBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliOAuthBackend
@@ -17,6 +28,10 @@ import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.workspace.CwdEnvironmentMatch
+import io.github.stream29.kodex.env.workspace.matchCwdEnvironment
+import io.github.stream29.kodex.env.workspace.parseQualifiedCwd
+import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
@@ -46,6 +61,7 @@ internal class CloudCliBackend(
     private val oauthStore: RedisOAuthAttemptStore,
     private val backendUrl: () -> String,
     override val clock: Clock,
+    private val environmentBridge: CloudEnvironmentRuntimeBridge,
 ) : CliCoreBackend, CliOAuthBackend {
     private val agent get() = services.agent
     private val global get() = services.global
@@ -105,6 +121,88 @@ internal class CloudCliBackend(
         val meta = storage.getLlmRequestMetaAtOrNull(head.headIndex)
         if (storage.currentHead().revertClock != head.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
         return CliAgentSnapshot(head.headIndex, settings, turnStore.getTurnState(agentId) is TurnState.Active, meta)
+    }
+
+    override suspend fun appendMessageCommit(agentId: AgentId, message: String) = agent.appendMessageCommit(agentId, message)
+
+    override suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange): io.github.stream29.kodex.rpc.models.TurnControlAccepted {
+        val storage = storage(agentId)
+        val head = storage.currentHead()
+        val previous = storage.getSettingsAt(head.headIndex)
+        val old = previous.runner.providerConfig
+        val cwd = change.cwd?.let { raw ->
+            val named = parseQualifiedCwd(raw)
+            if (named == null) previous.cwd.copy(path = raw)
+            else when (val match = environmentBridge.getEnvironments().filterNot(::isTombstoneEnvironment)
+                .matchCwdEnvironment(named.environmentName) { it.displayName }) {
+                is CwdEnvironmentMatch.Unique -> AgentCwd(match.environment.environmentId.value, named.path)
+                CwdEnvironmentMatch.Unknown -> if (canBeUnqualifiedCwd(raw)) previous.cwd.copy(path = raw)
+                    else throw CliOperationRejected("InvalidWorkspace", "Unknown environment '${named.environmentName}'.")
+                CwdEnvironmentMatch.Ambiguous ->
+                    throw CliOperationRejected("InvalidWorkspace", "Ambiguous environment '${named.environmentName}'.")
+            }
+        } ?: previous.cwd
+        val config = when {
+            change.hasAcpOptions -> {
+                val oldAcp = old as? AgentProviderConfig.Acp
+                val id = change.acpClientId ?: oldAcp?.clientConfigId
+                    ?: throw CliOperationRejected("AcpEnvironmentMismatch", "Specify --acp-client to select an ACP profile.")
+                val overrides = oldAcp?.takeIf { it.clientConfigId == id }?.configOverrides.orEmpty().toMutableMap()
+                for ((name, value) in change.acpOverrides) {
+                    if (value == null) overrides.remove(name) else overrides[name] = value
+                }
+                AgentProviderConfig.Acp(id, overrides)
+            }
+            change.hasResponsesOptions -> {
+                val base = (old as? AgentProviderConfig.Responses)?.toSelection()
+                    ?: (getSettings().newSession.providerConfig as? AgentProviderSelection.Responses)
+                    ?: KodexNewSessionSettings().providerConfig as AgentProviderSelection.Responses
+                AgentProviderConfig.Responses(
+                    providerId = change.providerId ?: base.providerId ?: services.providerStore.defaultLlmProviderId()
+                        ?: throw CliOperationRejected("TargetUnavailable", "No Responses provider is configured."),
+                    model = change.model ?: base.model,
+                    reasoningEffort = change.reasoningEffort ?: base.reasoningEffort,
+                    serviceTier = change.serviceTier ?: base.serviceTier,
+                )
+            }
+            else -> old
+        }
+        val validator = CloudExecutionTargetValidator(
+            environmentBridge,
+            findAcpClient = { id -> global.listAcpClientConfigs().firstOrNull { it.id == id } },
+            providerAvailable = { services.providerStore.resolveLlmExecutionTarget(it) != null },
+        )
+        val validated = when (val result = validator.validate(previous, cwd, config)) {
+            is Validation.Rejected -> throw CliOperationRejected(result.reason.name, result.detail)
+            is Validation.Accepted -> result
+        }
+        // Preflight never owns the Turn; the worker validates again under its own guard.
+        val intent = try {
+            // Keep the caller's path in the intent. The worker owns authoritative normalization,
+            // including resolution against the current workspace for relative same-host paths.
+            val targetCwd = cwd
+            when {
+                !change.hasAcpOptions && !change.hasResponsesOptions -> ExecutionConfigurationIntent.Patch.Workspace(targetCwd)
+                change.cwd == null && change.acpClientId == null && change.hasAcpOptions ->
+                    ExecutionConfigurationIntent.Patch.AcpOptions(change.acpOverrides)
+                else -> ExecutionConfigurationIntent.Target(targetCwd, when (val target = validated.normalizedConfig) {
+                    is AgentProviderConfig.Acp -> ExecutionRunnerTarget.Acp(target.clientConfigId, target.configOverrides)
+                    is AgentProviderConfig.Responses -> {
+                        val current = previous.runner as? AgentRunnerSettings.Responses
+                            ?: AgentRunnerSettings.Responses(target)
+                        ExecutionRunnerTarget.Responses(
+                            model = target.model, providerId = target.providerId,
+                            reasoning = current.reasoning.copy(effort = target.reasoningEffort), serviceTier = target.serviceTier,
+                            toolChoice = current.toolChoice, parallelToolCalls = current.parallelToolCalls, include = current.include,
+                            text = current.text, promptCacheKey = current.promptCacheKey,
+                        )
+                    }
+                })
+            }
+        } finally {
+            validated.releaseGuard?.invoke()
+        }
+        return agent.switchLlm(agentId, TurnControlRequests.SwitchLlm(commandId, head.revertClock, intent))
     }
 
     override suspend fun spawnSubagent(request: SubagentSpawnRequest) = agent.spawnSubagent(request)

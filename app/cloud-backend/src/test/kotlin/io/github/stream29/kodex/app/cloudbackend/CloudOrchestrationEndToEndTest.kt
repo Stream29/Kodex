@@ -113,7 +113,9 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNamingStrategy
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -144,6 +146,9 @@ private typealias OrchestrationCloudEnv = CloudTestServices
 
 private val OrchestrationJson: Json = Json { ignoreUnknownKeys = true }
 
+@OptIn(ExperimentalSerializationApi::class)
+private val AcpCliOutputJson: Json = Json { namingStrategy = JsonNamingStrategy.SnakeCase }
+
 private object OrchestrationStubLoginClient : OpenAiLoginClient {
     override fun authorizationUrl(request: OpenAiLoginAuthorization): String = error("Unused in orchestration test")
     override suspend fun exchangeAuthorizationCode(
@@ -161,6 +166,7 @@ private data class LiveTlsCloudContext(
     val database: PostgresDatabase,
     val tokenStore: PostgresDeviceTokenStore,
     val services: BackendServices,
+    val acpBridges: AcpBridgeRegistry,
     val handle: CloudBackendHandle,
     val httpClient: HttpClient,
     val baseHttps: String,
@@ -208,7 +214,7 @@ private suspend fun withLiveTlsCloudBackend(
                 RedisTurnStore(sharedRedis, keyPrefix = turnPrefix, wakeupStreamKey = wakeupStream).use { turns ->
                 RedisTurnWakeups(sharedRedis, streamKey = wakeupStream).use { wakeups ->
                 val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
-                var acpBridges: AcpBridgeRegistry? = null
+                lateinit var acpBridges: AcpBridgeRegistry
                 withBackendServicesWithPersistence(
                     home = Path(File(tempRoot, "home").absolutePath),
                     codexHome = Path(File(tempRoot, "codex").absolutePath),
@@ -235,7 +241,7 @@ private suspend fun withLiveTlsCloudBackend(
                             dependencies = deps,
                             checkAdmission = admission,
                             environmentBridge = environmentBridge,
-                        ).also { acpBridges = it.acpBridgeRegistry }
+                        ).also { acpBridges = checkNotNull(it.acpBridgeRegistry) }
                     },
                 ) { services ->
                     val serverConfig = CloudBackendServerConfig(
@@ -273,6 +279,7 @@ private suspend fun withLiveTlsCloudBackend(
                                     database = database,
                                     tokenStore = tokenStore,
                                     services = services,
+                                    acpBridges = acpBridges,
                                     handle = handle,
                                     httpClient = httpClient,
                                     baseHttps = baseHttps,
@@ -449,6 +456,8 @@ val cloudAcpNewSessionTest by testSuite(
                 peer.connected(ctx.handle, environment, daemon.plaintextToken) {
                     childPeer.connected(ctx.handle, childEnvironment, childDaemon.plaintextToken) {
                     withTestBearerBusiness(ctx.baseHttps, operator, ctx.certFile) { api ->
+                        // Both controlled peers advertise the same default display name.
+                        api.global.renameEnvironment(childEnvironment, "ACP child fixture")
                         val profile = api.global.upsertAcpClientConfig(
                             null, "Fixture ACP", environment.value, "fixture-acp", emptyList(), emptyMap(),
                         )
@@ -471,7 +480,8 @@ val cloudAcpNewSessionTest by testSuite(
                         peer.finish(firstPrompt)
                         api.turns.observeTurnState(root).first { it == TurnState.NotActive }
 
-                        repository.closeSession(root)
+                        // The wakeup worker does not open a resident session. Retire just this agent's bridge.
+                        ctx.acpBridges.closeAgent(root)
                         assertEquals(firstOpen.bridgeId, peer.bridgeCloses.receive().bridgeId)
                         api.turns.submitTestInput(root, "Delegate a short task")
                         val parentOpen = peer.bridgeOpens.receive()
@@ -526,7 +536,7 @@ val cloudAcpNewSessionTest by testSuite(
                         assertIs<TurnPhase.RequestLlm>(assertIs<TurnState.Active>(repository.turnStore.getTurnState(root)).phase)
                         val parentStorage = assertNotNull(repository.getAgentStorage(root))
                         val created = parentStorage.getCommitsIn(0..parentStorage.latestIndex(), setOf(AgentCommitType.EventSubagentCreated)).single()
-                        assertEquals(StableSubagentCreatedEvent(child, name, task), created.commit)
+                        assertEquals(StableSubagentCreatedEvent(child, name), created.commit)
 
                         val childOpen = childPeer.bridgeOpens.receive()
                         assertEquals(child, childOpen.spawnSource().agentId)
@@ -595,9 +605,12 @@ val cloudAcpNewSessionTest by testSuite(
                         configId = selected.id
                         assertEquals(stored.id, selected.id)
                         assertTrue(selected.online)
-                        val acpEnvironments = TestCloudCliCommands(ctx.httpClient, ctx.baseHttps, operator)
-                            .run("acp", "envs").decode(ListSerializer(AcpEnvironmentSummary.serializer()))
-                        assertTrue(acpEnvironments.single().online)
+                        val acpEnvsOutput = TestCloudCliCommands(ctx.httpClient, ctx.baseHttps, operator)
+                            .run("acp", "envs").requireSuccess()
+                        val acpEnvironments = AcpCliOutputJson.decodeFromString(
+                            ListSerializer(AcpEnvironmentSummary.serializer()), acpEnvsOutput,
+                        )
+                        assertEquals(listOf(AcpEnvironmentSummary(selected.environmentName, online = true)), acpEnvironments)
                         val probed = api.global.probeAcpClientConfigOptions(selected.id, cwd)
                         assertEquals(selected.id, probed.id)
                         assertEquals("fixture-option", probed.cachedConfigOptions.single().id)
@@ -671,9 +684,10 @@ val cloudAcpNewSessionTest by testSuite(
                         assertEquals(external, prompt.sessionId)
                         assertEquals(listOf("after reconnect"), prompt.texts)
 
-                        // Drain while the prompt is still active and the daemon can receive its close frame.
                         ctx.services.shutdownSessions()
                         assertTrue(ctx.services.sessionRepository.openSessions.value.isEmpty())
+                        // The registry owns the active bridge independently of session residency.
+                        ctx.acpBridges.close()
                         assertEquals(opened.bridgeId, replacement.bridgeCloses.receive().bridgeId)
                     }
                 }

@@ -4,23 +4,20 @@ package io.github.stream29.kodex.app.cloudbackend.cli.streaming
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentruntime.contract.AwaitTarget
-import io.github.stream29.kodex.agentruntime.contract.EventRouter
-import io.github.stream29.kodex.agentruntime.contract.EventSelection
-import io.github.stream29.kodex.agentruntime.contract.EventSelectionRequest
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventWaitFrame
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.eventWaitSegment
 import io.github.stream29.kodex.app.cloudbackend.AgentCliCredentialRegistry
-import io.github.stream29.kodex.app.cloudbackend.AgentCliHostKey
+import io.github.stream29.kodex.app.cloudbackend.AwaitEventObservation
+import io.github.stream29.kodex.app.cloudbackend.AwaitEventsCoordinator
 import io.github.stream29.kodex.app.cloudbackend.CloudBackendServerConfig
 import io.github.stream29.kodex.app.cloudbackend.CloudBusinessAuthentication
 import io.github.stream29.kodex.app.cloudbackend.DeviceTokenRecord
 import io.github.stream29.kodex.app.cloudbackend.ReadTerminalResult
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCoreBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
 import io.github.stream29.kodex.app.cloudbackend.cli.core.FakeCliCoreBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.core.agentContext
@@ -35,8 +32,7 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.CliRequest
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
-import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.rpc.models.AwaitAgentPhase
 import io.github.stream29.kodex.rpc.models.AwaitEventsResult
 import io.github.stream29.kodex.rpc.models.AwaitTriggeredEvent
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk
@@ -66,19 +62,14 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.toList
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonElement
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -90,7 +81,6 @@ import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
-import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
@@ -100,162 +90,108 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
     // 1. event await
     // =========================================================================
 
-    test("event await binds one durable select_group_id and absolute deadline across segment reconnects and reads the same winner") {
-        val mutableClock = MutableTestClock(Instant.parse("2026-12-11T12:00:00Z"))
+    test("event await reconnects with the same targets and only the remaining timeout, then reads current state") {
+        val clock = MutableTestClock(Instant.parse("2026-12-11T12:00:00Z"))
         val terminalRef = FakeCliCoreBackend.SampleTerminalRef
-        val eventBackend = FakeCliEventAwaitBackend(
-            clock = mutableClock,
-            segmentLimit = 60.milliseconds,
-            heartbeat = 25.milliseconds,
-        )
-        val engine = createCliCoreEngine(FakeCliCoreBackend()) {
-            registerCliEventAwaitCommand(eventBackend)
+        val terminal = CliAwaitEventInput.TerminalExited(terminalRef)
+        val sources = TestEventLevels(terminal)
+        fun newEngine() = createCliCoreEngine(FakeCliCoreBackend()) {
+            registerCliEventAwaitCommand(
+                AwaitEventsCoordinator(sources::observe, clock, segmentLimit = 60.milliseconds),
+                CompletableDeferred<Unit>(),
+                clock,
+            )
         }
 
         val reqJson = """{"events":[{"type":"terminal_exited","terminal_id":"${terminalRef.value}"},{"type":"timeout","duration_ms":5000}]}"""
-
-        // Segment 1: registers select_group_id with absolute deadline, hits segment limit -> Reconnect
         val seg1 = assertIs<CliResult.Stream>(
-            engine.execute(operatorContext(listOf("event", "await", "--json", reqJson))),
+            newEngine().execute(operatorContext(listOf("event", "await", "--json", reqJson))),
         )
+        clock.advance(2.seconds)
         val seg1Frames = withTimeout(5.seconds) { seg1.frames.toList() }
         val reconnect1 = assertIs<CliStreamFrame.Reconnect>(seg1Frames.single())
-        assertEquals(4, reconnect1.resumeArgs.size)
-        assertEquals(listOf("event", "await", "--resume-group"), reconnect1.resumeArgs.take(3))
-        val groupId = reconnect1.resumeArgs[3]
-        assertEquals(1, eventBackend.openCalls.get())
-        assertNotNull(reconnect1.remainingMs)
-        assertTrue(reconnect1.remainingMs!! in 1L..5_000L)
+        assertEquals(3_000L, reconnect1.remainingMs)
+        assertEquals(listOf(terminal, CliAwaitEventInput.Timeout(3_000)), reconnectRequest(reconnect1).events)
 
-        // Advance clock by 2 seconds; segment 2 reconnects with remaining_ms strictly reduced (never restarted)
-        mutableClock.advance(2.seconds)
         val seg2 = assertIs<CliResult.Stream>(
-            engine.execute(operatorContext(reconnect1.resumeArgs)),
+            newEngine().execute(operatorContext(reconnect1.resumeArgs)),
         )
+        clock.advance(1.seconds)
         val seg2Frames = withTimeout(5.seconds) { seg2.frames.toList() }
         val reconnect2 = assertIs<CliStreamFrame.Reconnect>(seg2Frames.single())
-        assertEquals(reconnect1.resumeArgs, reconnect2.resumeArgs)
-        assertEquals(1, eventBackend.openCalls.get(), "Resume must NEVER register a new select group")
-        assertEquals(1, eventBackend.resumeCalls.get())
-        assertTrue(reconnect2.remainingMs!! <= 3_000L, "Deadline must never reset on reconnect (was ${reconnect2.remainingMs})")
+        assertEquals(2_000L, reconnect2.remainingMs)
+        assertEquals(listOf(terminal, CliAwaitEventInput.Timeout(2_000)), reconnectRequest(reconnect2).events)
 
-        // Winner commits between segment 2 reconnect and segment 3 attach
-        val winner = AwaitEventsResult(
-            triggered = listOf(AwaitTriggeredEvent.TerminalExited(terminalRef, EnvironmentTerminalStatus.Exited, 7)),
-            timedOut = false,
-            timestamp = mutableClock.now(),
-        )
-        eventBackend.completeGroup(groupId, winner)
-
-        // Segment 3 reads the exact committed winner and exits 0
-        val seg3 = assertIs<CliResult.Stream>(
-            engine.execute(operatorContext(reconnect2.resumeArgs)),
-        )
-        val seg3Frames = withTimeout(5.seconds) { seg3.frames.toList() }
-        assertEquals(2, seg3Frames.size)
-        val stdout = assertIs<CliStreamFrame.Stdout>(seg3Frames[0])
-        assertEquals(CliStreamFrame.Exit(0), seg3Frames[1])
-        assertEquals(winner, Json.decodeFromString(AwaitEventsResult.serializer(), stdout.text))
-
-        // Re-reading the same group ID again still yields the exact same winner (first-winner idempotency)
-        val replay = assertIs<CliResult.Stream>(
-            engine.execute(operatorContext(listOf("event", "await", "--resume-group", groupId))),
-        )
-        val replayFrames = withTimeout(5.seconds) { replay.frames.toList() }
-        assertEquals(seg3Frames, replayFrames)
-        assertEquals(1, eventBackend.openCalls.get())
+        // A terminal that exits between connections is visible to every fresh request.
+        val exited = AwaitTriggeredEvent.TerminalExited(terminalRef, EnvironmentTerminalStatus.Exited, 7)
+        sources.set(terminal, exited)
+        repeat(2) {
+            val resumed = assertIs<CliResult.Stream>(newEngine().execute(operatorContext(reconnect2.resumeArgs)))
+            val frames = withTimeout(5.seconds) { resumed.frames.toList() }
+            assertEquals(AwaitEventsResult(listOf(exited), timedOut = false, timestamp = clock.now()), eventResult(frames))
+            clock.advance(1.seconds)
+        }
     }
 
-    test("event await handles --stdin, timeout exit 0, graceful drain reconnect, strict validation, and caller isolation") {
-        val mutableClock = MutableTestClock(Instant.parse("2026-12-11T12:00:00Z"))
+    test("event await validates targets and JSON, reconnects an indefinite stdin wait on drain, and exits 0 on timeout") {
+        val clock = MutableTestClock(Instant.parse("2026-12-11T12:00:00Z"))
         val drain = CompletableDeferred<Unit>()
-        val eventBackend = FakeCliEventAwaitBackend(
-            clock = mutableClock,
-            segmentLimit = 5.seconds,
-            heartbeat = 2.seconds,
-            draining = drain,
-        )
-        val engine = createCliCoreEngine(FakeCliCoreBackend()) {
-            registerCliEventAwaitCommand(eventBackend)
+        val agent = CliAwaitEventInput.AgentStopped(7, expectedCacheNonce = 12)
+        val sources = TestEventLevels(agent)
+        val coordinator = AwaitEventsCoordinator(sources::observe, clock, segmentLimit = 5.seconds)
+        fun newEngine(draining: CompletableDeferred<Unit>) = createCliCoreEngine(FakeCliCoreBackend()) {
+            registerCliEventAwaitCommand(coordinator, draining, clock)
         }
+        val engine = newEngine(drain)
 
-        // Help renders event schema epilog
         val help = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("event", "await", "--help"))))
         assertEquals(0, help.exitCode)
-        assertContains(help.body, "--resume-group")
+        assertFalse("--resume-group" in help.body)
         assertContains(help.body, "terminal_exited")
 
-        // Strict JSON rejections (usage exit 2)
         for (bad in listOf(
             listOf("event", "await"),
             listOf("event", "await", "--json", """{"events":[]}"""),
             listOf("event", "await", "--json", """{"events":[{"type":"timeout","duration_ms":"42"}]}"""),
             listOf("event", "await", "--json", """{"events":[{"type":"terminal_exited","session_id":1}]}"""),
-            listOf("event", "await", "--resume-group", "g-1", "--json", """{"events":[{"type":"timeout","duration_ms":10}]}"""),
-            listOf("event", "await", "--resume-group", "   "),
+            listOf("event", "await", "--resume-group", "retired"),
+            listOf("event", "await", "--stdin", "--json", """{"events":[{"type":"timeout","duration_ms":10}]}"""),
         )) {
             val res = assertIs<CliResult.Text>(engine.execute(operatorContext(bad)))
             assertEquals(2, res.exitCode, "Expected exit 2 for $bad, got $res")
         }
 
-        // Unknown / expired --resume-group fails before SSE with DEADLINE_EXCEEDED
-        val missingGroup = assertIs<CliResult.Text>(
-            engine.execute(operatorContext(listOf("event", "await", "--resume-group", UUID.randomUUID().toString()))),
+        val unknown = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf(
+                "event", "await", "--json", """{"events":[{"type":"agent_stopped","agent_id":999}]}""",
+            ))),
         )
-        assertEquals(1, missingGroup.exitCode)
-        assertContains(missingGroup.body, "DEADLINE_EXCEEDED")
+        assertEquals(1, unknown.exitCode)
+        assertContains(unknown.body, "AGENT_NOT_FOUND")
 
-        // AgentCli opens wait via --stdin; graceful drain triggers Reconnect
-        val hostA = FakeCliCoreBackend.SampleHost
-        val hostB = AgentCliHostKey(AgentId(99), "inv-99", EnvironmentId("env-raw-1"), ConnectionGeneration(1L))
-        val stdinReq = """{"events":[{"type":"agent_stopped","agent_id":7},{"type":"timeout","duration_ms":10000}]}"""
+        val host = FakeCliCoreBackend.SampleHost
+        val stdinReq = """{"events":[{"type":"agent_stopped","agent_id":7,"expected_cache_nonce":12}]}"""
         val stream = assertIs<CliResult.Stream>(
-            engine.execute(agentContext(hostA, listOf("event", "await", "--stdin"), stdin = stdinReq)),
+            engine.execute(agentContext(host, listOf("event", "await", "--stdin"), stdin = stdinReq)),
         )
-        val frames = coroutineScope {
+        val frames = withTimeout(5.seconds) {
             val collected = async { stream.frames.toList() }
-            delay(20)
+            sources.awaitSubscription(agent)
             drain.complete(Unit)
-            withTimeout(5.seconds) { collected.await() }
+            collected.await()
         }
         val reconnect = assertIs<CliStreamFrame.Reconnect>(frames.single())
-        val groupId = reconnect.resumeArgs[3]
+        assertNull(reconnect.remainingMs)
+        assertEquals(listOf(agent), reconnectRequest(reconnect).events)
+        assertEquals(stdinReq, reconnect.resumeArgs.last())
 
-        // Foreign AgentCli cannot hijack Agent A's select group
-        val hijack = assertIs<CliResult.Text>(
-            engine.execute(agentContext(hostB, reconnect.resumeArgs)),
+        val timeout = assertIs<CliResult.Stream>(
+            newEngine(CompletableDeferred()).execute(
+                agentContext(host, listOf("event", "await", "--stdin"), stdin = """{"events":[{"type":"timeout","duration_ms":30}]}"""),
+            ),
         )
-        assertEquals(1, hijack.exitCode)
-        assertContains(hijack.body, "FORBIDDEN")
-
-        // Timeout winner (on a fresh non-draining backend) still exits 0 with timed_out=true
-        val timeoutBackend = FakeCliEventAwaitBackend(
-            clock = mutableClock,
-            segmentLimit = 5.seconds,
-            heartbeat = 2.seconds,
-        )
-        val timeoutEngine = createCliCoreEngine(FakeCliCoreBackend()) {
-            registerCliEventAwaitCommand(timeoutBackend)
-        }
-        val openTimeout = assertIs<CliResult.Stream>(
-            timeoutEngine.execute(agentContext(hostA, listOf("event", "await", "--stdin"), stdin = stdinReq)),
-        )
-        val timeoutFrames = coroutineScope {
-            val collected = async { openTimeout.frames.toList() }
-            val openedGroupId = timeoutBackend.awaitNextOpenedGroup()
-            timeoutBackend.completeGroup(
-                openedGroupId,
-                AwaitEventsResult(triggered = emptyList(), timedOut = true, timestamp = mutableClock.now()),
-            )
-            withTimeout(5.seconds) { collected.await() }
-        }
-        assertEquals(2, timeoutFrames.size)
-        val decoded = Json.decodeFromString(
-            AwaitEventsResult.serializer(),
-            assertIs<CliStreamFrame.Stdout>(timeoutFrames[0]).text,
-        )
-        assertTrue(decoded.timedOut)
-        assertEquals(CliStreamFrame.Exit(0), timeoutFrames[1])
+        val timeoutFrames = withTimeout(5.seconds) { timeout.frames.toList() }
+        assertEquals(AwaitEventsResult(emptyList(), timedOut = true, timestamp = clock.now()), eventResult(timeoutFrames))
     }
 
     // =========================================================================
@@ -405,24 +341,16 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
     // 3. ask create --wait & ask wait
     // =========================================================================
 
-    test("ask create --wait atomically creates one SynchronousCli ask, awaits EventRouter, and reconnects via ask wait without duplicating") {
+    test("ask create --wait creates one SynchronousCli ask and reconnects without duplicating") {
         val coreFake = FakeCliCoreBackend()
-        val router = SimpleTestEventRouter()
-        val asks = InMemoryTestAskStore(router)
-        val askBackend = createCliAskWaitBackend(
-            createAskUser = asks::create,
-            findAskUser = asks::find,
-            eventRouter = router,
-            segmentLimit = 60.milliseconds,
-            clock = coreFake.clock,
-        )
+        val asks = InMemoryTestAskStore()
         val engine = createCliCoreEngine(coreFake) {
-            registerCliAskWaitCommands(askBackend)
+            registerCliAskWaitCommands(asks.backend(coreFake), asks::await, CompletableDeferred(), 60.milliseconds)
         }
 
         val questionJson = """{"questions":[{"id":"q1","header":"Deploy","question":"Ship to prod?"}]}"""
 
-        // Segment 1: `ask create --wait` creates ask #1 with SynchronousCli, waits on EventRouter, hits segment limit -> Reconnect
+        // Segment 1 creates the ask before waiting for its durable answer.
         val seg1 = assertIs<CliResult.Stream>(
             engine.execute(operatorContext(listOf("ask", "create", "--agent", "7", "--wait", "--stdin"), stdin = questionJson)),
         )
@@ -433,7 +361,6 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
         val reconnect1 = assertIs<CliStreamFrame.Reconnect>(seg1Frames.single())
         assertEquals(listOf("ask", "wait", "--agent", "7", "--ask", "1"), reconnect1.resumeArgs)
         assertNull(reconnect1.remainingMs)
-        assertContains(router.observedKeys, "ask_user:7:1:answered")
 
         // Segment 2: client sends resume_args -> hits `ask wait`, hits segment limit again -> NEVER creates a second ask
         val seg2 = assertIs<CliResult.Stream>(
@@ -444,26 +371,17 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
         assertEquals(listOf("ask", "wait", "--agent", "7", "--ask", "1"), reconnect2.resumeArgs)
         assertEquals(1, asks.createCalls.get(), "Reconnect MUST NEVER create a duplicate ask")
 
-        // Segment 3: operator answers while segment 3 (`ask wait`) is actively waiting on EventRouter
+        // Segment 3: operator answers while `ask wait` is actively waiting.
         val seg3Engine = createCliCoreEngine(coreFake) {
-            registerCliAskWaitCommands(
-                createCliAskWaitBackend(
-                    createAskUser = asks::create,
-                    findAskUser = asks::find,
-                    eventRouter = router,
-                    segmentLimit = 5.seconds,
-                    clock = coreFake.clock,
-                ),
-            )
+            registerCliAskWaitCommands(asks.backend(coreFake), asks::await, CompletableDeferred(), 5.seconds)
         }
         val expectedAnswer = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
         val seg3 = assertIs<CliResult.Stream>(
             seg3Engine.execute(operatorContext(reconnect2.resumeArgs)),
         )
         val seg3Frames = coroutineScope {
-            val observed = router.expectNextAwait()
             val collected = async { seg3.frames.toList() }
-            observed.await()
+            asks.waiting.receive()
             asks.answer(AgentId(7), AskId(1), expectedAnswer)
             withTimeout(5.seconds) { collected.await() }
         }
@@ -487,19 +405,10 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
 
     test("ask create --wait enforces AgentCli target isolation, coexists with non-wait ask create, and handles graceful drain") {
         val coreFake = FakeCliCoreBackend()
-        val router = SimpleTestEventRouter()
-        val asks = InMemoryTestAskStore(router)
+        val asks = InMemoryTestAskStore()
         val drain = CompletableDeferred<Unit>()
-        val askBackend = createCliAskWaitBackend(
-            createAskUser = asks::create,
-            findAskUser = asks::find,
-            eventRouter = router,
-            segmentLimit = 5.seconds,
-            draining = drain,
-            clock = coreFake.clock,
-        )
         val engine = createCliCoreEngine(coreFake) {
-            registerCliAskWaitCommands(askBackend)
+            registerCliAskWaitCommands(asks.backend(coreFake), asks::await, drain, 5.seconds)
         }
 
         val questionJson = """{"questions":[{"id":"q1","header":"Confirm","question":"Proceed?"}]}"""
@@ -551,6 +460,61 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
         assertEquals(1, asks.createCalls.get())
     }
 
+    test("AskUser waiter cancels on disconnect and on an abandoned reconnect") {
+        coroutineScope {
+            val coreFake = FakeCliCoreBackend()
+            val asks = InMemoryTestAskStore()
+            val cancellations = Channel<AskUserCancellationReason>(Channel.UNLIMITED)
+            val engine = createCliCoreEngine(coreFake) {
+                registerCliAskWaitCommands(
+                    asks.backend(coreFake), asks::await, CompletableDeferred(),
+                    cleanupScope = this@coroutineScope,
+                    cancelAskUser = { _, _, reason -> cancellations.send(reason) },
+                    reconnectGrace = 30.milliseconds,
+                )
+            }
+            suspend fun createWait(): CliResult.Stream = assertIs<CliResult.Stream>(engine.execute(operatorContext(
+                listOf("ask", "create", "--agent", "7", "--wait", "--json",
+                    """{"questions":[{"id":"q1","header":"Confirm","question":"Proceed?"}]}"""),
+            )))
+            val disconnected = createWait()
+            checkNotNull(disconnected.onDisconnect)(false)
+            assertEquals(AskUserCancellationReason.WaiterDisconnected, cancellations.receive())
+            val abandoned = createWait()
+            checkNotNull(abandoned.onDisconnect)(true)
+            assertEquals(AskUserCancellationReason.WaiterDisconnected, withTimeout(2.seconds) { cancellations.receive() })
+        }
+    }
+
+    test("AskUser clean reconnect transfers ownership before the previous grace expires") {
+        coroutineScope {
+            val coreFake = FakeCliCoreBackend()
+            val asks = InMemoryTestAskStore()
+            val cancellations = Channel<AskUserCancellationReason>(Channel.UNLIMITED)
+            val engine = createCliCoreEngine(coreFake) {
+                registerCliAskWaitCommands(
+                    asks.backend(coreFake), asks::await, CompletableDeferred(),
+                    cleanupScope = this@coroutineScope,
+                    cancelAskUser = { _, _, reason -> cancellations.send(reason) },
+                    reconnectGrace = 30.milliseconds,
+                )
+            }
+            val first = assertIs<CliResult.Stream>(engine.execute(operatorContext(
+                listOf("ask", "create", "--agent", "7", "--wait", "--json",
+                    """{"questions":[{"id":"q1","header":"Confirm","question":"Proceed?"}]}"""),
+            )))
+            checkNotNull(first.onDisconnect)(true)
+            val resumed = assertIs<CliResult.Stream>(engine.execute(operatorContext(
+                listOf("ask", "wait", "--agent", "7", "--ask", "1"),
+            )))
+            delay(60.milliseconds)
+            assertTrue(cancellations.tryReceive().isFailure)
+            checkNotNull(resumed.onSettled)()
+            checkNotNull(first.onDisconnect)(false)
+            assertTrue(cancellations.tryReceive().isFailure)
+        }
+    }
+
     // =========================================================================
     // 4. End-to-end POST /cli SSE wire integration across all 3 streaming commands
     // =========================================================================
@@ -558,22 +522,16 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
     test("POST /cli HTTP SSE route streams valid event/data frames and executes full reconnect loop for event await, terminal follow, and ask create --wait") {
         val coreFake = FakeCliCoreBackend()
         val clock = MutableTestClock(Instant.parse("2026-12-11T12:00:00Z"))
-        val eventBackend = FakeCliEventAwaitBackend(clock = clock, segmentLimit = 40.milliseconds, heartbeat = 20.milliseconds)
+        val levels = TestEventLevels(CliAwaitEventInput.AgentStopped(7))
         val termBuffer = FakeBoundedTerminalBuffer(FakeCliCoreBackend.SampleTerminalRef, capacityBytes = 512, headTailBudget = 128)
-        val router = SimpleTestEventRouter()
-        val askStore = InMemoryTestAskStore(router)
+        val askStore = InMemoryTestAskStore()
         val engine = createCliCoreEngine(coreFake) {
-            registerCliEventAwaitCommand(eventBackend)
-            registerCliTerminalFollowCommand(termBuffer.asBackend(segmentLimit = 40.milliseconds))
-            registerCliAskWaitCommands(
-                createCliAskWaitBackend(
-                    createAskUser = askStore::create,
-                    findAskUser = askStore::find,
-                    eventRouter = router,
-                    segmentLimit = 40.milliseconds,
-                    clock = clock,
-                ),
+            registerCliEventAwaitCommand(
+                AwaitEventsCoordinator(levels::observe, clock, segmentLimit = 40.milliseconds, keepalive = 20.milliseconds),
+                CompletableDeferred(), clock,
             )
+            registerCliTerminalFollowCommand(termBuffer.asBackend(segmentLimit = 40.milliseconds))
+            registerCliAskWaitCommands(askStore.backend(coreFake), askStore::await, CompletableDeferred(), 40.milliseconds)
         }
 
         val config = CloudBackendServerConfig(insecureHttp = true, publicBaseUrl = "http://localhost")
@@ -651,8 +609,9 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
                 listOf("event", "await", "--json", """{"events":[{"type":"agent_stopped","agent_id":7},{"type":"timeout","duration_ms":5000}]}"""),
             )
             val evReconnect = assertIs<CliStreamFrame.Reconnect>(evFrames1.single())
-            val winner = AwaitEventsResult(triggered = emptyList(), timedOut = true, timestamp = clock.now())
-            eventBackend.completeGroup(evReconnect.resumeArgs[3], winner)
+            val event = AwaitTriggeredEvent.AgentStopped(7, AwaitAgentPhase.AssistantMessage, 1)
+            val winner = AwaitEventsResult(triggered = listOf(event), timedOut = false, timestamp = clock.now())
+            levels.set(CliAwaitEventInput.AgentStopped(7), event)
             val evFrames2 = postSse(evReconnect.resumeArgs)
             assertEquals(2, evFrames2.size)
             assertEquals(winner, Json.decodeFromString(AwaitEventsResult.serializer(), assertIs<CliStreamFrame.Stdout>(evFrames2[0]).text))
@@ -672,66 +631,26 @@ private class MutableTestClock(private var current: Instant) : Clock {
     }
 }
 
-private class FakeCliEventAwaitBackend(
-    private val clock: Clock,
-    private val segmentLimit: Duration,
-    private val heartbeat: Duration,
-    private val draining: CompletableDeferred<Unit>? = null,
-) : CliEventAwaitBackend {
-    private data class GroupState(
-        val id: UUID,
-        val deadline: Instant?,
-        val owner: String,
-        val winner: CompletableDeferred<AwaitEventsResult> = CompletableDeferred(),
-    )
-
-    private val groups = ConcurrentHashMap<String, GroupState>()
-    private val openedGroups = Channel<String>(Channel.UNLIMITED)
-    val openCalls = AtomicInteger(0)
-    val resumeCalls = AtomicInteger(0)
-
-    suspend fun awaitNextOpenedGroup(): String = openedGroups.receive()
-
-    fun completeGroup(groupId: String, result: AwaitEventsResult) {
-        groups[groupId]?.winner?.complete(result)
+private class TestEventLevels(vararg inputs: CliAwaitEventInput) {
+    private val levels = inputs.associateWith { MutableStateFlow<AwaitTriggeredEvent?>(null) }
+    fun set(input: CliAwaitEventInput, event: AwaitTriggeredEvent) { levels.getValue(input).value = event }
+    suspend fun awaitSubscription(input: CliAwaitEventInput) {
+        levels.getValue(input).subscriptionCount.first { it > 0 }
     }
-
-    override suspend fun openSegment(request: AwaitEventsRequest, callerOwner: String): Flow<CliEventAwaitFrame> {
-        openCalls.incrementAndGet()
-        val id = UUID.randomUUID()
-        val deadline = request.timeoutAt(clock.now())
-        val state = GroupState(id, deadline, callerOwner)
-        groups[id.toString()] = state
-        openedGroups.trySend(id.toString())
-        return segmentFlow(state)
+    fun observe(input: CliAwaitEventInput): AwaitEventObservation {
+        val level = levels[input] ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
+        return AwaitEventObservation(level.value, level.filterNotNull())
     }
+}
 
-    override suspend fun resumeSegment(selectGroupId: String, callerOwner: String): Flow<CliEventAwaitFrame> {
-        resumeCalls.incrementAndGet()
-        val state = groups[selectGroupId] ?: rejectBusiness(BusinessErrorCode.DEADLINE_EXCEEDED)
-        if (state.owner != callerOwner && callerOwner != "operator") {
-            rejectBusiness(BusinessErrorCode.FORBIDDEN)
-        }
-        return segmentFlow(state)
-    }
+private fun reconnectRequest(frame: CliStreamFrame.Reconnect): AwaitEventsRequest {
+    assertEquals(listOf("event", "await", "--json"), frame.resumeArgs.take(3))
+    return Json.decodeFromString(AwaitEventsRequest.serializer(), frame.resumeArgs.last())
+}
 
-    private fun segmentFlow(state: GroupState): Flow<CliEventAwaitFrame> =
-        eventWaitSegment(
-            selectGroupId = state.id,
-            timeoutAt = state.deadline,
-            shutdown = draining,
-            clock = clock,
-            maxSegment = segmentLimit,
-            heartbeat = heartbeat,
-        ) {
-            state.winner.await()
-        }.mapNotNull { frame ->
-            when (frame) {
-                EventWaitFrame.KeepAlive -> null
-                is EventWaitFrame.Result -> CliEventAwaitFrame.Result(frame.value)
-                is EventWaitFrame.Reconnect -> CliEventAwaitFrame.Reconnect(frame.selectGroupId.toString(), frame.remainingMs)
-            }
-        }
+private fun eventResult(frames: List<CliStreamFrame?>): AwaitEventsResult {
+    assertEquals(CliStreamFrame.Exit(0), frames.last())
+    return Json.decodeFromString(AwaitEventsResult.serializer(), frames.filterIsInstance<CliStreamFrame.Stdout>().single().text)
 }
 
 private class FakeBoundedTerminalBuffer(
@@ -898,52 +817,25 @@ private class FakeBoundedTerminalBuffer(
     }
 }
 
-private class SimpleTestEventRouter : EventRouter {
-    private val mutex = Mutex()
-    private val groups = MutableStateFlow<Map<String, Pair<EventSelectionRequest, EventSelection>>>(emptyMap())
-    private val resolved = linkedMapOf<String, JsonElement>()
-    private var nextAwait: CompletableDeferred<Unit>? = null
-    val observedKeys = mutableSetOf<String>()
-
-    suspend fun expectNextAwait(): CompletableDeferred<Unit> = mutex.withLock {
-        CompletableDeferred<Unit>().also { nextAwait = it }
-    }
-
-    override suspend fun await(request: EventSelectionRequest): EventSelection = mutex.withLock {
-        observedKeys += request.eventKeys
-        nextAwait?.complete(Unit)
-        nextAwait = null
-        groups.value[request.groupId]?.second?.let { return@withLock it }
-        val won = request.eventKeys.sorted().firstNotNullOfOrNull { key ->
-            resolved[key]?.let { EventSelection.Won.Event(key, it) }
-        }
-        val state = won ?: EventSelection.Pending
-        groups.value += request.groupId to (request to state)
-        state
-    }
-
-    override fun observe(groupId: String): Flow<EventSelection?> =
-        groups.map { it[groupId]?.second }.distinctUntilChanged()
-
-    override suspend fun emit(key: String, payload: JsonElement) {
-        mutex.withLock {
-            if (key in resolved) return@withLock
-            resolved[key] = payload
-            val winner = EventSelection.Won.Event(key, payload)
-            groups.value = groups.value.mapValues { (_, pair) ->
-                val (req, sel) = pair
-                if (sel == EventSelection.Pending && key in req.eventKeys) req to winner else pair
-            }
-        }
-    }
-
-    override suspend fun cancelWaitersForAgent(agentId: AgentId, target: AwaitTarget?) = Unit
-}
-
-private class InMemoryTestAskStore(private val router: EventRouter) {
+private class InMemoryTestAskStore {
     private val mutex = Mutex()
     private val entries = mutableMapOf<AgentId, MutableList<AskUserEntry>>()
+    private val updates = MutableStateFlow(0)
+    val waiting = Channel<Unit>(Channel.CONFLATED)
     val createCalls = AtomicInteger(0)
+
+    fun backend(core: CliCoreBackend): CliCoreBackend = object : CliCoreBackend by core {
+        override suspend fun createAskUser(agentId: AgentId, arguments: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode) =
+            if (deliveryMode == AskUserDeliveryMode.SynchronousCli) create(agentId, arguments, deliveryMode)
+            else core.createAskUser(agentId, arguments, deliveryMode)
+
+        override suspend fun listAskUsers(agentId: AgentId) = mutex.withLock { entries[agentId].orEmpty().toList() }
+    }
+
+    suspend fun await(agentId: AgentId, askId: AskId): RequestUserInputResponse = updates.mapNotNull {
+        waiting.trySend(Unit)
+        find(agentId, askId)?.answer?.response
+    }.first()
 
     suspend fun create(
         agentId: AgentId,
@@ -972,11 +864,8 @@ private class InMemoryTestAskStore(private val router: EventRouter) {
             val index = list.indexOfFirst { it.askId == askId }
             check(index >= 0) { "Missing ask $askId" }
             list[index] = list[index].copy(answer = AskUserAnswer(response, FakeCliCoreBackend.FixedNow))
+            updates.value++
         }
-        router.emit(
-            cliAskUserAnsweredEventKey(agentId, askId),
-            Json.encodeToJsonElement(RequestUserInputResponse.serializer(), response),
-        )
     }
 }
 

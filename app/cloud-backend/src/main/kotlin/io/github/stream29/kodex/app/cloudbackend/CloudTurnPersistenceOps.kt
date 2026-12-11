@@ -7,6 +7,8 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionReposi
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
@@ -21,6 +23,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
+import io.github.stream29.kodex.agentturn.core.WatchdogAgentPhase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -29,9 +32,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.long
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.select
 
@@ -43,22 +43,34 @@ internal suspend fun deliverCloudEventWakeup(
     turnStore: TurnStore,
     sessions: KodexSessionRepository,
 ) {
-    val payload = entry.payload as JsonObject
-    val pendingCallId = payload["pendingCallId"]?.jsonPrimitive?.content
-    val control = if (pendingCallId == null) {
-        TurnControlJson.decodeFromJsonElement(TurnControl.serializer(), payload)
-    } else {
-        val epoch = RevertClock(payload.getValue("epoch").jsonPrimitive.long)
+    val control = TurnControlJson.decodeFromJsonElement(TurnControl.serializer(), entry.payload)
+    if (control is TurnControl.AwaitTimeout) {
+        val epoch = control.targetEpoch
         val storage = sessions.getAgentStorage(entry.agentId) ?: return
-        val frontier = storage.currentMainTrackFrontier()
-        if (frontier.revertClock != epoch) return
-        val awaiting = storage.getStateAt(epoch, frontier.mainTrackIndex) as? AgentState.AwaitPending ?: return
-        if (awaiting.events.none { it.callId == pendingCallId }) return
-        // The runner rechecks the durable select winner before taking a control. The empty
-        // Steer wakes it without admitting an input or acting as a manual Resume.
-        TurnControl.Steer(entry.commandId, epoch, emptyList())
+        val pending = try {
+            val frontier = storage.currentMainTrackFrontier()
+            if (frontier.revertClock != epoch) return
+            when (val phase = storage.getStateAt(epoch, frontier.mainTrackIndex)) {
+                is AgentState.AwaitPending -> phase.events
+                is AgentState.ToolPending -> phase.events.filterIsInstance<io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord>()
+                else -> return
+            }
+        } catch (_: io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException) {
+            return
+        } catch (_: NoSuchElementException) {
+            return
+        }
+        if (pending.none { it.callId == control.callId }) return
     }
     check(control.commandId == entry.commandId) { "Outbox control identity does not match its row." }
+    if (control is TurnControl.AwaitTimeout || control is TurnControl.Steer && control.events.any {
+            it is StableTerminalExitedEvent || it is StableSubagentCompletedEvent
+        }
+    ) {
+        // A normal return acknowledges the row, including when its target is gone or completed.
+        val target = sessions.getAgentRecord(entry.agentId) ?: return
+        if (target.parentAgentId != null && target.completed) return
+    }
     check(turnStore.enqueueControl(entry.agentId, control) == ControlAdmission.Accepted) {
         "Conflicting wakeup outbox command ${entry.commandId}."
     }
@@ -91,29 +103,18 @@ public suspend fun inspectPostgresAgentSnapshot(
     agentId: AgentId,
     dispatcher: CoroutineDispatcher = database.ioDispatcher,
 ): TurnAgentSnapshot? {
-    val isCompletedChild = database.suspendTransaction(dispatcher) {
-        val row = AgentsTable
-            .select(AgentsTable.parentAgentId, AgentsTable.completed)
-            .where { AgentsTable.agentId eq agentId.value }
-            .singleOrNull() ?: return@suspendTransaction null
-        row[AgentsTable.parentAgentId] != null && row[AgentsTable.completed]
-    } ?: return null
     val (storage, frontier) = try {
         val storage = PostgresAgentStorage.open(database = database, agentId = agentId, dispatcher = dispatcher)
         storage to storage.currentMainTrackFrontier()
     } catch (_: NoSuchElementException) {
-        // The Agent can be deleted after the metadata read.
         return null
     }
-    val isLegallyParked = when (storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)) {
-        AgentState.Empty, AgentState.AssistantFinal, is AgentState.AwaitPending, AgentState.Compacted -> true
-        AgentState.UserMessage, AgentState.AssistantCommentary, is AgentState.ToolPending, AgentState.ToolCompleted -> false
+    val phase = when (storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)) {
+        AgentState.Empty, AgentState.AssistantFinal, is AgentState.AwaitPending, AgentState.Compacted -> WatchdogAgentPhase.Parked
+        is AgentState.ToolPending -> WatchdogAgentPhase.ToolPending
+        AgentState.UserMessage, AgentState.AssistantCommentary, AgentState.ToolCompleted -> WatchdogAgentPhase.NeedsResume
     }
-    return TurnAgentSnapshot(
-        frontier = frontier,
-        isLegallyParked = isLegallyParked,
-        isCompletedChild = isCompletedChild,
-    )
+    return TurnAgentSnapshot(frontier, phase)
 }
 
 internal suspend fun handleCloudTurnWakeup(

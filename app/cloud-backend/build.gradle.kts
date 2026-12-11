@@ -324,6 +324,7 @@ dependencies {
     implementation(project(":tool-apply-patch"))
     implementation(project(":tool-await-event"))
     implementation(project(":tool-core"))
+    implementation(project(":tool-intent-name"))
     implementation(project(":tool-plan"))
     implementation(project(":tool-read-media"))
     implementation(project(":tool-read-media-contract"))
@@ -401,6 +402,7 @@ val cloudE2eEnvNames = listOf(
     "KODEX_TEST_PG_PASSWORD",
     "KODEX_TEST_PG_RO_USER",
     "KODEX_TEST_PG_RO_PASSWORD",
+    "KODEX_TEST_REDIS_URI",
 )
 
 abstract class BackendProcessClasspath : CommandLineArgumentProvider {

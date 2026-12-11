@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.backend.AcpLlmProvider
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -32,9 +33,6 @@ import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuati
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresCredentials
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventAwaitRequest
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventRouter
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventSelectResult
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ModelsResponse
@@ -49,6 +47,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
@@ -56,7 +55,6 @@ import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -324,19 +322,27 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         assertEquals(prompt.sessionId, assertIs<ContinuationCursor.Acp>(target.activeCursor()).externalSessionId)
                     }
                     val historicalStorage = PostgresAgentStorage(ctx.database, historical)
-                    assertTrue(historicalStorage.at(historicalStorage.latestIndex()).any { it is StableContinuationInvalid })
+                    assertEquals(
+                        listOf(StableContinuationInvalid("fork")),
+                        historicalStorage.at(acpBoundary - 1).filterIsInstance<StableContinuationInvalid>(),
+                    )
                     // The dual-node fixture has no SQL pool; give the SQL service a read-only pool
                     // against the same isolated schema without provisioning a cluster-wide role.
                     val creds = PostgresCredentials(fixture.pgUser, fixture.pgPassword)
                     PostgresDatabase.open(ctx.database.config, creds, readOnlyCredentials = creds).use { sqlDb ->
                         val sql = PostgresBackendAgentSqlService(sqlDb, sqlDb.ioDispatcher)
                         sql.expectFresh(source, "work later reverted", retainsResponses = true)
+                        val fullBoundary = storage.latestIndex()
                         val full = HttpClient(CIO).use { http ->
                             val cli = TestCloudCliCommands(http, "http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken)
                             val receipt = cli.run("agent", "fork", "--agent", source.value.toString()).operationResult()
                             AgentId(receipt.getValue("root_agent_id").jsonPrimitive.int)
                         }
                         assertEquals(3, setOf(source, historical, full).size)
+                        assertEquals(
+                            listOf(StableContinuationInvalid("fork")),
+                            PostgresAgentStorage(ctx.database, full).at(fullBoundary).filterIsInstance<StableContinuationInvalid>(),
+                        )
                         sql.expectFresh(historical, "continue historical fork", retainsResponses = false)
                         sql.expectFresh(full, "continue full fork", retainsResponses = true)
 
@@ -435,7 +441,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         }
     }
 
-    test("switchLlm rejects a parked await until ClearPending disarms its EventRouter deadline") {
+    test("switchLlm rejects a parked await until ClearPending disarms its outbox deadline") {
         val peer = ControlledAcpPeer()
         val responsesCalls = AtomicInteger()
         withTimeout(45.seconds) {
@@ -452,23 +458,25 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                 val id = createInitializedUnopenedRootAgent(ctx)
                 val storage = PostgresAgentStorage(ctx.database, id)
                 val now = Clock.System.now()
-                val arguments = AwaitEventArguments(listOf(AwaitEventInput.Timeout(120_000)), name = "Park before switching")
+                val arguments = AwaitEventArguments(message = "Park before switching", timeoutSeconds = 120)
                 val pending = PendingAwait(
                     "parked-switch", arguments = arguments, timeoutAt = arguments.timeoutAt(now), armedForAgentId = id,
                 )
                 storage.seedCommits(initialInput)
-                val parked = storage.seedCommits(UnstableSnapshot(listOf(pending)))
-                val router = EventRouter(ctx.database)
+                val frontier = storage.currentMainTrackFrontier()
+                val parked = storage.commitIfAt(
+                    frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
+                    listOf(UnstableSnapshot(listOf(pending))), now,
+                )
                 val head = storage.currentHead()
-                val groupId = UUID.randomUUID()
-                assertEquals(EventSelectResult.Pending, router.await(EventAwaitRequest(
-                    selectGroupId = groupId,
-                    eventKeys = emptyList(),
-                    agentId = id,
-                    epoch = head.revertClock.value,
-                    pendingCallId = pending.callId,
-                    timeoutAt = pending.timeoutAt,
-                )))
+                fun hasTimeout() = ctx.database.jdbcDataSource.connection.use { c ->
+                    c.prepareStatement("select 1 from pg_wakeup_outbox where agent_id = ? and command_id = ?").use { statement ->
+                        statement.setInt(1, id.value)
+                        statement.setString(2, "await-timeout:${head.revertClock.value}:${pending.callId}")
+                        statement.executeQuery().use { it.next() }
+                    }
+                }
+                assertTrue(hasTimeout())
 
                 withTestBearerBusiness("http://127.0.0.1:${ctx.nodeA.handle.boundPort}", ctx.operatorToken) { api ->
                     val request = TurnControlRequests.SwitchLlm(
@@ -480,7 +488,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                     assertEquals("PendingTools", failure.code)
                     assertEquals(head, storage.currentHead())
                     assertEquals(listOf(pending), storage.getUnstableAtOrNull(parked))
-                    assertEquals(EventSelectResult.Pending, router.read(groupId))
+                    assertTrue(hasTimeout())
 
                     api.turns.clearPending(id, TurnControlRequests.AtEpoch(UUID.randomUUID().toString(), head.revertClock))
                     ctx.nodeA.turnStore.awaitQueueDrain(id)
@@ -494,14 +502,14 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                 assertTrue(settled.index > parked)
                 storage.assertSwitchIndex(settled.index, switched, expectCheckpoint = false)
                 assertTrue(storage.getUnstableAtOrNull(switched).orEmpty().isEmpty())
-                assertEquals(EventSelectResult.Cancelled, router.read(groupId))
+                assertFalse(hasTimeout())
                 assertEquals(0, responsesCalls.get())
                 peer.expectNoRequest()
             }
         }
     }
 
-    test("an active ACP tool settles before a queued switch can commit") {
+    test("a leading ACP binding switch cancels active tools and automatically resumes under the new binding") {
         val peer = ControlledAcpPeer()
         withTimeout(45.seconds) {
             withDualCloudBackend(stack(), acpPeer = peer) { ctx ->
@@ -514,6 +522,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         UUID.randomUUID().toString(), listOf(ContentItem.InputText("Run the fixture tool")),
                     ))
                     val prompt = peer.nextPrompt("Run the fixture tool")
+                    val lease = assertIs<TurnState.Active>(ctx.nodeB.turnStore.getTurnState(id)).leaseId
                     peer.update(prompt, buildJsonObject {
                         put("sessionUpdate", "tool_call")
                         put("toolCallId", "held-tool")
@@ -531,23 +540,45 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         ExecutionConfigurationIntent.Target(current.cwd, ExecutionRunnerTarget.Acp(target.clientConfigId)),
                     )
                     assertEquals(command.commandId, api.turns.switchLlm(id, command).commandId)
-                    assertEquals(command.commandId, ctx.nodeA.turnStore.listControlsWithVersion(id).commands.single().commandId)
+                    val queued = assertIs<TurnControl.ReconfigureExecution>(
+                        ctx.nodeA.turnStore.listControlsWithVersion(id).commands.single(),
+                    )
+                    assertEquals(command.commandId, queued.commandId)
                     assertEquals(frontier, storage.currentMainTrackFrontier())
 
-                    peer.update(prompt, buildJsonObject {
-                        put("sessionUpdate", "tool_call_update")
-                        put("toolCallId", "held-tool")
-                        put("status", "completed")
-                    })
-                    peer.message(prompt, "tool completed")
-                    peer.finish(prompt)
-                    ctx.nodeA.turnStore.awaitQueueDrain(id)
+                    val cancel = withTimeout(8.seconds) { peer.requests.receive() }
+                    assertEquals("session/cancel", cancel.method)
+                    assertEquals(prompt.bridgeId, cancel.bridgeId)
+                    assertEquals(prompt.sessionId, cancel.sessionId)
+                    assertEquals(frontier, storage.currentMainTrackFrontier())
+                    assertEquals(lease, assertIs<TurnState.Active>(ctx.nodeB.turnStore.getTurnState(id)).leaseId)
+                    peer.expectNoRequest()
+                    peer.finish(prompt, "cancelled")
+
+                    val resumed = withTimeout(8.seconds) { peer.requests.receive() }
+                    resumed.historyOnboardingSql(id, AcpLlmProvider.continuationPrompt(ResumeReason.ExecutionReconfigured))
+                    assertNotEquals(prompt.bridgeId, resumed.bridgeId)
+                    assertNotEquals(prompt.sessionId, resumed.sessionId)
                     val applied = storage.latestIndex()
-                    val tool = storage.acpHistory().single { (it.commit as? StableAcpToolCall)?.toolCallId == "held-tool" }
-                    assertEquals("completed", assertIs<StableAcpToolCall>(tool.commit).status)
-                    assertTrue(tool.index < applied)
+                    val history = storage.acpHistory()
+                    val tool = history.single { (it.commit as? StableAcpToolCall)?.toolCallId == "held-tool" }
+                    assertEquals("failed", assertIs<StableAcpToolCall>(tool.commit).status)
+                    val switched = history.first {
+                        (it.commit as? KodexAgentSettings)?.runner?.providerConfig == target
+                    }
+                    assertTrue(tool.index < switched.index)
                     assertEquals(target, storage.getSettingsAt(applied).runner.providerConfig)
                     assertTrue(storage.getUnstableAtOrNull(applied).orEmpty().isEmpty())
+                    assertEquals(lease, assertIs<TurnState.Active>(ctx.nodeB.turnStore.getTurnState(id)).leaseId)
+                    assertEquals(listOf("Run the fixture tool"), history.mapNotNull { it.commit as? StableUserMessage }
+                        .flatMap { it.content }.filterIsInstance<ContentItem.InputText>().map { it.text })
+                    assertTrue(history.none { it.commit is StableTurnAborted })
+
+                    peer.message(resumed, "continued under the new binding")
+                    peer.finish(resumed)
+                    ctx.nodeA.turnStore.awaitQueueDrain(id)
+                    assertEquals(resumed.sessionId, assertIs<ContinuationCursor.Acp>(storage.activeCursor()).externalSessionId)
+                    ctx.switch(id, current.runner.providerConfig, current.cwd)
                     peer.expectNoRequest()
                 }
             }
@@ -591,21 +622,26 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                     api.turns.submitAskUserAnswer(id, sync.askId, TurnControlRequests.SubmitAskUserAnswer(UUID.randomUUID().toString(), syncAnswer))
                     assertEquals(syncAnswer, syncWait.await())
                     peer.expectNoRequest()
-                    assertEquals(sync.askId, storage.acpHistory().mapNotNull { it.commit as? StableAskUserEvent }.single().askId)
+                    assertTrue(storage.acpHistory().none { it.commit is StableAskUserEvent })
+                    assertTrue(ctx.nodeB.turnStore.listControlsWithVersion(id).commands.isEmpty())
+                    assertEquals(TurnState.NotActive, ctx.nodeB.turnStore.getTurnState(id))
+                    val answeredSync = storage.getAskUsersAt(storage.latestIndex()).single { it.askId == sync.askId }
+                    assertEquals(AskUserDeliveryMode.SynchronousCli, answeredSync.deliveryMode)
+                    assertEquals(syncAnswer, answeredSync.answer?.response)
 
                     val steerAnswer = RequestUserInputResponse(mapOf("steer" to RequestUserInputAnswer(listOf("blue"))))
                     api.turns.submitAskUserAnswer(id, steer.askId, TurnControlRequests.SubmitAskUserAnswer(UUID.randomUUID().toString(), steerAnswer))
-                    val prompt = withTimeout(8.seconds) { peer.requests.receive() }
-                    prompt.historyOnboardingSql(id, "[User answered ask #${steer.askId.value}]\n- steer: blue")
+                    val prompt = peer.nextPrompt("[User answered ask #${steer.askId.value}]\n- steer: blue")
                     peer.message(prompt, "received blue")
                     peer.finish(prompt)
                     ctx.nodeB.turnStore.awaitSwitchIdle(id)
-                    val event = storage.acpHistory().mapNotNull { it.commit as? StableAskUserEvent }.single { it.askId == steer.askId }
+                    val event = storage.acpHistory().mapNotNull { it.commit as? StableAskUserEvent }.single()
                     assertEquals(steer.askId, event.askId)
                     assertEquals(steerAnswer, event.response)
                     val answered = storage.getAskUsersAt(storage.latestIndex()).associateBy { it.askId }
                     assertEquals(syncAnswer, answered.getValue(sync.askId).answer?.response)
                     assertEquals(steerAnswer, answered.getValue(steer.askId).answer?.response)
+                    assertEquals(AskUserDeliveryMode.SteerTurn, answered.getValue(steer.askId).deliveryMode)
                 }
             }
         }
@@ -643,7 +679,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         }
     }
 
-    test("a resident ACP configuration patch settles during the prompt and idle notifications persist") {
+    test("a resident ACP configuration patch settles during the prompt and idle observations preserve durable overrides") {
         val peer = ControlledAcpPeer(confirmConfigWrites = true)
         withTimeout(45.seconds) {
             withDualCloudBackend(stack(), acpPeer = peer) { ctx ->
@@ -660,28 +696,34 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         assertEquals("live", runner.providerConfig.configOverrides["fixture-option"])
                         assertEquals("live", runner.lastKnownConfigOptions.single().currentValue)
                         assertEquals(lease, assertIs<TurnState.Active>(ctx.nodeB.turnStore.getTurnState(id)).leaseId)
-                    }
-                    peer.message(prompt, "done")
-                    peer.finish(prompt)
-                    ctx.nodeB.turnStore.awaitSwitchIdle(id)
-                    peer.update(prompt, buildJsonObject {
-                        put("sessionUpdate", "config_option_update")
-                        put("configOptions", buildJsonArray {
-                            add(buildJsonObject { put("id", "fixture-option"); put("currentValue", "idle-observed") })
+                        peer.message(prompt, "done")
+                        peer.finish(prompt)
+                        ctx.nodeB.turnStore.awaitSwitchIdle(id)
+                        val idleHead = storage.currentHead()
+                        peer.update(prompt, buildJsonObject {
+                            put("sessionUpdate", "config_option_update")
+                            put("configOptions", buildJsonArray {
+                                add(buildJsonObject { put("id", "fixture-option"); put("currentValue", "idle-observed") })
+                            })
                         })
-                    })
-                    var runner: AgentRunnerSettings.Acp
-                    do {
-                        delay(25)
-                        runner = assertIs<AgentRunnerSettings.Acp>(storage.getSettingsAt(storage.latestIndex()).runner)
-                    } while (runner.lastKnownConfigOptions.singleOrNull()?.currentValue != "idle-observed")
-                    assertEquals("live", runner.providerConfig.configOverrides["fixture-option"])
+                        val observed = withTimeout(8.seconds) {
+                            api.turns.observeAcpConfigOptions(id).first { options ->
+                                options.any { it.id == "fixture-option" && it.currentValue == "idle-observed" }
+                            }
+                        }
+                        assertEquals("idle-observed", observed.single { it.id == "fixture-option" }.currentValue)
+                        val durable = assertIs<AgentRunnerSettings.Acp>(storage.getSettingsAt(storage.latestIndex()).runner)
+                        assertEquals("live", durable.providerConfig.configOverrides["fixture-option"])
+                        assertEquals("live", durable.lastKnownConfigOptions.single { it.id == "fixture-option" }.currentValue)
+                        assertEquals(idleHead, storage.currentHead())
+                        peer.expectNoRequest()
+                    }
                 }
             }
         }
     }
 
-    test("an ACP busy live write retains earlier overrides; switchLlm applies the queued option at idle") {
+    test("a busy ACP live write retains earlier overrides while a leading option switch cancels and automatically resumes") {
         val peer = ControlledAcpPeer(confirmConfigWrites = true, rejectConfigWriteOnce = "idle-only")
         withTimeout(45.seconds) {
             withDualCloudBackend(stack(), acpPeer = peer) { ctx ->
@@ -690,23 +732,51 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                 HttpClient(CIO).use { http ->
                     http.submitToA15(ctx, id, "continue this work")
                     val prompt = peer.nextPrompt("continue this work")
+                    val lease = assertIs<TurnState.Active>(ctx.nodeB.turnStore.getTurnState(id)).leaseId
                     withTestBearerBusiness("http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken) { api ->
                         api.agent.setAcpConfigOption(id, "fixture-option", "first")
-                        assertFails { api.agent.setAcpConfigOption(id, "idle-only", "second") }
+                        val confirmed = storage.currentHead()
+                        val rejected = assertFails { api.agent.setAcpConfigOption(id, "idle-only", "second") }
+                        assertContains(rejected.message.orEmpty(), "Prompt in progress")
+                        assertEquals(confirmed, storage.currentHead())
+                        val original = assertIs<AgentRunnerSettings.Acp>(storage.getSettingsAt(storage.latestIndex()).runner)
+                        assertEquals(mapOf("fixture-option" to "first"), original.providerConfig.configOverrides)
                         val head = storage.currentHead()
-                        val idle = TurnControlRequests.SwitchLlm(
+                        val command = TurnControlRequests.SwitchLlm(
                             UUID.randomUUID().toString(), head.revertClock,
                             ExecutionConfigurationIntent.Patch.AcpOption("idle-only", "second"),
                         )
-                        assertEquals(idle.commandId, api.turns.switchLlm(id, idle).commandId)
+                        assertEquals(command.commandId, api.turns.switchLlm(id, command).commandId)
                         assertEquals(head, storage.currentHead())
+                        val cancel = withTimeout(8.seconds) { peer.requests.receive() }
+                        assertEquals("session/cancel", cancel.method)
+                        assertEquals(prompt.bridgeId, cancel.bridgeId)
+                        assertEquals(prompt.sessionId, cancel.sessionId)
+                        assertEquals(head, storage.currentHead())
+                        assertEquals(lease, assertIs<TurnState.Active>(ctx.nodeB.turnStore.getTurnState(id)).leaseId)
                         peer.expectNoRequest()
-                        peer.message(prompt, "done")
-                        peer.finish(prompt)
-                        ctx.nodeB.turnStore.awaitQueueDrain(id)
+                        peer.finish(prompt, "cancelled")
+
+                        val resumed = peer.nextPrompt(AcpLlmProvider.continuationPrompt(ResumeReason.ExecutionReconfigured))
+                        assertEquals(prompt.bridgeId, resumed.bridgeId)
+                        assertEquals(prompt.sessionId, resumed.sessionId)
+                        assertEquals(lease, assertIs<TurnState.Active>(ctx.nodeB.turnStore.getTurnState(id)).leaseId)
                         val runner = assertIs<AgentRunnerSettings.Acp>(storage.getSettingsAt(storage.latestIndex()).runner)
                         assertEquals(mapOf("fixture-option" to "first", "idle-only" to "second"), runner.providerConfig.configOverrides)
+                        assertTrue(storage.acpHistory().none { it.commit is StableTurnAborted })
+                        peer.message(resumed, "continued with both options")
+                        peer.finish(resumed)
+                        ctx.nodeB.turnStore.awaitQueueDrain(id)
                     }
+                    val beforeIdle = storage.latestIndex()
+                    assertEquals(
+                        mapOf("fixture-option" to "first", "idle-only" to "second"),
+                        assertIs<AgentRunnerSettings.Acp>(storage.getSettingsAt(beforeIdle).runner).providerConfig.configOverrides,
+                    )
+                    val target = AgentProviderConfig.Acp("controlled-acp", mapOf("fixture-option" to "first", "idle-only" to "idle"))
+                    val idle = ctx.switch(id, target, storage.getSettingsAt(beforeIdle).cwd)
+                    storage.assertSwitchIndex(beforeIdle, idle, expectCheckpoint = false)
+                    assertEquals(prompt.sessionId, assertIs<ContinuationCursor.Acp>(storage.activeCursor(idle)).externalSessionId)
                     peer.expectNoRequest()
                 }
             }

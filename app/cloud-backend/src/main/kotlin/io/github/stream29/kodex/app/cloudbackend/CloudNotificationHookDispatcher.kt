@@ -173,7 +173,7 @@ internal class CloudNotificationHookDispatcher(
                     limit = 1,
                     expectedRevertClock = event.revertClock,
                 ).lastOrNull()?.commit as? AskUserSnapshot ?: return null
-                val entry = snapshot.entries.firstOrNull { it.askId == event.askId && it.answer == null } ?: return null
+                val entry = snapshot.entries.firstOrNull { it.askId == event.askId && it.isPending } ?: return null
                 Notification.AskUserCreated(rootId, entry, agentId)
             }
             is CloudNotificationHookEvent.TurnFailed -> {

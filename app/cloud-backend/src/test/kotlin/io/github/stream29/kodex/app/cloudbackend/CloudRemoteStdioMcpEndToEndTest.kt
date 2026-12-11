@@ -153,7 +153,8 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
                     val output = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.ShellOutput>>(
                         fixture.gateway.execCommand(
                             EnvironmentOperation.ExecCommand(
-                                command = "KODEX_HOME=\"\$PWD\" exec ${shellQuote(executable.path)} $args",
+                                // The CLI reads non-TTY stdin to EOF. These invocations have no stdin input.
+                                command = "KODEX_HOME=\"\$PWD\" exec ${shellQuote(executable.path)} $args </dev/null",
                                 workingDirectory = fixture.aHome.absolutePath,
                                 tty = false,
                                 yieldTimeMillis = 10_000L,
@@ -294,7 +295,7 @@ private suspend fun withMcpFixture(
             val settings = global.getSettings()
             assertTrue(global.compareAndSetSettings(settings, settings.copy(mcpServers = mapOf(
                 StdioServer to McpServerConfiguration.Stdio(
-                    command = "cd ${shellQuote(bHome.absolutePath)} && export MCP_FIXTURE='$FixtureCommandMarker' && exec python3 ${shellQuote(script.name)}",
+                    command = "cd ${shellQuote(bHome.absolutePath)} && export MCP_FIXTURE_TOKEN='$FixtureCommandMarker' && exec python3 ${shellQuote(script.name)}",
                     environmentId = EnvironmentB.value,
                     description = "Fixture on B",
                 ),
@@ -323,6 +324,12 @@ private suspend fun withMcpFixture(
                 val turns = services.sessionRepository.turnStore
                 val lease = TurnLeaseId("mcp-fixture-host")
                 turns.startTurn(callerAgentId, lease)
+                val heartbeat = launch {
+                    while (true) {
+                        delay(1.seconds)
+                        turns.heartbeatTurn(callerAgentId, lease)
+                    }
+                }
                 try {
                     withTestBearerBusiness(baseHttp, bearer.plaintextToken) { ports ->
                         val gateway = RemoteEnvironmentExecutionGateway(
@@ -335,7 +342,10 @@ private suspend fun withMcpFixture(
                         block(McpFixture(handle, gateway, ports.global, cli, aHome, bHome, bToken.plaintextToken, httpClient, baseWs))
                     }
                 } finally {
-                    withContext(NonCancellable) { turns.releaseAndWake(callerAgentId, lease) }
+                    withContext(NonCancellable) {
+                        heartbeat.cancelAndJoin()
+                        turns.releaseAndWake(callerAgentId, lease)
+                    }
                 }
             } finally {
                 // Disconnecting A also revokes the bearer scoped to this generation.

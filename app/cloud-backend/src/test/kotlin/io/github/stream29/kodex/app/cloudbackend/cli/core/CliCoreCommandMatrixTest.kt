@@ -112,6 +112,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -182,11 +183,12 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         val ref = FakeCliCoreBackend.SampleTerminalRef.value
 
         val spawned = assertIs<CliResult.Text>(
-            engine.execute(operatorContext(listOf("terminal", "spawn", "--env", "workstation", "--cwd", "/repo", "--no-tty", "echo hi"))),
+            engine.execute(operatorContext(listOf("terminal", "spawn", "--env", "workstation", "--cwd", "/repo", "--no-tty", "--no-notify", "echo hi"))),
         )
         assertEquals(0, spawned.exitCode)
         assertEquals(ref, Json.parseToJsonElement(spawned.body).jsonObject["ref"]?.jsonPrimitive?.content)
         assertEquals(false, fake.lastTerminalSpawn?.tty)
+        assertEquals(false, fake.lastTerminalSpawn?.notifyOnExit)
 
         val listed = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("terminal", "list", "-e", "workstation"))))
         assertEquals(0, listed.exitCode)
@@ -340,6 +342,7 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         assertEquals(0, status.exitCode)
         val statusResult = Json.parseToJsonElement(status.body).jsonObject["result"]!!.jsonObject
         assertEquals(7, statusResult["agent_id"]?.jsonPrimitive?.int)
+        assertEquals("workstation:/repo", statusResult["cwd"]?.jsonPrimitive?.content)
         assertEquals(950L, statusResult["context_window"]?.jsonObject?.get("effective_window_tokens")?.jsonPrimitive?.content?.toLong())
 
         val submit = assertIs<CliResult.Text>(
@@ -505,6 +508,60 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         )
         assertEquals(2, nonImageWithFiles.exitCode)
         assertNotEquals(0, nonImageWithFiles.exitCode)
+    }
+}
+
+val cliAgentConfigAndCommitTest by testSuite {
+    test("agent config defaults to caller, projects the public environment name, and validates change options") {
+        val fake = FakeCliCoreBackend()
+        val engine = createCliCoreEngine(fake)
+        suspend fun run(vararg args: String) = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("agent", "config") + args, agentHeader = "7")),
+        )
+        val config = Json.parseToJsonElement(run("get").body).jsonObject
+        assertEquals("workstation:/repo", config["cwd"]?.jsonPrimitive?.content)
+        assertEquals("responses", config["runner_kind"]?.jsonPrimitive?.content)
+        assertEquals("prov-1", config["responses"]?.jsonObject?.get("provider_id")?.jsonPrimitive?.content)
+        assertEquals(2, run("set").exitCode)
+        assertEquals(2, run("set", "--model", "gpt-5", "--unset-acp-config", "mode").exitCode)
+        assertEquals(2, run("set", "--request-user-input-mode", "ask_user").exitCode)
+        assertNull(fake.lastConfigChange)
+        val response = run("set", "--acp-client", "peer", "--acp-config", "mode=fast", "--unset-acp-config", "style")
+        assertEquals(HttpStatusCode.Accepted, response.status)
+        assertEquals(mapOf("mode" to "fast", "style" to null), fake.lastConfigChange?.second?.acpOverrides)
+        fake.environments.clear()
+        assertContains(run("get").body, "<unavailable environment>:/repo")
+        assertFalse(run("get").body.contains("env-raw-1"))
+    }
+
+    test("agent commit validates UTF-8 length and keeps AgentCli writes self-only") {
+        val fake = FakeCliCoreBackend()
+        val engine = createCliCoreEngine(fake)
+        val prefix = listOf("agent", "commit")
+        suspend fun run(args: List<String>, stdin: String? = null) = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(prefix + args, stdin = stdin, agentHeader = "7")),
+        )
+        assertEquals(2, run(emptyList()).exitCode)
+        assertEquals(2, run(listOf("-m", "note", "--stdin"), "other note").exitCode)
+        for (message in listOf(" ", "bad\u0000note", "😀".repeat(16_385))) {
+            assertEquals(2, run(listOf("-m", message)).exitCode)
+        }
+        assertNull(fake.lastMessageCommit)
+        val success = run(listOf("--stdin"), "first line\nsecond line\n")
+        assertEquals(HttpStatusCode.OK, success.status)
+        val receipt = Json.parseToJsonElement(success.body).jsonObject.getValue("result").jsonObject
+        assertEquals(42, receipt.getValue("commit_index").jsonPrimitive.int)
+        assertEquals(FakeCliCoreBackend.FixedNow.toString(), receipt.getValue("created_at").jsonPrimitive.content)
+        assertEquals(AgentId(7) to "first line\nsecond line\n", fake.lastMessageCommit)
+        val rejected = assertIs<CliResult.Text>(engine.execute(agentContext(
+            FakeCliCoreBackend.SampleHost, prefix + listOf("--agent", "8", "-m", "not mine"),
+        )))
+        assertEquals(HttpStatusCode.Forbidden, rejected.status)
+        val self = assertIs<CliResult.Text>(engine.execute(agentContext(
+            FakeCliCoreBackend.SampleHost, prefix + listOf("-m", "mine"),
+        )))
+        assertEquals(0, self.exitCode)
+        assertEquals(AgentId(7) to "mine", fake.lastMessageCommit)
     }
 }
 
@@ -859,6 +916,20 @@ internal class FakeCliCoreBackend : CliCoreBackend {
     override suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult {
         lastSubagentSpawn = request
         return SubagentSpawnResult.Created(AgentId(7), request.source.agentId, AgentId(21))
+    }
+
+    var lastConfigChange: Pair<AgentId, CliAgentConfigChange>? = null
+    override suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange): TurnControlAccepted {
+        lastConfigChange = agentId to change
+        return TurnControlAccepted(commandId)
+    }
+
+    var lastMessageCommit: Pair<AgentId, String>? = null
+    override suspend fun appendMessageCommit(agentId: AgentId, message: String): io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit {
+        lastMessageCommit = agentId to message
+        return io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit(
+            42, io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit(message), FixedNow,
+        )
     }
 
     override suspend fun submitAgentMessage(

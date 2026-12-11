@@ -30,9 +30,6 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
 import io.github.stream29.kodex.rpc.server.withBackendServicesWithPersistence
 import io.github.stream29.kodex.rpc.server.StreamingContentReader
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventRouter
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventRouterNotifications
-import io.github.stream29.kodex.agentsession.postgres.PostgresRuntimeEventRouter
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.RedisTlsConfig
@@ -465,13 +462,10 @@ internal open class ServeCommand(
                                     dispatcher = database.ioDispatcher,
                                     sharedRedis = sharedRedis,
                                 )
-                                val router = EventRouter(database)
                                 val streamingStore = RedisStreamingStore(
                                     sharedRedis, turnStore, keyPrefix = "${serverConfig.turnKeyPrefix.trimEnd(':')}:streaming",
                                 )
                                 val streaming = CloudTurnStreaming(turnStore, streamingStore, database, this)
-                                val notifications = EventRouterNotifications(database, router, this)
-                                val runtimeRouter = PostgresRuntimeEventRouter(database, router, notifications)
                                 var acpBridges: AcpBridgeRegistry? = null
                                 try {
                                     withBackendServicesWithPersistence(
@@ -495,8 +489,6 @@ internal open class ServeCommand(
                                                 checkAdmission = checkAdmission,
                                                 environmentBridge = environmentBridge,
                                                 injectKodexSystemPromptForAcp = serverConfig.injectKodexSystemPrompt,
-                                                router = router,
-                                                runtimeEventRouter = runtimeRouter,
                                                 streamPublisher = streaming,
                                             ).also { acpBridges = it.acpBridgeRegistry }
                                         },
@@ -517,8 +509,6 @@ internal open class ServeCommand(
                                             enableTurnWatchdog = enableTurnWatchdog,
                                             drainSessionsOnShutdown = services::shutdownSessions,
                                             acpBridges = acpBridges,
-                                            router = router,
-                                            eventNotifications = notifications,
                                         ) { handle ->
                                             cliLogger.info {
                                                 "kodex-cloud-backend listening on ${if (handle.isTls) "https" else "http"}://$host:${handle.boundPort}"
@@ -528,7 +518,6 @@ internal open class ServeCommand(
                                     }
                                 } finally {
                                     streaming.close()
-                                    notifications.close()
                                     streamingStore.close()
                                 }
                             }

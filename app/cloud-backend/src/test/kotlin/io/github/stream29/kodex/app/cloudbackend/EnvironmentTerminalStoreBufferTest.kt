@@ -5,6 +5,13 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
+import io.github.stream29.kodex.agentsession.contract.AgentReadService
+import io.github.stream29.kodex.agentsession.contract.StoredAgent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnStore
+import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -22,10 +29,6 @@ import io.github.stream29.kodex.utils.shellclient.retainedByteCount
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import java.util.UUID
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -37,7 +40,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-private val bufferTestRedis = System.getenv("KODEX_TEST_CLOUD_REDIS_URI")
+private val bufferTestRedis = System.getenv("KODEX_TEST_CLOUD_REDIS_URI") ?: System.getenv("KODEX_TEST_REDIS_URI")
 
 val environmentTerminalStoreBufferTest by testSuite(
     compartment = { TestCompartment.RealTime },
@@ -137,7 +140,7 @@ val environmentTerminalStoreBufferTest by testSuite(
         }
     }
 
-    test("disconnect rejects old writes and all first states can replay after TTL") {
+    test("terminal outbox retries first asynchronous outcomes after TTL, but omits synchronous and opted-out terminals") {
         SharedRedisClient.open(RedisConnectionConfig(uri = checkNotNull(bufferTestRedis))).use { redis ->
             val keyPrefix = "terminal-outbox:${UUID.randomUUID()}"
             val env = EnvironmentId("disconnect-device")
@@ -147,12 +150,19 @@ val environmentTerminalStoreBufferTest by testSuite(
             val refs: List<EnvironmentTerminalRef>
             val exited: EnvironmentTerminalRef
             val late: EnvironmentTerminalRef
+            val asyncExit: EnvironmentTerminalRef
             EnvironmentTerminalStore(redis, keyPrefix, postTerminalRetention = 1.seconds).use { store ->
                 refs = (1..48).map { store.register(registration(env, old, it, agent)).ref }
                 store.markExited(env, old, 49, "nonce-49", 13)
                 exited = store.register(registration(env, old, 49, agent)).ref
                 assertEquals(13, store.get(exited)?.exitCode)
                 val unrelated = store.register(registration(env, next, 1, agent)).ref
+                asyncExit = store.register(registration(env, next, 2, agent)).ref
+                val silent = store.register(registration(env, next, 3, agent).copy(notifyOnExit = false)).ref
+                val missing = store.register(registration(env, next, 4, AgentId(404))).ref
+                val completed = store.register(registration(env, next, 5, AgentId(8))).ref
+                for (ref in listOf(asyncExit, silent, missing, completed)) store.markExitedByRef(ref, 13)
+                store.register(registration(env, next, 0, agent).copy(alreadyExited = true, exitCode = 0))
                 assertTrue(store.hasLiveTerminalForHost(agent, env, old))
                 assertFalse(store.hasLiveTerminalForHost(AgentId(8), env, old))
                 store.onConnectionDisconnected(env, old, DisconnectReason.SocketClosed)
@@ -177,28 +187,46 @@ val environmentTerminalStoreBufferTest by testSuite(
                 assertNull(store.markStdinClosed(late))
             }
             EnvironmentTerminalStore(redis, keyPrefix).use { reopened ->
-                val received = mutableMapOf<String, JsonElement>()
+                val mailbox = InMemoryTurnStore()
                 var failOnce = true
-                val emit: suspend (String, JsonElement) -> Unit = { key, payload ->
-                    val previous = received.put(key, payload)
-                    if (previous != null) assertEquals(previous, payload)
-                    if (key == "terminal:${late.value}:exited" && failOnce) {
-                        failOnce = false
-                        error("Simulated loss of acknowledgement after durable emit")
+                val turns = object : TurnStore by mailbox {
+                    override suspend fun enqueueControl(agentId: AgentId, control: TurnControl): io.github.stream29.kodex.agentturn.contract.ControlAdmission {
+                        val result = mailbox.enqueueControl(agentId, control)
+                        if (control.commandId == "terminal-exit:${asyncExit.value}" && failOnce) {
+                            failOnce = false
+                            error("Simulated loss of acknowledgement after mailbox admission")
+                        }
+                        return result
                     }
                 }
-                assertEquals(49, reopened.deliverPendingTerminalEvents(emit))
-                assertEquals(1, reopened.deliverPendingTerminalEvents(emit))
-                assertEquals(0, reopened.deliverPendingTerminalEvents(emit))
-                assertEquals((refs + exited + late).map { "terminal:${it.value}:exited" }.toSet(), received.keys)
-                val exitedPayload = received.getValue("terminal:${exited.value}:exited").jsonObject
-                assertEquals("exited", exitedPayload.getValue("status").jsonPrimitive.content)
-                assertEquals("13", exitedPayload.getValue("exit_code").jsonPrimitive.content)
-                for (ref in refs + late) {
-                    val payload = received.getValue("terminal:${ref.value}:exited").jsonObject
-                    assertEquals("disconnected", payload.getValue("status").jsonPrimitive.content)
-                    assertEquals(JsonNull, payload.getValue("exit_code"))
+                val agents = object : AgentReadService {
+                    override suspend fun getAgentRecord(agentId: AgentId) = when (agentId.value) {
+                        7 -> StoredAgent(agent, agent, null, completed = false)
+                        8 -> StoredAgent(agentId, agent, agent, completed = true)
+                        else -> null
+                    }
+                    override suspend fun getAgentCwd(agentId: AgentId) = null
+                    override suspend fun getAgentStorage(agentId: AgentId) = null
                 }
+                val submission = AgentControlSubmission(agents, turns)
+                assertEquals(50, reopened.deliverPendingTerminalEvents(submission))
+                assertEquals(1, reopened.deliverPendingTerminalEvents(submission))
+                assertEquals(0, reopened.deliverPendingTerminalEvents(submission))
+                val commands = mailbox.listControlsWithVersion(agent).commands
+                val received = commands.map { queued ->
+                    val control = assertIs<TurnControl.Steer>(queued)
+                    val event = assertIs<StableTerminalExitedEvent>(control.events.single())
+                    assertEquals("terminal-exit:${event.terminalId?.value}", control.commandId)
+                    event
+                }
+                assertEquals(49, received.size)
+                assertEquals((refs + asyncExit).toSet(), received.map { it.terminalId }.toSet())
+                val exit = received.single { it.terminalId == asyncExit }
+                assertEquals(StableTerminalExitedEvent.Status.Exited, exit.status)
+                assertEquals(13, exit.exitCode)
+                assertTrue(received.filter { it.terminalId != asyncExit }.all {
+                    it.status == StableTerminalExitedEvent.Status.Disconnected && it.exitCode == null
+                })
             }
         }
     }

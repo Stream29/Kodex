@@ -10,6 +10,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -237,6 +239,7 @@ private fun CliCommandRegistry.registerTerminalCommands(backend: CliCoreBackend)
             CliOption("--shell", "SHELL", "Optional shell executable override on the target environment."),
             CliOption("--no-tty", description = "Disable PTY allocation and run with piped stdio."),
             CliOption("--no-login", description = "Disable login shell initialization."),
+            CliOption("--no-notify", description = "Do not notify the owning agent when the terminal exits."),
             CliOption("--ttl", "SECONDS", "Optional maximum runtime lease in seconds before automatic termination."),
         ),
     ) { args ->
@@ -263,6 +266,7 @@ private fun CliCommandRegistry.registerTerminalCommands(backend: CliCoreBackend)
                 tty = !args.flag("--no-tty"),
                 login = !args.flag("--no-login"),
                 ttlSeconds = ttl,
+                notifyOnExit = !args.flag("--no-notify"),
             ),
         )
         cliJson(EnvironmentTerminalOutputResult.serializer(), result)
@@ -701,6 +705,95 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
         }
     }
 
+    group("agent", "config", summary = "Read or change an Agent's execution configuration.")
+    command(
+        "agent", "config", "get",
+        summary = "Read the current execution workspace and runner configuration.",
+        options = listOf(AgentOption),
+    ) { args ->
+        args.operands(0)
+        val target = agentOrDefaultTarget(args)
+        val settings = backend.readAgentSnapshot(target).settings
+        val cwd = displayAgentCwd(backend, settings.cwd)
+        cliJson(JsonObject.serializer(), buildJsonObject {
+            put("agent_id", target.value)
+            put("cwd", cwd)
+            put("runner_kind", settings.runner.wireKind)
+            when (val runner = settings.runner) {
+                is AgentRunnerSettings.Responses -> put("responses", buildJsonObject {
+                    val config = runner.providerConfig
+                    put("provider_id", config.providerId)
+                    put("model", CliJson.encodeToJsonElement(OpenAiModelId.serializer(), config.model))
+                    put("reasoning_effort", CliJson.encodeToJsonElement(ReasoningEffortSerializer, config.reasoningEffort))
+                    put("service_tier", config.serviceTier.requestValue)
+                })
+                is AgentRunnerSettings.Acp -> put("acp", buildJsonObject {
+                    put("client_config_id", runner.providerConfig.clientConfigId)
+                    put("config_overrides", buildJsonObject {
+                        runner.providerConfig.configOverrides.forEach { (key, value) -> put(key, value) }
+                    })
+                    if (runner.lastKnownConfigOptions.isNotEmpty()) {
+                        put("config_options", CliJson.encodeToJsonElement(ListSerializer(AcpConfigOption.serializer()), runner.lastKnownConfigOptions))
+                    }
+                })
+            }
+        })
+    }
+    command(
+        "agent", "config", "set",
+        summary = "Validate and queue an execution configuration change.",
+        options = listOf(AgentOption) + SpawnOptions.filterNot { it.name == "--request-user-input-mode" } +
+            CliOption("--unset-acp-config", "KEY", "Remove an ACP config override (repeatable).", repeatable = true),
+    ) { args ->
+        args.operands(0)
+        val target = agentOrDefaultTarget(args)
+        requireAgentTarget(target.value)
+        val parsed = parseSpawnArguments(args)
+        val overrides = buildMap<String, String?> {
+            for ((key, value) in parsed.acpConfigOverrides) put(key, value)
+            for (key in args.values("--unset-acp-config")) {
+                if (key.isBlank()) cliUsage("ACP config option ID must not be blank.")
+                if (get(key) != null) cliUsage("Cannot set and unset the same ACP config option.")
+                put(key, null)
+            }
+        }
+        val change = CliAgentConfigChange(parsed.cwd, parsed.providerId, parsed.model, parsed.reasoningEffort,
+            parsed.serviceTier, parsed.acpClientConfigId, overrides)
+        if (change.hasAcpOptions && change.hasResponsesOptions) cliUsage("Responses and ACP options are mutually exclusive.")
+        if (change.cwd == null && !change.hasAcpOptions && !change.hasResponsesOptions) {
+            cliUsage("Provide at least one execution configuration change.")
+        }
+        executeSessionAgentEnvelope(agentId = target, initialPhase = "preflight", successStatus = HttpStatusCode.Accepted) {
+            val receipt = backend.setAgentConfig(target, Uuid.generateV7().toString(), change)
+            buildJsonObject {
+                put("agent_id", target.value)
+                put("command_id", receipt.commandId)
+                put("accepted", true)
+            }
+        }
+    }
+
+    command(
+        "agent", "commit",
+        summary = "Append a display-only progress note to the Agent's timeline.",
+        options = listOf(AgentOption, MessageOption.copy(aliases = listOf("-m")), StdinFlag),
+    ) { args ->
+        args.operands(0)
+        val target = selfOrOperatorTarget(args)
+        val message = args.textInput("--message", required = true)!!
+        if (message.isBlank()) cliUsage("Message must not be blank.")
+        if ('\u0000' in message) cliUsage("Message must not contain NUL bytes.")
+        if (message.encodeToByteArray().size > 64 * 1024) cliUsage("Message must not exceed 64 KiB in UTF-8.")
+        executeSessionAgentEnvelope(agentId = target, initialPhase = "commit") {
+            val committed = backend.appendMessageCommit(target, message)
+            buildJsonObject {
+                put("agent_id", target.value)
+                put("commit_index", committed.index)
+                put("created_at", committed.createdAt.toString())
+            }
+        }
+    }
+
     command(
         "agent", "submit",
         summary = "Submit one text message; return when the backend accepts it.",
@@ -1041,7 +1134,7 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
     return CliAgentStatusOutput(
         agentId = agentId,
         name = settings.name,
-        cwd = settings.cwd.path,
+        cwd = displayAgentCwd(backend, settings.cwd),
         runnerKind = settings.runner.wireKind,
         providerId = responses?.providerId,
         clientConfigId = acp?.clientConfigId,
@@ -1054,6 +1147,12 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
         now = backend.clock.now().toString(),
         contextWindow = contextWindow,
     )
+}
+
+private suspend fun displayAgentCwd(backend: CliCoreBackend, cwd: AgentCwd): String {
+    val name = backend.getEnvironments().singleOrNull { it.environmentId.value == cwd.environmentId && !isTombstoneEnvironment(it) }
+        ?.displayName?.takeIf(::isCwdEnvironmentName)
+    return "${name ?: "<unavailable environment>"}:${cwd.path}"
 }
 
 internal fun CliContext.callerSourceOrNull(): SessionSpawnSource? = when (identity) {

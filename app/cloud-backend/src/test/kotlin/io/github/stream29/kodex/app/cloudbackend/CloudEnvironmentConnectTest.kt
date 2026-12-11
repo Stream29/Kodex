@@ -10,6 +10,7 @@ import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -320,6 +321,7 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                     val oauthHub = CloudOAuthCallbackHub()
                     val environmentBridge = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
                     SharedRedisClient.open(RedisConnectionConfig(uri = services.redisUri)).use { sharedRedis ->
+                        val turnStore = InMemoryTurnStore()
                         withBackendServicesWithPersistence(
                             home = Path(File(tempRoot, "home").absolutePath),
                             codexHome = Path(File(tempRoot, "codex").absolutePath),
@@ -330,7 +332,7 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                             ),
                             providerRepository = cloudTestProviderRepository(),
                             createLoginClient = { ConnectStubLoginClient },
-                            turnStore = InMemoryTurnStore(),
+                            turnStore = turnStore,
                             createClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
                             openOAuthListener = { scope, target, candidates -> oauthHub.openListener(scope, target, candidates) },
                             createPersistence = { owner, deps, admission ->
@@ -449,22 +451,28 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                                             // AgentCli is permitted to list environments and issue connect onboarding commands, while revoke/rename remain forbidden
                                             val rootId = global.spawnTestSession(tempRoot.absolutePath, redeemed.environmentId.value)
                                             val rootInv = services.sessionRepository.open(rootId).runtime.invocationId
-                                            val cliCred = registry.issue(
-                                                AgentCliHostKey(
-                                                    rootId,
-                                                    rootInv,
-                                                    redeemed.environmentId,
-                                                    checkNotNull(online.connectionGeneration),
-                                                ),
-                                            )
-                                            withBearerBusinessHttpClient(baseUrl, cliCred.plaintextToken, { HttpClient(CIO, it) }) { cliHttp ->
-                                                val cliGlobal = httpGlobalBusiness(cliHttp, ConnectNoOAuth)
-                                                assertTrue(cliGlobal.getEnvironments().any { it.environmentId == redeemed.environmentId })
-                                                val cliIssued = cliGlobal.createEnvironmentConnectCommand(
-                                                    EnvironmentConnectRequest(displayName = "Agent Paired"),
+                                            val connectLease = TurnLeaseId("connect-test-${rootId.value}")
+                                            assertNotNull(turnStore.startTurn(rootId, connectLease))
+                                            try {
+                                                val cliCred = registry.issue(
+                                                    AgentCliHostKey(
+                                                        rootId,
+                                                        rootInv,
+                                                        redeemed.environmentId,
+                                                        checkNotNull(online.connectionGeneration),
+                                                    ),
                                                 )
-                                                assertEquals("Agent Paired", cliIssued.displayName)
-                                                assertContains(cliIssued.unixCommand, "$baseUrl$EnvironmentConnectUnixScriptPath")
+                                                withBearerBusinessHttpClient(baseUrl, cliCred.plaintextToken, { HttpClient(CIO, it) }) { cliHttp ->
+                                                    val cliGlobal = httpGlobalBusiness(cliHttp, ConnectNoOAuth)
+                                                    assertTrue(cliGlobal.getEnvironments().any { it.environmentId == redeemed.environmentId })
+                                                    val cliIssued = cliGlobal.createEnvironmentConnectCommand(
+                                                        EnvironmentConnectRequest(displayName = "Agent Paired"),
+                                                    )
+                                                    assertEquals("Agent Paired", cliIssued.displayName)
+                                                    assertContains(cliIssued.unixCommand, "$baseUrl$EnvironmentConnectUnixScriptPath")
+                                                }
+                                            } finally {
+                                                turnStore.releaseAndWake(rootId, connectLease)
                                             }
 
                                             val renamed = global.renameEnvironment(redeemed.environmentId, "Renamed Studio")

@@ -308,9 +308,20 @@ private class TelemetryFixture(
                 })
                 assertEquals(1, wire.count("legacy"))
                 assertEquals(1, wire.count("invalid"))
-                val recovered = spans.single { it.span.name == "command process" &&
-                    it.span.linksList.any { link -> link.spanId.hex() == recoveryParent.split('-')[2] } }
-                assertTrue(recovered.span.parentSpanId.isEmpty)
+                // The queued submit may make progress before the watchdog's Resume is consumed.
+                // Preserve the producer edge whether the worker observes recovery before or after inference starts.
+                val (_, recoveryTraceId, recoverySpanId) = recoveryParent.split('-')
+                val recovered = spans.single { exported ->
+                    val span = exported.span
+                    span.name == "command process" && (
+                        (span.traceId.hex() == recoveryTraceId && span.parentSpanId.hex() == recoverySpanId) ||
+                            span.linksList.any { link ->
+                                link.traceId.hex() == recoveryTraceId && link.spanId.hex() == recoverySpanId
+                            }
+                        )
+                }.span
+                assertTrue(spans.any { it.span.name == "model responses" &&
+                    it.span.traceId == recovered.traceId && it.span.parentSpanId == recovered.spanId })
                 assertEquals(1, wire.count("recovered"))
                 val midAttempts = spans.filter { it.span.name == "provider HTTP attempt" && it.span.traceId.hex() == midParent.split('-')[1] }
                 assertTrue(midAttempts.any {
@@ -407,7 +418,7 @@ private class TelemetryFixture(
     }
 
     private suspend fun snapshot(ingress: String, agent: AgentId) {
-        http.prepareGet("$ingress/api/agents/${agent.value}/pending-steer/changes") { bearerAuth(token) }.execute { response ->
+        http.prepareGet("$ingress/api/agents/${agent.value}/controls/changes") { bearerAuth(token) }.execute { response ->
             assertEquals(HttpStatusCode.OK, response.status)
             val body = response.bodyAsChannel()
             waitFor { body.readLine()?.startsWith("data:") == true }

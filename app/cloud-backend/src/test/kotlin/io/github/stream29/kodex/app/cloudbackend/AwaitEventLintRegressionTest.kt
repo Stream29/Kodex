@@ -7,8 +7,6 @@ import io.github.stream29.kodex.app.cloudbackend.cli.core.CliContext
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliEngine
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
 import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
-import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliEventAwaitBackend
-import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliEventAwaitFrame
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliEventAwaitCommand
 import io.github.stream29.kodex.backend.http.CliRequest
 import io.github.stream29.kodex.backend.http.CliWireProtocol
@@ -25,6 +23,7 @@ import io.ktor.http.contentType
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.single
@@ -52,13 +51,10 @@ private val operatorCliIdentity = CallerIdentity.OperatorBearer(
 )
 
 private fun eventAwaitEngine(): CliEngine = CliEngine(CliCommandRegistry().apply {
-    registerCliEventAwaitCommand(object : CliEventAwaitBackend {
-        override suspend fun openSegment(request: AwaitEventsRequest, callerOwner: String): Flow<CliEventAwaitFrame> =
-            error("The rejected request must not register a wait.")
-
-        override suspend fun resumeSegment(selectGroupId: String, callerOwner: String): Flow<CliEventAwaitFrame> =
-            error("The rejected request must not resume a wait.")
-    })
+    registerCliEventAwaitCommand(
+        AwaitEventsCoordinator(observe = { error("The rejected request must not read any target.") }),
+        CompletableDeferred(),
+    )
 })
 
 val awaitEventLintRegressionTest by testSuite(compartment = { TestCompartment.RealTime }) {

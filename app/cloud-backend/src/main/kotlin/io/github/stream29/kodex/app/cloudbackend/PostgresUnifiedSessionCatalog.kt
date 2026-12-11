@@ -195,7 +195,7 @@ internal class PostgresUnifiedSessionCatalog(
             .mapTo(hashSetOf()) { it.environmentId.value }
         val (asks, waits) = database.suspendTransaction(dispatcher) {
             readAgentFacts(agentIds, AgentCommitType.AskUserSnapshot) { payload ->
-                (AgentCommitType.AskUserSnapshot.decodePayloadJson(payload) as AskUserSnapshot).entries.any { it.answer == null }
+                (AgentCommitType.AskUserSnapshot.decodePayloadJson(payload) as AskUserSnapshot).entries.any { it.isPending }
             } to readAgentFacts(agentIds, AgentCommitType.UnstableSnapshot) { payload ->
                 (AgentCommitType.UnstableSnapshot.decodePayloadJson(payload) as UnstableSnapshot).events.any { it is PendingAwait }
             }

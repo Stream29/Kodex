@@ -7,9 +7,7 @@ import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventRouter
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventRouterNotifications
-import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventRouterWorkers
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WakeupOutboxWorker
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
 import io.github.stream29.kodex.agentturn.core.TurnWakeupWorker
@@ -20,10 +18,9 @@ import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
 import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
 import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliAgentSqlBackend
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliAskWaitOwnership
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliTerminalFollowBackend
-import io.github.stream29.kodex.app.cloudbackend.cli.streaming.asCliEventAwaitBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.asCliTerminalFollowBackend
-import io.github.stream29.kodex.app.cloudbackend.cli.streaming.createPostgresCliAskWaitBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliAgentSqlCommand
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliAskWaitCommands
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliEventAwaitCommand
@@ -103,8 +100,6 @@ public suspend fun <R> withCloudBackendServer(
     sharedRedis: SharedRedisClient? = null,
     drainSessionsOnShutdown: suspend () -> Unit = {},
     acpBridges: AcpBridgeRegistry? = null,
-    router: EventRouter = EventRouter(database),
-    eventNotifications: EventRouterNotifications? = null,
     block: suspend CoroutineScope.(CloudBackendHandle) -> R,
 ): R = coroutineScope {
     services.controlSubmission.observeEnqueue = CloudTelemetry.active()?.controlObserver
@@ -166,16 +161,17 @@ public suspend fun <R> withCloudBackendServer(
     // Only a lost environment connection is generation-wide. One ACP process exit is handled by its transport.
     activeHub.onAcpEnvironmentDisconnected = acpBridges?.let { it::onEnvironmentDisconnected }
     val activeTurnStore = turnStore ?: services.sessionRepository.turnStore
-    val routerNotifications = eventNotifications ?: EventRouterNotifications(database, router, backgroundScope)
     val awaitEventSources = CloudAwaitEventSources(
         environmentTerminalStore,
         services.sessionRepository,
-        database,
-        router,
     )
-    val awaitEvents = AwaitEventsCoordinator(awaitEventSources, routerNotifications, activeHub.clock)
+    val awaitEvents = AwaitEventsCoordinator(awaitEventSources::observe, activeHub.clock)
     val terminalOperations = environmentTerminalStore?.let { CloudTerminalOperations(activeHub, it) }
     val cliDraining = CompletableDeferred<Unit>()
+    val askWaitOwnership = CliAskWaitOwnership(sharedRedis ?: environmentBridge?.terminalRedis, config.commandAdmissionNamespace)
+    // Keep the already-published reconnect windows alive while this HTTP instance drains.
+    val askWaitJob = SupervisorJob()
+    val askWaitScope = CoroutineScope(coroutineContext + askWaitJob)
     val businessSubscriptions = CloudBusinessSubscriptions(backgroundScope, config)
     val businessAuthentication = CloudBusinessAuthentication(
         config, trustedProxies, database, tokenStore, effectiveRegistry, activeHub, activeTurnStore,
@@ -184,9 +180,10 @@ public suspend fun <R> withCloudBackendServer(
     val cliBackend = CloudCliBackend(
         services, activeTurnStore, terminalOperations, environmentConnectStore, oauthAttemptStore,
         resolvedBackendUrl::get, activeHub.clock,
+        environmentBridge ?: CloudEnvironmentRuntimeBridge(initialHub = activeHub),
     )
     val cliEngine = createCliCoreEngine(cliBackend, configureStreaming = {
-        registerCliEventAwaitCommand(awaitEvents.asCliEventAwaitBackend(activeHub.clock))
+        registerCliEventAwaitCommand(awaitEvents, cliDraining, activeHub.clock)
         registerCliTerminalFollowCommand(
             environmentTerminalStore?.asCliTerminalFollowBackend(draining = cliDraining) ?: object : CliTerminalFollowBackend {
                 override suspend fun validateFollow(ref: io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef, offset: ULong) =
@@ -195,14 +192,12 @@ public suspend fun <R> withCloudBackendServer(
                     rejectBusiness(BusinessErrorCode.UNAVAILABLE)
             },
         )
-        registerCliAskWaitCommands(createPostgresCliAskWaitBackend(
-            createAskUser = cliBackend::createAskUser,
-            findAskUser = { agentId, askId -> cliBackend.listAskUsers(agentId).firstOrNull { it.askId == askId } },
-            postgresEventRouter = router,
-            notifications = routerNotifications,
-            draining = cliDraining,
-            clock = activeHub.clock,
-        ))
+        registerCliAskWaitCommands(
+            cliBackend, services.agent::awaitAskUserAnswer, cliDraining,
+            ownership = askWaitOwnership,
+            cleanupScope = askWaitScope,
+            cancelAskUser = { agentId, askId, reason -> services.agent.cancelAskUser(agentId, askId, reason) },
+        )
         registerCliOAuthCommands(cliBackend)
         registerCliImageCommand { agentId, arguments ->
             if (agentId == null) services.providerTools.generateGlobalImage(arguments)
@@ -300,7 +295,7 @@ public suspend fun <R> withCloudBackendServer(
 
             installCloudBusinessRoutes(businessAuthentication, businessSubscriptions, commandAdmission, access = ::cloudAccess) {
                 registerGlobalDomains(services)
-                registerAgentDomains(services, CloudAgentWorkspaceService(services, environmentBridge, activeHub.clock))
+                registerAgentDomains(services)
                 registerOAuthDomains(services, oauthAttemptStore)
                 terminalOperations?.let { registerEnvironmentTerminalDomains(it) }
                 registerSubscriptionMultiplexer(subscriptionMultiplexer)
@@ -337,7 +332,7 @@ public suspend fun <R> withCloudBackendServer(
     var primaryError: Throwable? = null
     var turnWorkerScope: CoroutineScope? = null
     var turnExecutionScope: CoroutineScope? = null
-    var routerWorkers: EventRouterWorkers? = null
+    var outboxWorker: WakeupOutboxWorker? = null
     val notificationHookDispatcher = CloudNotificationHookDispatcher(
         parentScope = this,
         events = merge(
@@ -351,7 +346,7 @@ public suspend fun <R> withCloudBackendServer(
     try {
         // Register in-process bounded notification hook dispatcher BEFORE readiness (§2.3.4).
         notificationHookDispatcher.start()
-        routerWorkers = EventRouterWorkers(database, router, backgroundScope, routerNotifications, delivery = { entry ->
+        outboxWorker = WakeupOutboxWorker(database, backgroundScope, delivery = { entry ->
             deliverCloudEventWakeup(entry, activeTurnStore, services.sessionRepository)
         })
         engine.startSuspend(wait = false)
@@ -376,7 +371,7 @@ public suspend fun <R> withCloudBackendServer(
             }
         }
         environmentTerminalStore?.let {
-            startEnvironmentTerminalLeaseReaper(backgroundScope, activeHub, it, activeHub.clock, emitTerminalEvent = router::emit)
+            startEnvironmentTerminalLeaseReaper(backgroundScope, activeHub, it, activeHub.clock, services.eventBus.controlSubmission)
         }
         // Start bounded periodic PG re-verification for active persistent environment connections (§1.5.3).
         backgroundScope.launch(CoroutineName("cloud-auth-reverify")) {
@@ -431,15 +426,13 @@ public suspend fun <R> withCloudBackendServer(
     } finally {
         try {
             withContext(NonCancellable) {
-                awaitEvents.beginDrain()
                 cliDraining.complete(Unit)
                 businessSubscriptions.stop()
                 try {
                     try {
                         turnWorkerScope?.cancelAndJoin()
                         turnExecutionScope?.cancelAndJoin()
-                        routerWorkers?.close()
-                        if (eventNotifications == null) routerNotifications.close()
+                        outboxWorker?.close()
                         backgroundScope.cancelAndJoin()
                         drainSessionsOnShutdown()
                     } finally {
@@ -458,6 +451,13 @@ public suspend fun <R> withCloudBackendServer(
                     try {
                         engine.stopSuspend(gracePeriodMillis = 200, timeoutMillis = 2_000)
                     } finally {
+                        try {
+                            askWaitJob.complete()
+                            withTimeoutOrNull(20_000L) { askWaitJob.join() }
+                        } finally {
+                            askWaitJob.cancel()
+                            askWaitOwnership.close()
+                        }
                         activeHub.onAcpEnvironmentDisconnected = null
                         detachEnvTokenListener()
                         runCatching { oauthAttemptStore.close() }

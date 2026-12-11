@@ -218,9 +218,9 @@ val globalBusinessLiveTest by testSuite(
                             createDelaySchedule(both, 3_600, "archived future")
                             g.archiveSession(archived)
                             g.archiveSession(both)
-                            cli("schedule", "create", "--agent", child.value.toString(), "--delay-seconds", "3600", "-d", "not allowed")
+                            productionCli("schedule", "create", "--agent", child.value.toString(), "--delay-seconds", "3600", "-d", "not allowed")
                                 .assertCliRejected()
-                            cli("schedule", "list", "--agent", child.value.toString()).assertCliRejected()
+                            productionCli("schedule", "list", "--agent", child.value.toString()).assertCliRejected()
                             assertEquals(setOf(scheduled, both), g.listAllSchedules().map { it.rootAgentId }.toSet())
                             reported(BusinessErrorCode.INVALID_REQUEST) { g.listUnifiedSessionsInGroup(query.copy(limit = -1)) }
                             val restricted = restricted(asking, A)
@@ -451,12 +451,12 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(beforeCreate + 1, sessionCatalogIds(includeArchived = true).size)
                             assertEquals(1, observations.count { it.operation == "G45" && it.stage == BusinessStage.End && it.outcome == BusinessOutcome.Cancelled })
 
-                            val forkResult = cli("agent", "fork", "--agent", rootA.value.toString()).operationResult()
+                            val forkResult = productionCli("agent", "fork", "--agent", rootA.value.toString()).operationResult()
                             val forked = AgentId(forkResult.getValue("root_agent_id").jsonPrimitive.int)
                             val forkedHistory = g.forkAgentHistory(rootA, 1, before.revertClock.value)
                             assertTrue(g.isRootAgent(forked))
                             assertTrue(g.isRootAgent(forkedHistory))
-                            val missingFork = cli("agent", "fork", "--agent", missing.value.toString())
+                            val missingFork = productionCli("agent", "fork", "--agent", missing.value.toString())
                             val missingForkBody = missingFork.assertCliRejected()
                             val missingForkError = assertNotNull(CliJson.decodeFromString(CliOperationEnvelope.serializer(), missingForkBody).error)
                             assertEquals("target_not_found", missingForkError.code)
@@ -642,28 +642,28 @@ val globalBusinessLiveTest by testSuite(
                                 assertEquals(foreign.scheduleId, cliSchedules(other, token).single().scheduleId)
                                 for (id in listOf(foreign.scheduleId, created.scheduleId)) {
                                     assertEquals(CliScheduleDeleteOutput(id, deleted = true),
-                                        cli("schedule", "delete", id.toString(), token = token).decode(CliScheduleDeleteOutput.serializer()))
+                                        productionCli("schedule", "delete", id.toString(), token = token).decode(CliScheduleDeleteOutput.serializer()))
                                 }
                                 assertTrue(cliSchedules(other).isEmpty())
-                                cli("schedule", "delete", created.scheduleId.toString(), token = token)
+                                productionCli("schedule", "delete", created.scheduleId.toString(), token = token)
                                     .assertBusinessError(BusinessErrorCode.SCHEDULE_NOT_FOUND)
-                                cli("schedule", "create", "--agent", owner.value.toString(), "--cron", "invalid", "-d", "invalid cron")
-                                    .assertCliRejected()
-                                cli("schedule", "create", "--agent", missing.value.toString(), "--delay-seconds", "600", "-d", "missing agent")
+                                productionCli("schedule", "create", "--agent", owner.value.toString(), "--cron", "invalid", "-d", "invalid cron")
+                                    .assertCliRejected(2)
+                                productionCli("schedule", "create", "--agent", missing.value.toString(), "--delay-seconds", "600", "-d", "missing agent")
                                     .assertCliRejected()
                                 assertTrue(g.listAllSchedules().isEmpty())
 
-                                assertContains(cli("tool", "list", token = token).requireSuccess(), "kodex fixture-http\t")
-                                val commands = cliCommands(token)
+                                assertContains(productionCli("tool", "list", token = token).requireSuccess(), "kodex fixture-http\t")
+                                val commands = TestCloudCliCommands(http, oldHttp, token)
                                 assertEquals(listOf("probe"), commands.mcpStatus("fixture-http").tools.map { it.toolName })
                                 suspend fun probeTool(): String =
-                                    cli("fixture-http", "probe", token = token).decode(CallToolResult.serializer())
+                                    productionCli("fixture-http", "probe", token = token).decode(CallToolResult.serializer())
                                         .content.single().jsonObject.getValue("text").jsonPrimitive.content
                                 assertEquals("fixture-ok", probeTool())
-                                assertContains(cli("fixture-http", "missing", token = token).assertCliRejected(2), "Unknown tool 'missing'")
-                                assertContains(cli("fixture-stdio", "probe", token = token).assertCliRejected(), "is disabled")
+                                assertContains(productionCli("fixture-http", "missing", token = token).assertCliRejected(2), "Unknown tool 'missing'")
+                                assertContains(productionCli("fixture-stdio", "probe", token = token).assertCliRejected(), "is disabled")
                                 coroutineScope {
-                                    val tool = async { cli("fixture-http", "probe", "--json", peer.slowArgument.toString(), token = token) }
+                                    val tool = async { productionCli("fixture-http", "probe", "--json", peer.slowArgument.toString(), token = token) }
                                     peer.entered.await()
                                     tool.cancelAndJoin()
                                     val cancelledCallId = withTimeout(8.seconds) { peer.cancelled.await() }
@@ -681,8 +681,8 @@ val globalBusinessLiveTest by testSuite(
                             }
                             reported(BusinessErrorCode.MCP_SERVER_DISABLED) { g.reconnectMcpServer("fixture-http") }
                             assertTrue(g.getSettings().mcpServers.containsKey("fixture-http"))
-                            assertTrue(cliCommands().mcpStatus("fixture-http").tools.isEmpty())
-                            assertContains(cli("fixture-http", "probe").assertCliRejected(), "is disabled")
+                            assertTrue(TestCloudCliCommands(http, oldHttp, operator).mcpStatus("fixture-http").tools.isEmpty())
+                            assertContains(productionCli("fixture-http", "probe").assertCliRejected(), "is disabled")
                         }
                     }
                 }
@@ -909,16 +909,19 @@ private suspend fun GlobalLiveFixture.createDelaySchedule(
     seconds: Int,
     description: String,
     token: String = operator,
-): ScheduleRecord = cli("schedule", "create", "--agent", agent.value.toString(), "--delay-seconds", seconds.toString(),
+): ScheduleRecord = productionCli("schedule", "create", "--agent", agent.value.toString(), "--delay-seconds", seconds.toString(),
     "-d", description, token = token).decode(ScheduleRecord.serializer())
 
 private suspend fun GlobalLiveFixture.cliSchedules(agent: AgentId, token: String = operator): List<ScheduleRecord> =
-    cli("schedule", "list", "--agent", agent.value.toString(), token = token).decode(ListSerializer(ScheduleRecord.serializer()))
+    productionCli("schedule", "list", "--agent", agent.value.toString(), token = token).decode(ListSerializer(ScheduleRecord.serializer()))
 
 private suspend fun GlobalLiveFixture.sessionCatalogIds(includeArchived: Boolean = false): List<AgentId> {
     val args = if (includeArchived) arrayOf("session", "list", "--include-archived") else arrayOf("session", "list")
-    return CliJson.decodeFromJsonElement(CliSessionCatalogOutput.serializer(), cli(*args).operationResult()).sessions.map { it.rootAgentId }
+    return CliJson.decodeFromJsonElement(CliSessionCatalogOutput.serializer(), productionCli(*args).operationResult()).sessions.map { it.rootAgentId }
 }
+
+private suspend fun GlobalLiveFixture.productionCli(vararg args: String, token: String = operator): TestCloudCliReply =
+    TestCloudCliCommands(http, oldHttp, token).run(*args)
 
 private fun TestCloudCliReply.assertCliRejected(expectedExit: Int = 1): String = body.also {
     assertEquals(expectedExit, exitCode, it)

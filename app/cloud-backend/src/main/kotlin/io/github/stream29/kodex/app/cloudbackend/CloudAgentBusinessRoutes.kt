@@ -40,7 +40,6 @@ import kotlinx.coroutines.flow.first
 /** Wire the durable Agent services while retaining the independent history, workspace and ACP routes. */
 internal fun CloudBusinessRoutes.registerAgentDomains(
     services: BackendServices,
-    workspaceService: CloudAgentWorkspaceService,
 ) {
     val agent = services.agent
 
@@ -76,9 +75,8 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
     agentStream(A.getAcpConfigOptionsFlow) { p, _ -> agent.observeAcpConfigOptions(p.agentId) }
     agentUnary(A.setAcpConfigOption) { p, b -> agent.setAcpConfigOption(p.agentId, b.configId, b.value) }
 
-    agentUnary(A.getWorkspace) { p, _ -> workspaceService.getWorkspace(p.agentId) }
-    agentUnary(A.compareAndSetWorkspace) { p, b ->
-        workspaceService.compareAndSetWorkspace(p.agentId, b.expect, b.update)
+    agentUnary(A.getWorkspace) { p, _ ->
+        services.sessionRepository.getAgentCwd(p.agentId) ?: throw io.github.stream29.kodex.utils.rpcexception.AgentNotFound()
     }
 }
 

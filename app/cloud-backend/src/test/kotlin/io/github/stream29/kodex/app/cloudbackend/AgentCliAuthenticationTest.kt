@@ -85,12 +85,12 @@ val agentCliAuthenticationTest by testSuite(compartment = { TestCompartment.Real
         }
     }
 
-    test("Completion, cwd relocation, and deletion deny an otherwise live ACP credential") {
+    test("Completion preserves a live ACP credential while cwd relocation and deletion deny it") {
         val fixture = CliAuthFixture().apply { bridge = host }
         fixture.withAuth {
             assertEquals(HttpStatusCode.OK, client.post("/cli") { header(HttpHeaders.Authorization, fixture.bearer) }.status)
             fixture.agent = AgentCliHostAgent(completed = true, fixture.host.environmentId.value)
-            assertEquals(HttpStatusCode.Unauthorized, client.post("/cli") { header(HttpHeaders.Authorization, fixture.bearer) }.status)
+            assertEquals(HttpStatusCode.OK, client.post("/cli") { header(HttpHeaders.Authorization, fixture.bearer) }.status)
             fixture.agent = AgentCliHostAgent(completed = false, "other-environment")
             assertEquals(HttpStatusCode.Unauthorized, client.post("/cli") { header(HttpHeaders.Authorization, fixture.bearer) }.status)
             fixture.agent = null

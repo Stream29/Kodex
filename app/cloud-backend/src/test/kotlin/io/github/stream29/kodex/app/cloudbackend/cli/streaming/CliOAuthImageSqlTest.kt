@@ -99,7 +99,7 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         coroutineScope {
             val collector = launch {
                 result.frames.collect { frame ->
-                    frames += frame
+                    frames += checkNotNull(frame)
                     if (frame is CliStreamFrame.Stderr) {
                         stateFlow.value = OAuthAttemptState.Processing
                         stateFlow.value = OAuthAttemptState.Committed
@@ -225,7 +225,7 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         coroutineScope {
             launch {
                 streamResult.frames.collect { frame ->
-                    frames += frame
+                    frames += checkNotNull(frame)
                     if (frame is CliStreamFrame.Stderr) {
                         stateFlow.value = OAuthAttemptState.Committed
                     }
@@ -701,7 +701,7 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
 
         // 1. OAuth SSE frames encode & decode cleanly via CliWireProtocol
         val oauthFrames = assertIs<CliResult.Stream>(engine.execute(operatorCtx(listOf("provider", "login")))).frames.toList()
-        val encodedOAuth = oauthFrames.map(CliWireProtocol::encodeSseFrame)
+        val encodedOAuth = oauthFrames.map { CliWireProtocol.encodeSseFrame(checkNotNull(it)) }
         assertContains(encodedOAuth[0], "event: stderr\n")
         assertContains(encodedOAuth[0], "HTTP-7777")
         assertContains(encodedOAuth[1], "event: stdout\n")
@@ -717,7 +717,7 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         val imageFrames = assertIs<CliResult.Stream>(
             engine.execute(operatorCtx(listOf("image", "-p", "draw a cat"))),
         ).frames.toList()
-        val encodedImage = imageFrames.map(CliWireProtocol::encodeSseFrame)
+        val encodedImage = imageFrames.map { CliWireProtocol.encodeSseFrame(checkNotNull(it)) }
         assertContains(encodedImage[0], "event: file_output\n")
         assertContains(encodedImage[0], Base64.Default.encode(pngBytes))
         assertContains(encodedImage[1], "event: exit\n")

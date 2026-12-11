@@ -6,6 +6,7 @@ import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.CallerIdentity
 import io.github.stream29.kodex.app.cloudbackend.CloudBusinessAuthentication
 import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
+import io.github.stream29.kodex.app.cloudbackend.withClientDisconnectCancellation
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.CliRequest
 import io.github.stream29.kodex.backend.http.CliStreamFrame
@@ -25,9 +26,11 @@ import io.ktor.server.routing.Route
 import io.ktor.server.routing.post
 import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.nio.charset.CharacterCodingException
 
@@ -92,6 +95,7 @@ internal fun CliArguments.requiredAgentId(): AgentId {
 /** T20 installs this entry point; T17b adds handlers through [CliCommandRegistry.streaming]. */
 internal fun Route.installCloudCliRoute(authentication: CloudBusinessAuthentication, engine: CliEngine) {
     post(CliWireProtocol.Path) {
+        var stream: CliResult.Stream? = null
         val result = try {
             val identity = authentication.authenticateCli(call)
             if (!call.request.contentType().withoutParameters().match(ContentType.Application.Json)) {
@@ -127,12 +131,14 @@ internal fun Route.installCloudCliRoute(authentication: CloudBusinessAuthenticat
                         headers.getAll(CliWireProtocol.InvocationIdHeader)?.singleOrNull(),
                     )
                 }
-                when (val response = engine.execute(context)) {
+                when (val response = call.withClientDisconnectCancellation {
+                    engine.execute(context).also { stream = it as? CliResult.Stream }
+                }) {
                     is CliResult.Text -> response
                     is CliResult.Stream -> if (identity is CallerIdentity.AgentCli) {
                         // Authentication adds a coroutine context element; forward frames without
                         // emitting into a flow collected in the HTTP writer's context.
-                        CliResult.Stream(channelFlow {
+                        response.copy(frames = channelFlow {
                             context.withVerifiedCaller { response.frames.collect { frame -> send(frame) } }
                         }.buffer(Channel.RENDEZVOUS))
                     } else response
@@ -141,21 +147,39 @@ internal fun Route.installCloudCliRoute(authentication: CloudBusinessAuthenticat
         } catch (failure: BusinessRejected) {
             cliBusinessFailure(failure.code)
         } catch (failure: CancellationException) {
+            withContext(NonCancellable) { stream?.onDisconnect?.invoke(false) }
             throw failure
         } catch (_: Exception) {
             // Do not echo request bodies, authentication material or upstream exception strings.
             cliBusinessFailure(BusinessErrorCode.INTERNAL)
         }
-        call.response.header(HttpHeaders.CacheControl, "no-store")
         when (result) {
             is CliResult.Text -> {
+                call.response.header(HttpHeaders.CacheControl, "no-store")
                 call.response.header(CliWireProtocol.ExitCodeHeader, result.exitCode.toString())
                 call.respondText(result.body, ContentType.parse(CliWireProtocol.TextContentType), result.status)
             }
-            is CliResult.Stream -> call.respondTextWriter(ContentType.parse(CliWireProtocol.SseContentType)) {
-                result.frames.collect { frame: CliStreamFrame ->
-                    write(CliWireProtocol.encodeSseFrame(frame))
-                    flush()
+            is CliResult.Stream -> {
+                var reconnectFlushed = false
+                var exitFlushed = false
+                try {
+                    call.response.header(HttpHeaders.CacheControl, "no-store")
+                    call.withClientDisconnectCancellation {
+                        call.respondTextWriter(ContentType.parse(CliWireProtocol.SseContentType)) {
+                            result.frames.collect { frame ->
+                                write(if (frame == null) ": keepalive\n\n" else CliWireProtocol.encodeSseFrame(frame))
+                                flush()
+                                if (frame is CliStreamFrame.Reconnect) reconnectFlushed = true
+                                if (frame is CliStreamFrame.Exit) exitFlushed = true
+                            }
+                        }
+                    }
+                } finally {
+                    if (!exitFlushed) {
+                        withContext(NonCancellable) { result.onDisconnect?.invoke(reconnectFlushed) }
+                    } else {
+                        withContext(NonCancellable) { result.onSettled?.invoke() }
+                    }
                 }
             }
         }

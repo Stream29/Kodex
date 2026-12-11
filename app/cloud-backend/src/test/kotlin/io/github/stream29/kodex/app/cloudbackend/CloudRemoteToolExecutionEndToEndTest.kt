@@ -14,9 +14,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SetCwdWorkspace
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
@@ -82,7 +79,6 @@ import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventTrigger
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecTools
 import io.ktor.client.HttpClient
@@ -153,17 +149,22 @@ private object RemoteToolStubLoginClient : OpenAiLoginClient {
 
 private fun ResponsesApiRequest.degradedNotice(): String =
     input.filterIsInstance<ResponseItem.Message>()
-        .filter { it.role == MessageRole.Developer }
         .flatMap { it.content.filterIsInstance<ContentItem.InputText>() }
         .singleOrNull { "<degraded_context>" in it.text }
         ?.text.orEmpty()
 
-private fun scriptedToolCall(step: Int, callId: String, name: String, arguments: String) = flowOf(
+private fun scriptedToolCall(
+    step: Int,
+    callId: String,
+    name: String,
+    arguments: String,
+    responseId: String = "resp-$step",
+) = flowOf(
     ResponsesStreamEvent.OutputItemDone(
         0,
         ResponseItem.FunctionCall(id = ResponseItemId("fc-$step"), callId = callId, name = name, arguments = arguments),
     ),
-    ResponsesStreamEvent.Completed(Response(id = "resp-$step", endTurn = false)),
+    ResponsesStreamEvent.Completed(Response(id = responseId, endTurn = false)),
 )
 
 val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
@@ -242,6 +243,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                     val disconnectStartedFile = File(recoveryWorkspace, "inflight-started.pid")
                     val readyForOfflineTest = CompletableDeferred<Unit>()
                     val offlineTestReady = CompletableDeferred<Unit>()
+                    val readyForReconfigure = CompletableDeferred<Unit>()
 
                     val openAiClient: OpenAiClient = mockOpenAiClient {
                         listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
@@ -272,7 +274,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             "printf '%s|%s|%s' \"\$KODEX_BACKEND_URL\" \"\$KODEX_AGENT_ID\" \"\$KODEX_INVOCATION_ID\"",
                                         )
                                         put("name", "Check remote shell env")
-                                        put("yield_time_ms", 5_000L)
+                                        put("timeout", 5)
                                     }.toString()
                                     flowOf(
                                         ResponsesStreamEvent.OutputItemDone(
@@ -280,7 +282,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             ResponseItem.FunctionCall(
                                                 id = ResponseItemId("fc-1"),
                                                 callId = "call-env-check",
-                                                name = UnifiedExecTools.ExecCommandName,
+                                                name = UnifiedExecTools.SpawnTerminalName,
                                                 arguments = args,
                                             ),
                                         ),
@@ -292,8 +294,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     val interactiveArgs = buildJsonObject {
                                         put("cmd", "read line && printf 'STDIN_ECHO:%s\\n' \"\$line\"")
                                         put("name", "Interactive remote shell")
-                                        put("tty", false)
-                                        put("yield_time_ms", 250L)
+                                        put("timeout", 0)
                                     }.toString()
                                     flowOf(
                                         ResponsesStreamEvent.OutputItemDone(
@@ -301,7 +302,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             ResponseItem.FunctionCall(
                                                 id = ResponseItemId("fc-2"),
                                                 callId = "call-interactive-start",
-                                                name = UnifiedExecTools.ExecCommandName,
+                                                name = UnifiedExecTools.SpawnTerminalName,
                                                 arguments = interactiveArgs,
                                             ),
                                         ),
@@ -320,7 +321,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     val terminalId = EnvironmentTerminalRef(outputJson.getValue("terminal_id").jsonPrimitive.content)
                                     interactiveSessionReady.complete(terminalId)
 
-                                    val awaitArgs = """{"name":"Wait for interactive shell","events":[{"type":"terminal_exited","terminal_id":"${terminalId.value}"},{"type":"timeout","duration_ms":10000}]}"""
+                                    val awaitArgs = """{"message":"Wait for interactive shell","timeout":10}"""
                                     val patchInput = """
                                         *** Begin Patch
                                         *** Add File: created-remotely.txt
@@ -370,19 +371,13 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     val wake = Json.decodeFromString(
                                         AwaitEventOutput.serializer(), assertIs<FunctionCallOutputBody.Text>(wait.output.body).text,
                                     )
-                                    assertEquals(
-                                        listOf(AwaitEventTrigger.TerminalExited(
-                                            interactiveSessionReady.await(), AwaitEventTrigger.TerminalExited.Status.Exited, 0,
-                                        )),
-                                        wake.triggered,
-                                    )
                                     assertFalse(wake.timedOut)
                                     readyForOfflineTest.complete(Unit)
                                     offlineTestReady.await()
                                     val offlineExecArgs = buildJsonObject {
                                         put("cmd", "echo SHOULD_NOT_DISPATCH")
                                         put("name", "Offline exec")
-                                        put("yield_time_ms", 2_000L)
+                                        put("timeout", 2)
                                     }.toString()
                                     val offlinePatch = """
                                         *** Begin Patch
@@ -399,7 +394,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             ResponseItem.FunctionCall(
                                                 id = ResponseItemId("fc-4a"),
                                                 callId = "call-offline-exec",
-                                                name = UnifiedExecTools.ExecCommandName,
+                                                name = UnifiedExecTools.SpawnTerminalName,
                                                 arguments = offlineExecArgs,
                                             ),
                                         ),
@@ -426,45 +421,36 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             ),
                                         ),
                                     )
-                                    emit(ResponsesStreamEvent.Completed(Response(id = "resp-4", endTurn = false)))
+                                    // No provider-side continuation: the next request must rebuild the
+                                    // context prefix against the now-offline workspace.
+                                    emit(ResponsesStreamEvent.Completed(Response(id = "", endTurn = false)))
                                 }
 
-                                5 -> {
+                                5 -> flow {
                                     val notice = request.degradedNotice()
-                                    assertTrue("<online_environment_names>" in notice)
+                                    assertTrue("<online_environment_names>" in notice, "Offline request must include a fresh context prefix")
                                     assertTrue("<environment_name>Recovery Node</environment_name>" in notice)
                                     assertFalse("<bound_environment_id>" in notice)
                                     assertFalse(remoteEnvId.value in notice)
                                     assertFalse(recoveryEnvId.value in notice)
                                     assertFalse("Remote Linux Node" in notice)
                                     assertFalse(serializedInput.contains("REMOTE_AGENTS_SENTINEL_991"))
-                                    assertTrue("only if the user explicitly requests or approves that switch" in notice)
                                     assertTrue(request.input.filterIsInstance<ResponseItem.Message>().any { message ->
                                         message.role == MessageRole.User && ContentItem.InputText(authorizedRequest) in message.content
                                     })
-                                    val setCwd = request.tools.filterIsInstance<ResponsesApiTool>().single { it.name == "set_cwd" }
-                                    assertTrue("only with the user's consent" in setCwd.description)
-                                    scriptedToolCall(5, "call-recover", "set_cwd", buildJsonObject {
-                                        put("cwd", "Recovery Node:${recoveryWorkspace.absolutePath}")
-                                    }.toString())
+                                    readyForReconfigure.complete(Unit)
+                                    kotlinx.coroutines.awaitCancellation() // A61 preempts the in-flight model request.
                                 }
 
                                 6 -> {
                                     assertTrue(serializedInput.contains("RECOVERY_DAEMON_CONTEXT_317"))
                                     assertFalse(serializedInput.contains("REMOTE_AGENTS_SENTINEL_991"))
                                     assertTrue("Recovery Node:${recoveryWorkspace.canonicalPath}" in serializedInput)
-                                    assertTrue("Remote Linux Node:${remoteWorkspace.canonicalPath}" in serializedInput)
-                                    val projectedRecoverOutput = request.input
-                                        .filterIsInstance<ResponseItem.FunctionCallOutput>()
-                                        .single { it.callId == "call-recover" }
-                                        .toString()
-                                    assertFalse(recoveryEnvId.value in projectedRecoverOutput)
-                                    assertFalse(remoteEnvId.value in projectedRecoverOutput)
                                     assertTrue(request.degradedNotice().isEmpty())
-                                    scriptedToolCall(6, "call-recovery-exec", UnifiedExecTools.ExecCommandName, buildJsonObject {
+                                    scriptedToolCall(6, "call-recovery-exec", UnifiedExecTools.SpawnTerminalName, buildJsonObject {
                                         put("cmd", "pwd")
                                         put("name", "Confirm recovery directory")
-                                        put("yield_time_ms", 5_000L)
+                                        put("timeout", 5)
                                     }.toString())
                                 }
 
@@ -475,9 +461,9 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             "echo \$\$ > '${disconnectStartedFile.absolutePath}' && sleep 30",
                                         )
                                         put("name", "Mid-flight disconnect command")
-                                        put("yield_time_ms", 10_000L)
+                                        put("timeout", 10)
                                     }.toString()
-                                    scriptedToolCall(7, "call-midflight-drop", UnifiedExecTools.ExecCommandName, slowArgs)
+                                    scriptedToolCall(7, "call-midflight-drop", UnifiedExecTools.SpawnTerminalName, slowArgs, responseId = "")
                                 }
 
                                 8 -> {
@@ -756,6 +742,12 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             list.any { it.environmentId == remoteEnvId && it.status == EnvironmentStatus.Offline }
                                         }
                                         offlineTestReady.complete(Unit)
+                                        readyForReconfigure.await()
+                                        val accepted = TestCloudCliCommands(rpcHttpClient, baseHttps, frontendToken.plaintextToken).run(
+                                            "agent", "config", "set", "--agent", rootAgentId.value.toString(),
+                                            "--cwd", "Recovery Node:${recoveryWorkspace.absolutePath}",
+                                        )
+                                        assertEquals(202, accepted.status.value, accepted.body)
                                     }
 
                                     // After the interactive wake, one admitted Turn sees the offline notice,
@@ -776,6 +768,14 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             while (!disconnectStartedFile.isFile || disconnectStartedFile.readText().isBlank()) {
                                                 delay(25L)
                                             }
+                                            // A PID only proves the command started. Wait for the backend
+                                            // to register the terminal and park the tool call before disconnecting.
+                                            turns.observeHead(rootAgentId).first { head ->
+                                                val state = turns.getStateAt(AgentStatePosition(rootAgentId, head.revertClock, head.headIndex))
+                                                state is AgentStateSnapshot.AwaitPending &&
+                                                    state.events.any { it.callId == "call-midflight-drop" }
+                                            }
+                                            turns.observeTurnState(rootAgentId).first { it == TurnState.NotActive }
                                         }
                                         val droppedPid = disconnectStartedFile.readText().trim().toLong()
                                         recoveryDaemon.shutdown("simulate-midflight-drop")
@@ -836,12 +836,6 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
 
                                     val cmdCommits = commits.filterIsInstance<StableCommandExecution>()
                                         .associateBy { it.callId }
-                                    val recovered = commits.filterIsInstance<StableSetCwd>().single { it.callId == "call-recover" }
-                                    val recoveredSuccess = assertIs<StableSetCwdResult.Success>(recovered.result)
-                                    assertEquals(
-                                        SetCwdWorkspace(recoveryEnvId.value, recoveryWorkspace.canonicalPath),
-                                        recoveredSuccess.updated,
-                                    )
                                     val recoveryOutput = assertIs<StableCommandExecutionResult.Output>(
                                         cmdCommits.getValue("call-recovery-exec").result,
                                     ).value.output
@@ -849,10 +843,11 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     val envOut = assertIs<StableCommandExecutionResult.Output>(
                                         cmdCommits.getValue("call-env-check").result,
                                     ).value.output
-                                    assertEquals(
-                                        "$baseHttps|${rootAgentId.value}|${spawned.invocationId}",
-                                        envOut.trim(),
-                                    )
+                                    val shellEnv = envOut.trim().split('|')
+                                    assertEquals(3, shellEnv.size)
+                                    assertEquals(listOf(baseHttps, rootAgentId.value.toString()), shellEnv.take(2))
+                                    // The session spawn receipt has no live invocation; the worker supplies its own.
+                                    UUID.fromString(shellEnv[2])
 
                                     assertTrue(
                                         interactiveStdoutCaptured.await().contains("STDIN_ECHO:remote-ping"),
@@ -864,14 +859,10 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     assertTrue(offlineExecFailure.message.contains("FAILED_NOT_DISPATCHED"))
                                     assertTrue(offlineExecFailure.message.contains("no side effects occurred"))
 
-                                    val midflightFailure = assertIs<StableCommandExecutionResult.Failure>(
+                                    val midflight = assertIs<StableCommandExecutionResult.Output>(
                                         cmdCommits.getValue("call-midflight-drop").result,
-                                    )
-                                    assertTrue(
-                                        midflightFailure.message.contains("FAILED_DISCONNECTED_UNKNOWN_OUTCOME"),
-                                        "Unexpected midflight failure message: ${midflightFailure.message}",
-                                    )
-                                    assertTrue(midflightFailure.message.contains("side effects MAY have occurred"))
+                                    ).value
+                                    assertEquals(io.github.stream29.kodex.tool.unifiedexec.TerminalExecutionStatus.Disconnected, midflight.status)
 
                                     val patchCommits = commits.filterIsInstance<StablePatch>()
                                         .associateBy { it.callId }

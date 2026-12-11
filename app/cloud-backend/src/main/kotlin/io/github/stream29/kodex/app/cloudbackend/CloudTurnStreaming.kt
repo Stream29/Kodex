@@ -62,7 +62,7 @@ internal class CloudTurnStreaming(
             if (snapshot != null) {
                 val previous = if (head.headIndex == 0) emptyList() else storage.getAskUsersAt(head.headIndex - 1)
                 for (ask in snapshot.entries) {
-                    if (ask.answer == null && previous.none { it.askId == ask.askId }) {
+                    if (ask.isPending && previous.none { it.askId == ask.askId }) {
                         hooks.tryEmit(CloudNotificationHookEvent.AskUserCreated(agentId, head.revertClock, ask.askId))
                     }
                 }

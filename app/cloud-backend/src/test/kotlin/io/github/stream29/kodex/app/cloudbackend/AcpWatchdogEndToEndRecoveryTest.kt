@@ -16,7 +16,6 @@ import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
-import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
@@ -36,6 +35,7 @@ import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.core.TurnAgentSnapshot
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
+import io.github.stream29.kodex.agentturn.core.WatchdogAgentPhase
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
@@ -177,10 +177,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedUnifiedExecClient() },
                 acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(id, bridges) },
             )
-            val events = backgroundScope.InMemoryKodexSessionRepository(dependencies).eventRouter
             val runtime = state.buildMasterAgentRuntime(
                 dependencies = dependencies,
-                eventRouter = events,
                 turnStore = turnStore,
                 recoverInterruptedTurns = true,
                 acpBridgeRegistry = bridges,
@@ -189,11 +187,12 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
             suspend fun inspectInMemorySnapshot(id: AgentId): TurnAgentSnapshot? {
                 if (id != agentId) return null
                 val frontier = storage.currentMainTrackFrontier()
-                val isLegallyParked = when (storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)) {
-                    AgentState.Empty, AgentState.AssistantFinal, is AgentState.AwaitPending, AgentState.Compacted -> true
-                    AgentState.UserMessage, AgentState.AssistantCommentary, is AgentState.ToolPending, AgentState.ToolCompleted -> false
+                val phase = when (storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)) {
+                    AgentState.Empty, AgentState.AssistantFinal, is AgentState.AwaitPending, AgentState.Compacted -> WatchdogAgentPhase.Parked
+                    is AgentState.ToolPending -> WatchdogAgentPhase.ToolPending
+                    AgentState.UserMessage, AgentState.AssistantCommentary, AgentState.ToolCompleted -> WatchdogAgentPhase.NeedsResume
                 }
-                return TurnAgentSnapshot(frontier, isLegallyParked)
+                return TurnAgentSnapshot(frontier, phase)
             }
 
             suspend fun steer(command: String, text: String) {
@@ -217,7 +216,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 initialTurn.join()
 
                 // Timeline must remain non-terminal so Watchdog schedules recovery.
-                assertFalse(checkNotNull(inspectInMemorySnapshot(agentId)).isLegallyParked)
+                assertEquals(WatchdogAgentPhase.NeedsResume, checkNotNull(inspectInMemorySnapshot(agentId)).phase)
 
                 // 2. Watchdog sweep #1 while environment is STILL offline -> enqueues Resume, attempt fails recoverably and re-arms Watchdog.
                 advanceTimeBy(leaseTtlMs + 1)
@@ -227,7 +226,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 assertFailsWith<RecoverableTurnInterruptionException> {
                     runtime.drainControls()
                 }
-                assertFalse(checkNotNull(inspectInMemorySnapshot(agentId)).isLegallyParked)
+                assertEquals(WatchdogAgentPhase.NeedsResume, checkNotNull(inspectInMemorySnapshot(agentId)).phase)
 
                 // 3. Environment comes back online -> Watchdog sweep #2 enqueues Resume -> continuation prompt completes the turn.
                 envOnline.set(true)
@@ -238,7 +237,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 assertEquals(2, promptsSeen.size)
                 assertEquals("ext-e2e" to listOf("Deploy v0.12.1"), promptsSeen[0])
                 assertEquals("ext-e2e" to listOf(AcpRecoveryContinuationPrompt), promptsSeen[1])
-                assertTrue(checkNotNull(inspectInMemorySnapshot(agentId)).isLegallyParked)
+                assertEquals(WatchdogAgentPhase.Parked, checkNotNull(inspectInMemorySnapshot(agentId)).phase)
                 val finalAnswer = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.All)
                     .map { it.commit }
                     .filterIsInstance<StableAssistantMessage>()

@@ -74,7 +74,7 @@ internal class AgentCliHostLiveness(
     suspend fun isLiveHost(host: AgentCliHostKey): Boolean {
         if (!hasCurrentGeneration(host)) return false
         val agent = readAgent(host.agentId) ?: return false
-        if (agent.completed || agent.environmentId != host.environmentId.value) return false
+        if (agent.environmentId != host.environmentId.value) return false
         val hasExecutionHost = readTurnState(host.agentId) is TurnState.Active ||
             hasLiveBridge(host) || hasLiveTerminal(host)
         // A disconnect or replacement can occur while any of the source reads is suspended.

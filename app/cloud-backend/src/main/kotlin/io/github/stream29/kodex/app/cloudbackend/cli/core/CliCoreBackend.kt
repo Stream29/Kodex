@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -139,6 +140,8 @@ internal interface CliCoreBackend {
 
     // --- Agents (entity receipts + async 202 controls; no `agent revert`) ---
     suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot
+    suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange): TurnControlAccepted
+    suspend fun appendMessageCommit(agentId: AgentId, message: String): IndexedAgentCommit
     suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult
     suspend fun submitAgentMessage(
         agentId: AgentId,
@@ -194,6 +197,19 @@ internal interface CliCoreBackend {
 
     // --- Search ---
     suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands): SearchResponse
+}
+
+internal data class CliAgentConfigChange(
+    val cwd: String?,
+    val providerId: String?,
+    val model: OpenAiModelId?,
+    val reasoningEffort: ReasoningEffort?,
+    val serviceTier: ServiceTier?,
+    val acpClientId: String?,
+    val acpOverrides: Map<String, String?>,
+) {
+    val hasResponsesOptions get() = providerId != null || model != null || reasoningEffort != null || serviceTier != null
+    val hasAcpOptions get() = acpClientId != null || acpOverrides.isNotEmpty()
 }
 
 @Serializable

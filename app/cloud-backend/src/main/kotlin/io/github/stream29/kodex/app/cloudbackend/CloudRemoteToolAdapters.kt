@@ -29,6 +29,7 @@ import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.env.protocol.DisconnectReason
+import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
@@ -54,6 +55,10 @@ import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalStart
+import io.github.stream29.kodex.tool.unifiedexec.TerminalExecutionStatus
+import io.github.stream29.kodex.tool.unifiedexec.truncateUnifiedExecOutputToTokenBudget
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecCompletedSessionRetentionMillis
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecMaximumYieldTimeMillis
@@ -74,6 +79,7 @@ import io.github.stream29.kodex.utils.images.codec.HostPromptImageTransformer
 import io.github.stream29.kodex.utils.images.toPromptImage
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -106,6 +112,7 @@ import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.io.encoding.Base64
 import kotlin.random.Random
 import kotlin.time.Clock
+import kotlin.time.Instant
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 
@@ -304,12 +311,17 @@ public class CloudEnvironmentRuntimeBridge(
         val execClient = RemoteUnifiedExecClient(
             targetProvider = targetProvider,
             terminalStoreProvider = ::currentTerminalStore,
+            clock = clock,
         )
         val tools = listOf(
             RemoteApplyPatchTool(targetProvider),
             createRemoteReadMediaTool(targetProvider),
-            createSetCwdTool(state, clock, execClient),
-            UnifiedExecTools.createTool(execClient),
+            object : Tool {
+                override val spec = UnifiedExecTools.spawnTerminalSpec
+                override suspend fun handle(pending: PendingToolCall): AgentCommit.CompletedTool =
+                    error("spawn_terminal is handled in two phases by the runtime.")
+                override fun close() = execClient.close()
+            },
         )
         return tools to execClient
     }
@@ -476,16 +488,30 @@ internal data class RemoteWorkspaceTarget(
 )
 
 /** Retires only this Agent's tools on the previous environment's current connection. */
-internal fun EnvironmentConnectionHub.retireAgentEnvironment(agentId: AgentId, environmentId: EnvironmentId) {
+internal suspend fun EnvironmentConnectionHub.retireAgentEnvironment(agentId: AgentId, environmentId: EnvironmentId) {
     val terminals = synchronized(stateLock) {
         liveSessions[environmentId]?.terminals?.values?.filterIsInstance<RemoteUnifiedExecProcessSession>().orEmpty()
     }
     terminals.filter { it.agentId == agentId }.forEach { it.retireIfBoundTo(environmentId) }
+    val store = terminalStore ?: return
+    val legacyRefs = terminals.mapTo(mutableSetOf()) { it.terminalId }
+    val operations = CloudTerminalOperations(this, store)
+    for (terminal in store.list(environmentId, agentId)) {
+        if (terminal.status != EnvironmentTerminalStatus.Running || terminal.ref in legacyRefs) continue
+        try {
+            withTimeoutOrNull(CloseShellSessionTimeoutMillis) { operations.kill(null, terminal.ref) }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            remoteToolLogger.warn(failure) { "Could not close retired terminal ${terminal.ref.value}." }
+        }
+    }
 }
 
 internal class RemoteUnifiedExecClient(
     private val targetProvider: suspend () -> RemoteWorkspaceTarget,
     private val terminalStoreProvider: () -> EnvironmentTerminalStore? = { null },
+    private val clock: Clock = Clock.System,
 ) : UnifiedExecClient {
     private val inFlightStarts: AtomicInt = AtomicInt(0)
     private val mutableSessions: MutableStateFlow<Map<EnvironmentTerminalRef, RemoteUnifiedExecProcessSession>> =
@@ -496,6 +522,93 @@ internal class RemoteUnifiedExecClient(
 
     override val hasActiveResidencyClaim: Boolean
         get() = inFlightStarts.load() > 0 || mutableSessions.value.values.any { it.isAlive }
+
+    override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart {
+        val store = terminalStoreProvider() ?: throw UnifiedExecToolException("Terminal storage is unavailable.")
+        val (environmentId, baseWorkdir, targetGateway) = targetProvider()
+        val gateway = targetGateway ?: throw UnifiedExecToolException(offlineGatewayFailureMessage(environmentId))
+        val cwd = resolveRemoteSubpath(baseWorkdir, arguments.workdir)
+        val startedAt = clock.now()
+        val shell = arguments.shell?.path?.toString()
+        val (result, owner) = gateway.execCommandWithSession(
+            EnvironmentOperation.ExecCommand(
+                command = arguments.cmd, workingDirectory = cwd, shell = shell, login = true, tty = true,
+                yieldTimeMillis = 0L,
+                maxOutputTokens = arguments.maxOutputTokens.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(),
+            ),
+        )
+        val output = when (result) {
+            is RemoteExecutionResult.Failure -> throw UnifiedExecToolException(result.agentFacingMessage)
+            is RemoteExecutionResult.Success -> result.value
+        }
+        val summary = store.register(
+            EnvironmentTerminalRegistration(
+                environmentId = environmentId,
+                environmentName = gateway.hub.resolveEnvironmentName(environmentId),
+                generation = owner?.generation ?: if (!output.running) ConnectionGeneration(1L)
+                    else throw UnifiedExecToolException("The running terminal has no owning connection."),
+                agentId = gateway.agentId,
+                sessionId = if (!output.running) 0 else output.sessionId
+                    ?: throw UnifiedExecToolException("The daemon did not return a terminal session ID."),
+                registrationNonce = if (!output.running) "" else output.registrationNonce?.takeIf(String::isNotEmpty)
+                    ?: throw UnifiedExecToolException("The daemon did not return a terminal registration nonce."),
+                name = arguments.name, command = arguments.cmd, cwd = cwd, shell = shell,
+                initialBytes = output.initialTerminalSourceBytes(), initialTotalByteCount = output.totalBytes,
+                notifyOnExit = output.running && arguments.notifyOnExit,
+                alreadyExited = !output.running,
+                exitCode = output.exitCode,
+            ),
+        )
+        val immediate = when {
+            output.running && summary.status != EnvironmentTerminalStatus.Running ->
+                snapshotTerminal(summary.ref, arguments.maxOutputTokens, startedAt, timedOut = false)
+                    ?: throw UnifiedExecToolException("The initial terminal snapshot is no longer available.")
+            !output.running || arguments.timeout == 0L -> UnifiedExecOutput(
+                chunkId = nextRemoteChunkId(),
+                wallTimeSeconds = (clock.now() - startedAt).inWholeMilliseconds.coerceAtLeast(0L) / 1_000.0,
+                originalTokenCount = output.originalTokenCount ?: (output.output.encodeToByteArray().size + 3L) / 4L,
+                output = output.output,
+                terminalId = summary.ref,
+                status = if (output.running) TerminalExecutionStatus.Running else TerminalExecutionStatus.Exited,
+                exitCode = if (output.running) null else output.exitCode,
+            )
+            else -> null
+        }
+        return SpawnTerminalStart(summary.ref, immediate)
+    }
+
+    override suspend fun snapshotTerminal(
+        terminalId: EnvironmentTerminalRef,
+        maxOutputTokens: Long,
+        startedAt: Instant,
+        timedOut: Boolean,
+    ): UnifiedExecOutput? {
+        val store = terminalStoreProvider() ?: return null
+        // Read again after output if it became terminal between reads, so a final status never
+        // describes a snapshot taken before the final bytes arrived.
+        var summary = store.get(terminalId) ?: return null
+        var slice = (store.readOutput(terminalId, 0uL, UInt.MAX_VALUE) as? ReadTerminalResult.Chunk)?.slice ?: return null
+        if (summary.status == EnvironmentTerminalStatus.Running) {
+            summary = store.get(terminalId) ?: return null
+            if (summary.status != EnvironmentTerminalStatus.Running) {
+                slice = (store.readOutput(terminalId, 0uL, UInt.MAX_VALUE) as? ReadTerminalResult.Chunk)?.slice ?: return null
+            }
+        }
+        val formatted = slice.renderedBytes().decodeToString().truncateUnifiedExecOutputToTokenBudget(maxOutputTokens)
+        val status = when (summary.status) {
+            EnvironmentTerminalStatus.Running -> TerminalExecutionStatus.Running
+            EnvironmentTerminalStatus.Exited -> TerminalExecutionStatus.Exited
+            EnvironmentTerminalStatus.Disconnected -> TerminalExecutionStatus.Disconnected
+        }
+        return UnifiedExecOutput(
+            chunkId = nextRemoteChunkId(),
+            wallTimeSeconds = (clock.now() - startedAt).inWholeMilliseconds.coerceAtLeast(0L) / 1_000.0,
+            exitCode = summary.exitCode,
+            originalTokenCount = maxOf(formatted.originalTokenCount, ((slice.totalByteCount + 3uL) / 4uL).toLong()),
+            output = formatted.text, terminalId = terminalId, status = status,
+            timedOut = timedOut && status == TerminalExecutionStatus.Running,
+        )
+    }
 
     override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput {
         if (arguments.command.isBlank()) throw UnifiedExecToolException("`cmd` must not be blank.")

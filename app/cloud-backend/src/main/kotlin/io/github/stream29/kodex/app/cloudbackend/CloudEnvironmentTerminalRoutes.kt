@@ -20,6 +20,7 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecDefaultMaxOutputTokens
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecMaximumYieldTimeMillis
 import kotlinx.coroutines.CancellationException
@@ -28,7 +29,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonElement
+import kotlinx.coroutines.channels.Channel
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 
@@ -102,13 +103,12 @@ internal class CloudTerminalOperations(
                 initialBytes = initialBytes,
                 initialTotalByteCount = totalBytes,
                 ttlSeconds = if (isRunning) body.ttlSeconds else null,
+                notifyOnExit = isRunning && body.notifyOnExit,
+                alreadyExited = !isRunning,
+                exitCode = out.exitCode,
             ),
         )
-        val finalSummary = if (isRunning) summary else (
-            out.exitCode?.let { terminalStore.markExitedByRef(summary.ref, it) }
-                ?: terminalStore.markDisconnectedByRef(summary.ref)
-            ) ?: rejectBusiness(SHELL_NOT_REGISTERED)
-        return out.toTerminalResult(finalSummary)
+        return out.toTerminalResult(summary)
     }
 
     suspend fun list(environmentName: String?, agentId: AgentId? = null) =
@@ -273,12 +273,31 @@ internal fun startEnvironmentTerminalLeaseReaper(
     hub: EnvironmentConnectionHub,
     terminalStore: EnvironmentTerminalStore,
     clock: Clock = Clock.System,
-    emitTerminalEvent: (suspend (String, JsonElement) -> Unit)? = null,
+    submission: AgentControlSubmission? = null,
 ) = scope.launch(CoroutineName("cloud-env-terminal-lease-reaper")) {
+    val drainRequests = Channel<Unit>(Channel.CONFLATED)
+    if (submission != null) {
+        terminalStore.triggerTerminalEventDrain = { drainRequests.trySend(Unit) }
+        launch(CoroutineName("cloud-env-terminal-outbox-fast-path")) {
+            try {
+                for (ignored in drainRequests) {
+                    try {
+                        terminalStore.deliverPendingTerminalEvents(submission)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        terminalRoutesLogger.warn(failure) { "Terminal outbox fast drain failed" }
+                    }
+                }
+            } finally {
+                terminalStore.triggerTerminalEventDrain = {}
+            }
+        }
+    }
     while (isActive) {
         delay(1.seconds)
         try {
-            if (emitTerminalEvent != null) terminalStore.deliverPendingTerminalEvents(emitTerminalEvent)
+            if (submission != null) terminalStore.deliverPendingTerminalEvents(submission)
             for (summary in terminalStore.dueExpiredLeases(clock.now())) {
                 val binding = terminalStore.runningBinding(summary.ref)
                 val live = binding?.let { hub.liveOwner(it) }

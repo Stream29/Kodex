@@ -223,10 +223,7 @@ private suspend fun runTurnShutdownScenario(
 
                     val waiting = submit(ModelPrompt)
                     model.waitingRequest.await()
-                    awaitCondition {
-                        val storage = PostgresAgentStorage.open(database, waiting)
-                        storage.getCommitsIn(0..storage.latestIndex(), setOf(AgentCommitType.AssistantMessageCommentary)).isNotEmpty()
-                    }
+                    assertIs<TurnState.Active>(turns.getTurnState(waiting))
                     val inFlight = submit(ToolPrompt)
                     try {
                         withTimeout(8.seconds) { executing.await() }
@@ -244,7 +241,9 @@ private suspend fun runTurnShutdownScenario(
                     val leases = listOf(waiting, inFlight).associateWith { assertIs<TurnState.Active>(turns.getTurnState(it)) }
                     old.signal(signal)
                     for ((id, lease) in leases) {
-                        assertEquals(lease, turns.getTurnState(id), "SIG$signal must leave the old lease for the watchdog")
+                        val after = assertIs<TurnState.Active>(turns.getTurnState(id), "SIG$signal must leave the old lease for the watchdog")
+                        assertEquals(lease.leaseId, after.leaseId, "SIG$signal must leave the old lease for the watchdog")
+                        assertEquals(lease.turnClock, after.turnClock, "SIG$signal must leave the old lease for the watchdog")
                     }
                     assertIs<AgentState.ToolPending>(database.stateAtHead(inFlight), old.log())
                     listOf(waiting, inFlight, completed, stopped)
@@ -346,8 +345,8 @@ private class ShutdownModelEndpoint {
                     val item = if (tool) {
                         ResponseItem.FunctionCall(
                             id = ResponseItemId("item-$prompt"),
-                            name = UnifiedExecTools.ExecCommandName,
-                            arguments = """{"cmd":"echo never-executed-on-a-real-shell","name":"Unknown result","yield_time_ms":5000}""",
+                            name = UnifiedExecTools.SpawnTerminalName,
+                            arguments = """{"cmd":"echo never-executed-on-a-real-shell","name":"Unknown result","timeout":5}""",
                             callId = ToolCallId,
                         )
                     } else {
