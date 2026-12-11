@@ -16,7 +16,6 @@ dependencies {
     implementation(project(":agent-turn-in-memory"))
     implementation(project(":openai-model-catalog"))
     implementation(project(":openai-models"))
-    implementation(project(":utils-coroutines"))
-    testImplementation(project(":openai-json-codec"))
-    testImplementation(libs.kotlinx.coroutines.test)
+    implementation(libs.kotlinx.serialization.json)
+    testImplementation(project(":utils-coroutines"))
 }

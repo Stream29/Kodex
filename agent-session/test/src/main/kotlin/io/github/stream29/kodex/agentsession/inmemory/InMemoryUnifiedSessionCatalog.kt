@@ -20,12 +20,12 @@ public class InMemoryUnifiedSessionCatalog(
 ) {
     public fun changes(groups: Flow<Long>, environments: Flow<List<EnvironmentDescriptor>>): Flow<Long> = flow {
         var nonce = 0L
-        combine(groups, schedules.changesNonce, environments, sessions.turnStore.subscribeActiveTurnAgents()) { _, _, _, _ -> }
+        combine(groups, schedules.changesNonce, environments, sessions.runningRoots()) { _, _, _, _ -> }
             .collect { emit(++nonce) }
     }
 
     private suspend fun entries(): List<UnifiedSessionEntry> = sessions.unifiedEntries(
-        schedules,
+        schedules.listAll().mapTo(hashSetOf()) { it.agentId },
         environments().filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }.toSet(),
     )
 

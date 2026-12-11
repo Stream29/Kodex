@@ -1,238 +1,146 @@
 package io.github.stream29.kodex.agentsession.inmemory
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentruntime.contract.ConcurrentAgentRuntimeResumeException
-import io.github.stream29.kodex.agentruntime.impl.buildMasterAgentRuntime
+import io.github.stream29.kodex.agentruntime.contract.EventSelectionRequest
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
-import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
-import io.github.stream29.kodex.agentstate.contract.KodexAgentState
-import io.github.stream29.kodex.agentstate.contract.KodexAgentStateValue
-import io.github.stream29.kodex.agentstate.contract.RequestFinish
-import io.github.stream29.kodex.agentstate.contract.forcedCompact
-import io.github.stream29.kodex.agentstate.contract.submitControl
-import io.github.stream29.kodex.agentstate.impl.KodexAgentStateInvalidTransitionException
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
-import io.github.stream29.kodex.agentsession.test.TestDaemonId
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.agentstorage.contract.ext.initialize
-import io.github.stream29.kodex.agentstorage.contract.ControlCommandStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
-import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
+import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
-import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
-import io.github.stream29.kodex.agentturn.contract.ControlRejection
-import io.github.stream29.kodex.agentturn.contract.ControlResult
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.openai.CompactionPhase
+import io.github.stream29.kodex.openai.CompactionReason
+import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.RemoteCompactionV2Response
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.TokenUsage
-import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import io.github.stream29.kodex.openai.client.contract.OpenAiClient
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
-import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import kotlinx.coroutines.CompletableDeferred
+import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import kotlinx.coroutines.CancellationException
-import kotlinx.io.IOException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
-import kotlinx.coroutines.cancelAndJoin as cancelJobAndJoin
 
 val agentRuntimeRunningTurnTest by testSuite {
-    testFixture {
-        testSuiteCoroutineScope.supervisorChildScope()
-    } closeWith {
-        cancelAndJoin()
-    } asContextForEach {
-        test("root resume preserves cancellation when durable pending completion fails") {
-            val arguments = AwaitEventArguments(listOf(AwaitEventInput.UserMessage), name = "Wait for user input")
-            val client = mockOpenAiClient {
-                createResponse {
-                    flowOf(
-                        ResponsesStreamEvent.OutputItemDone(
-                            0,
-                            ResponseItem.FunctionCall(
-                                name = "await_event", callId = "pending",
-                                arguments = Json.encodeToString(arguments),
-                            ),
-                        ),
-                        ResponsesStreamEvent.Completed(Response(id = "response", endTurn = false)),
-                    )
+    test("fresh runners rotate the request turn ID and reuse only durable Responses continuation") {
+        coroutineScope {
+            val previousIds = mutableListOf<String?>()
+            testKodexAgentDependencies(mockOpenAiClient {
+                createResponse { request ->
+                    previousIds += request.previousResponseId
+                    finalResponse("response-${previousIds.size}")
                 }
-            }
-            val root = openTurnTestSession(client)
-            root.runtime.appendUserMessage(listOf(ContentItem.InputText("Ask the host")))
-            val cancellation = CancellationException("Cancelled after pending publication")
-            val cleanup = IOException("Pending completion write failed")
-            var requestExecuted = false
-            val faultingState = object : KodexAgentState by root.runtime {
-                override suspend fun requestResponseApi(): RequestFinish {
-                    root.runtime.requestResponseApi()
-                    requestExecuted = true
-                    throw cancellation
-                }
+            }).use { dependencies ->
+                val repo = InMemoryKodexSessionRepository(dependencies)
+                val id = repo.createInitialized()
+                val storage = checkNotNull(repo.getAgentStorage(id))
+                val first = repo.newRuntime(id)
+                repo.enqueue(id, steer("first"))
+                first.drainControls()
+                val firstAt = storage.currentMainTrackFrontier()
+                val firstSettings = storage.getSettingsAt(firstAt.mainTrackIndex)
+                assertEquals(AgentState.AssistantFinal, storage.projectState())
+                assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
 
-                override suspend fun healOrphanedPendingRecords(
-                    message: String,
-                    includeAwaits: Boolean,
-                    onCommitted: (Int) -> Unit,
-                ): Int {
-                    if (requestExecuted) throw cleanup
-                    return root.runtime.healOrphanedPendingRecords(message, includeAwaits, onCommitted)
-                }
+                val second = repo.newRuntime(id)
+                assertNotEquals(first.invocationId, second.invocationId)
+                repo.enqueue(id, steer("second"))
+                second.drainControls()
+                val secondAt = storage.currentMainTrackFrontier()
+                assertEquals(firstAt.turnClock.value + 1, secondAt.turnClock.value)
+                assertNotEquals(firstSettings.turnId, storage.getSettingsAt(secondAt.mainTrackIndex).turnId)
+                assertEquals(listOf(null, "response-1"), previousIds)
+                val history = storage.getCommitsIn(0..secondAt.mainTrackIndex, AgentCommitType.IndexTypes).map { it.commit }
+                assertEquals(listOf(userMessage("first"), userMessage("second")), history.filterIsInstance<StableUserMessage>())
+                assertEquals(2, history.filterIsInstance<StableAssistantMessage>().size)
+                assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
             }
-            val runtime = faultingState.buildMasterAgentRuntime(
-                testKodexAgentDependencies(client),
-            )
-            val actual = assertFailsWith<CancellationException> { runtime.resume() }
-            // Crossing the request child can copy exceptions for JVM stack
-            // recovery; preserve cancellation and cleanup, not object identity.
-            assertEquals(cancellation.message, actual.message)
-            assertEquals(cleanup.message, assertIs<IOException>(actual.suppressedExceptions.single()).message)
-            assertNull(runtime.runningTurn.value)
-            val pending = root.runtime.state.value as KodexAgentStateValue.ToolPending
-            assertEquals(listOf("pending"), pending.events.map { it.callId })
         }
+    }
 
-        test("composed turns persist only real input and stop naturally without a control continuation") {
+    test("the provider completes an unsupported call and continues without a resident tool owner") {
+        coroutineScope {
             var requests = 0
-            val root = openTurnTestSession(mockOpenAiClient {
+            testKodexAgentDependencies(mockOpenAiClient {
                 createResponse {
-                    requests++
-                    flowOf(
-                        ResponsesStreamEvent.OutputItemDone(0, ResponseItem.Message(
-                            role = MessageRole.Assistant,
-                            content = listOf(ContentItem.OutputText("""{"action":"continue","prompt":"not a command"}""")),
+                    if (++requests == 1) flowOf(
+                        ResponsesStreamEvent.OutputItemDone(0, ResponseItem.FunctionCall(
+                            callId = "retired-call", name = "request_user_input", arguments = """{"questions":[]}""",
                         )),
-                        ResponsesStreamEvent.Completed(Response(id = "response_$requests", endTurn = true)),
-                    )
+                        ResponsesStreamEvent.Completed(Response(id = "tool", endTurn = false)),
+                    ) else finalResponse("final")
                 }
-            })
-            val runtime = root.runtime
-            runtime.appendUserMessage(listOf(ContentItem.InputText("first")))
-            val firstTurn = root.storage.getSettingsAt(runtime.latestIndex.value).turnId
-            runtime.resume()
-            assertEquals(1, requests)
-            assertEquals(KodexAgentStateValue.AssistantMessage, runtime.state.value)
-            assertNull(runtime.runningTurn.value)
-            runtime.appendUserMessage(listOf(ContentItem.InputText("second")))
-            val secondTurn = root.storage.getSettingsAt(runtime.latestIndex.value).turnId
-            assertTrue(firstTurn != secondTurn)
-            runtime.resume()
-            val history = root.storage.getCommitsIn(0..runtime.latestIndex.value, AgentCommitType.IndexTypes)
-                .map { it.commit }
-            assertEquals(2, requests)
-            assertEquals(
-                listOf("first", "second"),
-                history.filterIsInstance<StableUserMessage>().map {
-                    it.content.filterIsInstance<ContentItem.InputText>().single().text
-                },
-            )
-            assertEquals(2, history.filterIsInstance<StableAssistantMessage>().size)
-            assertEquals(emptyList(), history.filterIsInstance<StableDeveloperMessage>())
-            assertEquals(secondTurn, root.storage.getSettingsAt(runtime.latestIndex.value).turnId)
-            assertNull(runtime.runningTurn.value)
+            }).use { dependencies ->
+                val repo = InMemoryKodexSessionRepository(dependencies)
+                val id = repo.createInitialized()
+                repo.enqueue(id, steer("first"))
+                repo.drainControls(id)
+                val storage = checkNotNull(repo.getAgentStorage(id))
+                val events = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.WorkTypes)
+                val invalid = events.map { it.commit }.filterIsInstance<StableInvalidToolCall>().single()
+                assertEquals("retired-call", invalid.callId)
+                assertTrue("unsupported tool call" in invalid.message)
+                assertEquals(2, requests)
+                assertEquals(AgentState.AssistantFinal, storage.projectState())
+            }
         }
+    }
 
-        test("composed await_event interactions remain parked while unsupported calls auto-fail and continue") {
-            val awaitArgs = AwaitEventArguments(listOf(AwaitEventInput.AskUserAnswered), name = "Wait for an answer")
-            var requests = 0
-            val root = openTurnTestSession(mockOpenAiClient {
-                createResponse {
-                    when (++requests) {
-                        1 -> flowOf(
-                            ResponsesStreamEvent.OutputItemDone(
-                                0,
-                                ResponseItem.FunctionCall(
-                                    name = "request_user_input",
-                                    callId = "retired-call",
-                                    arguments = """{"questions":[]}""",
-                                ),
-                            ),
-                            ResponsesStreamEvent.Completed(Response(id = "response_1", endTurn = false)),
-                        )
-                        else -> flowOf(
-                            ResponsesStreamEvent.OutputItemDone(
-                                0,
-                                ResponseItem.FunctionCall(
-                                    name = "await_event",
-                                    callId = "await-1",
-                                    arguments = Json.encodeToString(awaitArgs),
-                                ),
-                            ),
-                            ResponsesStreamEvent.Completed(Response(id = "response_$requests", endTurn = false)),
-                        )
-                    }
-                }
-            })
-            val runtime = root.runtime
-            runtime.appendUserMessage(listOf(ContentItem.InputText("Wait after retired call")))
-            runtime.resume()
-            assertEquals(2, requests)
-            val workEvents = root.storage.getCommitsIn(0..runtime.latestIndex.value, AgentCommitType.WorkTypes)
-                .map { it.commit }
-            val failedRetired = workEvents.filterIsInstance<StableInvalidToolCall>().single { it.callId == "retired-call" }
-            assertTrue("unsupported tool call" in failedRetired.message)
-            val beforeIndex = runtime.latestIndex.value
-            val pending = runtime.state.value as KodexAgentStateValue.ToolPending
-            assertEquals(listOf("await-1"), pending.events.map { it.callId })
-            assertEquals(listOf(awaitArgs), pending.events.filterIsInstance<PendingAwait>().map { it.arguments })
-            runtime.resume()
-            assertEquals(2, requests)
-            assertEquals(beforeIndex, runtime.latestIndex.value)
-            assertEquals(pending, runtime.state.value)
-            assertNull(runtime.runningTurn.value)
-        }
-
-        test("four-field shared dependencies close every service in order and preserve suppressed failures") {
-            val base = testKodexAgentDependencies()
-            val order = mutableListOf<String>()
-            val catalogFailure = IllegalStateException("catalog close")
-            val clientFailure = IllegalStateException("client close")
+    test("dependency close attempts both services and suppresses the secondary failure") {
+        val order = mutableListOf<String>()
+        val catalogFailure = IllegalStateException("catalog close")
+        val clientFailure = IllegalStateException("client close")
+        testKodexAgentDependencies().use { base ->
             val dependencies = KodexAgentDependencies(
                 client = object : OpenAiClient by base.client {
                     override fun close() { order += "client"; throw clientFailure }
@@ -243,158 +151,182 @@ val agentRuntimeRunningTurnTest by testSuite {
                 contextSettings = base.contextSettings,
                 shellSettings = base.shellSettings,
             )
-            try {
-                val failure = assertFailsWith<IllegalStateException> { dependencies.close() }
-                assertSame(catalogFailure, failure)
-                assertEquals(listOf("catalog", "client"), order)
-                assertEquals(listOf(clientFailure), failure.suppressedExceptions)
-            } finally {
-                base.close()
-            }
+            val failure = assertFailsWith<IllegalStateException> { dependencies.close() }
+            assertSame(catalogFailure, failure)
+            assertEquals(listOf("catalog", "client"), order)
+            assertEquals(listOf(clientFailure), failure.suppressedExceptions)
         }
+    }
 
-        test("manual compaction publishes its caller and returns the original checkpoint") {
+    test("manual compaction holds one lease and writes a grouped checkpoint without consuming queued input") {
+        coroutineScope {
             val entered = CompletableDeferred<Unit>()
             val finish = CompletableDeferred<Unit>()
             val metadata = mutableListOf<String>()
-            val root = openTurnTestSession(
-                mockOpenAiClient {
+            testKodexAgentDependencies(mockOpenAiClient {
+                createRemoteCompactionV2Response { request ->
+                    metadata += checkNotNull(request.clientMetadata).turnMetadata
+                    entered.complete(Unit)
+                    finish.await()
+                    compactedResponse()
+                }
+            }).use { dependencies ->
+                val repo = InMemoryKodexSessionRepository(dependencies)
+                val id = repo.createInitialized()
+                val storage = checkNotNull(repo.storageOrNull(id))
+                val input = userMessage("Compact this.")
+                val originalIndex = storage.append(input)
+                val before = storage.getSettingsAt(originalIndex)
+                val queued = steer("keep-queued")
+                repo.enqueue(id, queued)
+                val turn = async { repo.newRuntime(id).manualCompact() }
+                try {
+                    entered.await()
+                    val active = assertIs<TurnState.Active>(repo.turnStore.getTurnState(id))
+                    assertEquals(TurnPhase.Compacting, active.phase)
+                    assertFailsWith<TurnAlreadyActiveException> { repo.newRuntime(id).manualCompact() }
+                    assertFailsWith<TurnAlreadyActiveException> { repo.drainControls(id) }
+                    assertEquals(active, repo.turnStore.getTurnState(id))
+                    finish.complete(Unit)
+                    val index = turn.await()
+                    assertEquals(index, storage.latestIndex())
+                    val group = storage.getCommitExact(index)
+                    assertEquals(group.indices.toList(), group.map { it.ordinal })
+                    val checkpoint = group.map { it.commit }.filterIsInstance<StableContextCompaction>().single()
+                    assertEquals("compacted", checkpoint.encryptedContent)
+                    assertEquals(listOf(input), checkpoint.retainedItems)
+                    val after = storage.getSettingsAt(index)
+                    assertEquals(before.turnId, after.turnId)
+                    assertEquals(before.windowNumber + 1, after.windowNumber)
+                    assertTrue(metadata.single().contains("\"trigger\":\"manual\""))
+                    assertTrue(metadata.single().contains("\"reason\":\"user_requested\""))
+                    assertTrue(metadata.single().contains("\"phase\":\"standalone_turn\""))
+                    assertEquals(listOf(queued), repo.turnStore.listControlsWithVersion(id).commands)
+                    assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
+                } finally {
+                    finish.complete(Unit)
+                    turn.cancelAndJoin()
+                }
+            }
+        }
+    }
+
+    test("failed compaction releases the lease without a checkpoint and can be retried") {
+        coroutineScope {
+            val failure = IllegalStateException("test compaction failure")
+            var calls = 0
+            testKodexAgentDependencies(mockOpenAiClient {
+                createRemoteCompactionV2Response {
+                    if (++calls == 1) throw failure
+                    compactedResponse()
+                }
+            }).use { dependencies ->
+                val repo = InMemoryKodexSessionRepository(dependencies)
+                val id = repo.createInitialized()
+                val storage = checkNotNull(repo.storageOrNull(id))
+                val before = storage.append(userMessage())
+                val actual = assertFailsWith<IllegalStateException> { repo.newRuntime(id).manualCompact() }
+                assertTrue(generateSequence<Throwable>(actual) { it.cause }.any { it === failure })
+                val failureGroup = storage.getCommitExact(storage.latestIndex())
+                assertTrue(failureGroup.all { it.commit.commitType == AgentCommitType.Error })
+                assertTrue(failureGroup.isNotEmpty())
+                assertEquals(AgentState.UserMessage, storage.projectState())
+                assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
+                assertTrue(repo.newRuntime(id).manualCompact() > before)
+                assertEquals(2, calls)
+            }
+        }
+    }
+
+    for (preTurn in listOf(true, false)) {
+        val phase = if (preTurn) "pre_turn" else "mid_turn"
+        test("automatic $phase compaction stays inside the owning turn") {
+            coroutineScope {
+                val activeAtCompaction = CompletableDeferred<Unit>()
+                val finish = CompletableDeferred<Unit>()
+                val metadata = mutableListOf<String>()
+                var requests = 0
+                testKodexAgentDependencies(mockOpenAiClient {
                     createRemoteCompactionV2Response { request ->
-                        metadata += requireNotNull(request.clientMetadata).turnMetadata
-                        entered.complete(Unit)
+                        metadata += checkNotNull(request.clientMetadata).turnMetadata
+                        activeAtCompaction.complete(Unit)
                         finish.await()
                         compactedResponse()
                     }
-                },
-            )
-            val runtime = root.runtime
-            runtime.appendUserMessage(listOf(ContentItem.InputText("Compact this.")))
-            val before = root.storage.getSettingsAt(runtime.latestIndex.value)
-            val queued = listOf(StableUserMessage(listOf(ContentItem.InputText("Keep queued."))))
-            runtime.steer(queued)
-
-            val turn = async(start = CoroutineStart.UNDISPATCHED) { runtime.forcedCompact() }
-            try {
-                entered.await()
-                assertSame(turn, runtime.runningTurn.value)
-                assertEquals(KodexAgentStateValue.Compacting, runtime.state.value)
-                finish.complete(Unit)
-                val index = turn.await()
-
-                assertEquals(index, runtime.latestIndex.value)
-                assertEquals(index, root.storage.latestIndex())
-                assertEquals(
-                    StableContextCompaction(
-                        encryptedContent = "compacted",
-                        retainedItems = listOf(StableUserMessage(listOf(ContentItem.InputText("Compact this.")))),
-                    ),
-                    root.storage.getCommitAtOrBefore(index, AgentCommitType.IndexTypes)?.commit,
-                )
-                assertEquals(0L, root.storage.getLlmRequestMetaAtOrNull(index)!!.totalTokens)
-                val after = root.storage.getSettingsAt(index)
-                assertEquals(before.turnId, after.turnId)
-                assertEquals(before.windowNumber + 1, after.windowNumber)
-                assertTrue(metadata.single().contains("\"trigger\":\"manual\""))
-                assertTrue(metadata.single().contains("\"reason\":\"user_requested\""))
-                assertTrue(metadata.single().contains("\"phase\":\"standalone_turn\""))
-                assertEquals(queued, runtime.getPendingSteer())
-                assertNull(runtime.runningTurn.value)
-            } finally {
-                finish.complete(Unit)
-                turn.cancelJobAndJoin()
-            }
-        }
-
-        test("manual compaction rejects both a second compaction and resume") {
-            val entered = CompletableDeferred<Unit>()
-            val root = openTurnTestSession(
-                mockOpenAiClient {
-                    createRemoteCompactionV2Response { _ ->
-                        entered.complete(Unit)
-                        awaitCancellation()
-                    }
-                },
-            )
-            val runtime = root.runtime
-            runtime.appendUserMessage(listOf(ContentItem.InputText("Compact this.")))
-            val turn = async(start = CoroutineStart.UNDISPATCHED) { runtime.forcedCompact() }
-            try {
-                entered.await()
-                assertSame(turn, runtime.runningTurn.value)
-                assertFailsWith<ConcurrentAgentRuntimeResumeException> { runtime.forcedCompact() }
-                assertFailsWith<ConcurrentAgentRuntimeResumeException> { runtime.resume() }
-                assertSame(turn, runtime.runningTurn.value)
-            } finally {
-                turn.cancelJobAndJoin()
-            }
-            assertNull(runtime.runningTurn.value)
-            assertEquals(KodexAgentStateValue.UserMessage, runtime.state.value)
-        }
-
-        test("resume rejects an explicit compaction without losing its own slot") {
-            val entered = CompletableDeferred<Unit>()
-            val root = openTurnTestSession(
-                mockOpenAiClient {
                     createResponse {
-                        flow {
-                            entered.complete(Unit)
-                            awaitCancellation()
-                        }
+                        if (++requests == 1 && !preTurn) flowOf(
+                            ResponsesStreamEvent.OutputItemDone(0, ResponseItem.Message(
+                                role = MessageRole.Assistant,
+                                phase = MessagePhase.Commentary,
+                                content = listOf(ContentItem.OutputText("working")),
+                            )),
+                            ResponsesStreamEvent.Completed(Response(
+                                id = "commentary", endTurn = false, usage = TokenUsage(80, 10, 90),
+                            )),
+                        ) else finalResponse("final")
                     }
-                },
-            )
-            val runtime = root.runtime
-            runtime.appendUserMessage(listOf(ContentItem.InputText("Start a turn.")))
-            val turn = async(start = CoroutineStart.UNDISPATCHED) { runtime.resume() }
-            try {
-                entered.await()
-                assertFailsWith<ConcurrentAgentRuntimeResumeException> { runtime.forcedCompact() }
-                assertSame(turn, runtime.runningTurn.value)
-            } finally {
-                turn.cancelJobAndJoin()
+                }).use { dependencies ->
+                    val repo = InMemoryKodexSessionRepository(dependencies)
+                    val id = repo.createInitialized(fixtureSettings().copy(autoCompactionTokenLimit = 20))
+                    val storage = checkNotNull(repo.storageOrNull(id))
+                    if (preTurn) {
+                        storage.append(LlmRequestMeta.Usage(totalTokens = 90))
+                    }
+                    repo.enqueue(id, steer("continue"))
+                    val turn = async { repo.drainControls(id) }
+                    try {
+                        activeAtCompaction.await()
+                        val active = assertIs<TurnState.Active>(repo.turnStore.getTurnState(id))
+                        assertEquals(storage.currentMainTrackFrontier().turnClock, active.turnClock)
+                        assertFailsWith<TurnAlreadyActiveException> { repo.drainControls(id) }
+                        finish.complete(Unit)
+                        turn.await()
+                        assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
+                        assertEquals(AgentState.AssistantFinal, storage.projectState())
+                        assertTrue(metadata.single().contains("\"trigger\":\"auto\""))
+                        assertTrue(metadata.single().contains("\"reason\":\"context_limit\""))
+                        assertTrue(metadata.single().contains("\"phase\":\"$phase\""))
+                        assertEquals(if (preTurn) 1 else 2, requests)
+                    } finally {
+                        finish.complete(Unit)
+                        turn.cancelAndJoin()
+                    }
+                }
             }
-            assertNull(runtime.runningTurn.value)
         }
+    }
 
-        test("failed compaction preserves the failure and permits a later operation") {
-            val failure = IllegalStateException("test compaction failure")
-            var calls = 0
-            val root = openTurnTestSession(
-                mockOpenAiClient {
-                    createRemoteCompactionV2Response { _ ->
-                        if (++calls == 1) throw failure
-                        compactedResponse()
-                    }
-                },
-            )
-            val runtime = root.runtime
-            val originalIndex = runtime.appendUserMessage(listOf(ContentItem.InputText("Compact this.")))
-            val actual = assertFailsWith<IllegalStateException> { runtime.forcedCompact() }
-            assertTrue(generateSequence<Throwable>(actual) { it.cause }.any { it === failure })
-            assertNull(runtime.runningTurn.value)
-            assertEquals(originalIndex, runtime.latestIndex.value)
-            assertEquals(KodexAgentStateValue.UserMessage, runtime.state.value)
-
-            assertTrue(runtime.forcedCompact() > originalIndex)
-            assertEquals(2, calls)
-            assertNull(runtime.runningTurn.value)
+    test("known control rejection is live only and still releases the lease") {
+        coroutineScope {
+            testKodexAgentDependencies().use { dependencies ->
+                val repo = InMemoryKodexSessionRepository(dependencies)
+                val id = repo.createInitialized()
+                val storage = checkNotNull(repo.getAgentStorage(id))
+                val before = storage.currentHead()
+                val receipt = async(start = CoroutineStart.UNDISPATCHED) { repo.turnStore.subscribeTurnErrors(id).first() }
+                val command = TurnControl.Compact("compact-empty", before.revertClock)
+                repo.enqueue(id, command)
+                repo.drainControls(id)
+                val error = receipt.await()
+                assertEquals(command.commandId, error.commandId)
+                assertEquals("PRECONDITION_FAILED", error.code)
+                assertEquals(before, storage.currentHead())
+                assertEquals(AgentState.Empty, storage.projectState())
+                assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
+                assertTrue(repo.turnStore.listControlsWithVersion(id).commands.isEmpty())
+                assertNull(withTimeoutOrNull(25) { repo.turnStore.subscribeTurnErrors(id).first() })
+            }
         }
+    }
 
-        test("state admission failure releases the runtime slot without calling the provider") {
-            val root = openTurnTestSession(mockOpenAiClient())
-            assertEquals(KodexAgentStateValue.Empty, root.runtime.state.value)
-            assertFailsWith<KodexAgentStateInvalidTransitionException> { root.runtime.forcedCompact() }
-            assertNull(root.runtime.runningTurn.value)
-            assertEquals(KodexAgentStateValue.Empty, root.runtime.state.value)
-        }
-
-        test("cancelling compaction keeps the slot through cleanup and preserves queued steer") {
+    test("Stop cancels the current lease but keeps it held until cleanup and preserves unclaimed input") {
+        coroutineScope {
             val entered = CompletableDeferred<Unit>()
             val cleaning = CompletableDeferred<Unit>()
             val finishCleanup = CompletableDeferred<Unit>()
-            val root = openTurnTestSession(
-                mockOpenAiClient {
-                    createRemoteCompactionV2Response { _ ->
+            testKodexAgentDependencies(mockOpenAiClient {
+                createResponse {
+                    flow {
                         try {
                             entered.complete(Unit)
                             awaitCancellation()
@@ -405,209 +337,140 @@ val agentRuntimeRunningTurnTest by testSuite {
                             }
                         }
                     }
-                },
-            )
-            val runtime = root.runtime
-            runtime.appendUserMessage(listOf(ContentItem.InputText("Compact this.")))
-            val queued = listOf(StableUserMessage(listOf(ContentItem.InputText("Still queued."))))
-            val originalIndex = runtime.steer(queued)
-            val turn = async(start = CoroutineStart.UNDISPATCHED) { runtime.forcedCompact() }
-            try {
-                entered.await()
-                runtime.runningTurn.value!!.cancel()
-                cleaning.await()
-                assertFalse(turn.isCompleted)
-                assertSame(turn, runtime.runningTurn.value)
-                assertEquals(KodexAgentStateValue.Compacting, runtime.state.value)
-                assertFailsWith<ConcurrentAgentRuntimeResumeException> { runtime.resume() }
-            } finally {
-                finishCleanup.complete(Unit)
-                turn.cancelJobAndJoin()
-            }
-            assertTrue(turn.isCancelled)
-            assertNull(runtime.runningTurn.value)
-            assertEquals(originalIndex, runtime.latestIndex.value)
-            assertEquals(KodexAgentStateValue.UserMessage, runtime.state.value)
-            assertEquals(queued, runtime.getPendingSteer())
-        }
-
-        for (preTurn in listOf(true, false)) {
-            val phase = if (preTurn) "pre_turn" else "mid_turn"
-            test("automatic $phase compaction remains inside the original resume slot") {
-                val entered = CompletableDeferred<Unit>()
-                val finish = CompletableDeferred<Unit>()
-                val metadata = mutableListOf<String>()
-                var responses = 0
-                val root = openTurnTestSession(
-                    mockOpenAiClient {
-                        createRemoteCompactionV2Response { request ->
-                            metadata += requireNotNull(request.clientMetadata).turnMetadata
-                            entered.complete(Unit)
-                            finish.await()
-                            compactedResponse()
-                        }
-                        createResponse {
-                            responses++
-                            flowOf(
-                                ResponsesStreamEvent.Completed(
-                                    Response(
-                                        id = "response_$responses",
-                                        endTurn = preTurn || responses > 1,
-                                        usage = TokenUsage(80, 10, 90),
-                                    ),
-                                ),
-                            )
-                        }
-                    },
-                    KodexAgentSettings(
-                        cwd = AgentCwd(TestDaemonId, "."),
-                        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
-                        autoCompactionTokenLimit = 20,
-                    ),
-                )
-                val runtime = root.runtime
-                runtime.appendUserMessage(listOf(ContentItem.InputText("Continue.")))
-                runtime.modify {
-                    it.commit(
-                        LlmRequestMeta.Response(
-                            totalTokens = if (preTurn) 90L else 1L,
-                            elapsedNanoseconds = 1_000_000L,
-                            outputTokens = 0,
-                        ),
-                    )
                 }
-                val turn = async(start = CoroutineStart.UNDISPATCHED) { runtime.resume() }
+            }).use { dependencies ->
+                val repo = InMemoryKodexSessionRepository(dependencies)
+                val id = repo.createInitialized()
+                val storage = checkNotNull(repo.getAgentStorage(id))
+                repo.enqueue(id, steer("claimed"))
+                val turn = async { repo.drainControls(id) }
                 try {
                     entered.await()
-                    assertSame(turn, runtime.runningTurn.value)
-                    assertEquals(KodexAgentStateValue.Compacting, runtime.state.value)
-                    finish.complete(Unit)
-                    turn.await()
-                    assertNull(runtime.runningTurn.value)
-                    assertTrue(metadata.single().contains("\"trigger\":\"auto\""))
-                    assertTrue(metadata.single().contains("\"reason\":\"context_limit\""))
-                    assertTrue(metadata.single().contains("\"phase\":\"$phase\""))
-                    assertEquals(if (preTurn) 1 else 2, responses)
+                    val active = assertIs<TurnState.Active>(repo.turnStore.getTurnState(id))
+                    assertIs<TurnPhase.RequestLlm>(active.phase)
+                    assertFailsWith<TurnAlreadyActiveException> { repo.newRuntime(id).manualCompact() }
+                    val queued = steer("unclaimed")
+                    repo.enqueue(id, queued)
+                    val before = repo.turnStore.listControlsWithVersion(id)
+                    assertEquals(StopResult.Requested, repo.stop(id, active.leaseId))
+                    cleaning.await()
+                    assertFalse(turn.isCompleted)
+                    assertEquals(active.copy(phase = TurnPhase.Cancelling), repo.turnStore.getTurnState(id))
+                    assertFailsWith<TurnAlreadyActiveException> { repo.drainControls(id) }
+                    finishCleanup.complete(Unit)
+                    assertFailsWith<CancellationException> { turn.await() }
+                    assertEquals(before, repo.turnStore.listControlsWithVersion(id))
+                    assertEquals(listOf(queued), before.commands)
+                    assertEquals(AgentState.UserMessage, storage.projectState())
+                    assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
                 } finally {
-                    finish.complete(Unit)
-                    turn.cancelJobAndJoin()
+                    finishCleanup.complete(Unit)
+                    turn.cancelAndJoin()
                 }
             }
         }
+    }
 
-        test("steer writes zero storage rows, answerAskUser enqueues to TurnStore, and revert prunes stale-epoch steers") {
-            val root = openTurnTestSession(mockOpenAiClient())
-            val runtime = root.runtime
-            val initialLatest = root.storage.latestIndex()
-            val queued = StableUserMessage(listOf(ContentItem.InputText("zero-pg-steer")))
-            val steerIndex = runtime.steer(listOf(queued))
-            assertEquals(initialLatest, steerIndex)
-            assertEquals(initialLatest, root.storage.latestIndex())
-            assertEquals(listOf(queued), runtime.getPendingSteer())
+    test("AskUser advances only the parallel track and a queued revert prunes the old generation") {
+        coroutineScope {
+            testKodexAgentDependencies().use { dependencies ->
+                val repo = InMemoryKodexSessionRepository(dependencies)
+                val id = repo.createInitialized()
+                val storage = checkNotNull(repo.getAgentStorage(id))
+                val head = storage.currentHead()
+                val frontier = storage.currentMainTrackFrontier()
+                // Revert must reach the head of the FIFO before the stale inputs.
+                repo.enqueue(id, TurnControl.Revert("revert", head.revertClock, untilExclusive = 1))
+                val queued = steer("stale", head.revertClock)
+                assertEquals(ControlAdmission.Accepted, repo.enqueue(id, queued))
+                assertEquals(head, storage.currentHead())
 
-            val questions = RequestUserInputArgs(
-                questions = listOf(RequestUserInputQuestion(id = "q1", header = "Confirm", question = "Proceed?")),
-            )
-            val created = runtime.createAskUser(questions)
-            val response = RequestUserInputResponse(answers = mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
-            val beforeAnswer = root.storage.latestIndex()
-            val answered = runtime.answerAskUser(created.askId, response)
-            assertEquals(beforeAnswer + 1, root.storage.latestIndex())
-            assertEquals(response, answered.answer?.response)
-            assertEquals(listOf(answered), root.storage.getAskUsersAt(root.storage.latestIndex()))
-            val expectedAskEvent = StableAskUserEvent(created.askId, questions, response)
-            assertEquals(listOf(queued, expectedAskEvent), runtime.getPendingSteer())
+                val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion(id = "q1", header = "Confirm", question = "Proceed?")))
+                val ask = repo.create(id, questions, AskUserDeliveryMode.SteerTurn)
+                val response = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
+                val answered = repo.answer(id, ask.askId, response)
+                assertEquals(response, answered.answer?.response)
+                assertEquals(head.headIndex + 2, storage.latestIndex())
+                assertEquals(frontier, storage.currentMainTrackFrontier())
+                assertEquals(listOf(answered), storage.getAskUsersAt(storage.latestIndex()))
+                val controls = repo.turnStore.listControlsWithVersion(id).commands
+                assertEquals(queued, controls[1])
+                assertEquals(listOf(StableAskUserEvent(ask.askId, questions, response)), assertIs<TurnControl.Steer>(controls[2]).events)
 
-            // Reverting prunes all steers queued in the old epoch from TurnStore.
-            runtime.modify { it.revert(1) }
-            assertEquals(emptyList(), runtime.getPendingSteer())
-        }
-
-        test("external TurnStore.signalCancel cooperatively cancels active turn and releases lease") {
-            val entered = CompletableDeferred<Unit>()
-            val root = openTurnTestSession(
-                mockOpenAiClient {
-                    createResponse {
-                        flow {
-                            entered.complete(Unit)
-                            awaitCancellation()
-                        }
-                    }
-                },
-            )
-            val runtime = root.runtime
-            val agentId = checkNotNull(runtime.agentId)
-            runtime.appendUserMessage(listOf(ContentItem.InputText("cancel me via TurnStore")))
-            val turn = async(start = CoroutineStart.UNDISPATCHED) { runtime.resume() }
-            try {
-                entered.await()
-                assertTrue(runtime.turnStore.getTurnState(agentId) != null)
-                assertTrue(runtime.turnStore.signalCancel(agentId))
-                assertFailsWith<CancellationException> { turn.await() }
-                assertNull(runtime.runningTurn.value)
-                assertNull(runtime.turnStore.getTurnState(agentId))
-            } finally {
-                turn.cancelJobAndJoin()
+                repo.drainControls(id)
+                assertTrue(repo.turnStore.listControlsWithVersion(id).commands.isEmpty())
+                assertEquals(head.headIndex, storage.latestIndex())
+                assertEquals(head.revertClock.value + 1, storage.currentHead().revertClock.value)
+                assertTrue(storage.getAskUsersAt(storage.latestIndex()).isEmpty())
             }
         }
+    }
 
-        test("draining steer rejects a crash-leftover non-await PendingToolCall without re-executing it") {
+    test("synchronous AskUser answers select the event without queueing a Steer") {
+        coroutineScope {
+            testKodexAgentDependencies().use { dependencies ->
+                val repo = InMemoryKodexSessionRepository(dependencies)
+                val id = repo.createInitialized()
+                val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion(id = "q1", header = "Test", question = "Proceed?")))
+                val ask = repo.create(id, questions, AskUserDeliveryMode.SynchronousCli)
+                val eventKey = "ask_user:${id.value}:${ask.askId.value}:answered"
+                val req = EventSelectionRequest("cli-wait", setOf(eventKey), timeoutAt = null, target = null)
+                repo.eventRouter.await(req)
+                val answer = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
+                assertEquals(answer, repo.answer(id, ask.askId, answer).answer?.response)
+                assertIs<io.github.stream29.kodex.agentruntime.contract.EventSelection.Won.Event>(repo.eventRouter.await(req))
+                assertTrue(repo.turnStore.listControlsWithVersion(id).commands.isEmpty())
+            }
+        }
+    }
+
+    test("a recovered ordinary tool is not replayed; Resume can pass a blocked Steer") {
+        coroutineScope {
             var requests = 0
-            val root = openTurnTestSession(
-                mockOpenAiClient {
-                    createResponse {
-                        requests++
-                        flowOf(ResponsesStreamEvent.Completed(Response(id = "r1", endTurn = true)))
-                    }
-                },
-            )
-            val runtime = root.runtime
-            runtime.appendUserMessage(listOf(ContentItem.InputText("before crash")))
-            runtime.modify { storage ->
-                storage.commit(
-                    UnstableSnapshot(
-                        listOf(
-                            PendingCommandExecution(
-                                callId = "crash_leftover_call",
-                                action = PendingCommandExecutionAction.ExecCommand(
-                                    ExecCommandArguments(command = "echo hi", name = "Crash leftover", yieldTimeMillis = 1000),
-                                ),
-                            ),
-                        ),
+            testKodexAgentDependencies(mockOpenAiClient {
+                createResponse { requests++; finalResponse("final") }
+            }).use { dependencies ->
+                val repo = InMemoryKodexSessionRepository(dependencies)
+                val id = repo.createInitialized()
+                val storage = checkNotNull(repo.storageOrNull(id))
+                val pending = PendingCommandExecution(
+                    callId = "crash-leftover",
+                    action = PendingCommandExecutionAction.ExecCommand(
+                        ExecCommandArguments(command = "unused fixture command", name = "Previous tool", yieldTimeMillis = 1_000),
                     ),
                 )
-            }
-            val queued = listOf(StableUserMessage(listOf(ContentItem.InputText("message after crash"))))
-            val command = TurnControl.Steer("steer-crash-leftover", root.storage.cacheNonce(), queued)
-            runtime.submitControl(command)
-            runtime.drainControls()
+                storage.append(userMessage("before-crash"), UnstableSnapshot(listOf(pending)))
+                val steer = steer("after-crash")
+                repo.enqueue(id, steer)
+                repo.enqueue(id, TurnControl.Resume("recover"))
+                repo.drainControls(id)
 
-            assertNull(runtime.runningTurn.value)
-            assertEquals(0, requests)
-            assertTrue(runtime.getPendingSteer().isEmpty())
-            val result = assertIs<ControlResult.Rejected>(assertIs<ControlCommandStorage>(root.storage).getControlResult(command.commandId))
-            assertEquals(ControlRejection.PreconditionFailed, result.reason)
-            val pending = runtime.state.value as KodexAgentStateValue.ToolPending
-            assertEquals(listOf("crash_leftover_call"), pending.events.map { it.callId })
+                assertEquals(1, requests)
+                assertTrue(repo.turnStore.listControlsWithVersion(id).commands.isEmpty())
+                assertEquals(AgentState.AssistantFinal, storage.projectState())
+                val history = storage.getCommitsIn(0..storage.latestIndex()).map { it.commit }
+                val recovered = history.filterIsInstance<StableCommandExecution>().single { it.callId == pending.callId }
+                assertIs<StableCommandExecutionResult.Failure>(recovered.result)
+                assertTrue(userMessage("after-crash") in history)
+                assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
+            }
         }
     }
 }
 
-private suspend fun CoroutineScope.openTurnTestSession(
-    client: OpenAiClient,
-    settings: KodexAgentSettings = KodexAgentSettings(
-        cwd = AgentCwd(TestDaemonId, "."),
-        runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
-    ),
-): KodexAgentSession {
-    val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies(client))
-    return repository.open(repository.create(settings.cwd, settings.runner.providerConfig)).also { session ->
-        session.runtime.modify { it.initialize(settings) }
-    }
-}
+private fun steer(id: String, epoch: RevertClock? = null) = TurnControl.Steer(id, epoch, listOf(userMessage(id)))
 
-private fun compactedResponse(): RemoteCompactionV2Response =
-    RemoteCompactionV2Response(
-        compactionOutput = ResponseItem.Compaction(encryptedContent = "compacted"),
-        completedResponse = null,
-    )
+private suspend fun io.github.stream29.kodex.agentruntime.contract.AgentRuntime.manualCompact() =
+    compact(CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
+
+private fun compactedResponse() = RemoteCompactionV2Response(
+    compactionOutput = ResponseItem.Compaction(encryptedContent = "compacted"),
+    completedResponse = null,
+)
+
+private fun finalResponse(id: String) = flowOf(
+    ResponsesStreamEvent.OutputItemDone(0, ResponseItem.Message(
+        role = MessageRole.Assistant, content = listOf(ContentItem.OutputText("done")),
+    )),
+    ResponsesStreamEvent.Completed(Response(id = id, endTurn = true)),
+)

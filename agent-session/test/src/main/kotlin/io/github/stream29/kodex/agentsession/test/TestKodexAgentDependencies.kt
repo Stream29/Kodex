@@ -3,7 +3,6 @@ package io.github.stream29.kodex.agentsession.test
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.test.TestAgentContextSettings
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.ModelCatalogSource
@@ -14,6 +13,7 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
@@ -25,7 +25,7 @@ import kotlin.time.Clock
 public fun testKodexAgentDependencies(
     client: OpenAiClient = mockOpenAiClient(),
     clock: Clock = Clock.System,
-    turnStore: TurnStore = InMemoryTurnStore(),
+    turnStore: TurnStore? = null,
     execClient: UnifiedExecClient? = null,
 ): KodexAgentDependencies {
     val model = ModelInfo(
@@ -68,7 +68,7 @@ public fun KodexAgentDependencies.withTestToolSet(): KodexAgentDependencies {
 }
 
 private object TestExecClient : UnifiedExecClient {
-    override val activeSessions: StateFlow<Map<Int, UnifiedExecProcessSession>> = MutableStateFlow(emptyMap())
+    override val activeSessions: StateFlow<Map<EnvironmentTerminalRef, UnifiedExecProcessSession>> = MutableStateFlow(emptyMap())
 
     override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput =
         error("This test did not configure daemon command execution.")
