@@ -53,8 +53,10 @@ val agentContextPrefixRendererTest by testSuite {
             ),
             rendered,
         )
-        assertContains(renderToolCliInstructions(RequestUserInputMode.AskUser), "kodex ask")
-        assertContains(renderToolCliInstructions(RequestUserInputMode.AskUser), "kodex ask create --wait")
+        val runtime = renderBuiltInSessionRuntimeInstructions(RequestUserInputMode.AskUser)
+        assertContains(runtime, "`kodex ask (create | list | get)`")
+        assertContains(runtime, "use `await_event(message, timeout)` to wait for the answer in your mailbox")
+        assertContains(runtime, "`kodex ask create --wait`")
         assertContains(renderToolCliInstructions(RequestUserInputMode.AskUser), "kodex agent complete [--agent ID]")
     }
 
@@ -76,13 +78,24 @@ val agentContextPrefixRendererTest by testSuite {
         )
     }
 
-    test("both question modes require explicit user authorization for persistent cwd changes") {
-        for (mode in listOf(RequestUserInputMode.AskUser, RequestUserInputMode.NoQuestion)) {
-            val instructions = renderToolCliInstructions(mode)
-            assertContains(instructions, "Use `set_cwd` only when the user explicitly requests or approves")
-            assertContains(instructions, "nested repository is not permission to change the persistent cwd")
-            assertContains(instructions, "Use `exec_command` with `workdir`, or use explicit paths")
-        }
+    test("shared agent config guidance requires explicit authorization for persistent changes") {
+        val shared = renderSharedKodexCliInstructions()
+        assertContains(shared, "`kodex agent config (get | set) [--agent ID]`")
+        assertContains(shared, "Omit `--agent` to target the calling Agent")
+        assertContains(shared, "`--cwd <env_name>:<path>`")
+        assertContains(shared, "A successful `set` receipt means accepted, not applied")
+        assertContains(shared, "workspace (directory or daemon), runner, or model configuration only with explicit user authorization")
+        assertContains(shared, "nested repository is not permission to change the persistent workspace")
+    }
+
+    test("documents agent commit as a display-only note in shared CLI guidance") {
+        val shared = renderSharedKodexCliInstructions()
+        val commit = shared.lineSequence().single { it.startsWith("- `kodex agent commit ") }
+        assertEquals(
+            "- `kodex agent commit (--message TEXT | -m TEXT | --stdin)`: Append a display-only progress note to the " +
+                "calling Agent's timeline (visible in the UI and via kodex agent sql, excluded from model context).",
+            commit,
+        )
     }
 
     test("both question modes distinguish delegation and explain how to archive temporary Sessions") {
@@ -122,7 +135,7 @@ val agentContextPrefixRendererTest by testSuite {
         }
     }
 
-    test("documents ACP profiles and waits on unified Agent IDs in both question modes") {
+    test("documents ACP profiles and omits retired ACP commands in both question modes") {
         for (mode in listOf(RequestUserInputMode.AskUser, RequestUserInputMode.NoQuestion)) {
             val instructions = renderToolCliInstructions(mode)
             assertContains(instructions, "kodex acp (envs | client list|add|probe|delete)")
@@ -131,23 +144,32 @@ val agentContextPrefixRendererTest by testSuite {
                 "--acp-session", "KODEX_ACP_SESSION_ID", "acp_session_stopped")) {
                 assertFalse(retired in instructions, retired)
             }
-            assertContains(instructions, """{"name":"Wait for the Agent turn to stop","events":[{"type":"agent_stopped","agent_id":123}]}""")
         }
     }
 
-    test("documents terminal IDs and prefers the model wait over the shell wait in both question modes") {
-        for (mode in listOf(RequestUserInputMode.AskUser, RequestUserInputMode.NoQuestion)) {
+    test("both question modes document terminal spawning and mailbox waits without legacy selectors") {
+        for (mode in RequestUserInputMode.entries) {
             val instructions = renderToolCliInstructions(mode)
-            assertContains(instructions, "`kodex terminal (spawn | list | details | read | write | kill)`")
-            assertContains(instructions, "`kodex event await (--json JSON | --stdin)`")
-            assertContains(instructions, """{"type":"terminal_exited","terminal_id":"AAAAAAAAAAAAAAAAAAAAAA"}""")
-            assertContains(instructions, "prefer the model tool `await_event`")
-            assertContains(instructions, "releases the running turn")
-            assertFalse("kodex terminal await" in instructions)
+            assertFalse("set_cwd" in instructions)
+            assertFalse("exec_command" in instructions)
+
+            val runtime = renderBuiltInSessionRuntimeInstructions(mode)
+            assertContains(runtime, "`spawn_terminal(cmd, name, timeout, notify_on_exit?, workdir?, shell?, max_output_tokens?)`")
+            assertContains(runtime, "initial wait in non-negative integer seconds")
+            assertContains(runtime, "With the default `notify_on_exit = true`, a background terminal's exit is delivered automatically")
+            assertContains(runtime, "For daemons or long-running servers, use `timeout = 0, notify_on_exit = false`")
+            assertContains(runtime, "Use `workdir` or explicit paths")
+            assertContains(runtime, "`await_event(message, timeout)` to suspend the running turn until the next mailbox event")
+            assertContains(runtime, "background terminal exit, subagent completion, ask_user answer, or schedule trigger")
+            assertContains(runtime, "a positive integer `timeout` in seconds")
+            assertContains(runtime, "If you are only waiting for the user's next turn, end your response instead")
+            for (retired in listOf("\"events\"", "`events`", "agent_stopped", "terminal_exited", "ask_user_answered", "duration_ms", "kodex event await")) {
+                assertFalse(retired in runtime, "Built-in guidance for $mode contains $retired")
+            }
         }
     }
 
-    test("shares environment discovery, cross-environment terminal syntax, and unified event await") {
+    test("shares terminal management and reserves CLI event waits for scripts and external clients") {
         val shared = renderSharedKodexCliInstructions()
         assertContains(shared, "<tool_cli_instructions>")
         assertContains(shared, "`kodex environment (list | connect | rename | remove)`")
@@ -156,20 +178,17 @@ val agentContextPrefixRendererTest by testSuite {
         assertContains(shared, "`spawn --env <env> [--cwd <dir>] <command>`")
         assertContains(shared, "`list [--env <env>]`")
         assertContains(shared, "kodex terminal read --follow <terminal-id>")
+        assertContains(shared, "`kodex terminal spawn --no-notify` to suppress exit notifications to the calling Agent")
         assertContains(shared, "kodex event await (--json JSON | --stdin)")
+        assertContains(shared, "For shell scripts and external clients without the model tool, not for suspending a model turn")
         assertContains(shared, "List each event target at most once and specify at most one `timeout`")
+        assertContains(shared, """{"type":"terminal_exited","terminal_id":"AAAAAAAAAAAAAAAAAAAAAA"}""")
         assertFalse("shortest" in shared)
         assertFalse("kodex ask" in shared)
         assertFalse("kodex terminal await" in shared)
         for (mode in RequestUserInputMode.entries) {
             val instructions = renderToolCliInstructions(mode)
             assertEquals(shared + "\n\n" + renderBuiltInSessionRuntimeInstructions(mode), instructions)
-            assertContains(instructions, "use the opaque `terminal_id` from `exec_command` or `ref` from `kodex terminal spawn`")
-            val runtime = renderBuiltInSessionRuntimeInstructions(mode)
-            assertContains(runtime, "List each event target at most once. Specify at most one `timeout`")
-            assertContains(runtime, "include it when waiting only for one terminal to exit")
-            assertFalse("shortest" in runtime)
-            assertFalse(instructions.contains("\"session_id\":123"))
         }
     }
 

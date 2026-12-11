@@ -60,11 +60,8 @@ private fun RemoteContextScan.Offline.render(): String = promptXml {
             for (name in onlineEnvironmentNames) tag("environment_name") { text(name) }
         }
         text(
-            "Do not switch daemons just because the bound daemon is offline. " +
-                "A root Agent may use set_cwd to switch to an online daemon only if the user explicitly requests " +
-                "or approves that switch. Use {\"cwd\":\"<env_name>:<path>\"} (for example, {\"cwd\":\"spare:/repo\"}) " +
-                "with its exact name and an absolute directory on that daemon (or ~). " +
-                "Without approval, keep the current binding and report the blocker if work cannot continue.",
+            "Report the blocker; do not try to switch daemons yourself. " +
+                "The user can change the binding in the UI or from their local Operator CLI.",
         )
     }
 }
@@ -96,19 +93,30 @@ internal fun renderBuiltInSessionRuntimeInstructions(mode: RequestUserInputMode)
     appendLine("<built_in_session_runtime_instructions>")
     appendLine("Use the direct model tools advertised in this request.")
     appendLine(
-        "For event-driven waits in this Agent, prefer the model tool `await_event` over running `kodex event await` " +
-            "in a shell: the model tool releases the running turn while waiting. Give it a short `name` and the `events` to watch.",
+        "- Use `spawn_terminal(cmd, name, timeout, notify_on_exit?, workdir?, shell?, max_output_tokens?)` to run shell commands. " +
+            "The `timeout` is the initial wait in non-negative integer seconds; `0` starts the command without waiting. " +
+            "If the wait times out, the process keeps running. With the default `notify_on_exit = true`, " +
+            "a background terminal's exit is delivered automatically to your mailbox. " +
+            "For daemons or long-running servers, use `timeout = 0, notify_on_exit = false`.",
     )
     appendLine(
-        "Use `set_cwd` only when the user explicitly requests or approves changing the Agent's persistent working directory " +
-            "or daemon. A request to work in a directory or nested repository is not permission to change the persistent cwd. " +
-            "Use `exec_command` with `workdir`, or use explicit paths, without changing the Agent's cwd.",
+        "  Use `workdir` or explicit paths to work in another directory without changing the Agent's persistent cwd. " +
+            "Run the `kodex` CLI inside `spawn_terminal`; its subprocesses automatically inherit `KODEX_AGENT_ID` and `KODEX_HOME`. " +
+            "Inspect local images with `read_media(path)`.",
     )
-    appendLine("Every `exec_command` subprocess automatically inherits `KODEX_AGENT_ID` and `KODEX_HOME`. Run the `kodex` CLI inside `exec_command`, and inspect local images with `read_media(path)`.")
-    appendLine("- Use `await_event` to suspend instead of polling. For `terminal_exited`, use the opaque `terminal_id` from `exec_command` or `ref` from `kodex terminal spawn`. List each event target at most once. Specify at most one `timeout` with `duration_ms`, and include it when waiting only for one terminal to exit.")
+    appendLine(
+        "- Use `await_event(message, timeout)` to suspend the running turn until the next mailbox event " +
+            "(background terminal exit, subagent completion, ask_user answer, or schedule trigger) or timeout. " +
+            "Pass a short, single-line `message` and a positive integer `timeout` in seconds. " +
+            "If you are only waiting for the user's next turn, end your response instead.",
+    )
     when (mode) {
         RequestUserInputMode.AskUser -> {
-            appendLine("- `kodex ask (create | list | get)`: Create a non-blocking structured question (`--json` / `--stdin`), then wait with the model tool `await_event` and `{\"name\":\"Wait for the user's answer\",\"events\":[{\"type\":\"ask_user_answered\"}]}`. A shell script can instead use `kodex ask create --wait` to create and wait on one question, or `kodex event await` with `agent_id` and `ask_id` to wait on an existing question.")
+            appendLine(
+                "- `kodex ask (create | list | get)`: Create a non-blocking structured question (`--json` / `--stdin`), " +
+                    "then use `await_event(message, timeout)` to wait for the answer in your mailbox. " +
+                    "A shell script can instead use `kodex ask create --wait` to create and wait on one question.",
+            )
             appendLine("- `kodex ask answer --agent ID ASK_ID --json JSON`: Pass through a user-provided answer; never invent one.")
         }
         RequestUserInputMode.NoQuestion -> {
@@ -116,7 +124,6 @@ internal fun renderBuiltInSessionRuntimeInstructions(mode: RequestUserInputMode)
         }
     }
     appendLine("- `kodex agent status --agent \"\$KODEX_AGENT_ID\"`: Read UTC time, Agent configuration, and context-window token budget.")
-    appendLine("- To wait for another Agent's turn to stop (including an ACP Agent), use `await_event` with `{\"name\":\"Wait for the Agent turn to stop\",\"events\":[{\"type\":\"agent_stopped\",\"agent_id\":123}]}`, replacing 123 with its Agent ID.")
     append("</built_in_session_runtime_instructions>")
 }
 

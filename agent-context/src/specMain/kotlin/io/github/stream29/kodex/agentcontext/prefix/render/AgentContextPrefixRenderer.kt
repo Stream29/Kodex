@@ -6,12 +6,11 @@ import io.github.stream29.kodex.openai.ResponseItem
 /**
  * Renders current host context into the transient prefix of one Responses request.
  *
- * Emits Developer-role sections for the flat `kodex <domain> <action>` CLI toolset
- * (filtered by [AgentContextPrefix.requestUserInputMode] so `NoQuestion` omits `kodex ask`
- * and disallows asking the user), including `kodex event await` and when to prefer the
- * model tool `await_event`, plus `read_media` and
+ * Emits Developer-role sections for the shared `kodex <domain> <action>` CLI toolset,
+ * the built-in `spawn_terminal`, mailbox `await_event`, and `read_media` tools, and
  * [AgentContextPrefix.availableSkills], followed by contextual User-role sections for
- * `AGENTS.md` and `<environment_context>`.
+ * `AGENTS.md` and `<environment_context>`. [AgentContextPrefix.requestUserInputMode]
+ * controls whether the built-in guidance allows questions and documents `kodex ask`.
  *
  * The returned items are intentionally never written to agent storage.
  */

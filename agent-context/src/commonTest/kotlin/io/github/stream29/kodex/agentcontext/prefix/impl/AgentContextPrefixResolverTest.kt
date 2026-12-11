@@ -57,7 +57,7 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
         }
     }
 
-    test("offline scans emit a transient system notice without reusing the previous daemon files") {
+    test("offline scans report the blocker without switching daemons or reusing stale files") {
         val settings = settings("/daemon/project")
         var scan: RemoteContextScan = RemoteContextScan.Available(
             listOf(RemoteContextDocument("/daemon/project/AGENTS.md", "project", "agents_md", "stale project rules")),
@@ -78,11 +78,9 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
         assertTrue("<environment_name>spare&amp;ready</environment_name>" in notice)
         assertFalse("<bound_environment_id>" in notice)
         assertFalse("old-daemon" in notice)
-        assertTrue("Do not switch daemons just because the bound daemon is offline." in notice)
-        assertTrue("may use set_cwd" in notice)
-        assertTrue("only if the user explicitly requests or approves that switch" in notice)
-        assertTrue("&lt;env_name&gt;:&lt;path&gt;" in notice)
-        assertTrue("Without approval, keep the current binding" in notice)
+        assertTrue("Report the blocker; do not try to switch daemons yourself." in notice)
+        assertTrue("The user can change the binding in the UI or from their local Operator CLI." in notice)
+        assertFalse("set_cwd" in notice)
         assertFalse("stale project rules" in prefix.render().toString())
     }
 
