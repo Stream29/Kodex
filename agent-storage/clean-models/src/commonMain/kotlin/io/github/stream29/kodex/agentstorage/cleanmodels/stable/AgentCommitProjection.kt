@@ -23,7 +23,6 @@ public actual fun AgentCommit.toResponseHistoryItems(): List<ResponseItem.Histor
         is StableAwait -> toResponseHistoryItems()
         is StablePatch -> toResponseHistoryItems()
         is StableReadMedia -> toResponseHistoryItems()
-        is StableSetCwd -> toResponseHistoryItems()
         is StableFallbackJsonTool -> toResponseHistoryItems()
         is StableAcpToolCall -> toResponseHistoryItems()
         is StableInvalidToolCall -> toResponseHistoryItems()

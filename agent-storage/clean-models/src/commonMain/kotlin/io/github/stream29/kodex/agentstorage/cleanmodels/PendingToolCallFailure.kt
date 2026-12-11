@@ -14,8 +14,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
@@ -24,20 +22,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 
 /** Converts one pending local call into its matching durable failed tool event. */
 public actual fun PendingToolCall.toFailedToolEvent(message: String): AgentCommit.CompletedTool =
     when (this) {
-        is PendingSetCwd ->
-            StableSetCwd(
-                callId = callId,
-                itemId = itemId,
-                target = null,
-                result = StableSetCwdResult.Failure(message = message),
-            )
-
         is PendingPatch ->
             StablePatch(
                 callId = callId,
@@ -60,6 +50,16 @@ public actual fun PendingToolCall.toFailedToolEvent(message: String): AgentCommi
                 itemId = itemId,
                 arguments = arguments,
                 result = StableAwaitEventResult.Failure(message),
+            )
+
+        is PendingSpawnTerminalAwait ->
+            StableCommandExecution(
+                callId = callId,
+                itemId = itemId,
+                action = StableCommandExecutionAction.SpawnTerminal(arguments),
+                result = StableCommandExecutionResult.Failure(
+                    "$message\nTerminal ${terminalId.value} may still be running in the background.",
+                ),
             )
 
         is PendingReadMedia ->
@@ -94,6 +94,9 @@ private fun PendingCommandExecutionAction.toStableAction(): StableCommandExecuti
 
         is PendingCommandExecutionAction.WriteStdin ->
             StableCommandExecutionAction.WriteStdin(arguments)
+
+        is PendingCommandExecutionAction.SpawnTerminal ->
+            StableCommandExecutionAction.SpawnTerminal(arguments)
     }
 
 private fun PendingInvalidToolInvocation.toStableInvocation(): InvalidToolInvocation =

@@ -7,7 +7,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -61,7 +60,6 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.ToolAwaitEvent to ("tool_await_event" to AgentCommitFamily.Work),
             AgentCommitType.ToolPatch to ("tool_patch" to AgentCommitFamily.Work),
             AgentCommitType.ToolReadMedia to ("tool_read_media" to AgentCommitFamily.Work),
-            AgentCommitType.ToolSetCwd to ("tool_set_cwd" to AgentCommitFamily.Work),
             AgentCommitType.FallbackJsonTool to ("fallback_json_tool" to AgentCommitFamily.Work),
             AgentCommitType.AcpToolCall to ("acp_tool_call" to AgentCommitFamily.Work),
             AgentCommitType.ToolInvalidCall to ("tool_invalid_call" to AgentCommitFamily.Work),
@@ -339,11 +337,6 @@ val agentCommitSerializationTest by testSuite {
             StableAcpPlanUpdate(arguments = samplePlan),
             StableTurnAborted(reason = TurnAbortReason.Interrupted, message = "connection lost", rawStopReason = "disconnected"),
             StableReasoning(ResponseItem.Reasoning(ResponseItemId("r1"), emptyList())),
-            StableSetCwd(
-                callId = "c_cwd",
-                target = SetCwdWorkspace("env-1", "/repo"),
-                result = StableSetCwdResult.Success(SetCwdWorkspace("env-1", "/"), SetCwdWorkspace("env-1", "/repo")),
-            ),
             StableAcpToolCall(
                 toolCallId = "acp-1",
                 title = "Read file",
@@ -374,7 +367,6 @@ val agentCommitSerializationTest by testSuite {
             UnstableSnapshot(
                 listOf(
                     PendingPlanUpdate("c1", null, samplePlan),
-                    PendingSetCwd("c_cwd", null, "mac:/repo"),
                     PendingAcpToolCall("acp-2", "Run tests", status = "in_progress"),
                     PendingAwait("c2", null, AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(4)), name = "Wait for server exit")),
                 ),

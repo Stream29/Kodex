@@ -12,7 +12,6 @@ public val AgentCommit.CompletedTool.callId: String?
         is StablePatch -> callId
         is StableReadMedia -> callId
         is StableAwait -> callId
-        is StableSetCwd -> callId
         is StableInvalidToolCall -> callId
         is StableServerToolSearch,
         is StableWebSearchCall,

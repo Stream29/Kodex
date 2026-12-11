@@ -100,9 +100,6 @@ public enum class AgentCommitType(
     @SerialName("tool_read_media")
     ToolReadMedia("tool_read_media", AgentCommitFamily.Work),
 
-    @SerialName("tool_set_cwd")
-    ToolSetCwd("tool_set_cwd", AgentCommitFamily.Work),
-
     @SerialName("fallback_json_tool")
     FallbackJsonTool("fallback_json_tool", AgentCommitFamily.Work),
 
@@ -292,7 +289,6 @@ public sealed interface AgentCommit {
             is StableAwait -> AgentCommitType.ToolAwaitEvent
             is StablePatch -> AgentCommitType.ToolPatch
             is StableReadMedia -> AgentCommitType.ToolReadMedia
-            is StableSetCwd -> AgentCommitType.ToolSetCwd
             is StableFallbackJsonTool -> AgentCommitType.FallbackJsonTool
             is StableAcpToolCall -> AgentCommitType.AcpToolCall
             is StableInvalidToolCall -> AgentCommitType.ToolInvalidCall

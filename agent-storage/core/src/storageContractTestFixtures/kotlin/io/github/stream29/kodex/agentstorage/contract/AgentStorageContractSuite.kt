@@ -27,8 +27,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCom
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.appendCompaction
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
@@ -36,10 +39,13 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.testmodeldsl.stateMachineSuite
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -96,7 +102,8 @@ private fun contractAssistant(tag: String, phase: MessagePhase): StableAssistant
 private fun contractWork(tag: String): StableWebSearchCall =
     StableWebSearchCall(ResponseItem.WebSearchCall(status = "work-$tag"))
 
-private fun contractPending(callId: String): PendingSetCwd = PendingSetCwd(callId = callId, rawCwd = "/work/$callId")
+private fun contractPending(callId: String): PendingReadMedia =
+    PendingReadMedia(callId = callId, arguments = ReadMediaToolArguments(path = "/work/$callId.png"))
 private fun contractAnswer(text: String): RequestUserInputResponse =
     RequestUserInputResponse(answers = mapOf("q1" to RequestUserInputAnswer(listOf(text))))
 
@@ -1232,6 +1239,113 @@ internal fun TestSuiteScope.registerAgentStorageContract(
         seedOverride = seedOverride,
         closeSut = { it.fixture.close() },
     )
+
+    test("replacePendingIfAt replaces a spawn at its original position and appends only the updated snapshot") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val handle = fixture.openHandle()
+            val (_, turn) = storage.beginTurn()
+            val args = SpawnTerminalArguments("echo ready", "Run fixture", timeout = 5)
+            val spawn = PendingCommandExecution("spawn", action = PendingCommandExecutionAction.SpawnTerminal(args))
+            val await = PendingSpawnTerminalAwait(
+                callId = spawn.callId,
+                arguments = args,
+                terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+                startedAt = contractTs(5),
+                timeoutAt = contractTs(10),
+            )
+            val oldSnapshot = UnstableSnapshot(listOf(contractPending("first"), spawn, contractPending("last")))
+            val oldIndex = storage.commitIfAt(
+                turn.revertClock, turn.turnClock, turn.mainTrackIndex, listOf(oldSnapshot), contractTs(1),
+            )
+            val earlier = storage.currentMainTrackFrontier()
+            storage.commitIfAt(
+                earlier.revertClock, earlier.turnClock, earlier.mainTrackIndex, listOf(contractUser("advanced")), contractTs(2),
+            )
+            val ask = storage.createAskUser(ContractQuestions, contractTs(3))
+            val head = storage.currentHead()
+
+            val newIndex = handle.replacePendingIfAt(turn.revertClock, turn.turnClock, spawn, await, contractTs(5))
+            val newSnapshot = UnstableSnapshot(listOf(oldSnapshot.events.first(), await, oldSnapshot.events.last()))
+            assertEquals(head.headIndex + 1, newIndex)
+            assertEquals(IndexedAgentCommit(newIndex, newSnapshot, contractTs(5), ordinal = 0), storage.getCommitExact(newIndex).single())
+            assertEquals(oldSnapshot.events, storage.getUnstableAtOrNull(oldIndex))
+            assertEquals(newSnapshot.events, storage.getUnstableAtOrNull(newIndex))
+            assertEquals(listOf(ask), storage.getAskUsersAt(newIndex))
+            assertEquals(turn.copy(mainTrackIndex = newIndex), storage.currentMainTrackFrontier())
+        } finally {
+            fixture.close()
+        }
+    }
+
+    test("replacePendingIfAt rejects wrong clocks and old records missing from the latest snapshot without a write") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val (_, turn) = storage.beginTurn()
+            val old = contractPending("target")
+            val changed = contractPending("changed").copy(callId = old.callId)
+            val replacement = contractPending("replacement").copy(callId = old.callId)
+
+            assertFailsWith<PendingRecordMismatchException> {
+                storage.replacePendingIfAt(turn.revertClock, turn.turnClock, old, replacement, contractTs(1))
+            }
+            assertEquals(-1, storage.currentHead().headIndex)
+            storage.commitIfAt(
+                turn.revertClock, turn.turnClock, null, listOf(UnstableSnapshot(listOf(old))), contractTs(2),
+            )
+            storage.commitIfAt(
+                turn.revertClock, turn.turnClock, null, listOf(UnstableSnapshot(listOf(changed))), contractTs(3),
+            )
+            val head = storage.currentHead()
+            val frontier = storage.currentMainTrackFrontier()
+            assertFailsWith<RevertClockMismatchException> {
+                storage.replacePendingIfAt(RevertClock(turn.revertClock.value + 1), turn.turnClock, changed, replacement, contractTs(4))
+            }
+            assertFailsWith<MainTrackFrontierMismatchException> {
+                storage.replacePendingIfAt(turn.revertClock, TurnClock(turn.turnClock.value + 1), changed, replacement, contractTs(4))
+            }
+            assertFailsWith<PendingRecordMismatchException> {
+                storage.replacePendingIfAt(turn.revertClock, turn.turnClock, old, replacement, contractTs(4))
+            }
+            assertEquals(head, storage.currentHead())
+            assertEquals(frontier, storage.currentMainTrackFrontier())
+            assertEquals(listOf(changed), storage.getUnstableAtOrNull(head.headIndex))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    test("concurrent replacePendingIfAt has one winner for the same old pending record") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val handles = listOf(storage, fixture.openHandle())
+            val (_, turn) = storage.beginTurn()
+            val old = contractPending("target")
+            val replacements = List(handles.size) { contractPending("replacement-$it").copy(callId = old.callId) }
+            val index = storage.commitIfAt(
+                turn.revertClock, turn.turnClock, null, listOf(UnstableSnapshot(listOf(old))), contractTs(1),
+            )
+            val results = coroutineScope {
+                handles.zip(replacements).map { (handle, replacement) ->
+                    async(Dispatchers.Default) {
+                        runCatching {
+                            handle.replacePendingIfAt(turn.revertClock, turn.turnClock, old, replacement, contractTs(2))
+                        }
+                    }
+                }.awaitAll()
+            }
+            val winner = results.indexOfFirst { it.isSuccess }
+            assertEquals(index + 1, results.single { it.isSuccess }.getOrThrow())
+            assertTrue(results.single { it.isFailure }.exceptionOrNull() is PendingRecordMismatchException)
+            assertEquals(index + 1, storage.currentHead().headIndex)
+            assertEquals(listOf(replacements[winner]), storage.getUnstableAtOrNull(index + 1))
+        } finally {
+            fixture.close()
+        }
+    }
 
     test("concurrent commitIfAt at the same frontier has exactly one winner") {
         val fixture = fixtureFactory().invoke()

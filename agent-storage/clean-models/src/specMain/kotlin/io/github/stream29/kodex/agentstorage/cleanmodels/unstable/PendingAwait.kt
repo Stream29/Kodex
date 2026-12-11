@@ -17,10 +17,10 @@ public data class PendingAwait(
     public override val itemId: ResponseItemId? = null,
     public val arguments: AwaitEventArguments,
     @SerialName("timeout_at")
-    public val timeoutAt: Instant? = null,
+    override val timeoutAt: Instant? = null,
     @SerialName("armed_for_agent_id")
     public val armedForAgentId: AgentId? = null,
-) : PendingToolCall {
+) : PendingAwaitRecord {
     init {
         require((arguments.timeoutDelay != null) == (timeoutAt != null)) {
             "Pending await_event with timeout must carry its original timeout_at."

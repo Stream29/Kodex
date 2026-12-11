@@ -7,10 +7,12 @@ import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
 import io.github.stream29.kodex.utils.applypatch.parsePatch
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -20,8 +22,15 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertNull
+import kotlin.time.Instant
 
 private val pendingHierarchyJson = Json
+private val startedAt = Instant.parse("2026-12-11T00:00:00Z")
+private val timeoutAt = Instant.parse("2026-12-11T00:00:05Z")
+private val spawnArguments = SpawnTerminalArguments(cmd = "echo ready", name = "Run fixture", timeout = 5)
+private val terminalRef = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
 
 val pendingToolEventHierarchySerializationTest by testSuite {
     test("round trips a pending hosted server tool search") {
@@ -60,11 +69,6 @@ val pendingToolEventHierarchySerializationTest by testSuite {
 
     test("round trips every pending tool event kind") {
         val events: List<Pair<PendingToolCall, String>> = listOf(
-            PendingSetCwd(
-                callId = "call_set_cwd",
-                itemId = ResponseItemId("item_set_cwd"),
-                rawCwd = "mac:/repo",
-            ) to "set_cwd",
             PendingPatch(
                 callId = "call_apply_patch",
                 itemId = ResponseItemId("item_apply_patch"),
@@ -94,8 +98,16 @@ val pendingToolEventHierarchySerializationTest by testSuite {
             PendingAwait(
                 callId = "call_await_event",
                 itemId = ResponseItemId("item_await_event"),
-                arguments = AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(2)), name = "Wait for terminal exit"),
+                arguments = AwaitEventArguments(message = "Wait for terminal exit", timeoutSeconds = 5),
+                timeoutAt = timeoutAt,
             ) to "await_event",
+            PendingSpawnTerminalAwait(
+                callId = "call_spawn",
+                arguments = spawnArguments,
+                terminalId = terminalRef,
+                startedAt = startedAt,
+                timeoutAt = timeoutAt,
+            ) to "spawn_terminal_await",
             PendingCommandExecution(
                 callId = "call_command_execution",
                 itemId = ResponseItemId("item_command_execution"),
@@ -130,6 +142,58 @@ val pendingToolEventHierarchySerializationTest by testSuite {
                 event,
                 pendingHierarchyJson.decodeFromString<PendingToolCall>(encoded),
             )
+            val rootEncoded = pendingHierarchyJson.encodeToString<PendingRecord>(event)
+            assertEquals(event, pendingHierarchyJson.decodeFromString<PendingRecord>(rootEncoded))
+        }
+    }
+
+    test("decodes both mailbox wait kinds through PendingAwaitRecord and preserves historical waits without deadlines") {
+        val legacy: PendingAwaitRecord = pendingHierarchyJson.decodeFromString(
+            """{"type":"await_event","call_id":"legacy","arguments":{"name":"Wait for input","events":[{"type":"user_message"}]}}""",
+        )
+        val await = assertIs<PendingAwait>(legacy)
+        assertNull(await.timeoutAt)
+        assertEquals("Wait for input", await.arguments.message)
+        assertEquals(await, pendingHierarchyJson.decodeFromString<PendingAwaitRecord>(
+            pendingHierarchyJson.encodeToString<PendingAwaitRecord>(await),
+        ))
+
+        val mailboxWait: PendingAwaitRecord = pendingHierarchyJson.decodeFromString(
+            """{"type":"await_event","call_id":"await","arguments":{"message":"Wait for input","timeout":5},"timeout_at":"$timeoutAt"}""",
+        )
+        assertIs<PendingAwait>(mailboxWait)
+        assertEquals(timeoutAt, mailboxWait.timeoutAt)
+
+        val source = """
+            {"type":"spawn_terminal_await","call_id":"spawn","item_id":"item_spawn",
+             "arguments":{"cmd":"echo ready","name":"Run fixture","timeout":5},
+             "terminal_id":"${terminalRef.value}","started_at":"$startedAt","timeout_at":"$timeoutAt"}
+        """.trimIndent()
+        val spawnWait: PendingAwaitRecord = pendingHierarchyJson.decodeFromString(source)
+        assertEquals(timeoutAt, spawnWait.timeoutAt)
+        assertEquals(
+            PendingSpawnTerminalAwait("spawn", ResponseItemId("item_spawn"), spawnArguments, terminalRef, startedAt, timeoutAt),
+            assertIs<PendingSpawnTerminalAwait>(spawnWait),
+        )
+        assertEquals(
+            pendingHierarchyJson.parseToJsonElement(source),
+            pendingHierarchyJson.encodeToJsonElement(PendingAwaitRecord.serializer(), spawnWait),
+        )
+    }
+
+    test("round trips pending command action wire names") {
+        val cases = listOf(
+            PendingCommandExecutionAction.ExecCommand(ExecCommandArguments("echo old", "Run fixture", yieldTimeMillis = 0)) to "exec_command",
+            PendingCommandExecutionAction.WriteStdin(WriteStdinArguments(42, yieldTimeMillis = 250)) to "write_stdin",
+            PendingCommandExecutionAction.SpawnTerminal(spawnArguments) to "spawn_terminal",
+        )
+        for ((action, name) in cases) {
+            val pending = PendingCommandExecution(callId = "cmd", action = action)
+            val encoded = pendingHierarchyJson.encodeToString<PendingRecord>(pending)
+            val element = pendingHierarchyJson.parseToJsonElement(encoded).jsonObject
+            assertEquals(JsonPrimitive(name), element.getValue("action").jsonObject["type"])
+            assertEquals(name, pending.toolName)
+            assertEquals(pending, pendingHierarchyJson.decodeFromString<PendingRecord>(encoded))
         }
     }
 

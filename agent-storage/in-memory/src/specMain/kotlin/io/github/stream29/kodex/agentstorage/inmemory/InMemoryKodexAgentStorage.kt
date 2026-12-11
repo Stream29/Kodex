@@ -67,6 +67,13 @@ public expect class InMemoryKodexAgentStorage(
         completed: AgentCommit.CompletedTool?,
         timestamp: Instant,
     ): Int
+    override suspend fun replacePendingIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        oldPending: PendingRecord,
+        newPending: PendingRecord,
+        timestamp: Instant,
+    ): Int
     override suspend fun revertTo(
         expectedRevertClock: RevertClock,
         expectedTurnClock: TurnClock,
@@ -87,7 +94,6 @@ public expect class InMemoryKodexAgentStorage(
 
     public suspend fun getWorkspace(): AgentCwd
     public suspend fun getExecutionBinding(): Pair<AgentCwd, AgentProviderConfig>
-    public suspend fun compareAndSetWorkspace(expected: AgentCwd, updated: AgentCwd, timestamp: Instant): Boolean
 
     /**
      * Opens a handle sharing this timeline, clocks and tail, with an additional access guard.

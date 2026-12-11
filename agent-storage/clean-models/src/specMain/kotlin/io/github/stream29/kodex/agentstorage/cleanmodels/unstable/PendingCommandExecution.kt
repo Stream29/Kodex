@@ -18,6 +18,7 @@ public data class PendingCommandExecution(
         get() = when (action) {
             is PendingCommandExecutionAction.ExecCommand -> "exec_command"
             is PendingCommandExecutionAction.WriteStdin -> "write_stdin"
+            is PendingCommandExecutionAction.SpawnTerminal -> "spawn_terminal"
         }
     override val toolNamespace: String? = null
 }

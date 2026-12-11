@@ -22,7 +22,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuati
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -50,6 +50,7 @@ import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -74,7 +75,8 @@ private fun storage(): InMemoryKodexAgentStorage = InMemoryKodexAgentStorage(set
 private fun timestamp(seconds: Long): Instant = Instant.fromEpochSeconds(seconds)
 private fun userMessage(text: String): StableUserMessage = StableUserMessage(listOf(ContentItem.InputText(text)))
 private fun workEvent(status: String): StableWebSearchCall = StableWebSearchCall(ResponseItem.WebSearchCall(status = status))
-private fun pendingTool(callId: String): PendingSetCwd = PendingSetCwd(callId = callId, rawCwd = "/work/$callId")
+private fun pendingTool(callId: String): PendingReadMedia =
+    PendingReadMedia(callId = callId, arguments = ReadMediaToolArguments(path = "/work/$callId.png"))
 
 private val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion(id = "q1", header = "Confirm", question = "Ship?")))
 private val answer = RequestUserInputResponse(answers = mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
@@ -89,7 +91,7 @@ private suspend fun MutableKodexAgentStorage.append(vararg commits: AgentCommit)
     append(currentMainTrackFrontier(), *commits)
 
 val inMemoryKodexAgentStorageTest by testSuite {
-    test("a persisted execution binding follows workspace CAS, provider changes, and revert") {
+    test("a persisted execution binding follows settings commits and revert") {
         val initial = settings()
         val provider = initial.runner.providerConfig
         val storage = InMemoryKodexAgentStorage.empty(AgentId(14), initial.cwd, provider)
@@ -99,12 +101,12 @@ val inMemoryKodexAgentStorageTest by testSuite {
         assertEquals(initial.cwd to provider, handle.getExecutionBinding())
         handle.commitInitial(head.revertClock, listOf(initial), timestamp(1))
         val other = AgentCwd("other-env", "/other")
-        assertTrue(handle.compareAndSetWorkspace(initial.cwd, other, timestamp(2)))
+        handle.append(handle.currentMainTrackFrontier(), initial.copy(cwd = other), timestamp = timestamp(2))
         assertEquals(other to provider, storage.getExecutionBinding())
         assertEquals(1, storage.currentMainTrackFrontier().mainTrackIndex)
-        assertEquals(false, handle.compareAndSetWorkspace(initial.cwd, other, timestamp(2)))
         val acp = AgentProviderConfig.Acp("acp-fixture")
         handle.append(initial.copy(cwd = other, runner = AgentRunnerSettings.fresh(acp)))
+        assertEquals(other to acp, storage.getExecutionBinding())
         val firstRevert = handle.revertTo(head.revertClock, TurnClock(0), 1)
         assertEquals(other to provider, storage.getExecutionBinding())
         handle.revertTo(firstRevert.revertClock, TurnClock(0), 0)
@@ -234,6 +236,25 @@ val inMemoryKodexAgentStorageTest by testSuite {
         storage.revertTo(frontier.revertClock, frontier.turnClock, initial)
         assertEquals(initial, changes.last()?.index)
         assertEquals(listOf(replacement, second), storage.getUnstableAtOrNull(initial))
+    }
+
+    test("pending replacement publishes exactly one updated unstable snapshot across guarded handles") {
+        val root = storage()
+        val notifications = mutableListOf<IndexedAgentCommit?>()
+        val handle = root.withAccess(requireAccess = {}, onUnstableChanged = { notifications.add(it) })
+        val (_, frontier) = root.beginTurn()
+        val old = pendingTool("old")
+        val new = pendingTool("new").copy(callId = old.callId)
+        root.append(frontier, UnstableSnapshot(listOf(old)))
+
+        val index = handle.replacePendingIfAt(frontier.revertClock, frontier.turnClock, old, new, timestamp(2))
+        assertEquals(index, root.latestIndexFlow.value)
+        assertEquals(IndexedAgentCommit(index, UnstableSnapshot(listOf(new)), timestamp(2), ordinal = 0), notifications.single())
+        assertFailsWith<PendingRecordMismatchException> {
+            handle.replacePendingIfAt(frontier.revertClock, frontier.turnClock, old, new, timestamp(3))
+        }
+        assertEquals(index, root.latestIndexFlow.value)
+        assertEquals(1, notifications.size)
     }
 
     test("revert truncates every track above the retained index and fences empty reads") {

@@ -15,13 +15,17 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.unifiedexec.TerminalExecutionStatus
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
 import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -153,6 +157,44 @@ val stableSpecializedToolEventSerializationTest by testSuite {
         assertStableToolEventRoundTrip(event)
         assertIs<IndexCommit>(event)
         assertEquals("update_plan", event.projectedFunctionName())
+    }
+
+    test("round trips a completed spawn and replays its function call and output") {
+        val terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val args = SpawnTerminalArguments("echo ready", "Run fixture", timeout = 5, notifyOnExit = false)
+        val outcome = UnifiedExecOutput(
+            chunkId = "chunk",
+            wallTimeSeconds = 5.0,
+            terminalId = terminalId,
+            originalTokenCount = 1,
+            output = "ready",
+            status = TerminalExecutionStatus.Running,
+            timedOut = true,
+        )
+        val event = StableCommandExecution(
+            callId = "spawn",
+            itemId = ResponseItemId("item_spawn"),
+            action = StableCommandExecutionAction.SpawnTerminal(args),
+            result = StableCommandExecutionResult.Output(outcome),
+        )
+        assertStableToolEventRoundTrip(event)
+        val type = AgentCommitType.ToolCommandExecution
+        assertEquals(type, event.commitType)
+        val payload = event.encodePayloadJson()
+        val action = specializedToolJson.parseToJsonElement(payload).jsonObject.getValue("action").jsonObject
+        assertEquals(JsonPrimitive("spawn_terminal"), action["type"])
+        assertEquals(event, type.decodePayloadJson(payload))
+        val (call, output) = event.toResponseHistoryItems()
+        val function = assertIs<ResponseItem.FunctionCall>(call)
+        assertEquals("spawn_terminal", function.name)
+        assertEquals(event.itemId, function.id)
+        val arguments = specializedToolJson.parseToJsonElement(function.arguments).jsonObject
+        assertEquals(JsonPrimitive(5), arguments["timeout"])
+        assertEquals(JsonPrimitive(false), arguments["notify_on_exit"])
+        assertEquals(args, specializedToolJson.decodeFromString<SpawnTerminalArguments>(function.arguments))
+        val result = assertIs<ResponseItem.FunctionCallOutput>(output)
+        val body = assertIs<FunctionCallOutputBody.Text>(result.output.body)
+        assertEquals(outcome, specializedToolJson.decodeFromString<UnifiedExecOutput>(body.text))
     }
 }
 

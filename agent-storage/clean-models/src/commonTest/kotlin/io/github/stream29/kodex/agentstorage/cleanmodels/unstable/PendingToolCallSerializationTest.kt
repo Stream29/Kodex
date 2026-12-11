@@ -1,10 +1,11 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ResponseItemId
@@ -13,7 +14,9 @@ import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
 import io.github.stream29.kodex.utils.applypatch.parsePatch
 import kotlinx.serialization.SerializationException
@@ -24,6 +27,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNull
+import kotlin.time.Instant
 
 private val pendingEventJson = Json
 
@@ -35,11 +40,6 @@ val pendingToolEventSerializationTest by testSuite {
             *** End Patch
         """.trimIndent()
         val events: List<PendingToolCall> = listOf(
-            PendingSetCwd(
-                callId = "call_set_cwd",
-                itemId = ResponseItemId("item_set_cwd"),
-                rawCwd = "mac:/repo",
-            ),
             PendingPatch(
                 callId = "call_apply_patch",
                 itemId = ResponseItemId("item_apply_patch"),
@@ -60,22 +60,41 @@ val pendingToolEventSerializationTest by testSuite {
         }
     }
 
-    test("failed pending plan_update and set_cwd produce typed stable tool commits") {
+    test("failed pending plan_update produces a typed stable tool commit") {
         val plan = PendingPlanUpdate(
             callId = "call_plan",
             arguments = UpdatePlanArgs("exp", listOf(PlanItemArg("s1", StepStatus.Pending))),
         )
         val failedPlan = assertIs<StablePlanUpdate>(plan.toFailedToolEvent("interrupted"))
         assertEquals(StablePlanUpdateResult.Failure("interrupted"), failedPlan.result)
+    }
 
-        val setCwd = PendingSetCwd(callId = "call_cwd", rawCwd = "mac:/repo")
-        val failedSetCwd = assertIs<StableSetCwd>(setCwd.toFailedToolEvent("interrupted"))
-        assertEquals(StableSetCwdResult.Failure(message = "interrupted"), failedSetCwd.result)
+    test("failures in both terminal spawn stages replay as spawn_terminal without losing the started terminal ID") {
+        val args = SpawnTerminalArguments(cmd = "echo ready", name = "Run fixture", timeout = 5)
+        val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val itemId = ResponseItemId("item_spawn")
+        val oldPending = PendingCommandExecution("spawn", itemId, PendingCommandExecutionAction.SpawnTerminal(args))
+        val newPending = PendingSpawnTerminalAwait(
+            "spawn", itemId, args, terminal, Instant.fromEpochSeconds(10), Instant.fromEpochSeconds(15),
+        )
+        val cases = listOf(
+            oldPending to "interrupted",
+            newPending to "interrupted\nTerminal ${terminal.value} may still be running in the background.",
+        )
+
+        for ((pending, expectedMessage) in cases) {
+            assertEquals("spawn_terminal", pending.toolName)
+            assertNull(pending.toolNamespace)
+            val failed = assertIs<StableCommandExecution>(pending.toFailedToolEvent("interrupted"))
+            assertEquals("spawn", failed.callId)
+            assertEquals(itemId, failed.itemId)
+            assertEquals(StableCommandExecutionAction.SpawnTerminal(args), failed.action)
+            assertEquals(StableCommandExecutionResult.Failure(expectedMessage), failed.result)
+        }
     }
 
     test("preserves specialized tool identity and rejects malformed command payloads") {
         val cases: List<Pair<PendingToolCall, Pair<String, String?>>> = listOf(
-            PendingSetCwd(callId = "call_cwd", rawCwd = "mac:/repo") to ("set_cwd" to null),
             PendingReadMedia(
                 callId = "call_read_media",
                 arguments = ReadMediaToolArguments("image.png"),

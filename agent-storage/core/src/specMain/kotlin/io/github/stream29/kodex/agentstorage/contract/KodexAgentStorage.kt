@@ -203,6 +203,23 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
     ): Int
 
     /**
+     * Checks both clocks and replaces the exact [oldPending] record in the latest unstable
+     * snapshot without changing the position of any pending record. Appends the updated
+     * snapshot at `actual.headIndex + 1` and returns that index.
+     *
+     * @throws RevertClockMismatchException if the timeline generation changed.
+     * @throws MainTrackFrontierMismatchException if the turn changed.
+     * @throws PendingRecordMismatchException if [oldPending] is absent or no longer matches.
+     */
+    public suspend fun replacePendingIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        oldPending: PendingRecord,
+        newPending: PendingRecord,
+        timestamp: Instant,
+    ): Int
+
+    /**
      * Retains records through [commitIndex] (inclusive; `-1` leaves an empty timeline).
      * Atomically checks both durable clocks, advances the revert clock even when no records
      * are deleted, and returns the new head. Durable waiters invalidated by the revert are
@@ -246,7 +263,7 @@ public class AskUserEntryNotFound(askId: AskId) : IllegalArgumentException("Unkn
 /** Thrown when answering a question that already has an answer. */
 public class AskUserAlreadyAnswered(askId: AskId) : IllegalStateException("ask_user #$askId has already been answered.")
 
-/** A parallel completion attempted to settle a record no longer present in the pending snapshot. */
+/** An attempted replacement or settlement did not match a record in the latest pending snapshot. */
 public class PendingRecordMismatchException : IllegalStateException("The pending record is no longer current.")
 
 /** Validates a non-empty batch with at most one snapshot, checkpoint or continuation per role. */

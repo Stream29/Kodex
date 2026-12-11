@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.stableTextOutput
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
 import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
 import kotlinx.serialization.SerialName
@@ -51,12 +52,17 @@ public sealed interface StableCommandExecutionAction {
         public val arguments: WriteStdinArguments,
     ) : StableCommandExecutionAction
 
+    @Serializable
+    @SerialName("spawn_terminal")
+    public data class SpawnTerminal(
+        public val arguments: SpawnTerminalArguments,
+    ) : StableCommandExecutionAction
 }
 
 /** Completed local command outcome. */
 @Serializable
 public sealed interface StableCommandExecutionResult {
-    /** Output returned by `exec_command` or `write_stdin`. */
+    /** Structured output returned by a command execution tool. */
     @Serializable
     @SerialName("output")
     public data class Output(
@@ -91,6 +97,15 @@ private fun StableCommandExecutionAction.toFunctionCall(
                 itemId = itemId,
                 name = "write_stdin",
                 serializer = WriteStdinArguments.serializer(),
+                arguments = arguments,
+            )
+
+        is StableCommandExecutionAction.SpawnTerminal ->
+            stableFunctionCall(
+                callId = callId,
+                itemId = itemId,
+                name = "spawn_terminal",
+                serializer = SpawnTerminalArguments.serializer(),
                 arguments = arguments,
             )
     }

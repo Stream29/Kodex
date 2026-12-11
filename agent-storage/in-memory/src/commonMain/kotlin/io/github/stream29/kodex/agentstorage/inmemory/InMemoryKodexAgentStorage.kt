@@ -175,14 +175,6 @@ public actual class InMemoryKodexAgentStorage private constructor(
     public actual suspend fun getExecutionBinding(): Pair<AgentCwd, AgentProviderConfig> =
         access { checkNotNull(execution) }
 
-    public actual suspend fun compareAndSetWorkspace(expected: AgentCwd, updated: AgentCwd, timestamp: Instant): Boolean =
-        access {
-            val settings = checkNotNull(latestSettings()) { "Agent has no settings." }
-            if (settings.cwd != expected) return@access false
-            if (updated != expected) append(listOf(settings.copy(cwd = updated)), timestamp)
-            true
-        }
-
     public actual override suspend fun countCommitsIn(
         range: IntRange,
         types: Set<AgentCommitType>,
@@ -285,11 +277,30 @@ public actual class InMemoryKodexAgentStorage private constructor(
         timestamp: Instant,
     ): Int = access {
         requireFrontier(revertClock, turnClock, mainTrackIndex = null)
+        val remaining = editPending(pending) { removeAt(it) }
+        appendNotifying(listOfNotNull(UnstableSnapshot(remaining), completed), timestamp)
+    }
+
+    public actual override suspend fun replacePendingIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        oldPending: PendingRecord,
+        newPending: PendingRecord,
+        timestamp: Instant,
+    ): Int = access {
+        requireFrontier(revertClock, turnClock, mainTrackIndex = null)
+        val updated = editPending(oldPending) { set(it, newPending) }
+        appendNotifying(listOf(UnstableSnapshot(updated)), timestamp)
+    }
+
+    private inline fun InMemoryTimeline.editPending(
+        pending: PendingRecord,
+        edit: MutableList<PendingRecord>.(Int) -> Unit,
+    ): List<PendingRecord> {
         val events = (latestRecord<UnstableSnapshot>()?.commit as? UnstableSnapshot)?.events.orEmpty()
         val position = events.indexOf(pending)
         if (position < 0) throw PendingRecordMismatchException()
-        val remaining = events.toMutableList().apply { removeAt(position) }
-        appendNotifying(listOfNotNull(UnstableSnapshot(remaining), completed), timestamp)
+        return events.toMutableList().apply { edit(position) }
     }
 
     public actual override suspend fun revertTo(

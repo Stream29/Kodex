@@ -48,7 +48,6 @@ val stableTimelineGoldenTest by testSuite {
     test("work timeline serialization") {
         for (source in listOf(
             """{"type":"fallback_json_tool","call_id":"tool","name":"fixture","arguments":{},"result":"OK","success":true}""",
-            """{"type":"set_cwd_tool_event","call_id":"cwd_1","target":{"environment_id":"env-1","path":"/repo"},"result":{"type":"success","previous":{"environment_id":"env-1","path":"/"},"updated":{"environment_id":"env-1","path":"/repo"}},"legacy":false}""",
             """{"type":"acp_tool_call","tool_call_id":"acp_1","title":"Read file","kind":"read","status":"completed","summary":"Read README"}""",
             """{"type":"read_media_tool_event","call_id":"media","arguments":{"path":"/tmp/image.png","detail":"original"},"result":{"type":"success","output":{"image_url":"data:image/png;base64,aW1hZ2U=","detail":"original"}}}""",
             """{"type":"command_execution_tool_event","call_id":"command","action":{"type":"exec_command","arguments":{"cmd":"echo synthetic","name":"Check synthetic output","yield_time_ms":10000,"max_output_tokens":10000}},"result":{"type":"failure","message":"Synthetic failure"}}""",
