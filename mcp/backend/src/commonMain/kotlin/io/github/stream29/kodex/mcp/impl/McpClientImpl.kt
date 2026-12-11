@@ -226,7 +226,7 @@ internal class McpClientOwner(
                     ?.let { "\nCommand: " + redactMcpDiagnostic(it.command, it.diagnosticSecrets()) }.orEmpty()
                 return ConnectionAttempt.Failed(McpClientFailureReason.Transport, diagnostic(failure) + command)
             }
-        val client = Client(Implementation(name = "kodex", version = "0.13.3"))
+        val client = Client(Implementation(name = "kodex", version = "0.13.4"))
         val transportClosed = MutableStateFlow(false)
         val transportError = MutableStateFlow<Throwable?>(null)
         transport.onError { transportError.value = it }

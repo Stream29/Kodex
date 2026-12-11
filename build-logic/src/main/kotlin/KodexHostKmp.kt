@@ -8,7 +8,7 @@ import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeTest
 
 internal fun Project.configureCoordinates() {
     group = "io.github.stream29"
-    version = "0.13.3"
+    version = "0.13.4"
 }
 
 internal fun KotlinMultiplatformExtension.configureCompiler() {
