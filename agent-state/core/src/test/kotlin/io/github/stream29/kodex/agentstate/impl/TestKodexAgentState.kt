@@ -11,27 +11,50 @@ import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.tool.visibleToolSpecs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.getCommitExact
+import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.openai.CompactionPhase
+import io.github.stream29.kodex.openai.CompactionReason
+import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.ResponseItemId
+import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import io.github.stream29.kodex.tool.readmedia.MediaDetail
+import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
+import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlin.time.Clock
 
 internal suspend fun testResponsesExecution(
@@ -141,3 +164,53 @@ internal suspend fun KodexAgentStorage.testState(): AgentState =
 
 internal suspend fun KodexAgentStateContract.appendUserMessage(content: List<ContentItem>): Int =
     consumeSteer(listOf(StableUserMessage(content)))
+
+internal fun testStateStorage(): InMemoryKodexAgentStorage = InMemoryKodexAgentStorage(testResponsesSettings())
+
+internal fun testUserMessage(text: String): StableUserMessage = StableUserMessage(listOf(ContentItem.InputText(text)))
+
+internal fun testAssistantMessage(text: String): StableAssistantMessage =
+    StableAssistantMessage(listOf(ContentItem.OutputText(text)), phase = MessagePhase.FinalAnswer)
+
+internal fun testFunctionCall(name: String, callId: String, arguments: String = """{"path":"$name.png"}""") =
+    ResponseItem.FunctionCall(id = ResponseItemId("item_$callId"), name = ReadMediaTools.Name, arguments = arguments, callId = callId)
+
+internal fun testToolResponse(vararg calls: ResponseItem.FunctionCall) = flow {
+    calls.forEachIndexed { index, call -> emit(ResponsesStreamEvent.OutputItemDone(index.toLong(), call)) }
+    emit(ResponsesStreamEvent.Completed(Response(id = "tool-response", endTurn = false)))
+}
+
+internal fun testCompletedTool(call: ResponseItem.FunctionCall, result: String): StableReadMedia = testToolResult(
+    call,
+    StableReadMediaResult.Success(ReadMediaToolOutput(imageUrl = "data:image/png;base64,$result", detail = MediaDetail.High)),
+)
+
+internal fun testToolResult(call: ResponseItem.FunctionCall, result: StableReadMediaResult): StableReadMedia = StableReadMedia(
+    callId = call.callId,
+    itemId = call.id,
+    arguments = OpenAiJsonCodec.decodeFromString(ReadMediaToolArguments.serializer(), call.arguments),
+    result = result,
+)
+
+internal fun testPendingTool(call: ResponseItem.FunctionCall): PendingReadMedia = PendingReadMedia(
+    callId = call.callId,
+    itemId = call.id,
+    arguments = OpenAiJsonCodec.decodeFromString(ReadMediaToolArguments.serializer(), call.arguments),
+)
+
+internal fun testSearchCall() = ResponseItem.ServerToolSearchCall(arguments = buildJsonObject { put("query", "tools") })
+
+internal fun testSearchOutput() =
+    ResponseItem.ServerToolSearchOutput(id = ResponseItemId("search_output"), status = "completed", tools = emptyList())
+
+internal suspend fun TestResponsesExecution.manualCompact(): Int =
+    state.compact(CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
+
+internal suspend fun KodexAgentStorage.groupAt(index: Int): List<AgentCommit> =
+    getCommitExact(index).map { it.commit }
+
+internal suspend fun KodexAgentStorage.recordsOf(vararg types: AgentCommitType): List<AgentCommit> =
+    getCommitsIn(0..currentHead().headIndex, types.toSet()).map { it.commit }
+
+internal suspend fun InMemoryKodexAgentStorage.reopen(): InMemoryKodexAgentStorage =
+    InMemoryKodexAgentStorage.importCommits(agentId, getCommitsIn(0..currentHead().headIndex))

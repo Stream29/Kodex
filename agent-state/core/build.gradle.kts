@@ -25,4 +25,5 @@ dependencies {
     testImplementation(project(":agent-storage-in-memory"))
     testImplementation(project(":openai-client-test"))
     testImplementation(project(":utils-kotlinx-io-coroutines"))
+    testImplementation(project(":utils-test-model-dsl"))
 }
