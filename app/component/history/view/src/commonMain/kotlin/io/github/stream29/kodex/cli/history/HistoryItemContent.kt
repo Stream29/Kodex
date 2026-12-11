@@ -15,10 +15,10 @@ import io.github.stream29.kodex.app.history.contract.item.*
 public actual fun HistoryItemContent(
     item: HistoryItemViewModel, renderer: HistoryItemRenderer, shellSessions: AgentShellSessionRegistry?,
 ) {
-    if (item is WorkGroupHistoryItemViewModel) {
-        WorkGroupContent(item, renderer, shellSessions)
-    } else renderer.Entry(item, item.storageIndex()) {
-        StoredContent(item, renderer, shellSessions)
+    when (item) {
+        is WorkGroupHistoryItemViewModel -> WorkGroupContent(item, renderer, shellSessions)
+        is MessageCommitHistoryItemViewModel -> MessageCommitContent(item, renderer, shellSessions)
+        else -> renderer.Entry(item, item.storageIndex()) { StoredContent(item, renderer, shellSessions) }
     }
 }
 
@@ -39,8 +39,7 @@ private fun WorkGroupContent(
             }
             renderer.Frame {
                 renderer.GroupHeading(
-                    group, "Take ${group.itemCount} " +
-                        if (group.itemCount == 1) "action" else "actions",
+                    group, workGroupTitle(group.itemCount, group.messageCommitCount),
                     elapsed,
                     when (current) {
                         is WorkGroupHistoryItemState.Collapsed -> HistoryDisclosureState.Collapsed
@@ -49,11 +48,46 @@ private fun WorkGroupContent(
                     },
                     if (current is WorkGroupHistoryItemState.Collapsed) group::expand else group::collapse,
                 )
-                if (current is WorkGroupHistoryItemState.Expanded) {
+                if (current is WorkGroupHistoryItemState.Expanded) renderer.NestedItems {
                     for (index in current.children.indices.reversed()) key(current.childKeys[index]) {
                         HistoryItemContent(current.children[index], renderer, shellSessions)
                     }
                 }
+            }
+        }
+    }
+}
+
+internal fun workGroupTitle(itemCount: Int, messageCommitCount: Int): String =
+    if (itemCount > 0) "Take $itemCount ${if (itemCount == 1) "action" else "actions"}"
+    else "$messageCommitCount ${if (messageCommitCount == 1) "commit" else "commits"}"
+
+@Composable
+private fun MessageCommitContent(
+    item: MessageCommitHistoryItemViewModel, renderer: HistoryItemRenderer, shellSessions: AgentShellSessionRegistry?,
+) {
+    val state by item.state.collectAsState()
+    val current = state
+    renderer.Frame {
+        // Only the heading owns this menu anchor; action rows have their own anchors.
+        renderer.Entry(item, item.storageIndex()) {
+            renderer.MessageCommitHeading(
+                item,
+                when (current) {
+                    MessageCommitHistoryItemState.Leaf -> null
+                    MessageCommitHistoryItemState.Collapsed, is MessageCommitHistoryItemState.Failed -> HistoryDisclosureState.Collapsed
+                    is MessageCommitHistoryItemState.Expanding -> HistoryDisclosureState.Loading
+                    is MessageCommitHistoryItemState.Expanded -> HistoryDisclosureState.Expanded
+                },
+                item::toggle,
+            )
+            if (current is MessageCommitHistoryItemState.Failed) {
+                renderer.Error("Could not load commit actions: ${current.failure.message}")
+            }
+        }
+        if (current is MessageCommitHistoryItemState.Expanded) renderer.NestedItems {
+            for (index in current.children.indices.reversed()) key(current.childKeys[index]) {
+                HistoryItemContent(current.children[index], renderer, shellSessions)
             }
         }
     }
@@ -167,6 +201,7 @@ private fun StoredContent(
             }
         }
         is WorkGroupHistoryItemViewModel -> error("WorkGroup content must use its owning branch")
+        is MessageCommitHistoryItemViewModel -> error("MessageCommit content must use its owning branch")
     }
 }
 
@@ -223,5 +258,6 @@ private fun HistoryItemViewModel.storageIndex(): Int = when (this) {
     is ContextCompactionHistoryItemViewModel -> index
     is TurnStatusHistoryItemViewModel -> index
     is ObservationHistoryItemViewModel -> index
+    is MessageCommitHistoryItemViewModel -> commitIndex
     is WorkGroupHistoryItemViewModel -> error("A virtual history item has no context-menu storage index")
 }

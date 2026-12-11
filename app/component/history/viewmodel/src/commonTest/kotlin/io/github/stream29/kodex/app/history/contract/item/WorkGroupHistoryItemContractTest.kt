@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.history.contract.item
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.test.assertEquals
@@ -9,6 +10,28 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
 val workGroupHistoryItemContractTest by testSuite {
+    test("work groups accept notes while note expansions contain only actual actions") {
+        val note = object : MessageCommitHistoryItemViewModel {
+            override val commitIndex = 9
+            override val message = "progress\nnote"
+            override val workItemCount = 1
+            override val elapsed = 8.milliseconds
+            override val state = MutableStateFlow<MessageCommitHistoryItemState>(MessageCommitHistoryItemState.Collapsed)
+            override fun toggle() = Unit
+        }
+        val bare = ReasoningHistoryItemViewModel(index = 8, elapsed = Duration.ZERO)
+        val action = ReasoningHistoryItemViewModel(index = 10, elapsed = Duration.ZERO)
+        assertEquals(9, note.index)
+        assertEquals(listOf(note, bare), WorkGroupHistoryItemState.Expanded(listOf(note, bare), Duration.ZERO).children)
+        val expanded = MessageCommitHistoryItemState.Expanded(listOf(action))
+        assertEquals(listOf(HistoryRowKey(10, 0)), expanded.childKeys)
+        assertFailsWith<IllegalArgumentException> { MessageCommitHistoryItemState.Expanded(listOf(note)) }
+        assertFailsWith<IllegalArgumentException> { MessageCommitHistoryItemState.Expanded(listOf(bare, action)) }
+        assertFailsWith<IllegalArgumentException> {
+            MessageCommitHistoryItemState.Expanded(listOf(action), listOf(HistoryRowKey(9, 0)))
+        }
+    }
+
     test("expandedStateAcceptsAnyNonEmptyNewestFirstChildren") {
         val children = listOf<WorkGroupChildHistoryItemViewModel>(
             ReasoningHistoryItemViewModel(index = 10, elapsed = Duration.ZERO),

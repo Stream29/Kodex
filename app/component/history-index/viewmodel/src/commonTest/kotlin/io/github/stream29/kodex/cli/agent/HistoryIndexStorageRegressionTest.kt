@@ -22,6 +22,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexDependencies
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.history.testing.HistoryTestStorage
@@ -53,6 +55,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -60,6 +63,35 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val historyIndexViewModelTest by testSuite {
+    test("message commits advance the head but are not index entries or checkout targets") {
+        val storage = HistoryTestStorage(testIndexSettings("commit-notes"))
+        val prompt = storage.commit(StableUserMessage(listOf(ContentItem.InputText("prompt"))))
+        val main = storage.currentMainTrackFrontier()
+        val note = storage.appendMessageCommit("progress\nnote", expectedRevertClock = RevertClock(0))
+        assertEquals(prompt + 1, note.index)
+        assertEquals(0, note.ordinal)
+        assertEquals(note.index, storage.currentHead().headIndex)
+        assertEquals(main, storage.currentMainTrackFrontier())
+        assertFailsWith<RevertClockMismatchException> {
+            storage.appendMessageCommit("stale", expectedRevertClock = RevertClock(1))
+        }
+        val terminal = storage.commit(StableTerminalExitedEvent(
+            sessionId = 18, name = "Detached work", command = "./fixture",
+            status = StableTerminalExitedEvent.Status.Disconnected,
+        ))
+        val scope = CoroutineScope(Dispatchers.Unconfined + SupervisorJob())
+        val model = storageIndex(storage, storage.latestIndexFlow, MutableStateFlow(false), scope, requestScroll = { error("Unexpected checkout") })
+        try {
+            val window = model.awaitIndexes(listOf(prompt))
+            assertNull(window.entryAtOrNull(note.index))
+            assertNull(window.entryAtOrNull(terminal))
+            assertFalse(model.checkOut(window.generation, note.index))
+        } finally {
+            model.close()
+            scope.cancelAndJoin()
+        }
+    }
+
     test("index pages retain every ordinal and Go to forwards the selected storage row") {
         val storage = HistoryTestStorage(testIndexSettings("grouped"))
         repeat(70) { storage.commit(StableUserMessage(listOf(ContentItem.InputText("row $it")))) }

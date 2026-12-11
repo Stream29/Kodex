@@ -9,6 +9,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
@@ -21,6 +27,9 @@ import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingPart
 import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
 import io.github.stream29.kodex.app.history.contract.item.ObservationHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import io.github.stream29.kodex.history.testing.HistoryTestStorage
@@ -28,6 +37,10 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingDelta
+import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -44,8 +57,47 @@ import kotlin.test.assertNotSame
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.Instant
 
 val historyV015Test by testSuite {
+    test("pending mailbox and spawned terminal retain their deadlines until stable output replaces them") {
+        withContext(Dispatchers.Default) {
+            val storage = HistoryTestStorage()
+            storage.commit(user("prompt"))
+            val args = SpawnTerminalArguments("printf ok", "Check output", timeout = 10)
+            val id = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+            val startedAt = Instant.fromEpochSeconds(1000)
+            val deadline = Instant.fromEpochSeconds(1010)
+            val mailbox = PendingAwait("await", arguments = AwaitEventArguments("Wait for work", 10), timeoutAt = deadline)
+            val terminal = PendingSpawnTerminalAwait(
+                "spawn", arguments = args, terminalId = id, startedAt = startedAt, timeoutAt = deadline,
+            )
+            storage.commit(UnstableSnapshot(listOf(mailbox, terminal)), startedAt)
+            val model = createAgentHistoryViewModel(
+                AgentHistorySource(storage, storage.latestIndexFlow, head = storage.head),
+                supervisorChildScope(), MutableStateFlow(false),
+            )
+            try {
+                val pending = withTimeout(5_000) { model.pendingTools.first { it.size == 2 } }
+                assertEquals(listOf(mailbox, terminal), pending)
+                val command = StableCommandExecution(
+                    terminal.callId, action = StableCommandExecutionAction.SpawnTerminal(args),
+                    result = StableCommandExecutionResult.Output(
+                        UnifiedExecOutput("chunk", 0.1, exitCode = 0, originalTokenCount = 1, output = "ok", terminalId = id),
+                    ),
+                )
+                storage.commit(listOf(command, UnstableSnapshot(emptyList())), deadline)
+                val window = withTimeout(5_000) { model.historyItems.first { it.size == 2 } }
+                withTimeout(5_000) { model.pendingTools.first { it.isEmpty() } }
+                val tool = assertIs<ToolHistoryItemViewModel>(window.peek(0))
+                tool.expand()
+                assertEquals(command, assertIs<ToolHistoryItemState.Expanded>(tool.state.value).event)
+            } finally {
+                model.close()
+            }
+        }
+    }
+
     test("pending-tool read failures preserve the cause and recover independently of committed History") {
         withContext(Dispatchers.Default) {
             val storage = HistoryTestStorage()
@@ -215,18 +267,20 @@ val historyV015Test by testSuite {
                     output.typed?.parts,
                 )
                 storage.commit(AskUserSnapshot(emptyList()))
+                val note = storage.appendMessageCommit("Progress without invalidating the stream")
                 storage.commit(listOf(StableRetry(1, "retrying"), StableError("error")))
-                val observed = withTimeout(5_000) { frames.first { it.window.size == 3 } }
+                val observed = withTimeout(5_000) { frames.first { it.window.size == 4 } }
                 assertEquals(output, observed.streaming)
                 assertEquals(0L, observed.window.generation)
                 assertIs<ObservationHistoryItemViewModel>(observed.window.peek(0))
-                assertSame(ready.window.peek(0), observed.window.peek(2))
+                assertEquals(note.index, assertIs<MessageCommitHistoryItemViewModel>(observed.window.peek(2)).commitIndex)
+                assertSame(ready.window.peek(0), observed.window.peek(3))
                 val index = storage.commit(StableAssistantMessage(listOf(ContentItem.OutputText("answer"))))
                 val handedOff = withTimeout(5_000) {
                     frames.first { it.window.size > 0 && it.window.keyAt(0) == HistoryRowKey(index, 0) }
                 }
                 assertNull(handedOff.streaming)
-                assertTrue(handedOff.window.size == 4)
+                assertTrue(handedOff.window.size == 5)
             } finally {
                 model.close()
             }

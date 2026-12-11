@@ -21,16 +21,26 @@ internal val HistoryProjectionItem.oldestStorageIndex: Int
     get() = when (this) {
         is HistoryProjectionItem.Stable -> descriptor.index
         is HistoryProjectionItem.WorkGroup -> indexRange.first
+        is HistoryProjectionItem.MessageCommitGroup -> key.commitIndex
     }
 
 internal val HistoryProjectionItem.newestStorageIndex: Int
     get() = when (this) {
         is HistoryProjectionItem.Stable -> descriptor.index
         is HistoryProjectionItem.WorkGroup -> indexRange.last
+        is HistoryProjectionItem.MessageCommitGroup -> workIndexRange.last.takeUnless { workIndexRange.isEmpty() } ?: key.commitIndex
     }
 
 internal val HistoryProjectionItem.rowKey: HistoryRowKey
     get() = when (this) {
         is HistoryProjectionItem.Stable -> descriptor.key
         is HistoryProjectionItem.WorkGroup -> HistoryRowKey(anchorIndex, -1)
+        is HistoryProjectionItem.MessageCommitGroup -> key
+    }
+
+internal val HistoryProjectionItem.isOpenWorkSpanRow: Boolean
+    get() = when (this) {
+        is HistoryProjectionItem.Stable -> descriptor.source == HistoryItemSource.Work || descriptor.kind == HistoryItemKind.MessageCommit
+        is HistoryProjectionItem.MessageCommitGroup -> true
+        is HistoryProjectionItem.WorkGroup -> false
     }

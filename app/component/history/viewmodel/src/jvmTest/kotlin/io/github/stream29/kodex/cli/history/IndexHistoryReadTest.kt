@@ -13,6 +13,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
@@ -34,6 +37,59 @@ import kotlin.time.Instant
 import kotlin.time.TimeSource
 
 val indexHistoryReadTest by testSuite {
+    test("an open span folds sealed notes across page boundaries without reading their actions") {
+        val storage = historyStorage()
+        val leading = storage.commit(historyWork(1))
+        val first = storage.appendMessageCommit("first\nfull text").index
+        val action = storage.commit(historyWork(2))
+        val retry = storage.commit(StableRetry(1, "retry"))
+        val empty = storage.appendMessageCommit("empty").index
+        val last = storage.appendMessageCommit("flat tail").index
+        val error = storage.commit(StableError("error"))
+        val trailing = storage.commit(historyWork(3))
+        val counted = CountingHistoryStorage(storage)
+        val full = counted.readHistoryPage(trailing, trailing)
+        assertEquals(listOf(trailing, error, last, empty, retry, first, leading), full.items.map { it.rowKey.commitIndex })
+        val group = assertIs<HistoryProjectionItem.MessageCommitGroup>(full.items[5])
+        assertEquals("first\nfull text", group.message)
+        assertEquals(action..retry, group.workIndexRange)
+        assertEquals(1, group.workItemCount)
+        assertEquals(0, assertIs<HistoryProjectionItem.MessageCommitGroup>(full.items[3]).workItemCount)
+        assertIs<StableMessageCommit>(assertIs<HistoryProjectionItem.Stable>(full.items[2]).descriptor.event)
+        assertEquals(2, counted.workTimeline.valuesReturned)
+        assertEquals(1, counted.summarizeWorkIntervalsCalls)
+
+        val backward = mutableListOf<HistoryProjectionItem>()
+        var cursor: Int? = trailing
+        while (cursor != null) {
+            val page = storage.readHistoryPage(cursor, trailing, size = 1)
+            backward += page.items
+            cursor = page.nextOlderIndex
+        }
+        assertEquals(full.items, backward)
+        val forward = mutableListOf<HistoryProjectionItem>()
+        var after = 0
+        while (true) {
+            val page = storage.readNewerHistoryChunk(after, trailing) ?: break
+            forward.addAll(0, page.items)
+            after = page.items.first().rowKey.commitIndex
+        }
+        assertEquals(full.items, forward)
+    }
+
+    test("a sealing index emits a group even when only message commits are present") {
+        val storage = historyStorage()
+        val first = storage.appendMessageCommit("one").index
+        val last = storage.appendMessageCommit("two").index
+        val anchor = storage.commit(historyAssistant("done"))
+        val page = storage.readHistoryPage(anchor, anchor)
+        val group = assertIs<HistoryProjectionItem.WorkGroup>(page.items[1])
+        assertEquals(first..last, group.indexRange)
+        assertEquals(anchor, group.anchorIndex)
+        assertEquals(0, group.itemCount)
+        assertEquals(2, group.messageCommitCount)
+    }
+
     test("multi-page projection matches structural reads in both directions across sealed groups") {
         val storage = historyStorage()
         for (index in 1..2_100) {
@@ -141,6 +197,7 @@ val indexHistoryReadTest by testSuite {
                 when (item) {
                     is HistoryProjectionItem.Stable -> item.descriptor.index
                     is HistoryProjectionItem.WorkGroup -> item.indexRange.last
+                    is HistoryProjectionItem.MessageCommitGroup -> item.key.commitIndex
                 }
             },
         )

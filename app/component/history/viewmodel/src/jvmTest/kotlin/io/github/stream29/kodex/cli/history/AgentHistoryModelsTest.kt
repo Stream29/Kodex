@@ -7,6 +7,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpPlanUpdate
@@ -27,9 +29,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
+import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
+import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
+import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.history.contract.item.ContextCompactionHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
@@ -53,6 +60,8 @@ import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewMod
 import io.github.stream29.kodex.app.history.contract.item.TurnStatusHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemState
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
@@ -62,6 +71,8 @@ import kotlinx.serialization.json.JsonPrimitive
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
@@ -81,6 +92,91 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val agentHistoryModelsTest by testSuite {
+    test("work group expansion reads only note summaries; collapsing it cancels and releases note actions") {
+        withContext(Dispatchers.Default) {
+            val storage = HistoryTestBinding().storage
+            storage.commit(userMessage("prompt"))
+            val leading = storage.commit(textTool("bare action"))
+            val first = storage.appendMessageCommit("first\nfull note")
+            val a = storage.commit(textTool("first nested action"))
+            val b = storage.commit(textTool("second nested action"))
+            val last = storage.appendMessageCommit("no actions")
+            val end = storage.commit(userMessage("seal the group"))
+            val reads = mutableListOf<IntRange>()
+            val summaries = mutableListOf<List<WorkIntervalRange>>()
+            val started = CompletableDeferred<Unit>()
+            val cancelled = CompletableDeferred<Unit>()
+            var holdActions = true
+            val proxy = object : KodexAgentStorage by storage {
+                override suspend fun getFirstCommitsIn(
+                    range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
+                ): List<IndexedAgentCommit> {
+                    if (types == AgentCommitType.WorkTypes) {
+                        reads += range
+                        if (range == a..b && holdActions) {
+                            started.complete(Unit)
+                            try { awaitCancellation() } finally { cancelled.complete(Unit) }
+                        }
+                    }
+                    return storage.getFirstCommitsIn(range, types, limit, expectedRevertClock)
+                }
+
+                override suspend fun summarizeWorkIntervals(ranges: List<WorkIntervalRange>): List<WorkIntervalSummary> {
+                    summaries += ranges
+                    return storage.summarizeWorkIntervals(ranges)
+                }
+            }
+            val model = createAgentHistoryViewModel(
+                AgentHistorySource(proxy, storage.latestIndexFlow, head = storage.head), supervisorChildScope(), MutableStateFlow(false),
+            )
+            try {
+                val window = model.awaitHistoryItems { it.size == 3 && it.keyAt(0) == HistoryRowKey(end, 0) }
+                val group = assertIs<WorkGroupHistoryItemViewModel>(window.peek(1))
+                assertEquals(3, group.itemCount)
+                assertEquals(2, group.messageCommitCount)
+                assertEquals(emptyList(), reads)
+                assertTrue(model.contains(window.generation, first.index))
+                group.expand()
+                val expanded = assertIs<WorkGroupHistoryItemState.Expanded>(awaitState(group.state) { it is WorkGroupHistoryItemState.Expanded })
+                assertEquals(listOf(last.index, first.index, leading), expanded.children.map { it.index })
+                assertEquals(listOf(leading..leading), reads)
+                assertEquals(listOf(WorkIntervalRange(a, b)), summaries.last())
+                val leaf = assertIs<MessageCommitHistoryItemViewModel>(expanded.children.first())
+                leaf.toggle()
+                assertEquals(MessageCommitHistoryItemState.Leaf, leaf.state.value)
+                val note = assertIs<MessageCommitHistoryItemViewModel>(expanded.children[1])
+                assertEquals(first.index, note.commitIndex)
+                assertEquals("first\nfull note", note.message)
+                assertEquals(2, note.workItemCount)
+                note.toggle()
+                withTimeout(5.seconds) { started.await() }
+                assertIs<MessageCommitHistoryItemState.Expanding>(note.state.value)
+                group.collapse()
+                withTimeout(5.seconds) { cancelled.await() }
+                assertEquals(MessageCommitHistoryItemState.Collapsed, note.state.value)
+
+                holdActions = false
+                group.expand()
+                val reopened = assertIs<WorkGroupHistoryItemState.Expanded>(awaitState(group.state) { it is WorkGroupHistoryItemState.Expanded })
+                val reopenedNote = assertIs<MessageCommitHistoryItemViewModel>(reopened.children[1])
+                assertNotSame(note, reopenedNote)
+                reopenedNote.toggle()
+                val actions = assertIs<MessageCommitHistoryItemState.Expanded>(
+                    awaitState(reopenedNote.state) { it is MessageCommitHistoryItemState.Expanded },
+                )
+                assertEquals(listOf(b, a), actions.children.map { it.index })
+                val tool = assertIs<ToolHistoryItemViewModel>(actions.children.first())
+                tool.expand()
+                assertIs<ToolHistoryItemState.Expanded>(tool.state.value)
+                group.collapse()
+                assertEquals(MessageCommitHistoryItemState.Collapsed, reopenedNote.state.value)
+                assertIs<ToolHistoryItemState.Collapsed>(tool.state.value)
+            } finally {
+                model.close()
+            }
+        }
+    }
+
     test("message timestamp reads are exact and reject stale generations without changing content") {
         coroutineScope {
             try {
@@ -229,6 +325,7 @@ val agentHistoryModelsTest by testSuite {
                 model.awaitReady(itemCount = 2, hasOlder = false)
                 val window = model.historyItems.value
                 val group = assertIs<WorkGroupHistoryItemViewModel>(window[1])
+                assertEquals(0, group.messageCommitCount)
 
                 assertIs<WorkGroupHistoryItemState.Collapsed>(
                     awaitState(group.state) { state ->
@@ -1006,6 +1103,7 @@ private val HistoryItemViewModel.storageIndex: Int
         is ContextCompactionHistoryItemViewModel -> index
         is TurnStatusHistoryItemViewModel -> index
         is WorkGroupHistoryItemViewModel -> indexRange.last
+        is MessageCommitHistoryItemViewModel -> commitIndex
         is io.github.stream29.kodex.app.history.contract.item.ObservationHistoryItemViewModel -> index
     }
 

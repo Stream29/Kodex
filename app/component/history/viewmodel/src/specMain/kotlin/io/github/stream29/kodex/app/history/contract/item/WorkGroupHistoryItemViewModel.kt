@@ -8,7 +8,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
 
 /**
- * One folded run of Reasoning, ordinary-tool, and patch items.
+ * One sealed span of work items and progress notes.
  *
  * The collapsed form retains only its sparse storage range, count, and collapsed state. Concrete
  * nested child ViewModels exist only in [WorkGroupHistoryItemState.Expanded].
@@ -17,8 +17,9 @@ public interface WorkGroupHistoryItemViewModel : HistoryItemViewModel {
     /** Non-empty sparse storage span covered by this group, with a non-negative first index. */
     public val indexRange: IntRange
 
-    /** Number of stable items represented by this group; always positive. */
+    /** Number of work items, including those nested under progress notes. */
     public val itemCount: Int
+    public val messageCommitCount: Int get() = 0
 
     public val state: StateFlow<WorkGroupHistoryItemState>
 
@@ -60,8 +61,7 @@ public sealed interface WorkGroupHistoryItemState {
     }
 
     /**
-     * Exact newest-first child ViewModels are published atomically and retained until explicit
-     * collapse. Their count and boundary indices match the owning group's public properties.
+     * Bare work items and [MessageCommitHistoryItemViewModel]s, newest first, retained until collapse.
      * @throws IllegalArgumentException if [children] is empty or not strictly newest-first, or
      * [elapsed] is negative or infinite.
      */
@@ -74,17 +74,22 @@ public sealed interface WorkGroupHistoryItemState {
             require(children.isNotEmpty()) {
                 "An expanded history work group must contain at least one child."
             }
-            require(childKeys.size == children.size && childKeys.indices.all { childKeys[it].commitIndex == children[it].index })
-            require(childKeys.zipWithNext().all { (newer, older) ->
-                newer.commitIndex > older.commitIndex ||
-                    (newer.commitIndex == older.commitIndex && newer.ordinal > older.ordinal)
-            }) {
-                "History work group children must be strictly newest-first."
-            }
+            requireNewestFirstChildren(children, childKeys)
             requireHistoryItemElapsed(elapsed)
         }
     }
 
     /** Nested-child loading failed; the View renders the red error fallback. */
     public data class Failed(public val failure: HistoryReadFailure) : WorkGroupHistoryItemState
+}
+
+internal fun requireNewestFirstChildren(
+    children: List<WorkGroupChildHistoryItemViewModel>,
+    childKeys: List<HistoryRowKey>,
+) {
+    require(childKeys.size == children.size && childKeys.indices.all { childKeys[it].commitIndex == children[it].index })
+    require(childKeys.zipWithNext().all { (newer, older) ->
+        newer.commitIndex > older.commitIndex ||
+            (newer.commitIndex == older.commitIndex && newer.ordinal > older.ordinal)
+    }) { "History children must be strictly newest-first." }
 }

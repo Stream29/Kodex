@@ -2,16 +2,42 @@ package io.github.stream29.kodex.cli.history
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.openai.WebSearchAction
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 val builtInHistoryFormattingTest by testSuite {
+    test("terminal history distinguishes an opaque disconnected terminal from a legacy exited session") {
+        val ref = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val disconnected = StableTerminalExitedEvent(
+            terminalId = ref, name = "Check output", command = "printf ok", status = StableTerminalExitedEvent.Status.Disconnected,
+        )
+        assertEquals("Check output (terminal ${ref.value}: disconnected (exit code unknown))", disconnected.terminalExitSummary())
+        assertEquals("failed", disconnected.terminalExitHistoryStatus())
+        val legacy = StableTerminalExitedEvent(7, "Check output", "printf ok", 0)
+        assertEquals("Check output (terminal #7: exit 0)", legacy.terminalExitSummary())
+        assertEquals("completed", legacy.terminalExitHistoryStatus())
+    }
+
+    test("recorded terminal context includes the timeout and notification setting") {
+        val args = SpawnTerminalArguments("printf ok", "Check output", timeout = 0, notifyOnExit = false)
+        assertEquals("spawn_terminal; timeout=0 seconds; notify_on_exit=false", args.expandedCommandContext())
+    }
+
+    test("work group title falls back to commits only when there are no actions") {
+        assertEquals("Take 1 action", workGroupTitle(1, 3))
+        assertEquals("Take 2 actions", workGroupTitle(2, 1))
+        assertEquals("1 commit", workGroupTitle(0, 1))
+        assertEquals("3 commits", workGroupTitle(0, 3))
+    }
+
     test("turn aborted titles map every abort reason cleanly") {
         assertEquals("Turn cancelled", StableTurnAborted(TurnAbortReason.Cancelled).historyTitle())
         assertEquals("Turn interrupted", StableTurnAborted(TurnAbortReason.Interrupted).historyTitle())

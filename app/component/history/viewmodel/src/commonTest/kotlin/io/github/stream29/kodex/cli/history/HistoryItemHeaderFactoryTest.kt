@@ -35,7 +35,10 @@ import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.unifiedexec.TerminalExecutionStatus
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
+import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
 import io.github.stream29.kodex.utils.applypatch.Patch
 import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
 import kotlinx.coroutines.coroutineScope
@@ -51,6 +54,36 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 
 val historyItemHeaderFactoryTest by testSuite {
+    test("spawn terminal and legacy stdin calls retain their specialized read-only headings") {
+        val output = UnifiedExecOutput("chunk", 0.1, originalTokenCount = 0, output = "")
+        val spawn = StableCommandExecution(
+            "spawn",
+            action = StableCommandExecutionAction.SpawnTerminal(SpawnTerminalArguments("printf ok", "Check output", 7)),
+            result = StableCommandExecutionResult.Output(output),
+        )
+        val header = assertIs<ToolHistoryItemHeader.CommandExecution>(spawn.toHistoryHeader(8.milliseconds))
+        assertEquals(CommandExecutionHistoryAction.Run("Check output"), header.action)
+        assertEquals(CommandExecutionHistoryResult.Output(null, null), header.result)
+        assertEquals(
+            CommandExecutionHistoryResult.Failure,
+            assertIs<ToolHistoryItemHeader.CommandExecution>(spawn.copy(
+                result = StableCommandExecutionResult.Output(output.copy(status = TerminalExecutionStatus.Disconnected)),
+            ).toHistoryHeader(8.milliseconds)).result,
+        )
+        for ((chars, action) in listOf("" to CommandExecutionHistoryAction.Wait(7), "q" to CommandExecutionHistoryAction.Interact(7))) {
+            val stdin = spawn.copy(action = StableCommandExecutionAction.WriteStdin(
+                WriteStdinArguments(sessionId = 7, chars = chars, yieldTimeMillis = 100),
+            ))
+            assertEquals(action, assertIs<ToolHistoryItemHeader.CommandExecution>(stdin.toHistoryHeader(8.milliseconds)).action)
+        }
+    }
+
+    test("mailbox await headings use the display message") {
+        val args = AwaitEventArguments(message = "Wait for a mailbox event", timeoutSeconds = 30)
+        val await = StableAwait("call", arguments = args, result = StableAwaitEventResult.Failure("timeout"))
+        assertEquals(ToolHistoryItemHeader.Summary(args.displayMessage, "failed", 2.milliseconds), await.toHistoryHeader(2.milliseconds))
+    }
+
     test("ACP tool titles are semantic, bounded, and relative only inside the workspace") {
         fun input(vararg fields: Pair<String, String>) = JsonObject(fields.associate { it.first to JsonPrimitive(it.second) })
         fun title(kind: String, raw: JsonObject, summary: String? = null) =
@@ -213,7 +246,8 @@ val historyItemHeaderFactoryTest by testSuite {
             val context = HistoryItemLoadContext(
                 AgentHistorySource(storage, MutableStateFlow(6), MutableStateFlow(false)),
                 this,
-            ) { true }
+                isGenerationCurrent = { true },
+            )
             for (name in listOf("Run a command", "Inspect fixture output")) {
                 val event = StableCommandExecution(
                     callId = "command",

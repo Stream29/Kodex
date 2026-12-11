@@ -26,8 +26,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaR
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
@@ -47,13 +45,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpd
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.cli.history.HistoryTextStyle as TextStyle
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
+import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
@@ -94,10 +93,12 @@ public actual fun HistoryEventContent(
                 )
             is StableTerminalExitedEvent -> renderer.TerminalExit(
                 summary = terminalExitSummary(),
-                status = if (exitCode == 0) "completed" else "failed",
+                status = terminalExitHistoryStatus(),
                 expansionKey = this,
             ) {
                 renderer.Text(name, TextStyle.Dim)
+                renderer.Text("Terminal: ${terminalHistoryId()}", TextStyle.Dim)
+                renderer.Text("Status: ${terminalExitOutcome()}", TextStyle.Dim)
                 renderer.Text(command, TextStyle.Normal)
             }
             is StableAskUserEvent -> renderer.RequestUserInput(this, elapsed)
@@ -112,7 +113,6 @@ public actual fun HistoryEventContent(
             is StablePatch -> renderer.StablePatch(this)
             is StableAwait -> renderAwaitEvent()
             is StableCommandExecution -> HistoryCommandContent(this, renderer)
-            is StableSetCwd -> renderSetCwd()
             is StableFallbackJsonTool -> renderFallbackJsonTool()
             is StableAcpToolCall -> renderAcpToolCall()
             is StableReadMedia -> renderReadMedia()
@@ -123,23 +123,27 @@ public actual fun HistoryEventContent(
 }
 
 internal fun StableTerminalExitedEvent.terminalExitSummary(): String =
-    "$name (exit $exitCode)"
+    "$name (terminal ${terminalHistoryId()}: ${terminalExitOutcome()})"
+
+internal fun StableTerminalExitedEvent.terminalExitHistoryStatus(): String =
+    if (status == StableTerminalExitedEvent.Status.Exited && exitCode == 0) "completed" else "failed"
+
+private fun StableTerminalExitedEvent.terminalHistoryId(): String = terminalId?.value ?: "#$sessionId"
+
+private fun StableTerminalExitedEvent.terminalExitOutcome(): String = when (status) {
+    StableTerminalExitedEvent.Status.Disconnected -> "disconnected (exit code unknown)"
+    StableTerminalExitedEvent.Status.Exited -> exitCode?.let { "exit $it" } ?: "exited (exit code unknown)"
+}
 
 internal val LocalHistoryRenderer = staticCompositionLocalOf<HistoryContentRenderer> {
     error("History content requires a renderer")
 }
-
-internal val LocalHistoryEnvironmentNames = staticCompositionLocalOf<Map<String, String>> { emptyMap() }
 
 @Composable
 public actual fun HistoryEventContent(
     event: PendingRecord, renderer: HistoryContentRenderer, shellSessions: AgentShellSessionRegistry?,
 ) {
     CompositionLocalProvider(LocalHistoryRenderer provides renderer) { with(event) { when (this) {
-        is PendingSetCwd -> BuiltInToolEvent("Changing working directory", toolName, "running", callId) {
-            rawCwd.takeIf(String::isNotBlank)?.let { RecordedField("Requested path", it) }
-        }
-
         is PendingAcpToolCall -> ToolEvent(
             summary = acpHistoryTitle(title, kind, summary, rawInput, locations).display(LocalHistoryCwd.current),
             rawName = null,
@@ -152,7 +156,7 @@ public actual fun HistoryEventContent(
         is PendingPatch -> renderer.PendingPatch(diff)
         is PendingPlanUpdate -> HistoryPlanContent(this, renderer)
         is PendingAwait -> ToolEvent(
-            summary = arguments.name,
+            summary = arguments.displayMessage,
             rawName = "await_event",
             status = "running",
             expansionKey = callId,
@@ -162,6 +166,16 @@ public actual fun HistoryEventContent(
         }
 
         is PendingCommandExecution -> renderCommandExecution(shellSessions)
+        is PendingSpawnTerminalAwait -> ToolEvent(
+            summary = arguments.name,
+            rawName = toolName,
+            status = "running",
+            expansionKey = callId,
+        ) {
+            section("Arguments") { arguments.renderDetails() }
+            section("Process") { Detail("Terminal", terminalId.value) }
+            section("Deadline") { Detail("Deadline", timeoutAt.toString()) }
+        }
 
         is PendingReadMedia -> ToolEvent(
             summary = arguments.ongoingToolSummary(),
@@ -319,20 +333,6 @@ private fun PendingCommandExecution.renderCommandExecution(
 }
 
 @Composable
-private fun StableSetCwd.renderSetCwd() {
-    val cwd = setCwdHistoryPresentation(LocalHistoryEnvironmentNames.current)
-    val status = when (result) {
-        is StableSetCwdResult.Success -> "succeeded"
-        is StableSetCwdResult.Failure -> "failed"
-    }
-    BuiltInToolEvent(cwd.summary, "set_cwd", status, callId) {
-        cwd.from?.let { RecordedField("From", it) }
-        cwd.to?.let { RecordedField("To", it) }
-        cwd.failureReason?.let { LocalHistoryRenderer.current.RecordedError(it, TextStyle.Normal) }
-    }
-}
-
-@Composable
 private fun StableFallbackJsonTool.renderFallbackJsonTool() {
     val toolName = qualifiedName(name, namespace)
     if (isReadOnlyUtility(toolName)) {
@@ -435,7 +435,7 @@ private fun StableReadMedia.renderReadMedia() {
 @Composable
 private fun StableAwait.renderAwaitEvent() {
     BuiltInToolEvent(
-        summary = arguments.name,
+        summary = arguments.displayMessage,
         firstLine = "await_event",
         status = when (result) {
             is StableAwaitEventResult.Output -> "succeeded"
@@ -443,7 +443,8 @@ private fun StableAwait.renderAwaitEvent() {
         },
         expansionKey = callId,
     ) {
-        RecordedField("events", arguments.events.joinToString("\n") { it.description() })
+        arguments.timeoutSeconds?.let { RecordedField("timeout", "$it seconds") }
+        if (arguments.events.isNotEmpty()) RecordedField("events", arguments.events.joinToString("\n") { it.description() })
         when (val outcome = result) {
             is StableAwaitEventResult.Output -> RecordedField("timestamp", outcome.value.timestamp.toString())
             is StableAwaitEventResult.Failure -> RecordedErrorField("error", outcome.message)
@@ -481,7 +482,7 @@ private fun PendingInvalidToolCall.renderInvalidToolCall() {
 }
 
 private fun invalidToolTitle(displayName: String, function: Boolean): String = when {
-    function && (displayName == "exec_command" || displayName == "await_event") ->
+    function && displayName in setOf("spawn_terminal", "exec_command", "await_event") ->
         functionToolSummary(displayName, null, failed = false)
     else -> "Model emitted an invalid tool call"
 }
@@ -589,8 +590,19 @@ private fun PendingCommandExecutionAction.renderDetails(
 ) {
     when (this) {
         is PendingCommandExecutionAction.ExecCommand -> arguments.renderDetails(textStyle)
+        is PendingCommandExecutionAction.SpawnTerminal -> arguments.renderDetails(textStyle)
         is PendingCommandExecutionAction.WriteStdin -> arguments.renderDetails(sourceArguments, textStyle)
     }
+}
+
+@Composable
+private fun SpawnTerminalArguments.renderDetails(textStyle: TextStyle = TextStyle.Normal) {
+    Detail("Command", cmd, textStyle)
+    workdir?.takeIf(String::isNotBlank)?.let { Detail("Working directory", it, textStyle) }
+    shell?.let { Detail("Shell", it.path.toString(), textStyle) }
+    Detail("Timeout", "$timeout seconds", textStyle)
+    Detail("Notify on exit", notifyOnExit.toString(), textStyle)
+    Detail("Output limit", "$maxOutputTokens tokens", textStyle)
 }
 
 @Composable
@@ -626,6 +638,7 @@ private fun ReadMediaToolArguments.renderDetails(
 
 @Composable
 private fun AwaitEventArguments.renderDetails() {
+    timeoutSeconds?.let { Detail("Timeout", "$it seconds") }
     for (event in events) Detail("Event", event.description())
 }
 
@@ -639,7 +652,7 @@ internal fun AwaitEventInput.description(): String = when (this) {
 }
 
 private fun PendingCommandExecutionAction.activeSessionId(): Int? = when (this) {
-    is PendingCommandExecutionAction.ExecCommand -> null
+    is PendingCommandExecutionAction.ExecCommand, is PendingCommandExecutionAction.SpawnTerminal -> null
     is PendingCommandExecutionAction.WriteStdin -> arguments.sessionId
 }
 
@@ -748,6 +761,7 @@ private fun PendingCommandExecutionAction.ongoingToolSummary(
     sourceArguments: ExecCommandArguments? = null,
 ): String = when (this) {
     is PendingCommandExecutionAction.ExecCommand -> arguments.name
+    is PendingCommandExecutionAction.SpawnTerminal -> arguments.name
     is PendingCommandExecutionAction.WriteStdin -> arguments.ongoingToolSummary(sourceArguments)
 }
 

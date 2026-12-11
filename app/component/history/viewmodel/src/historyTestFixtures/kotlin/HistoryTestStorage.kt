@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -54,6 +55,15 @@ internal class HistoryTestStorage(initial: KodexAgentSettings? = null) : Observa
     suspend fun commit(commits: List<AgentCommit>, timestamp: Instant = Clock.System.now()): Int =
         mutex.withLock { append(commits, timestamp) }
 
+    suspend fun appendMessageCommit(
+        message: String,
+        timestamp: Instant = Clock.System.now(),
+        expectedRevertClock: RevertClock? = null,
+    ): IndexedAgentCommit = mutex.withLock {
+        verify(expectedRevertClock)
+        groups[append(listOf(StableMessageCommit(message)), timestamp)].single()
+    }
+
     suspend fun revert(untilExclusive: Int) {
         mutex.withLock {
             if (untilExclusive <= groups.lastIndex) groups.subList(untilExclusive, groups.size).clear()
@@ -67,7 +77,7 @@ internal class HistoryTestStorage(initial: KodexAgentSettings? = null) : Observa
     override suspend fun currentMainTrackFrontier(): MainTrackFrontier =
         mutex.withLock {
             MainTrackFrontier(head.value.revertClock, TurnClock(0), groups.indexOfLast { group ->
-                group.any { it.commit.commitType !in AgentCommitType.AskUserTypes }
+                group.any { it.commit.commitType in AgentCommitType.MainTrackTypes }
             })
         }
 
@@ -100,8 +110,14 @@ internal class HistoryTestStorage(initial: KodexAgentSettings? = null) : Observa
     override suspend fun summarizeWorkIntervals(ranges: List<WorkIntervalRange>): List<WorkIntervalSummary> =
         mutex.withLock {
             ranges.map { range ->
-                val work = read(range.toIntRange(), AgentCommitType.WorkTypes, Int.MAX_VALUE, false)
-                WorkIntervalSummary(work.firstOrNull()?.index, work.lastOrNull()?.index, work.size, work.lastOrNull()?.createdAt)
+                val span = read(range.toIntRange(), AgentCommitType.WorkSpanTypes, Int.MAX_VALUE, false)
+                WorkIntervalSummary(
+                    firstIndex = span.firstOrNull()?.index,
+                    lastIndex = span.lastOrNull()?.index,
+                    itemCount = span.count { it.commit.commitType in AgentCommitType.WorkTypes },
+                    lastCreatedAt = span.maxOfOrNull { it.createdAt },
+                    messageCommitCount = span.count { it.commit.commitType in AgentCommitType.MessageCommitTypes },
+                )
             }
         }
 }

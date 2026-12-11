@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import kotlin.time.Duration
 
@@ -19,6 +20,27 @@ public interface HistoryItemRenderer : HistoryContentRenderer {
         group: WorkGroupHistoryItemViewModel, value: String, elapsed: Duration,
         disclosure: HistoryDisclosureState, onClick: () -> Unit,
     )
+    /** Render the complete note. A null [disclosure] marks a leaf and must not show a toggle. */
+    @Composable public fun MessageCommitHeading(
+        item: MessageCommitHistoryItemViewModel,
+        disclosure: HistoryDisclosureState?,
+        onToggle: () -> Unit,
+    ) {
+        Text(item.message, HistoryTextStyle.Bold)
+        if (disclosure != null) {
+            val count = "${item.workItemCount} ${if (item.workItemCount == 1) "action" else "actions"}"
+            val label = when (disclosure) {
+                HistoryDisclosureState.Collapsed -> "Show $count"
+                HistoryDisclosureState.Loading -> "Loading $count"
+                HistoryDisclosureState.Expanded -> "Hide $count"
+            }
+            Collapsed(label, "", item.elapsed, onToggle)
+        }
+    }
+
+    /** Called once per nesting level to mount a group's children. */
+    @Composable public fun NestedItems(content: @Composable () -> Unit) { content() }
+
     @Composable public fun Collapsed(
         summary: String, status: String, elapsed: Duration, onClick: () -> Unit,
     )

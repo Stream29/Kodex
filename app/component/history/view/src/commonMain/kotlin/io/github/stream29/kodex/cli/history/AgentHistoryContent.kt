@@ -36,7 +36,6 @@ public actual fun AgentHistoryContent(
         else -> null
     }
     val markerKey = marker?.let { HistoryMarkerKey(window.generation, it) }
-    val environmentNames = model.environmentNames.collectAsState().value
     val latestKey = streaming?.historyIdentity()
         ?: pendingFailureKey
         ?: pending.firstOrNull()?.let { PendingHistoryKey(window.generation, it.historyIdentity(0)) }
@@ -44,8 +43,7 @@ public actual fun AgentHistoryContent(
         ?: window.takeIf { it.size > 0 }?.peek(0)
         ?: markerKey
         ?: if (load == AgentHistoryLoadState.LoadingOlder) OlderHistoryLoadingKey else null
-    CompositionLocalProvider(LocalHistoryEnvironmentNames provides environmentNames) {
-        renderer.List(model, window, follows, effect, prefix, latestKey) { list ->
+    renderer.List(model, window, follows, effect, prefix, latestKey) { list ->
         streaming?.let { output ->
             list.Row(output.historyIdentity(), output.historyContentType()) {
                 renderer.StreamingItem(model, window.generation, output) {
@@ -86,12 +84,11 @@ public actual fun AgentHistoryContent(
             is AgentHistoryLoadState.Failed -> list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
                 renderer.Marker("History error: ${load.message}", true)
             }
-                AgentHistoryLoadState.Ready -> if (streaming == null && pending.isEmpty() && pendingFailure == null &&
-                    marker == HistoryMarker.Empty
-                ) {
-                    list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
-                        renderer.Marker("No conversation history items", false)
-                    }
+            AgentHistoryLoadState.Ready -> if (streaming == null && pending.isEmpty() && pendingFailure == null &&
+                marker == HistoryMarker.Empty
+            ) {
+                list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
+                    renderer.Marker("No conversation history items", false)
                 }
             }
         }
@@ -100,6 +97,7 @@ public actual fun AgentHistoryContent(
 
 private fun HistoryItemViewModel.historyContentType(): HistoryContentType = when (this) {
     is MessageHistoryItemViewModel -> HistoryContentType.Message
+    is MessageCommitHistoryItemViewModel -> HistoryContentType.MessageCommit
     is ReasoningHistoryItemViewModel -> HistoryContentType.Reasoning
     is ToolHistoryItemViewModel, is RequestUserInputHistoryItemViewModel,
     is PlanUpdateHistoryItemViewModel -> HistoryContentType.CompletedTool
@@ -151,5 +149,5 @@ private data object CompactingHistoryKey
 private enum class HistoryMarker { Loading, Failure, PendingFailure, Empty }
 private enum class HistoryContentType {
     StreamingStatus, StreamingMessage, StreamingReasoning, StreamingTool, Message, Reasoning,
-    CompletedTool, PendingTool, Patch, Context, TurnStatus, WorkGroup, Marker,
+    CompletedTool, PendingTool, Patch, Context, TurnStatus, WorkGroup, MessageCommit, Marker,
 }

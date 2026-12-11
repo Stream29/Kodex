@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEve
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
@@ -22,14 +23,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborte
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
-import io.github.stream29.kodex.app.history.contract.defaultHistoryEnvironmentNamesState
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlin.time.Duration
 import kotlin.time.Instant
@@ -58,6 +57,7 @@ internal enum class HistoryItemSource {
 
 internal enum class HistoryItemKind {
     Message,
+    MessageCommit,
     Reasoning,
     Tool,
     Patch,
@@ -95,6 +95,7 @@ internal fun AgentCommit.toHistoryItemDescriptor(
             -> HistoryItemKind.Message
 
         is StableAskUserEvent -> HistoryItemKind.RequestUserInput
+        is StableMessageCommit -> HistoryItemKind.MessageCommit
         is StableReasoning -> HistoryItemKind.Reasoning
         is CompactionCheckpoint -> HistoryItemKind.ContextCompaction
         is StableTurnAborted -> HistoryItemKind.TurnStatus
@@ -114,15 +115,9 @@ internal class HistoryItemLoadContext(
     private val agentState: AgentHistorySource,
     private val scope: CoroutineScope,
     private val isGenerationCurrent: () -> Boolean,
-    val environmentNames: StateFlow<Map<String, String>>,
     val isAcpExpanded: (String) -> Boolean = { false },
     val clearAcpExpansion: (String) -> Unit = {},
 ) {
-    constructor(
-        agentState: AgentHistorySource,
-        scope: CoroutineScope,
-        isGenerationCurrent: () -> Boolean,
-    ) : this(agentState, scope, isGenerationCurrent, defaultHistoryEnvironmentNamesState())
     fun launch(
         start: CoroutineStart = CoroutineStart.DEFAULT,
         block: suspend () -> Unit,

@@ -12,7 +12,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToo
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.cli.history.AcpHistoryTitle
 import kotlinx.coroutines.flow.StateFlow
@@ -156,6 +155,5 @@ public val ExpandableToolCommit.isOrdinaryHistoryToolEvent: Boolean
         is StableInvalidToolCall,
         is StableReadMedia,
         is StableServerToolSearch,
-        is StableSetCwd,
         is StableWebSearchCall -> true
     }

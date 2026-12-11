@@ -16,8 +16,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolE
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwd
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSetCwdResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryAction
 import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryResult
@@ -28,6 +26,7 @@ import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemHeader
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.WebSearchAction
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
+import io.github.stream29.kodex.tool.unifiedexec.TerminalExecutionStatus
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -50,11 +49,13 @@ internal fun StablePatch.toHistoryHeader(elapsed: Duration): PatchHistoryItemHea
 /** Produces only the lightweight presentation retained before a tool is expanded. */
 internal fun ExpandableToolCommit.toHistoryHeader(
     elapsed: Duration,
-    environmentNames: Map<String, String> = emptyMap(),
 ): ToolHistoryItemHeader = when (this) {
     is StableCommandExecution -> ToolHistoryItemHeader.CommandExecution(
         action = when (val action = action) {
             is StableCommandExecutionAction.ExecCommand ->
+                CommandExecutionHistoryAction.Run(action.arguments.name)
+
+            is StableCommandExecutionAction.SpawnTerminal ->
                 CommandExecutionHistoryAction.Run(action.arguments.name)
 
             is StableCommandExecutionAction.WriteStdin ->
@@ -65,7 +66,9 @@ internal fun ExpandableToolCommit.toHistoryHeader(
                 }
         },
         result = when (val result = result) {
-            is StableCommandExecutionResult.Output -> CommandExecutionHistoryResult.Output(
+            is StableCommandExecutionResult.Output -> if (result.value.status == TerminalExecutionStatus.Disconnected) {
+                CommandExecutionHistoryResult.Failure
+            } else CommandExecutionHistoryResult.Output(
                 exitCode = result.value.exitCode,
                 sessionId = null,
             )
@@ -81,12 +84,11 @@ internal fun ExpandableToolCommit.toHistoryHeader(
     is StableWebSearchCall,
     is StableImageGenerationCall,
     is StablePatch,
-    is StableSetCwd,
     is StableFallbackJsonTool,
     is StableReadMedia -> {
         val status = historyToolStatus()
         ToolHistoryItemHeader.Summary(
-            summary = historyToolSummary(failed = status == "failed", environmentNames = environmentNames),
+            summary = historyToolSummary(failed = status == "failed"),
             status = status,
             elapsed = elapsed,
         )
@@ -99,12 +101,11 @@ internal fun ExpandableToolCommit.toHistoryHeader(
 
 private fun ExpandableToolCommit.historyToolSummary(
     failed: Boolean,
-    environmentNames: Map<String, String> = emptyMap(),
 ): String = when (this) {
-    is StableAwait -> arguments.name
+    is StableAwait -> arguments.displayMessage
     is StableInvalidToolCall -> when (val call = invocation) {
         is InvalidToolInvocation.Function -> when (val tool = qualifiedToolName(call.name, call.namespace)) {
-            "exec_command", "await_event" -> functionToolSummary(tool, null, failed = false)
+            "spawn_terminal", "exec_command", "await_event" -> functionToolSummary(tool, null, failed = false)
             else -> "Model emitted an invalid tool call"
         }
         is InvalidToolInvocation.Custom -> "Model emitted an invalid tool call"
@@ -119,7 +120,6 @@ private fun ExpandableToolCommit.historyToolSummary(
         error("Command execution uses a specialized history header.")
 
     is StablePatch -> "Apply patch"
-    is StableSetCwd -> setCwdHistoryPresentation(environmentNames).summary
     is StableFallbackJsonTool -> functionToolSummary(name, namespace, failed)
     is StableAcpToolCall -> error("ACP uses a specialized summary.")
     is StableReadMedia -> arguments.historySummary(failed)
@@ -140,11 +140,6 @@ private fun ExpandableToolCommit.historyToolStatus(): String = when (this) {
     is StablePatch -> when (result) {
         is StablePatchToolExecutionResult.Success -> "completed"
         is StablePatchToolExecutionResult.Failure -> "failed"
-    }
-
-    is StableSetCwd -> when (result) {
-        is StableSetCwdResult.Success -> "completed"
-        is StableSetCwdResult.Failure -> "failed"
     }
 
     is StableFallbackJsonTool -> success.successHistoryStatus()
@@ -207,7 +202,7 @@ public actual fun functionToolSummary(
     val qualifiedName = qualifiedToolName(name, namespace)
     if (!failed) return when (qualifiedName) {
         "await_event" -> "Wait for events"
-        "exec_command", "shell.run" -> "Run a command"
+        "spawn_terminal", "exec_command", "shell.run" -> "Run a command"
         "write_stdin" -> "Interact with a terminal session"
         "read_media" -> "Read media"
         "view_image" -> "View an image"
@@ -229,7 +224,7 @@ public actual fun functionToolSummary(
     }
     return when (qualifiedName) {
         "await_event" -> "Failed to wait for events"
-        "exec_command", "shell.run" -> "Failed to run a command"
+        "spawn_terminal", "exec_command", "shell.run" -> "Failed to run a command"
         "write_stdin" -> "Failed to interact with a terminal session"
         "read_media" -> "Failed to read media"
         "view_image" -> "Failed to view an image"
