@@ -17,9 +17,9 @@ import io.github.stream29.kodex.app.ui.compose.BrowserSessionDisplay
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.rpc.browser.CloudSessionStatus
 import io.github.stream29.kodex.rpc.local.BackendConnectionState
+import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
@@ -162,6 +162,55 @@ internal val cloudBrowserApplicationTest by testSuite {
                 assertEquals(listOf("open"), host.lifecycle)
             }
         }
+
+        test("turn error toasts and local client store remain active inside the workspace, desktop=$desktop") {
+            val host = HostFixture(desktop)
+            var capturedStore: ClientLocalStore? = null
+            host.workspaceContent = { display ->
+                val store = LocalClientLocalStore.current
+                UiText("Test workspace")
+                SideEffect {
+                    host.visibleSession = display
+                    capturedStore = store
+                }
+            }
+            host.probe.complete(Unit)
+            host.connect.complete(Unit)
+            hostScene(host) { scene ->
+                scene.await { scene.has("Test workspace") && capturedStore != null }
+                assertNotNull(capturedStore)
+                host.toasts.value = listOf(
+                    FrontendToast(11, "Agent #7: Turn execution failed", FrontendToastSeverity.Error, false),
+                )
+                scene.await { scene.has("Agent #7: Turn execution failed") && scene.has("Test workspace") }
+                val toastBounds = scene.bounds("Agent #7: Turn execution failed")
+                assertTrue(toastBounds.top >= 48f, "Error toast must clear top workspace bar: $toastBounds")
+                assertTrue(toastBounds.right <= 752f, "Error toast must clear right tool rail: $toastBounds")
+                scene.click("Dismiss")
+                scene.await { !scene.has("Agent #7: Turn execution failed") }
+                assertTrue(scene.has("Test workspace"))
+                assertEquals(listOf("open"), host.lifecycle)
+            }
+        }
+
+        test("incompatible backend business protocol blocks workspace mount until retry matches v0.15, desktop=$desktop") {
+            val host = HostFixture(desktop)
+            host.protocol = "0.14.0"
+            host.probe.complete(Unit)
+            host.connect.complete(Unit)
+            hostScene(host) { scene ->
+                val title = if (desktop) "Desktop Host Connection Unavailable" else "Cloud Connection Unavailable"
+                val expected = "Cloud backend business protocol (0.14.0) is incompatible with this Web client ($BackendBusinessProtocol)."
+                scene.await { scene.has(title) && scene.has(expected) }
+                scene.assertNoWorkspace()
+                assertTrue(host.lifecycle.isEmpty())
+
+                host.protocol = BackendBusinessProtocol
+                scene.click("Retry")
+                scene.await { scene.has("Test workspace") }
+                assertEquals(listOf("open"), host.lifecycle)
+            }
+        }
     }
 }
 
@@ -175,6 +224,7 @@ private class HostFixture(private val desktop: Boolean = false) : CloudBrowserHo
     val toasts = MutableStateFlow<List<FrontendToast>>(emptyList())
     var signInReason: String? = null
     var authenticated = true
+    var protocol: String = BackendBusinessProtocol
     val lifecycle = mutableListOf<String>()
     val logoutRequests = mutableListOf<CompletableDeferred<Unit>>()
     var reloads = 0
@@ -187,7 +237,7 @@ private class HostFixture(private val desktop: Boolean = false) : CloudBrowserHo
     override fun isHostManaged() = desktop
     override suspend fun fetchSession(): CloudSessionStatus {
         probe.await()
-        return CloudSessionStatus(authenticated, BackendBusinessProtocol,
+        return CloudSessionStatus(authenticated, protocol,
             tokenLabel = if (desktop) "Fixture host label" else "Fixture browser label", hostManagedAuth = desktop)
     }
     override suspend fun withWorkspace(status: CloudSessionStatus, show: suspend (CloudWorkspace) -> Unit) {

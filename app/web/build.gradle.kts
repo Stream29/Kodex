@@ -36,13 +36,11 @@ kotlin {
             dependencies { implementation(project(":utils-local-storage")) }
         }
         commonMain.dependencies {
-            implementation(libs.ktor.http)
             implementation(project(":app-component-application-viewmodel"))
             implementation(project(":app-rpc"))
             implementation(project(":rpc-browser-client"))
             implementation(project(":app-web-renderer"))
             implementation(project(":app-component-widgets"))
-            implementation(libs.kotlinx.serialization.json)
             implementation(compose.runtime)
             implementation(compose.foundation)
             implementation(compose.material3)
