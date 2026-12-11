@@ -14,8 +14,12 @@ kotlin {
         commonMain.dependencies {
             implementation(libs.kotlinx.coroutines.core)
         }
-        commonTest.dependencies {
-            implementation(libs.kotlinx.coroutines.test)
+        commonTest {
+            kotlin.srcDir("../core/src/storageContractTestFixtures/kotlin")
+            dependencies {
+                implementation(libs.kotlinx.coroutines.test)
+                implementation(project(":utils-test-model-dsl"))
+            }
         }
     }
 }
