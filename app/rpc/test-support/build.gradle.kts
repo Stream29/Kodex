@@ -1,5 +1,6 @@
 plugins {
     id("kodex.jvm")
+    id("kodex.jvm-tests")
 }
 
 // Test fixtures only. No production module may depend on this module.
@@ -11,6 +12,7 @@ dependencies {
     api(project(":openai-client"))
     api(project(":openai-client-test"))
     api(project(":openai-models"))
+    api(project(":rpc-client"))
     api(project(":rpc-connection"))
     api(project(":rpc-models"))
     api(project(":rpc-server"))
@@ -18,12 +20,23 @@ dependencies {
     api(libs.kotlinx.coroutines.core)
     api(libs.kotlinx.io.core)
     implementation(project(":agent-eventbus"))
+    implementation(project(":agent-runtime-composition"))
     implementation(project(":agent-runtime-contract"))
     implementation(project(":agent-schedule-contract"))
     implementation(project(":agent-session-test"))
+    implementation(project(":agent-state-contract"))
+    implementation(project(":agent-state-core"))
     implementation(project(":agent-storage-core"))
+    implementation(project(":agent-turn-contract"))
+    implementation(project(":agent-turn-in-memory"))
+    implementation(project(":app-rpc-protocol"))
     implementation(project(":hook-notification"))
     implementation(project(":rpc-in-memory"))
     implementation(project(":utils-coroutines"))
     implementation(project(":utils-kotlinx-io-coroutines"))
+    implementation(project(":utils-rpc-exception"))
+    implementation(libs.kotlinx.serialization.json)
+    testImplementation(libs.kotlinx.coroutines.test)
+    testImplementation(project(":app-component-agent-contract"))
+    testImplementation(project(":app-component-session-contract"))
 }

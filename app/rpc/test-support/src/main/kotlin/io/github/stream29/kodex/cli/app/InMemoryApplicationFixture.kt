@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.app.test.inMemoryBackendBusinessTransport
 import io.github.stream29.kodex.app.test.withInMemoryBackendServices
 import io.github.stream29.kodex.cli.notification.collectNotificationHooks
 import io.github.stream29.kodex.openai.client.OpenAiClient
@@ -7,9 +8,7 @@ import io.github.stream29.kodex.openai.client.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient as ModelClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient as LoginClient
-import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
-import io.github.stream29.kodex.rpc.local.BackendConnectionState
-import io.github.stream29.kodex.rpc.local.FrontendRpcConnection
+import io.github.stream29.kodex.rpc.client.http.businessHttpClient
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.requireUserHomeDirectory
 import kotlinx.coroutines.CoroutineScope
@@ -18,22 +17,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
-import kotlinx.rpc.RpcClient
-
-private class InMemoryFrontendConnection(private val client: RpcClient) : FrontendRpcConnection, RpcClient by client {
-    override val state = MutableStateFlow(BackendConnectionState.Connected)
-    override val failureReason = MutableStateFlow<String?>(null)
-    override val available: Boolean get() = true
-    override fun bindOperation(): RpcClient = client
-    override fun onReconnection(handler: suspend (RpcClient, () -> Boolean) -> Unit) {
-        // Scoped in-memory transport has no network reconnection. Session recovery remains real.
-    }
-}
 
 /** A test fixture, not another production backend bootstrap or a selectable deployment mode. */
 public suspend fun <R> withKodexApplication(
@@ -64,15 +51,16 @@ public suspend fun <R> withKodexApplication(
             collectNotificationHooks(backend.notifications, { backend.settings.unified.current.backend.hooks }, resolvedHome)
         }
         try {
-            withInMemoryRpc(registerServices = { backend.register(this) }) { client ->
-                onPhase(ApplicationStartupPhase.ServicesRegistered)
-                withFrontendApplication(
-                    InMemoryFrontendConnection(client), cwd.toString(), applicationWidth,
-                ) { app ->
-                    onPhase(ApplicationStartupPhase.FrontendReady)
-                    onPhase(ApplicationStartupPhase.RendererStarted)
-                    render(app)
-                }
+            val client = businessHttpClient(inMemoryBackendBusinessTransport(backend))
+            onPhase(ApplicationStartupPhase.ServicesRegistered)
+            withFrontendApplication(
+                services = httpFrontendServices(client),
+                workingDirectory = cwd.toString(),
+                applicationWidth = applicationWidth,
+            ) { app ->
+                onPhase(ApplicationStartupPhase.FrontendReady)
+                onPhase(ApplicationStartupPhase.RendererStarted)
+                render(app)
             }
         } finally {
             withContext(NonCancellable) { hooksOwner.coroutineContext.job.cancelAndJoin() }
