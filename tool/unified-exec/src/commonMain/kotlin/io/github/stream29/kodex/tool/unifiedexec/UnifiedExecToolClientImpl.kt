@@ -32,8 +32,11 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.concurrent.atomics.decrementAndFetch
 import kotlin.concurrent.atomics.incrementAndFetch
 import kotlin.random.Random
+import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.DurationUnit
+import kotlin.time.Instant
 import kotlin.time.TimeSource
 
 private val logger = KotlinLogging.logger {}
@@ -59,8 +62,67 @@ public actual class UnifiedExecToolClient internal constructor(
     public actual override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput {
         arguments.validate()
         val started = TimeSource.Monotonic.markNow()
+        val managed = startProcess(arguments)
+        return try {
+            val read = runUnifiedExecProcessOperation {
+                managed.session.awaitInitialOutput(arguments.yieldTimeMillis.normalizedExecYieldTime())
+            }
+            val wallTime = started.elapsedNow()
+            if (read.exitCode != null) {
+                removeAndClose(managed)
+            }
+            read.toOutput(
+                terminalId = managed.terminalId.takeIf { read.exitCode == null },
+                wallTimeSeconds = wallTime.inWholeNanoseconds / 1_000_000_000.0,
+                maxOutputTokens = arguments.maxOutputTokens,
+            )
+        } catch (error: Throwable) {
+            removeAndClose(managed)
+            throw error
+        }
+    }
+
+    public actual override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart {
+        val started = TimeSource.Monotonic.markNow()
+        // Keep session metadata compatible with legacy terminal controls. Local sessions do not post mailbox notifications.
+        val managed = startProcess(
+            ExecCommandArguments(
+                command = arguments.cmd,
+                name = arguments.name,
+                workdir = arguments.workdir,
+                shell = arguments.shell,
+                yieldTimeMillis = 0L,
+                maxOutputTokens = arguments.maxOutputTokens,
+            ),
+        )
+        return try {
+            val exitCode = managed.completedExitCode()
+            val immediateResult = if (exitCode != null || arguments.timeout == 0L) {
+                managed.snapshotFor(exitCode, arguments.maxOutputTokens, timedOut = false) { started.elapsedNow() }
+            } else {
+                null
+            }
+            SpawnTerminalStart(managed.terminalId, immediateResult)
+        } catch (error: Throwable) {
+            removeAndClose(managed)
+            throw error
+        }
+    }
+
+    public actual override suspend fun snapshotTerminal(
+        terminalId: EnvironmentTerminalRef,
+        maxOutputTokens: Long,
+        startedAt: Instant,
+        timedOut: Boolean,
+    ): UnifiedExecOutput? {
+        require(maxOutputTokens > 0) { "`max_output_tokens` must be positive." }
+        val managed = mutableSessions.value[terminalId] ?: return null
+        return managed.snapshotFor(managed.completedExitCode(), maxOutputTokens, timedOut) { Clock.System.now() - startedAt }
+    }
+
+    private suspend fun startProcess(arguments: ExecCommandArguments): ManagedProcessSession {
         inFlightStarts.incrementAndFetch()
-        val managed = try {
+        return try {
             val shellCommand = runUnifiedExecProcessOperation {
                 arguments.toShellProcessCommand(
                     defaultWorkingDirectory = workingDirectoryProvider(),
@@ -95,35 +157,21 @@ public actual class UnifiedExecToolClient internal constructor(
         } finally {
             inFlightStarts.decrementAndFetch()
         }
-
-        return try {
-            val read = runUnifiedExecProcessOperation {
-                managed.session.awaitInitialOutput(arguments.yieldTimeMillis.normalizedExecYieldTime())
-            }
-            outputFor(managed, read, started.elapsedNow(), arguments.maxOutputTokens)
-        } catch (error: Throwable) {
-            removeAndClose(managed)
-            throw error
-        }
     }
 
-    private suspend fun outputFor(
-        managed: ManagedProcessSession,
-        read: ProcessSessionOutput,
-        wallTime: Duration,
+    private suspend fun ManagedProcessSession.snapshotFor(
+        exitCode: Int?,
         maxOutputTokens: Long,
+        timedOut: Boolean,
+        elapsed: () -> Duration,
     ): UnifiedExecOutput {
-        if (read.exitCode != null) {
-            removeAndClose(managed)
-        }
-        val truncated = read.output.truncateUnifiedExecOutputToTokenBudget(maxOutputTokens)
-        return UnifiedExecOutput(
-            chunkId = nextChunkId(),
-            wallTimeSeconds = wallTime.inWholeNanoseconds / 1_000_000_000.0,
-            exitCode = read.exitCode,
-            originalTokenCount = truncated.originalTokenCount,
-            output = truncated.text,
-            terminalId = managed.terminalId.takeIf { read.exitCode == null },
+        val output = readOutput().renderedBytes().decodeToString()
+        return ProcessSessionOutput(output, exitCode).toOutput(
+            terminalId = terminalId,
+            wallTimeSeconds = elapsed().coerceAtLeast(Duration.ZERO).toDouble(DurationUnit.SECONDS),
+            maxOutputTokens = maxOutputTokens,
+            status = if (exitCode == null) TerminalExecutionStatus.Running else TerminalExecutionStatus.Exited,
+            timedOut = timedOut,
         )
     }
 
@@ -235,7 +283,34 @@ private suspend fun <Result> runUnifiedExecProcessOperation(block: suspend () ->
 private data class ProcessSessionOutput(
     val output: String,
     val exitCode: Int?,
-)
+) {
+    fun toOutput(
+        terminalId: EnvironmentTerminalRef?,
+        wallTimeSeconds: Double,
+        maxOutputTokens: Long,
+        status: TerminalExecutionStatus? = null,
+        timedOut: Boolean = false,
+    ): UnifiedExecOutput {
+        val truncated = output.truncateUnifiedExecOutputToTokenBudget(maxOutputTokens)
+        return UnifiedExecOutput(
+            chunkId = nextChunkId(),
+            wallTimeSeconds = wallTimeSeconds,
+            exitCode = exitCode,
+            originalTokenCount = truncated.originalTokenCount,
+            output = truncated.text,
+            terminalId = terminalId,
+            status = status,
+            timedOut = timedOut,
+        )
+    }
+}
+
+private suspend fun ManagedProcessSession.completedExitCode(): Int? {
+    // The deferred completes only after final output has drained. Check it directly
+    // so a completed exit is visible even before the registry watcher resumes.
+    val completion = session.exitCode
+    return if (completion.isCompleted) runUnifiedExecProcessOperation { completion.await() } else null
+}
 
 private suspend fun ProcessSession.awaitInitialOutput(yieldTime: Duration): ProcessSessionOutput {
     // ShellClient keeps collecting bounded output and flushes it before completing

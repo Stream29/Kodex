@@ -6,6 +6,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.io.files.Path
+import kotlin.time.Instant
 
 private val AlwaysAvailableStateFlow: StateFlow<String?> = MutableStateFlow<String?>(null).asStateFlow()
 
@@ -49,6 +50,25 @@ public interface UnifiedExecClient : AutoCloseable {
      * cannot register a session, or a local process operation fails.
      */
     public suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput
+
+    /**
+     * Starts and registers a terminal without waiting for the caller's timeout.
+     * Returns an immediate result if already terminal or if [SpawnTerminalArguments.timeout] is zero;
+     * otherwise the caller owns waiting and can use [snapshotTerminal] to settle the tool call.
+     */
+    public suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart =
+        throw UnifiedExecToolException("This client does not support spawn_terminal.")
+
+    /**
+     * Reads retained output and state without waiting for exit, consuming output, or closing the terminal.
+     * Returns `null` if no snapshot is available for this ID. [timedOut] describes the caller's wait.
+     */
+    public suspend fun snapshotTerminal(
+        terminalId: EnvironmentTerminalRef,
+        maxOutputTokens: Long,
+        startedAt: Instant,
+        timedOut: Boolean,
+    ): UnifiedExecOutput? = null
 
     /** Requests termination of owned process sessions and releases the client. */
     override fun close()

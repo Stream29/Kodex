@@ -7,6 +7,7 @@ import io.github.stream29.kodex.utils.shellclient.ShellSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.io.files.Path
+import kotlin.time.Instant
 
 /**
  * ShellClient-backed implementation of [UnifiedExecClient].
@@ -19,6 +20,13 @@ public expect class UnifiedExecToolClient : UnifiedExecClient {
     public override val activeSessions: StateFlow<Map<EnvironmentTerminalRef, UnifiedExecProcessSession>>
     public override val hasActiveResidencyClaim: Boolean
     public override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput
+    public override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart
+    public override suspend fun snapshotTerminal(
+        terminalId: EnvironmentTerminalRef,
+        maxOutputTokens: Long,
+        startedAt: Instant,
+        timedOut: Boolean,
+    ): UnifiedExecOutput?
     public override fun close()
 }
 

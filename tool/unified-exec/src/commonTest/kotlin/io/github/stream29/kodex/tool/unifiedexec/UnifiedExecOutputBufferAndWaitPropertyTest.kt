@@ -56,7 +56,12 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.DurationUnit
+import kotlin.time.Instant
 
 private val PropertySeeds: List<Long> = listOf(
     0L,
@@ -487,20 +492,24 @@ private class BoundedReferenceStdoutBuffer(
     private val rawStream = mutableListOf<Byte>()
     private val mutableTotalByteCount = MutableStateFlow(0uL)
     override val totalByteCount: StateFlow<ULong> = mutableTotalByteCount.asStateFlow()
+    var readCount: Int = 0
+        private set
 
     fun append(bytes: ByteArray) {
         for (byte in bytes) rawStream += byte
         mutableTotalByteCount.value = rawStream.size.toULong()
     }
 
-    override suspend fun read(offset: ULong, limit: UInt): StdoutSlice =
-        referenceReadBoundedSlice(
+    override suspend fun read(offset: ULong, limit: UInt): StdoutSlice {
+        readCount += 1
+        return referenceReadBoundedSlice(
             stream = rawStream.toByteArray(),
             headBudget = headBudget,
             tailBudget = tailBudget,
             offset = offset,
             limit = limit,
         )
+    }
 }
 
 internal fun referenceReadBoundedSlice(
@@ -612,6 +621,7 @@ private class PropertyProcessSession(
     override val standardOutput: StdoutBuffer get() = stdoutBuffer
     override val standardError: StdoutBuffer get() = stderrBuffer
     override val exitCode: Deferred<Int> get() = exitCodeDeferred
+    val stdoutReadCount: Int get() = stdoutBuffer.readCount
 
     var closeCount: Int = 0
         private set
@@ -645,6 +655,7 @@ private class PropertyProcessSession(
 private class PropertyShellClient(
     parentScope: CoroutineScope,
     private val quotaByteCount: Int = StdoutBufferDefaultQuotaByteCount,
+    private val onStart: PropertyProcessSession.() -> Unit = {},
 ) : ShellClient {
     private val clientJob: CompletableJob = SupervisorJob(parentScope.coroutineContext[Job])
     override val coroutineContext: CoroutineContext = parentScope.coroutineContext + clientJob
@@ -652,7 +663,10 @@ private class PropertyShellClient(
 
     override suspend fun start(command: ShellProcessCommand): ProcessSession {
         if (!isActive) throw ProcessException("Shell client is closed.")
-        return PropertyProcessSession(this, quotaByteCount).also { sessions += it }
+        return PropertyProcessSession(this, quotaByteCount).also {
+            sessions += it
+            it.onStart()
+        }
     }
 
     override fun close() {
@@ -1329,6 +1343,184 @@ val unifiedExecTimeoutAndChunkingPropertyTest by testSuite(
             } finally {
                 client.close()
                 shellClient.closeAndJoin()
+            }
+        }
+    }
+}
+
+private suspend fun TestScope.withLocalSpawnClient(
+    onStart: PropertyProcessSession.() -> Unit = {},
+    block: suspend (UnifiedExecToolClient, PropertyShellClient) -> Unit,
+) {
+    val shellClient = PropertyShellClient(this, onStart = onStart)
+    val client = UnifiedExecToolClient(
+        workingDirectoryProvider = { Path(".") },
+        settingsProvider = { PropertyShellSettings() },
+        shellClient = shellClient,
+    )
+    try {
+        block(client, shellClient)
+    } finally {
+        client.close()
+        shellClient.closeAndJoin()
+    }
+}
+
+private fun spawnTestArguments(
+    timeout: Long,
+    maxOutputTokens: Long = UnifiedExecDefaultMaxOutputTokens,
+): SpawnTerminalArguments = SpawnTerminalArguments(
+    cmd = "property-cmd",
+    name = "Check local terminal start",
+    timeout = timeout,
+    maxOutputTokens = maxOutputTokens,
+)
+
+private suspend fun UnifiedExecClient.snapshotAfterElapsed(
+    terminalId: EnvironmentTerminalRef,
+    maxOutputTokens: Long,
+    elapsed: Duration,
+    timedOut: Boolean,
+): UnifiedExecOutput {
+    // Snapshot uses the system clock, not the test scheduler. Bracket the read instead of sleeping.
+    val before = Clock.System.now()
+    val startedAt = before - elapsed
+    val snapshot = assertNotNull(snapshotTerminal(terminalId, maxOutputTokens, startedAt, timedOut))
+    val after = (Clock.System.now() - startedAt).coerceAtLeast(Duration.ZERO)
+    val bounds = minOf(elapsed, after).toDouble(DurationUnit.SECONDS)..maxOf(elapsed, after).toDouble(DurationUnit.SECONDS)
+    assertTrue(snapshot.wallTimeSeconds in bounds, "Expected wall time in $bounds; got ${snapshot.wallTimeSeconds}.")
+    return snapshot
+}
+
+val unifiedExecLocalSpawnAndSnapshotTest by testSuite(
+    testConfig = TestConfig.testScope(isEnabled = false),
+) {
+    test("positive timeout registers a running terminal without waiting or reading output") {
+        runTest {
+            withLocalSpawnClient(onStart = { appendStdout("ready".encodeToByteArray()) }) { client, shellClient ->
+                val spawn = async(start = CoroutineStart.UNDISPATCHED) {
+                    client.spawnTerminal(spawnTestArguments(timeout = 30L))
+                }
+                runCurrent()
+                assertTrue(spawn.isCompleted, "Local spawn must not wait for the caller's timeout.")
+
+                val started = spawn.await()
+                val process = shellClient.sessions.single()
+                assertNull(started.immediateResult)
+                assertEquals(0, process.stdoutReadCount)
+                assertFalse(process.exitCode.isCompleted)
+                assertTrue(assertNotNull(client.activeSessions.value[started.terminalId]).isAlive)
+            }
+        }
+    }
+
+    for (timeout in listOf(30L, 0L)) {
+        test("timeout=$timeout returns a completed start immediately with its registered terminal ID") {
+            runTest {
+                withLocalSpawnClient(
+                    onStart = {
+                        appendStdout("abcdefghijkl".encodeToByteArray())
+                        completeExit(7)
+                    },
+                ) { client, _ ->
+                    val before = currentTime
+                    val started = client.spawnTerminal(spawnTestArguments(timeout, maxOutputTokens = 1L))
+                    val result = assertNotNull(started.immediateResult)
+
+                    assertEquals(before, currentTime)
+                    assertEquals(started.terminalId, assertNotNull(result.terminalId))
+                    assertEquals(TerminalExecutionStatus.Exited, result.status)
+                    assertEquals(7, result.exitCode)
+                    assertFalse(result.timedOut)
+                    assertEquals("ab...2 tokens truncated...kl", result.output)
+                    assertEquals(3L, result.originalTokenCount)
+                    assertEquals(7, assertNotNull(client.activeSessions.value[started.terminalId]).exitCode.value)
+                }
+            }
+        }
+    }
+
+    test("zero timeout returns running output without marking the terminal timed out") {
+        runTest {
+            withLocalSpawnClient(onStart = { appendStdout("live".encodeToByteArray()) }) { client, shellClient ->
+                val before = currentTime
+                val started = client.spawnTerminal(spawnTestArguments(timeout = 0L))
+                val result = assertNotNull(started.immediateResult)
+
+                assertEquals(before, currentTime)
+                assertEquals(started.terminalId, result.terminalId)
+                assertEquals(TerminalExecutionStatus.Running, result.status)
+                assertNull(result.exitCode)
+                assertFalse(result.timedOut)
+                assertEquals("live", result.output)
+                assertEquals(0, shellClient.sessions.single().closeCount)
+            }
+        }
+    }
+
+    test("snapshots preserve running and exited output, report elapsed time, and never kill on timeout") {
+        runTest {
+            withLocalSpawnClient { client, shellClient ->
+                val started = client.spawnTerminal(spawnTestArguments(timeout = 30L))
+                val process = shellClient.sessions.single()
+                process.appendStdout("abcdefghijkl".encodeToByteArray())
+
+                val running = client.snapshotAfterElapsed(
+                    started.terminalId, maxOutputTokens = 1L, elapsed = 1_250L.milliseconds, timedOut = true,
+                )
+                assertEquals(started.terminalId, running.terminalId)
+                assertEquals(TerminalExecutionStatus.Running, running.status)
+                assertNull(running.exitCode)
+                assertTrue(running.timedOut)
+                assertEquals("ab...2 tokens truncated...kl", running.output)
+                assertEquals(3L, running.originalTokenCount)
+                assertEquals(0, process.closeCount)
+                assertTrue(process.scope.isActive)
+
+                val runningAgain = client.snapshotAfterElapsed(
+                    started.terminalId, maxOutputTokens = 3L, elapsed = 1_500L.milliseconds, timedOut = false,
+                )
+                assertEquals("abcdefghijkl", runningAgain.output)
+                assertFalse(runningAgain.timedOut)
+
+                process.appendStdout("mnop".encodeToByteArray())
+                process.completeExit(9)
+                runCurrent()
+
+                val exited = client.snapshotAfterElapsed(
+                    started.terminalId, maxOutputTokens = 2L, elapsed = 2.seconds, timedOut = true,
+                )
+                assertEquals(started.terminalId, exited.terminalId)
+                assertEquals(TerminalExecutionStatus.Exited, exited.status)
+                assertEquals(9, exited.exitCode)
+                assertTrue(exited.timedOut)
+                assertEquals("abcd...2 tokens truncated...mnop", exited.output)
+                assertEquals(4L, exited.originalTokenCount)
+
+                val exitedAgain = client.snapshotAfterElapsed(
+                    started.terminalId, maxOutputTokens = 4L, elapsed = 3.seconds, timedOut = false,
+                )
+                assertEquals("abcdefghijklmnop", exitedAgain.output)
+                assertFalse(exitedAgain.timedOut)
+            }
+        }
+    }
+
+    test("snapshot returns null for an unknown terminal and for a terminal whose retention expired") {
+        runTest {
+            withLocalSpawnClient(onStart = { completeExit(0) }) { client, _ ->
+                val startedAt = Instant.fromEpochMilliseconds(currentTime)
+                val unknown = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+                assertNull(client.snapshotTerminal(unknown, 1L, startedAt, timedOut = false))
+
+                val started = client.spawnTerminal(spawnTestArguments(timeout = 30L))
+                advanceTimeBy(UnifiedExecCompletedSessionRetentionMillis - 1L)
+                runCurrent()
+                assertNotNull(client.snapshotTerminal(started.terminalId, 1L, startedAt, timedOut = false))
+
+                advanceTimeBy(1L)
+                runCurrent()
+                assertNull(client.snapshotTerminal(started.terminalId, 1L, startedAt, timedOut = false))
             }
         }
     }

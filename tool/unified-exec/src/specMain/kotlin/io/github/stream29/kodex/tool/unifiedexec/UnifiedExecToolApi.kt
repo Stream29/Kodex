@@ -7,15 +7,21 @@ import io.github.stream29.kodex.tool.contract.Tool
 import kotlinx.schema.json.ObjectPropertyDefinition
 
 public expect val ExecCommandParametersSchema: ObjectPropertyDefinition
+public expect val SpawnTerminalParametersSchema: ObjectPropertyDefinition
 
 public object UnifiedExecTools {
     public const val ExecCommandName: String = "exec_command"
+
+    public const val SpawnTerminalName: String = "spawn_terminal"
 
     public const val ExecCommandDescription: String =
         "Runs a command in a PTY, returning output and terminal_id if the command is still running."
 
     public val execCommandSpec: ResponsesApiTool
         get() = UnifiedExecToolImplementation.execCommandSpec
+
+    public val spawnTerminalSpec: ResponsesApiTool
+        get() = UnifiedExecToolImplementation.spawnTerminalSpec
 
     /** Creates the unified-exec model tool around [client]. */
     public fun createTool(client: UnifiedExecClient): Tool =
@@ -24,5 +30,6 @@ public object UnifiedExecTools {
 
 internal expect object UnifiedExecToolImplementation {
     val execCommandSpec: ResponsesApiTool
+    val spawnTerminalSpec: ResponsesApiTool
     fun createTool(client: UnifiedExecClient): Tool
 }
