@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
@@ -19,7 +20,6 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -70,12 +70,12 @@ val revertAndEditTest by testSuite {
             },
         )
         try {
-            val session = fixture.rpc.sessions.open(checkNotNull(seededRootAgentId))
+            val session = fixture.rpc.views.open(checkNotNull(seededRootAgentId))
             val other = fixture.persistedSession("other")
-            val binding = fixture.rpc.views.open(session.rootAgentId).current()
-            val userIndex = fixture.rpc.services.runtime.getLatestIndex(session.agentId)
+            val binding = session.current()
+            val seededHead = withContext(Dispatchers.Default) { fixture.rpc.agentBusiness.getHead(session.agentId) }
+            val userIndex = seededHead.headIndex
             assertEquals(1, userIndex)
-            binding.latestIndex.first { it >= userIndex }
             val agent = requireNotNull(session.rootAgent.value)
             val otherAgent = requireNotNull(other.rootAgent.value)
             agent.composer.update("replace this draft", 0)
@@ -83,17 +83,21 @@ val revertAndEditTest by testSuite {
             val generation = withContext(Dispatchers.Default) {
                 agent.history.requestScrollToStorageIndex(userIndex)
                 withTimeout(5.seconds) {
-                    agent.history.historyItems.first { agent.history.contains(it.generation, userIndex) }.generation
+                    agent.history.historyItems.first {
+                        it.generation == seededHead.revertClock.value && agent.history.contains(it.generation, userIndex)
+                    }.generation
                 }
             }
-            revertAndEdit(agent, userIndex, generation, text)
-            binding.storage.cacheNonce.first { it != generation }
-            assertEquals(0, binding.storage.countCommitsIn(userIndex..userIndex, AgentCommitType.IndexTypes))
+            withContext(Dispatchers.Default) {
+                revertAndEdit(agent, userIndex, generation, text)
+                assertTrue(agent.head.value.revertClock != seededHead.revertClock)
+                assertEquals(0, binding.storage.countCommitsIn(userIndex..userIndex, AgentCommitType.IndexTypes))
+            }
             assertEquals(text, agent.composer.state.value.text)
             assertEquals(text.length, agent.composer.state.value.cursorOffset)
             assertEquals("other draft", otherAgent.composer.state.value.text)
             assertIs<AgentHistoryActionState.None>(agent.historyAction.value)
-            assertFalse(agent.running.value)
+            assertEquals(TurnState.NotActive, agent.turnState.value)
         } finally {
             fixture.close()
         }

@@ -16,6 +16,7 @@ import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
@@ -25,13 +26,10 @@ import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.cli.settings.ToolWindowId
-import io.github.stream29.kodex.rpc.models.AgentStateValue
-import io.github.stream29.kodex.app.faketest.fakeDefaultBackendSettings
 import io.github.stream29.kodex.app.faketest.fakeDeleteTestDirectory as deleteTestDirectory
-import io.github.stream29.kodex.app.faketest.fakeTestAnswer as testAnswer
 import io.github.stream29.kodex.app.faketest.withFakeKodexApplication
 import io.github.stream29.kodex.mcp.contract.*
-import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -752,8 +750,6 @@ internal suspend fun withSettingsApplication(block: suspend (KodexApplication) -
             home = home,
             workingDirectory = home.toString(),
             applicationWidth = 120,
-            defaults = fakeDefaultBackendSettings(OpenAiModelId("test-model")),
-            response = { testAnswer() },
         ) { app -> block(app) }
     } finally { withContext(NonCancellable) { deleteTestDirectory(home) } }
 }
@@ -762,7 +758,10 @@ internal suspend fun ApplicationViewModel.submitRendererSession(text: String): P
     val revision = newSession.composer.update(text)
     val session = assertIs<PersistedSessionViewModel>(assertIs<ApplicationTab.BuiltInAgent>(submitNewSession(revision)).tab)
     val agent = requireNotNull(session.rootAgent.value)
-    agent.state.first { it == AgentStateValue.AssistantMessage }
-    agent.running.first { !it }
+    withTimeout(5_000) {
+        // Resume admission can return while the initial idle state is still visible.
+        agent.state.first { it == AgentStateSnapshot.AssistantFinal }
+        agent.turnState.first { it == TurnState.NotActive }
+    }
     return session
 }

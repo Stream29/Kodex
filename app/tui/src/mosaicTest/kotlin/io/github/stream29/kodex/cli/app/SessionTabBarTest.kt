@@ -39,8 +39,8 @@ val sessionTabBarTest by testSuite {
         val fixture = SessionViewModelTestFixture.create(this)
         try {
             val target = fixture.persistedSession("Session")
-            target.rename("Research plan")
             withContext(Dispatchers.Default) {
+                target.rename("Research plan")
                 withTimeout(5_000) { target.name.first { it == "Research plan" } }
             }
 

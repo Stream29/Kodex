@@ -35,8 +35,10 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
 import kotlin.test.assertContains
@@ -523,7 +525,7 @@ val newSessionScreenTest by testSuite {
                 }
                 visible = false
                 awaitSnapshot()
-                assertNotNull(draft.submit(revision))
+                assertNotNull(withContext(Dispatchers.Default) { draft.submit(revision) })
                 draft.settings.first { it.cwd == initialCwd }
                 assertSame(draft, fixture.newSession())
                 assertSame(composer, draft.composer)
