@@ -403,7 +403,7 @@ val sessionSettingsCasTest by testSuite {
                         val continuation = storage.latestActiveContinuation(written.revertClock.value, written.headIndex)
                         val cursor = assertIs<ContinuationCursor.Responses>(continuation?.cursor)
                         assertEquals("turn-state-2", cursor.turnState)
-                        assertEquals("response-2", cursor.previousResponseId)
+                        assertNull(cursor.previousResponseId)
                         assertEquals(update, storage.getSettingsAt(written.headIndex))
 
                         val after = update.copy(name = "title after response")

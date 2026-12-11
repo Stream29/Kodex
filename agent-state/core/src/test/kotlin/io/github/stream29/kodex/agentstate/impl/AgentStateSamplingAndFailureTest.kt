@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
@@ -69,7 +70,8 @@ val agentStateSamplingAndFailureTest by testSuite {
                     assertEquals(RequestFinish.Continue, execution.request())
                 }
 
-                assertEquals(listOf(null, null, "response-2", null, null), requests.map { it.previousResponseId })
+                assertEquals(listOf(null, null, null, null, null), requests.map { it.previousResponseId })
+                assertTrue(requests.all { !it.store })
                 assertEquals(listOf(1), storage.recordsOf(AgentCommitType.Retry).filterIsInstance<StableRetry>().map { it.attempt })
                 val thread = requireNotNull(requests.first().clientMetadata?.threadId)
                 for (request in requests) {
@@ -123,8 +125,8 @@ val agentStateSamplingAndFailureTest by testSuite {
             assertEquals(12L, measurement.totalTokens)
             assertEquals(2_000_000L, measurement.elapsedNanoseconds)
             assertEquals(2L, measurement.outputTokens)
-            val cursor = assertIs<ContinuationCursor.Responses>(assertIs<StableContinuation>(group[3]).cursor)
-            assertEquals("response_1", cursor.previousResponseId)
+            assertEquals(3, group.size)
+            assertNull(storage.latestActiveContinuation(storage.currentHead().revertClock.value, at + 1))
         }
         assertEquals(AgentState.AssistantFinal, storage.testState())
     }

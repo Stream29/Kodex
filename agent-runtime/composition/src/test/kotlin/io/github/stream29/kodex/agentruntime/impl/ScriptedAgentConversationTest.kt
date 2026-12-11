@@ -31,6 +31,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.flowOf
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
 import kotlin.time.Instant
@@ -73,8 +74,10 @@ val scriptedAgentConversationTest by testSuite {
                     runtime.drainControls()
 
                     assertEquals(2, requests.size)
+                    assertTrue(requests.all { !it.store })
+                    assertEquals(listOf(null, null), requests.map { it.previousResponseId })
                     assertEquals(user, requests[0].input.last())
-                    assertEquals("response_1", requests[1].previousResponseId)
+                    assertEquals(listOf(user, first), requests[1].input.takeLast(2))
                     val latest = storage.latestIndex()
                     val history = storage.getCommitsIn(0..latest, setOf(
                         AgentCommitType.UserMessage, AgentCommitType.AssistantMessageCommentary, AgentCommitType.AssistantMessageFinal,
@@ -84,12 +87,7 @@ val scriptedAgentConversationTest by testSuite {
                     assertIs<StableAssistantMessage>(history[1].commit)
                     assertEquals(lastText, assertIs<StableAssistantMessage>(history[2].commit).text)
                     assertEquals(model, assertIs<AgentRunnerSettings.Responses>(storage.getSettingsAt(latest).runner).providerConfig.model)
-                    val cursor = assertIs<ContinuationCursor.Responses>(
-                        storage.latestActiveContinuation(storage.cacheNonce(), latest)?.cursor,
-                    )
-                    assertEquals("response_2", cursor.previousResponseId)
-                    assertEquals(provider, cursor.providerId)
-                    assertEquals(cwd, cursor.cwd)
+                    assertNull(storage.latestActiveContinuation(storage.cacheNonce(), latest))
                     assertTrue(history.last().createdAt > Instant.fromEpochSeconds(0))
                 }
             }

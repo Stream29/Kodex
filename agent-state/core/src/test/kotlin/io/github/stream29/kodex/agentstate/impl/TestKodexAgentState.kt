@@ -62,9 +62,17 @@ internal suspend fun testResponsesExecution(
     providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
     toolSpecs: List<ToolSpec> = visibleToolSpecs(),
     contextBudgetTokens: (AgentProviderConfig.Responses) -> Long? = { null },
+    storeResponses: Boolean = false,
 ): TestResponsesExecution {
     val host = TestProviderHost(storage, clock).also { it.acquire() }
-    val provider = ResponsesLlmProvider(client, toolSpecs, providerResolver, contextBudgetTokens = contextBudgetTokens, clock = clock)
+    val provider = ResponsesLlmProvider(
+        client,
+        toolSpecs,
+        providerResolver,
+        contextBudgetTokens = contextBudgetTokens,
+        clock = clock,
+        storeResponses = storeResponses,
+    )
     val state = KodexAgentState(
         storage, { id, answer -> storage.answerAskUser(id, answer, clock.now()) }, AgentStateExecution(provider, host), clock,
     )

@@ -86,7 +86,7 @@ val agentContextProjectionTest by testSuite {
                     storage.getCommitExact(inputIndex).map { it.commit },
                 )
                 assertEquals(
-                    listOf(AgentCommitType.UserMessage, AgentCommitType.Continuation),
+                    listOf(AgentCommitType.UserMessage),
                     storage.getCommitsIn(inputIndex..storage.latestIndex(), AgentCommitType.entries.toSet()).map { it.commit.commitType },
                 )
             }

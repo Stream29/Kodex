@@ -122,7 +122,7 @@ private val summary = StableSummaryCompaction("legacy readable summary", retaine
 
 val switchLlmTest by testSuite {
     test("reasoning and tier changes on the same model retain the cursor and original history") {
-        withSwitchFixture(before = listOf(user, reasoning, tool, assistant), cursor = responsesCursor) {
+        withSwitchFixture(before = listOf(user, reasoning, tool, assistant), cursor = responsesCursor, storeResponses = true) {
             val config = sourceConfig.copy(reasoningEffort = ReasoningEffort.XHigh, serviceTier = ServiceTier.Fast)
             val switched = apply(config)
             assertTrue(switched.continuationReused)
@@ -335,7 +335,7 @@ val switchLlmTest by testSuite {
     test("missing remote response replays the full checkpoint window without recording a retry") {
         val window = listOf(native, assistant)
         val followup = StableUserMessage(listOf(ContentItem.InputText("Continue after the lost cursor")))
-        withSwitchFixture(before = window, cursor = responsesCursor, rejectContinuation = true) {
+        withSwitchFixture(before = window, cursor = responsesCursor, rejectContinuation = true, storeResponses = true) {
             append(StableRetry(1, "old observation"), StableError("old error"))
             val before = storage.latestIndex()
             assertEquals(RequestFinish.Finish, sample(followup))
@@ -444,6 +444,7 @@ private suspend fun withSwitchFixture(
     targetBudget: Long = 128_000L,
     rejectContinuation: Boolean = false,
     replayPrefix: List<ResponseItem.HistoryItem> = emptyList(),
+    storeResponses: Boolean = false,
     block: suspend SwitchFixture.() -> Unit,
 ) {
     val storage = InMemoryKodexAgentStorage(initial)
@@ -484,6 +485,7 @@ private suspend fun withSwitchFixture(
             },
             contextBudgetTokens = { targetBudget },
             replayPrefix = { replayPrefix },
+            storeResponses = storeResponses,
         )
         val state = KodexAgentState(storage, { id, answer -> storage.answerAskUser(id, answer) }, AgentStateExecution(provider, host))
         val window = storage.activeMessageWindowAt(originalIndex)

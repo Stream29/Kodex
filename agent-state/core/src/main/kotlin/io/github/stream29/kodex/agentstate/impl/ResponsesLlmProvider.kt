@@ -56,6 +56,7 @@ public class ResponsesLlmProvider(
     private val contextBudgetTokens: (AgentProviderConfig.Responses) -> Long? = { null },
     replayPrefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem> = { emptyList() },
     private val clock: Clock = Clock.System,
+    private val storeResponses: Boolean = false,
 ) : AgentLlmProvider {
     override val switchCodec: SwitchCodec = ResponsesSwitchCodec(
         providerResolver,
@@ -119,9 +120,9 @@ public class ResponsesLlmProvider(
             }
 
             val result = try {
-                val cursor = storage.replayCursor(frontier, settings)
+                val cursor = storage.replayCursor(frontier, settings, usePreviousResponseId = storeResponses)
                 val input = when {
-                    cursor?.cursor?.previousResponseId != null -> project(cursor.suffix).dropSeenToolCalls()
+                    storeResponses && cursor?.cursor?.previousResponseId != null -> project(cursor.suffix).dropSeenToolCalls()
                     else -> prefix(settings) + project(storage.activeMessageWindowAt(frontier.mainTrackIndex, frontier.revertClock))
                 }
                 host.requireActiveTurn()
@@ -162,10 +163,10 @@ public class ResponsesLlmProvider(
             val commits = host.observingErrors(frontier) {
                 responseCommits(result.items, clock) + listOfNotNull(
                     result.requestMeta(settings, runner, knownUsage, retries),
-                    result.continuation(frontier, settings, runner),
+                    result.continuation(frontier, settings, runner, storeResponses),
                 )
             }
-            host.commit(frontier, commits)
+            if (commits.isNotEmpty()) host.commit(frontier, commits)
             return if (result.response.endTurn == false || commits.any { it is UnstableSnapshot }) {
                 RequestFinish.Continue
             } else {
@@ -188,6 +189,7 @@ public class ResponsesLlmProvider(
         val outputEstimate = ResponseOutputEstimate()
         val done = sortedMapOf<Long, ResponseItem>()
         val routing = settings.toResponsesMetadata(CodexResponsesRequestKind.Turn, host.storage.fallbackThreadId(settings))
+        val usedPreviousResponseId = storeResponses && !cursor?.previousResponseId.isNullOrBlank()
         var headers: OpenAiResponseHeaders? = null
         var diagnostic: OpenAiFailureDiagnostic? = null
         var terminal: ObservedResponseEvent? = null
@@ -196,7 +198,8 @@ public class ResponsesLlmProvider(
                 model = runner.providerConfig.model,
                 input = input,
                 instructions = settings.instructions,
-                previousResponseId = cursor?.previousResponseId,
+                store = storeResponses,
+                previousResponseId = if (usedPreviousResponseId) cursor.previousResponseId else null,
                 tools = toolSpecs,
                 toolChoice = runner.toolChoice,
                 parallelToolCalls = runner.parallelToolCalls,
@@ -243,13 +246,13 @@ public class ResponsesLlmProvider(
             throw failure
         } catch (failure: Exception) {
             val details = (failure as? OpenAiFailureDiagnosticCarrier)?.failureDiagnostic ?: diagnostic
-            throw ResponsesAttemptFailure(details, cursor != null, failure, failure is OpenAiRetryableStreamException)
+            throw ResponsesAttemptFailure(details, usedPreviousResponseId, failure, failure is OpenAiRetryableStreamException)
         }
         val finished = terminal
         if (finished?.event is ResponsesStreamEvent.Completed &&
             diagnostic?.termination in setOf(OpenAiFailureTermination.TransportError, OpenAiFailureTermination.HttpError)
         ) {
-            throw ResponsesAttemptFailure(diagnostic, cursor != null, retryable = true)
+            throw ResponsesAttemptFailure(diagnostic, usedPreviousResponseId, retryable = true)
         }
         when (val event = finished?.event) {
             is ResponsesStreamEvent.Completed -> CompletedAttempt(
@@ -263,10 +266,10 @@ public class ResponsesLlmProvider(
                 windowId = routing.windowId,
             )
             is ResponsesStreamEvent.Incomplete -> throw ResponsesAttemptFailure(
-                diagnostic, cursor != null, OpenAiResponseStreamIncompleteException(event.response.incompleteDetails),
+                diagnostic, usedPreviousResponseId, OpenAiResponseStreamIncompleteException(event.response.incompleteDetails),
             )
             else -> throw ResponsesAttemptFailure(
-                diagnostic, cursor != null,
+                diagnostic, usedPreviousResponseId,
                 retryable = diagnostic == null || diagnostic?.termination == OpenAiFailureTermination.MissingTerminal ||
                     diagnostic?.termination == OpenAiFailureTermination.TransportError,
             )
@@ -517,6 +520,7 @@ private data class ReplayCursor(
 private suspend fun KodexAgentStorage.replayCursor(
     frontier: MainTrackFrontier,
     settings: KodexAgentSettings,
+    usePreviousResponseId: Boolean,
 ): ReplayCursor? {
     val active = latestActiveContinuation(frontier.revertClock.value, frontier.mainTrackIndex) ?: return null
     var cursor = (active.cursor as? ContinuationCursor.Responses)
@@ -528,10 +532,14 @@ private suspend fun KodexAgentStorage.replayCursor(
         position.index..frontier.mainTrackIndex, AgentCommitType.CleanEventTypes, frontier.revertClock,
     ).filter { it.index > position.index || it.ordinal > position.ordinal }.map { it.commit }
     if (suffix.any { it.commitType in AgentCommitType.ContinuationInvalidatingTypes || it is StableServerToolSearch }) return null
+    if (!usePreviousResponseId) {
+        cursor = cursor.copy(previousResponseId = null)
+    }
     if (cursor.turnState != null && responsesSettings(frontier.copy(mainTrackIndex = position.index)).turnId != settings.turnId) {
         if (cursor.previousResponseId.isNullOrBlank()) return null
         cursor = cursor.copy(turnState = null)
     }
+    if (cursor.previousResponseId.isNullOrBlank() && cursor.turnState.isNullOrBlank()) return null
     return ReplayCursor(cursor, suffix)
 }
 
@@ -548,15 +556,27 @@ private data class CompletedAttempt(
     val requestTurnState: String?,
     val windowId: String,
 ) {
-    fun continuation(frontier: MainTrackFrontier, settings: KodexAgentSettings, runner: AgentRunnerSettings.Responses): AgentCommit =
-        if (response.id.isNullOrBlank()) StableContinuationInvalid("missing_response_id")
-        else StableContinuation(ContinuationCursor.Responses(
-            providerId = runner.providerConfig.providerId,
-            model = runner.providerConfig.model,
-            cwd = settings.cwd,
-            turnState = requestTurnState ?: headers?.turnState,
-            previousResponseId = response.id,
-        ), frontier.revertClock.value)
+    fun continuation(
+        frontier: MainTrackFrontier,
+        settings: KodexAgentSettings,
+        runner: AgentRunnerSettings.Responses,
+        storeResponses: Boolean,
+    ): AgentCommit? {
+        val turnState = (requestTurnState ?: headers?.turnState)?.takeIf { it.isNotBlank() }
+        val previousResponseId = response.id.takeIf { storeResponses && it.isNotBlank() }
+        if (storeResponses && previousResponseId == null) return StableContinuationInvalid("missing_response_id")
+        if (previousResponseId == null && turnState == null) return null
+        return StableContinuation(
+            ContinuationCursor.Responses(
+                providerId = runner.providerConfig.providerId,
+                model = runner.providerConfig.model,
+                cwd = settings.cwd,
+                turnState = turnState,
+                previousResponseId = previousResponseId,
+            ),
+            frontier.revertClock.value,
+        )
+    }
 
     fun requestMeta(
         settings: KodexAgentSettings, runner: AgentRunnerSettings.Responses, previousTotal: Long?, retries: Int,

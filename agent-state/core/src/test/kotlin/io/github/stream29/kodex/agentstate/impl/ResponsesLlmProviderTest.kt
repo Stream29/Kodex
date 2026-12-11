@@ -71,10 +71,11 @@ val responsesLlmProviderTest by testSuite {
                 }
             }
         }.use { client ->
-            assertEquals(RequestFinish.Finish, ResponsesLlmProvider(client).requestLlm(
+            assertEquals(RequestFinish.Finish, ResponsesLlmProvider(client, storeResponses = true).requestLlm(
                 host, ProviderTurn(listOf(user), beforeUser),
             ) { listOf(prefix) })
         }
+        assertTrue(requests.all { it.store })
         assertEquals(listOf("expired", null), requests.map { it.previousResponseId })
         assertEquals(user.toResponseHistoryItems(), requests[0].input)
         assertEquals(listOf(prefix) + StableAssistantMessage(answer.content, phase = MessagePhase.Commentary)
@@ -192,11 +193,82 @@ val responsesLlmProviderTest by testSuite {
                     flowOf(ResponsesStreamEvent.Completed(Response(id = "")))
                 }
             }.use { client ->
-                assertEquals(RequestFinish.Finish, ResponsesLlmProvider(client).requestLlm(host, host.turn()) { emptyList() })
+                assertEquals(RequestFinish.Finish, ResponsesLlmProvider(client, storeResponses = true).requestLlm(host, host.turn()) { emptyList() })
             }
             assertNull(host.activeContinuation())
             assertEquals(StableContinuationInvalid("missing_response_id"), host.records(AgentCommitType.ContinuationInvalid).last())
         }
+    }
+
+    test("stateless default (store=false) sends full prefix and history after tool call without persisting previousResponseId") {
+        val host = ResponsesTestHost.open()
+        host.append(user)
+        val prefix = ResponseItem.Message(role = MessageRole.Developer, content = listOf(ContentItem.InputText("prefix")))
+        val requests = mutableListOf<ResponsesApiRequest>()
+        mockOpenAiClient {
+            createResponse { request ->
+                requests += request
+                if (requests.size == 1) {
+                    flowOf(
+                        ResponsesStreamEvent.OutputItemAdded(0, toolCall),
+                        ResponsesStreamEvent.OutputItemDone(0, toolCall),
+                        ResponsesStreamEvent.Completed(Response(id = "tool-response")),
+                    )
+                } else {
+                    flowOf(ResponsesStreamEvent.Completed(Response(id = "after-tool", output = listOf(answer))))
+                }
+            }
+        }.use { client ->
+            val provider = ResponsesLlmProvider(client)
+            assertEquals(RequestFinish.Continue, provider.requestLlm(host, host.turn()) { listOf(prefix) })
+            assertNull(host.activeContinuation())
+            val failed = StableInvalidToolCall(
+                callId = toolCall.callId,
+                invocation = InvalidToolInvocation.Function(toolCall.name, arguments = toolCall.arguments),
+                message = "unknown tool",
+            )
+            provider.completeToolCall(host, failed)
+            assertEquals(RequestFinish.Finish, provider.requestLlm(host, host.turn()) { listOf(prefix) })
+            assertEquals(2, requests.size)
+            assertTrue(requests.all { !it.store })
+            assertEquals(listOf(null, null), requests.map { it.previousResponseId })
+            assertEquals(listOf(prefix) + user.toResponseHistoryItems(), requests[0].input)
+            assertEquals(
+                listOf(prefix) + user.toResponseHistoryItems() + failed.toResponseHistoryItems(),
+                requests[1].input,
+            )
+            assertNull(host.activeContinuation())
+        }
+    }
+
+    test("stateless default (store=false) ignores stored previousResponseId while preserving same-turn turnState") {
+        val host = ResponsesTestHost.open()
+        host.append(
+            StableAssistantMessage(answer.content, phase = MessagePhase.Commentary),
+            host.continuation("stale-v0133-response-id", "sticky-turn"),
+        )
+        host.append(user)
+        val prefix = ResponseItem.Message(role = MessageRole.Developer, content = listOf(ContentItem.InputText("prefix")))
+        val requests = mutableListOf<ResponsesApiRequest>()
+        mockOpenAiClient {
+            createResponse { request ->
+                requests += request
+                flowOf(ResponsesStreamEvent.Completed(Response(id = "fresh", output = listOf(answer))))
+            }
+        }.use { client ->
+            assertEquals(RequestFinish.Finish, ResponsesLlmProvider(client).requestLlm(host, host.turn()) { listOf(prefix) })
+        }
+        val req = requests.single()
+        assertFalse(req.store)
+        assertNull(req.previousResponseId)
+        assertEquals(
+            listOf(prefix) + StableAssistantMessage(answer.content, phase = MessagePhase.Commentary)
+                .toResponseHistoryItems() + user.toResponseHistoryItems(),
+            req.input,
+        )
+        val cursor = assertIs<ContinuationCursor.Responses>(host.activeContinuation()?.cursor)
+        assertEquals("sticky-turn", cursor.turnState)
+        assertNull(cursor.previousResponseId)
     }
 
     test("retry observations neither persist failed output nor enter the model window; exhaustion writes Error") {
@@ -258,7 +330,7 @@ val responsesLlmProviderTest by testSuite {
                 }
             }
         }.use { client ->
-            val provider = ResponsesLlmProvider(client)
+            val provider = ResponsesLlmProvider(client, storeResponses = true)
             assertEquals(RequestFinish.Continue, provider.requestLlm(host, host.turn()) { emptyList() })
             val beforeSettlement = host.currentFrontier()
             assertIs<AgentState.ToolPending>(host.storage.getStateAt(beforeSettlement.revertClock, beforeSettlement.mainTrackIndex))

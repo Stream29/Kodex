@@ -296,7 +296,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                     submit(source, "Responses retained question")
                     responsesDone.await()
                     idle(source)
-                    assertEquals("mixed-response", assertIs<ContinuationCursor.Responses>(storage.activeCursor()).previousResponseId)
+                    assertNull(storage.activeCursor())
 
                     val historical = api.global.forkAgentHistory(source, acpBoundary, storage.cacheNonce())
                     ctx.switch(source, acp.runner.providerConfig, acp.cwd)

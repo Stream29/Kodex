@@ -162,7 +162,7 @@ val agentStatePendingToolsTest by testSuite {
                     }
                 }
             }.use { client ->
-                val execution = testResponsesExecution(client, storage)
+                val execution = testResponsesExecution(client, storage, storeResponses = true)
                 execution.state.consumeSteer(listOf(question))
                 assertEquals(RequestFinish.Continue, execution.request())
                 execution.state.completeToolCall(completed)

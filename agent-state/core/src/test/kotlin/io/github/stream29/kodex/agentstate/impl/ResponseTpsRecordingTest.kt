@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
@@ -52,7 +53,7 @@ val responseTpsRecordingTest by testSuite {
     }
 
     testFixture { testSuiteCoroutineScope.supervisorChildScope() } closeWith { cancelAndJoin() } asContextForEach {
-        test("completed response retains the adopted turn state after output and advances the response ID") {
+        test("completed response retains the adopted turn state after output without persisting previousResponseId when stateless") {
             val storage = responseTpsStorage()
             val message = ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText("Done")))
             var requests = 0
@@ -60,7 +61,8 @@ val responseTpsRecordingTest by testSuite {
                 mockOpenAiClient {
                     createResponse { request, onResponseHeaders ->
                         val number = ++requests
-                        assertEquals(if (number == 1) null else "response-1", request.previousResponseId)
+                        assertFalse(request.store)
+                        assertNull(request.previousResponseId)
                         onResponseHeaders(OpenAiResponseHeaders("turn-$number", "request-$number"))
                         flowOf(
                             ObservedResponseEvent(ResponsesStreamEvent.OutputItemDone(0, message)),
@@ -78,7 +80,7 @@ val responseTpsRecordingTest by testSuite {
                     val cursor = storage.latestActiveContinuation(frontier.revertClock.value, frontier.mainTrackIndex)?.cursor
                     val responses = assertIs<ContinuationCursor.Responses>(cursor)
                     assertEquals("turn-1", responses.turnState)
-                    assertEquals("response-$number", responses.previousResponseId)
+                    assertNull(responses.previousResponseId)
                     val metadata = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(frontier.mainTrackIndex))
                     val diagnostics = requireNotNull(metadata.diagnostics)
                     assertEquals(number == 2, diagnostics.turnStateSent)
@@ -161,7 +163,7 @@ val responseTpsRecordingTest by testSuite {
                 assertNull(storage.responseMeasurement())
                 assertEquals(LlmRequestMeta.Usage(10), storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
                 val cursor = storage.latestActiveContinuation(storage.currentHead().revertClock.value, storage.latestIndex())?.cursor
-                assertEquals("no-created", assertIs<ContinuationCursor.Responses>(cursor).previousResponseId)
+                assertNull(cursor)
             } finally {
                 execution.provider.close()
             }
