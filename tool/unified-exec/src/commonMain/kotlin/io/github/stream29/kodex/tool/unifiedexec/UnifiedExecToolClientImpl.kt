@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.tool.unifiedexec
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.utils.shellclient.ProcessException
 import io.github.stream29.kodex.utils.shellclient.ProcessSession
 import io.github.stream29.kodex.utils.shellclient.Shell
@@ -34,6 +35,8 @@ import kotlin.random.Random
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
+
+private val logger = KotlinLogging.logger {}
 
 @OptIn(ExperimentalAtomicApi::class)
 public actual class UnifiedExecToolClient internal constructor(
@@ -133,8 +136,9 @@ public actual class UnifiedExecToolClient internal constructor(
                     evictIfSame(managed)
                 }
                 throw cancellation
-            } catch (_: Throwable) {
+            } catch (failure: Throwable) {
                 evictIfSame(managed)
+                logger.warn(failure) { "Exit observation failed for terminal ${managed.terminalId}." }
                 return@launch
             }
             managed.publishExitCode(code)
@@ -223,9 +227,9 @@ private suspend fun <Result> runUnifiedExecProcessOperation(block: suspend () ->
     try {
         block()
     } catch (failure: ProcessException) {
-        throw UnifiedExecToolException(failure.message ?: "Local process operation failed.")
+        throw UnifiedExecToolException(failure.message?.takeIf { it.isNotBlank() } ?: "ProcessException", failure)
     } catch (failure: ClosedSendChannelException) {
-        throw ShellStdinClosed(failure.message ?: "Process standard input is closed.")
+        throw ShellStdinClosed(failure.message?.takeIf { it.isNotBlank() } ?: "Process standard input is closed.", failure)
     }
 
 private data class ProcessSessionOutput(

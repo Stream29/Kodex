@@ -78,4 +78,5 @@ private fun ExecutionRunnerTarget.bind(providerIdFallback: String?): AgentRunner
     }
 }
 
-internal class RejectedControl(val code: String, message: String) : IllegalArgumentException(message)
+internal class RejectedControl(val code: String, message: String, cause: Throwable? = null) :
+    IllegalArgumentException(message, cause)

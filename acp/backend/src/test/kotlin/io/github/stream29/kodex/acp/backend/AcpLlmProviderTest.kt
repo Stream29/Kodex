@@ -91,6 +91,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -257,7 +258,8 @@ class AcpLlmProviderTest {
         val promptWire = ProviderWire(createdSessionId = "ext-seeded")
         val resumeWire = ProviderWire()
         val wires = ArrayDeque(listOf(promptWire, resumeWire))
-        withProvider(host, wires::removeFirst) { provider ->
+        var generation = 1L
+        withProvider(host, wires::removeFirst, generation = { generation }) { provider ->
             assertEquals(2, wires.size)
             assertNull(host.externalId())
             assertEquals(mapOf("model" to "confirmed"), assertIs<AgentRunnerSettings.Acp>(host.settings().runner).providerConfig.configOverrides)
@@ -276,7 +278,8 @@ class AcpLlmProviderTest {
             val output = host.storage.getCommitsIn(tail..tail, AgentCommitType.All).map { it.commit }
             assertTrue(output.any { it is StableContinuation } && output.any { it is StableAssistantMessage })
 
-            onEnvironmentDisconnected("env-1", 1L)
+            onEnvironmentDisconnected("env-1", generation)
+            generation++
             val resumed = async { request(provider, host, host.accept(user("Follow up"))) }
             val next = resumeWire.prompts.receive()
             assertEquals("ext-seeded", next.sid)
@@ -443,11 +446,15 @@ class AcpLlmProviderTest {
             runCurrent()
             onEnvironmentDisconnected("env-1", 0L)
             assertTrue(firstWire.isOpen)
-            onEnvironmentDisconnected("env-1", 1L)
-            failure.await()
+            firstWire.exit(CancellationException("ACP process exited with code 17\nstderr tail:\nbuild subprocess crashed"))
+            val interruption = failure.await()
+            assertTrue(interruption.message.orEmpty().contains("exited with code 17"))
+            assertTrue(interruption.cause?.cause?.message.orEmpty().contains("build subprocess crashed"))
             assertEquals("ext-live", host.externalId())
             assertTrue(host.history().none { it is StableError })
-            assertEquals(listOf("failed", "failed"), host.history().filterIsInstance<StableAcpToolCall>().map { it.status })
+            val failedTools = host.history().filterIsInstance<StableAcpToolCall>()
+            assertEquals(listOf("failed", "failed"), failedTools.map { it.status })
+            assertTrue(failedTools.all { "build subprocess crashed" in it.summary.orEmpty() })
             assertTrue(host.storage.getUnstableAtOrNull(host.storage.latestIndex()).orEmpty().isEmpty())
 
             val resumed = async { request(provider, host, host.accept()) }
@@ -530,10 +537,15 @@ class AcpLlmProviderTest {
     @Test
     fun rpcErrorWithHealthyTransportIsRecordedAsFailure() = runTest {
         val host = seededHost("ext-live")
-        val wire = ProviderWire(onPrompt = { fail(it.id, "Invalid prompt arguments") })
+        val wire = ProviderWire(onPrompt = {
+            fail(it.id, "Invalid prompt arguments", JsonPrimitive("Unexpected content type"))
+        })
         withProvider(host, { wire }) { provider ->
-            assertFailsWith<AcpRpcException> { request(provider, host, host.accept(user("Error case"))) }
-            assertTrue(host.history().filterIsInstance<StableError>().single().message.contains("Invalid prompt arguments"))
+            val failure = assertFailsWith<AcpRpcException> { request(provider, host, host.accept(user("Error case"))) }
+            assertEquals(JsonPrimitive("Unexpected content type"), failure.data)
+            val message = host.history().filterIsInstance<StableError>().single().message
+            assertTrue("Invalid prompt arguments" in message)
+            assertTrue("Unexpected content type" in message)
         }
     }
 
@@ -612,7 +624,7 @@ class AcpLlmProviderTest {
         val host = TestHost(acpSettings())
         val wire = ProviderWire(onPrompt = { prompt ->
             update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"cmd","kind":"execute","status":"in_progress","rawInput":{"CommandLine":"printf test","toolSummary":"Print\ntext\u0000"}}""")
-            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"completed","rawOutput":{"output":"a\u0000b\\u0000","exit_code":7}}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"cmd","status":"completed","rawOutput":{"stdout":"a\u0000b\\u0000","stderr":"permission denied","message":"Spawn failed","error":{"code":"EACCES"},"exit_code":7}}""")
             answer(prompt, "Done")
         })
         withProvider(host, { wire }) { provider ->
@@ -625,7 +637,7 @@ class AcpLlmProviderTest {
             assertEquals("Print text", args.name)
             val result = assertIs<StableCommandExecutionResult.Output>(completed.result).value
             assertEquals(7, result.exitCode)
-            assertEquals("ab\\u0000", result.output)
+            assertEquals("ab\\u0000\npermission denied\nSpawn failed\n{\"code\":\"EACCES\"}", result.output)
         }
     }
 
@@ -653,6 +665,22 @@ class AcpLlmProviderTest {
             assertEquals("hello\n", assertIs<AddFileHunk>(patches.getValue("write").diff.hunks.single()).contents)
             assertTrue(patches.values.all { it.result is StablePatchToolExecutionResult.Success })
             assertEquals("overwrite", host.history().filterIsInstance<StableAcpToolCall>().single().toolCallId)
+        }
+    }
+
+    @Test
+    fun invalidNativePatchDiagnosticStaysInProjectedSummary() = runTest {
+        val host = TestHost(acpSettings())
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"bad","kind":"edit","status":"completed","content":[{"type":"diff","path":"/repo/file","oldText":"old\r\n","newText":"new\r\n"}]}""")
+            answer(prompt, "Done")
+        })
+        withProvider(host, { wire }) { provider ->
+            request(provider, host, host.accept(user("Edit")))
+            val call = host.history().filterIsInstance<StableAcpToolCall>().single()
+            assertEquals("bad", call.toolCallId)
+            assertTrue("CR or CRLF line endings" in call.summary.orEmpty(), call.summary)
+            assertTrue(call.content.orEmpty().isNotEmpty())
         }
     }
 
@@ -1062,11 +1090,12 @@ private class ProviderWire(
     suspend fun complete(prompt: Prompt, stopReason: String) =
         reply(prompt.id, buildJsonObject { put("stopReason", stopReason) })
 
-    suspend fun fail(id: JsonElement, message: String) = send(buildJsonObject {
+    suspend fun fail(id: JsonElement, message: String, data: JsonElement? = null) = send(buildJsonObject {
         put("id", id)
         put("error", buildJsonObject {
             put("code", -32000)
             put("message", message)
+            data?.let { put("data", it) }
         })
     })
 
@@ -1089,6 +1118,11 @@ private class ProviderWire(
     }.toString())
 
     private fun parse(text: String) = AcpContractJson.parseToJsonElement(text).jsonObject
+
+    fun exit(failure: Throwable) {
+        isOpen = false
+        incoming.close(failure)
+    }
 
     override fun close() {
         isOpen = false

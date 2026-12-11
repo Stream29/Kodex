@@ -34,11 +34,15 @@ kotlin {
                 api(libs.kotlinx.io.core)
             }
         }
+        commonMain.dependencies {
+            implementation(libs.kotlin.logging)
+        }
         nativeMain.dependencies {
             implementation(project(":utils-shell-client-system"))
         }
         jvmMain.dependencies {
             implementation(project(":utils-shell-client-system"))
+            implementation("org.slf4j:slf4j-api:${libs.versions.slf4j.get()}")
         }
         commonTest.dependencies {
             implementation(project(":tool-core"))

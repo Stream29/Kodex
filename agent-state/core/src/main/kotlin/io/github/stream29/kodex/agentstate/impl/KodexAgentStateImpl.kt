@@ -33,6 +33,7 @@ import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuati
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
+import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlin.time.Clock
@@ -156,12 +157,12 @@ private class KodexAgentStateImpl(
         val host = execution?.host ?: return SwitchLlmResult.Rejected(SwitchLlmRejection.InvalidState)
         return try {
             switchAt(host, host.ownedFrontier(), request, targetCodec)
-        } catch (_: RevertClockMismatchException) {
-            SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged)
-        } catch (_: MainTrackFrontierMismatchException) {
-            SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged)
+        } catch (failure: RevertClockMismatchException) {
+            SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged, openAiFailureSummary(failure))
+        } catch (failure: MainTrackFrontierMismatchException) {
+            SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged, openAiFailureSummary(failure))
         } catch (failure: ProviderUnavailableException) {
-            SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable, failure.message)
+            SwitchLlmResult.Rejected(SwitchLlmRejection.TargetUnavailable, openAiFailureSummary(failure))
         }
     }
 
@@ -173,8 +174,12 @@ private class KodexAgentStateImpl(
     ): SwitchLlmResult {
         val index = frontier.mainTrackIndex
         val revertClock = frontier.revertClock
-        if (request.expectedRevertClock != null && revertClock != request.expectedRevertClock) {
-            return SwitchLlmResult.Rejected(SwitchLlmRejection.StaleEpoch)
+        val expectedEpoch = request.expectedRevertClock
+        if (expectedEpoch != null && revertClock != expectedEpoch) {
+            return SwitchLlmResult.Rejected(
+                SwitchLlmRejection.StaleEpoch,
+                "Timeline epoch mismatch: expected ${expectedEpoch.value}, actual ${revertClock.value}.",
+            )
         }
         when (storage.getStateAt(revertClock, index)) {
             is AgentState.ToolPending, is AgentState.AwaitPending ->
@@ -188,10 +193,13 @@ private class KodexAgentStateImpl(
         val continuation = storage.latestActiveContinuation(revertClock.value, index)
         val reuse = continuation != null && targetCodec.canReuseContinuation(source, continuation.cursor, request)
         if (target == source && (reuse || continuation == null)) {
-            return if (host.ownedFrontier() == frontier) {
+            val actual = host.ownedFrontier()
+            return if (actual == frontier) {
                 SwitchLlmResult.Applied(index, compacted = false, continuationReused = reuse)
             } else {
-                SwitchLlmResult.Rejected(SwitchLlmRejection.FrontierChanged)
+                SwitchLlmResult.Rejected(
+                    SwitchLlmRejection.FrontierChanged, "Main-track frontier mismatch: expected $frontier, actual $actual.",
+                )
             }
         }
 

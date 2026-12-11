@@ -17,6 +17,7 @@ import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
+import io.github.stream29.kodex.openai.resolvedAutoCompactionTokenLimit
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CoroutineScope
@@ -72,15 +73,20 @@ val contextWindowTokenBudgetTest by testSuite {
             assertEquals(800L, testState(storage).tokensUntilCompaction(testCatalog()))
         }
 
-        test("reports an unknown budget before OpenAI reports token usage") {
+        test("initial zero usage leaves the full model budget before the first response") {
+            val model = OpenAiModelId("test-model")
             val storage = InMemoryKodexAgentStorage(
                 KodexAgentSettings(
                     cwd = AgentCwd("test-env", "."),
-                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model"))),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = model)),
                 ),
             )
 
-            assertNull(testState(storage).tokensUntilCompaction(testCatalog()))
+            val catalog = testCatalog()
+            val status = assertNotNull(testState(storage).contextWindowTokenStatus(catalog))
+            assertEquals(0L, status.activeContextTokens)
+            val limit = assertNotNull(catalog.resolve(model).resolvedAutoCompactionTokenLimit(null))
+            assertEquals(limit, status.tokensUntilCompaction)
         }
 
         test("Acp runner always disables host auto-compaction budget") {

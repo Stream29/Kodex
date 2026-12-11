@@ -54,6 +54,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
+import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.openai.resolvedAutoCompactionTokenLimit
 import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
 import kotlinx.coroutines.CancellationException
@@ -245,8 +246,8 @@ private class ComposedRuntime(
                 if (release.finishing) continue
                 try {
                     store.heartbeatTurn(agentId, leaseId)
-                } catch (_: TurnInvalidException) {
-                    worker.cancel(TurnOwnershipLost())
+                } catch (e: TurnInvalidException) {
+                    worker.cancel(TurnOwnershipLost().apply { initCause(e) })
                     break
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -268,6 +269,9 @@ private class ComposedRuntime(
                     TurnExecutionObservation.Outcome.Interrupted
                 is CancellationException -> TurnExecutionObservation.Outcome.Cancelled
                 else -> TurnExecutionObservation.Outcome.Failure
+            }
+            if (e !is CancellationException || e.cause != null) {
+                logger.warn(e) { "Turn $leaseId for agent $agentId ended: ${openAiFailureSummary(e)}" }
             }
             throw e
         } finally {
@@ -379,9 +383,23 @@ private class ComposedRuntime(
                     } catch (e: RejectedControl) {
                         e
                     }
-                    if (!controls.dequeue(snapshot, command, selection)) continue
+                    try {
+                        if (!controls.dequeue(snapshot, command, selection)) continue
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: TurnInvalidException) {
+                        throw e
+                    } catch (e: TurnCancellingException) {
+                        throw e
+                    } catch (e: Exception) {
+                        // A failed dequeue receipt does not establish that the command is still queued.
+                        throw IllegalStateException(
+                            "Dequeue outcome is unknown for control ${command.commandId}: ${openAiFailureSummary(e)}", e,
+                        )
+                    }
                     if (!validEpoch) {
-                        report(command, "STALE_EPOCH", "The timeline changed before this command was executed.")
+                        report(command, "STALE_EPOCH",
+                            "Timeline epoch mismatch: expected ${command.targetEpoch?.value}, actual ${frontier.revertClock.value}.")
                         continue
                     }
                     observation?.command(command, command is TurnControl.Resume && command.interruptedAtIndex != null)
@@ -440,17 +458,29 @@ private class ComposedRuntime(
                                     reverted = true
                                     release.parked = true
                                     store.pruneControls(agentId, frontier.revertClock)
+                                    var retirementFailure: Exception? = null
                                     try {
                                         acpBridgeRegistry?.closeAgent(agentId)
+                                    } catch (e: Exception) {
+                                        retirementFailure = e
+                                        throw e
                                     } finally {
-                                        store.publishHead(agentId, updated)
+                                        try {
+                                            store.publishHead(agentId, updated)
+                                        } catch (e: Exception) {
+                                            if (retirementFailure == null) throw e
+                                            if (retirementFailure !== e) retirementFailure.addSuppressed(e)
+                                        }
                                     }
                                 }
                                 return
                             }
                         }
                     } catch (rejection: RejectedControl) {
-                        report(command, rejection.code, rejection.message.orEmpty())
+                        val detail = rejection.message?.takeIf { it.isNotBlank() }
+                        val message = rejection.cause?.let { listOfNotNull(detail, openAiFailureSummary(it)).joinToString(" ") }
+                            ?: detail ?: openAiFailureSummary(rejection)
+                        report(command, rejection.code, message, rejection)
                         continue
                     } catch (e: CancellationException) {
                         throw e
@@ -462,7 +492,7 @@ private class ComposedRuntime(
                         throw e
                     } catch (e: Exception) {
                         if (reverted) throw e
-                        report(command, "EXECUTION_FAILED", e.message ?: "Control failed.")
+                        report(command, "EXECUTION_FAILED", openAiFailureSummary(e), e)
                         continue
                     }
                 }
@@ -534,7 +564,7 @@ private class ComposedRuntime(
                 if (!committed || e is CancellationException || e is MainTrackFrontierMismatchException ||
                     e is RevertClockMismatchException || e is RecoverableTurnInterruptionException
                 ) throw e
-                throw RejectedControl(PendingClearPartiallyCommittedCode, e.message ?: "Only some pending calls were cleared.")
+                throw RejectedControl(PendingClearPartiallyCommittedCode, "Only some pending calls were cleared.", e)
             }
         }
 
@@ -568,11 +598,19 @@ private class ComposedRuntime(
             }
         }
 
-        private suspend fun report(command: TurnControl, code: String, message: String) {
-            host.requireActiveTurn()
-            val kind = TurnControlJson.encodeToJsonElement(TurnControl.serializer(), command).jsonObject
-                .getValue("type").jsonPrimitive.content
-            store.publishTurnError(agentId, TurnError(command.commandId, kind, code, message))
+        private suspend fun report(command: TurnControl, code: String, message: String, cause: Exception? = null) {
+            if (cause?.cause != null || (cause != null && cause !is RejectedControl)) {
+                logger.warn(cause) { "Control ${command.commandId} for agent $agentId failed ($code)." }
+            }
+            try {
+                host.requireActiveTurn()
+                val kind = TurnControlJson.encodeToJsonElement(TurnControl.serializer(), command).jsonObject
+                    .getValue("type").jsonPrimitive.content
+                store.publishTurnError(agentId, TurnError(command.commandId, kind, code, message))
+            } catch (e: Exception) {
+                if (cause != null && cause !== e) e.addSuppressed(cause)
+                throw e
+            }
         }
     }
 

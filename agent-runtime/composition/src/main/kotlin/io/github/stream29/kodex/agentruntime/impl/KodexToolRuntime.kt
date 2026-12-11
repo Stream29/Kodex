@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
+import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.contract.ToolName
 import io.github.stream29.kodex.utils.logging.tool
@@ -80,7 +81,7 @@ internal class KodexToolRuntime(
             currentCoroutineContext().ensureActive()
             executionFailure = failure
             error(failure) { "Tool execution failed." }
-            pending.toFailedToolEvent("Tool execution failed.")
+            pending.toFailedToolEvent(openAiFailureSummary(failure))
         }
         // State-bound tools may atomically persist their own specialized output.
         val remainsPending = storage.getUnstableAtOrNull(storage.currentMainTrackFrontier().mainTrackIndex)

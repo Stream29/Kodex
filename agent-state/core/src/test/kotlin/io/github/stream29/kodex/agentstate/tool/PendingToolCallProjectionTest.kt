@@ -197,6 +197,13 @@ val pendingToolEventProjectionTest by testSuite {
             )
             assertEquals(call.callId, event.callId)
             assertEquals(call.id, event.itemId)
+            val detail = when (call.callId) {
+                "call_invalid" -> "unexpected end of the input at path: $"
+                "call_await_bad_terminals" -> "`events` must be an array."
+                "call_exec_bad_yield" -> "$.yield_time_ms"
+                else -> "yield_time_ms"
+            }
+            assertTrue(detail in event.message, event.message)
             assertEquals(
                 PendingInvalidToolInvocation.Function(
                     name = call.name,
@@ -212,7 +219,7 @@ val pendingToolEventProjectionTest by testSuite {
         for (name in listOf("", ""","name":null""", ""","name":123""", ""","name":"line\u2029break"""")) {
             val call = ResponseItem.FunctionCall(name = AwaitEventTools.Name, callId = "invalid-await", arguments = "{$events$name}")
             val rejected = assertIs<PendingInvalidToolCall>(call.toPendingToolEvent(CallTimestamp))
-            assertEquals("`name` must be nonblank, single-line text.", rejected.message)
+            assertTrue("`name` must be nonblank, single-line text." in rejected.message)
         }
     }
 
@@ -222,7 +229,7 @@ val pendingToolEventProjectionTest by testSuite {
             val field = if (name == null) "" else ",\"name\":$name"
             val call = ResponseItem.FunctionCall(name = UnifiedExecTools.ExecCommandName, callId = "bad-name", arguments = "{$base$field}")
             val rejected = assertIs<PendingInvalidToolCall>(call.toPendingToolEvent(CallTimestamp))
-            assertEquals("`name` must be nonblank, single-line text.", rejected.message)
+            assertEquals("Expected nonblank, single-line text at $.name.", rejected.message)
         }
         val call = ResponseItem.FunctionCall(name = UnifiedExecTools.ExecCommandName, callId = "valid-name",
             arguments = """{$base,"name":"  检查结果 🧪  "}""")

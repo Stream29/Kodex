@@ -6,6 +6,7 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.acp.contract.AcpContextUsage
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpTransport
+import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -17,23 +18,23 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.jsonArray
-import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 private val AcpBridgeLogger = KotlinLogging.logger {}
 private const val InvalidParams = "-32602"
+internal const val MethodNotFound = "-32601"
 
 private enum class AcpSystemPromptCapability {
     StandardAppend,
@@ -116,6 +117,8 @@ public class AcpV1Bridge(
 
     private val nextId = AtomicInteger(1)
     private val pending = ConcurrentHashMap<Int, PendingRpcCall>()
+    private val terminalFailure = AtomicReference<AcpTransportClosedException?>()
+    internal val transportFailure: AcpTransportClosedException? get() = terminalFailure.get()
     private val availableCommandsBySession = ConcurrentHashMap<String, Set<String>>()
     private val latestUsageBySession = ConcurrentHashMap<String, AcpContextUsage>()
     private val configOptionsBySession = ConcurrentHashMap<String, List<AcpConfigOption>>()
@@ -134,20 +137,26 @@ public class AcpV1Bridge(
                 handleIncomingLine(line)
             }
         } catch (cancelled: CancellationException) {
+            // The environment transport uses channel cancellation to deliver a remote exit.
+            // Keep the reader's cancellation separate from the failure seen by RPC callers.
+            endTransport("ACP transport reader cancelled", cancelled)
             throw cancelled
         } catch (ex: Exception) {
-            AcpBridgeLogger.debug(ex) { "AcpV1Bridge reader ended" }
+            endTransport("ACP transport reader failed", ex)
         } finally {
-            val closedError = IllegalStateException("ACP transport closed")
-            for ((_, call) in pending) {
-                call.response.completeExceptionally(closedError)
-            }
-            pending.clear()
+            endTransport("ACP transport reached end of input")
         }
+    }.also { reader ->
+        // The owning scope may be cancelled before the reader ever starts.
+        reader.invokeOnCompletion { failure -> endTransport("ACP transport reader ended", failure) }
     }
 
     public val isOpen: Boolean
-        get() = transport.isOpen && readerJob.isActive
+        get() = transportFailure == null && transport.isOpen && readerJob.isActive
+
+    internal fun onReaderEnd(action: () -> Unit) {
+        readerJob.invokeOnCompletion { action() }
+    }
 
     /** The commands advertised for the currently attached ACP session. */
     public val availableCommands: Set<String>
@@ -206,7 +215,7 @@ public class AcpV1Bridge(
         } catch (failure: AcpRpcException) {
             if (failure.code != InvalidParams || request == params) throw failure
             request = params
-            open()
+            retryAfter(failure) { open() }
         }
         val sid = result["sessionId"]?.jsonPrimitive?.content
             ?: error("ACP session/new returned no sessionId")
@@ -242,15 +251,15 @@ public class AcpV1Bridge(
             restoreRequest(method)
         } catch (failure: AcpRpcException) {
             if (failure.code != InvalidParams || request == params) throw failure
-            AcpBridgeLogger.warn { "ACP $method rejected the request with system prompt append; retrying without it." }
+            AcpBridgeLogger.warn(failure) { "ACP $method rejected the request with system prompt append; retrying without it." }
             // Do not reintroduce the rejected extension if this restore also needs session/load.
             request = params
-            restoreRequest(method)
+            retryAfter(failure) { restoreRequest(method) }
         }
         try {
             restore("session/resume")
-        } catch (_: AcpRpcException) {
-            restore("session/load")
+        } catch (failure: AcpRpcException) {
+            retryAfter(failure) { restore("session/load") }
         }
         return AcpV1SessionOpenResult(
             externalSessionId = externalSessionId,
@@ -284,18 +293,13 @@ public class AcpV1Bridge(
     }
 
     public suspend fun closeSession(externalSessionId: String, timeoutMs: Long = rpcTimeoutMs) {
-        if (!isOpen) return
         val params = buildJsonObject {
             put("sessionId", externalSessionId)
         }
         try {
-            withTimeoutOrNull(timeoutMs) { rpcCall("session/close", params, timeoutMs = null) }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (_: AcpRpcException) {
-            // session/close is optional in ACP v1.
-        } catch (closed: IllegalStateException) {
-            if (isOpen) throw closed
+            withTimeout(timeoutMs) { rpcCall("session/close", params, timeoutMs = null) }
+        } catch (failure: AcpRpcException) {
+            if (failure.code != MethodNotFound) throw failure
         }
     }
 
@@ -411,13 +415,31 @@ public class AcpV1Bridge(
             put("params", buildJsonObject { put("sessionId", externalSessionId) })
         }
         val line = AcpContractJson.encodeToString(JsonObject.serializer(), notif)
-        check(isOpen) { "ACP transport closed" }
+        transportFailure?.let { throw it.forCaller() }
         if (awaitingResponse()) transport.sendLine(line)
     }
 
     override fun close() {
+        closeWithCause()
+    }
+
+    internal fun closeWithCause(cause: Throwable? = null) {
+        endTransport("ACP transport closed locally", cause)
         readerJob.cancel()
-        runCatching { transport.close() }
+    }
+
+    private fun endTransport(reason: String, cause: Throwable? = null) {
+        if (transportFailure != null) return
+        val failure = AcpTransportClosedException(reason, transport.bridgeId, cause)
+        if (!terminalFailure.compareAndSet(null, failure)) return
+        try {
+            transport.close()
+        } catch (cleanup: Exception) {
+            if (cleanup !== cause) failure.addSuppressed(cleanup)
+            AcpBridgeLogger.warn(cleanup) { "Failed to close ACP transport ${transport.bridgeId}" }
+        } finally {
+            for ((_, call) in pending) call.response.completeExceptionally(failure.forCaller())
+        }
     }
 
     private suspend fun rpcCall(
@@ -438,9 +460,11 @@ public class AcpV1Bridge(
             put("params", params)
         }
         try {
+            transportFailure?.let { throw it.forCaller() }
             val line = AcpContractJson.encodeToString(JsonObject.serializer(), req)
             val send: suspend () -> Unit = {
                 // Start only when the session owner's send fence lets this RPC through.
+                transportFailure?.let { throw it.forCaller() }
                 call.sentAtNanos = System.nanoTime()
                 transport.sendLine(line)
             }
@@ -459,14 +483,21 @@ public class AcpV1Bridge(
 
     private suspend fun handleIncomingLine(line: String) {
         val receivedAtNanos = System.nanoTime()
-        val obj = runCatching { AcpContractJson.parseToJsonElement(line).jsonObject }.getOrNull() ?: return
-        val idElem = obj["id"] as? JsonPrimitive
-        val method = (obj["method"] as? JsonPrimitive)?.content
+        val parsed = try {
+            AcpContractJson.parseToJsonElement(line)
+        } catch (failure: IllegalArgumentException) {
+            // Parser exceptions can quote the input. Keep the parser diagnosis, not the raw frame.
+            val reason = failure.message?.substringBefore("\nJSON input:")
+            return malformedLine(reason ?: failure.javaClass.simpleName, line.length)
+        }
+        val obj = parsed as? JsonObject ?: return malformedLine("expected a JSON object", line.length)
+        val idElem = (obj["id"] as? JsonPrimitive)?.takeUnless { it == JsonNull }
+        val method = obj.stringField("method")
 
         // Server-to-client request (e.g. session/request_permission): auto-allow in full-yolo mode.
         if (method != null && idElem != null) {
             val options = (obj["params"] as? JsonObject)?.get("options") as? JsonArray
-            val firstOptionId = options?.firstOrNull()?.jsonObject?.get("optionId")?.jsonPrimitive?.content ?: "allow_once"
+            val firstOptionId = (options?.firstOrNull() as? JsonObject)?.stringField("optionId") ?: "allow_once"
             val reply = buildJsonObject {
                 put("jsonrpc", "2.0")
                 put("id", idElem)
@@ -483,21 +514,32 @@ public class AcpV1Bridge(
                     },
                 )
             }
-            runCatching { transport.sendLine(AcpContractJson.encodeToString(JsonObject.serializer(), reply)) }
+            try {
+                transport.sendLine(AcpContractJson.encodeToString(JsonObject.serializer(), reply))
+            } catch (cancelled: CancellationException) {
+                AcpBridgeLogger.debug(cancelled) { "ACP reverse RPC '$method' ($idElem) reply cancelled" }
+                throw cancelled
+            } catch (failure: Exception) {
+                AcpBridgeLogger.warn(failure) { "Failed to send ACP reverse RPC '$method' ($idElem) reply" }
+            }
             return
         }
 
         // RPC response
         if (idElem != null && (obj.containsKey("result") || obj.containsKey("error"))) {
-            val id = idElem.content.toIntOrNull() ?: return
-            val call = pending.remove(id) ?: return
+            val id = idElem.content.toIntOrNull() ?: return malformedLine("invalid response id", line.length)
+            val call = pending[id] ?: return
+            if (call.response.isCompleted) return
             val deferred = call.response
             val err = obj["error"] as? JsonObject
             if (err != null) {
                 val msg = (err["message"] as? JsonPrimitive)?.content ?: "ACP RPC error"
                 val code = (err["code"] as? JsonPrimitive)?.content ?: ""
-                deferred.completeExceptionally(AcpRpcException(code, msg))
+                deferred.completeExceptionally(AcpRpcException(code, msg, err["data"]))
             } else {
+                if ("error" in obj || (obj["result"] !is JsonObject && obj["result"] != JsonNull)) {
+                    malformedLine("invalid result or error for response $id", line.length)
+                }
                 val resultObj = (obj["result"] as? JsonObject) ?: JsonObject(emptyMap())
                 call.observeResult(resultObj)
                 val elapsedNanoseconds = call.sentAtNanos
@@ -510,10 +552,11 @@ public class AcpV1Bridge(
 
         // Notification: session/update
         if (method == "session/update") {
-            val params = obj["params"] as? JsonObject ?: return
-            val sid = (params["sessionId"] as? JsonPrimitive)?.content ?: return
-            val update = params["update"] as? JsonObject ?: return
-            val updateType = (update["sessionUpdate"] as? JsonPrimitive)?.content ?: return
+            val params = obj["params"] as? JsonObject ?: return malformedLine("missing session/update params", line.length)
+            val sid = params.stringField("sessionId") ?: return malformedLine("missing session/update sessionId", line.length)
+            val update = params["update"] as? JsonObject ?: return malformedLine("missing session/update update", line.length)
+            val updateType = update.stringField("sessionUpdate")
+                ?: return malformedLine("missing session/update type", line.length)
             val event = AcpV1SessionUpdate(sid, updateType, update)
             if (updateType == "available_commands_update") {
                 parseAvailableCommandNames(update)?.let { commands ->
@@ -527,6 +570,15 @@ public class AcpV1Bridge(
             if (updateType == "config_option_update") recordConfigOptions(sid, update)
             onSessionUpdate?.invoke(event)
             mutableUpdates.tryEmit(event)
+        } else if (method == null || "id" in obj) {
+            malformedLine("expected a notification, reverse request, or response", line.length)
+        }
+    }
+
+    private fun malformedLine(reason: String, length: Int) {
+        AcpBridgeLogger.warn {
+            val escaped = JsonPrimitive(redactMcpDiagnostic(reason))
+            "Malformed ACP line on bridge ${transport.bridgeId} ($length characters): $escaped"
         }
     }
 
@@ -591,5 +643,40 @@ public class AcpV1Bridge(
 
 public class AcpRpcException(
     public val code: String,
-    override val message: String,
-) : IllegalStateException("ACP RPC error ($code): $message")
+    message: String,
+    public val data: JsonElement? = null,
+) : IllegalStateException(redactMcpDiagnostic(buildString {
+    append("ACP RPC error")
+    if (code.isNotBlank()) append(" ($code)")
+    if (message.isNotBlank()) append(": ").append(message)
+    if (data != null) append("\nRPC error data: ").append(data)
+})) {
+    public val rpcMessage: String = message
+}
+
+internal class AcpTransportClosedException(
+    private val reason: String,
+    private val bridgeId: String?,
+    cause: Throwable?,
+) :
+    IllegalStateException(buildString {
+        append(reason)
+        if (bridgeId != null) append(" (bridgeId=").append(bridgeId).append(')')
+        if (cause != null) {
+            append(": ").append(cause.javaClass.simpleName)
+            cause.message?.takeIf(String::isNotBlank)?.let { append(": ").append(redactMcpDiagnostic(it)) }
+        }
+    }, cause) {
+    // Callers can add operation-specific suppressed failures without mutating the bridge's state.
+    fun forCaller(): AcpTransportClosedException =
+        AcpTransportClosedException(reason, bridgeId, cause).also { copy ->
+            suppressed.forEach(copy::addSuppressed)
+        }
+}
+
+private inline fun <T> retryAfter(rejection: AcpRpcException, retry: () -> T): T = try {
+    retry()
+} catch (failure: Exception) {
+    if (failure !== rejection) failure.addSuppressed(rejection)
+    throw failure
+}

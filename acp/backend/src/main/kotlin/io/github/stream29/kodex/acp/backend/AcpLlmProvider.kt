@@ -50,6 +50,7 @@ import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
+import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -134,17 +135,20 @@ public class AcpLlmProvider(
                 writes.requireCurrent()
                 val restored = active?.let {
                     handle.attach(settings, client, it.externalSessionId).also { result ->
-                        if (result == AcpAttachResult.ExternalMissing) {
-                            writes.commit(listOf(StableContinuationInvalid(ExternalMissing)))
-                            AcpProviderLogger.info { "ACP session ${it.externalSessionId} is missing; opening a new session." }
+                        if (result is AcpAttachResult.ExternalMissing) {
+                            writes.invalidateMissingContinuation(result)
                         }
                     }
                 }
                 val hasHistory = initialHistory ||
-                    (restored == AcpAttachResult.ExternalMissing && writes.hasHistory(historyIndex))
+                    (restored is AcpAttachResult.ExternalMissing && writes.hasHistory(historyIndex))
                 val historyInstruction = if (hasHistory) renderAcpHistoryReadInstruction(agentId) else null
                 val attached = when (restored) {
-                    null, AcpAttachResult.ExternalMissing -> {
+                    null -> {
+                        writes.requireCurrent()
+                        handle.attach(settings, client, null, historyInstruction)
+                    }
+                    is AcpAttachResult.ExternalMissing -> restored.keepCause {
                         writes.requireCurrent()
                         handle.attach(settings, client, null, historyInstruction)
                     }
@@ -245,13 +249,13 @@ public class AcpLlmProvider(
                                 writes.commit(listOf(StableContinuationInvalid(ExternalMissing)))
                             }
                             flush(finalMessage = false, retainCursor = !missing, publishEnd = false)
-                            retirePendingTools("ACP prompt interrupted", retainCursor = !missing)
+                            retirePendingTools("ACP prompt interrupted: ${failure.acpDiagnostic()}", retainCursor = !missing)
                         }
                     }
                     if (missing || disconnected) failure.suppressCleanup { handle.closeBridge() }
                 }
                 if (disconnected && failure !is RecoverableTurnInterruptionException) {
-                    throw RecoverableTurnInterruptionException(failure.message ?: "ACP bridge disconnected.", failure)
+                    throw RecoverableTurnInterruptionException(failure.acpDiagnostic(), failure)
                 }
                 throw failure
             }
@@ -261,7 +265,7 @@ public class AcpLlmProvider(
             val preempted = steerCancelArmed && stopReason == "cancelled"
             if (activePendingTools.isNotEmpty()) {
                 flush(finalMessage = false)
-                retirePendingTools("tool call did not complete before turn ended")
+                retirePendingTools("Tool call did not complete before ACP turn ended (stopReason=$stopReason).")
             }
             val hasFinalText = part == Part.Message
             val error = when {
@@ -518,8 +522,11 @@ public class AcpLlmProvider(
                 try {
                     writes.requireCurrent()
                     val attached = handle.attach(settings, client, active.externalSessionId)
-                    if (attached == AcpAttachResult.ExternalMissing) {
-                        writes.commit(listOf(StableContinuationInvalid(ExternalMissing)))
+                    if (attached is AcpAttachResult.ExternalMissing) {
+                        writes.invalidateMissingContinuation(attached)
+                        return@withBridge attached.keepCause {
+                            commitCheckpoint(null).also { withContext(NonCancellable) { handle.closeBridge() } }
+                        }
                     } else if (handle.supportsNativeCompact) {
                         writes.requireCurrent()
                         val result = handle.compactNative(attached.externalSessionId)
@@ -536,7 +543,9 @@ public class AcpLlmProvider(
                     }
                     if (failure !is CancellationException && failure !is RecoverableTurnInterruptionException &&
                         AcpBridgeHandle.isDisconnectError(failure)
-                    ) throw RecoverableTurnInterruptionException("ACP disconnected during compaction.", failure)
+                    ) throw RecoverableTurnInterruptionException(
+                        "ACP disconnected during compaction: ${failure.acpDiagnostic()}", failure,
+                    )
                     throw failure
                 }
             }
@@ -557,8 +566,9 @@ public class AcpLlmProvider(
         return registry.withBridge(key) { handle ->
             val observed = active?.let {
                 writes.requireCurrent()
-                if (handle.attach(settings, client, it.externalSessionId) == AcpAttachResult.ExternalMissing) {
-                    writes.commit(listOf(StableContinuationInvalid(ExternalMissing)))
+                val attached = handle.attach(settings, client, it.externalSessionId)
+                if (attached is AcpAttachResult.ExternalMissing) {
+                    writes.invalidateMissingContinuation(attached)
                     null
                 } else {
                     try {
@@ -569,7 +579,7 @@ public class AcpLlmProvider(
                         )
                     } catch (failure: AcpRpcException) {
                         if (failure.isExternalSessionMissing()) {
-                            writes.commit(listOf(StableContinuationInvalid(ExternalMissing)))
+                            failure.suppressCleanup { writes.commit(listOf(StableContinuationInvalid(ExternalMissing))) }
                             withContext(NonCancellable) { failure.suppressCleanup { handle.closeBridge() } }
                         }
                         throw failure
@@ -756,7 +766,12 @@ private class AcpTurnWrites(val host: ProviderHost, expected: MainTrackFrontier)
 
     suspend fun recordFailure(failure: Exception) {
         if (failure is CancellationException || failure is RecoverableTurnInterruptionException || failure.isStaleWrite()) return
-        failure.suppressCleanup { commit(listOf(StableError(failure.message?.withoutNul() ?: "ACP operation failed."))) }
+        failure.suppressCleanup { commit(listOf(StableError(failure.acpDiagnostic()))) }
+    }
+
+    suspend fun invalidateMissingContinuation(missing: AcpAttachResult.ExternalMissing) {
+        AcpProviderLogger.info(missing.cause) { "ACP session '${missing.externalSessionId}' no longer exists." }
+        missing.keepCause { commit(listOf(StableContinuationInvalid(ExternalMissing))) }
     }
 }
 
@@ -764,7 +779,16 @@ private fun Exception.isStaleWrite(): Boolean =
     this is RevertClockMismatchException || this is MainTrackFrontierMismatchException || this is PendingRecordMismatchException
 
 private fun Exception.isExternalSessionMissing(): Boolean =
-    this is AcpRpcException && code != "-32601" && AcpBridgeHandle.isExternalMissingError(this)
+    this is AcpRpcException && AcpBridgeHandle.isExternalMissingError(this)
+
+private fun Throwable.acpDiagnostic(): String = formatMcpDiagnostic(this).withoutNul()
+
+private inline fun <T> AcpAttachResult.ExternalMissing.keepCause(action: () -> T): T = try {
+    action()
+} catch (failure: Exception) {
+    if (failure !== cause) failure.addSuppressed(cause)
+    throw failure
+}
 
 private suspend fun Exception.suppressCleanup(action: suspend () -> Unit) {
     try {

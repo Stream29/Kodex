@@ -36,6 +36,8 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
 import java.sql.SQLException
+import java.sql.SQLTransientConnectionException
+import javax.net.ssl.SSLException
 import kotlin.io.encoding.Base64
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -66,6 +68,52 @@ internal suspend fun assertV7InternalReadsDenied(db: PostgresDatabase) {
 private val V7PrivateRelations = listOf("event_promises", "await_select_groups", "pending_event_waiters", "pg_wakeup_outbox")
 
 val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("connection diagnostics retain pool and TLS reasons without credentials") {
+        val poolSecret = "test-pool-secret"
+        val tlsSecret = "test-tls-secret"
+        val failure = SQLTransientConnectionException("No connection available ($poolSecret)", "08001").apply {
+            initCause(SSLException("Certificate for db.example could not be verified ($tlsSecret)"))
+        }
+        val error = postgresAgentSqlDiagnostic(IllegalStateException("Connection checkout failed", failure), listOf(poolSecret, tlsSecret))
+
+        assertEquals(PostgresAgentSqlError.UNAVAILABLE, error.code)
+        assertTrue("SQLSTATE 08001" in error.message, error.message)
+        assertTrue("No connection available" in error.message, error.message)
+        assertTrue("SSLException: Certificate for db.example could not be verified" in error.message, error.message)
+        assertFalse(poolSecret in error.message)
+        assertFalse(tlsSecret in error.message)
+    }
+
+    test("syntax, permission, and lock errors retain the PostgreSQL diagnostic") {
+        withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
+            val engine = PostgresAgentSql(db, deadlineMillis = 5_000L)
+            val syntax = assertNotNull(engine.query("SELECT )").error)
+            assertEquals(PostgresAgentSqlError.INVALID_INPUT, syntax.code)
+            assertTrue("SQLSTATE 42601" in syntax.message, syntax.message)
+            assertTrue("syntax error at or near" in syntax.message, syntax.message)
+            assertTrue(Regex("position:? 8\\b", RegexOption.IGNORE_CASE).containsMatchIn(syntax.message), syntax.message)
+
+            val denied = assertNotNull(engine.query("SELECT * FROM schedules").error)
+            assertEquals(PostgresAgentSqlError.DENIED, denied.code)
+            assertTrue("SQLSTATE 42501" in denied.message, denied.message)
+            assertTrue("permission denied for table schedules" in denied.message, denied.message)
+
+            db.jdbcDataSource.connection.use { owner ->
+                owner.autoCommit = false
+                try {
+                    owner.createStatement().use { it.execute("LOCK TABLE agents IN ACCESS EXCLUSIVE MODE") }
+                    val locked = assertNotNull(engine.query("SELECT * FROM agents").error)
+                    assertEquals(PostgresAgentSqlError.TIMEOUT, locked.code)
+                    assertTrue("SQLSTATE 55P03" in locked.message, locked.message)
+                    assertTrue("lock timeout" in locked.message, locked.message)
+                } finally {
+                    owner.rollback()
+                }
+            }
+            assertNull(engine.query("SELECT 1").error)
+        }
+    }
+
     test("schema metadata declares postgresql dialect, whitelisted tables only, and runnable PG examples") {
         withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
             val engine = PostgresAgentSql(db)
@@ -272,7 +320,10 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             val timeoutStart = TimeSource.Monotonic.markNow()
             val timedOut = engine.query("SELECT pg_sleep(5)")
             val timeoutElapsed = timeoutStart.elapsedNow()
-            assertEquals(PostgresAgentSqlError.TIMEOUT, timedOut.error?.code)
+            val timeoutError = assertNotNull(timedOut.error)
+            assertEquals(PostgresAgentSqlError.TIMEOUT, timeoutError.code)
+            assertTrue("SQLSTATE 57014" in timeoutError.message, timeoutError.message)
+            assertTrue("statement timeout" in timeoutError.message, timeoutError.message)
             assertTrue(timeoutElapsed < 3500.milliseconds, "Expected ~1000ms server timeout, took $timeoutElapsed")
 
             // Pool remains healthy after evicting the timed-out connection.

@@ -142,7 +142,12 @@ public class DefaultAcpBridgeRegistry(
                     val attached = handle.ensureAttached(
                         client, key.cwd.path, cursor.externalSessionId, binding.runner.providerConfig.configOverrides,
                     )
-                    check(attached != AcpAttachResult.ExternalMissing) { "The ACP session is no longer available to change this option." }
+                    if (attached is AcpAttachResult.ExternalMissing) {
+                        throw IllegalStateException(
+                            "ACP session '${attached.externalSessionId}' is no longer available to change this option: ${attached.cause.message}",
+                            attached.cause,
+                        )
+                    }
                 }
                 storage.readSettlementBinding(key, binding)
                 currentCoroutineContext().ensureActive()

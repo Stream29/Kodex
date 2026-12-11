@@ -25,6 +25,7 @@ import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.OpenAiModerationBlockedException
+import io.github.stream29.kodex.openai.client.OpenAiRetryableStreamException
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.client.test.withFixtureResponseReadTiming
 import io.github.stream29.kodex.openai.client.toFailureDiagnostic
@@ -286,7 +287,9 @@ val kodexAgentStateImplTest by testSuite {
         }
         val input = question.toResponseHistoryItems()
         assertEquals(listOf(input, input + ResponseItem.CompactionTrigger, input + compact), requests.map { it.input })
-        assertEquals(listOf(StableRetry(1, "Responses request failed: ContextLengthExceeded.")), storage.recordsOf(AgentCommitType.Retry))
+        val retry = assertIs<StableRetry>(storage.recordsOf(AgentCommitType.Retry).single())
+        assertEquals(1, retry.attempt)
+        assertContains(retry.message, "Context limit exceeded.")
         assertEquals(emptyList(), storage.recordsOf(AgentCommitType.Error))
     }
 
@@ -494,7 +497,10 @@ val kodexAgentStateImplTest by testSuite {
             assertFailsWith<IllegalStateException> { execution.request() }
         }
         assertEquals(emptyList(), storage.recordsOf(AgentCommitType.Retry))
-        assertEquals(listOf(StableError("Responses request failed: ResponseFailed.")), storage.recordsOf(AgentCommitType.Error))
+        val saved = assertIs<StableError>(storage.recordsOf(AgentCommitType.Error).single())
+        for (detail in listOf("ResponseFailed", "vendor_code", "vendor_type", "vendor message", "resp_failed_fixture")) {
+            assertContains(saved.message, detail)
+        }
         assertEquals(AgentState.ToolPending(listOf(pending)), storage.testState())
         val diagnostic = requireNotNull(event.toFailureDiagnostic())
         assertEquals(OpenAiFailureTermination.ResponseFailed, diagnostic.termination)
@@ -524,7 +530,41 @@ val kodexAgentStateImplTest by testSuite {
         }
         assertEquals(1, attempts)
         assertEquals(emptyList(), storage.recordsOf(AgentCommitType.Retry))
-        assertIs<StableError>(storage.recordsOf(AgentCommitType.Error).single())
+        val saved = assertIs<StableError>(storage.recordsOf(AgentCommitType.Error).single())
+        assertContains(saved.message, "vendor message")
+        assertContains(saved.message, "content_policy_violation")
+    }
+
+    test("retry exhaustion retains the last Responses diagnostic and nested transport cause") {
+        val storage = storage()
+        var attempts = 0
+        val root = java.io.EOFException("peer closed during read")
+        val diagnostic = OpenAiFailureDiagnostic(
+            OpenAiFailureTermination.TransportError,
+            requestId = "request-last",
+            errorMessage = "provider transport detail",
+        )
+        val transport = OpenAiRetryableStreamException(diagnostic, root)
+        mockOpenAiClient {
+            createResponse { _ -> flow {
+                attempts++
+                throw transport
+            } }
+        }.use { client ->
+            val execution = testResponsesExecution(client, storage)
+            execution.state.consumeSteer(listOf(user("test retry")))
+            val failure = assertFailsWith<IllegalStateException> { execution.request() }
+            val carrier = assertIs<OpenAiFailureDiagnosticCarrier>(failure)
+            assertEquals(3, carrier.retries)
+            assertEquals(diagnostic, carrier.failureDiagnostic)
+            assertSame(transport, failure.cause?.cause)
+            assertSame(root, transport.cause)
+        }
+        assertEquals(4, attempts)
+        val saved = assertIs<StableError>(storage.recordsOf(AgentCommitType.Error).single())
+        for (detail in listOf("retries exhausted", "request-last", "provider transport detail", "EOFException", "peer closed")) {
+            assertContains(saved.message, detail)
+        }
     }
 
     test("provider retries server failures and missing terminals but propagates an incomplete response") {
@@ -548,11 +588,11 @@ val kodexAgentStateImplTest by testSuite {
             assertEquals("OpenAI response stream was incomplete (reason=max_output_tokens).", failure.message)
         }
         assertEquals(3, attempts)
-        assertEquals(listOf(
-            StableRetry(1, "Responses request failed: ServerError."),
-            StableRetry(2, "Responses request failed."),
-        ), storage.recordsOf(AgentCommitType.Retry))
-        assertEquals(listOf(StableError("Responses request failed: MaxOutputTokens.")), storage.recordsOf(AgentCommitType.Error))
+        val retries = storage.recordsOf(AgentCommitType.Retry).filterIsInstance<StableRetry>()
+        assertEquals(listOf(1, 2), retries.map { it.attempt })
+        assertContains(retries[0].message, "ServerError")
+        assertContains(retries[1].message, "without a terminal response")
+        assertContains(assertIs<StableError>(storage.recordsOf(AgentCommitType.Error).single()).message, "max_output_tokens")
         val diagnostic = requireNotNull(incomplete.toFailureDiagnostic())
         assertEquals(OpenAiFailureTermination.ResponseIncomplete, diagnostic.termination)
         assertEquals(OpenAiFailureReason.MaxOutputTokens, diagnostic.reason)
@@ -580,7 +620,10 @@ val kodexAgentStateImplTest by testSuite {
             assertEquals(RequestFinish.Finish, execution.request())
         }
         assertEquals(2, attempts)
-        assertEquals(listOf(StableRetry(1, "Responses request failed: MissingTerminal.")), storage.recordsOf(AgentCommitType.Retry))
+        val retry = assertIs<StableRetry>(storage.recordsOf(AgentCommitType.Retry).single())
+        assertEquals(1, retry.attempt)
+        assertContains(retry.message, "MissingTerminal")
+        assertContains(retry.message, "vendor message")
         assertEquals(emptyList(), storage.recordsOf(AgentCommitType.Error))
         val diagnostic = requireNotNull(partial.toFailureDiagnostic())
         assertEquals(OpenAiFailureTermination.MissingTerminal, diagnostic.termination)

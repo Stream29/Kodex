@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.canonicalIdentity
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
@@ -45,25 +46,40 @@ internal fun encodeTurn(state: TurnState.Active): String =
     TurnControlJson.encodeToJsonElement(TurnState.serializer(), state).jsonObject.mapClock("turnClock", ::JsonPrimitive)
         .toString()
 
-internal fun decodeTurn(raw: String): TurnState.Active =
-    TurnControlJson.decodeFromJsonElement(
-        TurnState.serializer(),
-        TurnControlJson.parseToJsonElement(raw).jsonObject.mapClock("turnClock") { JsonPrimitive(it.toLong()) },
-    ) as TurnState.Active
+internal fun decodeTurn(raw: String, agentId: AgentId, key: String): TurnState.Active =
+    decodeStoredRecord("turn lease", agentId, key) {
+        val state = TurnControlJson.decodeFromJsonElement(
+            TurnState.serializer(),
+            TurnControlJson.parseToJsonElement(raw).jsonObject.mapClock("turnClock") { JsonPrimitive(it.toLong()) },
+        )
+        state as? TurnState.Active ?: throw SerializationException("Expected an active turn lease.")
+    }
 
 internal fun encodeControl(control: TurnControl): String =
     TurnControlJson.encodeToJsonElement(TurnControl.serializer(), control).jsonObject
         .mapClock("targetEpoch", ::JsonPrimitive).toString()
 
-internal fun decodeControl(raw: String): TurnControl =
+internal fun decodeControl(raw: String, agentId: AgentId, key: String): TurnControl = decodeStoredRecord("turn control", agentId, key) {
     TurnControlJson.decodeFromJsonElement(
         TurnControl.serializer(),
         TurnControlJson.parseToJsonElement(raw).jsonObject.mapClock("targetEpoch") { JsonPrimitive(it.toLong()) },
-    )
+    ).also(::requireValidControl)
+}
 
-internal fun controlFingerprint(control: TurnControl): String {
+private inline fun <T> decodeStoredRecord(kind: String, agentId: AgentId, key: String, decode: () -> T): T =
+    try {
+        decode()
+    } catch (cause: RuntimeException) {
+        throw IllegalStateException("Cannot decode Redis $kind for agentId=${agentId.value} at key '$key'.", cause)
+    }
+
+private fun requireValidControl(control: TurnControl) {
     require(control.commandId.isNotBlank()) { "TurnControl.commandId must not be blank." }
     require(control !is TurnControl.Steer || control.events.isNotEmpty()) { "Steer must contain events." }
+}
+
+internal fun controlFingerprint(control: TurnControl): String {
+    requireValidControl(control)
     return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(control.canonicalIdentity().encodeToByteArray()))
 }
 

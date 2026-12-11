@@ -17,6 +17,7 @@ dependencies {
     implementation(libs.hikaricp)
     implementation(libs.kotlin.logging)
     implementation(project(":agent-context"))
+    implementation(project(":mcp-contract"))
     implementation(project(":openai-json-codec"))
     implementation(project(":openai-models"))
     implementation(project(":tool-request-user-input"))

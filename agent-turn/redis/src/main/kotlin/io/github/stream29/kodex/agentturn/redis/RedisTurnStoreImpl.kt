@@ -26,10 +26,13 @@ import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.redis.evalLuaScript
+import io.lettuce.core.RedisCommandExecutionException
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
@@ -102,9 +105,10 @@ internal class RedisTurnStoreImpl(
         ) == 1L
     }
 
-    override suspend fun getTurnState(agentId: AgentId): TurnState =
-        runTurnScript<String>(agentId, LUA_GET_TURN, ScriptOutputType.VALUE)
-            .takeIf(String::isNotEmpty)?.let(::decodeTurn) ?: TurnState.NotActive
+    override suspend fun getTurnState(agentId: AgentId): TurnState {
+        val result = runTurnScript<List<String>>(agentId, LUA_GET_TURN, ScriptOutputType.MULTI)
+        return if (result.isEmpty()) TurnState.NotActive else decodeTurn(result.single(), agentId, keys.turnKey(agentId))
+    }
 
     override fun subscribeTurnState(agentId: AgentId): Flow<TurnState> =
         subscribeSnapshot(keys.turnChannel(agentId)) { getTurnState(agentId) }
@@ -121,12 +125,16 @@ internal class RedisTurnStoreImpl(
         )
 
     override suspend fun claimHead(agentId: AgentId, leaseId: TurnLeaseId, selection: ControlSelection): ControlClaim? {
-        val result = runTurnScript<List<String?>>(
+        val result = runTurnScript<List<String>>(
             agentId, LUA_CLAIM_HEAD, ScriptOutputType.MULTI, leaseId.value, selection.name,
         )
         checkOwnedResult(result.first())
-        val raw = result.getOrNull(2) ?: return null
-        return ControlClaim(decodeControl(raw), requireNotNull(result[1]).toLong(), selection)
+        val controlsKey = keys.controlsKey(agentId)
+        var last: TurnControl? = null
+        // A malformed leading Steer or non-selected blocker must not look like no eligible work.
+        for (i in 3 until result.size) last = decodeControl(result[i], agentId, controlsKey)
+        if (result[2] == "0") return null
+        return ControlClaim(checkNotNull(last), result[1].toLong(), selection)
     }
 
     override suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean {
@@ -150,15 +158,36 @@ internal class RedisTurnStoreImpl(
 
     override suspend fun listControlsWithVersion(agentId: AgentId): ControlsSnapshot {
         val result = runTurnScript<List<String>>(agentId, LUA_LIST_CONTROLS, ScriptOutputType.MULTI)
-        return ControlsSnapshot(result.first().toLong(), result.drop(1).map(::decodeControl))
+        val key = keys.controlsKey(agentId)
+        return ControlsSnapshot(result.first().toLong(), result.drop(1).map { decodeControl(it, agentId, key) })
     }
 
     override fun subscribeControls(agentId: AgentId): Flow<ControlsSnapshot> =
         subscribeSnapshot(keys.controlsChannel(agentId)) { listControlsWithVersion(agentId) }
 
-    override suspend fun pruneControls(agentId: AgentId, oldRevertClock: RevertClock): List<TurnControl> =
-        runTurnScript<List<String>>(agentId, LUA_PRUNE_CONTROLS, ScriptOutputType.MULTI, oldRevertClock.value.toString())
-            .map(::decodeControl)
+    override suspend fun pruneControls(agentId: AgentId, oldRevertClock: RevertClock): List<TurnControl> {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val snapshot = listControlsWithVersion(agentId)
+            val removed = mutableListOf<TurnControl>()
+            val keep = buildString(snapshot.commands.size) {
+                for (control in snapshot.commands) {
+                    val epoch = control.targetEpoch
+                    if (epoch != null && epoch.value <= oldRevertClock.value) {
+                        removed += control
+                        append('0')
+                    } else {
+                        append('1')
+                    }
+                }
+            }
+            if (removed.isEmpty()) return emptyList()
+            val applied = runTurnScript<Long>(
+                agentId, LUA_PRUNE_CONTROLS, ScriptOutputType.INTEGER, snapshot.version.toString(), keep,
+            )
+            if (applied == 1L) return removed
+        }
+    }
 
     override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
         commands().publish(keys.errorChannel(agentId), TurnControlJson.encodeToString(TurnError.serializer(), error))
@@ -210,8 +239,10 @@ internal class RedisTurnStoreImpl(
             arrayOf(clockOverride(), claimTtlMs.toString(), limit.toString(), keys.prefix, claimId),
         ))
         val deadline = result.first().toLong()
-        return result.drop(1).chunked(2).map { (member, raw) ->
-            WatchdogEntry(AgentId(member.toInt()), deadline, claimId, raw.takeIf(String::isNotEmpty)?.let(::decodeTurn))
+        return result.drop(1).chunked(3).map { (member, present, raw) ->
+            val agentId = AgentId(member.toInt())
+            val expiredTurn = if (present == "1") decodeTurn(raw, agentId, keys.watchdogStatesKey) else null
+            WatchdogEntry(agentId, deadline, claimId, expiredTurn)
         }
     }
 
@@ -248,19 +279,25 @@ internal class RedisTurnStoreImpl(
         outputType: ScriptOutputType,
         vararg args: String,
         commandId: String = "",
-    ): T = requireNotNull(getConnection().evalLuaScript<String, String, T>(
-        script, outputType,
-        arrayOf(
-            keys.turnKey(agentId), keys.controlsKey(agentId), keys.controlsVersionKey(agentId),
-            keys.watchdogKey, keys.watchdogStatesKey, keys.watchdogClaimsKey,
-            keys.wakeupStreamKey, keys.wakeupQueuedKey(agentId), keys.turnChannel(agentId),
-            keys.controlsChannel(agentId), keys.admissionKey(agentId, commandId),
-        ),
-        arrayOf(
-            clockOverride(), agentId.value.toString(), leaseTtlMs.toString(), claimTtlMs.toString(),
-            RedisTurnWakeups.DEFAULT_MAX_STREAM_LENGTH.toString(), dedupTtlMs.toString(), *args,
-        ),
-    ))
+    ): T = try {
+        requireNotNull(getConnection().evalLuaScript<String, String, T>(
+            script, outputType,
+            arrayOf(
+                keys.turnKey(agentId), keys.controlsKey(agentId), keys.controlsVersionKey(agentId),
+                keys.watchdogKey, keys.watchdogStatesKey, keys.watchdogClaimsKey,
+                keys.wakeupStreamKey, keys.wakeupQueuedKey(agentId), keys.turnChannel(agentId),
+                keys.controlsChannel(agentId), keys.admissionKey(agentId, commandId),
+            ),
+            arrayOf(
+                clockOverride(), agentId.value.toString(), leaseTtlMs.toString(), claimTtlMs.toString(),
+                RedisTurnWakeups.DEFAULT_MAX_STREAM_LENGTH.toString(), dedupTtlMs.toString(), *args,
+            ),
+        ))
+    } catch (cause: RedisCommandExecutionException) {
+        val message = cause.message
+        if (message == null || STORED_JSON_DECODE_ERROR !in message) throw cause
+        throw IllegalStateException("Cannot decode Redis turn data for agentId=${agentId.value}: $message", cause)
+    }
 
     private suspend fun commands() = getConnection().async()
 

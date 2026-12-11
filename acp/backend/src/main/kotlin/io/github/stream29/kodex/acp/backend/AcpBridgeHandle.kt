@@ -19,7 +19,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.emptyFlow
-import kotlinx.coroutines.flow.onCompletion
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -87,8 +86,10 @@ public sealed interface AcpAttachResult {
         public val systemPromptAppendApplied: Boolean,
     ) : AcpAttachResult
 
-    public data object ExternalMissing : AcpAttachResult {
-        override val externalSessionId: String = ""
+    public data class ExternalMissing(
+        override val externalSessionId: String,
+        public val cause: AcpRpcException,
+    ) : AcpAttachResult {
         override val configOptions: List<AcpConfigOption> = emptyList()
     }
 }
@@ -147,6 +148,8 @@ public class AcpBridgeHandle(
 
     @Volatile
     private var attachment: LiveAttachment? = null
+
+    private var lastDisconnect: Pair<String, Throwable>? = null
 
     @Volatile
     private var updateHandler: (suspend (AcpV1SessionUpdate) -> Unit)? = null
@@ -291,20 +294,15 @@ public class AcpBridgeHandle(
             }
         }
         if (!accepted) {
-            runCatching { transport.close() }
+            closeTransport(transport)
             closeAttachmentLocked(expectedProcess = attempt)
             currentCoroutineContext().ensureActive()
             throw AcpEnvironmentOfflineException(clientConfig.environmentId, "The ACP environment connection changed.")
         }
         val identity = Any()
-        val ownedTransport = object : AcpTransport by transport {
-            override val incomingLines = transport.incomingLines.onCompletion {
-                closeAttachmentLocked(expectedProcess = attempt)
-            }
-        }
         val bridge = AcpV1Bridge(
             scope = scope,
-            transport = ownedTransport,
+            transport = transport,
             onConfigOptions = { sid, options ->
                 synchronized(attachmentStateLock) {
                     val active = attachment
@@ -326,6 +324,8 @@ public class AcpBridgeHandle(
                 }
             },
         )
+        // The reader must publish the transport cause before attachment cleanup runs.
+        bridge.onReaderEnd { closeAttachmentLocked(expectedProcess = attempt, transportAlreadyClosed = true) }
         val isAgy = isAgyCommand(clientConfig.command)
         try {
             val opened = if (expectedExternalSessionId == null) {
@@ -335,13 +335,11 @@ public class AcpBridgeHandle(
             } else {
                 try {
                     bridge.resumeSession(expectedExternalSessionId, cwd, systemPromptAppend)
-                } catch (ex: Exception) {
-                    if (ex !is CancellationException && isExternalMissingError(ex)) {
-                        closeAttachmentLocked(expectedProcess = attempt)
-                        bridge.close()
-                        return AcpAttachResult.ExternalMissing
-                    }
-                    throw ex
+                } catch (failure: AcpRpcException) {
+                    if (!isExternalMissingError(failure)) throw failure
+                    bridge.closeWithCause(failure)
+                    closeAttachmentLocked(expectedProcess = attempt, transportAlreadyClosed = true)
+                    return AcpAttachResult.ExternalMissing(expectedExternalSessionId, failure)
                 }
             }
             configMutex.withLock {
@@ -369,7 +367,9 @@ public class AcpBridgeHandle(
                     for ((id, value) in configOverrides) {
                         if (isAgy && id == "mode") continue
                         val observed = latest[id]?.currentValue?.takeIf { it.isNotBlank() } ?: continue
-                        check(observed == value) { "ACP session did not restore persisted config option '$id'." }
+                        check(observed == value) {
+                            "ACP session did not restore persisted config option '$id': expected '$value', observed '$observed'."
+                        }
                     }
                 }
             }
@@ -378,15 +378,20 @@ public class AcpBridgeHandle(
             )
             val visible = synchronized(attachmentStateLock) {
                 if (process !== attempt) {
-                    throw AcpEnvironmentOfflineException(clientConfig.environmentId, "ACP bridge disconnected while attaching.")
+                    throw AcpEnvironmentOfflineException(
+                        clientConfig.environmentId, "ACP bridge disconnected while attaching.", bridge.transportFailure,
+                    )
                 }
                 attachment = active
+                lastDisconnect = null
                 bridge.observedConfigOptions(active.externalSessionId)?.let { publishConfig(active, it) }
                 sessionConfig.value?.options.orEmpty()
             }
             cacheOptions(clientConfig, visible)
             if (!isAttachmentCurrent(active)) {
-                throw AcpEnvironmentOfflineException(clientConfig.environmentId, "ACP bridge disconnected while attaching.")
+                throw AcpEnvironmentOfflineException(
+                    clientConfig.environmentId, "ACP bridge disconnected while attaching.", bridge.transportFailure,
+                )
             }
             synchronized(attachmentStateLock) { attempt.attachJob = null }
             return if (expectedExternalSessionId == null) {
@@ -394,13 +399,13 @@ public class AcpBridgeHandle(
             }
             else AcpAttachResult.Resumed(active.externalSessionId, visible)
         } catch (cancelled: CancellationException) {
-            closeAttachmentLocked(expectedProcess = attempt)
-            runCatching { bridge.close() }
+            bridge.closeWithCause(cancelled)
+            closeAttachmentLocked(expectedProcess = attempt, transportAlreadyClosed = true)
             throw cancelled
         } catch (failure: Throwable) {
-            val transportOpen = transport.isOpen
-            closeAttachmentLocked(expectedProcess = attempt)
-            runCatching { bridge.close() }
+            val transportOpen = bridge.isOpen
+            bridge.closeWithCause(failure)
+            closeAttachmentLocked(expectedProcess = attempt, transportAlreadyClosed = true)
             if (failure !is RecoverableTurnInterruptionException &&
                 isRecoverableConnectionFailure(clientConfig.environmentId, failure, transportOpen = transportOpen)
             ) {
@@ -428,19 +433,14 @@ public class AcpBridgeHandle(
             attachment?.takeIf {
                 it.externalSessionId == externalSessionId && isAttachmentCurrent(it)
             }
-        } ?: throw RecoverableTurnInterruptionException(
-            "ACP bridge is not attached to session '$externalSessionId'.",
-        )
+        } ?: throw attachmentInterrupted(externalSessionId)
         return try {
             active.bridge.compactNative(externalSessionId)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
             if (attachment !== active || !isAttachmentCurrent(active)) {
-                throw RecoverableTurnInterruptionException(
-                    "ACP bridge disconnected from session '$externalSessionId'.",
-                    failure,
-                )
+                throw attachmentInterrupted(externalSessionId, failure)
             }
             throw failure
         }
@@ -455,7 +455,7 @@ public class AcpBridgeHandle(
     ): AcpV1PromptResult = coroutineScope {
         val active = mutex.withLock {
             attachment?.takeIf { it.externalSessionId == externalSessionId && isAttachmentCurrent(it) }
-        } ?: throw RecoverableTurnInterruptionException("ACP bridge is not attached to session '$externalSessionId'.")
+        } ?: throw attachmentInterrupted(externalSessionId)
 
         var awaitingResponse: (() -> Boolean)? = null
         var cancelAttempted = false
@@ -463,8 +463,9 @@ public class AcpBridgeHandle(
 
         fun requireCurrentAttachment() {
             if (attachment !== active || !isAttachmentCurrent(active)) {
+                val failure = attachmentInterrupted(externalSessionId, active.bridge.transportFailure)
                 if (attachment === active) closeAttachmentLocked()
-                throw RecoverableTurnInterruptionException("ACP bridge disconnected from session '$externalSessionId'.")
+                throw failure
             }
         }
 
@@ -484,10 +485,14 @@ public class AcpBridgeHandle(
                         active.bridge.cancelFenced(externalSessionId) { awaitingResponse?.invoke() == true }
                         true
                     }
-                    if (sent != true) closeAttachmentLocked()
+                    if (sent != true) closeAttachmentLocked(interruption = RecoverableTurnInterruptionException(
+                        "ACP cancel write timed out after $CancelWriteTimeoutMs ms for session '$externalSessionId'.",
+                    ))
                 } catch (failure: Exception) {
                     AcpHandleLogger.debug(failure) { "Could not send ACP cancel for $externalSessionId; closing bridge." }
-                    closeAttachmentLocked()
+                    closeAttachmentLocked(interruption = RecoverableTurnInterruptionException(
+                        "Could not send ACP cancel for session '$externalSessionId'.", failure,
+                    ))
                 }
             }
         }
@@ -502,6 +507,7 @@ public class AcpBridgeHandle(
                         send()
                     } catch (failure: Throwable) {
                         // The prompt may have been partially written. Retire only this attachment.
+                        active.bridge.closeWithCause(failure)
                         closeAttachmentLocked()
                         if (failure is CancellationException) throw failure
                         throw RecoverableTurnInterruptionException("Could not write ACP prompt.", failure)
@@ -593,7 +599,7 @@ public class AcpBridgeHandle(
                 throw failure
             } catch (timeout: TimeoutCancellationException) {
                 // The write has an unknown outcome; stop using this transport until reattachment.
-                active.bridge.close()
+                active.bridge.closeWithCause(timeout)
                 throw RecoverableTurnInterruptionException("ACP config write timed out.", timeout)
             }
             requireCurrent()
@@ -662,18 +668,48 @@ public class AcpBridgeHandle(
         expectedProcess: Process? = null,
         interruption: RecoverableTurnInterruptionException? = null,
         permanently: Boolean = false,
+        transportAlreadyClosed: Boolean = false,
     ) {
         val (current, launched) = synchronized(attachmentStateLock) {
             if (expectedProcess != null && process !== expectedProcess) return
             if (permanently) retired = true
             val owned = attachment to process
+            attachment?.let { active ->
+                lastDisconnect = (active.bridge.transportFailure ?: interruption)?.let { active.externalSessionId to it }
+            }
             attachment = null
             process = null
             mutableSessionConfig.value = null
             owned
         }
         if (interruption != null) launched?.attachJob?.cancel(AttachRetired(interruption))
-        runCatching { if (current != null) current.bridge.close() else launched?.transport?.close() }
+        if (!transportAlreadyClosed) {
+            if (current != null) current.bridge.closeWithCause(interruption)
+            else closeTransport(launched?.transport)
+        }
+    }
+
+    private fun closeTransport(transport: AcpTransport?) {
+        try {
+            transport?.close()
+        } catch (failure: Exception) {
+            AcpHandleLogger.warn(failure) { "Could not close ACP transport ${transport?.bridgeId}." }
+        }
+    }
+
+    private fun attachmentInterrupted(
+        externalSessionId: String,
+        cause: Throwable? = null,
+    ): RecoverableTurnInterruptionException {
+        val failure = cause ?: synchronized(attachmentStateLock) {
+            attachment?.takeIf { it.externalSessionId == externalSessionId }?.bridge?.transportFailure
+                ?: lastDisconnect?.takeIf { it.first == externalSessionId }?.second
+        }
+        return RecoverableTurnInterruptionException(
+            "ACP bridge disconnected from session '$externalSessionId'." +
+                (failure?.message?.takeIf(String::isNotBlank)?.let { " $it" } ?: ""),
+            failure,
+        )
     }
 
     private fun isAttachmentCurrent(current: LiveAttachment): Boolean {
@@ -693,14 +729,20 @@ public class AcpBridgeHandle(
     }
 
     public companion object {
-        internal fun isExternalMissingError(failure: Throwable): Boolean {
-            val message = failure.message ?: return false
+        internal fun isExternalMissingError(failure: AcpRpcException): Boolean {
+            if (failure.code == MethodNotFound) {
+                return failure.suppressed.filterIsInstance<AcpRpcException>().any {
+                    it.code != MethodNotFound && isExternalMissingError(it)
+                }
+            }
+            val message = failure.rpcMessage
             return message.contains("not found", ignoreCase = true) ||
                 message.contains("unknown session", ignoreCase = true) ||
                 message.contains("no such session", ignoreCase = true)
         }
 
         internal fun isDisconnectError(failure: Throwable): Boolean {
+            if (failure is AcpTransportClosedException) return true
             val message = failure.message ?: return false
             return message.contains("ACP transport closed", ignoreCase = true) ||
                 message.contains("environment is no longer available", ignoreCase = true) ||
@@ -712,6 +754,6 @@ public class AcpBridgeHandle(
 }
 
 private fun AcpRpcException.isUnsupportedOrBusy(): Boolean =
-    code == "-32601" || listOf("busy", "not supported", "unsupported", "not implemented", "method not found",
+    code == MethodNotFound || listOf("busy", "not supported", "unsupported", "not implemented", "method not found",
         "while a turn", "while a prompt", "during a turn", "during a prompt", "in progress")
-        .any { message.contains(it, ignoreCase = true) }
+        .any { rpcMessage.contains(it, ignoreCase = true) }

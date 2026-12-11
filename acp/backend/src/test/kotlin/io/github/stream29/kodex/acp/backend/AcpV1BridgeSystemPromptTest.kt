@@ -5,6 +5,7 @@ import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedKodexCliInstructions
 import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstructions
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.test.runTest
@@ -17,7 +18,9 @@ import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 class AcpV1BridgeSystemPromptTest {
@@ -151,6 +154,38 @@ class AcpV1BridgeSystemPromptTest {
         }
         assertEquals(listOf("initialize", "session/resume", "session/resume", "session/load"), wire.calls.map { it.first })
         assertEquals(listOf(true, false, false), wire.calls.drop(1).map { "_meta" in it.second })
+    }
+
+    @Test
+    fun failedLoadRetainsTheResumeRejectionAndItsRejectedAppend() = runTest {
+        val wire = PromptTransport(parse("""{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}""")) { method, params ->
+            when (method) {
+                "session/resume" -> if ("_meta" in params) -32602 else -32601
+                "session/load" -> -32000
+                else -> null
+            }
+        }
+        AcpV1Bridge(backgroundScope, wire).use { bridge ->
+            val load = assertFailsWith<AcpRpcException> { bridge.resumeSession("ext", "/repo", "Kodex guide") }
+            assertEquals("-32000", load.code)
+            val resume = assertIs<AcpRpcException>(load.suppressed.single())
+            assertEquals("-32601", resume.code)
+            assertEquals("-32602", assertIs<AcpRpcException>(resume.suppressed.single()).code)
+        }
+    }
+
+    @Test
+    fun closeOnlyIgnoresMethodNotFound() = runTest {
+        var closeCode = -32601
+        val wire = PromptTransport(parse("{}")) { method, _ -> closeCode.takeIf { method == "session/close" } }
+        AcpV1Bridge(backgroundScope, wire).use { bridge ->
+            bridge.closeSession("ext")
+            closeCode = -32000
+            assertEquals("-32000", assertFailsWith<AcpRpcException> { bridge.closeSession("ext") }.code)
+            assertFailsWith<TimeoutCancellationException> { bridge.closeSession("ext", timeoutMs = 0) }
+            bridge.close()
+            assertFailsWith<AcpTransportClosedException> { bridge.closeSession("ext") }
+        }
     }
 
     @Test

@@ -48,6 +48,7 @@ import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import kotlinx.coroutines.flow.flowOf
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -73,7 +74,9 @@ val reconfigureExecutionTest by testSuite {
                 expectedRevertClock = RevertClock(head.revertClock.value + 1L),
             )
 
-            assertEquals(SwitchLlmResult.Rejected(SwitchLlmRejection.StaleEpoch), agent.switchLlm(request, freshAcpCodec))
+            val stale = assertIs<SwitchLlmResult.Rejected>(agent.switchLlm(request, freshAcpCodec))
+            assertEquals(SwitchLlmRejection.StaleEpoch, stale.reason)
+            assertContains(stale.detail.orEmpty(), "expected ${head.revertClock.value + 1L}, actual ${head.revertClock.value}")
             assertEquals(head, storage.currentHead())
             assertEquals(before, storage.getSettingsAt(head.headIndex))
 

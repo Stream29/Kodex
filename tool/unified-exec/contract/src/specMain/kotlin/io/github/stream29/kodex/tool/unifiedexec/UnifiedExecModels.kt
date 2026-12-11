@@ -95,7 +95,12 @@ public data class UnifiedExecOutput(
 /** Invalid request, unavailable session, or local process failure reported by unified exec. */
 public open class UnifiedExecToolException(
     message: String,
-) : IllegalArgumentException(message)
+    cause: Throwable?,
+) : IllegalArgumentException(message, cause) {
+    public constructor(message: String) : this(message, null)
+}
 
 /** Normal input closure proved by the process owner (not arbitrary I/O failure). */
-public class ShellStdinClosed(message: String) : UnifiedExecToolException(message)
+public class ShellStdinClosed(message: String, cause: Throwable?) : UnifiedExecToolException(message, cause) {
+    public constructor(message: String) : this(message, null)
+}

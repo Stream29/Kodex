@@ -2,6 +2,7 @@ package io.github.stream29.kodex.tool.unifiedexec
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.utils.shellclient.ProcessException
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellSettings
 import io.github.stream29.kodex.utils.shellclient.default
@@ -11,6 +12,7 @@ import kotlinx.io.files.Path
 import kotlinx.serialization.json.Json
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
@@ -50,6 +52,7 @@ val unifiedExecJvmSmokeTest by testSuite(
                 )
             }
             assertTrue("native daemon" in failure.message.orEmpty())
+            assertIs<ProcessException>(failure.cause)
             assertTrue(client.activeSessions.value.isEmpty())
         } finally {
             client.close()

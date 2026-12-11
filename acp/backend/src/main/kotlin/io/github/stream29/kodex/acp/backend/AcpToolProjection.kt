@@ -16,6 +16,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommand
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
+import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponseItemId
@@ -71,16 +73,27 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
     private val input = rawInput as? JsonObject
     private val output = rawOutput as? JsonObject
     private val command = if (kind == "execute" || name == "run_command") commandArgs() else null
-    private val patch = if (kind == "edit" || name in setOf("edit_file", "write_file") ||
+    private val patchProjection = if (kind == "edit" || name in setOf("edit_file", "write_file") ||
         content.orEmpty().any { (it as? JsonObject)?.stringField("type") == "diff" }
-    ) patch() else null
+    ) {
+        try {
+            Result.success(patch())
+        } catch (failure: ApplyPatchException) {
+            Result.failure(failure)
+        }
+    } else null
+    private val patch = patchProjection?.getOrNull()
+    private val projectedSummary = patchProjection?.exceptionOrNull()?.let { failure ->
+        val diagnostic = "Could not parse the projected ACP patch: ${formatMcpDiagnostic(failure).withoutNul()}"
+        summary?.takeIf(String::isNotBlank)?.let { "$it\n$diagnostic" } ?: diagnostic
+    } ?: summary
     private val plan = if (name in setOf("update_steps", "update_plan")) input?.toUpdatePlanArgs() else null
 
     fun pending(status: String): PendingRecord = when {
         command != null -> PendingCommandExecution(callId, action = PendingCommandExecutionAction.ExecCommand(command))
         patch != null -> PendingPatch(callId, diff = patch)
         plan != null -> PendingPlanUpdate(callId, arguments = plan)
-        else -> PendingAcpToolCall(callId, title, kind, status, summary, rawInput, rawOutput, content, locations)
+        else -> PendingAcpToolCall(callId, title, kind, status, projectedSummary, rawInput, rawOutput, content, locations)
     }
 
     fun completed(status: String): AgentCommit {
@@ -104,7 +117,7 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
         if (kind == "search" || name == "search_web") searchAction()?.let {
             return StableWebSearchCall(ResponseItem.WebSearchCall(ResponseItemId(callId), status, it))
         }
-        return StableAcpToolCall(callId, title, kind, status, summary, rawInput, rawOutput, content, locations)
+        return StableAcpToolCall(callId, title, kind, status, projectedSummary, rawInput, rawOutput, content, locations)
     }
 
     private fun commandArgs(): ExecCommandArguments? {
@@ -125,8 +138,16 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
     private fun commandResult(failed: Boolean): StableCommandExecutionResult? {
         val exitField = output?.get("exit_code") ?: output?.get("exitCode")
         val exit = (exitField as? JsonPrimitive)?.intOrNull
-        val text = output?.stringField("output") ?: rawOutput.textOrNull() ?: textContent()
-        // Native Output preserves the exit code and renders non-zero as failed, including stdout.
+        val text = output?.stringField("output") ?: output?.stringField("stdout") ?: rawOutput.textOrNull() ?: textContent()
+        val stderr = output?.stringField("stderr")
+        val details = if (failed || (exit != null && exit != 0)) {
+            listOfNotNull(output?.stringField("message"), output?.get("error")?.takeUnless { it == JsonNull }?.let {
+                it.textOrNull() ?: it.toString()
+            })
+        } else emptyList()
+        val combined = (listOfNotNull(text, stderr) + details)
+            .filterNot(String::isBlank).distinct().joinToString("\n").let { redactMcpDiagnostic(it) }
+        // Native Output renders non-zero as failed while retaining both streams and peer details.
         if (exit != null && (exit != 0 || !failed)) return StableCommandExecutionResult.Output(
             UnifiedExecOutput(
                 chunkId = callId,
@@ -134,10 +155,10 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
                     ?.takeIf { it.isFinite() && it >= 0 } ?: 0.0,
                 exitCode = exit,
                 originalTokenCount = (output?.get("original_token_count") as? JsonPrimitive)?.longOrNull ?: 0L,
-                output = text.orEmpty(),
+                output = combined.ifEmpty { text.orEmpty() },
             ),
         )
-        if (failed) return StableCommandExecutionResult.Failure(text?.takeIf { it.isNotBlank() } ?: failureMessage())
+        if (failed) return StableCommandExecutionResult.Failure(combined.ifBlank { failureMessage() })
         // An unknown exit code isn't a running native terminal or a successful exit.
         return null
     }
@@ -211,11 +232,7 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
             }
             append("*** End Patch")
         }
-        return try {
-            patchText.parsePatch().takeIf { it.hunks.isNotEmpty() }
-        } catch (_: ApplyPatchException) {
-            null
-        }
+        return patchText.parsePatch().takeIf { it.hunks.isNotEmpty() }
     }
 }
 
@@ -231,7 +248,9 @@ private fun StringBuilder.appendAddition(path: String, text: String): Boolean {
 }
 
 private fun StringBuilder.appendChange(before: String, after: String, wholeFile: Boolean): Boolean {
-    if ('\r' in before || '\r' in after) return false
+    if ('\r' in before || '\r' in after) {
+        throw ApplyPatchException("Native patch hunks cannot preserve CR or CRLF line endings.")
+    }
     // Line hunks cannot encode a change in the final-LF bit.
     if (wholeFile && listOf(before, after).any { it.isNotEmpty() && !it.endsWith('\n') }) return false
     if (!wholeFile && after.isNotEmpty() && before.endsWith('\n') != after.endsWith('\n')) return false

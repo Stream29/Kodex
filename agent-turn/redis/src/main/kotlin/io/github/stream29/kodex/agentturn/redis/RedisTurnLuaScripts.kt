@@ -10,6 +10,8 @@ private val CLOCK = """
     end
 """.trimIndent()
 
+internal const val STORED_JSON_DECODE_ERROR = "KODEX_TURN_STORED_JSON"
+
 // Active ownership expires in Redis, but Watchdog retains the last state until recovery resolves.
 // Keys and argument positions here match RedisTurnStoreImpl.runTurnScript.
 private fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
@@ -19,6 +21,34 @@ private fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
     local stream, queued, turnEvents, controlEvents, admission = unpack(KEYS, 7, 11)
     local member, leaseTtl, claimTtl, maxStreamLen, dedupTtl = unpack(ARGV, 2, 6)
     local now = nowMs(ARGV[1])
+
+    local function corruptRecord(key, reason)
+      error('$STORED_JSON_DECODE_ERROR key ' .. key .. ': ' .. reason)
+    end
+
+    local function decodeRecord(raw, key)
+      local ok, record = pcall(cjson.decode, raw)
+      if not ok then corruptRecord(key, record) end
+      if type(record) ~= 'table' then corruptRecord(key, 'Expected a JSON object') end
+      return record
+    end
+
+    local function decodeLease(raw, key)
+      local state = decodeRecord(raw, key)
+      if state.type ~= 'active' or type(state.leaseId) ~= 'string' or state.leaseId:match('^%s*$')
+          or type(state.phase) ~= 'table' or type(state.phase.type) ~= 'string' then
+        corruptRecord(key, 'Expected an active lease with a leaseId and phase')
+      end
+      return state
+    end
+
+    local function decodeRoutingControl(raw)
+      local control = decodeRecord(raw, controls)
+      if type(control.type) ~= 'string' or type(control.commandId) ~= 'string' or control.commandId:match('^%s*$') then
+        corruptRecord(controls, 'Expected a control with a type and commandId')
+      end
+      return control
+    end
 
     local function liveTurn()
       local raw = redis.call('GET', turn)
@@ -31,7 +61,7 @@ private fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
     local function ownedTurn(leaseId)
       local raw = liveTurn()
       if not raw then return nil end
-      local state = cjson.decode(raw)
+      local state = decodeLease(raw, turn)
       if state.leaseId == leaseId then return state end
       return nil
     end
@@ -77,7 +107,7 @@ private fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
 
     local function wasStopped()
       local previous = redis.call('HGET', states, member)
-      return previous and cjson.decode(previous).phase.type == 'cancelling'
+      return previous and decodeLease(previous, states).phase.type == 'cancelling'
     end
 
     ${body.trimIndent()}
@@ -104,7 +134,7 @@ internal val LUA_HEARTBEAT_TURN = turnScript("""
     return deadline
 """)
 
-internal val LUA_GET_TURN = turnScript("return liveTurn() or ''")
+internal val LUA_GET_TURN = turnScript("return {liveTurn()}")
 
 internal val LUA_TRANSITION_TURN = turnScript("""
     local current = liveTurn()
@@ -116,7 +146,7 @@ internal val LUA_TRANSITION_TURN = turnScript("""
 internal val LUA_SIGNAL_CANCEL = turnScript("""
     local raw = liveTurn()
     if not raw then return 'NoActiveLease' end
-    local state = cjson.decode(raw)
+    local state = decodeLease(raw, turn)
     if state.leaseId ~= ARGV[7] then return 'LeaseChanged' end
     if state.phase.type == 'cancelling' then return 'AlreadyRequested' end
     state.phase = {type = 'cancelling'}
@@ -163,10 +193,15 @@ internal val LUA_ENQUEUE_CONTROL = turnScript("""
 """)
 
 private val SELECT_CONTROL = """
-    local function selectControl(selection)
-      if selection == 'Head' then return redis.call('LINDEX', controls, 0) end
+    local function selectControl(selection, inspected)
+      if selection == 'Head' then
+        local raw = redis.call('LINDEX', controls, 0)
+        if raw and inspected then inspected[#inspected + 1] = raw end
+        return raw
+      end
       for index, raw in ipairs(redis.call('LRANGE', controls, 0, -1)) do
-        local kind = cjson.decode(raw).type
+        if inspected then inspected[#inspected + 1] = raw end
+        local kind = decodeRoutingControl(raw).type
         if kind ~= 'steer' then
           if index > 1 and kind == 'resume' then return raw end
           return nil
@@ -182,14 +217,16 @@ private val SELECT_CONTROL = """
 
 internal val LUA_CLAIM_HEAD = turnScript("""
     $SELECT_CONTROL
-    return {'OK', observedVersion, selectControl(ARGV[8])}
+    local result = {'OK', observedVersion, '0'}
+    if selectControl(ARGV[8], result) then result[3] = '1' end
+    return result
 """)
 
 internal val LUA_DEQUEUE_HEAD = turnScript("""
     $SELECT_CONTROL
     if observedVersion ~= ARGV[9] then return {'CHANGED'} end
     local raw = selectControl(ARGV[8])
-    if not raw or cjson.decode(raw).commandId ~= ARGV[10] then return {'CHANGED'} end
+    if not raw or decodeRoutingControl(raw).commandId ~= ARGV[10] then return {'CHANGED'} end
     if ARGV[8] == 'Head' then
       redis.call('LPOP', controls)
     else
@@ -219,23 +256,18 @@ private val COMPARE_CLOCKS = """
     end
 """.trimIndent()
 
+// Kotlin validates all records and chooses what to retain before any destructive write.
 internal val LUA_PRUNE_CONTROLS = turnScript("""
-    $COMPARE_CLOCKS
-    local kept, removed = {}, {}
-    for _, raw in ipairs(redis.call('LRANGE', controls, 0, -1)) do
-      local clock = cjson.decode(raw).targetEpoch
-      if clock and compareClock(clock, ARGV[7]) <= 0 then
-        removed[#removed + 1] = raw
-      else
-        kept[#kept + 1] = raw
-      end
+    if (redis.call('GET', version) or '0') ~= ARGV[7] then return 0 end
+    local keep = ARGV[8]
+    local queue = redis.call('LRANGE', controls, 0, -1)
+    if #queue ~= #keep then return 0 end
+    redis.call('DEL', controls)
+    for index, raw in ipairs(queue) do
+      if keep:sub(index, index) == '1' then redis.call('RPUSH', controls, raw) end
     end
-    if #removed > 0 then
-      redis.call('DEL', controls)
-      for _, raw in ipairs(kept) do redis.call('RPUSH', controls, raw) end
-      controlsChanged()
-    end
-    return removed
+    controlsChanged()
+    return 1
 """)
 
 internal val LUA_PUBLISH_HEAD = RedisLuaScript("""
@@ -267,6 +299,7 @@ internal val LUA_CLAIM_EXPIRED_WATCHDOG = RedisLuaScript("""
       redis.call('HSET', claims, member, ARGV[5])
       if previous and firstEviction then redis.call('PUBLISH', base .. ':events:turn', 'changed') end
       result[#result + 1] = member
+      result[#result + 1] = previous and '1' or '0'
       result[#result + 1] = previous or ''
     end
     return result
@@ -277,7 +310,7 @@ internal val LUA_WAKE_WATCHDOG = turnScript("""
     if ARGV[9] ~= '' then
       local covered = false
       for _, raw in ipairs(redis.call('LRANGE', controls, 0, -1)) do
-        local command = cjson.decode(raw)
+        local command = decodeRoutingControl(raw)
         if command.type == 'resume' and (not command.targetEpoch or command.targetEpoch == ARGV[11]) then
           covered = true
           break

@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSetCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.UpdatePlanArgs
+import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventTools
@@ -41,9 +42,14 @@ private fun ResponseItem.FunctionCall.toPendingToolEvent(timestamp: Instant): Pe
     fun <Arguments> typed(
         deserializer: DeserializationStrategy<Arguments>,
         transform: (Arguments) -> PendingToolCall,
-    ): PendingToolCall =
-        decodeArguments(deserializer)?.let(transform)
-            ?: invalid("Invalid JSON arguments for ${qualifiedName()}.")
+    ): PendingToolCall {
+        val decoded = try {
+            OpenAiJsonCodec.decodeFromString(deserializer, arguments)
+        } catch (failure: IllegalArgumentException) {
+            return invalidArguments(failure)
+        }
+        return transform(decoded)
+    }
 
     return when {
         namespace == null && name == UnifiedExecTools.ExecCommandName -> toPendingExecCommand()
@@ -58,7 +64,7 @@ private fun ResponseItem.FunctionCall.toPendingToolEvent(timestamp: Instant): Pe
                     timeoutAt = decoded.timeoutAt(timestamp),
                 )
             } catch (failure: IllegalArgumentException) {
-                invalid(failure.message ?: "Invalid arguments for await_event.")
+                invalidArguments(failure)
             }
 
         namespace == null && name == ReadMediaTools.Name ->
@@ -85,27 +91,27 @@ private fun ResponseItem.FunctionCall.toPendingToolEvent(timestamp: Instant): Pe
     }
 }
 
-private fun ResponseItem.FunctionCall.toPendingSetCwd(): PendingToolCall {
-    val input = parsedJson() as? JsonObject ?: return invalid("Invalid JSON arguments for set_cwd.")
-    val rawCwd = (input["cwd"] as? JsonPrimitive)
-        ?.takeIf { input.keys == setOf("cwd") && it.isString }
-        ?.content
-        ?: return invalid("Expected exactly one string argument, cwd, in the form <env_name>:<path>.")
-    return PendingSetCwd(callId = callId, itemId = id, rawCwd = rawCwd)
+private fun ResponseItem.FunctionCall.toPendingSetCwd(): PendingToolCall = withArgumentsObject { input ->
+    val rawCwd = (input["cwd"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        ?: return@withArgumentsObject invalid("Expected a string at $.cwd in the form <env_name>:<path>.")
+    val unexpected = input.keys - "cwd"
+    if (unexpected.isNotEmpty()) {
+        return@withArgumentsObject invalid("Unexpected fields at $: ${unexpected.joinToString()}; only cwd is allowed.")
+    }
+    PendingSetCwd(callId = callId, itemId = id, rawCwd = rawCwd)
 }
 
-private fun ResponseItem.FunctionCall.toPendingExecCommand(): PendingToolCall {
-    val input = parsedJson() as? JsonObject ?: return invalid("Invalid JSON arguments for exec_command.")
+private fun ResponseItem.FunctionCall.toPendingExecCommand(): PendingToolCall = withArgumentsObject { input ->
     val rawName = input["name"] as? JsonPrimitive
     if (rawName?.isString != true || !rawName.content.isValidIntentName()) {
-        return invalid("`name` must be nonblank, single-line text.")
+        return@withArgumentsObject invalid("Expected nonblank, single-line text at $.name.")
     }
     val command = try {
-        OpenAiJsonCodec.decodeFromJsonElement(ExecCommandArguments.serializer(), input)
-    } catch (_: IllegalArgumentException) {
-        return invalid("Invalid JSON arguments for exec_command.")
+        OpenAiJsonCodec.decodeFromString(ExecCommandArguments.serializer(), arguments)
+    } catch (failure: IllegalArgumentException) {
+        return@withArgumentsObject invalidArguments(failure)
     }
-    return PendingCommandExecution(callId, id, PendingCommandExecutionAction.ExecCommand(command))
+    PendingCommandExecution(callId, id, PendingCommandExecutionAction.ExecCommand(command))
 }
 
 private fun ResponseItem.CustomToolCall.toPendingToolEvent(): PendingToolCall =
@@ -168,18 +174,15 @@ private fun ResponseItem.FunctionCall.invalid(message: String): PendingInvalidTo
 private fun ResponseItem.FunctionCall.qualifiedName(): String =
     namespace?.let { "$it.$name" } ?: name
 
-private fun ResponseItem.FunctionCall.parsedJson(): JsonElement? =
-    try {
+private fun ResponseItem.FunctionCall.withArgumentsObject(transform: (JsonObject) -> PendingToolCall): PendingToolCall {
+    val input = try {
         OpenAiJsonCodec.parseToJsonElement(arguments)
-    } catch (_: IllegalArgumentException) {
-        null
+    } catch (failure: IllegalArgumentException) {
+        return invalidArguments(failure)
     }
+    return if (input is JsonObject) transform(input)
+    else invalid("Invalid JSON arguments for ${qualifiedName()}: expected an object at $, got ${input::class.simpleName}.")
+}
 
-private fun <Arguments> ResponseItem.FunctionCall.decodeArguments(
-    deserializer: DeserializationStrategy<Arguments>,
-): Arguments? =
-    try {
-        OpenAiJsonCodec.decodeFromString(deserializer, arguments)
-    } catch (_: IllegalArgumentException) {
-        null
-    }
+private fun ResponseItem.FunctionCall.invalidArguments(failure: IllegalArgumentException): PendingInvalidToolCall =
+    invalid("Invalid JSON arguments for ${qualifiedName()}: ${openAiFailureSummary(failure)}")

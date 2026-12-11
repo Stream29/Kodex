@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -179,6 +180,74 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
     test("Watchdog preserves stopped work unless admission supersedes the claim") {
         val now = AtomicLong(1_000_000L)
         redis().withStore(now) { contract.testStoppedWatchdogAndReadmission(it) { ms -> now.addAndGet(ms) } }
+    }
+
+    test("empty live and expired lease records are corrupt, not absent") {
+        val now = AtomicLong(1_000_000L)
+        val leaseTtlMs = 5_000L
+        val keys = uniqueKeys()
+        val agent = AgentId(96)
+        val lease = TurnLeaseId("owner")
+        redis().openClient().use { client ->
+            client.connectStrings().use { connection ->
+                val commands = connection.async()
+                val turnKey = keys.turnKey(agent)
+                RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, leaseTtlMs = leaseTtlMs, nowMs = now::get).use { store ->
+                    try {
+                        assertEquals(TurnState.NotActive, store.getTurnState(agent))
+                        store.startTurn(agent, lease)
+                        commands.set(turnKey, "").awaitRedisCancellable()
+                        assertStoredDecodeFailure(agent, turnKey) { store.getTurnState(agent) }
+                        assertStoredDecodeFailure(agent, turnKey) { store.signalCancel(agent, lease) }
+                        assertEquals("", commands.get(turnKey).awaitRedisCancellable())
+
+                        commands.hset(keys.watchdogStatesKey, agent.value.toString(), "").awaitRedisCancellable()
+                        now.addAndGet(leaseTtlMs)
+                        assertStoredDecodeFailure(agent, keys.watchdogStatesKey) { store.claimExpiredWatchdog() }
+                        assertEquals("", commands.hget(keys.watchdogStatesKey, agent.value.toString()).awaitRedisCancellable())
+                    } finally {
+                        commands.del(turnKey, keys.watchdogKey, keys.watchdogStatesKey, keys.watchdogClaimsKey)
+                            .awaitRedisCancellable()
+                    }
+                }
+            }
+        }
+    }
+
+    test("malformed controls fail reads and pruning without dropping a queue record") {
+        val keys = uniqueKeys()
+        val agent = AgentId(97)
+        val lease = TurnLeaseId("owner")
+        val valid = TurnControl.Resume("valid", RevertClock(1))
+        val malformed = """{"type":"compact","targetEpoch":"1"}"""
+        redis().openClient().use { client ->
+            client.connectStrings().use { connection ->
+                val commands = connection.async()
+                val controlsKey = keys.controlsKey(agent)
+                val versionKey = keys.controlsVersionKey(agent)
+                RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { store ->
+                    try {
+                        store.startTurn(agent, lease)
+                        assertNull(store.claimHead(agent, lease))
+                        val rawQueue = listOf(malformed, encodeControl(valid))
+                        commands.rpush(controlsKey, *rawQueue.toTypedArray()).awaitRedisCancellable()
+                        assertStoredDecodeFailure(agent, controlsKey) { store.listControlsWithVersion(agent) }
+                        assertStoredDecodeFailure(agent, controlsKey) { store.claimHead(agent, lease) }
+                        assertStoredDecodeFailure(agent, controlsKey) {
+                            store.claimHead(agent, lease, ControlSelection.ResumeBehindSteers)
+                        }
+                        assertStoredDecodeFailure(agent, controlsKey) { store.pruneControls(agent, RevertClock(1)) }
+                        assertEquals(rawQueue, commands.lrange(controlsKey, 0, -1).awaitRedisCancellable())
+                        assertNull(commands.get(versionKey).awaitRedisCancellable())
+                    } finally {
+                        commands.del(
+                            keys.turnKey(agent), controlsKey, versionKey,
+                            keys.watchdogKey, keys.watchdogStatesKey, keys.watchdogClaimsKey,
+                        ).awaitRedisCancellable()
+                    }
+                }
+            }
+        }
     }
 
     test("concurrent admission, compensating wakeups, finish and dequeue share one FIFO") {
@@ -387,4 +456,11 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
             }
         }
     }
+}
+
+private inline fun assertStoredDecodeFailure(agentId: AgentId, key: String, block: () -> Unit) {
+    val failure = assertFailsWith<IllegalStateException>(block = block)
+    assertTrue("agentId=${agentId.value}" in failure.message.orEmpty(), failure.message)
+    assertTrue(key in failure.message.orEmpty(), failure.message)
+    assertNotNull(failure.cause)
 }

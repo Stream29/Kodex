@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
 import com.zaxxer.hikari.HikariDataSource
+import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -13,12 +14,12 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import org.postgresql.util.PSQLException
 import java.math.BigDecimal
 import java.math.BigInteger
 import java.sql.Connection
 import java.sql.PreparedStatement
 import java.sql.ResultSet
-import java.sql.SQLException
 import java.sql.Statement
 import java.sql.Types
 import java.time.OffsetDateTime
@@ -126,30 +127,24 @@ public class PostgresAgentSql(
                 cancelledByCaller.set(true)
                 shouldEvict.set(true)
                 activeStatement.get()?.let { stmt ->
-                    CancelExecutor.execute { runCatching { stmt.cancel() } }
+                    attemptCleanup("schedule statement cancellation") {
+                        CancelExecutor.execute { attemptCleanup("cancel statement") { stmt.cancel() } }
+                    }
                 }
                 withContext(NonCancellable) {
-                    runCatching { worker.await() }
+                    runCatching { worker.await() }.onFailure { failure ->
+                        if (failure !is CancellationException &&
+                            classifyPostgresSqlState(findSqlException(failure)?.sqlState) != PostgresErrorKind.QueryCanceled
+                        ) {
+                            logCleanupFailure("wait for cancelled query", failure)
+                        }
+                    }
                 }
                 throw cancelled
             } catch (budget: AgentSqlBudgetException) {
                 failed(started, budget.code, budget.message ?: "Query budget exceeded.")
-            } catch (error: SQLException) {
-                if (cancelledByCaller.get()) throw CancellationException("PostgreSQL agent SQL query was cancelled.", error)
-                mapSqlQueryError(started, error)
-            } catch (error: Throwable) {
-                if (cancelledByCaller.get()) throw CancellationException("PostgreSQL agent SQL query was cancelled.", error)
-                val mapped = mapPostgresException(error, database.secrets)
-                when (mapped.kind) {
-                    PostgresErrorKind.ConnectionException ->
-                        failed(started, PostgresAgentSqlError.UNAVAILABLE, "The read-only PostgreSQL database is unavailable.")
-                    PostgresErrorKind.QueryCanceled, PostgresErrorKind.LockNotAvailable ->
-                        failed(started, PostgresAgentSqlError.TIMEOUT, "Query deadline exceeded.")
-                    PostgresErrorKind.InsufficientPrivilege, PostgresErrorKind.ReadOnlySqlTransaction ->
-                        failed(started, PostgresAgentSqlError.DENIED, "The query is outside the public read-only model.")
-                    else ->
-                        failed(started, PostgresAgentSqlError.QUERY_FAILED, mapped.message ?: "PostgreSQL did not complete the query.")
-                }
+            } catch (error: Exception) {
+                queryFailure(started, error)
             }
         } finally {
             slots.release()
@@ -165,7 +160,13 @@ public class PostgresAgentSql(
         cancelledByCaller: AtomicBoolean,
         shouldEvict: AtomicBoolean,
     ): PostgresAgentSqlQueryResult {
-        val conn: Connection = roDataSource.connection
+        val conn: Connection = try {
+            roDataSource.connection
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            return queryFailure(started, error, acquiringConnection = true)
+        }
         var statement: PreparedStatement? = null
         var resultSet: ResultSet? = null
         try {
@@ -191,7 +192,7 @@ public class PostgresAgentSql(
             activeStatement.set(statement)
             if (cancelledByCaller.get()) {
                 shouldEvict.set(true)
-                runCatching { statement.cancel() }
+                attemptCleanup("cancel statement") { statement.cancel() }
                 throw CancellationException("Query cancelled during prepare.")
             }
 
@@ -203,6 +204,8 @@ public class PostgresAgentSql(
             val result = readResultSet(resultSet, started, deadline, cancelledByCaller, shouldEvict)
             return result
         } catch (error: Throwable) {
+            // In particular, use() suppresses failure to close the setup statement when SET LOCAL fails.
+            error.suppressed.forEach { logCleanupFailure("close query setup statement", it) }
             val sqlEx = findSqlException(error)
             val kind = classifyPostgresSqlState(sqlEx?.sqlState)
             if (cancelledByCaller.get() || kind == PostgresErrorKind.QueryCanceled || kind == PostgresErrorKind.ConnectionException) {
@@ -211,18 +214,15 @@ public class PostgresAgentSql(
             throw error
         } finally {
             activeStatement.set(null)
-            runCatching { resultSet?.close() }.onFailure { shouldEvict.set(true) }
-            runCatching { statement?.close() }.onFailure { shouldEvict.set(true) }
-            if (shouldEvict.get()) {
-                runCatching { roDataSource.evictConnection(conn) }
-                runCatching { conn.close() }
-            } else {
-                val rolledBack = runCatching { conn.rollback() }.isSuccess
-                if (!rolledBack) {
-                    runCatching { roDataSource.evictConnection(conn) }
-                }
-                runCatching { conn.close() }
+            if (!attemptCleanup("close result set") { resultSet?.close() }) shouldEvict.set(true)
+            if (!attemptCleanup("close statement") { statement?.close() }) shouldEvict.set(true)
+            if (!shouldEvict.get() && !attemptCleanup("roll back read-only transaction") { conn.rollback() }) {
+                shouldEvict.set(true)
             }
+            if (shouldEvict.get()) {
+                attemptCleanup("evict connection") { roDataSource.evictConnection(conn) }
+            }
+            attemptCleanup("close connection") { conn.close() }
         }
     }
 
@@ -303,35 +303,82 @@ public class PostgresAgentSql(
         )
     }
 
-    private fun mapSqlQueryError(started: TimeMark, error: SQLException): PostgresAgentSqlQueryResult {
-        val sqlState = error.sqlState
-        val kind = classifyPostgresSqlState(sqlState)
-        return when (kind) {
-            PostgresErrorKind.InsufficientPrivilege, PostgresErrorKind.ReadOnlySqlTransaction ->
-                failed(started, PostgresAgentSqlError.DENIED, "The query is outside the public read-only model.")
-            PostgresErrorKind.QueryCanceled, PostgresErrorKind.LockNotAvailable ->
-                failed(started, PostgresAgentSqlError.TIMEOUT, "Query deadline exceeded.")
-            PostgresErrorKind.ConnectionException ->
-                failed(started, PostgresAgentSqlError.UNAVAILABLE, "The read-only PostgreSQL database is unavailable.")
-            PostgresErrorKind.SyntaxOrAccessError -> {
-                if (sqlState == "42601") {
-                    failed(started, PostgresAgentSqlError.INVALID_INPUT, "Pass one valid read-only SQL statement.")
-                } else {
-                    failed(
-                        started,
-                        PostgresAgentSqlError.QUERY_FAILED,
-                        redactSecrets(error.message ?: "PostgreSQL did not complete the query.", database.secrets),
-                    )
-                }
-            }
-            else ->
-                failed(
-                    started,
-                    PostgresAgentSqlError.QUERY_FAILED,
-                    redactSecrets(error.message ?: "PostgreSQL did not complete the query.", database.secrets),
-                )
+    private fun queryFailure(
+        started: TimeMark,
+        error: Exception,
+        acquiringConnection: Boolean = false,
+    ): PostgresAgentSqlQueryResult = PostgresAgentSqlQueryResult(
+        elapsedMillis = started.elapsedNow().inWholeMilliseconds,
+        error = postgresAgentSqlDiagnostic(error, database.secrets, acquiringConnection),
+    )
+
+    private inline fun attemptCleanup(operation: String, block: () -> Unit): Boolean =
+        runCatching(block).onFailure { logCleanupFailure(operation, it) }.isSuccess
+
+    private fun logCleanupFailure(operation: String, failure: Throwable) {
+        // Never attach a raw JDBC throwable to the log: its messages may contain a pool credential.
+        AgentSqlLogger.warn {
+            "PostgreSQL agent SQL cleanup could not $operation: " +
+                postgresAgentSqlDiagnostic(failure, database.secrets).message
         }
     }
+}
+
+private val AgentSqlLogger = KotlinLogging.logger {}
+
+internal fun postgresAgentSqlDiagnostic(
+    error: Throwable,
+    secrets: Collection<String>,
+    acquiringConnection: Boolean = false,
+): PostgresAgentSqlDiagnostic {
+    val mapped = mapPostgresException(error, secrets)
+    val sqlException = findSqlException(error)
+    val sqlState = mapped.sqlState
+    val (code, context) = when {
+        acquiringConnection || mapped.kind == PostgresErrorKind.ConnectionException ->
+            PostgresAgentSqlError.UNAVAILABLE to "The read-only PostgreSQL database is unavailable"
+        mapped.kind == PostgresErrorKind.InsufficientPrivilege || mapped.kind == PostgresErrorKind.ReadOnlySqlTransaction ->
+            PostgresAgentSqlError.DENIED to "The query is outside the public read-only model"
+        mapped.kind == PostgresErrorKind.QueryCanceled ->
+            PostgresAgentSqlError.TIMEOUT to "PostgreSQL cancelled the query"
+        mapped.kind == PostgresErrorKind.LockNotAvailable ->
+            PostgresAgentSqlError.TIMEOUT to "A PostgreSQL lock was not available"
+        sqlState == "42601" ->
+            PostgresAgentSqlError.INVALID_INPUT to "Invalid PostgreSQL syntax"
+        else ->
+            PostgresAgentSqlError.QUERY_FAILED to "PostgreSQL did not complete the query"
+    }
+    val position = (sqlException as? PSQLException)?.serverErrorMessage?.position
+    val seen = HashSet<Throwable>()
+    val reasons = linkedSetOf<String>()
+    fun addReasons(first: Throwable?) {
+        var current = first
+        while (current != null && seen.add(current)) {
+            val reason = current.message?.takeIf(String::isNotBlank)
+            val type = current.javaClass
+            reasons += if (current is PSQLException && reason != null) {
+                reason
+            } else {
+                "${type.simpleName.ifEmpty { type.name }}${reason?.let { ": $it" }.orEmpty()}"
+            }
+            current = current.cause
+        }
+    }
+    // Hikari can report the underlying server error through SQLException.nextException.
+    addReasons(error)
+    addReasons(sqlException)
+    val reasonIncludesPosition = reasons.any { reason ->
+        reason.lineSequence().any { it.trim() == "Position: $position" }
+    }
+    val message = buildString {
+        append(context)
+        if (sqlState != null) append(" (SQLSTATE ").append(sqlState).append(')')
+        if (position != null && position > 0 && !reasonIncludesPosition) {
+            append(" at position ").append(position)
+        }
+        append(": ").append(redactSecrets(reasons.joinToString("\nCaused by: "), secrets))
+    }
+    return PostgresAgentSqlDiagnostic(code, message)
 }
 
 private val CancelExecutor = Executors.newThreadPerTaskExecutor(

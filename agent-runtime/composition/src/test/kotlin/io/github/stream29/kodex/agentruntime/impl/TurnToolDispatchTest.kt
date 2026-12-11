@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
@@ -19,6 +20,7 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.plan.updatePlanTool
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -26,6 +28,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
+import kotlin.test.assertContains
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 val turnToolDispatchTest by testSuite {
@@ -50,6 +54,43 @@ val turnToolDispatchTest by testSuite {
                         assertEquals(2, samples)
                         val events = f.storage.getCommitsIn(0..f.storage.latestIndex(), setOf(AgentCommitType.PlanUpdate))
                         assertEquals(plan.arguments, (events.single().commit as StablePlanUpdate).arguments)
+                    }
+                }
+            }
+        }
+    }
+
+    test("tool failures preserve their cause and cannot complete a different call") {
+        for (mismatch in listOf(false, true)) {
+            val plan = pendingPlan("plan")
+            var samples = 0
+            mockOpenAiClient {}.use { client ->
+                val provider = completingProvider(ResponsesLlmProvider(client)) {
+                    if (++samples == 1) {
+                        commit(currentFrontier(), listOf(UnstableSnapshot(listOf(plan))))
+                        RequestFinish.Continue
+                    } else RequestFinish.Finish
+                }
+                updatePlanTool().use { delegate ->
+                    val tool = object : Tool by delegate {
+                        override suspend fun handle(
+                            pending: io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall,
+                        ): AgentCommit.CompletedTool {
+                            if (mismatch) return StablePlanUpdate("other", arguments = plan.arguments)
+                            throw IllegalStateException("plan write failed", java.io.IOException("disk unavailable"))
+                        }
+                    }
+                    fixture(provider, tools = listOf(tool)) { f ->
+                        f.store.enqueueControl(testAgent, steer("set a plan"))
+                        f.runtime.drainControls()
+                        assertEquals(2, samples)
+                        val event = f.storage.getCommitsIn(0..f.storage.latestIndex(), setOf(AgentCommitType.PlanUpdate)).single()
+                        val completed = assertIs<StablePlanUpdate>(event.commit)
+                        assertEquals(plan.callId, completed.callId)
+                        val message = assertIs<StablePlanUpdateResult.Failure>(completed.result).message
+                        val details = if (mismatch) listOf("IllegalArgumentException", "expected plan, got other")
+                            else listOf("IllegalStateException", "plan write failed", "IOException", "disk unavailable")
+                        details.forEach { assertContains(message, it) }
                     }
                 }
             }
@@ -90,7 +131,7 @@ val turnToolDispatchTest by testSuite {
                         onCommitted(it)
                         if (shouldFail) {
                             shouldFail = false
-                            error("second tool could not be cancelled")
+                            throw IllegalStateException("", java.io.IOException("second tool could not be cancelled"))
                         }
                     }
                 }
@@ -101,7 +142,10 @@ val turnToolDispatchTest by testSuite {
                     val error = async(start = CoroutineStart.UNDISPATCHED) { f.store.subscribeTurnErrors(testAgent).first() }
                     f.store.enqueueControl(testAgent, TurnControl.ClearPending("first-clear", null))
                     f.runtime.drainControls()
-                    assertEquals(PendingClearPartiallyCommittedCode, withTimeout(5_000) { error.await() }.code)
+                    val diagnostic = withTimeout(5_000) { error.await() }
+                    assertEquals(PendingClearPartiallyCommittedCode, diagnostic.code)
+                    listOf("IllegalStateException", "IOException", "second tool could not be cancelled")
+                        .forEach { assertContains(diagnostic.message, it) }
                     assertEquals(listOf(second), f.storage.getUnstableAtOrNull(f.storage.latestIndex()))
                     f.store.enqueueControl(testAgent, TurnControl.ClearPending("retry-clear", null))
                     f.runtime.drainControls()

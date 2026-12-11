@@ -31,14 +31,19 @@ import io.github.stream29.kodex.openai.client.contract.ObservedResponseCompletio
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
+import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.openai.client.contract.withReadObservations
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.firstOrNull
 import kotlinx.coroutines.selects.select
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 
@@ -131,7 +136,8 @@ public class ResponsesLlmProvider(
                 val compactThenRetry = canAutoCompact &&
                     failure.diagnostic?.reason == OpenAiFailureReason.ContextLengthExceeded &&
                     storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canCompact
-                if ((compactThenRetry || failure.retryable) && retries < MAX_RETRIES) {
+                val shouldRetry = compactThenRetry || failure.retryable
+                if (shouldRetry && retries < MAX_RETRIES) {
                     frontier = frontier.copy(mainTrackIndex = host.commit(
                         frontier, listOf(StableRetry(++retries, failure.message)),
                     ))
@@ -139,7 +145,8 @@ public class ResponsesLlmProvider(
                     else delay(250L shl (retries - 1))
                     continue
                 }
-                val terminalFailure = failure.exception ?: failure
+                val terminalFailure = if (shouldRetry) ResponsesRetriesExhausted(retries, failure)
+                    else failure.exception ?: failure
                 host.recordError(frontier, failure, terminalFailure)
                 throw terminalFailure
             } catch (cancelled: CancellationException) {
@@ -211,9 +218,11 @@ public class ResponsesLlmProvider(
             ).withReadObservations().collect { observed ->
                 val event = observed.event
                 event.explicitModerationReason()?.let { reason ->
+                    val details = event.toFailureDiagnostic() ?: event.otherModerationDiagnostic()
                     throw OpenAiModerationBlockedException(
                         reason, headers?.httpStatus, headers?.requestId,
-                        diagnostic = event.toFailureDiagnostic(),
+                        responseId = details?.responseId,
+                        diagnostic = details,
                     )
                 }
                 event.toFailureDiagnostic()?.let {
@@ -398,15 +407,17 @@ private suspend fun ProviderHost.recordError(
     frontier: MainTrackFrontier, failure: Exception, terminalFailure: Exception = failure,
 ) {
     if (failure is MainTrackFrontierMismatchException || failure is RevertClockMismatchException) return
+    val message = when (terminalFailure) {
+        is ResponsesRetriesExhausted -> terminalFailure.message ?: openAiFailureSummary(terminalFailure)
+        else -> if (failure is ResponsesAttemptFailure) failure.message else openAiFailureSummary(failure)
+    }
+    val diagnosticId = currentCoroutineContext()[TurnExecutionObservation]?.failureDiagnosticId()
     try {
-        commit(frontier, listOf(StableError(
-            if (failure is ResponsesAttemptFailure) failure.message
-            else "Responses operation failed (${failure::class.simpleName}).",
-        )))
+        commit(frontier, listOf(StableError(diagnosticId?.let { "$message Diagnostic ID: $it" } ?: message)))
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (writeFailure: Exception) {
-        terminalFailure.addSuppressed(writeFailure)
+        if (terminalFailure !== writeFailure) terminalFailure.addSuppressed(writeFailure)
     }
 }
 
@@ -415,7 +426,10 @@ private class ResponsesAttemptFailure(
     val usedContinuation: Boolean,
     val exception: Exception? = null,
     retryable: Boolean = false,
-) : IllegalStateException(exception) {
+) : IllegalStateException(exception), OpenAiFailureDiagnosticCarrier {
+    override val failureDiagnostic: OpenAiFailureDiagnostic? get() = diagnostic
+    override val retries: Int? get() = (exception as? OpenAiFailureDiagnosticCarrier)?.retries
+    override val operationId: Long? get() = (exception as? OpenAiFailureDiagnosticCarrier)?.operationId
     val retryable = retryable || when (diagnostic?.reason) {
         OpenAiFailureReason.ServerError, OpenAiFailureReason.RateLimitExceeded -> true
         null -> diagnostic?.httpStatus?.let { it == 408 || it == 429 || it >= 500 } == true
@@ -427,7 +441,40 @@ private class ResponsesAttemptFailure(
             (diagnostic?.reason ?: diagnostic?.termination)?.let { append(": $it") }
             diagnostic?.httpStatus?.let { append(" (HTTP $it)") }
             append(".")
+            if (diagnostic != null) {
+                listOf(
+                    "code" to diagnostic.errorCode, "type" to diagnostic.errorType,
+                    "message" to diagnostic.errorMessage, "param" to diagnostic.errorParam,
+                    "incomplete reason" to diagnostic.incompleteReason, "request ID" to diagnostic.requestId,
+                    "response ID" to diagnostic.responseId, "OpenAI request ID" to diagnostic.oaiRequestId,
+                    "Cloudflare ray" to diagnostic.cfRay,
+                ).forEach { (name, value) ->
+                    if (!value.isNullOrBlank()) append(" $name=${escapeOpenAiDiagnosticText(value)};")
+                }
+            } else if (exception == null) {
+                append(" Stream ended without a terminal response event.")
+            }
+            exception?.let { append(" ${openAiFailureSummary(it)}") }
         }
+}
+
+private class ResponsesRetriesExhausted(
+    override val retries: Int,
+    val lastResponseFailure: ResponsesAttemptFailure,
+) : IllegalStateException("Responses retries exhausted after $retries retries. ${lastResponseFailure.message}", lastResponseFailure),
+    OpenAiFailureDiagnosticCarrier {
+    override val failureDiagnostic: OpenAiFailureDiagnostic? get() = lastResponseFailure.diagnostic
+    override val operationId: Long? get() = lastResponseFailure.operationId
+}
+
+private fun ResponsesStreamEvent.otherModerationDiagnostic(): OpenAiFailureDiagnostic? {
+    val payload = (this as? ResponsesStreamEvent.Other)?.payload as? JsonObject ?: return null
+    val error = payload["error"] as? JsonObject
+    fun field(name: String): String? = ((error?.get(name) ?: payload[name]) as? JsonPrimitive)?.contentOrNull
+    // Use the client's existing structured diagnostic projection (including credential filtering).
+    return ResponsesStreamEvent.Failed(FailedResponse(ResponseError(
+        message = field("message"), code = field("code"), type = field("type"),
+    ), id = field("response_id"))).toFailureDiagnostic()
 }
 
 private fun OpenAiFailureDiagnostic?.isMissingContinuation(): Boolean = this != null && (
