@@ -24,14 +24,14 @@ import platform.windows.OPEN_EXISTING
 internal actual suspend fun isWorkspaceSymlink(path: Path): Boolean = withContext(Dispatchers.IO) {
     val attributes = GetFileAttributesW(path.toString())
     // Junctions and other reparse points must also be treated as links for workspace navigation.
-    attributes != INVALID_FILE_ATTRIBUTES.toUInt() && attributes and FILE_ATTRIBUTE_REPARSE_POINT.toUInt() != 0u
+    attributes != INVALID_FILE_ATTRIBUTES && attributes and FILE_ATTRIBUTE_REPARSE_POINT.toUInt() != 0u
 }
 
 @OptIn(ExperimentalForeignApi::class)
 internal actual suspend fun isWorkspaceReadable(path: Path, directory: Boolean): Boolean = withContext(Dispatchers.IO) {
     val handle = CreateFileW(
         path.toString(),
-        if (directory) (FILE_LIST_DIRECTORY or FILE_TRAVERSE).toUInt() else GENERIC_READ.toUInt(),
+        if (directory) (FILE_LIST_DIRECTORY or FILE_TRAVERSE).toUInt() else GENERIC_READ,
         (FILE_SHARE_READ or FILE_SHARE_WRITE or FILE_SHARE_DELETE).toUInt(),
         null,
         OPEN_EXISTING.toUInt(),
