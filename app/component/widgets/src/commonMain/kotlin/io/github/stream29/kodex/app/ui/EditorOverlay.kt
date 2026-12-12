@@ -3,42 +3,48 @@ package io.github.stream29.kodex.app.ui
 import androidx.compose.runtime.*
 
 internal class EditorOverlayStack {
-    private val layers = mutableStateListOf<Int>()
-    fun obscures(depth: Int): Boolean = layers.any { it > depth }
-    fun enter(depth: Int): AutoCloseable {
-        require(depth > 0)
-        layers.add(depth)
-        var closed = false
-        return AutoCloseable {
-            if (!closed) {
-                closed = true
-                check(layers.remove(depth))
-            }
+    private val layers = mutableStateListOf<Long>()
+    private var nextOrder = 0L
+
+    fun obscures(order: Long): Boolean = (layers.lastOrNull() ?: 0L) > order
+
+    fun enter(): Layer {
+        val order = ++nextOrder
+        layers.add(order)
+        return Layer(order) { layers.remove(order) }
+    }
+
+    class Layer(val order: Long, private var remove: (() -> Unit)?) : AutoCloseable {
+        override fun close() {
+            remove?.invoke()
+            remove = null
         }
     }
 }
 
-internal val LocalEditorOverlayStack = staticCompositionLocalOf<EditorOverlayStack?> { null }
-internal val LocalEditorOverlayDepth = staticCompositionLocalOf { 0 }
+private val LocalEditorOverlayStack = staticCompositionLocalOf<EditorOverlayStack?> { null }
+private val LocalEditorOverlayOrder = compositionLocalOf<Long?> { 0L }
 
 @Composable
 public actual fun WithUiEditorSurface(content: @Composable () -> Unit) {
     val stack = remember { EditorOverlayStack() }
-    CompositionLocalProvider(LocalEditorOverlayStack provides stack, LocalEditorOverlayDepth provides 0, content = content)
+    CompositionLocalProvider(LocalEditorOverlayStack provides stack, LocalEditorOverlayOrder provides 0L, content = content)
 }
 
 @Composable
 public actual fun UiEditorOverlay(content: @Composable () -> Unit) {
     val stack = LocalEditorOverlayStack.current
-    val depth = LocalEditorOverlayDepth.current + 1
-    DisposableEffect(stack, depth) {
-        val registration = stack?.enter(depth)
+    var order by remember(stack) { mutableStateOf<Long?>(null) }
+    DisposableEffect(stack) {
+        val registration = stack?.enter()
+        order = registration?.order
         onDispose { registration?.close() }
     }
-    CompositionLocalProvider(LocalEditorOverlayDepth provides depth, content = content)
+    CompositionLocalProvider(LocalEditorOverlayOrder provides order, content = content)
 }
 
-
 @Composable
-public actual fun isUiEditorObscured(): Boolean =
-    LocalEditorOverlayStack.current?.obscures(LocalEditorOverlayDepth.current) == true
+public actual fun isUiEditorObscured(): Boolean {
+    val order = LocalEditorOverlayOrder.current ?: return false
+    return LocalEditorOverlayStack.current?.obscures(order) == true
+}

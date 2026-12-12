@@ -137,12 +137,16 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             val chosen = Fs.resolve(chosenPath).toString()
             first.updateWorkingDirectory(chosen)
             first.settings.first { it.cwd?.path == chosen }
+            assertFalse(application.newSessionSubmitting.value)
             val renderer = async(start = CoroutineStart.UNDISPATCHED) { application.submitNewSession(revision) }
             gate.entered.await()
+            assertTrue(application.newSessionSubmitting.value)
             renderer.cancelAndJoin()
             assertFailsWith<CancellationException> { renderer.await() }
+            assertTrue(application.newSessionSubmitting.value, "The owner's pending state outlives the renderer wait.")
             assertTrue(application.navigation.value.tabs.isEmpty())
             gate.proceed.complete(Unit)
+            application.newSessionSubmitting.first { !it }
             val navigation = application.navigation.first { it.tabs.size == 1 }
             assertSame(navigation.builtInTabs.single(), navigation.selectedTab)
             assertEquals("", first.composer.state.value.text)

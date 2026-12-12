@@ -24,7 +24,6 @@ private abstract class CatalogOwner(
     protected val reads: SessionGroupReads,
     protected val actions: SessionGroupActions,
 ) : SessionRowActions, AutoCloseable {
-    override val acpClientNames = reads.acpClientNames
     private val owner = Job(scope.coroutineContext[Job])
     private val dispatcher = scope.coroutineContext.minusKey(Job)
     private val mounted = Mutex()
@@ -80,8 +79,12 @@ private abstract class CatalogOwner(
     override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) = owned {
         if (row(rootAgentId) != null) actions.setArchived(rootAgentId, archived)
     }
+
+    override suspend fun completeFailed(rootAgentId: AgentId) = owned {
+        if (row(rootAgentId) != null) actions.completeFailed(rootAgentId)
+    }
     override suspend fun requestDelete(rootAgentId: AgentId) = owned {
-        row(rootAgentId)?.takeUnless { it.running }?.let { actions.requestDelete(it) }; Unit
+        row(rootAgentId)?.takeIf { canDeleteSession(it.running) }?.let { actions.requestDelete(it) }; Unit
     }
     override fun close() = owner.cancel()
 }
@@ -111,7 +114,12 @@ private class GroupedCatalog(scope: CoroutineScope, reads: SessionGroupReads, ac
         else it.expandedLimitGroups + key)
     }
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) = owned {
-        actions.requestNewSession(environmentId, cwd)
+        val target = environmentId?.takeIf(String::isNotBlank)
+        val status = environments.value.firstOrNull { it.environmentId.value == target }?.status
+        check(canStartSessionIn(target, status)) {
+            "Cannot start a session in environment $target: ${status?.name ?: "unavailable"}."
+        }
+        actions.requestNewSession(target, cwd)
     }
     override fun row(rootAgentId: AgentId): SessionCatalogRow? {
         val snapshot = state.value
@@ -200,6 +208,7 @@ private fun UnifiedSessionEntry.toCatalogRow() =
         cwd = cwd,
         environmentId = environmentId,
         archived = archived,
+        completionStatus = completionStatus,
         hasSchedule = hasSchedule,
         running = running,
         hasPendingAsk = hasPendingAsk,

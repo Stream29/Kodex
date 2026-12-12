@@ -64,6 +64,8 @@ public actual fun httpStatelessAgentBusiness(client: BusinessHttpClient): Statel
             throw UnsupportedOperationException("Subagent creation is available through POST /api/cli.")
         override suspend fun completeAgent(agentId: AgentId, request: B.CompleteAgent) =
             client.unary(R.completeAgent, P.Agent(agentId), request)
+
+        override suspend fun reopenAgent(agentId: AgentId) = client.unary(R.reopenAgent, P.Agent(agentId), Unit)
         override suspend fun createAskUser(agentId: AgentId, request: B.CreateAsk): Nothing =
             throw UnsupportedOperationException("AskUser creation is available through POST /api/cli.")
     }
@@ -101,7 +103,7 @@ public actual fun StatelessAgentBusiness.followStreamingContent(
     var failures = 0
     while (true) {
         val requested = next
-        var handshaken = false
+        var replayUntil: ULong? = null
         var retry: BusinessCallException? = null
         try {
             observeStreamingContent(agentId, requested).catch { cause ->
@@ -113,11 +115,11 @@ public actual fun StatelessAgentBusiness.followStreamingContent(
             }.collect { frame ->
                 when (frame) {
                     is StreamingContentFrame.Snapshot -> {
-                        if (handshaken || frame.cursor != requested) invalidStreamingFrame("Unexpected snapshot cursor")
-                        handshaken = true
+                        if (replayUntil != null || frame.cursor != requested) invalidStreamingFrame("Unexpected snapshot cursor")
+                        replayUntil = frame.liveFromOffset
                     }
                     is StreamingContentFrame.Delta -> {
-                        if (!handshaken || frame.cursor.copy(offset = next.offset) != next) {
+                        if (replayUntil == null || frame.cursor.copy(offset = next.offset) != next) {
                             invalidStreamingFrame("Delta does not belong to the requested flow")
                         }
                         if (frame.cursor.offset > next.offset) throw StreamingGap()
@@ -132,12 +134,15 @@ public actual fun StatelessAgentBusiness.followStreamingContent(
         } catch (_: StreamingGap) {
             retry = BusinessCallException(BusinessCallFailure.Transient, R.streamingContent.id, "Gap at offset ${next.offset}")
         }
+        // A clean end before the advertised replay is drained can be a disconnect between frames.
+        // Otherwise the finite attempt completed; do not start another subscription at the tail.
+        val replayEnd = replayUntil
+        if (retry == null && replayEnd != null && next.offset >= replayEnd) return@flow
         if (++failures >= BusinessSseMaxConsecutiveFailures) {
             throw retry ?: BusinessCallException(
                 BusinessCallFailure.Transient, R.streamingContent.id, "Stream ended at offset ${next.offset}",
             )
         }
-        // A clean SSE EOF can also be a disconnect between complete frames.
         delay(backoff(failures))
     }
 }

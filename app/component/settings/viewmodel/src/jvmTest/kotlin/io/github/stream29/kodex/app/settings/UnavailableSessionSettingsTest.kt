@@ -9,25 +9,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
-import io.github.stream29.kodex.agentturn.contract.TurnError
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.*
 
 private object TestUnavailableSessionSettingsDataSource : SessionSettingsDataSource {
     override val state = MutableStateFlow<SessionSettingsDataState>(SessionSettingsDataState.Unavailable)
-    override val controlsSnapshot = MutableStateFlow<ControlsSnapshot?>(null)
-    override val turnErrors = emptyFlow<TurnError>()
     override suspend fun tryUpdateSettings(expectedRevision: Long, settings: KodexAgentSettings): Boolean = false
-    override suspend fun submitExecutionConfiguration(
-        expectedRevision: Long,
-        commandId: String,
-        intent: ExecutionConfigurationIntent,
-    ): Nothing? = null
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean = false
     override fun close() = Unit
 }
@@ -49,13 +38,11 @@ val unavailableSessionSettingsTest by testSuite {
                 ),
                 requestUserInputMode = RequestUserInputMode.NoQuestion,
             )
-            val intent = ExecutionConfigurationIntent.Patch.WorkingDirectory("/unused")
             repeat(3) {
                 assertSame(state, source.state)
                 assertEquals(SessionSettingsDataState.Unavailable, state.value)
                 for (revision in listOf(-1L, 0L, Long.MAX_VALUE)) {
                     assertFalse(source.tryUpdateSettings(revision, settings))
-                    assertNull(source.submitExecutionConfiguration(revision, "unused", intent))
                     assertFalse(source.tryRenameSession(revision, "unused"))
                     assertFalse(source.tryRenameSession(revision, ""))
                 }
@@ -77,28 +64,17 @@ val unavailableSessionSettingsTest by testSuite {
             val first = createSessionSettingsViewModel(dependencies, this)
             val second = createSessionSettingsViewModel(dependencies, this)
             try {
-                first.updateProvider(0, "prov-1")
-                first.updateModel(0, OpenAiModelId("ignored"))
-                first.updateReasoningEffort(0, ReasoningEffort.Max)
-                first.updateServiceTier(0, ServiceTier.Flex)
-                first.updateRequestUserInputMode(0, RequestUserInputMode.NoQuestion)
                 first.updateAutoCompactionTokenLimit(0, 100_000L)
-                first.selectAcpClient(0, "acp-1")
-                first.updateAcpConfigOption(0, "model", "gemini")
-                first.requestWorkingDirectory(0)
                 first.requestRename(0)
                 runCurrent()
-                assertEquals(SessionSettingsState.Unavailable, first.state.value)
-                assertNull(first.directoryPicker.value)
+                assertEquals(SessionSettingsDataState.Unavailable, first.state.value)
                 assertNull(first.rename.value)
                 first.close()
                 first.close()
                 second.requestRename(0)
-                second.requestWorkingDirectory(0)
                 runCurrent()
-                assertEquals(SessionSettingsState.Unavailable, second.state.value)
+                assertEquals(SessionSettingsDataState.Unavailable, second.state.value)
                 assertNull(second.rename.value)
-                assertNull(second.directoryPicker.value)
                 assertEquals(SessionSettingsDataState.Unavailable, dependencies.source.state.value)
             } finally {
                 first.close()

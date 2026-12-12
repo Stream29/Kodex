@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.sessiontabbar
 
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -20,6 +21,7 @@ import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabBarState
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabIdentity
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabMenuRequest
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabPresentation
+import io.github.stream29.kodex.cli.components.TuiButton
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
@@ -49,7 +51,7 @@ val sessionTabBarRendererTest by testSuite {
                     }
                 }
             }
-            assertFalse("[+]" in newSession, newSession)
+            assertTrue("[+]" in newSession, newSession)
             assertFalse(inverted("Persisted").containsMatchIn(newSession), newSession)
             selected = identity
             val persisted = awaitSnapshot()
@@ -57,40 +59,37 @@ val sessionTabBarRendererTest by testSuite {
         }
     }
 
-    test("empty tabs retain Sessions pointer and keyboard actions without plus") {
+    test("empty tabs retain leading action pointer and keyboard callbacks") {
         var revision by mutableStateOf(0)
-        val recording = RecordingCallbacks()
-        val callbacks = object : SessionTabBarCallbacks by recording {
-            override val sessionsAction: () -> Unit = { recording.sessionsAction(); revision++ }
-        }
+        val recording = RecordingCallbacks(onLeading = { revision++ })
         runMosaicTest {
             val initial = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     Column(Modifier.width(32)) {
                         SessionTabBarContent(
                             SessionTabBarState(emptyList(), null),
-                            callbacks,
+                            recording,
                             rememberMosaicSessionTabBarRenderer(32, fixedRunningIndicatorFrame),
                         )
                         Text("revision=$revision")
                     }
                 }
             }
-            assertTrue("[Sessions]" in initial, initial)
-            assertFalse("[+]" in initial, initial)
-            sendMouseEvent(MouseEvent(2, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
-            sendMouseEvent(MouseEvent(2, 0, MouseEvent.Type.Release))
+            assertTrue("[+]" in initial, initial)
+            assertFalse("[Sessions]" in initial, initial)
+            sendMouseEvent(MouseEvent(1, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
+            sendMouseEvent(MouseEvent(1, 0, MouseEvent.Type.Release))
             awaitSnapshot()
-            assertEquals(1, recording.sessionsCount)
+            assertEquals(1, recording.leadingCount)
             sendKeyEvent(KeyboardEvent(codepoint = 13))
             awaitSnapshot()
-            assertEquals(2, recording.sessionsCount)
+            assertEquals(2, recording.leadingCount)
         }
         assertTrue(recording.selected.isEmpty())
     }
 
-    for (width in listOf(1, 8, 11, 12, 16, 32)) {
-        test("empty top bar clips to $width columns and pages back to Sessions") {
+    for (width in listOf(1, 3, 4, 5, 16, 32)) {
+        test("empty top bar clips to $width columns and pages back to leading action") {
             val callbacks = RecordingCallbacks()
             runMosaicTest {
                 val initial = setContentAndSnapshot {
@@ -105,8 +104,8 @@ val sessionTabBarRendererTest by testSuite {
                     }
                 }
                 assertTrue(initial.lines().all { it.length <= width }, initial)
-                // Empty tabs leave paging available to the outer controls viewport.
-                val pages = if (width < 12) (12 - width + width - 1) / width else 0
+                // Empty tabs leave paging available to the outer controls viewport when narrower than [+] + 1 tab col.
+                val pages = if (width < 5) (5 - width + width - 1) / width else 0
                 var end = initial
                 repeat(pages) {
                     sendKeyEvent(KeyboardEvent(KeyboardEvent.PageDown))
@@ -118,8 +117,30 @@ val sessionTabBarRendererTest by testSuite {
                     sendKeyEvent(KeyboardEvent(KeyboardEvent.PageUp))
                     start = awaitSnapshot()
                 }
-                assertTrue(start.startsWith("[Sessions]".take(width)), start)
+                assertTrue(start.startsWith("[+]".take(width)), start)
             }
+        }
+    }
+
+    test("compact leading action recovers 7 columns of visible tab width") {
+        val tabs = (0..3).map { index ->
+            SessionTabPresentation(SessionTabIdentity("tab-$index"), "Tab $index")
+        }
+        val state = SessionTabBarState(tabs, tabs.first().identity)
+        val callbacks = RecordingCallbacks()
+        runMosaicTest {
+            val snapshot = setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                    Box(Modifier.width(32)) {
+                        SessionTabBarContent(
+                            state = state,
+                            callbacks = callbacks,
+                            renderer = rememberMosaicSessionTabBarRenderer(32, fixedRunningIndicatorFrame),
+                        )
+                    }
+                }
+            }
+            assertTrue("[+] [Tab 0] [Tab 1] [Tab 2]" in snapshot, snapshot)
         }
     }
 
@@ -149,8 +170,8 @@ val sessionTabBarRendererTest by testSuite {
                     }
                 }
             }
-            assertTrue("[Sessions]" in snapshot, snapshot)
-            assertFalse("[+]" in snapshot, snapshot)
+            assertTrue("[+]" in snapshot, snapshot)
+            assertFalse("[Sessions]" in snapshot, snapshot)
             assertTrue("[First]" in snapshot, snapshot)
             assertTrue("[⠋" in snapshot, snapshot)
             assertFalse("abcdefghijklmnopqrstuv" in snapshot, snapshot)
@@ -184,7 +205,7 @@ val sessionTabBarRendererTest by testSuite {
         var menu: SessionTabMenuRequest? = null
 
         runMosaicTest {
-            setContentAndSnapshot {
+            val initial = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     Box(Modifier.width(80)) {
                         SessionTabBarContent(
@@ -197,14 +218,16 @@ val sessionTabBarRendererTest by testSuite {
                 }
             }
 
-            sendMouseEvent(MouseEvent(12, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
-            sendMouseEvent(MouseEvent(12, 0, MouseEvent.Type.Release))
+            val firstColumn = initial.indexOf("[First]") + 1
+            val secondColumn = initial.indexOf("[Second]") + 1
+            sendMouseEvent(MouseEvent(firstColumn, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
+            sendMouseEvent(MouseEvent(firstColumn, 0, MouseEvent.Type.Release))
             awaitSnapshot()
             assertEquals(listOf(first), callbacks.selected)
             assertNull(menu)
 
-            sendMouseEvent(MouseEvent(20, 0, MouseEvent.Type.Press, MouseEvent.Button.Right))
-            sendMouseEvent(MouseEvent(20, 0, MouseEvent.Type.Release))
+            sendMouseEvent(MouseEvent(secondColumn, 0, MouseEvent.Type.Press, MouseEvent.Button.Right))
+            sendMouseEvent(MouseEvent(secondColumn, 0, MouseEvent.Type.Release))
             awaitSnapshot()
         }
 
@@ -229,7 +252,7 @@ val sessionTabBarRendererTest by testSuite {
         var menus = 0
 
         runMosaicTest {
-            setContentAndSnapshot {
+            val initial = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     Box(Modifier.width(80)) {
                         SessionTabBarContent(
@@ -241,6 +264,7 @@ val sessionTabBarRendererTest by testSuite {
                     }
                 }
             }
+            val secondColumn = initial.indexOf("[Second]") + 1
             state = SessionTabBarState(
                 listOf(SessionTabPresentation(first, "First")),
                 first,
@@ -248,8 +272,8 @@ val sessionTabBarRendererTest by testSuite {
             val replacement = awaitSnapshot()
             assertTrue("[First]" in replacement, replacement)
             assertFalse("[Second]" in replacement, replacement)
-            sendMouseEvent(MouseEvent(20, 0, MouseEvent.Type.Press, MouseEvent.Button.Right))
-            sendMouseEvent(MouseEvent(20, 0, MouseEvent.Type.Release))
+            sendMouseEvent(MouseEvent(secondColumn, 0, MouseEvent.Type.Press, MouseEvent.Button.Right))
+            sendMouseEvent(MouseEvent(secondColumn, 0, MouseEvent.Type.Release))
         }
 
         assertTrue(callbacks.selected.isEmpty())
@@ -257,15 +281,20 @@ val sessionTabBarRendererTest by testSuite {
     }
 }
 
-private class RecordingCallbacks : SessionTabBarCallbacks {
+private class RecordingCallbacks(
+    private val onLeading: () -> Unit = {},
+) : SessionTabBarCallbacks {
     val selected = mutableListOf<SessionTabIdentity>()
-    var sessionsCount = 0
+    var leadingCount = 0
 
     override fun select(identity: SessionTabIdentity) {
         selected += identity
     }
 
-    override val sessionsAction: () -> Unit = {
-        sessionsCount++
+    override val leadingAction: @Composable () -> Unit = {
+        TuiButton("+", onClick = {
+            leadingCount++
+            onLeading()
+        })
     }
 }

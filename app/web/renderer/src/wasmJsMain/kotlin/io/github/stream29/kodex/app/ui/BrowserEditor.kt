@@ -161,22 +161,25 @@ internal fun BrowserUiEditor(
                             bridge.rememberCanvasForRelease(this)
                             if (!bridge.composeFocused) focus.requestFocus()
                         }
-                        onblur = { bridge.releaseEnter() }
+                        onblur = {
+                            bridge.releaseEnter()
+                            if (bridge.composeFocused) focusManager.clearFocus(force = true)
+                        }
                         oninput = {
                             bridge.releaseEnter()
-                            bridge.publish(this, change)
+                            bridge.publish(this, change, policy.multiline)
                             scheduleMeasure()
                         }
                         onkeyup = { event ->
                             if (event.key == "Enter") bridge.releaseEnter()
-                            bridge.publish(this, change)
+                            bridge.publish(this, change, policy.multiline)
                         }
-                        onselect = { bridge.publish(this, change) }
-                        addEventListener("selectionchange", { bridge.publish(this, change) })
+                        onselect = { bridge.publish(this, change, policy.multiline) }
+                        addEventListener("selectionchange", { bridge.publish(this, change, policy.multiline) })
                         addEventListener("compositionstart", { bridge.composing = true })
                         addEventListener("compositionend", {
                             bridge.composing = false
-                            bridge.publish(this, change)
+                            bridge.publish(this, change, policy.multiline)
                             scheduleMeasure()
                         })
                         onkeydown = keyDown@{ event ->
@@ -215,7 +218,7 @@ internal fun BrowserUiEditor(
                     input.style.setProperty("--kodex-sel-fg", colors.onPrimaryContainer.css())
                     bridge.project(input, text, cursorOffset, revision, disabled = !enabled)
                     scheduleMeasure()
-                    bridge.focus(input, autoFocus && interactive)
+                    bridge.focus(input, requested = autoFocus && enabled)
                 },
                 onRelease = { input ->
                     bridge.release()
@@ -268,7 +271,10 @@ internal fun configureBrowserEditorInteraction(
     input: HTMLTextAreaElement, enabled: Boolean, obscured: Boolean, sendHint: Boolean = false,
 ) {
     val interactive = enabled && !obscured
-    if (!interactive && input.nativeFocused()) input.focusCanvas()
+    if (!interactive && input.nativeFocused()) {
+        input.focusCanvas()
+        if (input.nativeFocused()) input.blur()
+    }
     // The interop placement wrapper is above the canvas as well as its textarea.
     // Let only the visible textarea hit-test; an empty wrapper must not block dialogs.
     (input.parentElement as? HTMLElement)?.style?.setProperty("pointer-events", "none")
@@ -350,8 +356,30 @@ internal class BrowserEditorBridge {
         }, 0)
     }
 
-    fun publish(input: HTMLTextAreaElement, change: (String, Int) -> Long?) {
-        if (!alive || input.disabled) return
+    fun publish(
+        input: HTMLTextAreaElement,
+        change: (String, Int) -> Long?,
+    ) = publish(input, change, multiline = true)
+
+    fun publish(
+        input: HTMLTextAreaElement,
+        multiline: Boolean,
+        change: (String, Int) -> Long?,
+    ) = publish(input, change, multiline)
+
+    fun publish(
+        input: HTMLTextAreaElement,
+        change: (String, Int) -> Long?,
+        multiline: Boolean,
+    ) {
+        if (!alive || input.disabled || input.readOnly) return
+        if (!multiline && !composing) {
+            val (sanitized, sanitizedCursor) = sanitizeSingleLineText(input.value, input.activeCursor())
+            if (sanitized != input.value) {
+                input.value = sanitized
+                input.setSelectionRange(sanitizedCursor, sanitizedCursor)
+            }
+        }
         val current = input.value to input.activeCursor()
         if (current == published) return
         published = current
@@ -375,7 +403,7 @@ internal class BrowserEditorBridge {
                         null
                     }, 0)
                 }
-                publish(input, change)
+                publish(input, change, policy.multiline)
                 submit(input.value, input.activeCursor())
             }
         }
@@ -436,14 +464,15 @@ internal class BrowserEditorBridge {
 
     fun focus(input: HTMLTextAreaElement, requested: Boolean) {
         if (composeFocused && !input.disabled) focusNative(input)
-        if (requested && !autoFocused) {
-            focusFrame?.let(window::cancelAnimationFrame)
-            focusFrame = window.requestAnimationFrame {
-                focusFrame = null
-                if (alive && input.isConnected && !input.disabled) input.focus()
-            }
+        if (!requested || autoFocused) return
+        autoFocused = true
+        if (input.disabled || input.nativeFocused()) return
+        // Consume the initial request on this mount. Revealing an editor is not a focus action.
+        focusFrame?.let(window::cancelAnimationFrame)
+        focusFrame = window.requestAnimationFrame {
+            focusFrame = null
+            if (alive && input.isConnected && !input.disabled) input.focus()
         }
-        autoFocused = requested
     }
 
     fun focusNative(input: HTMLTextAreaElement) {
@@ -470,6 +499,39 @@ internal class BrowserEditorBridge {
         canvasFocusTask?.let(window::clearTimeout)
         canvasFocusTask = null
     }
+}
+
+internal fun sanitizeSingleLineText(text: String, cursor: Int): Pair<String, Int> {
+    val safeCursor = cursor.coerceIn(0, text.length)
+    if ('\n' !in text && '\r' !in text) return text to safeCursor
+    var firstContent = 0
+    while (firstContent < text.length && (text[firstContent] == '\n' || text[firstContent] == '\r')) {
+        firstContent++
+    }
+    var lastContent = text.length
+    while (lastContent > firstContent && (text[lastContent - 1] == '\n' || text[lastContent - 1] == '\r')) {
+        lastContent--
+    }
+    if (firstContent >= lastContent) return "" to 0
+    val result = StringBuilder(lastContent - firstContent)
+    var newCursor = 0
+    var pendingBreak = false
+    for (index in firstContent until lastContent) {
+        val character = text[index]
+        if (character == '\n' || character == '\r') {
+            if (index == safeCursor) newCursor = result.length
+            pendingBreak = true
+        } else {
+            if (pendingBreak) {
+                result.append(' ')
+                pendingBreak = false
+            }
+            if (index == safeCursor) newCursor = result.length
+            result.append(character)
+        }
+    }
+    if (safeCursor >= lastContent) newCursor = result.length
+    return result.toString() to newCursor
 }
 
 internal fun shouldBridgeVerticalFocus(

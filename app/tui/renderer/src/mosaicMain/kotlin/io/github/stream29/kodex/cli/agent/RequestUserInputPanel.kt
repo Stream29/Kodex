@@ -3,7 +3,6 @@ package io.github.stream29.kodex.cli.agent
 import androidx.compose.runtime.*
 import com.jakewharton.mosaic.focus.FocusRequester
 import com.jakewharton.mosaic.layout.height
-import com.jakewharton.mosaic.layout.onPlaced
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Column
@@ -24,36 +23,52 @@ internal fun RequestUserInputPanel(
 private class MosaicUserInputRenderer(private val columns: Int, private val rows: Int) : UserInputRenderer {
     @Composable
     override fun Frame(
-        askId: AskId, revision: Long, questionCount: Int, content: @Composable (UserInputRenderScope) -> Unit,
+        askId: AskId, questionCount: Int, initialFocus: UserInputFocusTarget?,
+        content: @Composable (UserInputRenderScope) -> Unit,
     ) {
         val scroll = remember(askId) { ScrollState() }
-        val focus = remember(askId) { MosaicUserInputFocus(questionCount) }
+        val focus = remember(askId, questionCount) { MosaicUserInputFocus(questionCount, initialFocus) }
         val controls = remember(askId, columns, focus) { MosaicUserInputScope(askId.toString(), columns, focus) }
         Column(Modifier.width(columns.coerceAtLeast(1)).height(rows).verticalScroll(scroll)) { content(controls) }
-        SideEffect { focus.applyPending() }
-        LaunchedEffect(focus.pending, revision) {
-            if (focus.applyPending()) return@LaunchedEffect
-            repeat(3) { withFrameNanos { }; if (focus.applyPending()) return@LaunchedEffect }
+        val pending = focus.pending
+        if (pending != null) LaunchedEffect(focus, pending) {
+            // The destination may attach or become enabled on the next layout (Other or Submit).
+            repeat(3) {
+                withFrameNanos { }
+                if (focus.pending != pending) return@LaunchedEffect
+                if (focus.tryFocus(pending)) {
+                    focus.pending = null
+                    return@LaunchedEffect
+                }
+            }
+            if (focus.pending == pending) {
+                focus.pending = null
+            }
         }
     }
 }
 
 @Stable
-private class MosaicUserInputFocus(count: Int) {
+private class MosaicUserInputFocus(count: Int, initial: UserInputFocusTarget?) {
     val options = List(count) { FocusRequester() }
     val freeForms = List(count) { FocusRequester() }
     val submit = FocusRequester()
-    var pending by mutableStateOf<UserInputFocusTarget?>(null)
+    var pending by mutableStateOf(initial)
+
+    fun request(target: UserInputFocusTarget) {
+        pending = if (tryFocus(target) || target is UserInputFocusTarget.Option) null else target
+    }
+
+    fun tryFocus(target: UserInputFocusTarget): Boolean = try {
+        requester(target)?.requestFocus() == true
+    } catch (_: IllegalStateException) {
+        false
+    }
+
     private fun requester(target: UserInputFocusTarget): FocusRequester? = when (target) {
         is UserInputFocusTarget.Option -> options.getOrNull(target.index)
         is UserInputFocusTarget.FreeForm -> freeForms.getOrNull(target.index)
         UserInputFocusTarget.Submit -> submit
-    }
-    fun request(target: UserInputFocusTarget) { pending = target; applyPending() }
-    fun applyPending(): Boolean {
-        val target = pending ?: return true
-        if (requester(target)?.requestFocus() == true) { pending = null; return true }
-        return false
     }
 }
 
@@ -63,16 +78,14 @@ private class MosaicUserInputScope(
     override fun requestFocus(target: UserInputFocusTarget) = focus.request(target)
     override fun question(index: Int, questionId: String): UserInputQuestionRenderer = MosaicUserInputQuestionRenderer(
         callId, questionId, columns, focus.options[index], focus.freeForms[index],
-        focus.pending == UserInputFocusTarget.FreeForm(index), { focus.pending = null },
     )
     @Composable
-    override fun Failure(message: String) { InteractionText(message, columns, textStyle = TextStyle.Dim) }
+    override fun Failure(message: String) {
+        InteractionText(message, columns, textStyle = TuiTheme.typography.body, color = TuiTheme.colorScheme.error)
+    }
     @Composable
     override fun Submit(label: String, enabled: Boolean, onClick: () -> Unit) {
-        TuiButton(
-            label, Modifier.onPlaced { if (focus.pending == UserInputFocusTarget.Submit) focus.applyPending() },
-            enabled = enabled, focusRequester = focus.submit, onClick = onClick,
-        )
+        TuiButton(label, enabled = enabled, focusRequester = focus.submit, onClick = onClick)
     }
 }
 
@@ -82,33 +95,26 @@ internal class MosaicUserInputQuestionRenderer(
     private val columns: Int,
     private val optionFocus: FocusRequester,
     private val freeFormFocus: FocusRequester,
-    private val focusFreeFormOnPlacement: Boolean,
-    private val onFreeFormFocusRequested: () -> Unit,
 ) : UserInputQuestionRenderer {
     @Composable
     override fun Header(text: String) { InteractionText(text, columns, textStyle = TextStyle.Bold) }
     @Composable
     override fun Option(
         label: String, description: String, selected: Boolean, enabled: Boolean,
-        autoFocus: Boolean, first: Boolean, onClick: () -> Unit,
+        multiSelect: Boolean, first: Boolean, onClick: () -> Unit,
     ) {
         InteractionOption(
-            label, description, columns, selected = selected, enabled = enabled, autoFocus = autoFocus,
+            label, description, columns, selected = selected, enabled = enabled, multiSelect = multiSelect,
             focusRequester = optionFocus.takeIf { first }, onClick = onClick,
         )
     }
     @Composable
-    override fun Other(selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
-        TuiButton("${if (selected) "●" else "○"} Other", enabled = enabled, onClick = onClick)
-    }
-    @Composable
     override fun FreeForm(
-        text: String, enabled: Boolean, autoFocus: Boolean, onChange: (String) -> Boolean, onSubmitted: () -> Unit,
+        text: String, enabled: Boolean, isSecret: Boolean, onChange: (String) -> Boolean, onSubmitted: () -> Unit,
     ) {
         InteractionFreeForm(
-            callId, questionId, text, columns, autoFocus, freeFormFocus,
-            focusOnPlacement = focusFreeFormOnPlacement, enabled = enabled,
-            onValueChanged = { onChange(it) }, onSubmitted = onSubmitted, onFocusRequested = onFreeFormFocusRequested,
+            callId, questionId, text, columns, freeFormFocus, enabled = enabled, isSecret = isSecret,
+            onValueChanged = { onChange(it) }, onSubmitted = onSubmitted,
         )
     }
 }

@@ -29,6 +29,6 @@ public expect fun ScheduleEditDraft.validationError(): String?
 /** @throws IllegalArgumentException when this draft has an invalid trigger. */
 public expect fun ScheduleEditDraft.changesFrom(record: ScheduleItem): ScheduleEditChanges
 
-/** Displays the next scheduled instant in the renderer's local time zone, not the cron time zone. */
-public expect fun scheduleTriggerTimeLabel(instant: Instant): String
+/** Displays "Next Today/Tomorrow/YYYY-MM-DD HH:mm" in the local time zone, not the cron time zone. */
+public expect fun scheduleTriggerTimeLabel(instant: Instant, now: Instant = kotlin.time.Clock.System.now()): String
 public expect fun schedulePeriodLabel(cron: String): String

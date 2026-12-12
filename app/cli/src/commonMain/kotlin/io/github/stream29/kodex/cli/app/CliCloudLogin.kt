@@ -183,7 +183,7 @@ internal suspend fun resolveTuiCloudBackendConfig(
     val url = configured?.backendUrl ?: resolveClientLoginBackendUrl(target?.backendUrl, path, env, fileSystem)
         ?: login.promptForBackendUrl()
     val token = login.login(url, CloudDeviceLoginTarget(CloudDeviceLoginRole.Frontend, "Kodex TUI"))
-    preflight(url, token)
+    withLauncherPreflight(url) { preflight(url, token) }
     ClientConfigStore.save(path, url, token, fileSystem)
     return CloudBackendConfig(url, token)
 }

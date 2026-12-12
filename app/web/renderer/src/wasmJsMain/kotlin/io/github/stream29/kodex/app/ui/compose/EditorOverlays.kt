@@ -48,6 +48,7 @@ private fun Modifier.directionalFocusFallback(): Modifier = composed {
 internal fun EditorDialog(
     onDismissRequest: () -> Unit,
     properties: DialogProperties = DialogProperties(),
+    focusRestoreKey: Any = Unit,
     content: @Composable () -> Unit,
 ) {
     // DOM leaves cannot take part in Dialog's captured-bitmap exit animation.
@@ -68,8 +69,9 @@ internal fun EditorDialog(
             val focus = remember { FocusRequester() }
             var placed by remember { mutableStateOf(false) }
             var hasFocus by remember { mutableStateOf(false) }
-            LaunchedEffect(placed) {
+            LaunchedEffect(placed, focusRestoreKey) {
                 if (placed) {
+                    withFrameNanos { }
                     withFrameNanos { }
                     if (!hasFocus) focus.requestFocus(FocusDirection.Enter)
                 }
@@ -89,7 +91,8 @@ internal fun EditorPopup(
     content: @Composable () -> Unit,
 ) {
     androidx.compose.ui.window.Popup(popupPositionProvider, onDismissRequest, properties) {
-        UiEditorOverlay { DirectionalFocusBoundary(content) }
+        if (properties.focusable) UiEditorOverlay { DirectionalFocusBoundary(content) }
+        else content()
     }
 }
 

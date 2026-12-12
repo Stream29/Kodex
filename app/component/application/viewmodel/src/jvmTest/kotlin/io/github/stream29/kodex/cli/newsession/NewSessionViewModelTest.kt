@@ -68,7 +68,7 @@ val newSessionViewModelTest by testSuite {
             try {
                 draft.composer.update("keep draft", 10)
                 draft.composer.submit(draft.composer.state.value.revision)
-                assertIs<ComposerSubmissionState.Failed>(draft.composer.state.value.submission)
+                assertIs<ComposerSubmissionState.Editing>(draft.composer.state.value.submission)
                 assertEquals("keep draft", draft.composer.state.value.text)
                 assertTrue(services.global.readFixtureSessions().isEmpty())
             } finally { draft.close() }
@@ -135,7 +135,7 @@ val newSessionViewModelTest by testSuite {
                 val revision = draft.composer.update("first message")
                 val first = assertNotNull(draft.submit(revision))
                 assertSame(first, sessions.open(first.rootAgentId))
-                assertEquals("Session ${first.rootAgentId}", first.settings.value.name)
+                assertEquals("Session ${first.rootAgentId}", first.name.value)
                 assertEquals(
                     OpenAiModelId("shared-model"),
                     assertIs<AgentRunnerSettings.Responses>(first.settings.value.runner).providerConfig.model,
@@ -155,7 +155,7 @@ val newSessionViewModelTest by testSuite {
             } finally { draft.close() }
         }
     }
-    test("a draft rejects unregistered selections and binds its selected daemon on submit") {
+    test("a draft keeps an unavailable selection and binds the selected online daemon on submit") {
         withRpcFrontend {
             val draft = draft()
             try {
@@ -163,7 +163,7 @@ val newSessionViewModelTest by testSuite {
                 assertEquals(fixtureDaemon, draft.environmentId.value)
                 assertEquals(listOf(fixtureDaemon), draft.environments.value.map { it.environmentId.value })
                 draft.selectEnvironment("unregistered")
-                assertEquals(fixtureDaemon, draft.environmentId.value)
+                assertEquals("unregistered", draft.environmentId.value)
                 val tmpDir = Fs.resolve(SystemTemporaryDirectory).toString()
                 draft.updateEnvironmentAndDirectory(fixtureDaemon, tmpDir)
                 assertEquals(fixtureDaemon, draft.environmentId.value)

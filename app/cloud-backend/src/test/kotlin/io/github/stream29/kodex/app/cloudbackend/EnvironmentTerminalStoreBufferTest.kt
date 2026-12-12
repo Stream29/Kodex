@@ -1,8 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.TestConfig
-import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
@@ -12,20 +10,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalEx
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
-import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalMaxRetainedBytes
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecDefaultMaxOutputTokens
-import io.github.stream29.kodex.tool.unifiedexec.truncateUnifiedExecOutputToTokenBudget
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
-import io.github.stream29.kodex.utils.shellclient.renderedBytes
-import io.github.stream29.kodex.utils.shellclient.retainedByteCount
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
@@ -40,81 +30,61 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
-private val bufferTestRedis = System.getenv("KODEX_TEST_CLOUD_REDIS_URI") ?: System.getenv("KODEX_TEST_REDIS_URI")
-
-val environmentTerminalStoreBufferTest by testSuite(
-    compartment = { TestCompartment.RealTime },
-    testConfig = if (bufferTestRedis == null) TestConfig.disable() else TestConfig,
-) {
-    for ((maxOutputTokens, retainedBytesPerEnd, omittedBytes) in listOf(
-        Triple(100_000L, 104_857, 1_290_304uL),
-        Triple(UnifiedExecDefaultMaxOutputTokens, 20_000, 1_460_018uL),
-    )) {
-        test("running terminal registration preserves pre-yield head and tail with a $maxOutputTokens-token budget") {
-            val source = ("T21C_HEAD" + "x".repeat(1_500_000) + "T21C_TAIL").encodeToByteArray()
-            val totalBytes = source.size.toULong()
-            val out = initialYieldReply(source, maxOutputTokens)
-
-            SharedRedisClient.open(RedisConnectionConfig(uri = checkNotNull(bufferTestRedis))).use { redis ->
-                EnvironmentTerminalStore(redis, keyPrefix = "terminal-buffer:${UUID.randomUUID()}").use { store ->
-                    val summary = store.registerInitialYield(out)
-                    assertEquals(EnvironmentTerminalStatus.Running, summary.status)
-                    assertEquals(totalBytes, summary.totalByteCount)
-                    val slice = store.slice(summary.ref)
-                    assertEquals(retainedBytesPerEnd, slice.head.size)
-                    assertEquals(retainedBytesPerEnd, slice.tail.size)
-                    assertContentEquals(source.copyOfRange(0, retainedBytesPerEnd), slice.head)
-                    assertContentEquals(source.copyOfRange(source.size - retainedBytesPerEnd, source.size), slice.tail)
-                    assertEquals(omittedBytes, slice.omittedByteCount)
-                    assertEquals(0uL, slice.offset)
-                    assertEquals(totalBytes, slice.totalByteCount)
-                    assertEquals(totalBytes, slice.nextOffset)
-                    assertEquals(slice.nextOffset - slice.offset, slice.retainedByteCount + slice.omittedByteCount)
-                }
-            }
-        }
-    }
-
-    test("pre-yield retention counts split UTF-8 bytes as omitted, not replacement characters") {
-        val source = ("T21C_HEAD" + "x".repeat(1_500_000) + "T21C_TAIL").encodeToByteArray()
-        val rune = "界".encodeToByteArray()
-        rune.copyInto(source, 104_856)
-        rune.copyInto(source, source.size - 104_858)
-        val out = initialYieldReply(source, maxOutputTokens = 100_000L)
-
-        SharedRedisClient.open(RedisConnectionConfig(uri = checkNotNull(bufferTestRedis))).use { redis ->
-            EnvironmentTerminalStore(redis, keyPrefix = "terminal-buffer:${UUID.randomUUID()}").use { store ->
-                val slice = store.slice(store.registerInitialYield(out).ref)
-                assertContentEquals(source.copyOfRange(0, 104_856), slice.head)
-                assertContentEquals(source.copyOfRange(source.size - 104_855, source.size), slice.tail)
-                assertEquals(1_290_307uL, slice.omittedByteCount)
-                assertEquals(out.totalBytes, slice.nextOffset)
-                assertEquals(slice.nextOffset - slice.offset, slice.retainedByteCount + slice.omittedByteCount)
-            }
-        }
-    }
-
-    test("Redis retains a UTF-8-aligned head and tail and paginates the exact omission") {
-        SharedRedisClient.open(RedisConnectionConfig(uri = checkNotNull(bufferTestRedis))).use { redis ->
+val environmentTerminalStoreBufferTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("Redis retains a 256 KiB UTF-8-aligned head and tail, paginates exact omission, and enforces idempotency/409/403/410") {
+        SharedRedisClient.open(RedisConnectionConfig(uri = requireCloudTestRedis())).use { redis ->
             EnvironmentTerminalStore(redis, keyPrefix = "terminal-buffer:${UUID.randomUUID()}").use { store ->
                 val env = EnvironmentId("buffer-device")
-                val generation = ConnectionGeneration(1)
-                val ref = store.register(registration(env, generation, 1)).ref
+                val wrongEnv = EnvironmentId("other-device")
+                val ref = store.createPendingRunning(
+                    environmentId = env,
+                    environmentName = "Device",
+                    command = "build",
+                    cwd = "/work",
+                    shell = "bash",
+                ).ref
                 val capacity = EnvironmentTerminalMaxRetainedBytes
+                assertEquals(256 * 1024, capacity)
                 val budget = capacity / 10
                 val source = ByteArray(capacity + 32_000) { 'x'.code.toByte() }
                 val rune = "界".encodeToByteArray()
                 rune.copyInto(source, budget - 1)
                 rune.copyInto(source, source.size - budget - 1)
 
-                // Also split a wire frame inside the first rune.
-                store.recordOutputPush(env, generation, 1, "nonce-1", 0u, source.copyOfRange(0, budget + 1))
+                // Ownership check: wrong environment is forbidden (403).
+                assertEquals(
+                    TerminalHttpReportResult.Forbidden,
+                    store.acceptHttpReport(ref, wrongEnv, 0uL, byteArrayOf(1), null),
+                )
+
+                // Offset ahead of current byte count returns 409 Conflict with expectedOffset.
+                assertEquals(
+                    TerminalHttpReportResult.Conflict(0uL),
+                    store.acceptHttpReport(ref, env, 5uL, byteArrayOf(1), null),
+                )
+
+                // Split an HTTP report inside the first rune.
+                val firstAcc = assertIs<TerminalHttpReportResult.Accepted>(
+                    store.acceptHttpReport(ref, env, 0uL, source.copyOfRange(0, budget + 1), null),
+                )
+                assertEquals((budget + 1).toULong(), firstAcc.acceptedOffset)
+                // Idempotent duplicate retry at offset 0 does not double-append.
+                val dupAcc = assertIs<TerminalHttpReportResult.Accepted>(
+                    store.acceptHttpReport(ref, env, 0uL, source.copyOfRange(0, budget + 1), null),
+                )
+                assertEquals((budget + 1).toULong(), dupAcc.acceptedOffset)
+
                 val before = store.slice(ref)
                 assertEquals((budget - 1).toULong(), before.nextOffset)
                 assertEquals((budget + 1).toULong(), before.totalByteCount)
-                store.recordOutputPush(env, generation, 1, "nonce-1", (budget + 1).toULong(), source.copyOfRange(budget + 1, capacity))
+
+                assertIs<TerminalHttpReportResult.Accepted>(
+                    store.acceptHttpReport(ref, env, (budget + 1).toULong(), source.copyOfRange(budget + 1, capacity), null),
+                )
                 assertEquals(capacity.toULong(), store.slice(ref).head.size.toULong())
-                store.recordOutputPush(env, generation, 1, "nonce-1", capacity.toULong(), source.copyOfRange(capacity, source.size))
+                assertIs<TerminalHttpReportResult.Accepted>(
+                    store.acceptHttpReport(ref, env, capacity.toULong(), source.copyOfRange(capacity, source.size), null),
+                )
 
                 val headEnd = budget - 1
                 val tailStart = source.size - budget + 2
@@ -129,7 +99,19 @@ val environmentTerminalStoreBufferTest by testSuite(
                 assertEquals((tailStart - headEnd - 7).toULong(), gapPage.omittedByteCount)
                 assertEquals((tailStart + 4).toULong(), gapPage.nextOffset)
                 assertEquals("xxxx", gapPage.tail.decodeToString(throwOnInvalidSequence = true))
-                store.markExitedByRef(ref, 7)
+
+                // Final exit report seals Exited; retrying with exitCode is idempotent 200; heartbeat without exitCode gets 410.
+                assertIs<TerminalHttpReportResult.Accepted>(
+                    store.acceptHttpReport(ref, env, source.size.toULong(), ByteArray(0), exitCode = 7),
+                )
+                assertIs<TerminalHttpReportResult.Accepted>(
+                    store.acceptHttpReport(ref, env, source.size.toULong(), ByteArray(0), exitCode = 7),
+                )
+                assertEquals(
+                    TerminalHttpReportResult.Gone,
+                    store.acceptHttpReport(ref, env, source.size.toULong(), ByteArray(0), exitCode = null),
+                )
+
                 val followed = withTimeout(5.seconds) { store.followOutput(ref, 0u).toList() }
                 assertEquals(source.size.toULong(), followed.last().nextOffset)
                 assertEquals(7, followed.last().exitCode)
@@ -140,52 +122,110 @@ val environmentTerminalStoreBufferTest by testSuite(
         }
     }
 
-    test("terminal outbox retries first asynchronous outcomes after TTL, but omits synchronous and opted-out terminals") {
-        SharedRedisClient.open(RedisConnectionConfig(uri = checkNotNull(bufferTestRedis))).use { redis ->
+    test("terminal outbox delivers exited and killed events across TTL, omits opted-out and rolled-back terminals, and enforces ZSET O(n) indexes") {
+        SharedRedisClient.open(RedisConnectionConfig(uri = requireCloudTestRedis())).use { redis ->
             val keyPrefix = "terminal-outbox:${UUID.randomUUID()}"
-            val env = EnvironmentId("disconnect-device")
-            val old = ConnectionGeneration(1)
-            val next = ConnectionGeneration(2)
+            val env = EnvironmentId("kill-device")
             val agent = AgentId(7)
-            val refs: List<EnvironmentTerminalRef>
-            val exited: EnvironmentTerminalRef
-            val late: EnvironmentTerminalRef
+            val killedRefs: List<EnvironmentTerminalRef>
             val asyncExit: EnvironmentTerminalRef
+            val rolledBack: EnvironmentTerminalRef
+            val disabledNotify: EnvironmentTerminalRef
+            val expiredAfterKill: EnvironmentTerminalRef
+
             EnvironmentTerminalStore(redis, keyPrefix, postTerminalRetention = 1.seconds).use { store ->
-                refs = (1..48).map { store.register(registration(env, old, it, agent)).ref }
-                store.markExited(env, old, 49, "nonce-49", 13)
-                exited = store.register(registration(env, old, 49, agent)).ref
-                assertEquals(13, store.get(exited)?.exitCode)
-                val unrelated = store.register(registration(env, next, 1, agent)).ref
-                asyncExit = store.register(registration(env, next, 2, agent)).ref
-                val silent = store.register(registration(env, next, 3, agent).copy(notifyOnExit = false)).ref
-                val missing = store.register(registration(env, next, 4, AgentId(404))).ref
-                val completed = store.register(registration(env, next, 5, AgentId(8))).ref
-                for (ref in listOf(asyncExit, silent, missing, completed)) store.markExitedByRef(ref, 13)
-                store.register(registration(env, next, 0, agent).copy(alreadyExited = true, exitCode = 0))
-                assertTrue(store.hasLiveTerminalForHost(agent, env, old))
-                assertFalse(store.hasLiveTerminalForHost(AgentId(8), env, old))
-                store.onConnectionDisconnected(env, old, DisconnectReason.SocketClosed)
-                assertFalse(store.hasLiveTerminalForHost(agent, env, old))
-                assertTrue(store.hasLiveTerminalForHost(agent, env, next))
-                store.recordOutputPush(env, old, 1, "nonce-1", 0u, "stale".encodeToByteArray())
-                store.markExited(env, old, 1, "nonce-1", 55)
-                store.markExitedByRef(refs.first(), 56)
-                for (ref in refs) {
-                    val summary = assertNotNull(store.get(ref))
-                    assertEquals(EnvironmentTerminalStatus.Disconnected, summary.status)
-                    assertNull(summary.exitCode)
-                    assertEquals(0uL, summary.totalByteCount)
+                killedRefs = (1..10).map {
+                    store.createPendingRunning(
+                        environmentId = env,
+                        environmentName = "Device",
+                        agentId = agent,
+                        command = "job-$it",
+                        cwd = "/work",
+                    ).ref
                 }
-                assertEquals(EnvironmentTerminalStatus.Running, store.get(unrelated)?.status)
-                late = store.register(registration(env, old, 50, agent)).ref
-                assertEquals(EnvironmentTerminalStatus.Disconnected, store.get(late)?.status)
+                asyncExit = store.createPendingRunning(
+                    environmentId = env,
+                    environmentName = "Device",
+                    agentId = agent,
+                    command = "exit-job",
+                    cwd = "/work",
+                ).ref
+                val silent = store.createPendingRunning(
+                    environmentId = env,
+                    environmentName = "Device",
+                    agentId = agent,
+                    command = "silent",
+                    cwd = "/work",
+                    notifyOnExit = false,
+                ).ref
+                disabledNotify = store.createPendingRunning(
+                    environmentId = env,
+                    environmentName = "Device",
+                    agentId = agent,
+                    command = "disabled-later",
+                    cwd = "/work",
+                    notifyOnExit = true,
+                ).ref
+                store.disableExitNotification(disabledNotify)
+
+                rolledBack = store.createPendingRunning(
+                    environmentId = env,
+                    environmentName = "Device",
+                    agentId = agent,
+                    command = "rollback",
+                    cwd = "/work",
+                ).ref
+                store.rollbackSpawn(rolledBack, env, agent)
+                assertNull(store.get(rolledBack))
+
+                val missing = store.createPendingRunning(
+                    environmentId = env,
+                    environmentName = "Device",
+                    agentId = AgentId(404),
+                    command = "missing-agent",
+                    cwd = "/work",
+                ).ref
+                val completed = store.createPendingRunning(
+                    environmentId = env,
+                    environmentName = "Device",
+                    agentId = AgentId(8),
+                    command = "completed-agent",
+                    cwd = "/work",
+                ).ref
+
+                assertTrue(store.isTerminalRunning(asyncExit, env, agent))
+                assertFalse(store.isTerminalRunning(asyncExit, env, AgentId(8)))
+
+                for (ref in listOf(asyncExit, silent, disabledNotify, missing, completed)) {
+                    assertIs<TerminalHttpReportResult.Accepted>(
+                        store.acceptHttpReport(ref, env, 0uL, ByteArray(0), exitCode = 13),
+                    )
+                }
+                assertFalse(store.isTerminalRunning(asyncExit, env, agent))
+
+                for (ref in killedRefs) {
+                    val killed = assertNotNull(store.markKilled(ref))
+                    assertEquals(EnvironmentTerminalStatus.Killed, killed.status)
+                    assertNull(killed.exitCode)
+                    // Subsequent HTTP report receives 410 Gone immediately.
+                    assertEquals(
+                        TerminalHttpReportResult.Gone,
+                        store.acceptHttpReport(ref, env, 0uL, "stale".encodeToByteArray(), null),
+                    )
+                }
+                // ZSET listing by session returns only agent 7's non-rolled-back terminals.
+                val listed = store.list(agentId = agent)
+                assertFalse(listed.any { it.ref == rolledBack })
+                assertTrue(listed.all { it.agentId == agent })
+
+                expiredAfterKill = killedRefs.first()
                 withTimeout(5.seconds) {
-                    while (store.get(late) != null) delay(20.milliseconds)
+                    while (store.get(expiredAfterKill) != null) delay(20.milliseconds)
                 }
-                assertNull(store.markExitedByRef(late, 57))
-                assertNull(store.markStdinClosed(late))
+                assertNull(store.markKilled(expiredAfterKill))
+                assertNull(store.markStdinClosed(expiredAfterKill))
             }
+
             EnvironmentTerminalStore(redis, keyPrefix).use { reopened ->
                 val mailbox = InMemoryTurnStore()
                 var failOnce = true
@@ -209,7 +249,8 @@ val environmentTerminalStoreBufferTest by testSuite(
                     override suspend fun getAgentStorage(agentId: AgentId) = null
                 }
                 val submission = AgentControlSubmission(agents, turns)
-                assertEquals(50, reopened.deliverPendingTerminalEvents(submission))
+                // 10 killed + 1 asyncExit + 1 missing + 1 completed = 13 outbox entries; 1 fails first try -> 12 delivered first pass, 1 second pass.
+                assertEquals(12, reopened.deliverPendingTerminalEvents(submission))
                 assertEquals(1, reopened.deliverPendingTerminalEvents(submission))
                 assertEquals(0, reopened.deliverPendingTerminalEvents(submission))
                 val commands = mailbox.listControlsWithVersion(agent).commands
@@ -219,53 +260,18 @@ val environmentTerminalStoreBufferTest by testSuite(
                     assertEquals("terminal-exit:${event.terminalId?.value}", control.commandId)
                     event
                 }
-                assertEquals(49, received.size)
-                assertEquals((refs + asyncExit).toSet(), received.map { it.terminalId }.toSet())
+                assertEquals(11, received.size)
+                assertEquals((killedRefs + asyncExit).toSet(), received.map { it.terminalId }.toSet())
                 val exit = received.single { it.terminalId == asyncExit }
                 assertEquals(StableTerminalExitedEvent.Status.Exited, exit.status)
                 assertEquals(13, exit.exitCode)
                 assertTrue(received.filter { it.terminalId != asyncExit }.all {
-                    it.status == StableTerminalExitedEvent.Status.Disconnected && it.exitCode == null
+                    it.status == StableTerminalExitedEvent.Status.Killed && it.exitCode == null
                 })
             }
         }
     }
 }
-
-private fun initialYieldReply(source: ByteArray, maxOutputTokens: Long): EnvironmentOperationResult.ShellOutput {
-    val total = source.size.toULong()
-    val daemonBytesPerEnd = EnvironmentTerminalMaxRetainedBytes / 10
-    val daemonSlice = StdoutSlice(
-        head = source.copyOfRange(0, daemonBytesPerEnd),
-        tail = source.copyOfRange(source.size - daemonBytesPerEnd, source.size),
-        omittedByteCount = total - (2 * daemonBytesPerEnd).toULong(),
-        offset = 0uL,
-        nextOffset = total,
-        totalByteCount = total,
-    )
-    val truncated = daemonSlice.renderedBytes().decodeToString().truncateUnifiedExecOutputToTokenBudget(maxOutputTokens)
-    return EnvironmentOperationResult.ShellOutput(
-        sessionId = 1,
-        registrationNonce = "nonce-1",
-        output = truncated.text,
-        exitCode = null,
-        running = true,
-        totalBytes = total,
-        originalTokenCount = truncated.originalTokenCount,
-    )
-}
-
-private suspend fun EnvironmentTerminalStore.registerInitialYield(out: EnvironmentOperationResult.ShellOutput) =
-    register(
-        registration(EnvironmentId("pre-yield-device"), ConnectionGeneration(1), checkNotNull(out.sessionId)).copy(
-            registrationNonce = checkNotNull(out.registrationNonce),
-            initialBytes = out.initialTerminalSourceBytes(),
-            initialTotalByteCount = out.totalBytes,
-        ),
-    )
-
-private fun registration(env: EnvironmentId, generation: ConnectionGeneration, id: Int, agent: AgentId? = null) =
-    EnvironmentTerminalRegistration(env, "Device", generation, agent, id, "nonce-$id", command = "build", cwd = "/work")
 
 private suspend fun EnvironmentTerminalStore.slice(ref: EnvironmentTerminalRef, offset: ULong = 0u, limit: UInt = UInt.MAX_VALUE) =
     assertIs<ReadTerminalResult.Chunk>(readOutput(ref, offset, limit)).slice

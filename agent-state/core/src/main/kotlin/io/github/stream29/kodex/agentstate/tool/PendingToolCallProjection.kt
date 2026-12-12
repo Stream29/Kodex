@@ -1,13 +1,12 @@
 package io.github.stream29.kodex.agentstate.tool
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.UpdatePlanArgs
@@ -19,8 +18,8 @@ import io.github.stream29.kodex.tool.awaitevent.decodeAwaitEventArguments
 import io.github.stream29.kodex.tool.plan.PlanTools
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecTools
-import io.github.stream29.kodex.tool.unifiedexec.decodeSpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalTools
+import io.github.stream29.kodex.tool.spawnterminal.decodeSpawnTerminalArguments
 import io.github.stream29.kodex.utils.applypatch.parsePatch
 import kotlinx.serialization.DeserializationStrategy
 import kotlinx.serialization.json.JsonElement
@@ -48,10 +47,10 @@ private fun ResponseItem.FunctionCall.toPendingToolEvent(timestamp: Instant): Pe
     }
 
     return when {
-        namespace == null && name == UnifiedExecTools.SpawnTerminalName ->
+        namespace == null && name == SpawnTerminalTools.Name ->
             try {
                 val decoded = decodeSpawnTerminalArguments(arguments)
-                PendingCommandExecution(callId, id, PendingCommandExecutionAction.SpawnTerminal(decoded))
+                PendingSpawnTerminal(callId, id, decoded)
             } catch (failure: IllegalArgumentException) {
                 invalidArguments(failure)
             }

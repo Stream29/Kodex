@@ -52,7 +52,6 @@ public actual class FrontendToastHost actual constructor(
             val visible = previous.visible.filterNot { it.key == normalized }.toMutableList()
             if (visible.size == 3) {
                 val temporary = visible.indexOfFirst { !it.toast.persistent }
-                if (temporary < 0 && !persistent) return
                 visible.removeAt(temporary.coerceAtLeast(0))
             }
             visible += Notice(normalized, FrontendToast(id, message, severity, persistent))
@@ -69,7 +68,30 @@ public actual class FrontendToastHost actual constructor(
     }
 
     public actual fun dismissToast(id: Long) {
-        state.update { current -> current.copy(visible = current.visible.filterNot { it.toast.id == id }) }
+        state.update { current ->
+            val notice = current.visible.firstOrNull { it.toast.id == id } ?: return@update current
+            current.copy(visible = current.visible - notice, recent = current.recent - notice.key)
+        }
+    }
+
+    public actual fun updatePersistent(key: String, message: String?, severity: FrontendToastSeverity) {
+        val normalized = key.trim().replace(Whitespace, " ").lowercase()
+        state.update { current ->
+            val index = current.visible.indexOfFirst { it.key == normalized }
+            val visible = current.visible.toMutableList()
+            var lastId = current.lastId
+            if (message == null) {
+                if (index >= 0) visible.removeAt(index)
+            } else if (index >= 0 && visible[index].toast.persistent) {
+                val notice = visible[index]
+                visible[index] = notice.copy(toast = notice.toast.copy(message = message, severity = severity))
+            } else {
+                if (index >= 0) visible.removeAt(index)
+                if (visible.size == 3) visible.removeAt(visible.indexOfFirst { !it.toast.persistent }.coerceAtLeast(0))
+                visible += Notice(normalized, FrontendToast(++lastId, message, severity, persistent = true))
+            }
+            current.copy(lastId = lastId, visible = visible, recent = current.recent - normalized)
+        }
     }
 }
 

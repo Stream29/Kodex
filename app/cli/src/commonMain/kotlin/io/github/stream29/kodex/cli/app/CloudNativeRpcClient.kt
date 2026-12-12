@@ -43,6 +43,9 @@ internal class CloudBackendAuthenticationRequiredException(
     credential: String? = null,
 ) : CliCredentialFailure(message, cause, credential)
 
+internal class TemporaryCloudPreflightFailure(message: String, cause: Exception?, credential: String?) :
+    CliCredentialFailure(message, cause, credential)
+
 internal suspend fun resolveCloudBackendConfig(
     target: CliBackendTarget?,
     env: (String) -> String? = ::environmentVariable,
@@ -131,8 +134,8 @@ internal suspend fun preflightCloudBackendSession(
     val http = createPlatformHttpClient {
         followRedirects = false
         install(HttpTimeout) {
-            connectTimeoutMillis = 10_000
-            requestTimeoutMillis = 15_000
+            connectTimeoutMillis = 15_000
+            requestTimeoutMillis = 25_000
         }
     }
     try {
@@ -169,7 +172,7 @@ internal suspend fun checkCloudBackendSession(http: HttpClient, backendUrl: Stri
         throw cancelled
     } catch (failure: Exception) {
         if (receivedHeaders) throw failure
-        throw CliCredentialFailure("Could not reach cloud backend at $backendUrl.", failure, token)
+        throw TemporaryCloudPreflightFailure("Could not reach cloud backend at $backendUrl (GET $backendUrl$CloudSessionPath)", failure, token)
     }
 }
 
@@ -195,6 +198,7 @@ internal suspend fun checkCloudBackendSessionResponse(
             if (cause != null) addSuppressed(CliCredentialFailure("Response body read failed.", cause, credential))
         }
         403 -> CliCredentialFailure("$summary refused access.$detail", cause, credential)
+        502, 503, 504 -> TemporaryCloudPreflightFailure("$summary failed.$detail", cause, credential)
         else -> CliCredentialFailure("$summary failed.$detail", cause, credential)
     }
     val body = try {

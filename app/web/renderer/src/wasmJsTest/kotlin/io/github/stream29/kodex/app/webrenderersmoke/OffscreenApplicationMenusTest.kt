@@ -25,6 +25,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
+import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.compose.*
 import io.github.stream29.kodex.cli.agent.*
@@ -163,7 +164,9 @@ val offscreenApplicationMenusTest by testSuite {
     } }
 
     test("retained tab command rejects an unplaced origin before host dismissal") { offscreenTest {
-        val session = NavigationSession(19, "Placed owner", SidebarTestAgent())
+        val session = object : NavigationSession(19, "Placed owner", SidebarTestAgent()) {
+            override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
+        }
         val app = NavigationApplication(listOf(session))
         app.selectTab(session)
         var opening by mutableStateOf<ApplicationTabMenuTarget?>(null)
@@ -197,12 +200,17 @@ val offscreenApplicationMenusTest by testSuite {
         try {
             scene.settle { description.isNotEmpty() && scene.hasDescription(description) }
             scene.contextDescription(description)
-            scene.settle { retained != null && scene.hasText("Rename Session") }
+            scene.settle { retained != null && scene.hasText("Rename") }
             placed = false
             assertNotNull(retained).invoke()
             assertEquals(0, consumed)
             assertTrue(failures.isEmpty())
             assertNotNull(opening)
+            placed = true
+            session.lifecycle.value = PersistedSessionLifecycleState.Failed("binding lost")
+            assertNotNull(retained).invoke()
+            assertEquals(0, consumed)
+            scene.settle { opening == null && !scene.hasText("Rename") }
         } finally { scene.close() }
         assertEquals(0, session.closeCount)
     } }
@@ -212,6 +220,7 @@ val offscreenApplicationMenusTest by testSuite {
         val created = CompletableDeferred<Instant>()
         var reads = 0
         val session = object : NavigationSession(42, fullName, SidebarTestAgent()) {
+            override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
             override suspend fun readCreatedAt(): Instant { reads++; return created.await() }
             override suspend fun readUpdatedAt(): Instant? = error("optional read failure")
         }
@@ -268,9 +277,9 @@ val offscreenApplicationMenusTest by testSuite {
             assertEquals(1, reads)
             scene.key(Key.DirectionDown)
             scene.settle { scene.menuFocused("close") }
-            val beforeMove = scene.text("Rename Session").boundsInWindow.top
+            val beforeMove = scene.text("Rename").boundsInWindow.top
             sourceOffset = 40
-            scene.settle { scene.text("Rename Session").boundsInWindow.top > beforeMove + 30 }
+            scene.settle { scene.text("Rename").boundsInWindow.top > beforeMove + 30 }
             assertTrue(scene.menuFocused("close"))
             created.complete(Instant.parse("2026-09-08T01:02:03Z"))
             scene.settle { scene.nodes().any { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text.startsWith("Created at: ") } == true } }
@@ -296,7 +305,7 @@ val offscreenApplicationMenusTest by testSuite {
             scene.settle { opening != null && scene.menuFocused("rename") }
             assertEquals(3, reads)
             sourceMounted = false
-            scene.settle { opening == null && !scene.hasText("Rename Session") }
+            scene.settle { opening == null && !scene.hasText("Rename") }
             assertTrue(failures.isEmpty())
             scene.frame()
         } finally { scene.close() }

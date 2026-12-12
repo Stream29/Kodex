@@ -24,6 +24,9 @@ public interface McpDialogRenderer {
     @Composable
     public fun Details(
         server: McpServerSettingsState,
+        environments: List<EnvironmentDescriptor>,
+        operationError: String?,
+        settingEnabled: Boolean,
         onDismiss: () -> Unit,
         onEdit: () -> Unit,
         onDelete: () -> Unit,
@@ -39,6 +42,7 @@ public interface McpDialogRenderer {
     public fun Deleting(
         server: McpServerSettingsState,
         error: String?,
+        deleting: Boolean,
         onDismiss: () -> Unit,
         onConfirm: () -> Unit,
     ): Unit
@@ -79,7 +83,7 @@ public expect fun McpSettingsEffects(
 @Composable
 public expect fun McpEditorContent(
     editor: McpSettingsDialog.Editing,
-    renderer: SettingsRenderer,
+    renderer: PasswordSettingsRenderer,
     environments: List<EnvironmentDescriptor>,
     onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit,
     onDismiss: () -> Unit,
@@ -90,6 +94,9 @@ public expect fun McpEditorContent(
 @Composable
 public expect fun McpDetailsContent(
     server: McpServerSettingsState,
+    environments: List<EnvironmentDescriptor> = emptyList(),
+    operationError: String? = null,
+    settingEnabled: Boolean = false,
     onDismiss: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
@@ -107,6 +114,7 @@ public expect fun McpDetailsContent(
 public expect fun McpDeleteContent(
     server: McpServerSettingsState,
     error: String?,
+    deleting: Boolean = false,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
     frame: McpDialogFrameSlot,

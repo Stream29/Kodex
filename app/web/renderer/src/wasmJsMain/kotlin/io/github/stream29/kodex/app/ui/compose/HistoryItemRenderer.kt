@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -24,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
@@ -39,18 +41,22 @@ import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.app.history.contract.item.ContextCompactionHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
-import io.github.stream29.kodex.app.history.contract.item.ObservationHistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.ReasoningHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
@@ -67,14 +73,8 @@ internal enum class DisclosureFocusStage { Collapsed, Expanded }
 // The item keeps focus while its header is replaced by an asynchronously loaded event.
 internal class DisclosureFocusOwner(private val item: HistoryItemViewModel) {
     val requester = FocusRequester()
-    var focused by mutableStateOf(false)
     var expected by mutableStateOf<DisclosureFocusStage?>(null)
     var primaryStage: DisclosureFocusStage? = null
-
-    fun retain(stage: DisclosureFocusStage) {
-        expected = stage
-        if (!requester.requestFocus()) expected = null
-    }
 
     fun currentStage(): DisclosureFocusStage? = when (item) {
         is ToolHistoryItemViewModel -> when (item.state.value) {
@@ -92,34 +92,36 @@ internal class DisclosureFocusOwner(private val item: HistoryItemViewModel) {
 }
 
 internal val LocalDisclosureFocusOwner = staticCompositionLocalOf<DisclosureFocusOwner?> { null }
+internal val LocalPrimaryEntryFocus = staticCompositionLocalOf<FocusRequester?> { null }
 
 @Composable
 internal fun HistoryDisclosureButton(
     onClick: () -> Unit, modifier: Modifier, stage: DisclosureFocusStage?,
     content: @Composable RowScope.() -> Unit,
 ) {
+    val primaryFocus = LocalPrimaryEntryFocus.current
     val owner = LocalDisclosureFocusOwner.current.takeIf { stage != null }
     if (owner == null) {
-        CompactTextButton(onClick, modifier, content = content)
+        val requesterModifier = if (primaryFocus != null) modifier.focusRequester(primaryFocus) else modifier
+        CompactTextButton(onClick, requesterModifier, content = content)
         return
     }
-    val requester = remember { FocusRequester() }
+    val requester = primaryFocus ?: remember { FocusRequester() }
     var focused by remember { mutableStateOf(false) }
-    LaunchedEffect(owner, stage, owner.focused, owner.expected) {
-        if (owner.focused && owner.expected == stage) {
+    LaunchedEffect(owner, stage, owner.expected) {
+        if (owner.expected == stage) {
             owner.expected = null
-            requester.requestFocus()
+            try { requester.requestFocus() } catch (_: IllegalStateException) { }
         }
     }
     CompactTextButton(
         onClick = {
             val next = if (stage == DisclosureFocusStage.Collapsed) DisclosureFocusStage.Expanded
                 else DisclosureFocusStage.Collapsed
-            if (focused) owner.retain(next)
-            else if (owner.focused && owner.expected != null) owner.expected = next
+            if (focused) owner.expected = next
             onClick()
-            if (owner.focused && owner.expected != null && owner.currentStage() == stage) {
-                owner.expected = stage
+            if (owner.expected == next && owner.currentStage() == stage) {
+                owner.expected = null
             }
         },
         modifier = modifier.focusRequester(requester).onFocusChanged {
@@ -144,12 +146,52 @@ private class ComposeHistoryItemRenderer(
     base: HistoryContentRenderer, private val contextMenu: State<((HistoryItemViewModel, Int, ApplicationHistoryMenuPlacement) -> Unit)?>,
 ) : HistoryItemRenderer, HistoryContentRenderer by base {
     @Composable override fun Error(value: String) { RecordedError(value, HistoryTextStyle.Normal) }
+    @Composable override fun Error(value: String, onRetry: (() -> Unit)?) {
+        if (onRetry == null) {
+            Error(value)
+            return
+        }
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Error(value)
+            CompactTextButton(onClick = onRetry, modifier = Modifier.padding(horizontal = 8.dp)) { Text("Retry") }
+        }
+    }
     @Composable override fun ItemHeading(value: String, elapsed: Duration, style: HistoryTextStyle) {
         rememberComposeHistoryContentRenderer(elapsed).Heading(value, style)
     }
+    @Composable override fun ItemHeading(
+        value: String, elapsed: Duration, style: HistoryTextStyle, role: HistoryHeadingRole,
+    ) {
+        rememberComposeHistoryContentRenderer(elapsed).Heading(value, style, role)
+    }
     @Composable override fun ReasoningHeading(title: String, elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
         ComposeReasoningHeading(expanded, onClick) {
-            ItemHeading(title, elapsed, HistoryTextStyle.Dim)
+            ItemHeading(title, elapsed, HistoryTextStyle.Dim, HistoryHeadingRole.Reasoning)
+        }
+    }
+    @Composable override fun ReasoningHeading(
+        title: String, summary: String, elapsed: Duration, expanded: Boolean, onClick: () -> Unit,
+    ) {
+        ComposeReasoningHeading(summary, elapsed, expanded, onClick)
+    }
+    @Composable override fun CompactionHeading(title: String, elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
+        val disclosure = if (expanded) HistoryDisclosureState.Expanded else HistoryDisclosureState.Collapsed
+        val primaryFocus = LocalPrimaryEntryFocus.current
+        CompactTextButton(
+            onClick,
+            Modifier.fillMaxWidth()
+                .then(if (primaryFocus != null) Modifier.focusRequester(primaryFocus) else Modifier)
+                .semantics {
+                    contentDescription = if (expanded) "Collapse $title" else "Expand $title"
+                    stateDescription = disclosure.name
+                },
+        ) {
+            HistoryDisclosureIndicator(disclosure, MaterialTheme.colorScheme.onSurfaceVariant)
+            Box(Modifier.weight(1f).padding(start = 4.dp)) {
+                CompositionLocalProvider(LocalInsideGroupHeading provides true) {
+                    ItemHeading(title, elapsed, HistoryTextStyle.Dim)
+                }
+            }
         }
     }
     @Composable override fun TurnMarker(duration: Duration) {
@@ -169,11 +211,7 @@ private class ComposeHistoryItemRenderer(
             }
             updates?.collect {
                 val next = disclosure.currentStage()
-                if (disclosure.primaryStage != null && next != null &&
-                    next != disclosure.primaryStage && !disclosure.focused
-                ) {
-                    disclosure.retain(next)
-                } else if (disclosure.focused && disclosure.expected != null && next == DisclosureFocusStage.Collapsed) {
+                if (disclosure.primaryStage != null && next != null && next != disclosure.primaryStage) {
                     disclosure.expected = next
                 }
             }
@@ -185,11 +223,18 @@ private class ComposeHistoryItemRenderer(
         }
         DisposableEffect(origin) { onDispose { origin.bounds = null } }
         val depth = LocalHistoryNestingDepth.current
-        val observationKind = (item as? ObservationHistoryItemViewModel)?.let {
-            if (it.retryAttempt == null) ObservationRenderKind.Error else ObservationRenderKind.Retry
-        }
         val msgState = (item as? MessageHistoryItemViewModel)?.state?.collectAsState()?.value
         val readyUser = (msgState as? MessageHistoryItemState.Ready)?.takeIf { it.event is StableUserMessage }
+        val hasPrimaryDisclosure = when (item) {
+            is ToolHistoryItemViewModel -> item.state.collectAsState().value !is ToolHistoryItemState.Failed
+            is PatchHistoryItemViewModel -> item.state.collectAsState().value !is PatchHistoryItemState.Failed
+            is ReasoningHistoryItemViewModel -> item.summary.isNotBlank()
+            is ContextCompactionHistoryItemViewModel -> !item.summary.isNullOrBlank()
+            is MessageCommitHistoryItemViewModel -> item.state.collectAsState().value != MessageCommitHistoryItemState.Leaf
+            is MessageHistoryItemViewModel ->
+                (msgState as? MessageHistoryItemState.Ready)?.event is StableTerminalExitedEvent
+            else -> false
+        }
         val colors = MaterialTheme.colorScheme
         Box(
             Modifier.fillMaxWidth().semantics { contentDescription = "History entry $storageIndex" }
@@ -212,39 +257,15 @@ private class ComposeHistoryItemRenderer(
                         true
                     } else false
                 }
-                .onKeyEvent { event ->
-                    if (disclosure.focused && disclosure.expected != null &&
-                        (event.key == Key.Spacebar || event.key == Key.Enter)
-                    ) {
-                        if (event.type == KeyEventType.KeyUp) {
-                            when (item) {
-                                is ToolHistoryItemViewModel -> if (item.state.value is ToolHistoryItemState.Expanded) {
-                                    disclosure.expected = DisclosureFocusStage.Collapsed
-                                    item.collapse()
-                                }
-                                is PatchHistoryItemViewModel -> if (item.state.value is PatchHistoryItemState.Expanded) {
-                                    disclosure.expected = DisclosureFocusStage.Collapsed
-                                    item.collapse()
-                                }
-                                else -> Unit
-                            }
-                        }
-                        true
-                    } else false
-                }
-                .focusRequester(disclosure.requester)
-                .onFocusChanged {
-                    val wasFocused = disclosure.focused
-                    disclosure.focused = it.isFocused
-                    if (wasFocused && !it.isFocused) disclosure.expected = null
-                }
-                .focusable(),
+                .then(
+                    if (hasPrimaryDisclosure) Modifier
+                    else Modifier.focusRequester(disclosure.requester).focusable(),
+                ),
         ) {
             CompositionLocalProvider(
                 LocalDisclosureFocusOwner provides disclosure,
+                LocalPrimaryEntryFocus provides disclosure.requester.takeIf { hasPrimaryDisclosure },
                 LocalHistoryPatchTitle provides (item is PatchHistoryItemViewModel),
-                LocalHistoryFrameState provides null,
-                LocalObservationKind provides observationKind,
             ) {
                 val row: @Composable () -> Unit = {
                     if (readyUser != null) {
@@ -257,8 +278,12 @@ private class ComposeHistoryItemRenderer(
                             )
                             readyUser.turnDuration?.let { TurnMarker(it) }
                         }
+                    } else if (item is MessageCommitHistoryItemViewModel) {
+                        // Keep the retry error below the button, inside the same menu anchor.
+                        Column(Modifier.fillMaxWidth()) { content() }
                     } else {
                         content()
+                        if (item is PatchHistoryItemViewModel) WorkspaceReviewLaunch(item)
                     }
                 }
                 if (depth == 0) {
@@ -296,32 +321,51 @@ private class ComposeHistoryItemRenderer(
     @Composable override fun MessageCommitHeading(
         item: MessageCommitHistoryItemViewModel, disclosure: HistoryDisclosureState?, onToggle: () -> Unit,
     ) {
-        Column(Modifier.fillMaxWidth()) {
+        if (disclosure == null) {
             Text(item.message, HistoryTextStyle.Bold)
-            if (disclosure != null) {
-                val color = MaterialTheme.colorScheme.onSurfaceVariant
-                val actions = if (item.workItemCount == 1) "action" else "actions"
-                val loading = disclosure == HistoryDisclosureState.Loading
-                val metadata = "(${item.workItemCount} $actions)${item.elapsed.formatWebElapsedSuffix()}"
-                CompactTextButton(
-                    onToggle,
-                    Modifier.fillMaxWidth().semantics {
-                        contentDescription = "Commit actions"
-                        stateDescription = disclosure.name
-                    },
+            return
+        }
+        val colors = MaterialTheme.colorScheme
+        val messageStyle = MaterialTheme.typography.bodyLarge
+        val firstLineHeight = with(LocalDensity.current) { messageStyle.lineHeight.toDp() }
+        val expanded = disclosure == HistoryDisclosureState.Expanded
+        val count = item.workItemCount
+        val actions = if (count == 1) "action" else "actions"
+        val primaryFocus = LocalPrimaryEntryFocus.current
+        CompactTextButton(
+            onToggle,
+            Modifier.fillMaxWidth()
+                .then(if (primaryFocus != null) Modifier.focusRequester(primaryFocus) else Modifier)
+                .semantics {
+                    contentDescription = "History commit: ${item.message}"
+                    stateDescription = disclosure.name
+                },
+            colors = ButtonDefaults.textButtonColors(contentColor = colors.onSurfaceVariant),
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                Box(
+                    Modifier.height(firstLineHeight).testTag("history-message-commit-disclosure"),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        HistoryDisclosureIndicator(if (loading) HistoryDisclosureState.Expanded else disclosure, color)
-                        Text(
-                            if (loading) "$metadata Loading…" else metadata,
-                            color = color,
-                            style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                        )
-                    }
+                    HistoryDisclosureIndicator(disclosure, colors.onSurfaceVariant)
+                }
+                HistoryCollapsedPreviewText(
+                    text = item.message,
+                    expanded = expanded,
+                    modifier = Modifier.weight(1f).padding(start = 4.dp, end = 8.dp),
+                    color = colors.onSurface,
+                    fontWeight = FontWeight.Bold,
+                    style = messageStyle,
+                )
+                Box(Modifier.height(firstLineHeight), contentAlignment = Alignment.CenterEnd) {
+                    Text(
+                        text = "$count $actions${item.elapsed.formatWebElapsedSuffix()}",
+                        modifier = Modifier.avoidSkikoTightTextOverflow(),
+                        color = colors.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                 }
             }
         }
@@ -385,7 +429,7 @@ internal fun historyWaitingColor(): Color =
 @Composable
 internal fun historyToolColor(status: String, neutral: Color): Color = when (status) {
     "failed", "error" -> MaterialTheme.colorScheme.error
-    "pending" -> historyWaitingColor()
+    "pending", "incomplete" -> historyWaitingColor()
     "cancelled" -> MaterialTheme.colorScheme.onSurfaceVariant
     "running", "streaming", "starting", "in_progress", "inprogress" -> MaterialTheme.colorScheme.tertiary
     else -> neutral

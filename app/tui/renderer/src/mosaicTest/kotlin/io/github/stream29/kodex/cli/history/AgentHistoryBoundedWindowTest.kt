@@ -304,16 +304,14 @@ internal fun HistoryItemWindow.isMeasuredHistoryWindow(
     expectedTargetHeight: Int? = null,
     requireReadyRows: Boolean = false,
 ): Boolean {
-    val prefix = if (hasNewer) 1 else 0
-    val suffix = if (hasOlder) 1 else 0
     val visibleRows = layout.visibleItemsInfo.mapNotNull { row ->
-        val position = row.index - prefix
+        val position = row.index
         if (position !in 0 until size || row.key != keyAt(position)) return@mapNotNull null
         (peek(position) as? MessageHistoryItemViewModel)?.let { row to it }
     }
     return model.historyItems.value === this &&
         model.loadState.value == AgentHistoryLoadState.Ready &&
-        layout.totalItemsCount == prefix + size + suffix &&
+        layout.totalItemsCount == size &&
         visibleRows.isNotEmpty() &&
         (!requireScrollable || (canScrollBackward && visibleRows.all { (_, item) ->
             item.state.value is MessageHistoryItemState.Ready
@@ -326,7 +324,7 @@ internal fun HistoryItemWindow.isMeasuredHistoryWindow(
                 row.size == 2
         }) &&
         layout.visibleItemsInfo.all { row ->
-            val position = row.index - prefix
+            val position = row.index
             position !in 0 until size || keyAt(position) == row.key
         } &&
         // Optional barrier for controlled one-line-message gates: Ready can precede the frame

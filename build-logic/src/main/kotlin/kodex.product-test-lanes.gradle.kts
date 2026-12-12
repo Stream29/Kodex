@@ -83,6 +83,7 @@ if (missingStorageEnv.isEmpty()) {
     storage.addTestPath(":acp-backend:storageIntegrationTest")
     storage.addTestPath(":utils-redis:storageIntegrationTest")
     storage.addTestPath(":app-cloud-backend:storageIntegrationTest")
+    // Keep real-storage HTTPS coverage in the lane. CI prepares its Wasm assets in a separate invocation.
     storage.addTestPath(":app-cloud-backend:staticWebStorageTest")
 }
 

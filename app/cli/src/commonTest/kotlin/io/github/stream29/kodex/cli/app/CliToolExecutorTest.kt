@@ -27,6 +27,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.test.fail
 import kotlin.time.Duration.Companion.seconds
@@ -41,7 +42,7 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
             listOf("tool", "list"),
             listOf("schedule", "list", "--agent", "42"),
             listOf("dynamic-server", "<tool>", "--json", """{"data":"--token"}""", "--", "--token"),
-            listOf("-h"), listOf("--help"), listOf("config", "--help"), listOf("daemon", "other"),
+            listOf("-h"), listOf("--help"), listOf("config", "other"), listOf("daemon", "other"),
         )
         var requests = 0
         withMockClient(MockEngine { request ->
@@ -131,7 +132,13 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
             val lines = mutableListOf<Pair<String, Boolean>>()
             withMockClient(MockEngine {
                 calls++
-                respond(sse(CliStreamFrame.Stdout("partial")) + tail, headers = sseHeaders)
+                respond(
+                    sse(CliStreamFrame.Stdout("partial")) + tail,
+                    headers = headersOf(
+                        HttpHeaders.ContentType to listOf(CliWireProtocol.SseContentType),
+                        "X-Request-Id" to listOf("stream-req"),
+                    ),
+                )
             }) { client ->
                 val exit = runCliSafely(reportFailure = { assertIsUnknown(it) }, output = { lines += it to true }) {
                     mockForward(client, listOf("ask", "create", "--wait"), output = { text, error -> lines += text to error })
@@ -142,12 +149,33 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals("partial" to false, lines.first())
             assertTrue(lines.last().second)
             assertContains(lines.last().first, "outcome is unknown")
+            assertContains(lines.last().first, "HTTP 200")
+            assertContains(lines.last().first, "stream-req")
             if (tail.isEmpty()) assertContains(lines.last().first, "CLI stream ended without an exit frame")
         }
     }
 
+    test("a connection failure before HTTP headers keeps its nested cause without claiming a stream interrupted") {
+        val root = IllegalArgumentException("DNS resolver returned NXDOMAIN for example.test")
+        val connectionFailure = IllegalStateException("Could not resolve host: Bearer ${mockBackend.token}", root)
+        var calls = 0
+        withMockClient(MockEngine { calls++; throw connectionFailure }) { client ->
+            var reported: Throwable? = null
+            val errors = mutableListOf<String>()
+            val exit = runCliSafely({ reported = it }, errors::add) { mockForward(client, listOf("tool", "list")) }
+            assertEquals(1, exit)
+            assertSame(connectionFailure, reported?.cause)
+            val message = errors.single()
+            for (expected in listOf("POST /api/cli", mockBackend.backendUrl, "before receiving HTTP response headers", "Could not resolve host", "NXDOMAIN")) {
+                assertContains(message, expected)
+            }
+            assertFalse("outcome is unknown" in message || mockBackend.token in message)
+        }
+        assertEquals(1, calls)
+    }
+
     test("no exit header reports HTTP status, correlation and non-credential response text on stderr") {
-        for (status in listOf(401, 403, 404, 500, 502)) {
+        for (status in listOf(400, 401, 403, 404, 429, 500, 502)) {
             val detail = "backend detail for HTTP $status"
             val reply = """{"error":"$detail (${mockBackend.token})","requestId":"req-body","refresh_token":"new-secret"}"""
             val messages = mutableListOf<Pair<String, Boolean>>()
@@ -169,8 +197,85 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
                 assertContains(message, expected)
             }
             assertFalse(mockBackend.token in message || "new-secret" in message)
-            assertEquals(status >= 500, reported is CliOutcomeUnknown)
+            assertFalse("outcome is unknown" in message || reported is CliOutcomeUnknown)
         }
+    }
+
+    test("HTTP error replies carrying a command failure exit keep that exit and print status and body on stderr") {
+        for (status in listOf(HttpStatusCode.BadRequest, HttpStatusCode.InternalServerError)) {
+            withMockClient(MockEngine {
+                respond(
+                    "operation rejected for ${mockBackend.token}\n",
+                    status,
+                    headersOf(CliWireProtocol.ExitCodeHeader to listOf("23"), "X-Request-Id" to listOf("cli-rejection")),
+                )
+            }) { client ->
+                val messages = mutableListOf<Pair<String, Boolean>>()
+                assertEquals(23, mockForward(client, listOf("tool", "list"), output = { text, error -> messages += text to error }))
+                val (diagnostic, stderr) = messages.single()
+                assertTrue(stderr)
+                for (part in listOf("HTTP ${status.value}", "cli-rejection", "operation rejected")) {
+                    assertContains(diagnostic, part)
+                }
+                assertFalse(mockBackend.token in diagnostic || "outcome is unknown" in diagnostic)
+            }
+        }
+    }
+
+    test("a diagnostic body read failure keeps HTTP status, cause and the authoritative nonzero exit") {
+        val oversized = "non-displayable partial body".padEnd(64 * 1024 + 1, 'x')
+        withMockClient(MockEngine {
+            respond(oversized, HttpStatusCode.InternalServerError, headersOf(CliWireProtocol.ExitCodeHeader, "23"))
+        }) { client ->
+            val messages = mutableListOf<String>()
+            assertEquals(23, mockForward(client, listOf("tool", "list"), output = { text, error ->
+                assertTrue(error)
+                messages += text
+            }))
+            val diagnostic = messages.single()
+            assertContains(diagnostic, "HTTP 500")
+            assertContains(diagnostic, "Caused by: IllegalStateException: Response body exceeds the 65536-byte diagnostic limit")
+            assertFalse("non-displayable partial body" in diagnostic || "outcome is unknown" in diagnostic)
+        }
+    }
+
+    test("a local output write failure in an open stream keeps its cause without blaming transport") {
+        val outputFailure = IllegalStateException("Disk is full writing the generated file")
+        withMockClient(MockEngine {
+            respond(sse(CliStreamFrame.FileOutput("generated.png", "image/png", "AA=="), CliStreamFrame.Exit(0)), headers = sseHeaders)
+        }) { client ->
+            val failure = assertFailsWith<IllegalStateException> {
+                postCli(
+                    client, mockBackend, CliRequest(listOf("image"), tty = true), CliContextHeaders { null },
+                    output = { _, _ -> fail("Output file path printed before write succeeded") },
+                    writeFile = { throw outputFailure },
+                )
+            }
+            assertSame(outputFailure, failure.cause)
+            assertContains(failure.cliDiagnostic(), "Disk is full writing the generated file")
+            assertContains(failure.cliDiagnostic(), "HTTP 200")
+            assertFalse(failure is CliOutcomeUnknown)
+        }
+    }
+
+    test("a resume HTTP failure is diagnosed without replaying the original command") {
+        val original = listOf("ask", "create", "--wait")
+        val resume = listOf("ask", "wait", "--ask", "ask-7")
+        val requests = mutableListOf<List<String>>()
+        withMockClient(MockEngine { request ->
+            requests += request.decodeCli().args
+            if (requests.size == 1) {
+                respond(sse(CliStreamFrame.Reconnect(resume, null)), headers = sseHeaders)
+            } else {
+                respond("upstream unavailable while resuming", HttpStatusCode.BadGateway)
+            }
+        }) { client ->
+            val failure = assertFailsWith<IllegalStateException> { mockForward(client, original) }
+            assertFalse(failure is CliOutcomeUnknown)
+            assertContains(failure.cliDiagnostic(), "HTTP 502")
+            assertContains(failure.cliDiagnostic(), "upstream unavailable while resuming")
+        }
+        assertEquals(listOf(original, resume), requests)
     }
 
     test("an oversized response reports its status and body limit without echoing partial data") {
@@ -182,7 +287,8 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
             val diagnostic = messages.single()
             assertContains(diagnostic, "HTTP 502")
             assertContains(diagnostic, "65536-byte diagnostic limit")
-            assertFalse("private-partial-body-marker" in diagnostic)
+            assertContains(diagnostic, "Caused by:")
+            assertFalse("private-partial-body-marker" in diagnostic || "outcome is unknown" in diagnostic)
         }
     }
 
@@ -290,22 +396,30 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("redirects and missing short-command exit headers do not indicate business success") {
+    test("redirects, missing exit headers and HTTP errors with exit zero never indicate business success") {
         var calls = 0
         withMockClient(MockEngine {
             when (calls++) {
                 0 -> respond("Unexpected gateway redirect.", HttpStatusCode.TemporaryRedirect,
                     headersOf(HttpHeaders.Location, "/wrong-base/api/cli"))
                 1 -> respond("success-looking text", headers = headersOf(HttpHeaders.ContentType, "text/plain"))
+                2 -> respond("contradictory exit", HttpStatusCode.InternalServerError, headersOf(CliWireProtocol.ExitCodeHeader, "0"))
                 else -> fail("Unexpected additional request")
             }
         }) { client ->
             val failure = assertFailsWith<IllegalStateException> { mockForward(client, listOf("tool", "list")) }
             assertContains(failure.message.orEmpty(), "redirected")
             assertContains(failure.message.orEmpty(), "Unexpected gateway redirect.")
-            assertFailsWith<CliOutcomeUnknown> { mockForward(client, listOf("tool", "list")) }
+            val missingExit = assertFailsWith<IllegalStateException> { mockForward(client, listOf("tool", "list")) }
+            assertFalse(missingExit is CliOutcomeUnknown)
+            assertContains(missingExit.cliDiagnostic(), "Missing ${CliWireProtocol.ExitCodeHeader}")
+            assertContains(missingExit.cliDiagnostic(), "success-looking text")
+            val wrongExit = assertFailsWith<IllegalStateException> { mockForward(client, listOf("tool", "list")) }
+            assertFalse(wrongExit is CliOutcomeUnknown)
+            assertContains(wrongExit.cliDiagnostic(), "HTTP 500")
+            assertContains(wrongExit.cliDiagnostic(), "contradictory exit")
         }
-        assertEquals(2, calls)
+        assertEquals(3, calls)
     }
 }
 

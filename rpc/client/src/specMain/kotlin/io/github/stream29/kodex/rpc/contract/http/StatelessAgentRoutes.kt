@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.rpc.contract.http
 
+import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -136,7 +138,11 @@ public object StatelessAgentRoutes {
         agent("A65", "stop", "/controls/stop", BusinessScope.CurrentTurn)
             .post(agentUrl, AgentControlStopRequest.serializer(), StopResult.serializer(), BusinessBudget.W)
 
-    public val routes: List<BusinessHttpRoute<*, *, *>> = listOf(head, stateAt, completeAgent, stop) + subscriptions
+    public val reopenAgent: BusinessHttpRoute<BusinessParameters.Agent, Unit, AgentReopenReceipt> =
+        agent("A66", "reopenAgent", "/reopen", BusinessScope.PersistentAgent)
+            .post(agentUrl, AgentReopenReceipt.serializer(), BusinessBudget.W)
+
+    public val routes: List<BusinessHttpRoute<*, *, *>> = listOf(head, stateAt, completeAgent, stop, reopenAgent) + subscriptions
 }
 
 private val statePositionUrl = BusinessUrl(

@@ -7,7 +7,7 @@ public val UpdatePlanParametersSchema: ObjectPropertyDefinition =
     PropertyBuilder().obj {
         additionalProperties = false
         property("explanation") {
-            string { description = "Optional explanation for this plan update." }
+            string { description = "Optional explanation for this plan update, in the conversation's language." }
         }
         property("plan") {
             required = true
@@ -17,7 +17,7 @@ public val UpdatePlanParametersSchema: ObjectPropertyDefinition =
                     additionalProperties = false
                     property("step") {
                         required = true
-                        string { description = "Task step text." }
+                        string { description = "Task step text, in the conversation's language." }
                     }
                     property("status") {
                         required = true

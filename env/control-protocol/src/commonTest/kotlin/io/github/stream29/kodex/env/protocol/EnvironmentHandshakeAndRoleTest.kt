@@ -70,6 +70,15 @@ class EnvironmentHandshakeAndRoleTest {
             ),
         )
         assertEquals(
+            HandshakeErrorCode.UNSUPPORTED_PROTOCOL,
+            validateAgentHandshake(
+                hello = sampleHello(protocolVersion = EnvironmentControlProtocolVersion - 1),
+                token = sampleAgentToken(),
+                backendInstanceId = backendId,
+                isEnvironmentRevoked = false,
+            ),
+        )
+        assertEquals(
             HandshakeErrorCode.UNAUTHORIZED,
             validateAgentHandshake(
                 hello = sampleHello(),

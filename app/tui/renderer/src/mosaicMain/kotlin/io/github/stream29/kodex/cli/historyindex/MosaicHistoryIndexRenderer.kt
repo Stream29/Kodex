@@ -4,6 +4,7 @@ import androidx.compose.runtime.*
 import com.jakewharton.mosaic.layout.*
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.BoxScope
+import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
@@ -11,6 +12,7 @@ import io.github.stream29.kodex.app.agent.contract.HistoryIndexWindow
 import io.github.stream29.kodex.cli.app.SessionSidebarSide
 import io.github.stream29.kodex.cli.app.SidebarHoverPopupSurface
 import io.github.stream29.kodex.cli.components.*
+import io.github.stream29.kodex.cli.history.WrappedHistoryText
 import io.github.stream29.kodex.openai.StepStatus
 
 internal open class MosaicHistoryIndexOrigin(
@@ -44,6 +46,44 @@ internal class MosaicHistoryIndexRenderer(
     ) {
         val list = checkNotNull(listState)
         val followsLatest = remember(viewModel) { mutableStateOf(true) }
+        val prependTracker = remember(viewModel) { MosaicIndexPrependTracker() }
+        SideEffect {
+            val prev = prependTracker.indexes
+            if (!followsLatest.value &&
+                prependTracker.generation == window.generation &&
+                prependTracker.revision == window.revision &&
+                prev.isNotEmpty() &&
+                window.indexes.size > prev.size &&
+                window.indexes.firstOrNull() != prev.firstOrNull()
+            ) {
+                val prepended = window.indexes.indexOf(prev.first())
+                if (prepended > 0) {
+                    val visible = list.layoutInfo.visibleItemsInfo
+                    val anchorItem = visible.firstOrNull { it.key is HistoryIndexRowKey }
+                    if (anchorItem != null) {
+                        val anchorIndex = (anchorItem.key as HistoryIndexRowKey).index
+                        val newPos = window.indexes.indexOf(anchorIndex)
+                        if (newPos >= 0) {
+                            val targetIdx = if (anchorItem.index == list.firstVisibleItemIndex) {
+                                list.firstVisibleItemIndex + prepended
+                            } else {
+                                val prefix = visible.count { it.index < anchorItem.index && it.key !is HistoryIndexRowKey }
+                                prefix + newPos
+                            }
+                            val targetOffset = if (anchorItem.index == list.firstVisibleItemIndex) {
+                                list.firstVisibleItemScrollOffset
+                            } else 0
+                            list.scrollToItem(targetIdx, targetOffset)
+                        }
+                    } else {
+                        list.scrollToItem(list.firstVisibleItemIndex + prepended, list.firstVisibleItemScrollOffset)
+                    }
+                }
+            }
+            prependTracker.generation = window.generation
+            prependTracker.revision = window.revision
+            prependTracker.indexes = window.indexes
+        }
         val interaction = remember(viewModel, list) {
             MutableScrollInteractionSource { input ->
                 if (input.orientation == ScrollOrientation.Vertical &&
@@ -74,6 +114,13 @@ internal class MosaicHistoryIndexRenderer(
         }
     }
 
+    @Composable override fun Failure(message: String, onRetry: () -> Unit) {
+        Column(Modifier.fillMaxWidth().background(TuiTheme.colorScheme.surfaceContainer)) {
+            WrappedHistoryText(message.terminalDiagnosticText(), color = TuiTheme.colorScheme.error)
+            TuiButton("Retry", onClick = onRetry)
+        }
+    }
+
     @Composable override fun rememberInteraction(target: HistoryIndexTarget, side: HistoryIndexSide): HistoryIndexRowInteraction {
         val anchor = rememberTuiPopupAnchor()
         val request = remember(target, side, anchor) {
@@ -94,13 +141,13 @@ internal class MosaicHistoryIndexRenderer(
         // The pressable and full row share a top-left; context menus use only that point.
         Row(Modifier.fillMaxWidth().tuiPopupAnchor(request.anchor).background(TuiTheme.colorScheme.surfaceContainer)) {
             TuiPressable(
-                onClick = {},
+                onClick = { request.sharedTarget.checkOut() },
                 onSecondaryClick = { position -> origin.openingPosition = position; onOpenMenu() },
                 modifier = Modifier.weight(1f)
                     .onPointerHover(
                         onPointerEnter = { onHoverChanged(true) }, onPointerExit = { onHoverChanged(false) },
                     ),
-            ) { _, hovered, pressed -> MosaicHistoryIndexRowText(presentation, hovered, pressed) }
+            ) { focused, hovered, pressed -> MosaicHistoryIndexRowText(presentation, hovered, pressed, focused = focused) }
             if (onEnterChild != null) TuiButton("Enter", onClick = onEnterChild)
         }
     }
@@ -156,9 +203,19 @@ internal class MosaicHistoryIndexRenderer(
     }
 }
 
+private class MosaicIndexPrependTracker {
+    var generation: Long = Long.MIN_VALUE
+    var revision: Long = Long.MIN_VALUE
+    var indexes: List<Int> = emptyList()
+}
+
 private class MosaicHistoryIndexListScope(private val original: LazyListScope) : HistoryIndexListScope {
     override fun ParentRow(anchor: HistoryIndexParentAnchor, content: @Composable () -> Unit) {
         original.item(key = anchor, content = content)
+    }
+
+    override fun FailureRow(content: @Composable () -> Unit) {
+        original.item(key = "history-index-failure", content = content)
     }
 
     override fun Rows(window: HistoryIndexWindow, content: @Composable (Int) -> Unit) {

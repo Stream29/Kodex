@@ -30,6 +30,9 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.app.history.contract.*
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryItemRenderer
 import kotlin.time.Duration.Companion.seconds
@@ -39,7 +42,7 @@ import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.readmedia.*
-import io.github.stream29.kodex.tool.unifiedexec.*
+import io.github.stream29.kodex.tool.spawnterminal.*
 import io.github.stream29.kodex.utils.applypatch.*
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.serialization.json.*
@@ -63,10 +66,12 @@ val offscreenHistoryEventsTest by testSuite {
                 scene.clickDescription("History tool: external")
                 scene.settle { scene.hasText("Arguments") && scene.hasText("Result") }
                 scene.click("Arguments")
-                scene.settle { scene.hasText("Arguments: $arguments") }
+                scene.settle { scene.hasText(arguments.toString()) }
                 scene.click("Result")
-                scene.settle { scene.hasText("Result: $result") }
-                for (text in listOf("Arguments: $arguments", "Result: $result")) {
+                scene.settle { scene.hasText(result.toString()) }
+                assertFalse(scene.hasText("Arguments: $arguments"))
+                assertFalse(scene.hasText("Result: $result"))
+                for (text in listOf(arguments.toString(), result.toString())) {
                     val layouts = mutableListOf<TextLayoutResult>()
                     assertTrue(assertNotNull(scene.text(text).config.getOrNull(
                         SemanticsActions.GetTextLayoutResult,
@@ -75,7 +80,7 @@ val offscreenHistoryEventsTest by testSuite {
                     assertEquals(FontFamily.Monospace, layout.layoutInput.style.fontFamily)
                     assertEquals(text, layout.layoutInput.text.text)
                     assertFalse(layout.hasVisualOverflow)
-                    if (text.startsWith("Arguments:")) assertTrue(layout.lineCount > 1)
+                    if (text == arguments.toString()) assertTrue(layout.lineCount > 1)
                 }
             } finally { scene.close() }
         } }
@@ -238,7 +243,7 @@ val offscreenHistoryEventsTest by testSuite {
             } finally { scene.close() }
         } }
     }
-    for (dark in listOf(false, true)) for (pending in listOf(false, true)) for (kind in 0..3) {
+    for (dark in listOf(false, true)) for (pending in listOf(false, true)) for (kind in 0..4) {
         test("internal invalid recorded error uses theme color dark=$dark pending=$pending kind=$kind") { offscreenTest {
             val message = "  Bad input [preserve]\n  second line  "
             val json = Json.parseToJsonElement("""{"query":[1,2],"private":"recorded"}""").toString()
@@ -246,16 +251,18 @@ val offscreenHistoryEventsTest by testSuite {
                 0 -> InvalidToolInvocation.Function("exec_command", arguments = "{BROKEN")
                 1 -> InvalidToolInvocation.Custom("apply_patch", input = "  RAW\n  INPUT")
                 3 -> InvalidToolInvocation.Function("await_event", arguments = "{BROKEN")
+                4 -> InvalidToolInvocation.Function("spawn_terminal", arguments = "{BROKEN")
                 else -> InvalidToolInvocation.Function("tool_search", arguments = json)
             }
             val pendingInput = when (kind) {
                 0 -> PendingInvalidToolInvocation.Function("exec_command", arguments = "{BROKEN")
                 1 -> PendingInvalidToolInvocation.Custom("apply_patch", input = "  RAW\n  INPUT")
                 3 -> PendingInvalidToolInvocation.Function("await_event", arguments = "{BROKEN")
+                4 -> PendingInvalidToolInvocation.Function("spawn_terminal", arguments = "{BROKEN")
                 else -> PendingInvalidToolInvocation.Function("tool_search", arguments = json)
             }
             val expectedInput = when (kind) {
-                0, 3 -> "arguments: {BROKEN"
+                0, 3, 4 -> "arguments: {BROKEN"
                 1 -> "input:   RAW\n  INPUT"
                 else -> "arguments: $json"
             }
@@ -273,7 +280,7 @@ val offscreenHistoryEventsTest by testSuite {
             }
             try {
                 val title = when (kind) {
-                    0 -> "Run a command"
+                    0, 4 -> "Run a command"
                     3 -> "Wait for events"
                     else -> "Model emitted an invalid tool call"
                 }
@@ -374,24 +381,21 @@ val offscreenHistoryEventsTest by testSuite {
     val pending = listOf(
         Triple(PendingAcpToolCall("function", title = "Running external", kind = "external", rawInput = JsonPrimitive("input")),
             "Running external", "Input"),
-        Triple(PendingCommandExecution("exec", action = PendingCommandExecutionAction.ExecCommand(
-            ExecCommandArguments("pwd", name = "Check cwd", yieldTimeMillis = 10_000))),
-            "Check cwd", "Tool: exec_command"),
-        Triple(PendingCommandExecution("poll", action = PendingCommandExecutionAction.WriteStdin(WriteStdinArguments(77, yieldTimeMillis = 250))),
-            "Waiting for terminal session 77", "Tool: write_stdin"),
+        Triple(PendingSpawnTerminal("spawn", arguments = SpawnTerminalArguments("pwd", name = "Check cwd", timeout = 10)),
+            "Check cwd", "spawn_terminal; timeout=10 seconds"),
         Triple(PendingReadMedia("media", arguments = ReadMediaToolArguments("/image.png")),
-            "Reading media: /image.png", "Tool: read_media"),
+            "Reading media: /image.png", "read_media"),
         Triple(PendingAwait(
             "await",
             arguments = AwaitEventArguments(message = "等待作业完成 🧪", timeoutSeconds = 3),
             timeoutAt = Instant.fromEpochMilliseconds(3000),
         ),
-            "等待作业完成 🧪", "Tool: await_event"),
+            "等待作业完成 🧪", "await_event"),
         Triple(PendingInvalidToolCall("invalid", invocation = PendingInvalidToolInvocation.Function(
-            name = "exec_command", arguments = "{BROKEN"), message = "Invalid"),
+            name = "spawn_terminal", arguments = "{BROKEN"), message = "Invalid"),
             "Run a command", "error: Invalid"),
         Triple(PendingServerToolSearch(ResponseItem.ServerToolSearchCall(arguments = emptyHistoryArguments)),
-            "Searching cloud tools", "Tool: server_tool_search"),
+            "Searching cloud tools", "server_tool_search"),
     )
     for ((index, case) in pending.withIndex()) {
         test("shared pending dispatch uses real graphical disclosure branch=$index") { offscreenTest {
@@ -401,13 +405,10 @@ val offscreenHistoryEventsTest by testSuite {
                 assertFalse(scene.hasText(case.third))
                 scene.clickDescription("History tool: ${case.second}")
                 scene.settle { scene.hasText(case.third) }
-                if ((case.first as? PendingCommandExecution)?.action is PendingCommandExecutionAction.WriteStdin) {
-                    assertFalse(scene.hasText("Process"))
-                }
                 if (case.first is PendingAwait) {
-                    scene.click("Arguments")
-                    scene.settle { scene.hasText("Timeout: 3 seconds") }
-                    assertFalse(scene.containsHistoryText("Event:"))
+                    assertTrue(scene.hasText("timeout: 3 seconds"))
+                    assertFalse(scene.containsHistoryText("events:"))
+                    assertFalse(scene.hasText("Tool: await_event"))
                 }
                 scene.frame()
             } finally { scene.close() }
@@ -433,26 +434,26 @@ val offscreenHistoryEventsTest by testSuite {
             }
             assertEquals("running; Collapsed", toggle.config.getOrNull(SemanticsProperties.StateDescription))
             scene.clickDescription(description)
-            scene.settle { scene.hasText("Tool: spawn_terminal") && scene.hasText("Process") && scene.hasText("Deadline") }
-            assertFalse(scene.hasText("Terminal: ${terminal.value}"))
-            scene.click("Process")
-            scene.click("Deadline")
-            scene.click("Arguments")
             scene.settle {
-                scene.hasText("Terminal: ${terminal.value}") && scene.hasText("Deadline: $deadline") &&
-                    scene.hasText("Command: printf done") && scene.hasText("Timeout: 7 seconds")
+                scene.hasText("spawn_terminal; timeout=7 seconds") &&
+                    scene.hasText("printf done") &&
+                    scene.hasText("terminal_id: ${terminal.value}") &&
+                    scene.containsHistoryText("deadline:")
             }
+            assertFalse(scene.hasText("Tool: spawn_terminal"))
+            assertFalse(scene.hasText("Process"))
+            assertFalse(scene.hasText("Deadline"))
+            assertFalse(scene.containsHistoryText("notify_on_exit"))
         } finally { scene.close() }
     } }
 
     test("recorded spawn_terminal shows the command and terminal result without live controls") { offscreenTest {
         val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
-        val event = StableCommandExecution(
-            "spawn", action = StableCommandExecutionAction.SpawnTerminal(
-                SpawnTerminalArguments("printf done", "Run fixture", timeout = 7, notifyOnExit = false),
-            ),
-            result = StableCommandExecutionResult.Output(
-                UnifiedExecOutput("fixture", 1.0, 0, 1, "Recorded output", terminal, TerminalExecutionStatus.Exited),
+        val event = StableSpawnTerminal(
+            "spawn",
+            arguments = SpawnTerminalArguments("printf done", "Run fixture", timeout = 7, notifyOnExit = false),
+            result = StableSpawnTerminalResult.Output(
+                SpawnTerminalOutput("fixture", 1.0, 0, 1, "Recorded output", terminal, TerminalExecutionStatus.Exited),
             ),
         )
         val scene = OffscreenScene.create {
@@ -463,10 +464,13 @@ val offscreenHistoryEventsTest by testSuite {
             scene.settle { scene.hasDescription(description) }
             scene.clickDescription(description)
             scene.settle {
-                scene.hasText("Tool: spawn_terminal") && scene.hasText("printf done") && scene.hasText("Recorded output")
+                scene.hasText("spawn_terminal; timeout=7 seconds; notify_on_exit=false") &&
+                    scene.hasText("printf done") &&
+                    scene.hasText("Recorded output")
             }
-            assertTrue(scene.hasText("spawn_terminal; timeout=7 seconds; notify_on_exit=false"))
-            assertTrue(scene.containsHistoryText("terminal_id=${terminal.value}; status=exited; exit_code=0"))
+            assertFalse(scene.hasText("Tool: spawn_terminal"))
+            assertTrue(scene.containsHistoryText("terminal_id=${terminal.value}; exit_code=0"))
+            assertFalse(scene.containsHistoryText("status=exited"))
             assertFalse(scene.hasText("Process"))
             assertFalse(scene.hasText("Deadline"))
         } finally { scene.close() }
@@ -480,9 +484,10 @@ val offscreenHistoryEventsTest by testSuite {
             scene.settle { scene.hasDescription("History tool: external") }
             scene.clickDescription("History tool: external")
             scene.settle { scene.hasText("Result") }
-            assertFalse(scene.hasText("Result: [structured data with inline media]"))
+            assertFalse(scene.hasText("[structured data with inline media]"))
             scene.click("Result")
-            scene.settle { scene.hasText("Result: [structured data with inline media]") }
+            scene.settle { scene.hasText("[structured data with inline media]") }
+            assertFalse(scene.hasText("Result: [structured data with inline media]"))
             assertFalse(scene.containsHistoryText("SECRET"))
             scene.frame()
         } finally { scene.close() }
@@ -657,14 +662,14 @@ val offscreenHistoryEventsTest by testSuite {
             val showMore = scene.nodes().single { it.config.contains(SemanticsActions.OnClick) &&
                 it.config.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.ContentDescription)
                     ?.any { it.startsWith("Show next ") && it.endsWith(" remaining") } == true }
-            checkPageLabel("Show next 200 lines 232 remaining")
+            checkPageLabel("Show next 200 lines (232 remaining)")
             assertTrue(assertNotNull(showMore.config[SemanticsActions.OnClick].action).invoke())
             scene.settle { scene.hasText("+ line 398") }
             assertFalse(scene.hasText("+ line 399"))
             val lastPage = scene.nodes().single { it.config.contains(SemanticsActions.OnClick) &&
                 it.config.getOrNull(SemanticsProperties.ContentDescription)
                     ?.any { it.startsWith("Show next ") && it.endsWith(" remaining") } == true }
-            checkPageLabel("Show next 32 lines 32 remaining")
+            checkPageLabel("Show next 32 lines (32 remaining)")
             assertTrue(assertNotNull(lastPage.config[SemanticsActions.OnClick].action).invoke())
             scene.settle { scene.hasText("+ line 430") }
             for (number in 0..430) {
@@ -742,22 +747,25 @@ val offscreenHistoryEventsTest by testSuite {
     } }
 
     test("streaming tool replay merges exact input deltas behind a lazy section") { offscreenTest {
-        val events = MutableSharedFlow<AgentStreamEvent>(replay = 16)
-        events.tryEmit(AgentStreamEvent.ToolCallStarted(
-            callId = "call", name = "shell.run", summary = "Running a command", initialInput = "{",
-        ))
-        events.tryEmit(AgentStreamEvent.ToolInputDelta(slot = "call", delta = "\"command\":\"pwd\""))
-        events.tryEmit(AgentStreamEvent.ToolInputDelta(slot = "call", delta = ",\"tty\":true}"))
+        val stream = TurnStream(RevertClock(0), TurnClock(1), "streaming-tool", 0)
+        val noLegacy = MutableSharedFlow<AgentStreamEvent>()
+        val output = HistoryStreamingOutput(
+            stream,
+            listOf(HistoryStreamingPart.ToolCall(0u, "call", "shell.run", "{\"command\":\"pwd\",\"tty\":true}")),
+        )
         val scene = OffscreenScene.create {
-            HistoryStreamingContent(HistoryStreamingItem.Output(HistoryStreamingKind.ToolCall, events), rememberComposeHistoryContentRenderer())
+            HistoryStreamingContent(
+                HistoryStreamingItem.Output(HistoryStreamingKind.ToolCall, noLegacy, output),
+                rememberComposeHistoryContentRenderer(),
+            )
         }
         try {
             scene.settle { scene.hasDescription("History tool: Running a command") }
             scene.clickDescription("History tool: Running a command")
             scene.settle { scene.hasText("Input") }
-            assertFalse(scene.hasText("Input: {\"command\":\"pwd\",\"tty\":true}"))
+            assertFalse(scene.hasText("{\"command\":\"pwd\",\"tty\":true}"))
             scene.click("Input")
-            scene.settle { scene.hasText("Input: {\"command\":\"pwd\",\"tty\":true}") }
+            scene.settle { scene.hasText("{\"command\":\"pwd\",\"tty\":true}") }
             scene.frame()
         } finally { scene.close() }
     } }

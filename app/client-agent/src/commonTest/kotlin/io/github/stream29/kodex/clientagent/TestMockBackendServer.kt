@@ -2,6 +2,7 @@ package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
+import io.github.stream29.kodex.env.protocol.AgentTerminalReportPathPrefix
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestPath
@@ -12,16 +13,28 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
+import io.github.stream29.kodex.env.protocol.TerminalReportConflictResponse
+import io.github.stream29.kodex.env.protocol.TerminalReportRequest
+import io.github.stream29.kodex.env.protocol.TerminalReportResponse
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
+import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
+import io.github.stream29.kodex.utils.shellclient.Shell
+import io.github.stream29.kodex.utils.shellclient.default
+import io.github.stream29.kodex.utils.shellclient.toResolvedSpec
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
 import io.ktor.server.cio.CIO
 import io.ktor.server.engine.EmbeddedServer
 import io.ktor.server.engine.embeddedServer
+import io.ktor.server.request.receiveText
 import io.ktor.server.response.respond
+import io.ktor.server.response.respondText
 import io.ktor.server.routing.RoutingCall
 import io.ktor.server.routing.get
+import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.server.websocket.WebSockets
@@ -37,6 +50,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
+import kotlin.io.encoding.Base64
 import kotlin.random.Random
 
 internal data class ConnectedAgentSnapshot(
@@ -46,6 +60,23 @@ internal data class ConnectedAgentSnapshot(
     val hello: EnvironmentControlFrame.AgentHello,
     val session: DefaultWebSocketServerSession,
 )
+
+internal data class MockTerminalExit(
+    val exitCode: Int,
+    val output: String,
+)
+
+private class MockTerminalState {
+    var buffer: ByteArray = ByteArray(0)
+    var totalBytes: ULong = 0uL
+    var exitCode: Int? = null
+    var gone: Boolean = false
+    var transientFailuresRemaining: Int = 0
+    val reports: MutableList<TerminalReportRequest> = mutableListOf()
+    val authHeaders: MutableList<String?> = mutableListOf()
+    val exitDeferred: CompletableDeferred<MockTerminalExit> = CompletableDeferred()
+    val reportNotifications: Channel<TerminalReportRequest> = Channel(Channel.UNLIMITED)
+}
 
 internal class MockBackendWsServer(
     val backendInstanceId: BackendInstanceId = BackendInstanceId("backend-test-instance"),
@@ -65,10 +96,9 @@ internal class MockBackendWsServer(
     private val connectionNotifications = Channel<ConnectedAgentSnapshot>(Channel.UNLIMITED)
     private val heartbeats = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.Heartbeat>>()
     private val drainings = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.AgentDraining>>()
-    private val terminalPushes = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.TerminalExitedPush>>()
-    private val terminalOutputPushes = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.TerminalOutputPush>>()
     private val mcpPushes = mutableMapOf<EnvironmentId, Channel<EnvironmentControlFrame.McpStdioStatePush>>()
     private val callResults = mutableMapOf<ExecutionCallId, CompletableDeferred<EnvironmentControlFrame.CallResult>>()
+    private val terminals = mutableMapOf<EnvironmentTerminalRef, MockTerminalState>()
 
     private val server: EmbeddedServer<*, *> = embeddedServer(CIO, host = "127.0.0.1", port = 0) {
         install(WebSockets) {
@@ -77,6 +107,63 @@ internal class MockBackendWsServer(
         routing {
             if (manifestHandler != null) {
                 get(EnvironmentCliManifestPath) { manifestHandler.invoke(call) }
+            }
+            post("$AgentTerminalReportPathPrefix/{ref}/report") {
+                val rawRef = call.parameters["ref"].orEmpty()
+                if (!EnvironmentTerminalRef.isValid(rawRef)) {
+                    call.respond(HttpStatusCode.BadRequest)
+                    return@post
+                }
+                val ref = EnvironmentTerminalRef(rawRef)
+                val auth = call.request.headers[HttpHeaders.Authorization]
+                val body = call.receiveText()
+                val req = EnvironmentControlJson.decodeFromString(TerminalReportRequest.serializer(), body)
+                val delta = if (req.dataBase64.isEmpty()) ByteArray(0) else Base64.decode(req.dataBase64)
+
+                val (status, json) = stateMutex.withLock {
+                    val state = terminals.getOrPut(ref) { MockTerminalState() }
+                    state.authHeaders += auth
+                    state.reports += req
+                    if (state.transientFailuresRemaining > 0) {
+                        state.transientFailuresRemaining -= 1
+                        return@withLock HttpStatusCode.ServiceUnavailable to """{"error":"injected transient error"}"""
+                    }
+                    if (state.gone) {
+                        return@withLock HttpStatusCode.Gone to """{"error":"gone"}"""
+                    }
+                    if (state.exitCode != null) {
+                        if (req.exitCode != null) {
+                            return@withLock HttpStatusCode.OK to EnvironmentControlJson.encodeToString(
+                                TerminalReportResponse.serializer(),
+                                TerminalReportResponse(state.totalBytes, 60L),
+                            )
+                        }
+                        return@withLock HttpStatusCode.Gone to """{"error":"already exited"}"""
+                    }
+                    if (req.offset > state.totalBytes) {
+                        return@withLock HttpStatusCode.Conflict to EnvironmentControlJson.encodeToString(
+                            TerminalReportConflictResponse.serializer(),
+                            TerminalReportConflictResponse("offset ahead", state.totalBytes),
+                        )
+                    }
+                    val end = req.offset + delta.size.toULong()
+                    if (end > state.totalBytes) {
+                        val skip = (state.totalBytes - req.offset).toInt()
+                        val fresh = delta.copyOfRange(skip, delta.size)
+                        state.buffer = state.buffer + fresh
+                        state.totalBytes = end
+                    }
+                    if (req.exitCode != null) {
+                        state.exitCode = req.exitCode
+                        state.exitDeferred.complete(MockTerminalExit(req.exitCode!!, state.buffer.decodeToString()))
+                    }
+                    state.reportNotifications.trySend(req)
+                    HttpStatusCode.OK to EnvironmentControlJson.encodeToString(
+                        TerminalReportResponse.serializer(),
+                        TerminalReportResponse(state.totalBytes, 60L),
+                    )
+                }
+                call.respondText(json, ContentType.Application.Json, status)
             }
             if (httpUpgradeRejection != null) {
                 get(AgentConnectWebSocketPath) { call.respond(httpUpgradeRejection) }
@@ -150,12 +237,6 @@ internal class MockBackendWsServer(
                             is EnvironmentControlFrame.CallResult -> {
                                 resultDeferred(decoded.callId).complete(decoded)
                             }
-                            is EnvironmentControlFrame.TerminalOutputPush -> {
-                                terminalOutputPushChannel(hello.environmentId).trySend(decoded)
-                            }
-                            is EnvironmentControlFrame.TerminalExitedPush -> {
-                                terminalPushChannel(hello.environmentId).trySend(decoded)
-                            }
                             is EnvironmentControlFrame.McpStdioStatePush -> {
                                 mcpPushChannel(hello.environmentId).trySend(decoded)
                             }
@@ -227,7 +308,6 @@ internal class MockBackendWsServer(
             }
         }
         val gen = generationOverride ?: snapshot.generation
-        // Ensure a fresh deferred slot exists if this callId was previously resolved (e.g., gen N+1 reuse).
         stateMutex.withLock {
             if (callResults[callId]?.isCompleted == true) {
                 callResults[callId] = CompletableDeferred()
@@ -310,19 +390,43 @@ internal class MockBackendWsServer(
         drainingChannel(environmentId).receive()
     }
 
-    suspend fun awaitTerminalExitedPush(
-        environmentId: EnvironmentId,
-        timeoutMillis: Long = 10_000L,
-    ): EnvironmentControlFrame.TerminalExitedPush = withTimeout(timeoutMillis) {
-        terminalPushChannel(environmentId).receive()
+    suspend fun markTerminalGone(ref: EnvironmentTerminalRef) {
+        stateMutex.withLock {
+            terminals.getOrPut(ref) { MockTerminalState() }.gone = true
+        }
     }
 
-    suspend fun awaitTerminalOutputPush(
-        environmentId: EnvironmentId,
-        timeoutMillis: Long = 10_000L,
-    ): EnvironmentControlFrame.TerminalOutputPush = withTimeout(timeoutMillis) {
-        terminalOutputPushChannel(environmentId).receive()
+    suspend fun failNextTerminalReports(ref: EnvironmentTerminalRef, count: Int) {
+        stateMutex.withLock {
+            terminals.getOrPut(ref) { MockTerminalState() }.transientFailuresRemaining = count
+        }
     }
+
+    suspend fun awaitTerminalExit(
+        ref: EnvironmentTerminalRef,
+        timeoutMillis: Long = 10_000L,
+    ): MockTerminalExit = withTimeout(timeoutMillis) {
+        val deferred = stateMutex.withLock { terminals.getOrPut(ref) { MockTerminalState() }.exitDeferred }
+        deferred.await()
+    }
+
+    suspend fun awaitTerminalOutputContaining(
+        ref: EnvironmentTerminalRef,
+        needle: String,
+        timeoutMillis: Long = 10_000L,
+    ): String = withTimeout(timeoutMillis) {
+        val state = stateMutex.withLock { terminals.getOrPut(ref) { MockTerminalState() } }
+        while (true) {
+            val snapshot = stateMutex.withLock { state.buffer.decodeToString() }
+            if (needle in snapshot) return@withTimeout snapshot
+            state.reportNotifications.receive()
+        }
+        @Suppress("UNREACHABLE_CODE")
+        error("unreachable")
+    }
+
+    suspend fun terminalAuthHeaders(ref: EnvironmentTerminalRef): List<String?> =
+        stateMutex.withLock { terminals[ref]?.authHeaders?.toList().orEmpty() }
 
     suspend fun awaitMcpState(
         environmentId: EnvironmentId,
@@ -352,17 +456,12 @@ internal class MockBackendWsServer(
     private suspend fun drainingChannel(envId: EnvironmentId): Channel<EnvironmentControlFrame.AgentDraining> =
         stateMutex.withLock { drainings.getOrPut(envId) { Channel(Channel.UNLIMITED) } }
 
-    private suspend fun terminalPushChannel(envId: EnvironmentId): Channel<EnvironmentControlFrame.TerminalExitedPush> =
-        stateMutex.withLock { terminalPushes.getOrPut(envId) { Channel(Channel.UNLIMITED) } }
-
-    private suspend fun terminalOutputPushChannel(
-        envId: EnvironmentId,
-    ): Channel<EnvironmentControlFrame.TerminalOutputPush> =
-        stateMutex.withLock { terminalOutputPushes.getOrPut(envId) { Channel(Channel.UNLIMITED) } }
-
     private suspend fun mcpPushChannel(envId: EnvironmentId): Channel<EnvironmentControlFrame.McpStdioStatePush> =
         stateMutex.withLock { mcpPushes.getOrPut(envId) { Channel(Channel.UNLIMITED) } }
 }
+
+internal fun testDirectShellSpec(login: Boolean = false): ResolvedShellSpec =
+    Shell.default.toResolvedSpec(login = login)
 
 internal suspend fun createTempTestDirectory(prefix: String): Path {
     val suffix = "${Random.nextInt(100_000, 999_999)}-${Random.nextInt(100_000, 999_999)}"

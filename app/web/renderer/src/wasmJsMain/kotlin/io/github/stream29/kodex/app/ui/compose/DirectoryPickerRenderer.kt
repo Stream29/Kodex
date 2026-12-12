@@ -46,6 +46,8 @@ import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.pathpicker.*
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 
 @Composable
 internal fun rememberComposeDirectoryPickerRenderer(): DirectoryPickerRenderer = remember { ComposeDirectoryPicker() }
@@ -62,6 +64,7 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
         ) {
             val list = rememberLazyListState()
             val selectFocus = remember { FocusRequester() }
+            val unavailable = presentation.currentEnvironmentUnavailable
             val firstMatchKey = presentation.rows.firstOrNull { it.focusForFilter }?.key
             val firstMatchFocus = remember(firstMatchKey) { FocusRequester() }
             val noMatch = presentation.filter.isNotEmpty() &&
@@ -72,9 +75,10 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
             val latestBackspace by rememberUpdatedState(onBackspace)
             val latestConfirm by rememberUpdatedState(onConfirm)
 
-            LaunchedEffect(presentation.listingIdentity, presentation.filter, firstMatchKey, noMatch) {
+            LaunchedEffect(presentation.listingIdentity, presentation.filter, firstMatchKey, noMatch, unavailable) {
                 list.requestScrollToItem(0)
                 val target = when {
+                    unavailable -> null
                     presentation.filter.isEmpty() -> selectFocus
                     firstMatchKey != null -> firstMatchFocus
                     noMatch -> noMatchFocus
@@ -94,15 +98,21 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                 modifier = Modifier
                     .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(6.dp))
                     .onPreviewKeyEvent { event ->
-                        if (event.type != KeyEventType.KeyDown || event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) {
+                        if (unavailable || event.type != KeyEventType.KeyDown || event.isCtrlPressed || event.isMetaPressed) {
                             return@onPreviewKeyEvent false
                         }
                         when {
+                            event.isAltPressed && event.key == Key.DirectionUp &&
+                                presentation.rows.any { it.role == DirectoryPickerRowRole.Parent && it.onActivate != null } -> {
+                                onNavigateUp()
+                                true
+                            }
+                            event.isAltPressed -> false
                             event.key == Key.Backspace -> latestBackspace()
                             else -> {
-                                val letter = event.filterLetterOrNull()
-                                if (letter != null) {
-                                    latestFilterLetter(letter)
+                                val character = event.filterCharacterOrNull()
+                                if (character != null && presentation.selectionEnabled) {
+                                    latestFilterLetter(character)
                                     true
                                 } else {
                                     false
@@ -115,15 +125,11 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                     Modifier.widthIn(min = 360.dp, max = 400.dp).heightIn(max = 640.dp).padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(Modifier.weight(1f)) { UiText("Select directory", UiTextRole.Title) }
-                        DirectoryEnvironmentBadge(presentation, Modifier.widthIn(max = 220.dp))
+                    UiText(presentation.title, UiTextRole.Title)
+                    if (presentation.environmentChoices.isNotEmpty() || unavailable) {
+                        DirectoryEnvironmentField(presentation)
                     }
-                    // Top Bar: Current Path Box + Right-aligned Select button (Plan B)
+                    Text("Directory", style = MaterialTheme.typography.labelMedium)
                     Row(
                         Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -150,7 +156,7 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                         }
                     }
 
-                    // Directory List Pane with embedded IDEA Speed Search header
+                    val onlineChoices = if (unavailable) presentation.onlineEnvironmentChoices else emptyList()
                     val paneBorderColor = when {
                         noMatch -> MaterialTheme.colorScheme.error
                         presentation.filter.isNotEmpty() -> MaterialTheme.colorScheme.primary
@@ -170,7 +176,17 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                             .background(MaterialTheme.colorScheme.surfaceContainerLowest, RoundedCornerShape(4.dp))
                             .border(1.dp, paneBorderColor, RoundedCornerShape(4.dp)),
                     ) {
-                        Row(
+                        if (unavailable) {
+                            Box(
+                                Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surfaceContainer)
+                                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                            ) {
+                                UiText(
+                                    if (onlineChoices.isEmpty()) "No online environments" else "Online environments",
+                                    UiTextRole.Supporting,
+                                )
+                            }
+                        } else Row(
                             Modifier.fillMaxWidth()
                                 .background(filterHeaderBg)
                                 .padding(horizontal = 8.dp, vertical = 5.dp)
@@ -219,11 +235,14 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                             modifier = Modifier.fillMaxWidth().heightIn(min = 220.dp, max = 260.dp).padding(4.dp),
                             verticalArrangement = Arrangement.spacedBy(2.dp),
                         ) {
-                            items(presentation.rows, key = DirectoryPickerRow::key) { row ->
+                            if (unavailable) items(onlineChoices, key = DirectoryPickerEnvironmentOption::id) { option ->
+                                OnlineEnvironmentRow(option, presentation.onChooseEnvironment)
+                            } else items(presentation.rows, key = DirectoryPickerRow::key) { row ->
                                 when (row.role) {
                                     DirectoryPickerRowRole.Parent, DirectoryPickerRowRole.Directory -> {
                                         DirectoryListRow(
-                                            row = row,
+                                            row = if (row.role == DirectoryPickerRowRole.Parent && row.onActivate != null)
+                                                row.copy(onActivate = onNavigateUp) else row,
                                             focusRequester = if (row.focusForFilter) firstMatchFocus else null,
                                         )
                                     }
@@ -241,7 +260,13 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
                                             UiText(row.label, UiTextRole.Error)
                                         }
                                     }
+                                    DirectoryPickerRowRole.Action -> UiAction(
+                                        row.label, onClick = { row.onActivate?.invoke() }, enabled = row.onActivate != null,
+                                    )
                                 }
+                            }
+                            if (unavailable) items(presentation.rows, key = DirectoryPickerRow::key) { row ->
+                                UiText(row.label, UiTextRole.Error)
                             }
                         }
                     }
@@ -259,58 +284,76 @@ private class ComposeDirectoryPicker : DirectoryPickerRenderer {
 }
 
 @Composable
-private fun DirectoryEnvironmentBadge(presentation: DirectoryPickerPresentation, modifier: Modifier) {
+private fun DirectoryEnvironmentField(presentation: DirectoryPickerPresentation) {
     val choices = presentation.environmentChoices
     val chooseEnvironment = presentation.onChooseEnvironment?.takeIf { choices.isNotEmpty() }
-    val label = presentation.environmentLabel?.takeIf(String::isNotBlank)
-        ?: presentation.environmentId.takeIf(String::isNotBlank)
-        ?: if (chooseEnvironment != null) choices.firstOrNull { it.selected }?.label ?: "Environment" else return
+    val selected = choices.firstOrNull { it.selected }
+    val unavailable = presentation.currentEnvironmentUnavailable
+    val label = presentation.environmentLabel ?: selected?.label ?: UnknownEnvironmentLabel
+    val detail = presentation.currentEnvironmentStatusLabel ?: selected?.detailLabel
+    val colors = MaterialTheme.colorScheme
     var expanded by remember(chooseEnvironment != null) { mutableStateOf(false) }
-    Box(modifier) {
-        Surface(
-            shape = RoundedCornerShape(4.dp),
-            color = MaterialTheme.colorScheme.secondaryContainer,
-        ) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        Text("Environment", style = MaterialTheme.typography.labelMedium)
+        Box(Modifier.fillMaxWidth()) {
+            val shape = RoundedCornerShape(4.dp)
             Row(
-                Modifier
+                Modifier.fillMaxWidth().defaultMinSize(minHeight = 32.dp)
+                    .clip(shape)
+                    .background(if (unavailable) colors.errorContainer.copy(alpha = 0.25f) else colors.surfaceContainerLowest)
+                    .border(1.dp, if (unavailable) colors.error else colors.outlineVariant, shape)
                     .then(if (chooseEnvironment != null) Modifier.clickable(role = Role.Button) { expanded = true } else Modifier)
                     .semantics { contentDescription = "Target environment: $label" }
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
+                EnvironmentStatusDot(if (unavailable) colors.error else environmentStatusDotColor(selected?.status, colors))
+                Text(label, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                if (detail != null) Text(
+                    detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (unavailable) colors.error else colors.onSurfaceVariant,
                 )
-                if (chooseEnvironment != null) {
-                    Text("▾", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSecondaryContainer)
+                if (chooseEnvironment != null) Text("▾", color = colors.onSurfaceVariant)
+            }
+            if (chooseEnvironment != null) {
+                val initialFocus = choices.firstOrNull { it.selected && it.enabled } ?: choices.firstOrNull { it.enabled }
+                EditorDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                    for (option in choices) key(option.id) {
+                        CompactChoiceMenuItem(
+                            label = option.detailLabel?.let { "${option.label} ($it)" } ?: option.label,
+                            selected = option.selected,
+                            enabled = expanded && option.enabled,
+                            autoFocus = option.id == initialFocus?.id,
+                            onClick = {
+                                if (expanded) {
+                                    expanded = false
+                                    chooseEnvironment(option.id)
+                                }
+                            },
+                        )
+                    }
                 }
             }
         }
-        if (chooseEnvironment != null) {
-            val initialFocus = choices.firstOrNull { it.selected && it.enabled } ?: choices.firstOrNull { it.enabled }
-            EditorDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-                for (option in choices) key(option.id) {
-                    CompactChoiceMenuItem(
-                        label = option.label,
-                        selected = option.selected,
-                        enabled = expanded && option.enabled,
-                        autoFocus = option.id == initialFocus?.id,
-                        onClick = {
-                            if (expanded) {
-                                expanded = false
-                                chooseEnvironment(option.id)
-                            }
-                        },
-                    )
-                }
-            }
-        }
+    }
+}
+
+@Composable
+private fun OnlineEnvironmentRow(option: DirectoryPickerEnvironmentOption, onChoose: ((String) -> Unit)?) {
+    val enabled = option.enabled && onChoose != null
+    val colors = MaterialTheme.colorScheme
+    Row(
+        Modifier.fillMaxWidth().defaultMinSize(minHeight = 28.dp).clip(RoundedCornerShape(4.dp))
+            .clickable(enabled = enabled, role = Role.Button) { if (enabled) onChoose(option.id) }
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        EnvironmentStatusDot(environmentStatusDotColor(EnvironmentStatus.Online, colors))
+        Text(option.label, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        option.supportingLabel?.let { Text(it, color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall) }
     }
 }
 
@@ -351,7 +394,7 @@ private fun DirectoryListRow(
                     false
                 }
             }
-            .clickable(role = Role.Button) { activate?.invoke() }
+            .clickable(enabled = row.onActivate != null, role = Role.Button) { activate?.invoke() }
             .padding(horizontal = 8.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -470,11 +513,11 @@ internal fun FolderVectorIcon(color: Color) {
     }
 }
 
-private fun KeyEvent.filterLetterOrNull(): String? {
+private fun KeyEvent.filterCharacterOrNull(): String? {
     val codePoint = utf16CodePoint
     if (codePoint > 0) {
         val ch = Char(codePoint)
-        return if (ch.isLetter()) ch.toString() else null
+        return if (ch.isLetterOrDigit() || ch == '.' || ch == '-') ch.toString() else null
     }
     val base = when (key) {
         Key.A -> 'a'
@@ -503,6 +546,18 @@ private fun KeyEvent.filterLetterOrNull(): String? {
         Key.X -> 'x'
         Key.Y -> 'y'
         Key.Z -> 'z'
+        Key.Zero -> '0'
+        Key.One -> '1'
+        Key.Two -> '2'
+        Key.Three -> '3'
+        Key.Four -> '4'
+        Key.Five -> '5'
+        Key.Six -> '6'
+        Key.Seven -> '7'
+        Key.Eight -> '8'
+        Key.Nine -> '9'
+        Key.Period -> '.'
+        Key.Minus -> '-'
         else -> return null
     }
     return (if (isShiftPressed) base.uppercaseChar() else base).toString()

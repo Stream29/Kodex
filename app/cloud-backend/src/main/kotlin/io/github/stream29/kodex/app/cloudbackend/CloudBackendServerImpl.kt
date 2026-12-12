@@ -325,6 +325,8 @@ public suspend fun <R> withCloudBackendServer(
                 }
             }
 
+            environmentTerminalStore?.let { installCloudAgentTerminalReportRoutes(it) }
+
             installCloudStaticWebRoutes(config)
         }
     }

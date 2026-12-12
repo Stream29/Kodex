@@ -5,6 +5,7 @@ package io.github.stream29.kodex.cli.app
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
@@ -14,6 +15,7 @@ import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.settings.createSessionSettingsViewModel
 import io.github.stream29.kodex.app.settings.createSettingsViewModel
 import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.newsession.DefaultNewSessionViewModelFactory
 import io.github.stream29.kodex.cli.newsession.NewSessionAcpClientsPort
@@ -27,7 +29,9 @@ import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
 import io.github.stream29.kodex.rpc.client.http.withFailureObserver
 import io.github.stream29.kodex.rpc.contract.http.AgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
-import io.github.stream29.kodex.rpc.local.BackendConnectionState
+import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.BufferOverflow
@@ -39,16 +43,25 @@ public actual suspend fun <R> withFrontendApplication(
     applicationWidth: Int?,
     backendUrl: String?,
     render: suspend CoroutineScope.(KodexApplication) -> R,
-): R = assembleFrontendApplication(
-    // Presentation-only compatibility with the old renderer signature, not an HTTP readiness
-    // signal and never available to injected domain adapters. Removed with the legacy UI in 09.
-    services, workingDirectory, applicationWidth, backendUrl, MutableStateFlow(BackendConnectionState.Connected),
-    MutableStateFlow(null), render,
-)
+): R = assembleFrontendApplication(services, workingDirectory, applicationWidth, backendUrl, render)
 
 @OptIn(ExperimentalCoroutinesApi::class)
-public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendApplicationServices =
+public actual fun httpFrontendServices(
+    client: BusinessHttpClient,
+    workspaceFiles: ((GlobalBusiness) -> WorkspaceFilesPort)?,
+): FrontendApplicationServices = httpFrontendServices(client, kotlinx.coroutines.flow.emptyFlow(), workspaceFiles)
+
+public actual fun Throwable.isRetryableFrontendReadFailure(): Boolean =
+    isRetryableRpcRead()
+
+@OptIn(ExperimentalCoroutinesApi::class)
+public actual fun httpFrontendServices(
+    client: BusinessHttpClient,
+    onlineWakeups: kotlinx.coroutines.flow.Flow<Unit>,
+    workspaceFiles: ((GlobalBusiness) -> WorkspaceFilesPort)?,
+): FrontendApplicationServices =
     FrontendApplicationServices { context ->
+        context.onlineWakeups = onlineWakeups
         val frontendScope = context.scope
         val observedClient = client.withFailureObserver { error ->
             if (error.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) context.onAuthExpired(error)
@@ -86,7 +99,9 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
         }
         val draftFactory = DefaultNewSessionViewModelFactory(views, views, domains.settings, frontendScope, acpClientsPort)
         val catalog = domains.sessionGroups(
-            open = { id, name, environmentId -> views.openImmediate(id, initialName = name, initialEnvironmentId = environmentId) },
+            open = { id, name, environmentId, reopen ->
+                views.openImmediate(id, initialName = name, initialEnvironmentId = environmentId, reopen = reopen)
+            },
             rename = { id, name -> renameHttpRootSession(global, agent, id, name) },
         )
         FrontendApplicationBinding(
@@ -107,23 +122,47 @@ public actual fun httpFrontendServices(client: BusinessHttpClient): FrontendAppl
             sidebarSettings = domains.sidebarSettings,
             recentEnvironment = domains.recentEnvironment,
             reportFrontendError = global::reportFrontendError,
-            schedules = RpcSchedulesCatalog(global, catalog, context.rpcReconnectNotifications()),
-            subagents = RpcSubagentsSidebar(global::listSubagents, global::unifiedSessionCatalogNonce, context.rpcReconnectNotifications()),
+            schedules = RpcSchedulesCatalog(global, frontendScope, context.rpcReconnectNotifications()),
+            subagents = RpcSubagentsSidebar(global::listSubagents, catalog::unifiedSessionCatalogNonce, context.rpcReconnectNotifications()),
             turnErrors = { tab ->
                 tab.agent.flatMapLatest { (it as? RpcAgentViewModel)?.binding?.turnErrors ?: emptyFlow() }
             },
+            workspaceFilesPort = workspaceFiles?.invoke(global),
         )
     }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 private class RpcSchedulesCatalog(
     private val global: GlobalBusiness,
-    private val reads: io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads,
+    scope: CoroutineScope,
     private val notifications: RpcReconnectNotifications,
 ) : SchedulesCatalogPort {
+    private val route = GlobalBusinessRoutes.getSchedulesFlow
+    private val stream = "Schedules (${route.id} ${route.pathTemplate})"
+    private val outage = RpcOutage(scope, notifications)
+
     override suspend fun listAllSchedules() = global.listAllSchedules()
-    override fun getSchedulesFlow() = resilientRpcFlow("Schedules", {
-        reads.unifiedSessionCatalogNonce().conflate().map { listAllSchedules() }
-    }, notifications)
+    override fun getSchedulesFlow() = notifications.authenticationExpired.transformLatest { expired ->
+        if (expired != null) {
+            outage.recovered()
+            awaitCancellation()
+        }
+        emitAll(global.getSchedulesFlow().onCompletion { failure ->
+            if (failure == null) {
+                throw BusinessCallException(BusinessCallFailure.Transient, route.id, "$stream subscription ended unexpectedly (EOF).")
+            }
+        })
+    }.catch { failure ->
+        throw IllegalStateException("$stream interrupted: ${failure.frontendDiagnostic()}", failure)
+    }
+    override fun onSubscriptionInterrupted(failure: Throwable): Boolean {
+        val reason = failure.cause ?: failure
+        if (reason.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) notifications.onAuthExpired(reason)
+        if (notifications.authenticationExpired.value != null || !reason.isRetryableRpcRead()) return false
+        outage.interrupted(stream, reason)
+        return true
+    }
+    override fun onSubscriptionRecovered() = outage.recovered()
     override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) {
         global.updateSchedule(scheduleId, trigger, description)
     }
@@ -156,6 +195,7 @@ private fun frontendSettingsFactory(
             RpcSessionSettingsSource(
                 selected, frontendScope, arguments.isAgentPageCurrent,
                 canRenameSession = arguments.target?.rootAgent?.value === selected,
+                sessionNameFlow = (arguments.target as? RpcSessionView)?.takeIf { it.rootAgent.value === selected }?.name,
             )
         } else when (val target = arguments.target) {
             is RpcSessionView -> RpcSessionSettingsSource(target, frontendScope)
@@ -209,8 +249,6 @@ private suspend fun <R> assembleFrontendApplication(
     cwd: String,
     applicationWidth: Int?,
     backendUrl: String?,
-    connectionState: StateFlow<BackendConnectionState>,
-    connectionFailureReason: StateFlow<String?>,
     render: suspend CoroutineScope.(KodexApplication) -> R,
 ): R = coroutineScope {
     val owner = SupervisorJob(coroutineContext[Job])
@@ -228,28 +266,43 @@ private suspend fun <R> assembleFrontendApplication(
         if (error !is CancellationException) {
             ApplicationLogger.error(error) { "Application operation failed." }
             if (error.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) onAuthExpired(error)
-            else toasts.show(error.diagnostic(), FrontendToastSeverity.Error, key = "operation:${error.diagnosticKey()}")
-            unhandledErrors.tryEmit(error.diagnostic())
+            else if (error !is AgentTimelineControlRejected) {
+                val detail = error.diagnostic()
+                toasts.show(detail, FrontendToastSeverity.Error, key = "operation:$detail")
+            }
+            // Typed live rejections are presented by ApplicationViewModel's exact-Agent observer.
+            if (error !is AgentTimelineControlRejected) unhandledErrors.tryEmit(error.diagnostic())
         }
     }
-    val supervisedScope = CoroutineScope(frontendScope.coroutineContext + CoroutineExceptionHandler { _, error ->
+    val outages = RpcOutages()
+    val supervisedScope = CoroutineScope(frontendScope.coroutineContext + outages + CoroutineExceptionHandler { _, error ->
         reportUnhandledError(error)
     })
+    supervisedScope.launch {
+        outages.incidents.collect { incidents ->
+            val message = incidents.values.takeIf { it.isNotEmpty() }?.joinToString(
+                separator = "\n\n",
+                prefix = "Backend updates interrupted. Reconnecting automatically.\n",
+            ) { incident ->
+                val stream = incident.stream
+                val error = incident.failure
+                val route = error.findBusinessCall()?.routeId?.let(diagnosticRoutes::get)
+                val heading = if (route != null && route.pathTemplate !in stream) {
+                    "$stream (${route.id} ${route.pathTemplate})"
+                } else stream
+                "$heading\n${error.diagnostic()}"
+            }
+            toasts.updatePersistent("rpc-stream-outage", message, FrontendToastSeverity.Warning)
+        }
+    }
     try {
         val binding = services.open(FrontendApplicationContext(
             supervisedScope, cwd, applicationWidth, backendUrl, reportUnhandledError,
             authenticationExpired.asStateFlow(), onAuthExpired,
             onSubscriptionFailure = { name, error ->
                 ApplicationLogger.warn(error) { "$name updates interrupted; reconnecting." }
-                toasts.show(
-                    "$name updates interrupted. Reconnecting automatically.\n${error.diagnostic()}",
-                    FrontendToastSeverity.Warning,
-                    key = "reconnect:${error.diagnosticKey()}",
-                )
             },
-            onSubscriptionRecovered = {
-                toasts.show("Backend updates resumed.", FrontendToastSeverity.Info)
-            },
+            onSubscriptionRecovered = {},
             registerCleanup = { cleanupActions.add(it) },
         ))
         lateinit var root: ApplicationViewModel
@@ -262,6 +315,7 @@ private suspend fun <R> assembleFrontendApplication(
             subagents = binding.subagents,
             turnErrors = binding.turnErrors,
             toastHost = toasts,
+            workspaceFilesPort = binding.workspaceFilesPort,
         )
         application = root
         supervisedScope.launch(start = CoroutineStart.UNDISPATCHED) {
@@ -286,8 +340,6 @@ private suspend fun <R> assembleFrontendApplication(
             binding.newLineKey,
             binding.sidebarSettings,
             reportUnhandledError,
-            connectionState,
-            connectionFailureReason,
             authenticationExpired.asStateFlow(),
             toasts,
         )
@@ -318,12 +370,5 @@ private fun Throwable.diagnostic(): String =
     if (this !is BusinessCallException && cause == null && suppressedExceptions.isEmpty()) message?.takeIf(String::isNotBlank) ?: toString()
     else frontendDiagnostic()
 
-// Keep the first complete diagnostic visible, but do not use route or per-attempt IDs as outage identity.
-private fun Throwable.diagnosticKey(): String {
-    businessErrorCode?.let { return it.name }
-    if (this is BusinessCallException) {
-        val engine = generateSequence(cause) { it.cause }.take(12).lastOrNull()
-        return "${failure::class.simpleName}:${engine?.let { it::class.simpleName } ?: detail?.substringBefore('\n')}"
-    }
-    return diagnostic()
-}
+private val diagnosticRoutes =
+    (GlobalBusinessRoutes.all + AgentBusinessRoutes.all + StatelessAgentRoutes.routes).associateBy { it.id }

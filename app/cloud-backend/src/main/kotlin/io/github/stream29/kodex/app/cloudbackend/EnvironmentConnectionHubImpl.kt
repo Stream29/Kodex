@@ -4,6 +4,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
@@ -16,18 +17,18 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
+import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
+import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
 import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.websocket.CloseReason
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -35,24 +36,95 @@ import kotlinx.coroutines.withContext
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.time.Clock
+import kotlin.time.Instant
 
 private val hubLogger = KotlinLogging.logger {}
 
 internal const val DbHeartbeatPersistMinIntervalMillis: Long = 30_000L
+
+/** Durable environment inventory and credential checks used by the live connection hub. */
+internal interface EnvironmentConnectionStore {
+    val ioDispatcher: CoroutineDispatcher
+    fun getBackendInstanceId(): BackendInstanceId
+    fun listEnvironments(): List<PersistedEnvironmentRecord>
+    fun isEnvironmentRevoked(environmentId: EnvironmentId): Boolean
+    fun upsertEnvironment(
+        environmentId: EnvironmentId,
+        displayName: String,
+        osPlatform: OsPlatform,
+        hostname: String,
+        capabilities: EnvironmentCapabilities,
+    ): PersistedEnvironmentRecord
+    fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant): Boolean
+    fun revokeEnvironmentAndCollectTokenIds(environmentId: EnvironmentId): Pair<Boolean, List<String>>
+    fun renameEnvironment(environmentId: EnvironmentId, displayName: String): PersistedEnvironmentRecord?
+    fun isTokenActive(tokenId: String): Boolean
+    fun syncAutoDetectedShells(
+        environmentId: EnvironmentId,
+        discoveredShells: List<AutoDetectedShell>,
+        hostDefaultShell: String?,
+    ) {}
+    fun resolveShell(
+        environmentId: EnvironmentId,
+        requestedShell: String? = null,
+    ): ResolvedShellSpec = rejectBusiness(
+        BusinessErrorCode.SHELL_NOT_REGISTERED,
+        "Shell catalog is unavailable for environment '${environmentId.value}'.",
+    )
+}
+
+private class PostgresEnvironmentConnectionStore(private val store: PostgresDeviceTokenStore) : EnvironmentConnectionStore {
+    override val ioDispatcher get() = store.ioDispatcher
+    override fun getBackendInstanceId() = store.getBackendInstanceId()
+    override fun listEnvironments() = store.listEnvironments()
+    override fun isEnvironmentRevoked(environmentId: EnvironmentId) = store.isEnvironmentRevoked(environmentId)
+    override fun upsertEnvironment(
+        environmentId: EnvironmentId,
+        displayName: String,
+        osPlatform: OsPlatform,
+        hostname: String,
+        capabilities: EnvironmentCapabilities,
+    ) = store.upsertEnvironment(environmentId, displayName, osPlatform, hostname, capabilities)
+    override fun updateEnvironmentHeartbeat(environmentId: EnvironmentId, heartbeatAt: Instant) =
+        store.updateEnvironmentHeartbeat(environmentId, heartbeatAt)
+    override fun revokeEnvironmentAndCollectTokenIds(environmentId: EnvironmentId) =
+        store.revokeEnvironmentAndCollectTokenIds(environmentId)
+    override fun renameEnvironment(environmentId: EnvironmentId, displayName: String) =
+        store.renameEnvironment(environmentId, displayName)
+    override fun isTokenActive(tokenId: String) = store.isTokenActive(tokenId)
+    override fun syncAutoDetectedShells(
+        environmentId: EnvironmentId,
+        discoveredShells: List<AutoDetectedShell>,
+        hostDefaultShell: String?,
+    ) {
+        store.syncAutoDetectedShells(environmentId, discoveredShells, hostDefaultShell)
+    }
+    override fun resolveShell(
+        environmentId: EnvironmentId,
+        requestedShell: String?,
+    ): ResolvedShellSpec = store.resolveShell(environmentId, requestedShell)
+}
 
 /**
  * Central Cloud Backend hub managing outbound Environment Agent WebSocket connections
  * (`/agent/v1/connect`), socket-owned [LiveAgentSession] call handles and concurrency slots,
  * heartbeat liveness, environment inventory, and remote execution dispatch.
  */
-public class EnvironmentConnectionHub(
-    internal val tokenStore: PostgresDeviceTokenStore,
+public class EnvironmentConnectionHub internal constructor(
+    internal val tokenStore: EnvironmentConnectionStore,
     internal val config: EnvironmentHubConfig = EnvironmentHubConfig(),
     internal val backendUrlProvider: () -> String = { "" },
     internal val clock: Clock = Clock.System,
-    private val onTerminalExited: (suspend (EnvironmentTerminalExitedEvent) -> Unit)? = null,
     public val agentCliRegistry: AgentCliCredentialRegistry = AgentCliCredentialRegistry(clock),
 ) {
+    public constructor(
+        tokenStore: PostgresDeviceTokenStore,
+        config: EnvironmentHubConfig = EnvironmentHubConfig(),
+        backendUrlProvider: () -> String = { "" },
+        clock: Clock = Clock.System,
+        agentCliRegistry: AgentCliCredentialRegistry = AgentCliCredentialRegistry(clock),
+    ) : this(PostgresEnvironmentConnectionStore(tokenStore), config, backendUrlProvider, clock, agentCliRegistry)
+
     internal val stateLock: Any = Any()
     private val admissionLocks: ConcurrentHashMap<EnvironmentId, Mutex> = ConcurrentHashMap()
     private val lastAssignedGenerations: MutableMap<EnvironmentId, ConnectionGeneration> = mutableMapOf()
@@ -60,7 +132,6 @@ public class EnvironmentConnectionHub(
     internal val stdioMcp = EnvironmentStdioMcpControl(stateLock, liveSessions)
     internal val terminalCallStates: LinkedHashMap<ExecutionCallId, RemoteCallState> = LinkedHashMap()
     private val lastHeartbeatPersistMs: ConcurrentHashMap<EnvironmentId, Long> = ConcurrentHashMap()
-    internal val backgroundShellCliTokens: ConcurrentHashMap<BackgroundShellKey, String> = ConcurrentHashMap()
     private val environmentTokenRevocationListeners = CopyOnWriteArrayList<(List<String>) -> Unit>()
 
     @Volatile
@@ -107,6 +178,14 @@ public class EnvironmentConnectionHub(
 
     internal fun attachTerminalStore(store: EnvironmentTerminalStore?) {
         terminalStore = store
+        store?.onTerminalTerminated = { ref -> agentCliRegistry.revokeByTerminal(ref) }
+    }
+
+    internal suspend fun resolveShell(
+        environmentId: EnvironmentId,
+        requestedShell: String? = null,
+    ): ResolvedShellSpec = withContext(tokenStore.ioDispatcher) {
+        tokenStore.resolveShell(environmentId, requestedShell)
     }
 
     internal fun resolveEnvironmentName(environmentId: EnvironmentId): String {
@@ -125,13 +204,6 @@ public class EnvironmentConnectionHub(
 
     private val _environments: MutableStateFlow<List<EnvironmentDescriptor>> = MutableStateFlow(emptyList())
     public val environments: StateFlow<List<EnvironmentDescriptor>> = _environments.asStateFlow()
-
-    private val _terminalExitedEvents: MutableSharedFlow<EnvironmentTerminalExitedEvent> = MutableSharedFlow(
-        extraBufferCapacity = 64,
-        onBufferOverflow = BufferOverflow.DROP_OLDEST,
-    )
-    public val terminalExitedEvents: SharedFlow<EnvironmentTerminalExitedEvent> =
-        _terminalExitedEvents.asSharedFlow()
 
     init {
         refreshEnvironments()
@@ -306,7 +378,7 @@ public class EnvironmentConnectionHub(
                 withContext(tokenStore.ioDispatcher) { tokenStore.isTokenActive(live.tokenId) }
             }
             if (envRevoked || !tokenActive) {
-                agentCliRegistry.revokeByEnvironment(live.environmentId, live.generation)
+                agentCliRegistry.revokeByEnvironment(live.environmentId)
                 detachSession(live, DisconnectReason.EnvironmentRevoked)
             }
         }
@@ -316,7 +388,7 @@ public class EnvironmentConnectionHub(
     internal suspend fun disconnectRevokedToken(tokenId: String) {
         val snapshot = synchronized(stateLock) { liveSessions.values.filter { !it.closed && it.tokenId == tokenId } }
         for (live in snapshot) {
-            agentCliRegistry.revokeByEnvironment(live.environmentId, live.generation)
+            agentCliRegistry.revokeByEnvironment(live.environmentId)
             detachSession(live, DisconnectReason.EnvironmentRevoked)
         }
         if (snapshot.isNotEmpty()) withContext(tokenStore.ioDispatcher) { refreshEnvironments() }
@@ -387,22 +459,6 @@ public class EnvironmentConnectionHub(
         }
     }
 
-    internal suspend fun emitTerminalExited(event: EnvironmentTerminalExitedEvent) {
-        _terminalExitedEvents.tryEmit(event)
-        if (onTerminalExited != null) {
-            try {
-                onTerminalExited.invoke(event)
-            } catch (cancel: CancellationException) {
-                throw cancel
-            } catch (error: Exception) {
-                hubLogger.warn(error) {
-                    "Terminal exit callback failed for env='${event.environmentId}' " +
-                        "agent=${event.agentId} session=${event.sessionId}"
-                }
-            }
-        }
-    }
-
     internal suspend fun detachSession(
         live: LiveAgentSession,
         reason: DisconnectReason,
@@ -411,8 +467,6 @@ public class EnvironmentConnectionHub(
         val disconnect = EnvironmentDisconnect(reason, details)
         val diagnostic = disconnect.describe(live.environmentId, live.generation)
         val failedHandles = mutableListOf<Pair<PendingCallHandle, RemoteCallState.FailedDisconnectedUnknownOutcome>>()
-        val detachedTerminals = mutableListOf<RemoteTerminalHandle>()
-        val orphanedBgTokenIds = mutableListOf<String>()
         val acpBridges: List<EnvironmentAcpTransport>
         synchronized(stateLock) {
             if (live.closed) return
@@ -434,43 +488,16 @@ public class EnvironmentConnectionHub(
                 failedHandles.add(handle to failedState)
             }
             live.pendingCalls.clear()
-            detachedTerminals.addAll(live.terminals.values)
-            live.terminals.clear()
-            val iter = backgroundShellCliTokens.entries.iterator()
-            while (iter.hasNext()) {
-                val entry = iter.next()
-                if (entry.key.environmentId == live.environmentId && entry.key.generation == live.generation) {
-                    orphanedBgTokenIds.add(entry.value)
-                    iter.remove()
-                }
-            }
         }
         // End each transport before the first suspendable cleanup so its streams close even if
-        // the disconnect handler is cancelled or terminal cleanup stalls.
+        // the disconnect handler is cancelled.
         for (bridge in acpBridges) bridge.end(AcpBridgeCloseCause.EnvironmentDisconnect(diagnostic))
-        // Mark all managed terminals on this connection unavailable BEFORE completing call deferreds
-        // (never forging exitCode = -1, releasing stale residency immediately).
-        for (terminal in detachedTerminals) {
-            try {
-                terminal.onConnectionLost(disconnect)
-            } catch (failure: Exception) {
-                hubLogger.warn(failure.forDiagnosticLog()) { "Could not mark terminal unavailable: ${diagnostic.singleLineDiagnostic()}" }
-            }
-        }
-        // Immediately revoke all in-memory AgentCli credentials bound to this connection generation.
+        // Revoke only generation-bound AgentCli credentials (e.g. ACP bridges). Remote terminal
+        // credentials (connectionGeneration == null) survive short WS disconnects until exit/kill/TTL.
         agentCliRegistry.revokeByEnvironment(live.environmentId, live.generation)
-        for (tokenId in orphanedBgTokenIds) {
-            agentCliRegistry.revokeByCredentialId(tokenId)
-        }
         withContext(NonCancellable) {
-            try {
-                terminalStore?.onConnectionDisconnected(live.environmentId, live.generation, reason, disconnect.details)
-            } catch (failure: Exception) {
-                hubLogger.warn(failure.forDiagnosticLog()) { "Terminal disconnect cleanup failed: ${diagnostic.singleLineDiagnostic()}" }
-            } finally {
-                for ((handle, failedState) in failedHandles) {
-                    handle.deferred.complete(failedState)
-                }
+            for ((handle, failedState) in failedHandles) {
+                handle.deferred.complete(failedState)
             }
             try {
                 notifyAcpDisconnected(live)

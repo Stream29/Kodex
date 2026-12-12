@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.client.http
 
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -11,6 +12,8 @@ import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
@@ -22,6 +25,8 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.transformWhile
 
 public actual fun httpGlobalBusiness(client: BusinessHttpClient, oauth: OAuthAttemptBusiness): GlobalBusiness =
@@ -45,6 +50,9 @@ private class HttpGlobalBusiness(
 
     override suspend fun validateDirectory(query: DirectoryQuery) = call(G.validateDirectory, query)
     override suspend fun listDirectories(query: DirectoryQuery) = call(G.listDirectories, query)
+    override suspend fun listWorkspaceEntries(query: WorkspaceEntriesQuery) = call(G.listWorkspaceEntries, query)
+    override suspend fun readWorkspaceFile(query: WorkspaceFileQuery) = call(G.readWorkspaceFile, query)
+    override suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery) = call(G.openWorkspaceFileLocally, query)
     override suspend fun evaluateContextPaths(query: ContextPathQuery) = call(G.evaluateContextPaths, query)
 
     override suspend fun getFrontendSettings() = call(G.getFrontendSettings)
@@ -76,6 +84,23 @@ private class HttpGlobalBusiness(
         http.snapshots(G.getProviderAccountUsageFlow, P.Provider(providerId), Unit)
     override suspend fun refreshProviderAccountUsage(providerId: String) =
         http.unary(G.refreshProviderAccountUsage, P.Provider(providerId), Unit)
+    override suspend fun getAcpClientAccountUsage(clientId: String): AcpAccountUsageState =
+        http.unary(G.getAcpClientAccountUsage, P.AcpClient(clientId), Unit)
+    override fun getAcpClientAccountUsageFlow(clientId: String): Flow<AcpAccountUsageState> =
+        flow {
+            var hadSnapshot = false
+            http.snapshots(G.getAcpClientAccountUsageFlow, P.AcpClient(clientId), Unit).catch { failure ->
+                // Standalone SSE cannot distinguish a clean EOF from a truncated connection.
+                // Re-opening a deleted resource returns 404; only an already-open stream ends normally.
+                if (!hadSnapshot || (failure as? BusinessCallException)?.reportedError?.code !=
+                    BusinessErrorCode.ACP_CLIENT_NOT_FOUND) throw failure
+            }.collect {
+                hadSnapshot = true
+                emit(it)
+            }
+        }
+    override suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long?) =
+        http.unary(G.refreshAcpClientAccountUsage, P.AcpClient(clientId), B.RefreshAcpClientUsage(maxAgeSeconds))
     override suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome =
         http.unary(G.consumeProviderUsageReset, P.Provider(providerId), B.ConsumeReset(creditId))
 
@@ -115,6 +140,16 @@ private class HttpGlobalBusiness(
         call(G.renameEnvironment, B.RenameEnvironment(environmentId, displayName))
     override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest) =
         call(G.createEnvironmentConnectCommand, request)
+    override suspend fun listEnvironmentShells(environmentId: EnvironmentId) =
+        http.unary(G.listEnvironmentShells, P.Environment(environmentId), Unit)
+    override suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest) =
+        call(G.upsertEnvironmentShell, request)
+    override suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest) =
+        call(G.deleteEnvironmentShell, request)
+    override suspend fun setEnvironmentDefaultShell(request: SetEnvironmentDefaultShellRequest) =
+        call(G.setEnvironmentDefaultShell, request)
+    override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId) =
+        http.unary(G.refreshEnvironmentShells, P.Environment(environmentId), Unit)
     override fun getSessionGroupsNonceFlow() = watch(G.getSessionGroupsNonceFlow)
     override fun unifiedSessionCatalogNonce() = watch(G.unifiedSessionCatalogNonce)
     override suspend fun listSessionGroupHeads() = call(G.listSessionGroupHeads)
@@ -132,8 +167,6 @@ private class HttpGlobalBusiness(
     override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) =
         call(G.updateSchedule, B.UpdateSchedule(scheduleId, trigger, description))
 
-    override suspend fun archiveSession(rootAgentId: AgentId) = http.unary(G.archiveSession, P.Root(rootAgentId), Unit)
-    override suspend fun unarchiveSession(rootAgentId: AgentId) = http.unary(G.unarchiveSession, P.Root(rootAgentId), Unit)
     override suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long) =
         http.unary(G.forkAgentHistory, P.Agent(agentId), B.HistoryBoundary(untilExclusive, expectedCacheNonce))
     override suspend fun deleteSession(rootAgentId: AgentId) = http.unary(G.deleteSession, P.Root(rootAgentId), Unit)

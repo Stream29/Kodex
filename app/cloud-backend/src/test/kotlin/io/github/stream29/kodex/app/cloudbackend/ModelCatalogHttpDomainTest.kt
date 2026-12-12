@@ -6,6 +6,7 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
@@ -108,7 +109,7 @@ val modelCatalogHttpDomainTest by testSuite(compartment = { TestCompartment.Real
                 )
                 fun currentEntries(): List<ProviderCatalogEntry> =
                     manager.snapshots.value[providerId]?.let { snap ->
-                        listOf(ProviderCatalogEntry(provider = summary, models = snap.models, catalogStatus = snap.status))
+                        listOf(ProviderCatalogEntry(provider = summary, baseModels = snap.models, catalogStatus = snap.status))
                     }.orEmpty()
 
                 val subscriptions = CloudBusinessSubscriptions(this, CloudBackendServerConfig())
@@ -134,7 +135,7 @@ val modelCatalogHttpDomainTest by testSuite(compartment = { TestCompartment.Real
                             stream(G.getProviderCatalogsFlow) { _, _ ->
                                 manager.snapshots.map { snapshots ->
                                     snapshots[providerId]?.let { snap ->
-                                        listOf(ProviderCatalogEntry(provider = summary, models = snap.models, catalogStatus = snap.status))
+                                        listOf(ProviderCatalogEntry(provider = summary, baseModels = snap.models, catalogStatus = snap.status))
                                     }.orEmpty()
                                 }
                             }

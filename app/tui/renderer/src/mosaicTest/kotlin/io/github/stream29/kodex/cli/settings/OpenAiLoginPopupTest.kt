@@ -12,16 +12,22 @@ import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.rpc.models.OAuthChallenge
+import io.github.stream29.kodex.utils.externalurl.OpenExternalUrlResult
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.withTimeout
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val openAiLoginPopupTest by testSuite {
     test("renders a browser sign-in popup") {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val openedUrl = CompletableDeferred<String>()
         val viewModel = createOpenAiLoginViewModel(
             dependencies = OpenAiLoginDependencies {
                 object : KodexAuthLoginAttempt {
@@ -43,15 +49,17 @@ val openAiLoginPopupTest by testSuite {
                                 OpenAiLoginPopup(
                                     viewModel = viewModel,
                                     onDismissRequest = {},
+                                    openUrl = { url -> openedUrl.complete(url); OpenExternalUrlResult.Started },
                                 )
                             }
                         }
                     }
                 }
 
+                assertEquals("https://login.example.invalid", withTimeout(2_000) { openedUrl.await() })
                 val snapshot = awaitSnapshot()
                 assertTrue("Sign in to OpenAI" in snapshot, snapshot)
-                assertTrue("Start sign-in" in snapshot, snapshot)
+                assertFalse("Start sign-in" in snapshot, snapshot)
             }
         } finally {
             viewModel.close()
@@ -75,7 +83,6 @@ val openAiLoginPopupTest by testSuite {
             },
             ownerScope = scope,
         )
-        viewModel.start()
         try {
             runMosaicTest {
                 setContentAndSnapshot {

@@ -9,6 +9,8 @@ val subagentHierarchyInstructionsTest by testSuite {
 
         assertContains(rendered, "You are subagent #708, delegated by Agent #41.")
         assertContains(rendered, "2 → 41 → 708")
-        assertContains(rendered, "`kodex agent complete`")
+        assertContains(rendered, "Work from the task you received and match its language;")
+        assertContains(rendered, "`kodex agent complete --success`")
+        assertContains(rendered, "`kodex agent complete --failure --reason")
     }
 }

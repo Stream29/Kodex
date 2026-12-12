@@ -8,12 +8,15 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSql
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
+import io.github.stream29.kodex.app.settings.contract.ProviderImageModelPatch
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.cli.auth.CredentialWritePayload
 import io.github.stream29.kodex.cli.auth.ProviderMutationResult
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
+import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -81,6 +84,7 @@ val postgresProviderRepositoryTest by testSuite(
                     repo.updateProvider(
                         UpdateProviderRequest(
                             id = apiProvider.id,
+                            expectedGeneration = apiProvider.generation,
                             capabilities = setOf(ProviderCapability.Llm, ProviderCapability.WebSearch),
                         ),
                         t0,
@@ -88,19 +92,40 @@ val postgresProviderRepositoryTest by testSuite(
                 )
                 assertTrue(repo.delete(apiProvider.id))
 
-                // Rename uniqueness & missing row
+                // Rename uniqueness, missing row, CAS generation conflict, and model overrides persistence
                 assertEquals(
                     ProviderMutationResult.LabelConflict,
-                    repo.updateProvider(UpdateProviderRequest(id = "cred-pg-1", label = "Personal"), t0),
+                    repo.updateProvider(UpdateProviderRequest(id = "cred-pg-1", expectedGeneration = created.generation, label = "Personal"), t0),
                 )
                 assertEquals(
                     ProviderMutationResult.NotFound,
-                    repo.updateProvider(UpdateProviderRequest(id = "missing-id", label = "Unused"), t0),
+                    repo.updateProvider(UpdateProviderRequest(id = "missing-id", expectedGeneration = 0L, label = "Unused"), t0),
+                )
+                assertEquals(
+                    ProviderMutationResult.GenerationConflict,
+                    repo.updateProvider(UpdateProviderRequest(id = "cred-pg-1", expectedGeneration = 99L, label = "Stale"), t0),
                 )
                 val renamed = assertIs<ProviderMutationResult.Success>(
-                    repo.updateProvider(UpdateProviderRequest(id = "cred-pg-1", label = "Work-Renamed"), t0),
+                    repo.updateProvider(
+                        UpdateProviderRequest(
+                            id = "cred-pg-1",
+                            expectedGeneration = created.generation,
+                            label = "Work-Renamed",
+                            imageModel = ProviderImageModelPatch("gpt-image-1"),
+                            extraModelIds = listOf(OpenAiModelId("extra-pg-model")),
+                            modelOverrides = listOf(ProviderModelOverrideRule("gpt-6*", contextWindow = 256_000L)),
+                        ),
+                        t0,
+                    ),
                 ).record
                 assertEquals("Work-Renamed", renamed.label)
+                assertEquals("gpt-image-1", renamed.imageModel)
+                assertEquals(listOf(OpenAiModelId("extra-pg-model")), renamed.extraModelIds)
+                assertEquals(listOf(ProviderModelOverrideRule("gpt-6*", contextWindow = 256_000L)), renamed.modelOverrides)
+                assertEquals(
+                    ProviderMutationResult.GenerationConflict,
+                    repo.updateProvider(UpdateProviderRequest(id = "cred-pg-1", expectedGeneration = created.generation, label = "StaleAgain"), t0),
+                )
 
                 // Mark RefreshFailed preserves last tokens while bumping generation via CAS
                 val t1 = Instant.parse("2026-12-04T01:00:00Z")

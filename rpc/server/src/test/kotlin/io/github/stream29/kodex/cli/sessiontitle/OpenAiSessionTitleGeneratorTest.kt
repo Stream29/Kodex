@@ -28,6 +28,13 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 val openAiSessionTitleGeneratorTest by testSuite {
+    test("required target rejects before accessing the client") {
+        val client = mockOpenAiClient { createResponse { error("Must not use fallback auth") } }
+        val result = OpenAiSessionTitleGenerator(client, requireTarget = true)
+            .generateTitle("Title this.", OpenAiModelId("test"), ReasoningEffort.Low)
+        assertEquals(SessionTitleGenerationResult.Rejected("No title provider is configured."), result)
+    }
+
     test("title requests explicitly encode medium and low effort") {
         for (effort in listOf(ReasoningEffort.Medium, ReasoningEffort.Low)) {
             lateinit var captured: ResponsesApiRequest

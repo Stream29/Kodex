@@ -4,6 +4,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
@@ -19,7 +22,6 @@ import io.github.stream29.kodex.app.runtimeconfiguration.*
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.ui.compose.RuntimeConfigurationFields
 import io.github.stream29.kodex.app.ui.compose.ComposeBuiltInSessionConfigBody
-import io.github.stream29.kodex.app.ui.compose.filterRuntimeConfigurationFailure
 import io.github.stream29.kodex.app.ui.compose.rememberComposeAgentStatusRenderer
 import io.github.stream29.kodex.cli.runtimeconfiguration.*
 import io.github.stream29.kodex.openai.*
@@ -35,7 +37,7 @@ import kotlin.time.Instant
 val offscreenRuntimeConfigurationTest by testSuite {
     for (panel in listOf(true, false)) {
         test("runtime rejection reports once and rendered controls stay interactive panel=$panel") { runtimeScene { ports, child, _ ->
-            val failures = mutableListOf<Throwable>()
+            val failures = ports.reportedFailures
             val rejection = ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy, "Backend busy")
             ports.modelResult = RuntimeConfigurationResult.Rejected(rejection, "Backend busy")
             val unexpected = IllegalArgumentException("Unexpected reconfiguration failure")
@@ -52,13 +54,12 @@ val offscreenRuntimeConfigurationTest by testSuite {
                 )
                 override val models = MutableStateFlow(emptyList<ModelInfo>())
             }
-            var current = true
+            var current by mutableStateOf(true)
             val scene = OffscreenScene.create(width = 480, height = 500) {
-                val report: (Throwable) -> Unit = { failures += it }
-                if (panel) ComposeBuiltInSessionConfigBody(agent, {}, {}, {}, report) { current }
-                else rememberComposeAgentStatusRenderer(
-                    onOperationFailure = report, isConfigurationCurrent = { current },
-                ).Configuration(child)
+                if (current) {
+                    if (panel) ComposeBuiltInSessionConfigBody(agent, null, {}, {}, onOperationFailure = { throw it }) { current }
+                    else rememberComposeAgentStatusRenderer(isConfigurationCurrent = { current }).Configuration(child, enabled = true)
+                }
             }
             try {
                 selectDefaultTier(scene)
@@ -77,21 +78,51 @@ val offscreenRuntimeConfigurationTest by testSuite {
                 selectDefaultTier(scene)
                 scene.settle { ports.tuples.size == 3 }
                 current = false
+                scene.settle { !scene.hasDescription("Runtime: test-model max fast") }
                 ports.gate?.complete(Unit)
                 scene.settle { ports.completed == 3 }
-                assertEquals(2, failures.size)
+                scene.settle { failures.size == 3 }
+                assertEquals("Backend busy", failures.last().message)
 
                 current = true
                 ports.modelResult = RuntimeConfigurationResult.Applied
                 agent.turnState.value = TurnState.NotActive
                 selectDefaultTier(scene)
                 scene.settle { ports.tuples.size == 4 && ports.completed == 4 }
-                assertEquals(2, failures.size)
+                assertEquals(3, failures.size)
             } finally {
                 scene.close()
             }
         } }
     }
+
+    test("draft probe failure preserves the diagnostic and offers retry through the provider menu") { runtimeScene { ports, child, _ ->
+        val runner = RuntimeRunnerConfiguration.Acp("acp-test", clientName = "Remote client", probeError = "Probe timed out")
+        ports.acpClients.value = listOf(
+            io.github.stream29.kodex.acp.contract.AcpClientConfig(
+                id = runner.clientConfigId, name = "Remote provider", environmentId = "local", command = "acp-test",
+                online = true, updatedAt = Instant.fromEpochMilliseconds(0),
+            ),
+        )
+        ports.runner.value = runner
+        val scene = OffscreenScene.create(width = 700, height = 480) {
+            rememberComposeAgentStatusRenderer().Configuration(child, enabled = true)
+        }
+        try {
+            scene.settle {
+                scene.hasDescription("Runtime: Remote client") && scene.nodes().any {
+                    it.config.getOrNull(SemanticsProperties.StateDescription) == "Probe timed out"
+                }
+            }
+            scene.clickDescription("Runtime: Remote client")
+            scene.settle { scene.hasDescription("Runtime: Remote provider") }
+            scene.clickDescription("Runtime: Remote provider")
+            scene.settle { scene.hasText("Retry loading options") && scene.hasText("Probe timed out") }
+            scene.click("Retry loading options")
+            scene.settle { ports.retriedAcpProbes == 1 }
+            assertTrue(ports.acpSelections.isEmpty())
+        } finally { scene.close() }
+    } }
 
     for ((width, height) in listOf(240 to 120, 320 to 160)) {
         for (fontScale in listOf(1f, 1.5f)) {
@@ -201,20 +232,20 @@ val offscreenRuntimeConfigurationTest by testSuite {
             supportedReasoningLevels = listOf(ReasoningEffortPreset(ReasoningEffort.Low, "Low")),
         )))
         val scene = OffscreenScene.create(width = 800, height = 240) {
-            RuntimeConfigurationMenuContent(child, onOperationFailure = filterRuntimeConfigurationFailure { throw it }) { RuntimeConfigurationFields(it) }
+            RuntimeConfigurationMenuContent(child, onOperationFailure = { throw it }) { RuntimeConfigurationFields(it) }
         }
         try {
-            val trigger = "Provider / Model: test-model max fast"
+            val trigger = "Runtime: test-model max fast"
             scene.settle { scene.hasDescription(trigger) }
             scene.clickDescription(trigger)
-            scene.settle { scene.hasDescription("Provider / Model: Default") }
-            scene.clickDescription("Provider / Model: Default")
-            scene.settle { scene.hasDescription("Provider / Model: first-model") || scene.hasDescription("Provider / Model: $longLabel") }
+            scene.settle { scene.hasDescription("Runtime: Default") }
+            scene.clickDescription("Runtime: Default")
+            scene.settle { scene.hasDescription("Runtime: first-model") || scene.hasDescription("Runtime: $longLabel") }
             val menu = scene.nodes().last {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Provider / Model menu") == true
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Runtime menu") == true
             }.boundsInWindow
             val row = scene.nodes().first {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Provider / Model: $longLabel") == true
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Runtime: $longLabel") == true
             }.boundsInWindow
             assertTrue(menu.width in 120f..220f, "Compact column must not stay at the original 240dp.")
             assertTrue(menu.width >= 200f, "A long label should use the available bounded column width.")
@@ -254,10 +285,10 @@ val offscreenRuntimeConfigurationTest by testSuite {
     } }
     test("both runtime triggers preserve measured focus and keyboard menu return") { runtimeScene { ports, child, _ ->
         val scene = OffscreenScene.create(width = 500, height = 240) {
-            RuntimeConfigurationMenuContent(child, onOperationFailure = filterRuntimeConfigurationFailure { throw it }) { RuntimeConfigurationFields(it) }
+            RuntimeConfigurationMenuContent(child, onOperationFailure = { throw it }) { RuntimeConfigurationFields(it) }
         }
         try {
-            val model = "Provider / Model: test-model max fast"
+            val model = "Runtime: test-model max fast"
             val questions = "Questions: ask user"
             scene.settle { scene.hasDescription(model) && scene.hasDescription(questions) }
             for (description in listOf(model, questions)) {
@@ -267,11 +298,11 @@ val offscreenRuntimeConfigurationTest by testSuite {
                 assertTrue(trigger.boundsInWindow.width >= 32f)
                 assertTrue(trigger.boundsInWindow.height >= 32f)
                 scene.clickDescription(description)
-                scene.settle { scene.hasDescription(if (description == model) "Provider / Model: Default" else "Questions: no question") }
+                scene.settle { scene.hasDescription(if (description == model) "Runtime: Default" else "Questions: no question") }
                 scene.escape()
                 scene.settle { scene.focusedDescription(description) }
                 scene.key(Key.Enter)
-                scene.settle { scene.hasDescription(if (description == model) "Provider / Model: Default" else "Questions: no question") }
+                scene.settle { scene.hasDescription(if (description == model) "Runtime: Default" else "Questions: no question") }
                 scene.escape()
                 scene.settle { scene.focusedDescription(description) }
             }
@@ -281,28 +312,28 @@ val offscreenRuntimeConfigurationTest by testSuite {
     } }
     test("runtime navigation keeps selected focus and writes one tuple only at tier leaf") { runtimeScene { ports, child, owner ->
         val scene = OffscreenScene.create {
-            RuntimeConfigurationMenuContent(child, onOperationFailure = filterRuntimeConfigurationFailure { throw it }) { RuntimeConfigurationFields(it) }
+            RuntimeConfigurationMenuContent(child, onOperationFailure = { throw it }) { RuntimeConfigurationFields(it) }
         }
         try {
-            scene.settle { scene.hasDescription("Provider / Model: test-model max fast") }
-            scene.clickDescription("Provider / Model: test-model max fast")
-            scene.settle { scene.focusedDescription("Provider / Model: Default") }
-            scene.clickDescription("Provider / Model: Default")
-            scene.settle { scene.focusedDescription("Provider / Model: test-model") }
-            scene.clickDescription("Provider / Model: test-model")
-            scene.settle { scene.focusedDescription("Provider / Model: max") }
-            assertTrue(scene.hasDescription("Provider / Model: test-model"))
-            scene.clickDescription("Provider / Model: max")
-            scene.settle { scene.focusedDescription("Provider / Model: fast") }
-            assertTrue(scene.hasDescription("Provider / Model: test-model"))
-            assertTrue(scene.hasDescription("Provider / Model: max"))
+            scene.settle { scene.hasDescription("Runtime: test-model max fast") }
+            scene.clickDescription("Runtime: test-model max fast")
+            scene.settle { scene.focusedDescription("Runtime: Default") }
+            scene.clickDescription("Runtime: Default")
+            scene.settle { scene.focusedDescription("Runtime: test-model") }
+            scene.clickDescription("Runtime: test-model")
+            scene.settle { scene.focusedDescription("Runtime: max") }
+            assertTrue(scene.hasDescription("Runtime: test-model"))
+            scene.clickDescription("Runtime: max")
+            scene.settle { scene.focusedDescription("Runtime: fast") }
+            assertTrue(scene.hasDescription("Runtime: test-model"))
+            assertTrue(scene.hasDescription("Runtime: max"))
             assertTrue(ports.tuples.isEmpty())
             scene.escape()
-            scene.settle { scene.hasDescription("Provider / Model: max") && !scene.hasDescription("Provider / Model: fast") }
+            scene.settle { scene.hasDescription("Runtime: max") && !scene.hasDescription("Runtime: fast") }
             assertTrue(ports.tuples.isEmpty())
-            scene.clickDescription("Provider / Model: max")
-            scene.settle { scene.hasDescription("Provider / Model: default") }
-            scene.clickDescription("Provider / Model: default")
+            scene.clickDescription("Runtime: max")
+            scene.settle { scene.hasDescription("Runtime: default") }
+            scene.clickDescription("Runtime: default")
             scene.settle { ports.tuples.size == 1 }
             assertEquals<List<Triple<OpenAiModelId, ReasoningEffort, ServiceTier>>>(
                 listOf(Triple(OpenAiModelId("test-model"), ReasoningEffort.Max, ServiceTier.Default)), ports.tuples,
@@ -311,7 +342,7 @@ val offscreenRuntimeConfigurationTest by testSuite {
             assertTrue(
                 scene.nodes().flatMap {
                     it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
-                }.any { it.startsWith("Provider / Model: test-model max fast") },
+                }.any { it.startsWith("Runtime: test-model max fast") },
             )
             scene.clickDescription("Questions: ask user")
             scene.settle { scene.hasDescription("Questions: no question") }
@@ -334,21 +365,21 @@ val offscreenRuntimeConfigurationTest by testSuite {
         )
         ports.setModels(listOf(ModelInfo(OpenAiModelId("other"), "Other")))
         val scene = OffscreenScene.create {
-            RuntimeConfigurationMenuContent(child, onOperationFailure = filterRuntimeConfigurationFailure { throw it }) { RuntimeConfigurationFields(it) }
+            RuntimeConfigurationMenuContent(child, onOperationFailure = { throw it }) { RuntimeConfigurationFields(it) }
         }
         try {
-            scene.settle { scene.hasDescription("Provider / Model: missing provider-effort flex") }
+            scene.settle { scene.hasDescription("Runtime: missing provider-effort flex") }
             assertTrue(ports.tuples.isEmpty())
-            scene.clickDescription("Provider / Model: missing provider-effort flex")
-            scene.settle { scene.hasDescription("Provider / Model: Default") }
-            scene.clickDescription("Provider / Model: Default")
-            scene.settle { scene.hasDescription("Provider / Model: missing") }
-            scene.clickDescription("Provider / Model: missing")
-            scene.settle { scene.hasDescription("Provider / Model: provider-effort") }
-            scene.clickDescription("Provider / Model: provider-effort")
-            scene.settle { scene.hasDescription("Provider / Model: default") }
-            assertFalse(scene.hasDescription("Provider / Model: flex"))
-            scene.clickDescription("Provider / Model: default")
+            scene.clickDescription("Runtime: missing provider-effort flex")
+            scene.settle { scene.hasDescription("Runtime: Default") }
+            scene.clickDescription("Runtime: Default")
+            scene.settle { scene.hasDescription("Runtime: missing") }
+            scene.clickDescription("Runtime: missing")
+            scene.settle { scene.hasDescription("Runtime: provider-effort") }
+            scene.clickDescription("Runtime: provider-effort")
+            scene.settle { scene.hasDescription("Runtime: default") }
+            assertFalse(scene.hasDescription("Runtime: flex"))
+            scene.clickDescription("Runtime: default")
             scene.settle { ports.tuples.size == 1 }
             assertEquals<List<Triple<OpenAiModelId, ReasoningEffort, ServiceTier>>>(
                 listOf(Triple(OpenAiModelId("missing"), ReasoningEffort.Custom("provider-effort"), ServiceTier.Default)), ports.tuples,
@@ -357,39 +388,40 @@ val offscreenRuntimeConfigurationTest by testSuite {
         } finally { scene.close() }
     } }
     for (replace in listOf(false, true)) {
-        test("runtime composition owns waits but not borrowed child replace=$replace") { runtimeScene { ports, child, owner ->
+        test("accepted runtime command survives removing or replacing its renderer replace=$replace") { runtimeScene { ports, child, owner ->
             ports.gate = CompletableDeferred()
             val replacementPorts = RuntimePorts()
             val replacement = createRuntimeConfigurationViewModel(replacementPorts, owner)
             val selected = MutableStateFlow(child)
             val scene = OffscreenScene.create {
-                RuntimeConfigurationMenuContent(selected.collectAsState().value, onOperationFailure = filterRuntimeConfigurationFailure { throw it }) {
+                RuntimeConfigurationMenuContent(selected.collectAsState().value, onOperationFailure = { throw it }) {
                     RuntimeConfigurationFields(it)
                 }
             }
             var sceneClosed = false
             try {
-                scene.settle { scene.hasDescription("Provider / Model: test-model max fast") }
-                scene.clickDescription("Provider / Model: test-model max fast")
-                scene.settle { scene.hasDescription("Provider / Model: Default") }
-                scene.clickDescription("Provider / Model: Default")
-                scene.settle { scene.hasDescription("Provider / Model: test-model") }
-                scene.clickDescription("Provider / Model: test-model")
-                scene.settle { scene.hasDescription("Provider / Model: max") }
-                scene.clickDescription("Provider / Model: max")
-                scene.settle { scene.hasDescription("Provider / Model: default") }
-                scene.clickDescription("Provider / Model: default")
+                scene.settle { scene.hasDescription("Runtime: test-model max fast") }
+                scene.clickDescription("Runtime: test-model max fast")
+                scene.settle { scene.hasDescription("Runtime: Default") }
+                scene.clickDescription("Runtime: Default")
+                scene.settle { scene.hasDescription("Runtime: test-model") }
+                scene.clickDescription("Runtime: test-model")
+                scene.settle { scene.hasDescription("Runtime: max") }
+                scene.clickDescription("Runtime: max")
+                scene.settle { scene.hasDescription("Runtime: default") }
+                scene.clickDescription("Runtime: default")
                 scene.settle { ports.tuples.size == 1 }
                 if (replace) {
                     selected.value = replacement
-                    scene.settle { ports.cancelled == 1 }
+                    scene.settle { scene.hasDescription("Runtime: test-model max fast") }
                 } else {
                     scene.close()
                     sceneClosed = true
-                    withTimeout(5_000) { while (ports.cancelled == 0) delay(1) }
                 }
-                assertEquals(1, ports.cancelled)
-                assertEquals(0, ports.completed)
+                ports.gate?.complete(Unit)
+                withTimeout(5_000) { while (ports.completed == 0) delay(1) }
+                assertEquals(0, ports.cancelled)
+                assertEquals(1, ports.completed)
                 assertFalse(child.state.value.closed)
                 assertFalse(replacement.state.value.closed)
                 assertTrue(replacementPorts.tuples.isEmpty())
@@ -458,7 +490,7 @@ private fun OffscreenScene.focusedDescription(description: String): Boolean = no
 }
 
 private suspend fun selectDefaultTier(scene: OffscreenScene) {
-    val triggerPrefix = "Provider / Model: test-model max fast"
+    val triggerPrefix = "Runtime: test-model max fast"
     scene.settle {
         scene.nodes().flatMap {
             it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
@@ -470,7 +502,7 @@ private suspend fun selectDefaultTier(scene: OffscreenScene) {
     scene.clickDescription(triggerDescription)
     val path = listOf("Default", "test-model", "max", "default")
     for (label in path) {
-        val description = "Provider / Model: $label"
+        val description = "Runtime: $label"
         scene.settle { scene.hasDescription(description) }
         scene.clickDescription(description)
     }
@@ -481,11 +513,12 @@ internal suspend fun runtimeScene(
 ) = offscreenTest {
     val ports = RuntimePorts()
     val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
-    val child = createRuntimeConfigurationViewModel(ports, owner)
+    val child = createRuntimeConfigurationViewModel(ports, owner) { ports.reportedFailures += it }
     try { block(ports, child, owner) } finally { child.close(); owner.coroutineContext.job.cancelAndJoin() }
 }
 
 internal class RuntimePorts : RuntimeConfigurationDependencies {
+    val reportedFailures = mutableListOf<Throwable>()
     override val runner = MutableStateFlow<RuntimeRunnerConfiguration>(
         RuntimeRunnerConfiguration.Responses(
             providerId = "default-provider",
@@ -509,7 +542,7 @@ internal class RuntimePorts : RuntimeConfigurationDependencies {
         listOf(
             ProviderCatalogEntry(
                 provider = defaultProvider,
-                models = listOf(
+                baseModels = listOf(
                     ModelInfo(OpenAiModelId("first-model"), "First", supportedReasoningLevels = listOf(ReasoningEffortPreset(ReasoningEffort.Low, "Low"))),
                     ModelInfo(
                         OpenAiModelId("test-model"), "Test",
@@ -525,7 +558,7 @@ internal class RuntimePorts : RuntimeConfigurationDependencies {
         providerCatalog.value = listOf(
             ProviderCatalogEntry(
                 provider = defaultProvider,
-                models = models,
+                baseModels = models,
                 catalogStatus = ModelCatalogStatus(ModelCatalogSource.BuiltIn, models.size),
             ),
         )
@@ -536,6 +569,8 @@ internal class RuntimePorts : RuntimeConfigurationDependencies {
     val modes = mutableListOf<RequestUserInputMode>()
     val acpOptions = mutableListOf<Pair<String, String>>()
     val acpSelections = mutableListOf<Pair<String, Map<String, String>>>()
+    var retriedAcpProbes = 0
+    override fun retryAcpProbe() { retriedAcpProbes++ }
     var gate: CompletableDeferred<Unit>? = null
     var modelResult: RuntimeConfigurationResult = RuntimeConfigurationResult.Applied
     var modelFailure: Throwable? = null

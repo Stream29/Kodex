@@ -12,6 +12,7 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.statement.bodyAsText
@@ -59,7 +60,7 @@ val agentCliAuthenticationTest by testSuite(compartment = { TestCompartment.Real
     }
 
     test("Background terminal can authenticate without a turn or bridge and destruction denies the next request") {
-        val fixture = CliAuthFixture().apply { terminal = true }
+        val fixture = CliAuthFixture(terminalHost = true).apply { terminal = true }
         fixture.withAuth {
             assertEquals(HttpStatusCode.OK, client.post("/cli") { header(HttpHeaders.Authorization, fixture.bearer) }.status)
             fixture.terminal = false
@@ -74,13 +75,29 @@ val agentCliAuthenticationTest by testSuite(compartment = { TestCompartment.Real
         }
     }
 
-    test("Disconnect and generation replacement deny a terminal credential on the next request") {
-        val fixture = CliAuthFixture().apply { terminal = true }
+    test("Disconnect and generation replacement deny a generation-bound credential on the next request") {
+        val fixture = CliAuthFixture().apply { bridge = host }
         fixture.withAuth {
             assertEquals(HttpStatusCode.OK, client.post("/cli") { header(HttpHeaders.Authorization, fixture.bearer) }.status)
             fixture.generation = null
             assertEquals(HttpStatusCode.Unauthorized, client.post("/cli") { header(HttpHeaders.Authorization, fixture.bearer) }.status)
             fixture.generation = ConnectionGeneration(2)
+            assertEquals(HttpStatusCode.Unauthorized, client.post("/cli") { header(HttpHeaders.Authorization, fixture.bearer) }.status)
+        }
+    }
+
+    test("Disconnect and generation replacement preserve a terminal-bound credential until exit or environment relocation") {
+        val fixture = CliAuthFixture(terminalHost = true).apply { terminal = true }
+        fixture.withAuth {
+            assertEquals(HttpStatusCode.OK, client.post("/cli") { header(HttpHeaders.Authorization, fixture.bearer) }.status)
+            fixture.generation = null
+            assertEquals(HttpStatusCode.OK, client.post("/cli") { header(HttpHeaders.Authorization, fixture.bearer) }.status)
+            fixture.generation = ConnectionGeneration(2)
+            assertEquals(HttpStatusCode.OK, client.post("/cli") { header(HttpHeaders.Authorization, fixture.bearer) }.status)
+            fixture.agent = AgentCliHostAgent(completed = false, "other-environment")
+            assertEquals(HttpStatusCode.Unauthorized, client.post("/cli") { header(HttpHeaders.Authorization, fixture.bearer) }.status)
+            fixture.agent = AgentCliHostAgent(completed = false, fixture.host.environmentId.value)
+            fixture.terminal = false
             assertEquals(HttpStatusCode.Unauthorized, client.post("/cli") { header(HttpHeaders.Authorization, fixture.bearer) }.status)
         }
     }
@@ -100,8 +117,8 @@ val agentCliAuthenticationTest by testSuite(compartment = { TestCompartment.Real
 
     test("Generation replacement during a positive execution-host lookup fails closed") {
         val fixture = CliAuthFixture().apply {
-            terminal = true
-            onTerminalRead = { generation = ConnectionGeneration(2) }
+            bridge = host
+            onBridgeRead = { generation = ConnectionGeneration(2) }
         }
         fixture.withAuth {
             assertEquals(HttpStatusCode.Unauthorized, client.post("/cli") { header(HttpHeaders.Authorization, fixture.bearer) }.status)
@@ -109,7 +126,7 @@ val agentCliAuthenticationTest by testSuite(compartment = { TestCompartment.Real
     }
 
     test("Revocation during a positive execution-host lookup fails closed") {
-        val fixture = CliAuthFixture().apply {
+        val fixture = CliAuthFixture(terminalHost = true).apply {
             terminal = true
             onTerminalRead = { assertTrue(registry.revokeByCredentialId(issued.credentialId)) }
         }
@@ -119,7 +136,7 @@ val agentCliAuthenticationTest by testSuite(compartment = { TestCompartment.Real
     }
 
     test("Expiry during a positive execution-host lookup fails closed at the TTL boundary") {
-        val fixture = CliAuthFixture().apply {
+        val fixture = CliAuthFixture(terminalHost = true).apply {
             terminal = true
             onTerminalRead = { now = issued.expiresAt }
         }
@@ -129,7 +146,7 @@ val agentCliAuthenticationTest by testSuite(compartment = { TestCompartment.Real
     }
 
     test("Captured AgentCli credential rechecks live host and expiry for long-lived work") {
-        val fixture = CliAuthFixture().apply { terminal = true }
+        val fixture = CliAuthFixture(terminalHost = true).apply { terminal = true }
         val active = checkNotNull(fixture.registry.verify(fixture.issued.plaintextToken))
         assertTrue(fixture.registry.isAuthorized(active, fixture.liveness::isLiveHost))
         fixture.terminal = false
@@ -183,7 +200,7 @@ val agentCliAuthenticationTest by testSuite(compartment = { TestCompartment.Real
     }
 
     test("A durable legacy AgentCli row cannot authenticate as an in-memory host credential") {
-        val fixture = CliAuthFixture().apply { terminal = true }
+        val fixture = CliAuthFixture(terminalHost = true).apply { terminal = true }
         fixture.withAuth {
             assertEquals(
                 HttpStatusCode.Unauthorized,
@@ -193,14 +210,27 @@ val agentCliAuthenticationTest by testSuite(compartment = { TestCompartment.Real
     }
 }
 
-private class CliAuthFixture {
-    val host = AgentCliHostKey(AgentId(17), "invocation", EnvironmentId("environment"), ConnectionGeneration(1))
+private class CliAuthFixture(
+    terminalHost: Boolean = false,
+) {
+    val host = if (terminalHost) {
+        AgentCliHostKey(
+            agentId = AgentId(17),
+            invocationId = "invocation",
+            environmentId = EnvironmentId("environment"),
+            connectionGeneration = null,
+            terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+        )
+    } else {
+        AgentCliHostKey(AgentId(17), "invocation", EnvironmentId("environment"), ConnectionGeneration(1))
+    }
     var now = Instant.parse("2026-12-11T00:00:00Z")
     var agent: AgentCliHostAgent? = AgentCliHostAgent(completed = false, host.environmentId.value)
-    var generation: ConnectionGeneration? = host.connectionGeneration
+    var generation: ConnectionGeneration? = ConnectionGeneration(1)
     var turn: TurnState = TurnState.NotActive
     var bridge: AgentCliHostKey? = null
     var terminal = false
+    var onBridgeRead: () -> Unit = {}
     var onTerminalRead: () -> Unit = {}
 
     val registry = AgentCliCredentialRegistry(clock = object : Clock {
@@ -213,7 +243,10 @@ private class CliAuthFixture {
         readAgent = { assertEquals(host.agentId, it); agent },
         activeGeneration = { assertEquals(host.environmentId, it); generation },
         readTurnState = { assertEquals(host.agentId, it); turn },
-        hasLiveBridge = { it == bridge },
+        hasLiveBridge = {
+            onBridgeRead()
+            it == bridge
+        },
         hasLiveTerminal = {
             assertEquals(host, it)
             onTerminalRead()

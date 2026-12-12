@@ -1,7 +1,10 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Instant
@@ -13,11 +16,18 @@ public inline val UnifiedSessionGroupSummary.key: SessionGroupKey
 
 public expect fun defaultSessionCatalogEnvironmentsState(): StateFlow<List<EnvironmentDescriptor>>
 
+/** `running` is runtime turn activity, not the display group or environment's reachability. */
+@Suppress("NOTHING_TO_INLINE")
+public inline fun canDeleteSession(running: Boolean): Boolean = !running
+
+/** A global/unbound directory action has no environment constraint; a named target must be online. */
+@Suppress("NOTHING_TO_INLINE")
+public inline fun canStartSessionIn(environmentId: String?, status: EnvironmentStatus?): Boolean =
+    environmentId.isNullOrBlank() || status == EnvironmentStatus.Online
+
 /** Authoritative catalog snapshots and their independent BusinessWire invalidation feed. */
 public interface SessionGroupReads {
     public val environments: StateFlow<List<EnvironmentDescriptor>>
-    /** Optional ACP inventory projection keyed by client configuration ID. */
-    public val acpClientNames: StateFlow<Map<String, String>>? get() = null
 
     /**
      * G87 (`StatelessSessionBusiness.observeSessionCatalog`): subscribe before reading snapshots.
@@ -45,9 +55,14 @@ public data class SessionCatalogRow(
     public val createdAt: Instant?,
     public val runnerKind: SessionRunnerKind = SessionRunnerKind.Responses,
     public val clientConfigId: String? = null,
-    public val clientName: String? = null,
     public val environmentDisplayName: String? = null,
+    public val completionStatus: AgentCompletionOutcome? = AgentCompletionOutcome.Success.takeIf { archived },
 ) {
+    public val completionLabel: String? get() = when (completionStatus) {
+        AgentCompletionOutcome.Success -> "Completed"
+        AgentCompletionOutcome.Failure -> "Failed"
+        null -> null
+    }
     /** For display only. Actions and keys must use [rootAgentId]. */
     public val displayId: Int get() = rootAgentId.value
     public val title: String get() = name?.takeIf { it.isNotBlank() } ?: "Session $displayId"
@@ -56,10 +71,6 @@ public data class SessionCatalogRow(
     public val environmentDisplayLabel: String?
         get() = environmentDisplayName?.takeIf(String::isNotBlank)
             ?: environmentId.takeIf(String::isNotBlank)?.let { if (EnvironmentUuid.matches(it)) "${it.take(8)}…" else it }
-    public val acpRunnerLabel: String?
-        get() = if (runnerKind == SessionRunnerKind.Acp) {
-            clientName?.takeIf(String::isNotBlank)?.let { "ACP ($it)" } ?: "ACP"
-        } else null
 }
 
 private val EnvironmentUuid = Regex("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")

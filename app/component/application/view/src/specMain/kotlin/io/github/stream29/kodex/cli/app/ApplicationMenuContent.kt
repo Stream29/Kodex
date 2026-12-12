@@ -42,6 +42,7 @@ public sealed interface ApplicationMenuEntry {
     public data class Information(override val key: String, public val lines: List<String>) : ApplicationMenuEntry
     public data class Action(
         override val key: String, public val label: String, public val enabled: Boolean = true,
+        public val destructive: Boolean = false,
         public val onClick: () -> Unit,
     ) : ApplicationMenuEntry
 }
@@ -70,6 +71,7 @@ public interface ApplicationMenuRenderer {
 public expect fun applicationTabMenuEntries(
     rootAgentId: AgentId, createdAt: String?, updatedAt: String?,
     onRename: () -> Unit, onClose: () -> Unit, onCloseAndArchive: () -> Unit, onDelete: () -> Unit,
+    sessionName: String? = null, canDelete: Boolean = true,
 ): List<ApplicationMenuEntry>
 
 public expect fun applicationHistoryMenuEntries(

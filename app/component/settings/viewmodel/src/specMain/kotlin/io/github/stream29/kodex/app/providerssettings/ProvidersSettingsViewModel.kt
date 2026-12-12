@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.providerssettings
 
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
@@ -18,11 +19,15 @@ import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Instant
+
+/** Standard message displayed when an optimistic CAS update hits a provider generation conflict. */
+public const val ProviderGenerationConflictMessage: String = "Changed elsewhere, reload"
 
 /**
  * Host-owned read sources and backend mutation ports for `Settings > Providers`,
@@ -33,7 +38,7 @@ import kotlin.time.Instant
  * these borrowed host sources.
  */
 public interface ProvidersSettingsDataSource {
-    /** Per-provider summaries paired with their isolated model catalogs and statuses. */
+    /** Per-provider summaries paired with their isolated base model catalogs and statuses. */
     public val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>
 
     /** Global cloud tool routing settings (`BackendSettings.toolRouting`). */
@@ -43,7 +48,6 @@ public interface ProvidersSettingsDataSource {
     public val environments: StateFlow<List<EnvironmentDescriptor>>
 
     /** Application-owned shared failure flag. */
-    public val operationFailure: StateFlow<Boolean>
 
     /** Request opening the host OAuth / Device Code login overlay for [target]. */
     public fun openChatGptOAuthLogin(target: OpenAiOAuthTarget): Unit
@@ -74,6 +78,8 @@ public interface ProvidersSettingsDataSource {
 
     /** List registered ACP client profiles. */
     public suspend fun listAcpClientConfigs(): List<AcpClientConfig>
+    public fun observeAcpClientAccountUsage(clientId: String): Flow<AcpAccountUsageState>
+    public suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long? = null): Unit
 
     /** Create or update an ACP client profile. */
     public suspend fun upsertAcpClientConfig(
@@ -92,13 +98,12 @@ public interface ProvidersSettingsDataSource {
     public suspend fun probeAcpClientConfigOptions(id: String): AcpClientConfig
 
     /** Admit a CAS update to `BackendSettings.toolRouting`. */
-    public fun admitToolRouting(expected: ToolRoutingSettings, requested: ToolRoutingSettings): Boolean
+    public fun admitToolRouting(expected: ToolRoutingSettings, requested: ToolRoutingSettings)
 
     /** Report a non-cancellation failure to the shared host failure authority. */
     public fun reportFailure(failure: Throwable): Unit
 
     /** Acknowledge the shared failure authority. */
-    public fun dismissFailure(): Unit
 }
 
 /** Transient connectivity-test status for one cloud provider. */
@@ -116,17 +121,15 @@ public data class ProviderModelRefreshState(
     public val error: String? = null,
 )
 
-/** Selectable compaction strategy variant for provider editors and details modals. */
+/** Selectable compaction strategy variant for provider editors and details views. */
 public enum class CompactionStrategyKind {
     RemoteV2,
     LocalSummary,
     Disabled,
 }
 
-/** Mutable modal draft for adding a Codex API provider or editing an existing provider. */
-public data class ProviderEditorDraft(
-    public val providerId: String? = null,
-    public val protocol: ProviderProtocol = ProviderProtocol.CodexApi,
+/** Draft for creating a new Codex API relay provider. */
+public data class AddCodexApiDraft(
     public val label: String = "",
     public val baseUrl: String = "",
     public val apiKey: String = "",
@@ -134,10 +137,23 @@ public data class ProviderEditorDraft(
     public val compactionKind: CompactionStrategyKind = CompactionStrategyKind.LocalSummary,
     public val summaryModel: String = "",
     public val imageModel: String = "",
-    public val customModelsText: String = "",
-) {
-    public val isNew: Boolean get() = providerId == null
-}
+)
+
+/** Draft for editing connection metadata (Codex API label/baseUrl/apiKey, or OAuth rename). */
+public data class ConnectionDraft(
+    public val protocol: ProviderProtocol,
+    public val label: String = "",
+    public val baseUrl: String = "",
+    public val apiKey: String = "",
+)
+
+/** Draft for creating or editing a single provider model override rule. */
+public data class RuleDraft(
+    public val pattern: String = "",
+    public val contextWindowText: String = "",
+    public val usablePercentText: String = "",
+    public val autoCompactionLimitText: String = "",
+)
 
 /** Mutable modal draft for adding or editing an ACP client profile. */
 public data class AcpClientEditorDraft(
@@ -152,53 +168,87 @@ public data class AcpClientEditorDraft(
     public val isNew: Boolean get() = clientId == null
 }
 
-/** Active modal surface owned by `ProvidersSettingsViewModel`. */
-public sealed interface ProvidersSettingsDialog {
-    public data object Hidden : ProvidersSettingsDialog
+/** Primary route axis for `Settings > Providers` (L1 Overview vs L2 in-place ProviderDetail). */
+public sealed interface ProvidersRoute {
+    public data object Overview : ProvidersRoute
+    public data class ProviderDetail(public val providerId: String) : ProvidersRoute
+    public data class AcpClientDetail(public val clientId: String) : ProvidersRoute
+}
 
-    public data class ProviderDetails(
-        public val token: Long,
-        public val providerId: String,
-        public val usage: SettingsAccountUsageState = SettingsAccountUsageState.Unavailable,
-        public val updating: Boolean = false,
-        public val error: String? = null,
-    ) : ProvidersSettingsDialog
+/** Secondary modal axis owned by `ProvidersSettingsViewModel`, orthogonal to [ProvidersRoute]. */
+public sealed interface ProvidersDialog {
+    public data object Hidden : ProvidersDialog
 
-    public data class EditProvider(
+    public data class AddCodexApi(
         public val token: Long,
-        public val draft: ProviderEditorDraft,
+        public val draft: AddCodexApiDraft,
         public val saving: Boolean = false,
         public val error: String? = null,
-    ) : ProvidersSettingsDialog
+    ) : ProvidersDialog
+
+    public data class EditConnection(
+        public val token: Long,
+        public val providerId: String,
+        public val expectedGeneration: Long,
+        public val draft: ConnectionDraft,
+        public val saving: Boolean = false,
+        public val error: String? = null,
+        public val generationConflict: Boolean = false,
+    ) : ProvidersDialog
+
+    public data class EditImageModel(
+        public val token: Long,
+        public val providerId: String,
+        public val expectedGeneration: Long,
+        public val imageModel: String,
+        public val saving: Boolean = false,
+        public val error: String? = null,
+        public val generationConflict: Boolean = false,
+    ) : ProvidersDialog
+
+    public data class EditRule(
+        public val token: Long,
+        public val providerId: String,
+        public val expectedGeneration: Long,
+        public val ruleIndex: Int?,
+        public val draft: RuleDraft,
+        public val saving: Boolean = false,
+        public val error: String? = null,
+        public val generationConflict: Boolean = false,
+    ) : ProvidersDialog
+
+    public data class AddExtraModel(
+        public val token: Long,
+        public val providerId: String,
+        public val expectedGeneration: Long,
+        public val modelId: String = "",
+        public val saving: Boolean = false,
+        public val error: String? = null,
+        public val generationConflict: Boolean = false,
+    ) : ProvidersDialog
 
     public data class DeleteProvider(
         public val token: Long,
         public val provider: ProviderSummary,
         public val deleting: Boolean = false,
         public val error: String? = null,
-    ) : ProvidersSettingsDialog
-
-    public data class AcpClientDetails(
-        public val token: Long,
-        public val clientId: String,
-        public val probing: Boolean = false,
-        public val probeError: String? = null,
-        public val probedOptionNames: List<String>? = null,
-    ) : ProvidersSettingsDialog
+    ) : ProvidersDialog
 
     public data class EditAcpClient(
         public val token: Long,
         public val draft: AcpClientEditorDraft,
         public val saving: Boolean = false,
+        public val probing: Boolean = false,
+        public val probeError: String? = null,
         public val error: String? = null,
-    ) : ProvidersSettingsDialog
+    ) : ProvidersDialog
 
     public data class DeleteAcpClient(
         public val token: Long,
         public val client: AcpClientConfig,
         public val deleting: Boolean = false,
         public val error: String? = null,
-    ) : ProvidersSettingsDialog
+    ) : ProvidersDialog
 }
 
 /** Complete read-only UI projection for `Settings > Providers`. */
@@ -211,8 +261,18 @@ public data class ProvidersSettingsState(
     public val toolRouting: ToolRoutingSettings = ToolRoutingSettings(),
     public val testStates: Map<String, ProviderConnectionTestState> = emptyMap(),
     public val catalogRefreshStates: Map<String, ProviderModelRefreshState> = emptyMap(),
-    public val dialog: ProvidersSettingsDialog = ProvidersSettingsDialog.Hidden,
-    public val operationFailure: Boolean = false,
+    public val route: ProvidersRoute = ProvidersRoute.Overview,
+    public val returnFocusProviderId: String? = null,
+    public val returnFocusAcpClientId: String? = null,
+    public val acpClientUsage: AcpAccountUsageState? = null,
+    public val acpClientProbing: Boolean = false,
+    public val acpClientProbeError: String? = null,
+    public val detailUsage: SettingsAccountUsageState = SettingsAccountUsageState.Unavailable,
+    public val detailUpdating: Boolean = false,
+    public val detailError: String? = null,
+    public val showAllEffectiveModels: Boolean = false,
+    public val rememberedSummaryModels: Map<String, OpenAiModelId> = emptyMap(),
+    public val dialog: ProvidersDialog = ProvidersDialog.Hidden,
     public val closed: Boolean = false,
 ) {
     public val providers: List<ProviderSummary>
@@ -223,64 +283,107 @@ public data class ProvidersSettingsState(
 
     public val imageProviders: List<ProviderSummary>
         get() = providers.filter { ProviderCapability.Image in it.capabilities }
+
+    public val activeDetailEntry: ProviderCatalogEntry?
+        get() = (route as? ProvidersRoute.ProviderDetail)?.let { detail ->
+            providerCatalogs.firstOrNull { it.provider.id == detail.providerId }
+        }
+
+    public val activeDetailProvider: ProviderSummary?
+        get() = activeDetailEntry?.provider
 }
 
 /**
  * Dispatcher-confined interaction owner for `Settings > Providers`.
  *
- * Manages three sections:
- * 1. Cloud Providers (ChatGPT OAuth & Codex API Relay), including details, capabilities,
- *    compaction strategy, model catalog refresh, connection test, OAuth relogin/usage/reset,
- *    create/edit, and delete.
- * 2. ACP clients, including add/edit/probe/delete.
- * 3. Tool routing (Web search & Image generation providers persisted via `BackendSettings.toolRouting`).
+ * Separates primary navigation ([ProvidersRoute]) from modal editing ([ProvidersDialog]) so
+ * OAuth re-login retains the current provider detail route, Esc navigates back layer by layer,
+ * and every mutation sends optimistic CAS `expectedGeneration` without page-level dirty state.
  */
 public interface ProvidersSettingsViewModel : AutoCloseable {
     public val state: StateFlow<ProvidersSettingsState>
 
-    /** Active per-provider usage reset modal child when opened from an OAuth provider's details. */
+    /** Active per-provider usage reset modal child when opened from an OAuth provider detail page. */
     public val usageReset: StateFlow<UsageResetViewModel?>
 
-    /** Activates page-entry refresh for ACP clients. */
+    /** Activates page-entry refresh for ACP clients and resumes active detail observations. */
     public fun showPage(): Unit
 
-    /** Dismisses unaccepted modal interactions when navigating away from `Providers`. */
+    /** Dismisses transient dialogs and pauses detail observations when leaving `Providers` while preserving route. */
     public fun hidePage(): Unit
+
+    /** Navigates from L1 Overview into L2 ProviderDetail for [providerId]. */
+    public fun openProviderDetail(providerId: String): Unit
+    public fun openAcpClientDetail(clientId: String): Unit
+    public fun refreshAcpClientUsage(clientId: String): Unit
+
+    /** Navigates from L2 ProviderDetail back to L1 Overview, flagging the originating row for focus restoration. */
+    public fun navigateToOverview(): Unit
+
+    /**
+     * Layered Esc handler: closes usage reset -> closes active modal -> navigates back to Overview.
+     * Returns `true` if handled locally, or `false` when already on Overview with no dialog open.
+     */
+    public fun handleEscape(): Boolean
 
     /** Dismisses only the modal matching [token]. */
     public fun dismissDialog(token: Long): Unit
 
-    /** Acknowledges the shared failure authority. */
-    public fun dismissFailure(): Unit
+    /** Reloads the modal matching [token] from the latest provider summary after a CAS conflict. */
+    public fun reloadDialog(token: Long): Unit
+
+    /** Clears the inline detail error banner on L2. */
+    public fun dismissDetailError(): Unit
+
+    /** Toggles whether L2 Effective models shows all catalog models or only overridden models. */
+    public fun setShowAllEffectiveModels(showAll: Boolean): Unit
 
     /** Starts ChatGPT OAuth / Device Code login flow for a new provider. */
     public fun requestAddChatGptOAuth(label: String? = null): Unit
 
-    /** Starts ChatGPT OAuth re-login flow for an existing [providerId]. */
+    /** Starts ChatGPT OAuth re-login flow for an existing [providerId], preserving [ProvidersRoute]. */
     public fun requestReloginProvider(providerId: String): Unit
 
     /** Opens the Add Codex API provider modal. */
     public fun openAddCodexApi(): Unit
 
-    /** Opens the Provider Details modal for [providerId]. */
-    public fun openProviderDetails(providerId: String): Unit
+    /** Updates the active Add Codex API modal draft matching [token]. */
+    public fun updateAddCodexApiDraft(token: Long, transform: (AddCodexApiDraft) -> AddCodexApiDraft): Unit
 
-    /** Opens the Edit Provider modal for [providerId]. */
-    public fun openEditProvider(providerId: String): Unit
+    /** Validates and creates a Codex API provider for the modal matching [token]. */
+    public fun saveAddCodexApi(token: Long): Unit
 
-    /** Updates the active provider editor draft matching [token]. */
-    public fun updateProviderDraft(token: Long, transform: (ProviderEditorDraft) -> ProviderEditorDraft): Unit
+    /** Opens the Edit Connection / Rename modal for [providerId]. */
+    public fun openEditConnection(providerId: String): Unit
 
-    /** Validates and persists the provider editor draft matching [token]. */
-    public fun saveProviderDraft(token: Long): Unit
+    /** Updates the active connection edit draft matching [token]. */
+    public fun updateConnectionDraft(token: Long, transform: (ConnectionDraft) -> ConnectionDraft): Unit
 
-    /** Toggles one [capability] on [providerId] while enforcing protocol bounds and non-empty set. */
+    /** Validates and atomically submits connection changes with CAS `expectedGeneration`. */
+    public fun saveConnectionDraft(token: Long): Unit
+
+    /** Opens the Edit Image Model modal for [providerId]. */
+    public fun openEditImageModel(providerId: String): Unit
+
+    /** Updates the image model text in the modal matching [token]. */
+    public fun updateImageModelDraft(token: Long, imageModel: String): Unit
+
+    /** Submits whole-value image model replacement with CAS `expectedGeneration`. */
+    public fun saveImageModel(token: Long): Unit
+
+    /** Toggles one [capability] on [providerId] immediately with CAS `expectedGeneration`. */
     public fun toggleProviderCapability(providerId: String, capability: ProviderCapability, enabled: Boolean): Unit
 
-    /** Updates the compaction strategy cohesive to [providerId]. */
+    /** Switches compaction strategy kind on [providerId] immediately with CAS, retaining prior LocalSummary model. */
+    public fun setProviderCompactionKind(providerId: String, kind: CompactionStrategyKind): Unit
+
+    /** Selects the LocalSummary model (`null` = Session model) on [providerId] immediately with CAS. */
+    public fun setProviderSummaryModel(providerId: String, model: OpenAiModelId?): Unit
+
+    /** Updates the full compaction strategy on [providerId] immediately with CAS `expectedGeneration`. */
     public fun setProviderCompactionStrategy(providerId: String, strategy: ProviderCompactionStrategy): Unit
 
-    /** Runs a `/models` connectivity test for [providerId]. */
+    /** Runs a `/models` connectivity test for saved configuration of [providerId]. */
     public fun testProviderConnection(providerId: String): Unit
 
     /** Refreshes the isolated model catalog for [providerId]. */
@@ -295,6 +398,36 @@ public interface ProvidersSettingsViewModel : AutoCloseable {
     /** Dismisses the active per-provider usage reset modal unless consumption is active. */
     public fun dismissUsageReset(): Unit
 
+    /** Opens the Add Extra Model ID modal for [providerId]. */
+    public fun openAddExtraModel(providerId: String): Unit
+
+    /** Updates the model ID draft in the Add Extra Model modal matching [token]. */
+    public fun updateAddExtraModelDraft(token: Long, modelId: String): Unit
+
+    /** Validates and appends the extra model ID with CAS `expectedGeneration`. */
+    public fun saveAddExtraModel(token: Long): Unit
+
+    /** Removes [modelId] from [providerId]'s extra model IDs immediately with CAS `expectedGeneration`. */
+    public fun removeExtraModelId(providerId: String, modelId: OpenAiModelId): Unit
+
+    /** Opens the Add Override Rule modal for [providerId]. */
+    public fun openAddRule(providerId: String): Unit
+
+    /** Opens the Edit Override Rule modal for [ruleIndex] on [providerId]. */
+    public fun openEditRule(providerId: String, ruleIndex: Int): Unit
+
+    /** Updates the active override rule draft matching [token]. */
+    public fun updateRuleDraft(token: Long, transform: (RuleDraft) -> RuleDraft): Unit
+
+    /** Validates and saves the full modelOverrides list atomically with CAS `expectedGeneration`. */
+    public fun saveRuleDraft(token: Long): Unit
+
+    /** Moves the rule currently edited in [token] by [delta] (`-1` up, `+1` down) and writes atomically with CAS. */
+    public fun moveRuleInDialog(token: Long, delta: Int): Unit
+
+    /** Removes the rule currently edited in [token] and writes atomically with CAS `expectedGeneration`. */
+    public fun removeRuleInDialog(token: Long): Unit
+
     /** Opens delete confirmation for [providerId]. */
     public fun requestDeleteProvider(providerId: String): Unit
 
@@ -307,10 +440,7 @@ public interface ProvidersSettingsViewModel : AutoCloseable {
     /** Opens the Add ACP client modal. */
     public fun openAddAcpClient(defaultEnvironmentId: String? = null): Unit
 
-    /** Opens the ACP client details modal for [clientId]. */
-    public fun openAcpClientDetails(clientId: String): Unit
-
-    /** Opens the Edit ACP client modal for [clientId]. */
+    /** Opens the unified Edit/Probe/Delete ACP client modal for [clientId]. */
     public fun openEditAcpClient(clientId: String): Unit
 
     /** Updates the active ACP client editor draft matching [token]. */
@@ -319,7 +449,7 @@ public interface ProvidersSettingsViewModel : AutoCloseable {
     /** Validates and persists the ACP client editor draft matching [token]. */
     public fun saveAcpClientDraft(token: Long): Unit
 
-    /** Probes live config options for [clientId]. */
+    /** Probes live config options for [clientId] inside the unified Edit ACP client modal. */
     public fun probeAcpClientOptions(clientId: String): Unit
 
     /** Opens delete confirmation for ACP client [clientId]. */

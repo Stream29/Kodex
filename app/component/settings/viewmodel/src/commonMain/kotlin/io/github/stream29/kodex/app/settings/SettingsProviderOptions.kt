@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.settings
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.OpenAiModelId

@@ -89,6 +89,9 @@ private class InMemoryTimeline(
 
     fun latestSettings(): KodexAgentSettings? = latestRecord<KodexAgentSettings>()?.commit as? KodexAgentSettings
 
+    fun latestPending(): List<PendingRecord> =
+        (latestRecord<UnstableSnapshot>()?.commit as? UnstableSnapshot)?.events.orEmpty()
+
     private fun syncExecution(settings: KodexAgentSettings?) {
         if (settings != null) execution = settings.cwd to settings.runner.providerConfig
     }
@@ -247,6 +250,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
         }
 
     private fun InMemoryTimeline.appendNotifying(commits: List<AgentCommit>, timestamp: Instant): Int {
+        validateCommitBatch(commits)
         val group = append(commits, timestamp)
         group.records.singleOrNull { it.commit is UnstableSnapshot }?.let(onUnstableChanged)
         return group.index
@@ -259,7 +263,6 @@ public actual class InMemoryKodexAgentStorage private constructor(
     ): Unit = access {
         requireRevertClock(expectedRevertClock)
         check(headIndex == -1) { "AgentStorage is already initialized." }
-        validateCommitBatch(commits)
         appendNotifying(commits, timestamp)
     }
 
@@ -271,8 +274,17 @@ public actual class InMemoryKodexAgentStorage private constructor(
         timestamp: Instant,
     ): Int = access {
         requireFrontier(revertClock, turnClock, mainTrackIndex)
-        validateCommitBatch(commits)
         appendNotifying(commits, timestamp)
+    }
+
+    public actual override suspend fun addPendingIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        pending: PendingRecord,
+        timestamp: Instant,
+    ): Int = access {
+        requireFrontier(revertClock, turnClock, mainTrackIndex = null)
+        appendNotifying(listOf(UnstableSnapshot(latestPending() + pending)), timestamp)
     }
 
     public actual override suspend fun settlePendingIfAt(
@@ -281,10 +293,13 @@ public actual class InMemoryKodexAgentStorage private constructor(
         pending: PendingRecord,
         completed: AgentCommit.CompletedTool?,
         timestamp: Instant,
+        trailingCommits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
     ): Int = access {
         requireFrontier(revertClock, turnClock, mainTrackIndex = null)
         val remaining = editPending(pending) { removeAt(it) }
-        appendNotifying(listOfNotNull(UnstableSnapshot(remaining), completed), timestamp)
+        val settings = settingsPatch(patchSettings, trailingCommits)
+        appendNotifying(listOfNotNull(UnstableSnapshot(remaining), completed, settings) + trailingCommits, timestamp)
     }
 
     public actual override suspend fun replacePendingIfAt(
@@ -303,10 +318,37 @@ public actual class InMemoryKodexAgentStorage private constructor(
         pending: PendingRecord,
         edit: MutableList<PendingRecord>.(Int) -> Unit,
     ): List<PendingRecord> {
-        val events = (latestRecord<UnstableSnapshot>()?.commit as? UnstableSnapshot)?.events.orEmpty()
+        val events = latestPending()
         val position = events.indexOf(pending)
         if (position < 0) throw PendingRecordMismatchException()
         return events.toMutableList().apply { edit(position) }
+    }
+
+    public actual override suspend fun patchSettingsIfAt(
+        expectedRevertClock: RevertClock,
+        expectedTurnClock: TurnClock?,
+        trailingCommits: List<AgentCommit>,
+        timestamp: Instant,
+        transform: (KodexAgentSettings) -> KodexAgentSettings?,
+    ): Int? = access {
+        if (expectedTurnClock == null) requireRevertClock(expectedRevertClock)
+        else requireFrontier(expectedRevertClock, expectedTurnClock, mainTrackIndex = null)
+        val commits = listOfNotNull(settingsPatch(transform, trailingCommits)) + trailingCommits
+        if (commits.isEmpty()) null else appendNotifying(commits, timestamp)
+    }
+
+    private fun InMemoryTimeline.settingsPatch(
+        transform: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+        trailingCommits: List<AgentCommit>,
+    ): KodexAgentSettings? {
+        require(trailingCommits.none { it is KodexAgentSettings }) { "Settings must be changed through the patch." }
+        if (transform == null) return null
+        val current = checkNotNull(latestSettings()) { "No settings snapshot to patch." }
+        val updated = transform(current) ?: return null
+        require(updated.cwd == current.cwd && updated.runner.providerConfig == current.runner.providerConfig) {
+            "Settings patch must not change the execution binding."
+        }
+        return updated.takeUnless { it == current }
     }
 
     public actual override suspend fun revertTo(

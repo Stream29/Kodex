@@ -61,6 +61,7 @@ public enum class OpenAiFailureReason {
     ServerError,
     RateLimitExceeded,
     InsufficientQuota,
+    InvalidEncryptedContent,
     InvalidRequest,
     AuthenticationError,
     ContextLengthExceeded,

@@ -23,7 +23,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.mcpsettings.*
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsStatus
-import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
 import io.github.stream29.kodex.app.settings.contract.asMcpServerSettingsState
 import io.github.stream29.kodex.app.ui.compose.rememberComposeMcpDialogRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSettingsRenderer
@@ -42,7 +41,7 @@ val offscreenMcpSettingsTest by testSuite {
         var deletes = 0
         val visible = mutableStateOf(true)
         val scene = OffscreenScene.create {
-            if (visible.value) rememberComposeMcpDialogRenderer().Deleting(mcpServer(), null,
+            if (visible.value) rememberComposeMcpDialogRenderer().Deleting(mcpServer(), null, false,
                 { dismissals++; visible.value = false }, { deletes++ })
         }
         try {
@@ -62,7 +61,7 @@ val offscreenMcpSettingsTest by testSuite {
         var closes = 0
         val scene = OffscreenScene.create(width = 320, height = 240) {
             CompositionLocalProvider(LocalDensity provides Density(1f, 1.5f)) {
-                rememberComposeMcpDialogRenderer().Details(mcpServer().copy(serverName = name),
+                rememberComposeMcpDialogRenderer().Details(mcpServer().copy(serverName = name), emptyList(), null, false,
                     { closes++ }, {}, {}, {}, {}, {}, {}, {}, null)
             }
         }
@@ -118,7 +117,7 @@ val offscreenMcpSettingsTest by testSuite {
                 val token = assertIs<McpSettingsDialog.Editing>(child.state.value.dialog).token
                 child.updateDraft(token) { it.copy(oauthEnabled = true) }
                 val rejection = "Synthetic queue rejection with complete explanation. ".repeat(12)
-                ports.admission = SettingsWriteAdmission.Rejected(rejection)
+                ports.failure = IllegalStateException(rejection)
                 val scene = OffscreenScene.create(width = width, height = height) {
                     CompositionLocalProvider(LocalDensity provides Density(1f, fontScale)) {
                         McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer(), ports.environments)
@@ -134,7 +133,7 @@ val offscreenMcpSettingsTest by testSuite {
                     scene.editMcpField("URL", "https://example.invalid/mcp")
                     scene.focusMcpAction("Save")
                     scene.key(Key.Enter)
-                    scene.awaitMcp("MCP editor rejected Save") { scene.hasText(rejection) }
+                    scene.awaitMcp("MCP editor rejected Save") { scene.hasText("Save MCP server: $rejection") }
                     assertSame(token, assertIs<McpSettingsDialog.Editing>(child.state.value.dialog).token)
                     assertTrue(ports.saved.isEmpty())
                     scene.focusMcpAction("Cancel")
@@ -155,7 +154,8 @@ val offscreenMcpSettingsTest by testSuite {
         val scene = OffscreenScene.create {
             McpDetailsContent(
                 mcpServer().copy(authentication = McpAuthenticationState.LoginRequired),
-                {}, { edits++ }, {}, {}, { logins++ }, {}, {}, {},
+                onDismiss = {}, onEdit = { edits++ }, onDelete = {}, onSetEnabled = {},
+                onLogin = { logins++ }, onCancelLogin = {}, onLogout = {}, onReconnect = {},
                 loginAvailable = false,
             ) { _, _, content -> io.github.stream29.kodex.app.ui.UiColumn(content) }
         }
@@ -180,7 +180,8 @@ val offscreenMcpSettingsTest by testSuite {
                 oauth = McpOAuthSummary(null, true, "https://example.invalid/callback", null, null, null, emptyList()),
             )
             val scene = OffscreenScene.create {
-                rememberComposeMcpDialogRenderer().Details(server, {}, {}, {}, {}, { calls++ }, { calls++ }, { calls++ }, { calls++ }, null)
+                rememberComposeMcpDialogRenderer().Details(server, emptyList(), null, false,
+                    {}, {}, {}, {}, { calls++ }, { calls++ }, { calls++ }, { calls++ }, null)
             }
             try {
                 scene.awaitMcp { scene.hasText("Headers: Authorization (values hidden)") }
@@ -250,12 +251,12 @@ val offscreenMcpSettingsTest by testSuite {
             McpSettingsDialogHost(child, rememberComposeMcpDialogRenderer(), ports.environments)
         }
         val targetPrompt = "Target environment: Select an environment"
-        val offlineLabel = "Target environment: Windows workstation (windows-dev) (offline)"
+        val offlineLabel = "Target environment: Windows workstation (offline)"
         val command = """Set-Location -LiteralPath 'D:\docs\..\workspace'; doc-server --stdio"""
         try {
             scene.awaitMcp { scene.hasDescription(targetPrompt) }
             scene.clickDescription(targetPrompt)
-            scene.awaitMcp { scene.hasDescription("Target environment: Online target (online)") }
+            scene.awaitMcp { scene.hasDescription("Target environment: Online target") }
             assertFalse(scene.hasDescription("Target environment: Revoked target (revoked)"))
             ports.environments.value = listOf(offline, revoked, online)
             scene.awaitMcp { scene.hasDescription(offlineLabel) }
@@ -292,6 +293,11 @@ val offscreenMcpSettingsTest by testSuite {
             scene.click("docs")
             scene.awaitMcp { scene.hasText("Description: Search docs") && scene.hasText("Status: Initializing / syncing") }
             assertTrue(scene.hasText("Target environment: windows-dev"))
+            ports.environments.value = listOf(EnvironmentDescriptor(
+                EnvironmentId("windows-dev"), "Windows workstation", OsPlatform.Windows, "dev",
+                EnvironmentCapabilities(), EnvironmentStatus.Offline,
+            ))
+            scene.awaitMcp { scene.hasText("Target environment: Windows workstation (offline)") }
             for ((reason, label) in listOf(
                 McpClientFailureReason.EnvironmentOffline to "Environment offline",
                 McpClientFailureReason.EnvironmentUnsupported to "Environment unsupported",
@@ -350,13 +356,17 @@ val offscreenMcpSettingsTest by testSuite {
                 scene.hasText("https://example.invalid/authorize") &&
                     scene.hasText("Could not open the browser: IllegalStateException: Browser blocked the navigation to <redacted>")
             }
+            assertTrue(scene.hasText("Open"))
+            assertTrue(scene.hasText("Copy"))
+            assertTrue(scene.hasText("Cancel login"))
+            assertFalse(scene.hasText("Cancel manual authorization"))
             assertEquals(0, ports.logins.single().releases)
             ports.logins.single().completion.complete(Unit)
             scene.awaitMcp { ports.logins.single().releases == 1 && !scene.hasText("https://example.invalid/authorize") }
         } finally { scene.close() }
     } }
 
-    test("MCP list separates name, status badge, and description across lines and opens details on click") { offscreenTest {
+    test("MCP list omits the healthy badge, shows the first description line, and opens details") { offscreenTest {
         var opened: String? = null
         val server = mcpServer().copy(
             serverName = "docs-mcp",
@@ -374,11 +384,10 @@ val offscreenMcpSettingsTest by testSuite {
         try {
             scene.awaitMcp { scene.hasText("docs-mcp") }
             val nameBounds = scene.text("docs-mcp").boundsInWindow
-            val statusBounds = scene.text("Healthy (3 tools)").boundsInWindow
+            assertFalse(scene.hasText("Healthy (3 tools)"))
             val descriptionBounds = scene.text("Search project docs").boundsInWindow
             assertFalse(scene.hasText("Second line should stay hidden"))
-            assertTrue(nameBounds.right <= statusBounds.left, "Name and status should sit side-by-side without overlapping")
-            assertTrue(descriptionBounds.top >= nameBounds.bottom, "Description should sit below the name/status line")
+            assertTrue(descriptionBounds.top >= nameBounds.bottom, "Description should sit below the name")
             scene.click("docs-mcp")
             assertEquals("docs-mcp", opened)
         } finally { scene.close() }
@@ -460,8 +469,7 @@ private fun mcpServer(): McpServerSettingsState = McpServerSettingsState(
 internal class McpPorts : McpSettingsDependencies {
     val environments = MutableStateFlow<List<EnvironmentDescriptor>>(emptyList())
     override val servers = MutableStateFlow(listOf(mcpServer()))
-    override val operationFailure = MutableStateFlow(false)
-    var admission: SettingsWriteAdmission = SettingsWriteAdmission.Accepted
+    var failure: Exception? = null
     val saved = mutableListOf<McpServerDraft>()
     val logins = mutableListOf<Login>()
     var editReleases = 0
@@ -470,9 +478,9 @@ internal class McpPorts : McpSettingsDependencies {
         override val initialDraft = if (serverName == null) null else McpServerDraft.StreamableHttp(
             serverName, configuration = McpStreamableHttpDraft("https://example.invalid/mcp", mapOf("Authorization" to McpSecretDraft.Keep)),
         )
-        override fun save(draft: McpServerDraft): SettingsWriteAdmission {
-            if (admission == SettingsWriteAdmission.Accepted) saved += draft
-            return admission
+        override suspend fun save(draft: McpServerDraft) {
+            failure?.let { throw it }
+            saved += draft
         }
         private var released = false
         override fun release() { if (!released) { released = true; editReleases++ } }
@@ -482,8 +490,7 @@ internal class McpPorts : McpSettingsDependencies {
         Login(serverName).also(logins::add)
     override suspend fun reconnect(serverName: String) = Unit
     override suspend fun logout(serverName: String) = Unit
-    override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-    override fun dismissFailure() { operationFailure.value = false }
+    override fun reportFailure(failure: Throwable) { throw AssertionError("Unexpected global MCP failure", failure) }
     class Login(override val serverName: String) : McpSettingsLogin {
         override val authorizationUrl = "https://example.invalid/authorize"
         val completion = CompletableDeferred<Unit>()

@@ -25,6 +25,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
@@ -88,9 +89,8 @@ val turnRunnerTest by testSuite {
             var lateFrame: (suspend () -> Unit)? = null
             var lateWrite: (suspend () -> Unit)? = null
             val provider = ScriptedProvider {
-                val expected = currentFrontier()
-                lateWrite = { commit(expected, listOf(StableError("late"))) }
-                withStreamingOutput(expected) {
+                lateWrite = { append(listOf(StableError("late"))) }
+                withStreamingOutput {
                     emit(AgentStreamEvent.TextDelta(delta = "live"))
                     lateFrame = { emit(AgentStreamEvent.TextDelta(delta = "late")) }
                     entered.complete(Unit)
@@ -142,13 +142,13 @@ val turnRunnerTest by testSuite {
             val frames = mutableListOf<Pair<TurnStream, Long>>()
             var first: ProviderStreamSink? = null
             val provider = ScriptedProvider {
-                withStreamingOutput(currentFrontier()) {
+                withStreamingOutput {
                     first = this
                     emit(AgentStreamEvent.TextDelta(delta = "a"))
-                    commit(currentFrontier(), listOf(StableError("observation only")))
+                    append(listOf(StableMessageCommit("observation only")))
                     emit(AgentStreamEvent.PartEnded)
                 }
-                withStreamingOutput(currentFrontier()) {
+                withStreamingOutput {
                     assertFailsWith<CancellationException> { checkNotNull(first).emit(AgentStreamEvent.PartEnded) }
                     emit(AgentStreamEvent.PartEnded)
                 }
@@ -168,9 +168,9 @@ val turnRunnerTest by testSuite {
         coroutineScope {
             val frames = mutableListOf<Pair<TurnStream, Long>>()
             val provider = ScriptedProvider {
-                withStreamingOutput(currentFrontier()) {
+                withStreamingOutput {
                     emit(AgentStreamEvent.TextDelta(delta = "part one"))
-                    commit(currentFrontier(), listOf(
+                    append(listOf(
                         StableAssistantMessage(listOf(ContentItem.OutputText("part one")), phase = MessagePhase.Commentary),
                     ))
                     emit(AgentStreamEvent.PartEnded)
@@ -260,6 +260,21 @@ val turnRunnerTest by testSuite {
                 assertTrue(f.errors.isEmpty())
                 assertTrue(f.store.listControlsWithVersion(testAgent).commands.isEmpty())
             }
+        }
+    }
+
+    test("provider failure is committed once and published without losing its diagnostic") {
+        val message = "provider rejected the turn\n" + "detail ".repeat(500) + "\nlast line"
+        fixture(ScriptedProvider { error(message) }) { f ->
+            f.store.enqueueControl(testAgent, steer("failed-request"))
+            assertFailsWith<IllegalStateException> { f.runtime.drainControls() }
+            val head = f.storage.currentHead()
+            val record = f.storage.getLastCommitsIn(
+                0..head.headIndex, setOf(AgentCommitType.Error), 1, head.revertClock,
+            ).single().commit
+            assertEquals(StableError(message), record)
+            assertEquals(message, f.errors.single().message)
+            assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
         }
     }
 

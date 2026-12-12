@@ -64,7 +64,7 @@ val sessionTabContextMenuTest by testSuite {
                 }
                 }
 
-                menuSnapshot = awaitSnapshotContaining("Archive Session and close tab")
+                menuSnapshot = awaitSnapshotContaining("Archive")
                 repeat(2) {
                     sendKeyEvent(KeyboardEvent(KeyboardEvent.Down))
                     awaitSnapshot()
@@ -79,7 +79,7 @@ val sessionTabContextMenuTest by testSuite {
             assertTrue("Updated at: 2026-09-08 10:02:03 UTC+08:00" in menuSnapshot, menuSnapshot)
             assertTrue("Rename" in menuSnapshot, menuSnapshot)
             assertTrue("Close" in menuSnapshot, menuSnapshot)
-            assertTrue("Archive Session and close tab" in menuSnapshot, menuSnapshot)
+            assertTrue("Archive" in menuSnapshot, menuSnapshot)
             assertTrue("Delete" in menuSnapshot, menuSnapshot)
         } finally {
             fixture.close()
@@ -90,7 +90,6 @@ val sessionTabContextMenuTest by testSuite {
         var menus = 0
         val callbacks = object : SessionTabBarCallbacks {
             override fun select(identity: SessionTabIdentity) = Unit
-            override val sessionsAction: () -> Unit = {}
         }
         runMosaicTest {
             val snapshot = setContentAndSnapshot {

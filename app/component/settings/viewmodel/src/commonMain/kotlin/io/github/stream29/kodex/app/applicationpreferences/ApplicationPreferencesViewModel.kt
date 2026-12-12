@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.app.applicationpreferences
 
-import io.github.stream29.kodex.app.settings.admitBooleanWrite
 import io.github.stream29.kodex.cli.settings.MinimumSidebarWidthColumns
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SubmitKey
@@ -29,7 +28,7 @@ private class DefaultApplicationPreferencesViewModel(
 
     init {
         scope.launch {
-            combine(dependencies.widths, dependencies.newLineKey, dependencies.operationFailure) { _, _, _ -> Unit }
+            combine(dependencies.widths, dependencies.newLineKey) { _, _ -> Unit }
                 .collect { if (active) mutable.value = project() }
         }
         owner.invokeOnCompletion { close() }
@@ -42,7 +41,6 @@ private class DefaultApplicationPreferencesViewModel(
             leftWidth = widths.first.coerceAtLeast(MinimumSidebarWidthColumns),
             rightWidth = widths.second.coerceAtLeast(MinimumSidebarWidthColumns),
             newLineKey = dependencies.newLineKey.value,
-            operationFailure = dependencies.operationFailure.value,
         )
     }
 
@@ -58,7 +56,7 @@ private class DefaultApplicationPreferencesViewModel(
     }
     override fun setNewLineKey(newLineKey: NewLineKey) {
         if (!active) return
-        admitBooleanWrite(dependencies::reportFailure, "Input key admission rejected.") {
+        safely {
             dependencies.setNewLineKey(newLineKey)
         }
     }

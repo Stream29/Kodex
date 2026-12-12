@@ -4,7 +4,10 @@ import androidx.compose.runtime.Composable
 import com.jakewharton.mosaic.layout.*
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.*
+import com.jakewharton.mosaic.ui.unit.Constraints
 import com.jakewharton.mosaic.ui.unit.IntOffset
+import com.jakewharton.mosaic.ui.unit.constrainHeight
+import com.jakewharton.mosaic.ui.unit.constrainWidth
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabMenuPlacement
 import io.github.stream29.kodex.cli.components.*
 import io.github.stream29.kodex.cli.sessiontabbar.MosaicSessionTabMenuPlacement
@@ -42,16 +45,36 @@ internal class MosaicApplicationMenuRenderer(private val scope: BoxScope) : Appl
         onCancel: () -> Unit, onConfirm: () -> Unit,
     ) {
         with(scope) {
-            TuiDialog(onDismissRequest = onCancel, modifier = Modifier.width(56).background(SettingsDialogHomeBackground)) {
-                Column {
-                    Text(title, textStyle = TuiTheme.typography.title)
-                    paragraphs.forEach { Text(it, textStyle = TuiTheme.typography.supporting) }
+            TuiDialog(
+                onDismissRequest = onCancel,
+                modifier = Modifier.width(56).background(SettingsDialogHomeBackground).padding(horizontal = 1),
+            ) {
+                Column(Modifier.fillMaxWidth()) {
+                    WrappedDialogText(title, textStyle = TuiTheme.typography.title)
+                    paragraphs.forEach { WrappedDialogText(it, textStyle = TuiTheme.typography.supporting) }
                     TuiDialogActionRow(Modifier.fillMaxWidth()) {
                         TuiButton(cancelLabel, autoFocus = true, onClick = onCancel)
                         TuiButton(confirmLabel, color = TuiTheme.colorScheme.error, onClick = onConfirm)
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun WrappedDialogText(value: String, textStyle: TextStyle) {
+    SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->
+        val width = if (constraints.hasBoundedWidth) constraints.maxWidth.coerceAtLeast(1) else 54
+        val placeable = subcompose(value to width) {
+            Column(Modifier.fillMaxWidth()) {
+                value.wrapToTerminalWidth(width).forEach { line ->
+                    Text(line, textStyle = textStyle)
+                }
+            }
+        }.single().measure(constraints.copy(minWidth = 0, minHeight = 0, maxHeight = Constraints.Infinity))
+        layout(constraints.constrainWidth(placeable.width), constraints.constrainHeight(placeable.height)) {
+            placeable.place(0, 0)
         }
     }
 }

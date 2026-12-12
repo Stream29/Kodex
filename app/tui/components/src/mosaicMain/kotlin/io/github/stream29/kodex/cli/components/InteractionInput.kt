@@ -1,11 +1,11 @@
 package io.github.stream29.kodex.cli.components
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.remember
 import com.jakewharton.mosaic.focus.FocusRequester
-import com.jakewharton.mosaic.layout.onPlaced
-import com.jakewharton.mosaic.modifier.Modifier
+import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
 
@@ -16,14 +16,18 @@ public actual fun InteractionOption(
     columns: Int,
     selected: Boolean,
     enabled: Boolean,
-    autoFocus: Boolean,
+    multiSelect: Boolean,
     focusRequester: FocusRequester?,
     onClick: () -> Unit,
 ) {
+    val indicator = if (multiSelect) {
+        if (selected) "☑" else "☐"
+    } else {
+        if (selected) "●" else "○"
+    }
     TuiButton(
-        label = "${if (selected) "●" else "○"} $label",
+        label = "$indicator $label",
         enabled = enabled,
-        autoFocus = autoFocus,
         focusRequester = focusRequester,
         onClick = onClick,
     )
@@ -38,14 +42,11 @@ public actual fun InteractionFreeForm(
     inputId: String,
     text: String,
     columns: Int,
-    autoFocus: Boolean,
     focusRequester: FocusRequester,
-    focusOnPlacement: Boolean,
     enabled: Boolean,
-    allowEmpty: Boolean,
+    isSecret: Boolean,
     onValueChanged: (String) -> Unit,
     onSubmitted: () -> Unit,
-    onFocusRequested: () -> Unit,
 ) {
     val input = remember(ownerKey, inputId) {
         TextInputState(TextInputValue(text = text, cursorOffset = text.length))
@@ -55,18 +56,19 @@ public actual fun InteractionFreeForm(
             input.reset(TextInputValue(text = text, cursorOffset = text.length))
         }
     }
+    if (isSecret) DisposableEffect(input) { onDispose { input.reset() } }
+    val value = input.value
+    // Keep raw edits in the input state; only the layout gets the offset-preserving mask.
+    val display = if (isSecret) value.copy(text = "*".repeat(value.text.length)) else value
     TextInput(
         state = input,
-        modifier = Modifier.onPlaced {
-            if (focusOnPlacement && focusRequester.requestFocus()) onFocusRequested()
-        },
         layout = TextInputLayout.create(
-            value = input.value,
+            value = display,
             width = columns,
             firstLinePrefix = "  > ",
             continuationLinePrefix = "    ",
-        ),
-        autoFocus = autoFocus,
+            softWrap = false,
+        ).withViewportRows(1),
         focusRequester = focusRequester,
         enabled = enabled,
         onValueChanged = { value -> onValueChanged(value.text) },
@@ -74,7 +76,7 @@ public actual fun InteractionFreeForm(
             if (
                 event.key.equals("Enter", ignoreCase = true) &&
                 !event.alt && !event.ctrl && !event.shift &&
-                (allowEmpty || input.value.text.trim().isNotEmpty())
+                input.value.text.isNotBlank()
             ) {
                 onSubmitted()
                 true
@@ -86,8 +88,8 @@ public actual fun InteractionFreeForm(
 }
 
 @Composable
-public actual fun InteractionText(value: String, columns: Int, textStyle: TextStyle) {
+public actual fun InteractionText(value: String, columns: Int, textStyle: TextStyle, color: Color) {
     value.wrapToTerminalWidth(columns.coerceAtLeast(1)).forEach { line ->
-        Text(value = line, textStyle = textStyle)
+        Text(value = line, textStyle = textStyle, color = color)
     }
 }

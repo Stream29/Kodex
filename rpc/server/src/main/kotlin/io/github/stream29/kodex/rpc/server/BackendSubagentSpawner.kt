@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
-import io.github.stream29.kodex.agentsession.contract.getAgentAncestry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentCreationMode
 import io.github.stream29.kodex.openai.ContentItem
@@ -45,17 +44,10 @@ internal class BackendSubagentSpawner(
         }
         if (current.cwd != parent.cwd) return reject(SubagentSpawnRejection.InvalidDirectory)
         if (current.creationFacts() != parent.creationFacts()) return reject(SubagentSpawnRejection.InvalidConfiguration)
-        val parentRecord = repository.getAgentRecord(parentId) ?: return reject(SubagentSpawnRejection.InvalidSource)
-        val ancestors = repository.getAgentAncestry(parentRecord).joinToString(" → ") { it.value.toString() }
-        val instructions = "You are a subagent delegated by Agent #$parentId. " +
-            "Your ancestors (root to parent) are $ancestors. Work from the task you received; " +
-            "the parent conversation is not part of your history. When the task is finished, " +
-            "run `kodex agent complete` to notify Agent #$parentId."
-
         checkAdmission()
         // The repository writes the child, parent anchor and first-input obligation in one transaction.
         val child = repository.spawnSubagent(
-            parentId, settings.copy(name = request.name.trim(), instructions = instructions).withFreshHistoryIdentity(),
+            parentId, settings.copy(name = request.name.trim(), instructions = "").withFreshHistoryIdentity(),
             StableUserMessage(listOf(ContentItem.InputText(request.message))),
         )
         return SubagentSpawnResult.Created(child.rootAgentId, parentId, child.agentId)

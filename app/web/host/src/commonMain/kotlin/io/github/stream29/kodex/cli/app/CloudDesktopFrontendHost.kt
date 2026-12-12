@@ -594,7 +594,8 @@ private fun ApplicationCall.desktopSecurityHeaders(port: Int, cacheControl: Stri
         "Content-Security-Policy",
         "default-src 'self' 'wasm-unsafe-eval'; connect-src 'self' ws://127.0.0.1:$port; " +
             "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; " +
-            "worker-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
+            "worker-src 'self' blob:; frame-src 'self' data: blob:; object-src 'none'; " +
+            "base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
     )
 }
 

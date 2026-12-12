@@ -138,6 +138,7 @@ private class ResumeHttpClient : BusinessHttpClient {
         route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
     ): R = when (route.id) {
         AgentBusinessRoutes.getWorkspace.id -> AgentCwd("local", "/fixture")
+        AgentBusinessRoutes.getSessionName.id -> BusinessRequests.SessionName(null)
         GlobalBusinessRoutes.listEnvironmentTerminals.id -> emptyList<EnvironmentTerminalSummary>()
         StatelessAgentRoutes.stateAt.id -> AgentStateSnapshot.Empty
         AgentBusinessRoutes.getLastCommitsIn.id -> {

@@ -12,6 +12,9 @@ import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
+import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
+import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
 import kotlinx.coroutines.CoroutineDispatcher
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.SortOrder
@@ -67,6 +70,9 @@ public fun ensureCloudAuthSchema(database: PostgresDatabase) {
     database.transaction {
         if (CloudEnvironmentsTable.exists()) {
             exec("ALTER TABLE cloud_environments ADD COLUMN IF NOT EXISTS custom_display_name TEXT")
+            exec("ALTER TABLE cloud_environments ADD COLUMN IF NOT EXISTS auto_detected_shells_json TEXT NOT NULL DEFAULT '[]'")
+            exec("ALTER TABLE cloud_environments ADD COLUMN IF NOT EXISTS host_default_shell TEXT")
+            exec("ALTER TABLE cloud_environments ADD COLUMN IF NOT EXISTS default_shell_override TEXT")
         }
         if (CloudDeviceTokensTable.exists()) {
             exec("ALTER TABLE cloud_device_tokens ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'FrontendClient'")
@@ -441,6 +447,26 @@ public class PostgresDeviceTokenStore(
         if (updated == 0) return null
         return getEnvironment(environmentId)
     }
+
+    public fun syncAutoDetectedShells(
+        environmentId: EnvironmentId,
+        discoveredShells: List<AutoDetectedShell>,
+        hostDefaultShell: String?,
+    ): EnvironmentShellCatalog =
+        EnvironmentShellRepository(database, clock).syncAutoDetectedShellsBlocking(
+            environmentId = environmentId,
+            discoveredShells = discoveredShells,
+            hostDefaultShell = hostDefaultShell,
+        )
+
+    public fun resolveShell(
+        environmentId: EnvironmentId,
+        requestedShell: String? = null,
+    ): ResolvedShellSpec =
+        EnvironmentShellRepository(database, clock).resolveShellBlocking(
+            environmentId = environmentId,
+            requestedShell = requestedShell,
+        )
 
     public fun updateEnvironmentHeartbeat(
         environmentId: EnvironmentId,

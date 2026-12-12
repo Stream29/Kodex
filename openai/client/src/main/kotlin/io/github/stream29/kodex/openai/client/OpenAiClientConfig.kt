@@ -12,6 +12,8 @@ public data class OpenAiClientConfig(
     public val remoteCompactionMaxRetries: Int = 20,
     /** Per-attempt total and socket idle timeout for image generation and editing. */
     public val imageRequestTimeoutMillis: Long = 600_000,
+    /** Maximum wait for the first or next meaningful event in an ordinary Responses stream. */
+    public val sseIdleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
 ) {
     init {
         require(requestTimeoutMillis > 0) {
@@ -25,6 +27,9 @@ public data class OpenAiClientConfig(
         }
         require(imageRequestTimeoutMillis > 0) {
             "imageRequestTimeoutMillis must be positive."
+        }
+        require(sseIdleTimeoutMillis > 0) {
+            "sseIdleTimeoutMillis must be positive."
         }
     }
 }
@@ -55,4 +60,4 @@ public data class OpenAiClientRetryConfig(
 }
 
 internal const val DefaultCodexOriginator: String = "codex_cli_rs"
-
+internal const val DefaultSseIdleTimeoutMillis: Long = 75_000

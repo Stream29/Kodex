@@ -49,8 +49,8 @@ public sealed interface ClientAgentSessionState {
  * Connects to `<ws|wss>://<host>/agent/v1/connect` with `Authorization: Bearer <token>`,
  * completes `AgentHello -> BackendWelcome`, maintains bidirectional heartbeats and dead-timeout
  * detection, enforces per-generation [io.github.stream29.kodex.env.protocol.LifecycleCallDeduplicator],
- * bounds concurrent calls, executes `CancelCall` cleanup, forwards `TerminalExitedPush`,
- * and transmits `AgentDraining` on graceful shutdown.
+ * bounds concurrent calls, executes `CancelCall` cleanup, reports remote terminal output and exit
+ * status over HTTP, and transmits `AgentDraining` on graceful shutdown.
  */
 public expect class ClientAgentDaemon : CoroutineScope, AutoCloseable {
     public override val coroutineContext: CoroutineContext

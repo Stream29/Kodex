@@ -5,14 +5,12 @@ import androidx.compose.runtime.collectAsState
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
-import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlFeedback
-import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlKind
-import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlOutcome
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.cli.agent.AgentRuntimeControl
 import io.github.stream29.kodex.cli.agent.label
 import io.github.stream29.kodex.cli.agent.runtimeControls
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -28,13 +26,12 @@ public actual fun AgentRuntimeStatusContent(
     renderer: AgentStatusRenderer,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
-    environmentId: String,
     environment: EnvironmentDescriptor?,
     coreSync: AgentCoreSyncState?,
 ) {
     renderAgentRuntimeStatus(
-        viewModel, state.runtimeControls(turnState), viewModel.timelineControlFeedback.collectAsState().value?.statusLabel(),
-        settings, metrics, renderer, onBrowseWorkingDirectory, onOpenSettings, environmentId, environment,
+        viewModel, state.runtimeControls(turnState), viewModel.timelineCommandInProgress.collectAsState().value,
+        settings, metrics, renderer, onBrowseWorkingDirectory, onOpenSettings, environment,
         coreSync ?: viewModel.coreSync.collectAsState().value,
     )
 }
@@ -43,26 +40,27 @@ public actual fun AgentRuntimeStatusContent(
 internal fun renderAgentRuntimeStatus(
     viewModel: AgentViewModel,
     actions: List<AgentRuntimeControl>,
-    feedback: String?,
+    timelineCommandInProgress: Boolean,
     settings: KodexAgentSettings,
     metrics: AgentStatusMetrics?,
     renderer: AgentStatusRenderer,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
-    environmentId: String,
     environment: EnvironmentDescriptor?,
     coreSync: AgentCoreSyncState,
 ) {
     val pending = viewModel.pendingWorkspace.collectAsState().value
-    val resolvedEnvironmentId = pending?.environmentId ?: environmentId.trim()
+    val resolvedEnvironmentId = (pending ?: settings.cwd).environmentId
     val descriptor = environment?.takeIf { it.environmentId.value == resolvedEnvironmentId }
     renderer.Frame(
         regular = {
-            val reconnecting = agentCoreSyncStatusLabel(coreSync)
-            if (reconnecting != null) renderer.Text(reconnecting)
-            else metrics?.let { renderer.Metrics(it) }
+            val ready = coreSync == AgentCoreSyncState.Ready
+            if (ready) metrics?.let { renderer.Metrics(it) }
             actions.forEach { control ->
-                renderer.Action(control.label(), coreSync == AgentCoreSyncState.Ready) {
+                renderer.Action(control.label(), ready && (control == AgentRuntimeControl.Stop || !timelineCommandInProgress)) {
+                    if (viewModel.coreSync.value != AgentCoreSyncState.Ready ||
+                        (control != AgentRuntimeControl.Stop && viewModel.timelineCommandInProgress.value)
+                    ) return@Action
                     when (control) {
                         AgentRuntimeControl.Stop -> viewModel.cancel()
                         AgentRuntimeControl.ClearPending -> viewModel.clearPending()
@@ -71,35 +69,18 @@ internal fun renderAgentRuntimeStatus(
                     }
                 }
             }
-            feedback?.let { renderer.Text(it) }
-            renderer.Configuration(viewModel.runtimeConfiguration)
-            renderer.Workspace(descriptor?.displayName ?: pending?.environmentId,
-                pending?.path ?: settings.cwd.path, descriptor?.status, onBrowseWorkingDirectory)
+            renderer.Configuration(viewModel.runtimeConfiguration, ready)
+            renderer.Workspace(
+                descriptor?.displayName?.takeIf(String::isNotBlank) ?: UnknownEnvironmentLabel,
+                pending?.path ?: settings.cwd.path,
+                descriptor?.status,
+                enabled = coreSync == AgentCoreSyncState.Ready,
+            ) {
+                if (viewModel.coreSync.value == AgentCoreSyncState.Ready) onBrowseWorkingDirectory()
+            }
         },
         settings = { renderer.Settings(onOpenSettings) },
     )
-}
-
-public actual fun agentCoreSyncStatusLabel(sync: AgentCoreSyncState): String? = when (sync) {
-    AgentCoreSyncState.Reconnecting -> "Reconnecting…"
-    AgentCoreSyncState.Busy -> "Backend busy; reconnecting…"
-    AgentCoreSyncState.Ready -> null
-}
-
-internal fun AgentTimelineControlFeedback.statusLabel(): String? {
-    val action = when (kind) {
-        AgentTimelineControlKind.Revert -> "Revert"
-        AgentTimelineControlKind.ClearPending -> "Clear pending"
-        AgentTimelineControlKind.Compact -> "Compact"
-    }
-    return when (this) {
-        is AgentTimelineControlFeedback.Accepted -> "$action submitted."
-        is AgentTimelineControlFeedback.Settled -> when (val result = outcome) {
-            is AgentTimelineControlOutcome.Applied -> null
-            is AgentTimelineControlOutcome.Rejected -> "$action rejected: ${result.error.message}"
-            AgentTimelineControlOutcome.Unknown -> "$action outcome unknown."
-        }
-    }
 }
 
 @Composable

@@ -66,7 +66,7 @@ public expect fun UiEditor(
  * Single-row value field with renderer-owned cursor and selection.
  * [onChange] synchronously updates the owning draft; async/revisioned editors use [UiEditor].
  * An owner change must remount this field. Optional focus uses [WithUiEditorFocus].
- * Reuses [UiEditor]'s paste semantics; a single row does not strip embedded newlines.
+ * Single-row input folds embedded line breaks so newlines cannot hide outside the single row.
  */
 @Composable
 public expect fun UiTextInput(
@@ -76,25 +76,4 @@ public expect fun UiTextInput(
     enabled: Boolean = true,
     autoFocus: Boolean = false,
     onSubmit: () -> Unit = {},
-): Unit
-
-@Composable
-internal expect fun TextInputFrame(label: String, content: @Composable () -> Unit): Unit
-
-/** Value-field leaf for a rendering surface; callbacks retain [UiTextInput]'s synchronous contract. */
-public interface UiTextInputRenderer {
-    @Composable
-    public fun Field(
-        text: String, onChange: (String) -> Unit, label: String,
-        enabled: Boolean, autoFocus: Boolean, onSubmit: () -> Unit,
-    ): Unit
-}
-
-/**
- * Supplies value-field leaves for a scoped surface, such as a raster-only scene without DOM interop.
- * Interactive hosts omit this provider and use the platform [UiEditor]. No business state is replaced.
- */
-@Composable
-public expect fun WithUiTextInputRenderer(
-    renderer: UiTextInputRenderer, content: @Composable () -> Unit,
 ): Unit

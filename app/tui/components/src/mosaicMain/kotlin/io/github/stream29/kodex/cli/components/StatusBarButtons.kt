@@ -16,22 +16,6 @@ public actual fun SettingsStatusButton(onOpenSettings: () -> Unit) {
     )
 }
 
-@Composable
-public actual fun WorkingDirectoryStatusButton(
-    columns: Int,
-    workingDirectory: String,
-    enabled: Boolean,
-    onBrowse: () -> Unit,
-) {
-    TuiButton(
-        label = workingDirectoryStatusLabel(workingDirectory, columns),
-        modifier = Modifier.background(SessionButtonBackground),
-        color = SessionButtonForeground,
-        enabled = enabled,
-        onClick = onBrowse,
-    )
-}
-
 public actual fun workingDirectoryStatusLabel(
     workingDirectory: String,
     columns: Int,

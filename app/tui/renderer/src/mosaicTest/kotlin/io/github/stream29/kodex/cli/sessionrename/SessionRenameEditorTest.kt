@@ -16,7 +16,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val sessionRenameEditorTest by testSuite {
-    test("plainEnterSubmitsWithoutAnActionButton") {
+    test("plain Enter submits and explicit Cancel and Save actions are present") {
         var submissions by mutableStateOf(0)
         val child = createSessionRenameViewModel("Session title", SessionRenameDependencies { submissions += 1 })
 
@@ -31,7 +31,8 @@ val sessionRenameEditorTest by testSuite {
             }
             assertTrue("Rename session" in initial, initial)
             assertFalse("[Rename]" in initial, initial)
-            assertFalse("[Cancel]" in initial, initial)
+            assertTrue("[Cancel]" in initial, initial)
+            assertTrue("[Save]" in initial, initial)
 
             sendKeyEvent(
                 KeyboardEvent(

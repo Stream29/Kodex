@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
@@ -68,6 +69,7 @@ internal val DefaultStreamRedisRefreshInterval: Duration = 30.seconds
 private const val OutboundFrameBufferCapacity: Int = 32
 private val muxKeepaliveBytes: ByteArray = BusinessSseKeepalive.encodeToByteArray()
 private val muxRefRandom: SecureRandom = SecureRandom()
+private val muxLogger = KotlinLogging.logger {}
 
 private fun nextSubscriptionStreamRef(): SubscriptionStreamRef {
     val bytes = ByteArray(16)
@@ -178,6 +180,7 @@ private val updateStreamLua = RedisLuaScript(
 internal data class RedisDesiredSnapshot(
     val revision: Long,
     val items: Map<Long, BusinessSubscriptionItem>,
+    val maxSubscribedId: Long,
 )
 
 internal class CloudSubscriptionMultiplexer(
@@ -189,31 +192,41 @@ internal class CloudSubscriptionMultiplexer(
     private val closed = AtomicBoolean(false)
     private val localSessions = ConcurrentHashMap<SubscriptionStreamRef, LocalMultiplexedSession>()
     private val redisLock = Mutex()
+    private val resourceLock = Any()
     @Volatile private var redisConn: StatefulRedisConnection<String, String>? = null
     @Volatile private var pubSubBus: RedisPubSubBus? = null
 
     private fun streamKey(ref: SubscriptionStreamRef): String = "$SubscriptionMuxRedisRoot:$namespace:stream:${ref.value}"
     private fun wakeupChannel(ref: SubscriptionStreamRef): String = "$SubscriptionMuxRedisRoot:$namespace:wakeup:${ref.value}"
 
-    private suspend fun conn(): StatefulRedisConnection<String, String> =
-        redisConn?.takeIf { it.isOpen } ?: redisLock.withLock {
-            redisConn?.takeIf { it.isOpen } ?: checkNotNull(sharedRedis).connectStrings().also { redisConn = it }
+    private suspend fun conn(): StatefulRedisConnection<String, String> {
+        check(!closed.get())
+        return redisConn?.takeIf { it.isOpen } ?: redisLock.withLock {
+            check(!closed.get())
+            redisConn?.takeIf { it.isOpen } ?: checkNotNull(sharedRedis).connectStrings().also { connection ->
+                synchronized(resourceLock) {
+                    if (closed.get()) {
+                        connection.closeAsync()
+                        error("Subscription multiplexer is closed")
+                    }
+                    redisConn = connection
+                }
+            }
         }
+    }
 
-    private suspend fun bus(): RedisPubSubBus =
-        pubSubBus ?: redisLock.withLock {
-            pubSubBus ?: RedisPubSubBus(checkNotNull(sharedRedis)).also { pubSubBus = it }
-        }
+    private fun bus(): RedisPubSubBus = synchronized(resourceLock) {
+        check(!closed.get())
+        pubSubBus ?: RedisPubSubBus(checkNotNull(sharedRedis)).also { pubSubBus = it }
+    }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
-        pubSubBus?.let {
+        synchronized(resourceLock) {
+            if (!closed.compareAndSet(false, true)) return
+            pubSubBus?.let { runCatching { it.close() } }
             pubSubBus = null
-            runCatching { it.close() }
-        }
-        redisConn?.let {
+            redisConn?.let { runCatching { it.closeAsync() } }
             redisConn = null
-            runCatching { it.closeAsync() }
         }
     }
 
@@ -222,6 +235,7 @@ internal class CloudSubscriptionMultiplexer(
         ref: SubscriptionStreamRef,
         request: UpdateSubscriptionStreamRequest,
     ) {
+        if (closed.get()) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
         val callerCred = credentialDigest(checkNotNull(callerIdentity.credential).key)
         if (sharedRedis == null) {
             val local = localSessions[ref] ?: rejectBusiness(BusinessErrorCode.SUBSCRIPTION_STREAM_NOT_FOUND)
@@ -231,13 +245,14 @@ internal class CloudSubscriptionMultiplexer(
         }
 
         val argv = buildList {
+            val unsubIds = request.unsubscribe.distinct()
             add(callerCred)
             add(request.revision.toString())
             add(streamTtlMs.toString())
             add(BusinessSubscriptionMaxPerStream.toString())
             add(wakeupChannel(ref))
-            add(request.unsubscribe.size.toString())
-            for (unsubId in request.unsubscribe) add(unsubId.toString())
+            add(unsubIds.size.toString())
+            for (unsubId in unsubIds) add(unsubId.toString())
             for (item in request.subscribe) {
                 add(item.subId.toString())
                 add(BusinessJson.encode(BusinessSubscriptionItem.serializer(), item))
@@ -287,6 +302,10 @@ internal class CloudSubscriptionMultiplexer(
         val streamRef = nextSubscriptionStreamRef()
         val credDigest = credentialDigest(checkNotNull(context.identity.credential).key)
         val outbound = Channel<ByteArray>(OutboundFrameBufferCapacity)
+        val redisStateLost = CompletableDeferred<BusinessRejected>()
+        fun redisStreamMissing() {
+            redisStateLost.complete(BusinessRejected(BusinessErrorCode.UNAVAILABLE, message = "Subscription state expired in Redis."))
+        }
 
         fun encodePacket(packet: SubscriptionStreamFrame): ByteArray {
             val sseText = BusinessSse.frame(BusinessSseEvent.Snapshot, SubscriptionStreamFrame.serializer(), packet)
@@ -360,7 +379,10 @@ internal class CloudSubscriptionMultiplexer(
                         readyGate.complete(ready)
                         if (!ready) return@withSubscription
                         for (ignored in events) {
-                            session.reconcileFromRedis { loadRedisDesired(streamRef) }
+                            if (!session.reconcileFromRedis { loadRedisDesired(streamRef) }) {
+                                redisStreamMissing()
+                                break
+                            }
                         }
                     }
                 }
@@ -372,10 +394,20 @@ internal class CloudSubscriptionMultiplexer(
                 ttlRefreshJob = launch {
                     while (isActive) {
                         delay(ttlRefreshInterval)
-                        runCatching {
+                        val refreshed = try {
                             withTimeoutOrNull(2.seconds) {
                                 conn().async().pexpire(streamKey(streamRef), streamTtlMs).awaitRedisCancellable()
                             }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            muxLogger.debug(failure) { "Subscription state TTL refresh failed." }
+                            null
+                        }
+                        // A lost receipt is not proof of expiry. An authoritative miss is.
+                        if (refreshed == false) {
+                            redisStreamMissing()
+                            break
                         }
                     }
                 }
@@ -428,6 +460,7 @@ internal class CloudSubscriptionMultiplexer(
                             }
                             val next = select {
                                 lease.ended.onAwait { throw it }
+                                redisStateLost.onAwait { throw it }
                                 outbound.onReceiveCatching { it }
                                 onTimeout(selectWait.inWholeMilliseconds) { null }
                             }
@@ -519,6 +552,8 @@ internal class CloudSubscriptionMultiplexer(
         if (raw.isEmpty()) return null
         val revision = raw["_rev"]?.toLongOrNull()
             ?: throw BusinessRejected(BusinessErrorCode.UNAVAILABLE, message = "Redis subscription state lacks a valid revision.")
+        val maxSubscribedId = raw["_maxSub"]?.toLongOrNull()
+            ?: throw BusinessRejected(BusinessErrorCode.UNAVAILABLE, message = "Redis subscription state lacks a valid subscription high-water mark.")
         val desired = LinkedHashMap<Long, BusinessSubscriptionItem>()
         for ((field, value) in raw) {
             if (!field.startsWith("sub:")) continue
@@ -529,7 +564,7 @@ internal class CloudSubscriptionMultiplexer(
             }
             desired[item.subId] = item
         }
-        return RedisDesiredSnapshot(revision = revision, items = desired)
+        return RedisDesiredSnapshot(revision, desired, maxSubscribedId)
     }
 }
 
@@ -545,7 +580,6 @@ internal class LocalMultiplexedSession(
     private val mutex = Mutex()
     private val desired = LinkedHashMap<Long, BusinessSubscriptionItem>()
     private val activeJobs = HashMap<Long, Job>()
-    private val completedSubIds = HashSet<Long>()
     private var lastRevision: Long = 0L
     private var appliedRedisRevision: Long = -1L
     private var maxSubscribedId: Long = 0L
@@ -575,7 +609,7 @@ internal class LocalMultiplexedSession(
                 val existing = next[item.subId]
                 if (existing != null) {
                     if (existing != item) rejectBusiness(BusinessErrorCode.INVALID_REQUEST)
-                } else if (item.subId !in completedSubIds && item.subId > maxSubscribedId) {
+                } else if (item.subId > maxSubscribedId) {
                     next[item.subId] = item
                 }
                 if (item.subId > nextMax) nextMax = item.subId
@@ -597,12 +631,11 @@ internal class LocalMultiplexedSession(
             if (closed) return false
             if (snapshot.revision <= appliedRedisRevision) return true
             appliedRedisRevision = snapshot.revision
-            desired.clear()
-            for ((subId, item) in snapshot.items) {
-                if (subId !in completedSubIds) {
-                    desired[subId] = item
-                }
-            }
+            // Below the prior high-water mark, only retained IDs may survive. A stale field
+            // captured before completion (or not yet removed by HDEL) must not restart a job.
+            desired.keys.retainAll(snapshot.items.keys)
+            for ((subId, item) in snapshot.items) if (subId > maxSubscribedId) desired[subId] = item
+            maxSubscribedId = snapshot.maxSubscribedId
             reconcileLocked()
         }
         return true
@@ -623,7 +656,7 @@ internal class LocalMultiplexedSession(
             activeJobs.remove(subId)?.cancel()
         }
         for ((subId, item) in desired) {
-            if (subId !in completedSubIds && subId !in activeJobs) {
+            if (subId !in activeJobs) {
                 activeJobs[subId] = startSubscriptionJob(item)
             }
         }
@@ -646,7 +679,6 @@ internal class LocalMultiplexedSession(
             if (naturalCompletion) {
                 withContext(NonCancellable) {
                     mutex.withLock {
-                        completedSubIds.add(item.subId)
                         if (activeJobs[item.subId] === job) {
                             activeJobs.remove(item.subId)
                             desired.remove(item.subId)

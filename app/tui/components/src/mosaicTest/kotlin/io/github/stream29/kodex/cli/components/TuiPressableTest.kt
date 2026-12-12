@@ -21,29 +21,34 @@ import com.jakewharton.mosaic.ui.unit.IntOffset
 import de.infix.testBalloon.framework.core.testSuite
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 private val ansiSnapshots = SnapshotStrategy { mosaic ->
     mosaic.draw().render(AnsiLevel.TRUECOLOR, supportsKittyUnderlines = false)
 }
 
 val tuiPressableTest by testSuite {
-    test("button applies its idle text style") {
+    test("button applies its idle text style when unfocused") {
         runMosaicTest(snapshotStrategy = ansiSnapshots) {
+            setContentAndSnapshot {
+                Row {
+                    TuiButton(label = "Anchor") {}
+                    Text(" ")
+                    TuiButton(
+                        label = "Current",
+                        idleTextStyle = TextStyle.Bold,
+                    ) {}
+                }
+            }
             assertEquals(
-                "\u001B[1m[Current]\u001B[0m",
-                setContentAndSnapshot {
-                    Box {
-                        TuiButton(
-                            label = "Current",
-                            idleTextStyle = TextStyle.Bold,
-                        ) {}
-                    }
-                },
+                "\u001B[7m[Anchor]\u001B[27m \u001B[1m[Current]\u001B[0m",
+                awaitSnapshot(),
             )
         }
     }
 
-    test("button preserves styles inside an annotated label") {
+    test("button preserves styles inside an annotated label when unfocused") {
         val label = buildAnnotatedString {
             append("Review ")
             withStyle(SpanStyle(textStyle = TextStyle.Dim)) {
@@ -52,33 +57,69 @@ val tuiPressableTest by testSuite {
         }
 
         runMosaicTest(snapshotStrategy = ansiSnapshots) {
+            setContentAndSnapshot {
+                Row {
+                    TuiButton(label = "Anchor") {}
+                    Text(" ")
+                    TuiButton(label = label) {}
+                }
+            }
             assertEquals(
-                "[Review \u001B[2m5m ago\u001B[22m]",
-                setContentAndSnapshot {
-                    Box {
-                        TuiButton(label = label) {}
-                    }
-                },
+                "\u001B[7m[Anchor]\u001B[27m [Review \u001B[2m5m ago\u001B[22m]",
+                awaitSnapshot(),
             )
         }
     }
 
-    test("pressed button uses bold reverse video until release") {
+    test("keyboard focus highlights the focused button and moves with Tab") {
         runMosaicTest(snapshotStrategy = ansiSnapshots) {
             setContentAndSnapshot {
-                Box {
-                    TuiButton(label = "Run") {}
+                Row {
+                    TuiButton(label = "New") {}
+                    Text(" ")
+                    TuiButton(label = "Fork") {}
+                    Text(" ")
+                    TuiButton(label = "Accent", interactionStyle = TuiInteractionStyle.PreserveColors) {}
                 }
             }
+            val firstFocused = awaitAnsiUntil { it == "\u001B[7m[New]\u001B[27m [Fork] [Accent]" }
+            assertEquals("\u001B[7m[New]\u001B[27m [Fork] [Accent]", firstFocused)
+
+            sendKeyEvent(KeyboardEvent(codepoint = 9))
+            val secondFocused = awaitAnsiUntil { it != firstFocused }
+            assertEquals("[New] \u001B[7m[Fork]\u001B[27m [Accent]", secondFocused)
+
+            sendKeyEvent(KeyboardEvent(codepoint = 9))
+            val accentFocused = awaitAnsiUntil { it != secondFocused }
+            assertTrue(accentFocused.startsWith("[New] [Fork] "), accentFocused)
+            assertTrue(Regex("\u001B\\[(?:[0-9]+;)*4(?:;[0-9]+)*m\\[Accent]").containsMatchIn(accentFocused), accentFocused)
+            assertFalse(Regex("\u001B\\[(?:[0-9]+;)*7(?:;[0-9]+)*m\\[Accent]").containsMatchIn(accentFocused), accentFocused)
+        }
+    }
+
+    test("pressed button uses bold reverse video until release") {
+        var clicks by mutableStateOf(0)
+
+        runMosaicTest(snapshotStrategy = ansiSnapshots) {
+            setContentAndSnapshot {
+                Row {
+                    TuiButton(label = "Run") { clicks++ }
+                    Text(" $clicks")
+                }
+            }
+            assertEquals(
+                "\u001B[7m[Run]\u001B[27m 0",
+                awaitSnapshot(),
+            )
 
             sendMouseEvent(MouseEvent(1, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
-            assertEquals("\u001B[1;7m[Run]\u001B[0m", awaitSnapshot())
+            assertEquals("\u001B[1;7m[Run]\u001B[22;27m 0", awaitSnapshot())
 
             sendMouseEvent(MouseEvent(1, 0, MouseEvent.Type.Release))
-            assertEquals("\u001B[1m[Run]\u001B[0m", awaitSnapshot())
+            assertEquals("\u001B[1;7m[Run]\u001B[22;27m 1", awaitSnapshot())
 
             sendMouseEvent(MouseEvent(20, 0, MouseEvent.Type.Motion))
-            assertEquals("[Run]", awaitSnapshot())
+            assertEquals("\u001B[7m[Run]\u001B[27m 1", awaitSnapshot())
         }
     }
 
@@ -112,24 +153,25 @@ val tuiPressableTest by testSuite {
 
     test("hover uses bold without changing the button boundary or focus text") {
         runMosaicTest(snapshotStrategy = ansiSnapshots) {
-            assertEquals(
-                "[New] [Fork]",
-                setContentAndSnapshot {
-                    Box {
-                        Row {
-                            TuiButton(label = "New") {}
-                            Text(" ")
-                            TuiButton(label = "Fork") {}
-                        }
+            setContentAndSnapshot {
+                Box {
+                    Row {
+                        TuiButton(label = "New") {}
+                        Text(" ")
+                        TuiButton(label = "Fork") {}
                     }
-                },
+                }
+            }
+            assertEquals(
+                "\u001B[7m[New]\u001B[27m [Fork]",
+                awaitSnapshot(),
             )
 
             sendMouseEvent(MouseEvent(7, 0, MouseEvent.Type.Motion))
-            assertEquals("[New] \u001B[1m[Fork]\u001B[0m", awaitSnapshot())
+            assertEquals("\u001B[7m[New]\u001B[27m \u001B[1m[Fork]\u001B[0m", awaitSnapshot())
 
             sendMouseEvent(MouseEvent(20, 0, MouseEvent.Type.Motion))
-            assertEquals("[New] [Fork]", awaitSnapshot())
+            assertEquals("\u001B[7m[New]\u001B[27m [Fork]", awaitSnapshot())
         }
     }
 
@@ -289,6 +331,19 @@ val tuiPressableTest by testSuite {
             assertEquals(null, position)
         }
     }
+}
+
+private suspend fun TestMosaic<String>.awaitAnsiUntil(predicate: (String) -> Boolean): String {
+    var latest = ""
+    repeat(5) {
+        latest = try {
+            awaitSnapshot()
+        } catch (_: TimeoutCancellationException) {
+            draw().render(AnsiLevel.TRUECOLOR, supportsKittyUnderlines = false)
+        }
+        if (predicate(latest)) return latest
+    }
+    return latest
 }
 
 private suspend fun TestMosaic<String>.awaitSnapshotAfter(stage: String): String = try {

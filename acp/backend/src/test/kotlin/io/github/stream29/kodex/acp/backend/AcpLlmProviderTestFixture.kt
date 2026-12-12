@@ -25,7 +25,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuati
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
@@ -53,7 +55,6 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -123,6 +124,7 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWait
     var leadingReconfigure: TurnControl.ReconfigureExecution? = null
     var active = true
     var beforeSettlePending: suspend () -> Unit = {}
+    var beforeSettingsPatch: suspend () -> Unit = {}
     private var turnFrontier: MainTrackFrontier? = null
     private val steerObservations = MutableStateFlow(0)
     private val controlObservations = MutableStateFlow(0)
@@ -140,33 +142,70 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWait
         return reconfigure.targetEpoch == null || reconfigure.targetEpoch == currentFrontier().revertClock
     }
     override suspend fun requireActiveTurn() {
+        ownedFrontier()
+    }
+
+    private suspend fun ownedFrontier(): MainTrackFrontier {
         currentCoroutineContext().ensureActive()
         if (!active) throw CancellationException("Runtime stopped this turn")
+        val expected = checkNotNull(turnFrontier)
+        return currentFrontier().also {
+            if (it.revertClock != expected.revertClock) throw RevertClockMismatchException(expected.revertClock, it.revertClock)
+            if (it.turnClock != expected.turnClock) throw MainTrackFrontierMismatchException(expected.turnClock, null, it)
+        }
     }
 
     override suspend fun <T> withStreamingOutput(
-        expected: MainTrackFrontier,
         block: suspend ProviderStreamSink.() -> T,
     ): T {
-        assertEquals(currentFrontier(), expected)
+        requireActiveTurn()
         val events = mutableListOf<AgentStreamEvent>()
         outputs.add(events)
-        return block(ProviderStreamSink { events.add(it) })
+        return block(ProviderStreamSink {
+            requireActiveTurn()
+            events.add(it)
+        })
     }
 
     override suspend fun currentFrontier(): MainTrackFrontier = storage.currentMainTrackFrontier()
 
-    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int =
-        storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits)
+    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int {
+        requireActiveTurn()
+        return storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits)
+    }
 
-    override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int {
-        val expected = currentFrontier()
+    override suspend fun append(
+        commits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+    ): Int {
+        val expected = ownedFrontier()
+        if (patchSettings == null) {
+            return storage.commitIfAt(expected.revertClock, expected.turnClock, null, commits)
+        }
+        beforeSettingsPatch()
+        return storage.patchSettingsIfAt(expected.revertClock, expected.turnClock, commits, Clock.System.now(), patchSettings)
+            ?: expected.mainTrackIndex
+    }
+
+    override suspend fun addPending(pending: PendingRecord): Int =
+        ownedFrontier().let { storage.addPendingIfAt(it.revertClock, it.turnClock, pending, Clock.System.now()) }
+
+    override suspend fun settlePending(
+        pending: PendingRecord,
+        completed: AgentCommit.CompletedTool?,
+        trailingCommits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+    ): Int {
+        val expected = ownedFrontier()
         beforeSettlePending()
-        return storage.settlePendingIfAt(expected.revertClock, expected.turnClock, pending, completed)
+        return storage.settlePendingIfAt(
+            expected.revertClock, expected.turnClock, pending, completed,
+            trailingCommits = trailingCommits, patchSettings = patchSettings,
+        )
     }
 
     override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int =
-        currentFrontier().let { storage.replacePendingIfAt(it.revertClock, it.turnClock, oldPending, newPending, Clock.System.now()) }
+        ownedFrontier().let { storage.replacePendingIfAt(it.revertClock, it.turnClock, oldPending, newPending, Clock.System.now()) }
 
     override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode): AskUserEntry =
         storage.createAskUser(questions, deliveryMode = deliveryMode)
@@ -180,10 +219,10 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWait
     }
 
     suspend fun accept(vararg inputs: AgentCommit.Steerable): ProviderTurn {
-        val frontier = storage.beginTurn().second
+        val (before, frontier) = storage.beginTurn()
         turnFrontier = frontier
         if (inputs.isNotEmpty()) storage.commit(inputs.toList())
-        return ProviderTurn(inputs.toList(), frontier.mainTrackIndex)
+        return ProviderTurn(inputs.toList(), before.headIndex)
     }
 
     suspend fun settings() = storage.getSettingsAt(storage.latestIndex())

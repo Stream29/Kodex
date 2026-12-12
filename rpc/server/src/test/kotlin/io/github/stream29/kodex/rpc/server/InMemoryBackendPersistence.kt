@@ -2,12 +2,16 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentsession.contract.AgentCompletionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+
 import io.github.stream29.kodex.agentsession.contract.ChildCompletionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import kotlin.uuid.Uuid
 
+import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
@@ -256,7 +260,7 @@ internal class StatelessTestSessionRepository(
     private val cwds = LinkedHashMap<AgentId, AgentCwd>()
     private val providers = LinkedHashMap<AgentId, AgentProviderConfig>()
     private val archived = LinkedHashSet<AgentId>()
-    private val manuallyRenamed = LinkedHashSet<AgentId>()
+    private val sessionNames = LinkedHashMap<AgentId, String>()
     val childInitialMessages = LinkedHashMap<AgentId, StableUserMessage>()
     private var nextId = 1
 
@@ -313,6 +317,15 @@ internal class StatelessTestSessionRepository(
             return head
         }
 
+        override suspend fun patchSettingsIfAt(
+            expectedRevertClock: RevertClock, expectedTurnClock: TurnClock?, trailingCommits: List<AgentCommit>,
+            timestamp: Instant, transform: (KodexAgentSettings) -> KodexAgentSettings?,
+        ): Int? {
+            val prev = mutex.withLock { cwds[agentIdValue] }
+            return delegate.patchSettingsIfAt(expectedRevertClock, expectedTurnClock, trailingCommits, timestamp, transform)
+                ?.also { afterWrite(prev, delegate.getSettingsAtOrNull(Int.MAX_VALUE)?.cwd ?: prev) }
+        }
+
         override suspend fun createAskUser(
             questions: RequestUserInputArgs,
             timestamp: Instant,
@@ -329,8 +342,10 @@ internal class StatelessTestSessionRepository(
         parentAgentId: AgentId?,
         initialSettings: KodexAgentSettings,
         completed: Boolean = false,
+        sessionName: String? = initialSettings.name,
     ) {
-        val raw = InMemoryKodexAgentStorage(initialSettings, agentId)
+        val settings = if (parentAgentId == null) initialSettings.copy(name = "") else initialSettings
+        val raw = InMemoryKodexAgentStorage(settings, agentId)
         val wrapped = NotifyingStorage(agentId, raw)
         mutex.withLock {
             if (agentId.value >= nextId) nextId = agentId.value + 1
@@ -338,6 +353,10 @@ internal class StatelessTestSessionRepository(
             storages[agentId] = wrapped
             cwds[agentId] = initialSettings.cwd
             providers[agentId] = initialSettings.runner.providerConfig
+            sessionNames.remove(agentId)
+            if (parentAgentId == null) {
+                sessionName?.trim()?.takeIf(String::isNotEmpty)?.let { sessionNames[agentId] = it }
+            }
         }
         turnStore.publishHead(agentId, wrapped.currentHead())
         if (parentAgentId == null) onGroupsChanged(setOf(initialSettings.cwd))
@@ -356,13 +375,37 @@ internal class StatelessTestSessionRepository(
 
     override suspend fun getAgentStorage(agentId: AgentId): MutableKodexAgentStorage? = mutex.withLock { storages[agentId] }
 
-    override suspend fun isManuallyRenamed(rootAgentId: AgentId): Boolean = mutex.withLock { rootAgentId in manuallyRenamed }
+    override suspend fun getSessionName(rootAgentId: AgentId): String? = mutex.withLock { sessionNames[rootAgentId] }
 
-    override suspend fun markManuallyRenamed(rootAgentId: AgentId) {
-        mutex.withLock { manuallyRenamed += rootAgentId }
+    override suspend fun renameSession(rootAgentId: AgentId, name: String) {
+        checkAdmission()
+        val trimmed = name.trim()
+        require(trimmed.isNotEmpty()) { "Session name must not be blank." }
+        val cwd = mutex.withLock {
+            if (records[rootAgentId]?.let { it.parentAgentId == null } != true) throw SessionNotFound()
+            sessionNames[rootAgentId] = trimmed
+            cwds.getValue(rootAgentId)
+        }
+        onGroupsChanged(setOf(cwd))
     }
 
-    override suspend fun create(cwd: AgentCwd, providerConfig: AgentProviderConfig): AgentId {
+    override suspend fun compareAndSetDefaultSessionName(rootAgentId: AgentId, name: String): Boolean {
+        checkAdmission()
+        val trimmed = name.trim()
+        require(trimmed.isNotEmpty()) { "Session name must not be blank." }
+        val cwd = mutex.withLock {
+            if (records[rootAgentId]?.let { it.parentAgentId == null } != true || rootAgentId in sessionNames) return false
+            sessionNames[rootAgentId] = trimmed
+            cwds.getValue(rootAgentId)
+        }
+        onGroupsChanged(setOf(cwd))
+        return true
+    }
+
+    override suspend fun create(cwd: AgentCwd, providerConfig: AgentProviderConfig): AgentId =
+        createRoot(cwd, providerConfig)
+
+    private suspend fun createRoot(cwd: AgentCwd, providerConfig: AgentProviderConfig, sessionName: String? = null): AgentId {
         checkAdmission()
         val id = mutex.withLock {
             val allocated = AgentId(nextId++)
@@ -371,6 +414,7 @@ internal class StatelessTestSessionRepository(
             storages[allocated] = NotifyingStorage(allocated, raw)
             cwds[allocated] = cwd
             providers[allocated] = providerConfig
+            if (sessionName != null) sessionNames[allocated] = sessionName
             allocated
         }
         onGroupsChanged(setOf(cwd))
@@ -395,7 +439,7 @@ internal class StatelessTestSessionRepository(
                 cwds.remove(member)
                 providers.remove(member)
                 archived.remove(member)
-                manuallyRenamed.remove(member)
+                sessionNames.remove(member)
             }
             family to cwd
         }
@@ -425,46 +469,37 @@ internal class StatelessTestSessionRepository(
         return child
     }
 
-    override suspend fun completeAgent(agentId: AgentId): StoredAgent {
-        checkAdmission()
-        val (record, changedCwd) = mutex.withLock {
-            val record = records[agentId] ?: error("Agent $agentId not found.")
-            record to cwds[agentId].takeIf { record.parentAgentId == null && archived.add(agentId) }
-        }
-        changedCwd?.let { onGroupsChanged(setOf(it)) }
-        if (record.parentAgentId == null) return record
-        markChildCompleted(agentId)
-        return checkNotNull(getAgentRecord(agentId))
-    }
-
-    override suspend fun markChildCompleted(agentId: AgentId): ChildCompletionResult {
+    override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?): AgentCompletionResult {
         checkAdmission()
         val (result, cwd) = mutex.withLock {
-            val child = records[agentId]
-            val parentId = child?.parentAgentId ?: return@withLock ChildCompletionResult(false, false) to null
+            val child = records.getValue(agentId)
+            val parentId = child.parentAgentId
             val transitioned = !child.completed
-            records[agentId] = child.copy(completed = true)
+            val actual = child.completionStatus ?: outcome
+            records[agentId] = child.copy(completionStatus = actual)
+            if (parentId == null) archived.add(agentId)
             val cancelled = storages.getValue(agentId).cancelPendingAskUsers(AskUserCancellationReason.AgentCompleted)
-            if (transitioned && !records.getValue(parentId).completed) {
+            if (transitioned && parentId != null && !records.getValue(parentId).completed) {
                 val epoch = storages.getValue(parentId).currentHead().revertClock
                 turnStore.enqueueControl(parentId, TurnControl.Steer(
                     "agent:${agentId.value}:completed:${Uuid.random()}", epoch,
-                    listOf(StableSubagentCompletedEvent(agentId)),
+                    listOf(StableSubagentCompletedEvent(agentId, outcome, reason)),
                 ))
             }
-            ChildCompletionResult(transitioned, cancelled.isNotEmpty()) to
-                cwds[parentId].takeIf { transitioned || cancelled.isNotEmpty() }
+            AgentCompletionResult(actual, transitioned, cancelled.isNotEmpty()) to
+                cwds[parentId ?: agentId].takeIf { transitioned || cancelled.isNotEmpty() }
         }
         cwd?.let { onGroupsChanged(setOf(it)) }
         return result
     }
 
-    override suspend fun reopenChildIfCompleted(agentId: AgentId): Boolean {
+    override suspend fun reopenAgent(agentId: AgentId): Boolean {
         checkAdmission()
         val cwd = mutex.withLock {
-            val record = records[agentId]?.takeIf { it.parentAgentId != null && it.completed } ?: return false
-            records[agentId] = record.copy(completed = false)
-            cwds.getValue(checkNotNull(record.parentAgentId))
+            val record = records[agentId]?.takeIf { it.completed } ?: return false
+            records[agentId] = record.copy(completionStatus = null)
+            archived.remove(agentId)
+            cwds.getValue(record.parentAgentId ?: agentId)
         }
         onGroupsChanged(setOf(cwd))
         return true
@@ -476,7 +511,10 @@ internal class StatelessTestSessionRepository(
         expectedRevertClock: RevertClock?,
     ): AgentForkCopy? {
         checkAdmission()
-        val source = mutex.withLock { storages[sourceAgentId] } ?: return null
+        val (source, parentAgentId, sourceSessionName) = mutex.withLock {
+            val record = records[sourceAgentId] ?: return null
+            Triple(storages.getValue(sourceAgentId), record.parentAgentId, sessionNames[sourceAgentId])
+        }
         if (turnStore.getTurnState(sourceAgentId) is TurnState.Active) throw AgentForkRejected.Running()
         val head = source.currentHead()
         if (expectedRevertClock != null && expectedRevertClock != head.revertClock) {
@@ -490,7 +528,9 @@ internal class StatelessTestSessionRepository(
             untilExclusive - 1
         }
         val settings = source.getSettingsAtOrNull(endInclusive) ?: throw AgentForkRejected.Uninitialized()
-        val newId = create(settings.cwd, settings.runner.providerConfig)
+        val sourceTitle = if (parentAgentId == null) sourceSessionName ?: "Session $sourceAgentId"
+            else settings.name.trim().ifEmpty { "Agent #$sourceAgentId" }
+        val newId = createRoot(settings.cwd, settings.runner.providerConfig, "[fork] $sourceTitle")
         val targetStorage = checkNotNull(getAgentStorage(newId))
         val commits = source.getCommitsIn(0..endInclusive)
         targetStorage.initialize(settings)
@@ -511,14 +551,15 @@ internal class StatelessTestSessionRepository(
     }
 
     override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry {
-        val (storage, cwd, provider, isArchived) = mutex.withLock {
+        val (storage, cwd, provider, isArchived, sessionName) = mutex.withLock {
             val record = records[rootAgentId]
             if (record == null || record.parentAgentId != null) throw SessionNotFound()
-            Tuple4(
+            SessionEntrySnapshot(
                 checkNotNull(storages[rootAgentId]),
                 checkNotNull(cwds[rootAgentId]),
                 checkNotNull(providers[rootAgentId]),
-                rootAgentId in archived,
+                records.getValue(rootAgentId).completionStatus,
+                sessionNames[rootAgentId],
             )
         }
         val latest = storage.latestIndex()
@@ -528,10 +569,10 @@ internal class StatelessTestSessionRepository(
         val running = turnStore.getTurnState(rootAgentId) is TurnState.Active
         return object : KodexSessionEntry {
             override val rootAgentId: AgentId = rootAgentId
-            override val name: String? = settings?.name
+            override val name: String? = sessionName
             override val createdAt: Instant? = createdAt
             override val lastActivityAt: Instant? = updatedAt
-            override val archived: Boolean = isArchived
+            override val completionStatus: AgentCompletionOutcome? = isArchived
             override val running: Boolean = running
             override val cwd: AgentCwd = settings?.cwd ?: cwd
             override val providerConfig: AgentProviderConfig = settings?.runner?.providerConfig ?: provider
@@ -573,12 +614,12 @@ internal class StatelessTestSessionRepository(
                 agentId = stored.agentId,
                 parentAgentId = stored.parentAgentId,
                 rootAgentId = stored.rootAgentId,
-                name = settings?.name,
+                name = if (stored.parentAgentId == null) getSessionName(stored.agentId) else settings?.name,
                 cwd = cwd,
                 providerConfig = provider,
                 status = if (running) TaskSessionStatus.Running else TaskSessionStatus.Idle,
                 running = running,
-                completed = stored.completed,
+                completionStatus = stored.completionStatus,
                 updatedAt = updatedAt,
                 online = cwd.environmentId in onlineEnvironments,
             )
@@ -598,7 +639,13 @@ internal class StatelessTestSessionRepository(
     override suspend fun closeAllSessions() = Unit
 }
 
-private data class Tuple4<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+private data class SessionEntrySnapshot(
+    val storage: MutableKodexAgentStorage,
+    val cwd: AgentCwd,
+    val provider: AgentProviderConfig,
+    val completionStatus: AgentCompletionOutcome?,
+    val name: String?,
+)
 
 internal class InMemoryBackendPersistence(
     owner: CoroutineScope,
@@ -610,6 +657,7 @@ internal class InMemoryBackendPersistence(
     },
     override val agentSql: BackendAgentSqlService? = null,
     override val acpClientConfigService: AcpClientConfigService? = null,
+    override val acpAccountUsageStore: AcpAccountUsageStore? = null,
     override val invocationVerifier: AgentInvocationVerifier = AgentInvocationVerifier { _, _ -> true },
 ) : BackendPersistence {
     private val persistenceScope: CoroutineScope =
@@ -732,7 +780,7 @@ internal class InMemoryBackendPersistence(
                     name = it.name,
                     cwd = it.cwd.path,
                     environmentId = it.cwd.environmentId,
-                    archived = it.archived,
+                    completionStatus = it.completionStatus,
                     hasSchedule = it.rootAgentId in scheduled,
                     running = it.running,
                     hasPendingAsk = false,
@@ -814,6 +862,8 @@ internal class InMemoryBackendPersistence(
     }
 
     override fun getEnvironmentsFlow(): Flow<List<EnvironmentDescriptor>> = remoteEnvironments.asStateFlow()
+
+    override val environmentShells: BackendEnvironmentShells = InMemoryBackendEnvironmentShells { remoteEnvironments.value }
 
     override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
         ensureAdmission()

@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -18,6 +20,7 @@ import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.application.contract.SubagentSidebarRow
 import io.github.stream29.kodex.app.application.contract.SubagentsSidebarState
 import io.github.stream29.kodex.app.application.contract.SubagentsSidebarViewModel
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlin.time.Clock
@@ -81,14 +84,37 @@ internal fun SubagentsSidebarRenderer(
                 CompactTextButton(viewModel::retry, Modifier.testTag("subagents-retry")) { Text("Retry") }
             }
             is SubagentsSidebarState.Ready -> {
-                current.parent?.let { row ->
-                    SubagentRow(row, parent = true) { open(current, row) }
-                }
                 if (current.groups.isEmpty()) SubagentsNotice("No subagents yet")
                 current.groups.forEach { group ->
                     TaskGroupHeading(group.kind.label, group.rows.size)
                     group.rows.forEach { row ->
-                        key(row.agentId) { SubagentRow(row) { open(current, row) } }
+                        key(row.agentId) {
+                            Row {
+                                Box(Modifier.weight(1f)) { SubagentRow(row) { open(current, row) } }
+                                var menu by remember(current, row) { mutableStateOf(false) }
+                                Box {
+                                    CompactTextButton({ menu = true }) { Text("Actions") }
+                                    DropdownMenu(menu, { menu = false }) {
+                                        fun select(outcome: AgentCompletionOutcome?) {
+                                            menu = false
+                                            scope.launch {
+                                                try {
+                                                    viewModel.setCompletion(current, row.agentId, outcome)
+                                                } catch (cancelled: CancellationException) {
+                                                    throw cancelled
+                                                } catch (failure: Exception) {
+                                                    report(failure)
+                                                }
+                                            }
+                                        }
+                                        if (row.completionStatus == null) {
+                                            DropdownMenuItem({ Text("Complete as successful") }, { select(AgentCompletionOutcome.Success) })
+                                            DropdownMenuItem({ Text("Complete as failed") }, { select(AgentCompletionOutcome.Failure) })
+                                        } else DropdownMenuItem({ Text("Reopen") }, { select(null) })
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -103,18 +129,17 @@ private fun SubagentsNotice(message: String) {
 }
 
 @Composable
-private fun SubagentRow(row: SubagentSidebarRow, parent: Boolean = false, open: () -> Unit) {
-    val title = if (parent) "← ${row.title}" else row.title
-    ToolWindowTooltip(title) {
+private fun SubagentRow(row: SubagentSidebarRow, open: () -> Unit) {
+    ToolWindowTooltip(row.title) {
         CompactTextButton(
-            open, Modifier.fillMaxWidth().testTag(if (parent) "subagents-parent" else "subagents-agent-${row.agentId.value}"),
+            open, Modifier.fillMaxWidth().testTag("subagents-agent-${row.agentId.value}"),
             contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
         ) {
             Column(Modifier.fillMaxWidth().heightIn(min = 24.dp), verticalArrangement = Arrangement.Center) {
-                val time = if (parent) null else row.updatedAt?.let { sidebarRelativeTime(it, Clock.System.now()) }
-                val trailing = if (!parent && row.completedBadge) listOfNotNull(time, "Completed").joinToString("  ") else time
-                SidebarSessionTitle(title, !parent && row.running, trailing)
-                if (!parent) row.cwd?.let { TaskDirectoryContext(it) }
+                val time = row.updatedAt?.let { sidebarRelativeTime(it, Clock.System.now()) }
+                val trailing = row.completionLabel?.let { listOfNotNull(time, it).joinToString("  ") } ?: time
+                SidebarSessionTitle(row.title, row.running, trailing)
+                row.cwd?.let { TaskDirectoryContext(it) }
             }
         }
     }

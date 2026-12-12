@@ -219,7 +219,7 @@ val agentStatePendingToolsTest by testSuite {
             val at = execution.state.consumeSteer(listOf(question))
             val failure = assertFailsWith<IllegalStateException> { execution.request() }
             assertEquals("Server tool-search call completed without an output.", failure.message)
-            assertIs<StableError>(storage.groupAt(at + 1).single())
+            assertEquals(at, storage.currentHead().headIndex)
             assertEquals(listOf(question), storage.activeMessageWindowAt(storage.currentHead().headIndex))
             assertEquals(emptyList(), storage.recordsOf(AgentCommitType.UnstableSnapshot))
         }

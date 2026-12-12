@@ -12,51 +12,72 @@ public actual fun RequestUserInputContent(
     key(viewModel, state.askId) {
         val scope = rememberCoroutineScope()
         val submitting = state.submission is RequestUserInputSubmissionState.Submitting
-        renderer.Frame(state.askId, state.revision, state.arguments.questions.size) { controls ->
-            state.arguments.questions.forEachIndexed { index, question ->
-                val next = when {
-                    index + 1 >= state.arguments.questions.size -> UserInputFocusTarget.Submit
-                    state.arguments.questions[index + 1].options.orEmpty().isEmpty() -> UserInputFocusTarget.FreeForm(index + 1)
-                    else -> UserInputFocusTarget.Option(index + 1)
+        val questions = state.arguments.questions
+        val initialFocus = if (state.canEdit && questions.isNotEmpty()) state.questionFocus(0) else null
+        renderer.Frame(state.askId, questions.size, initialFocus) { controls ->
+            fun currentDraft(): RequestUserInputState.Pending? =
+                (viewModel.state.value as? RequestUserInputState.Pending)?.takeIf {
+                    it.askId == state.askId && it.canEdit
                 }
+
+            fun advanceFocus(index: Int, current: RequestUserInputState.Pending) {
+                when {
+                    index + 1 < questions.size -> controls.requestFocus(current.questionFocus(index + 1))
+                    current.canSubmit -> controls.requestFocus(UserInputFocusTarget.Submit)
+                }
+            }
+
+            questions.forEachIndexed { index, question ->
                 RequestUserInputQuestionContent(
-                    question, state.answers[question.id], controls.question(index, question.id), !submitting, index == 0,
+                    question, state.answers[question.id], controls.question(index, question.id), state.canEdit,
                     onSelectOption = { label ->
                         viewModel.selectOption(state.askId, question.id, label).also {
-                            if (it && !question.isMultiSelect) controls.requestFocus(next)
+                            if (it && !question.isMultiSelect) currentDraft()?.let { current -> advanceFocus(index, current) }
                         }
                     },
                     onSelectOther = {
                         viewModel.selectOther(state.askId, question.id).also {
                             if (it) {
-                                val updated = (viewModel.state.value as? RequestUserInputState.Pending)?.answers?.get(question.id)
+                                val updated = currentDraft()?.answers?.get(question.id)
                                 if (updated.isOtherSelected) controls.requestFocus(UserInputFocusTarget.FreeForm(index))
                             }
                         }
                     },
                     onFreeFormChanged = { viewModel.updateFreeForm(state.askId, question.id, it) },
                     onFreeFormSubmitted = {
-                        val current = viewModel.state.value as? RequestUserInputState.Pending
-                        if (current?.askId == state.askId &&
-                            current.answers[question.id].freeFormText.isNotBlank()
-                        ) controls.requestFocus(next)
+                        val current = currentDraft()
+                        if (current != null && current.answers[question.id].freeFormText.isNotBlank()) {
+                            advanceFocus(index, current)
+                        }
                     },
                 )
             }
             (state.submission as? RequestUserInputSubmissionState.Failed)?.let {
-                controls.Failure("Unable to submit: ${it.message}")
+                controls.Failure(it.message)
             }
-            controls.Submit(if (submitting) "Submitting…" else "Submit", state.canSubmit) {
-                scope.launch { viewModel.submit(state.askId, state.revision) }
+            val label = when (state.submission) {
+                is RequestUserInputSubmissionState.Submitting -> "Submitting…"
+                is RequestUserInputSubmissionState.Accepted -> "Submitted"
+                else -> "Submit"
+            }
+            controls.Submit(label, state.canSubmit) {
+                if (state.canSubmit) scope.launch { viewModel.submit(state.askId, state.revision) }
             }
         }
     }
 }
 
+private fun RequestUserInputState.Pending.questionFocus(index: Int): UserInputFocusTarget {
+    val question = arguments.questions[index]
+    return if (question.options.isNullOrEmpty() || answers[question.id].isOtherSelected) {
+        UserInputFocusTarget.FreeForm(index)
+    } else UserInputFocusTarget.Option(index)
+}
+
 @Composable
 public actual fun RequestUserInputQuestionContent(
     question: RequestUserInputQuestion, draft: RequestUserInputDraftAnswer?,
-    renderer: UserInputQuestionRenderer, enabled: Boolean, autoFocus: Boolean,
+    renderer: UserInputQuestionRenderer, enabled: Boolean,
     onSelectOption: (String) -> Boolean, onSelectOther: () -> Boolean,
     onFreeFormChanged: (String) -> Boolean, onFreeFormSubmitted: () -> Unit,
 ) {
@@ -68,18 +89,20 @@ public actual fun RequestUserInputQuestionContent(
             option.description,
             draft.isOptionSelected(option.label),
             enabled,
-            autoFocus && index == 0 && !draft.isOtherSelected,
+            question.isMultiSelect,
             index == 0,
         ) { onSelectOption(option.label) }
     }
-    if (options.isNotEmpty() && question.allowsOtherAnswer) {
-        renderer.Other(draft.isOtherSelected, enabled) { onSelectOther() }
+    if (options.isNotEmpty()) {
+        renderer.Option("Other", "", draft.isOtherSelected, enabled, question.isMultiSelect, first = false) {
+            onSelectOther()
+        }
     }
     if (options.isEmpty() || draft.isOtherSelected) {
         renderer.FreeForm(
             draft.freeFormText,
             enabled,
-            autoFocus,
+            question.isSecret,
             onFreeFormChanged,
             onFreeFormSubmitted,
         )

@@ -24,7 +24,7 @@ private fun urlFields(
             BusinessToken.Int -> JsonPrimitive(BusinessDecimal.intOrNull(raw) ?: invalidUrl())
             BusinessToken.AgentId, BusinessToken.AskId ->
                 JsonPrimitive(BusinessDecimal.intOrNull(raw)?.takeIf { it >= 0 } ?: invalidUrl())
-            BusinessToken.ProviderId ->
+            BusinessToken.ProviderId, BusinessToken.EnvironmentId ->
                 JsonPrimitive(raw.takeIf { it.isNotBlank() && it.length <= 128 && it.all { ch -> ch in '!'..'~' } } ?: invalidUrl())
             BusinessToken.UInt -> {
                 if (BusinessDecimal.uintOrNull(raw) == null) invalidUrl()

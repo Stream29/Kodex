@@ -15,6 +15,7 @@ dependencies {
     implementation(project(":agent-eventbus"))
     implementation(project(":openai-json-codec"))
     implementation(project(":utils-coroutines"))
+    implementation(project(":utils-rpc-exception"))
     implementation(libs.postgresql)
     implementation(libs.hikaricp)
     testImplementation(project(":openai-client-test"))

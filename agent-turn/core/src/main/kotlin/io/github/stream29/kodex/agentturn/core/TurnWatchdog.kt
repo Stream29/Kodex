@@ -18,6 +18,7 @@ public enum class WatchdogAgentPhase {
 public data class TurnAgentSnapshot(
     public val frontier: MainTrackFrontier,
     public val phase: WatchdogAgentPhase,
+    public val isError: Boolean = false,
 )
 
 /**
@@ -27,8 +28,7 @@ public data class TurnAgentSnapshot(
 public interface TurnWatchdog {
     /**
      * Claims up to [limit] expired Watchdog entries. Wakes queued controls and adds a recovery
-     * `Resume` for interrupted work when needed. After an explicit Stop, it only wakes work
-     * to clear outstanding ordinary tools, without scheduling a `Resume`.
+     * `Resume` for interrupted work or a `FailTurn` for an unfinished explicit Stop.
      *
      * @return Number of expired entries reconciled (removed or woken).
      */

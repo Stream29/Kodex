@@ -14,25 +14,55 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
-import io.github.stream29.kodex.app.ui.UiTextInputRenderer
 import io.github.stream29.kodex.app.ui.BindUiEditorFocus
+import io.github.stream29.kodex.app.ui.BrowserUiRenderer
+import io.github.stream29.kodex.app.ui.UiRenderer
+import io.github.stream29.kodex.app.ui.sanitizeSingleLineText
+import io.github.stream29.kodex.cli.settings.SubmitKey
 
 /** Raster leaf only: keeps shared form callbacks testable, not evidence for native input or focus. */
-internal object RasterTextInput : UiTextInputRenderer {
+internal object RasterUiRenderer : UiRenderer by BrowserUiRenderer {
     @Composable
-    override fun Field(
-        text: String, onChange: (String) -> Unit, label: String,
-        enabled: Boolean, autoFocus: Boolean, onSubmit: () -> Unit,
+    override fun UiEditor(
+        text: String,
+        cursorOffset: Int,
+        onChange: (String, Int) -> Long?,
+        onSubmit: (text: String, cursorOffset: Int) -> Unit,
+        label: String,
+        enabled: Boolean,
+        readOnly: Boolean,
+        autoFocus: Boolean,
+        multiline: Boolean,
+        maximumLines: Int,
+        submitKey: SubmitKey,
+        revision: Long?,
     ) {
+        if (multiline) {
+            BrowserUiRenderer.UiEditor(
+                text, cursorOffset, onChange, onSubmit, label, enabled,
+                readOnly, autoFocus, multiline, maximumLines, submitKey, revision,
+            )
+            return
+        }
         val focus = remember { FocusRequester() }
         BindUiEditorFocus {
             if (!enabled) false else try { focus.requestFocus() } catch (_: IllegalStateException) { false }
         }
         OutlinedTextField(
-            text, onChange, label = { Text(label) }, enabled = enabled, singleLine = true,
+            value = text,
+            onValueChange = { updated ->
+                if (enabled && !readOnly) {
+                    val sanitized = sanitizeSingleLineText(updated, updated.length)
+                    onChange(sanitized.first, sanitized.second)
+                }
+            },
+            label = if (label.isEmpty()) null else ({ Text(label) }),
+            enabled = enabled,
+            readOnly = readOnly,
+            singleLine = true,
             modifier = Modifier.fillMaxWidth().focusRequester(focus).semantics { contentDescription = label },
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-            keyboardActions = KeyboardActions(onDone = { if (enabled) onSubmit() }),
+            keyboardActions = KeyboardActions(onDone = { if (enabled && !readOnly) onSubmit(text, text.length) }),
         )
         LaunchedEffect(autoFocus, enabled) { if (autoFocus && enabled) focus.requestFocus() }
     }

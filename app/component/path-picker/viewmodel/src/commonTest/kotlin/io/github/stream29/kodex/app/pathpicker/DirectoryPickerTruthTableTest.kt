@@ -387,7 +387,7 @@ val directoryPickerTruthTableTest by testSuite {
                 environments = inventory,
                 canChangeEnvironment = true,
                 createPicker = { path, envId ->
-                    if (failCreatePicker) error("cannot browse $envId")
+                    if (failCreatePicker) throw IllegalStateException("cannot browse", IllegalArgumentException("no remote home"))
                     StubPicker().also { createdPickers += "$envId:$path" to it }
                 },
                 onSelect = { envId, dir -> selectAction(envId, dir) },
@@ -405,7 +405,8 @@ val directoryPickerTruthTableTest by testSuite {
                 failCreatePicker = true
                 vm.chooseEnvironment("online-b")
                 assertSame(firstPicker, vm.picker)
-                assertEquals("cannot browse online-b", vm.draft.value.error)
+                assertTrue(vm.draft.value.error.orEmpty().startsWith("Could not browse environment online-b:"))
+                assertTrue("Caused by:" in vm.draft.value.error.orEmpty() && "no remote home" in vm.draft.value.error.orEmpty())
                 assertEquals(0, firstPicker.closes)
 
                 // Valid switch clears error, requests "~" on target, closes previous picker.
@@ -426,21 +427,22 @@ val directoryPickerTruthTableTest by testSuite {
                     if (it.environmentId.value == "online-b") it.copy(status = EnvironmentStatus.Offline) else it
                 }
                 assertFalse(vm.select(secondPicker, "/home/b"))
-                assertEquals("The selected environment is not online.", vm.draft.value.error)
+                assertEquals("Environment online-b is not online.", vm.draft.value.error)
                 assertTrue(vm.isActive)
 
-                // Bring back online; test blank & non-blank exception fallback messages.
+                // Bring back online; preserve the operation context even when the exception message is blank.
                 inventory.value = inventory.value.map {
                     if (it.environmentId.value == "online-b") it.copy(status = EnvironmentStatus.Online) else it
                 }
                 selectAction = { _, _ -> throw IllegalStateException("   ") }
                 assertFalse(vm.select(secondPicker, "/home/b"))
-                assertEquals("Could not change the working directory.", vm.draft.value.error)
+                assertTrue(vm.draft.value.error.orEmpty().startsWith("Could not change the working directory on online-b to /home/b:"))
                 assertFalse(vm.draft.value.submitting)
 
-                selectAction = { _, _ -> throw IllegalStateException("  permission denied  ") }
+                selectAction = { _, _ -> throw IllegalStateException("write failed", IllegalArgumentException("  permission denied  ")) }
                 assertFalse(vm.select(secondPicker, "/home/b"))
-                assertEquals("permission denied", vm.draft.value.error)
+                assertTrue("write failed" in vm.draft.value.error.orEmpty())
+                assertTrue("  permission denied  " in vm.draft.value.error.orEmpty())
 
                 // Cancellation propagates and resets submitting without closing.
                 val cancelled = CancellationException("cancelled")

@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
+
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
 import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
@@ -16,7 +19,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellat
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -34,6 +36,7 @@ import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.auth.BackendProviderStore
+import io.github.stream29.kodex.cli.sessiontitle.BackendSessionTitleService
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.SearchResponse
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
@@ -55,6 +58,7 @@ import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
+import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -78,10 +82,10 @@ public class BackendAgentService internal constructor(
     private val subagents: BackendSubagentSpawner,
     checkAdmission: () -> Unit,
     onNotification: (Notification) -> Unit,
-    private val markManuallyRenamed: suspend (AgentId) -> Unit,
     private val clock: Clock,
     private val client: OpenAiClient? = null,
     private val providerStore: BackendProviderStore? = null,
+    private val sessionTitles: BackendSessionTitleService? = null,
 ) : StatelessAgentBusiness {
     private val access = AgentAccess(sessions, checkAdmission)
     private val streams = RuntimeStreams(access, turnStore, streaming)
@@ -158,56 +162,52 @@ public class BackendAgentService internal constructor(
             storage.summarizeWorkIntervals(request.ranges).also { verifyGeneration() }
         }
 
+    public suspend fun getSessionName(agentId: AgentId): String? {
+        if (access.record(agentId).parentAgentId != null) throw SessionNotFound()
+        return sessions.getSessionName(agentId)
+    }
+
     public suspend fun renameSession(agentId: AgentId, name: String) {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) throw AgentOperationRejected(BusinessErrorCode.INVALID_REQUEST, "Session name must not be blank.")
-        while (true) {
-            val settings = access.storage(agentId).getSettingsAtOrNull(Int.MAX_VALUE) ?: throw AgentNotFound()
-            if (writeSettings(agentId, settings, settings.copy(name = trimmed), markManualRename = true)) return
-        }
+        if (access.record(agentId).parentAgentId != null) throw SessionNotFound()
+        sessions.renameSession(agentId, trimmed)
     }
 
-    public suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings): Boolean =
-        compareAndSetSettings(agentId, expect, update, markManualRename = expect.name != update.name)
-
-    internal suspend fun compareAndSetSettings(
+    public suspend fun compareAndSetSettings(
         agentId: AgentId,
         expect: KodexAgentSettings,
         update: KodexAgentSettings,
-        markManualRename: Boolean,
-    ): Boolean = writeSettings(agentId, expect, update, markManualRename = markManualRename)
-
-    private suspend fun writeSettings(
-        agentId: AgentId,
-        expect: KodexAgentSettings,
-        update: KodexAgentSettings,
-        markManualRename: Boolean,
     ): Boolean {
         val record = access.record(agentId)
         val storage = access.mutableStorage(agentId)
-        val frontier = storage.currentMainTrackFrontier()
         return withContext(NonCancellable) {
+            var matched = false
             try {
-                val current = storage.getLastCommitsIn(
-                    0..frontier.mainTrackIndex, AgentCommitType.SettingsTypes, limit = 1,
-                    expectedRevertClock = frontier.revertClock,
-                ).lastOrNull()?.commit
-                if (current != expect) return@withContext false
-                require(expect.cwd == update.cwd && expect.runner == update.runner) { "Use SwitchLlm for execution settings." }
-                if (expect != update) storage.commitIfAt(
-                    frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(update),
-                )
-            } catch (_: MainTrackFrontierMismatchException) {
-                return@withContext false
+                val index = storage.patchSettingsIfAt(storage.currentHead().revertClock, timestamp = clock.now()) { current ->
+                    if (current != expect) return@patchSettingsIfAt null
+                    require(expect.cwd == update.cwd && expect.runner == update.runner) { "Use SwitchLlm for execution settings." }
+                    if (record.parentAgentId == null && expect.name != update.name) {
+                        throw AgentOperationRejected(BusinessErrorCode.INVALID_SETTINGS, "Use renameSession to rename a Session.")
+                    }
+                    matched = true
+                    update
+                }
+                if (index != null) turnStore.publishDurableHead(agentId, storage)
             } catch (_: RevertClockMismatchException) {
                 return@withContext false
             }
-            if (record.parentAgentId == null && markManualRename) markManuallyRenamed(agentId)
-            true
+            matched
         }
     }
 
-    override suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted = turns.submit(agentId, request)
+    override suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted {
+        val prepared = sessionTitles?.prepareSubmitTitle(agentId, request.targetEpoch, request.content)
+        val accepted = turns.submit(agentId, request)
+        sessionTitles?.launchPreparedTitle(prepared)
+        return accepted
+    }
+
     override suspend fun resume(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted = turns.resume(agentId, request)
     override suspend fun compact(agentId: AgentId, request: TurnControlRequests.AtEpoch): TurnControlAccepted = turns.compact(agentId, request)
     override suspend fun switchLlm(agentId: AgentId, request: TurnControlRequests.SwitchLlm): TurnControlAccepted =
@@ -221,14 +221,15 @@ public class BackendAgentService internal constructor(
     override suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult = subagents.spawn(request)
 
     override suspend fun completeAgent(agentId: AgentId, request: BusinessRequests.CompleteAgent): AgentCompletionReceipt {
-        val record = access.record(agentId)
+        access.record(agentId)
         invocations.requireLive(agentId, request.expectedInvocationId)
-        withContext(NonCancellable) {
-            if (record.parentAgentId == null) {
-                sessions.completeAgent(agentId)
-                return@withContext
-            }
-            val completion = sessions.markChildCompleted(agentId)
+        val reason = request.reason
+        require(reason == null || request.outcome == AgentCompletionOutcome.Failure && '\u0000' !in reason) {
+            "A completion reason is only valid for failure and must not contain NUL."
+        }
+        return withContext(NonCancellable) {
+            val completion = sessions.completeAgent(agentId, request.outcome, reason)
+            val receipt = AgentCompletionReceipt(agentId, completion.outcome)
             if (completion.askUsersCancelled) {
                 sessions.getAgentStorage(agentId)?.let { turnStore.publishDurableHead(agentId, it) }
             }
@@ -239,9 +240,9 @@ public class BackendAgentService internal constructor(
                     // Completion already committed. A retirement failure must not turn it into a rejection.
                     AgentEffectsLogger.warn(failure) { "Could not retire the ACP bridge for completed Agent $agentId." }
                 }
-                val storage = sessions.getAgentStorage(agentId) ?: return@withContext
+                val storage = sessions.getAgentStorage(agentId) ?: return@withContext receipt
                 val frontier = storage.currentMainTrackFrontier()
-                if (frontier.mainTrackIndex < 0) return@withContext
+                if (frontier.mainTrackIndex < 0) return@withContext receipt
                 val pending = try {
                     storage.getLastCommitsIn(
                         0..frontier.mainTrackIndex, AgentCommitType.UnstableTypes, limit = 1,
@@ -249,7 +250,7 @@ public class BackendAgentService internal constructor(
                     ).singleOrNull()?.commit as? UnstableSnapshot
                 } catch (_: RevertClockMismatchException) {
                     // A concurrent revert superseded this cleanup boundary.
-                    return@withContext
+                    return@withContext receipt
                 }
                 if (!pending?.events.isNullOrEmpty()) {
                     val admission = controls.submitControl(agentId, TurnControl.ClearPending(
@@ -260,8 +261,13 @@ public class BackendAgentService internal constructor(
                     check(admission == ControlAdmission.Accepted) { "Completion cleanup command ID collision." }
                 }
             }
+            receipt
         }
-        return AgentCompletionReceipt(agentId)
+    }
+
+    override suspend fun reopenAgent(agentId: AgentId): AgentReopenReceipt {
+        access.record(agentId)
+        return AgentReopenReceipt(agentId, sessions.reopenAgent(agentId))
     }
 
     override suspend fun createAskUser(agentId: AgentId, request: BusinessRequests.CreateAsk): AskUserEntry =
@@ -306,13 +312,6 @@ public class BackendAgentService internal constructor(
 
     public suspend fun getAcpConfigOptions(agentId: AgentId): List<AcpConfigOption> = observeAcpConfigOptions(agentId).first()
 
-    public suspend fun setAcpConfigOption(agentId: AgentId, id: String, value: String): List<AcpConfigOption> {
-        access.record(agentId)
-        val key = access.storage(agentId).getSettingsAtOrNull(Int.MAX_VALUE)?.acpBridgeKey(agentId)
-            ?: throw AgentOperationRejected(BusinessErrorCode.INVALID_SETTINGS, "Agent has no ACP binding.")
-        val registry = acp ?: throw AgentOperationRejected(BusinessErrorCode.UNAVAILABLE, "ACP is not available.")
-        return registry.setConfigOption(key, id, value)
-    }
 }
 
 internal class AgentAccess(private val agents: AgentReadService, private val checkAdmission: () -> Unit) {
@@ -343,4 +342,5 @@ private fun AgentState.toSnapshot(): AgentStateSnapshot = when (this) {
     is AgentState.AwaitPending -> AgentStateSnapshot.AwaitPending(events)
     AgentState.ToolCompleted -> AgentStateSnapshot.ToolCompleted
     AgentState.Compacted -> AgentStateSnapshot.Compacted
+    AgentState.Error -> AgentStateSnapshot.Error
 }

@@ -5,7 +5,6 @@ import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
-import kotlin.test.assertTrue
 
 val planToolsTest by testSuite {
     test("spec matches the update plan function schema") {
@@ -22,6 +21,13 @@ val planToolsTest by testSuite {
         )
         assertEquals(false, PlanTools.spec.strict)
         assertEquals(JsonPrimitive(false), parameters["additionalProperties"])
-        assertTrue("plan" in parameters.getValue("properties").jsonObject)
+        val properties = parameters.getValue("properties").jsonObject
+        val step = properties.getValue("plan").jsonObject.getValue("items").jsonObject
+            .getValue("properties").jsonObject.getValue("step").jsonObject
+        assertEquals(
+            JsonPrimitive("Optional explanation for this plan update, in the conversation's language."),
+            properties.getValue("explanation").jsonObject["description"],
+        )
+        assertEquals(JsonPrimitive("Task step text, in the conversation's language."), step["description"])
     }
 }

@@ -13,7 +13,7 @@ kotlin {
             api(project(":app-component-history-viewmodel"))
             api(project(":agent-storage-clean-models"))
             api(project(":utils-patch"))
-            api(project(":tool-unified-exec-contract"))
+            api(project(":tool-spawn-terminal-contract"))
             api(project(":app-component-widgets"))
             api(compose.runtime)
         }

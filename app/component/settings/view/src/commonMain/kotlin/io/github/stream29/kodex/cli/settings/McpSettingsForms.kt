@@ -11,7 +11,7 @@ import io.github.stream29.kodex.mcp.contract.*
 
 @Composable
 public actual fun McpEditorContent(
-    editor: McpSettingsDialog.Editing, renderer: SettingsRenderer,
+    editor: McpSettingsDialog.Editing, renderer: PasswordSettingsRenderer,
     environments: List<EnvironmentDescriptor>,
     onDraftChange: ((McpEditorDraft) -> McpEditorDraft) -> Unit, onDismiss: () -> Unit, onSave: () -> Unit,
     frame: McpDialogFrameSlot,
@@ -19,7 +19,7 @@ public actual fun McpEditorContent(
     key(editor.token) {
         val draft = editor.draft
         val transport = draft.transport
-        frame(if (editor.originalName == null) "Add MCP server" else "Edit MCP server", onDismiss) {
+        frame(if (editor.originalName == null) "Add MCP server" else "Edit MCP server", { if (!editor.saving) onDismiss() }) {
             renderer.TextField(editor.token, "Server name", draft.name, autoFocus = true) { value ->
                 onDraftChange { it.copy(name = value) }
             }
@@ -29,14 +29,11 @@ public actual fun McpEditorContent(
                 transport.name,
                 onSelect = { selected -> McpTransportKind.entries.firstOrNull { it.name == selected }?.let { kind ->
                     onDraftChange { it.copy(transport = kind) }
-                } }, enabled = true, supportingText = null,
+                } }, enabled = !editor.saving, supportingText = null,
             )
             if (transport == McpTransportKind.Stdio) {
                 val options = environments.filter { it.status != EnvironmentStatus.Revoked }.map { environment ->
-                    val id = environment.environmentId.value
-                    val name = environment.displayName
-                    val label = if (name.isBlank() || name == id) id else "$name ($id)"
-                    UiChoiceOption(id, if (environment.status == EnvironmentStatus.Offline) "$label (offline)" else label)
+                    UiChoiceOption(environment.environmentId.value, environment.settingsDisplayLabel())
                 }
                 val selected = draft.stdioEnvironmentId
                 renderer.Choice(
@@ -44,10 +41,11 @@ public actual fun McpEditorContent(
                     selectedKey = when {
                         selected == null -> "Select an environment"
                         options.any { it.key == selected } -> selected
-                        else -> "$selected (unavailable)"
+                        else -> environments.firstOrNull { it.environmentId.value == selected }?.settingsDisplayLabel()
+                            ?: "$selected (unavailable)"
                     },
                     onSelect = { value -> onDraftChange { it.copy(stdioEnvironmentId = value) } },
-                    enabled = options.isNotEmpty(),
+                    enabled = !editor.saving && options.isNotEmpty(),
                     supportingText = if (options.isEmpty()) "No registered environments are available." else null,
                 )
             }
@@ -69,12 +67,12 @@ public actual fun McpEditorContent(
                     onDraftChange { it.copy(headers = value) }
                 }
                 renderer.Toggle("OAuth", draft.oauthEnabled, { enabled -> onDraftChange { it.copy(oauthEnabled = enabled) } },
-                    enabled = true, supportingText = null)
+                    enabled = !editor.saving, supportingText = null)
                 if (draft.oauthEnabled) {
                     renderer.TextField(editor.token, "OAuth client id (blank for dynamic registration)", draft.oauthClientId, autoFocus = false) { value ->
                         onDraftChange { it.copy(oauthClientId = value) }
                     }
-                    renderer.TextField(editor.token, "OAuth client secret (blank for none; <keep> retains)", draft.oauthClientSecret, autoFocus = false) { value ->
+                    renderer.PasswordField(editor.token, "OAuth client secret (blank for none; <keep> retains)", draft.oauthClientSecret) { value ->
                         onDraftChange { it.copy(oauthClientSecret = value) }
                     }
                     renderer.TextField(editor.token, "OAuth redirect URI", draft.oauthRedirect, autoFocus = false) { value ->
@@ -94,10 +92,11 @@ public actual fun McpEditorContent(
                     }
                 }
             }
-            editor.error?.let { UiText(it, UiTextRole.Error) }
+            editor.error?.let { UiProse(it, UiTextRole.Error) }
             UiActions {
-                UiAction("Cancel", onClick = onDismiss)
-                UiAction("Save", onClick = onSave, role = UiActionRole.Primary)
+                UiAction("Cancel", onClick = onDismiss, enabled = !editor.saving)
+                UiAction(if (editor.saving) "Saving…" else "Save", onClick = onSave,
+                    enabled = !editor.saving, role = UiActionRole.Primary)
             }
         }
     }
@@ -105,7 +104,11 @@ public actual fun McpEditorContent(
 
 @Composable
 public actual fun McpDetailsContent(
-    server: McpServerSettingsState, onDismiss: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit,
+    server: McpServerSettingsState,
+    environments: List<EnvironmentDescriptor>,
+    operationError: String?,
+    settingEnabled: Boolean,
+    onDismiss: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit,
     onSetEnabled: () -> Unit, onLogin: () -> Unit, onCancelLogin: () -> Unit, onLogout: () -> Unit, onReconnect: () -> Unit,
     loginAvailable: Boolean,
     manualAuthorization: McpManualAuthorization?,
@@ -115,8 +118,10 @@ public actual fun McpDetailsContent(
         if (server.description.isNotBlank()) UiProse("Description: ${server.description}", UiTextRole.Supporting)
         Detail("Transport", server.transport.settingsLabel())
         val status = server.status
-        Detail("Status", status.settingsLabel())
-        Detail("Authentication", server.authentication.settingsLabel())
+        if (status !is McpServerSettingsStatus.Healthy) Detail("Status", status.settingsLabel())
+        if (server.authentication !in listOf(McpAuthenticationState.Authorized, McpAuthenticationState.NotConfigured)) {
+            Detail("Authentication", server.authentication.settingsLabel())
+        }
         manualAuthorization?.takeIf { it.isActive() }?.let {
             it.launchDiagnostic?.let { diagnostic -> UiProse("Could not open the browser: $diagnostic", UiTextRole.Error) }
             UiText("Open this address in your browser:", UiTextRole.Supporting)
@@ -124,7 +129,9 @@ public actual fun McpDetailsContent(
             UiAction("Cancel manual authorization", onClick = it.cancel)
         }
         server.streamableHttpUrl?.let { Detail("URL", it) }
-        server.stdioEnvironmentId?.let { Detail("Target environment", it) }
+        server.stdioEnvironmentId?.let { id ->
+            Detail("Target environment", environments.firstOrNull { it.environmentId.value == id }?.settingsDisplayLabel() ?: id)
+        }
         server.stdioCommand?.let { Detail("Command", it) }
         if (server.headerNames.isNotEmpty()) Detail("Headers", "${server.headerNames.joinToString()} (values hidden)")
         server.oauth?.let { oauth ->
@@ -133,11 +140,7 @@ public actual fun McpDetailsContent(
             oauth.resource?.let { Detail("OAuth resource", it) }
             if (oauth.scopes.isNotEmpty()) Detail("OAuth scopes", oauth.scopes.joinToString())
         }
-        UiActions {
-            UiAction(if (server.enabled) "Disable" else "Enable", onClick = onSetEnabled)
-            UiAction("Edit", onClick = onEdit)
-            UiAction("Delete", onClick = onDelete, role = UiActionRole.Destructive)
-        }
+        operationError?.let { UiProse(it, UiTextRole.Error) }
         UiActions {
             UiAction("Close", onClick = onDismiss)
             when (server.authentication) {
@@ -148,6 +151,12 @@ public actual fun McpDetailsContent(
                 McpAuthenticationState.NotConfigured -> Unit
             }
             if (status is McpServerSettingsStatus.Failed) UiAction("Reconnect", onClick = onReconnect)
+        }
+        UiActions {
+            UiAction(if (settingEnabled) "Updating…" else if (server.enabled) "Disable" else "Enable",
+                onClick = onSetEnabled, enabled = !settingEnabled)
+            UiAction("Edit", onClick = onEdit, enabled = !settingEnabled)
+            UiAction("Delete", onClick = onDelete, enabled = !settingEnabled, role = UiActionRole.Destructive)
         }
         if (!loginAvailable) UiText("Provider sign-in is unavailable in this host. Use the Native client.", UiTextRole.Supporting)
         status.connectionFailureDiagnostic()?.takeIf(String::isNotBlank)?.let { diagnostic ->
@@ -174,14 +183,16 @@ private fun McpServerSettingsStatus.connectionFailureDiagnostic(): String? = whe
 
 @Composable
 public actual fun McpDeleteContent(
-    server: McpServerSettingsState, error: String?, onDismiss: () -> Unit, onConfirm: () -> Unit, frame: McpDialogFrameSlot,
+    server: McpServerSettingsState, error: String?, deleting: Boolean, onDismiss: () -> Unit, onConfirm: () -> Unit,
+    frame: McpDialogFrameSlot,
 ) {
-    frame("Delete MCP server", onDismiss) {
+    frame("Delete MCP server", { if (!deleting) onDismiss() }) {
         UiText("Delete '${server.serverName}'?")
-        error?.let { UiText(it, UiTextRole.Error) }
+        error?.let { UiProse(it, UiTextRole.Error) }
         UiActions {
-            UiAction("Cancel", onClick = onDismiss, autoFocus = true)
-            UiAction("Delete", onClick = onConfirm, role = UiActionRole.Destructive)
+            UiAction("Cancel", onClick = onDismiss, enabled = !deleting, autoFocus = true)
+            UiAction(if (deleting) "Deleting…" else "Delete", onClick = onConfirm,
+                enabled = !deleting, role = UiActionRole.Destructive)
         }
     }
 }

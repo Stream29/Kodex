@@ -37,7 +37,7 @@ public actual fun McpSettingsContent(
                 renderer.Entry(
                     label = server.serverName,
                     supportingText = description,
-                    trailingText = server.status.settingsLabel(),
+                    trailingText = server.status.takeUnless { it is McpServerSettingsStatus.Healthy }?.settingsLabel(),
                     enabled = true,
                 ) {
                     onOpenDetails(server)
@@ -58,8 +58,10 @@ public actual fun McpSettingsDialogHost(
     when (val dialog = state.dialog) {
         McpSettingsDialog.Hidden -> Unit
         is McpSettingsDialog.Details -> key(viewModel, dialog.token) {
+            val inventory = if (dialog.server.stdioEnvironmentId != null) environments.collectAsState().value else emptyList()
             renderer.Details(
-                dialog.server, { viewModel.dismiss(dialog.token) }, { viewModel.edit(dialog.token) },
+                dialog.server, inventory, dialog.error, dialog.settingEnabled,
+                { viewModel.dismiss(dialog.token) }, { viewModel.edit(dialog.token) },
                 { viewModel.requestDelete(dialog.token) }, { viewModel.setEnabled(dialog.token, !dialog.server.enabled) },
                 { viewModel.login(dialog.token) }, { viewModel.cancelLogin(dialog.token) },
                 { viewModel.logout(dialog.token) }, { viewModel.reconnect(dialog.token) },
@@ -76,7 +78,7 @@ public actual fun McpSettingsDialogHost(
             )
         }
         is McpSettingsDialog.Deleting -> key(viewModel, dialog.token) {
-            renderer.Deleting(dialog.server, dialog.error, { viewModel.dismiss(dialog.token) }, { viewModel.confirmDelete(dialog.token) })
+            renderer.Deleting(dialog.server, dialog.error, dialog.deleting, { viewModel.dismiss(dialog.token) }, { viewModel.confirmDelete(dialog.token) })
         }
     }
 }

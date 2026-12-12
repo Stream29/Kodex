@@ -23,7 +23,7 @@ val fileSystemSessionViewModelOwnershipTest by testSuite {
             val second = views.open(index)
             assertNotSame(session, second)
             assertNotSame(first, second.rootAgent.value)
-            assertEquals("retained", second.settings.value.name)
+            second.name.first { it == "retained" }
         }
     }
     test("closing a running tab does not stop accepted backend work") {
@@ -48,7 +48,7 @@ val fileSystemSessionViewModelOwnershipTest by testSuite {
             assertSame(session, views.open(session.rootAgentId))
             assertFalse(services.global.getSessionCatalog(true).single().archived)
             val fork = services.global.forkAgent(session.agentId)
-            assertEquals("[fork] source", views.open(fork).settings.value.name)
+            views.open(fork).name.first { it == "[fork] source" }
             assertTrue(views.delete(session.rootAgentId))
             assertEquals(PersistedSessionLifecycleState.Closed, session.lifecycle.value)
             assertFalse(views.delete(session.rootAgentId))
@@ -62,7 +62,7 @@ val fileSystemSessionViewModelOwnershipTest by testSuite {
             session.name.first { it == "renamed" }
             session.updateReasoningEffort(ReasoningEffort.High)
             session.settings.first { (it.runner as AgentRunnerSettings.Responses).reasoning.effort == ReasoningEffort.High }
-            assertEquals("renamed", session.settings.value.name)
+            assertEquals("renamed", session.name.value)
             assertNotNull(session.readCreatedAt())
             assertNotNull(session.readUpdatedAt())
         }

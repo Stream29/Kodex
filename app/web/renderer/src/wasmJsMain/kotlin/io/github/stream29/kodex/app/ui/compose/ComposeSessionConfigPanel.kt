@@ -1,9 +1,13 @@
-@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@file:OptIn(
+    androidx.compose.foundation.layout.ExperimentalLayoutApi::class,
+    androidx.compose.material3.ExperimentalMaterial3Api::class,
+)
 
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -17,23 +21,21 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
 import io.github.stream29.kodex.app.runtimeconfiguration.acpOptionMetadata
 import io.github.stream29.kodex.app.runtimeconfiguration.resolveAcpOptionValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
-import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
-import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlFeedback
-import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlKind
-import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlOutcome
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
-import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import io.github.stream29.kodex.cli.agent.AgentRuntimeControl
@@ -41,52 +43,53 @@ import io.github.stream29.kodex.cli.agent.label
 import io.github.stream29.kodex.cli.agent.runtimeControls
 import io.github.stream29.kodex.cli.app.AgentPageMeasureInputs
 import io.github.stream29.kodex.cli.app.AgentStatusMetrics
-import io.github.stream29.kodex.cli.app.agentCoreSyncStatusLabel
 import io.github.stream29.kodex.cli.app.agentPageStatusMetrics
 import io.github.stream29.kodex.cli.app.formatCompactTokenCount
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationMenuContent
 import io.github.stream29.kodex.cli.runtimeconfiguration.runtimeConfigurationLabel
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.cli.workingdirectory.workspaceDirectoryButtonLabel
+import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
+import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 
 @Composable
 internal fun ComposeBuiltInSessionConfigBody(
     agent: AgentViewModel,
+    environments: StateFlow<List<EnvironmentDescriptor>>?,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
-    onRetryWorkspaceSync: () -> Unit,
     onOperationFailure: (Throwable) -> Unit,
     isCurrent: () -> Boolean,
 ) {
-    val state by agent.state.collectAsState()
     val coreSync by agent.coreSync.collectAsState()
     val coreReady = coreSync == AgentCoreSyncState.Ready
-    val turnState by agent.turnState.collectAsState()
-    val timelineControlFeedback by agent.timelineControlFeedback.collectAsState()
-    val runtimeControls = state.runtimeControls(turnState)
     val settings by agent.settings.collectAsState()
-    val committedWorkspace by agent.workspace.collectAsState()
     val pendingWorkspace by agent.pendingWorkspace.collectAsState()
-    val workspaceSnapshot = pendingWorkspace ?: committedWorkspace
-    val workspaceSyncState by agent.workspaceSyncState.collectAsState()
+    val workspace = pendingWorkspace ?: settings.cwd
     val tokenCount by agent.tokenCount.collectAsState()
     val llmRequestMeta by agent.llmRequestMeta.collectAsState()
     val executionUnavailable by agent.executionUnavailable.collectAsState()
     val runtimeState by agent.runtimeConfiguration.state.collectAsState()
+    val warningDetail = executionWarningDetail(executionUnavailable, runtimeState)
     val models by agent.models.collectAsState()
+    val providerCatalog by agent.providerCatalog.collectAsState()
     val latestResponseTpsSample by agent.latestResponseTpsSample.collectAsState()
-    val rawEnvironmentId by agent.environmentId.collectAsState()
     val environment by agent.environment.collectAsState()
 
-    val environmentId = (workspaceSnapshot?.environmentId ?: rawEnvironmentId).trim()
-    val descriptor = environment?.takeIf { it.environmentId.value == environmentId }
-    val effectiveCwd = workspaceSnapshot?.path ?: settings.cwd.path
-    val metrics = remember(tokenCount, llmRequestMeta, settings.runner, models, latestResponseTpsSample) {
-        agentPageStatusMetrics(tokenCount, settings.runner, models, latestResponseTpsSample, llmRequestMeta)
+    val descriptor = environment?.takeIf { it.environmentId.value == workspace.environmentId }
+    val stagedWorkspace = pendingWorkspace
+    val revertLabel = if (stagedWorkspace != null) {
+        val committedEnvironment = environments?.collectAsState()?.value
+            ?.firstOrNull { it.environmentId.value == settings.cwd.environmentId }
+        "Revert to ${formatWorkspaceDirectory(committedEnvironment.workspaceDisplayName(), settings.cwd.path)}"
+    } else null
+    val metrics = remember(tokenCount, llmRequestMeta, settings.runner, models, providerCatalog, latestResponseTpsSample) {
+        agentPageStatusMetrics(tokenCount, settings.runner, models, latestResponseTpsSample, llmRequestMeta, providerCatalog)
     }
 
     val colors = MaterialTheme.colorScheme
-    val mono = browserMonospaceFontFamily()
     val scroll = rememberScrollState()
 
     Column(
@@ -95,48 +98,55 @@ internal fun ComposeBuiltInSessionConfigBody(
             .verticalScroll(scroll)
             .semantics { contentDescription = "Session config panel" },
     ) {
-        ConfigSection("Runtime") {
-            executionUnavailable?.let { reason ->
-                val clientName = (reason as? ExecutionUnavailableReason.AcpClientUnavailable)?.let {
-                    runtimeState.acpClientName(it.clientConfigId)
-                }
-                ExecutionUnavailableBanner(reason, clientName)
-            }
-            RuntimeConfigurationMenuContent(
-                agent.runtimeConfiguration,
-                filterRuntimeConfigurationFailure(onOperationFailure),
-                isCurrent,
-            ) { menu ->
-                for (control in menu.controls) {
-                    key(control.id) {
-                        ConfigField(control.fieldLabel) {
-                            RuntimeMenuButton(
-                                field = control.fieldLabel,
-                                label = control.triggerLabel,
-                                roots = control.roots,
-                                enabled = control.enabled,
-                                modifier = Modifier.fillMaxWidth(),
-                                fillWidth = true,
-                                warning = control.warning,
-                            )
+        ConfigSection("Execution") {
+            val stagingShape = RoundedCornerShape(8.dp)
+            val stagingModifier = if (revertLabel != null) {
+                Modifier
+                    .background(colors.primaryContainer.copy(alpha = 0.26f), stagingShape)
+                    .border(1.dp, colors.primary.copy(alpha = 0.42f), stagingShape)
+                    .padding(8.dp)
+            } else Modifier
+            Column(Modifier.fillMaxWidth().then(stagingModifier), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                SessionWorkspaceField(
+                    environmentName = descriptor.workspaceDisplayName(),
+                    path = workspace.path,
+                    status = descriptor?.status,
+                    enabled = LocalGraphicalHostCapabilities.current.directoryBrowsing && coreReady,
+                    canCancel = coreReady,
+                    onBrowse = {
+                        if (isCurrent() && agent.coreSync.value == AgentCoreSyncState.Ready) onBrowseWorkingDirectory()
+                    },
+                    revertLabel = revertLabel,
+                    onCancel = {
+                        if (isCurrent() && agent.coreSync.value == AgentCoreSyncState.Ready &&
+                            stagedWorkspace != null && agent.pendingWorkspace.value == stagedWorkspace
+                        ) {
+                            agent.cancelPendingWorkspace()
+                        }
+                    },
+                )
+                RuntimeConfigurationMenuContent(
+                    agent.runtimeConfiguration,
+                    onOperationFailure,
+                    { isCurrent() && agent.coreSync.value == AgentCoreSyncState.Ready },
+                ) { menu ->
+                    for (control in menu.controls) {
+                        key(control.id) {
+                            ConfigField(control.fieldLabel) {
+                                RuntimeMenuButton(
+                                    field = control.fieldLabel,
+                                    label = control.triggerLabel,
+                                    roots = control.roots,
+                                    enabled = coreReady && control.enabled,
+                                    modifier = Modifier.fillMaxWidth(),
+                                    fillWidth = true,
+                                    warning = control.warning,
+                                    warningDetail = warningDetail.takeIf { control.id == RuntimeMenuControl.ProviderModelId },
+                                )
+                            }
                         }
                     }
                 }
-            }
-            runtimeState.pendingConfigurationLabel?.let { pendingLabel ->
-                Text(
-                    pendingLabel,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = colors.onSurfaceVariant,
-                )
-            }
-            runtimeState.configurationFeedback?.let { feedback ->
-                val isError = feedback != "Configuration applied."
-                Text(
-                    feedback,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (isError) colors.error else colors.onSurfaceVariant,
-                )
             }
         }
 
@@ -144,192 +154,99 @@ internal fun ComposeBuiltInSessionConfigBody(
 
         ConfigSection("Context & Usage") {
             ContextUsageSectionContent(metrics)
-            if (coreReady && AgentRuntimeControl.Compact in runtimeControls) {
-                val button: @Composable () -> Unit = {
-                    CompactTextButton(
-                        onClick = agent::forceCompact,
-                        enabled = true,
-                        colors = ButtonDefaults.textButtonColors(
-                            containerColor = colors.surfaceContainer,
-                            contentColor = colors.primary,
-                        ),
-                        border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.55f)),
-                    ) { Text("Compact", maxLines = 1) }
-                }
-                if (settings.runner is AgentRunnerSettings.Acp) ToolWindowTooltip(AcpCompactHelp, content = button)
-                else button()
-            }
-        }
-
-        ConfigSectionDivider()
-
-        val envName = descriptor?.displayName?.takeIf(String::isNotBlank)
-        val status = descriptor?.status
-        val isSynced = workspaceSyncState is AgentWorkspaceSyncState.Synced
-        val isUnsynced = workspaceSyncState is AgentWorkspaceSyncState.Unsynced
-        val isRefreshing = workspaceSyncState is AgentWorkspaceSyncState.Refreshing
-        val workspaceLabel = workspaceDirectoryButtonLabel(envName, effectiveCwd).ifBlank { "Select directory" }
-        val syncLabel = when (workspaceSyncState) {
-            AgentWorkspaceSyncState.Synced -> null
-            AgentWorkspaceSyncState.Refreshing -> "Refreshing"
-            is AgentWorkspaceSyncState.Unsynced -> "Unsynced"
-        }
-        val stateDesc = listOfNotNull(status?.statusLabel(), syncLabel).joinToString(", ").ifEmpty { null }
-        val canBrowse = LocalGraphicalHostCapabilities.current.directoryBrowsing && isSynced
-        val warning = status == EnvironmentStatus.Offline || status == EnvironmentStatus.Revoked || isUnsynced
-
-        ConfigSection(
-            title = "Workspace",
-            trailing = if (status != null) {
-                {
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        EnvironmentStatusDot(environmentStatusDotColor(status, colors))
-                        Text(
-                            status.statusLabel(),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (status == EnvironmentStatus.Online) colors.onSurfaceVariant else colors.error,
-                        )
-                    }
-                }
-            } else null,
-        ) {
-            if (envName != null || environmentId.isNotBlank()) {
-                ConfigField("Environment") {
-                    Text(
-                        envName ?: environmentId,
-                        style = MaterialTheme.typography.bodySmall,
-                        fontWeight = FontWeight.Medium,
-                        color = colors.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            ConfigField("Working directory") {
-                Text(
-                    effectiveCwd.ifBlank { "No directory selected" },
-                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = mono),
-                    color = colors.onSurfaceVariant,
-                )
-            }
-            val browseButton: @Composable () -> Unit = {
-                CompactTextButton(
-                    onClick = { if (agent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) onBrowseWorkingDirectory() },
-                    enabled = canBrowse,
-                    colors = ButtonDefaults.textButtonColors(
-                        containerColor = if (warning) colors.errorContainer.copy(alpha = 0.45f) else colors.surfaceContainer,
-                        contentColor = if (warning) colors.onErrorContainer else colors.onSurface,
-                        disabledContainerColor = if (isUnsynced) colors.errorContainer.copy(alpha = 0.35f) else colors.surfaceContainer,
-                        disabledContentColor = if (isUnsynced) colors.onErrorContainer else colors.onSurface.copy(alpha = 0.38f),
-                    ),
-                    border = BorderStroke(
-                        1.dp,
-                        if (warning) colors.error.copy(alpha = 0.5f) else colors.outlineVariant.copy(alpha = 0.55f),
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .semantics {
-                            contentDescription = "Working directory: $workspaceLabel"
-                            if (stateDesc != null) stateDescription = stateDesc
-                        },
-                ) {
-                    if (status != null) {
-                        EnvironmentStatusDot(environmentStatusDotColor(status, colors))
-                        Spacer(Modifier.width(6.dp))
-                    }
-                    Text(
-                        workspaceLabel,
-                        modifier = Modifier.weight(1f),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            if (isUnsynced || isRefreshing) {
-                val tip = if (isUnsynced) {
-                    "Workspace is unsynced. Retry workspace sync before changing the working directory."
-                } else {
-                    "Refreshing workspace…"
-                }
-                ToolWindowTooltip(tip) { browseButton() }
-            } else {
-                browseButton()
-            }
-            when (val sync = workspaceSyncState) {
-                AgentWorkspaceSyncState.Synced -> Unit
-                AgentWorkspaceSyncState.Refreshing -> WorkspaceSyncStatusPill(
-                    summary = "Refreshing workspace…",
-                    tooltip = "Refreshing workspace…",
-                    isError = false,
-                    retryEnabled = false,
-                    onRetry = {},
-                )
-                is AgentWorkspaceSyncState.Unsynced -> WorkspaceSyncStatusPill(
-                    summary = formatWorkspaceUnsyncedSummary(sync),
-                    tooltip = formatWorkspaceUnsyncedDetail(sync),
-                    isError = true,
-                    retryEnabled = true,
-                    onRetry = {
-                        if (agent.workspaceSyncState.value is AgentWorkspaceSyncState.Unsynced) {
-                            onRetryWorkspaceSync()
-                        }
-                    },
-                )
-            }
         }
 
         ConfigSectionDivider()
 
         ConfigSection("Session") {
-            val reconnecting = agentCoreSyncStatusLabel(coreSync)
-            if (reconnecting != null) {
-                Text(reconnecting, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-            } else {
-                val sessionControls = runtimeControls.filter { it != AgentRuntimeControl.Compact }
-                if (sessionControls.isNotEmpty()) {
-                    FlowRow(
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        for (control in sessionControls) {
-                            key(control) {
-                                CompactTextButton(
-                                    onClick = {
-                                        when (control) {
-                                            AgentRuntimeControl.Stop -> agent.cancel()
-                                            AgentRuntimeControl.ClearPending -> agent.clearPending()
-                                            AgentRuntimeControl.Resume -> agent.resume()
-                                            AgentRuntimeControl.Compact -> agent.forceCompact()
-                                        }
-                                    },
-                                    colors = ButtonDefaults.textButtonColors(
-                                        containerColor = colors.surfaceContainer,
-                                        contentColor = colors.primary,
-                                    ),
-                                    border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.55f)),
-                                ) {
-                                    Text(control.label(), maxLines = 1)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            timelineControlFeedback?.statusLabel()?.let { feedback ->
-                val isError = timelineControlFeedback?.isErrorFeedback() == true
-                Text(
-                    feedback,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (isError) colors.error else colors.onSurfaceVariant,
-                )
-            }
             SettingsEntry(
                 onOpen = onOpenSettings,
                 modifier = Modifier.semantics { contentDescription = "Session settings" },
                 label = "Session settings",
+            )
+        }
+    }
+}
+
+private fun EnvironmentDescriptor?.workspaceDisplayName(): String =
+    this?.displayName?.takeIf(String::isNotBlank)
+        ?: this?.hostname?.takeIf(String::isNotBlank)
+        ?: UnknownEnvironmentLabel
+
+@Composable
+private fun SessionWorkspaceField(
+    environmentName: String,
+    path: String,
+    status: EnvironmentStatus?,
+    enabled: Boolean,
+    canCancel: Boolean,
+    onBrowse: () -> Unit,
+    revertLabel: String?,
+    onCancel: () -> Unit,
+) {
+    val colors = MaterialTheme.colorScheme
+    val statusLabel = when (status) {
+        EnvironmentStatus.Online -> null
+        EnvironmentStatus.Offline, EnvironmentStatus.Revoked -> status.statusLabel()
+        null -> "Unavailable"
+    }
+    val buttonColor = if (statusLabel != null) colors.errorContainer.copy(alpha = 0.45f) else colors.surfaceContainer
+    val label = formatWorkspaceDirectory(environmentName, path)
+    val displayLabel = remember(environmentName, path) {
+        val wrapPath = path.replace("/", "/\u200B").replace("\\", "\\\u200B")
+        buildAnnotatedString {
+            append(formatWorkspaceDirectory(environmentName, wrapPath))
+            addStyle(SpanStyle(fontWeight = FontWeight.SemiBold), 0, environmentName.length)
+        }
+    }
+    ConfigField(
+        label = "Workspace",
+        trailing = if (statusLabel == null && revertLabel == null) null else {
+            {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (statusLabel != null) WorkspaceStatusTag(statusLabel)
+                    if (revertLabel != null) {
+                        ToolWindowTooltip(revertLabel) {
+                            CompactTextButton(
+                                onClick = onCancel,
+                                enabled = canCancel,
+                                contentPadding = PaddingValues(horizontal = 4.dp),
+                                modifier = Modifier.semantics { stateDescription = revertLabel },
+                            ) { Text("Cancel", style = MaterialTheme.typography.labelSmall) }
+                        }
+                    }
+                }
+            }
+        },
+    ) {
+        CompactTextButton(
+            onClick = onBrowse,
+            enabled = enabled,
+            colors = ButtonDefaults.textButtonColors(
+                containerColor = buttonColor,
+                contentColor = if (statusLabel != null) colors.onErrorContainer else colors.onSurface,
+                disabledContainerColor = buttonColor,
+            ),
+            border = BorderStroke(
+                1.dp, if (statusLabel != null) colors.error.copy(alpha = 0.5f) else colors.outlineVariant.copy(alpha = 0.55f),
+            ),
+            modifier = Modifier.fillMaxWidth().semantics {
+                contentDescription = "Working directory: $label"
+                stateDescription = statusLabel ?: "Online"
+            },
+        ) {
+            EnvironmentStatusDot(environmentStatusDotColor(status, colors))
+            Spacer(Modifier.width(6.dp))
+            Text(
+                displayLabel,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.bodySmall.copy(fontFamily = browserMonospaceFontFamily()),
+            )
+            Spacer(Modifier.width(6.dp))
+            Icon(
+                ToolWindowIcon.Folder.vector,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
             )
         }
     }
@@ -360,89 +277,49 @@ internal fun ComposeSessionConfigPlaceholder(isNewSession: Boolean) {
 internal fun ComposeBuiltInSessionHeader(
     sessionTitle: String?,
     inputs: AgentPageMeasureInputs,
-    workspaceSyncState: AgentWorkspaceSyncState,
     acpConfigOptions: List<AcpConfigOption> = emptyList(),
     executionUnavailable: ExecutionUnavailableReason? = null,
     runtimeConfiguration: RuntimeConfigurationState? = null,
+    agent: AgentViewModel? = null,
+    onCancel: (() -> Unit)? = null,
+    sessionConfigExpanded: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val mono = browserMonospaceFontFamily()
-    val envDescriptor = inputs.environment?.takeIf { it.environmentId.value == inputs.environmentId }
-    val envName = envDescriptor?.displayName?.takeIf(String::isNotBlank)
-    val folder = sidebarDirectoryName(inputs.settings.cwd.path)
-    val locationLabel = when {
-        envName != null -> "$envName / $folder"
-        inputs.settings.cwd.path.isNotBlank() -> folder
-        !sessionTitle.isNullOrBlank() -> sessionTitle
-        else -> "Session"
-    }
+    val acpOptions = if (agent != null && !sessionConfigExpanded) agent.acpConfigOptions.collectAsState().value else acpConfigOptions
+    val unavailable = if (agent != null && !sessionConfigExpanded) agent.executionUnavailable.collectAsState().value else executionUnavailable
+    val runtime = if (agent != null && !sessionConfigExpanded) agent.runtimeConfiguration.state.collectAsState().value else runtimeConfiguration
+    val cwd = inputs.settings.cwd
+    val envDescriptor = inputs.environment?.takeIf { it.environmentId.value == cwd.environmentId }
+    val locationLabel = if (cwd.path.isNotBlank()) {
+        formatWorkspaceDirectory(envDescriptor.workspaceDisplayName(), sidebarDirectoryName(cwd.path))
+    } else sessionTitle?.takeIf(String::isNotBlank) ?: "Session"
     val runner = inputs.settings.runner
-    val modelSummary = remember(runner, acpConfigOptions, runtimeConfiguration) {
-        sessionHeaderModelSummary(runner, acpConfigOptions, runtimeConfiguration)
-    }
-    val reconnecting = agentCoreSyncStatusLabel(inputs.coreSync)
+    val warningDetail = if (inputs.providerSelectionRequired) null else executionWarningDetail(unavailable, runtime)
 
     SessionHeaderFrame(
         left = {
-            FlowRow(
+            if (!sessionConfigExpanded) Row(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp),
-                itemVerticalAlignment = Alignment.CenterVertically,
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (envDescriptor != null) {
-                        EnvironmentStatusDot(environmentStatusDotColor(envDescriptor.status, colors))
-                    }
-                    Text(
-                        locationLabel,
-                        modifier = Modifier.avoidSkikoTightTextOverflow(),
-                        style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.sp),
-                        fontFamily = mono,
-                        color = colors.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                if (envDescriptor != null) {
+                    EnvironmentStatusDot(environmentStatusDotColor(envDescriptor.status, colors))
                 }
-                if (runner is AgentRunnerSettings.Acp) {
-                    HeaderStatusTag("ACP", isError = false)
-                }
-                executionUnavailable?.let { reason ->
-                    val clientName = (reason as? ExecutionUnavailableReason.AcpClientUnavailable)?.let {
-                        runtimeConfiguration?.acpClientName(it.clientConfigId)
-                    }
-                    ToolWindowTooltip(executionUnavailableDetail(reason, clientName)) {
-                        HeaderStatusTag(executionUnavailablePillLabel(reason), isError = true)
-                    }
-                }
-                when (workspaceSyncState) {
-                    AgentWorkspaceSyncState.Synced -> Unit
-                    AgentWorkspaceSyncState.Refreshing -> HeaderStatusTag("Refreshing workspace…", isError = false)
-                    is AgentWorkspaceSyncState.Unsynced -> HeaderStatusTag("Workspace unsynced", isError = true)
-                }
-                runtimeConfiguration?.pendingConfigurationLabel?.let { label ->
-                    HeaderStatusTag(label, isError = false)
-                }
-                inputs.timelineControlFeedback?.let { feedback ->
-                    val isError = feedback.contains("rejected", ignoreCase = true) ||
-                        feedback.contains("unknown", ignoreCase = true)
-                    HeaderStatusTag(feedback, isError = isError)
-                }
-            }
-        },
-        right = {
-            if (reconnecting != null) {
                 Text(
-                    reconnecting,
-                    style = MaterialTheme.typography.labelMedium,
+                    locationLabel,
+                    modifier = Modifier.avoidSkikoTightTextOverflow(),
+                    style = MaterialTheme.typography.labelSmall.copy(letterSpacing = 0.sp),
                     fontFamily = mono,
                     color = colors.onSurfaceVariant,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-            } else {
-                inputs.statusMetrics?.let { metrics ->
+            }
+        },
+        right = {
+            if (inputs.coreSync == AgentCoreSyncState.Ready && !sessionConfigExpanded) {
+                inputs.statusMetrics?.takeIf { it.tooltipText().isNotEmpty() }?.let { metrics ->
                     ToolWindowTooltip(metrics.tooltipText()) {
                         Text(
                             metrics.fullLabel(),
@@ -454,15 +331,77 @@ internal fun ComposeBuiltInSessionHeader(
                     }
                 }
             }
-            Text(
-                modelSummary,
-                modifier = Modifier.widthIn(max = 220.dp),
-                style = MaterialTheme.typography.labelMedium,
-                fontFamily = mono,
-                color = colors.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (!sessionConfigExpanded) {
+                val modelSummary = remember(runner, acpOptions, runtime, inputs.providerSelectionRequired) {
+                    if (inputs.providerSelectionRequired) "Select provider"
+                    else sessionHeaderModelSummary(runner, acpOptions, runtime)
+                }
+                if (warningDetail != null) {
+                    val tooltip = rememberTooltipState(isPersistent = true)
+                    val scope = rememberCoroutineScope()
+                    TooltipBox(
+                        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Above),
+                        tooltip = { PlainTooltip { Text(warningDetail) } },
+                        state = tooltip,
+                        focusable = false,
+                    ) {
+                        CompactTextButton(
+                            onClick = {
+                                if (tooltip.isVisible) tooltip.dismiss() else scope.launch { tooltip.show() }
+                            },
+                            modifier = Modifier.widthIn(max = 220.dp).semantics { stateDescription = warningDetail },
+                            colors = ButtonDefaults.textButtonColors(
+                                containerColor = colors.errorContainer,
+                                contentColor = colors.onErrorContainer,
+                            ),
+                        ) { Text(modelSummary, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    }
+                } else {
+                    Text(
+                        modelSummary,
+                        modifier = Modifier.widthIn(max = 220.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        fontFamily = mono,
+                        color = colors.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            for (control in inputs.runtimeControls) {
+                if (agent == null && (control != AgentRuntimeControl.Stop || onCancel == null)) continue
+                key(control) {
+                    val button: @Composable () -> Unit = {
+                        CompactTextButton(
+                            onClick = onClick@{
+                                if (agent == null) {
+                                    onCancel?.invoke()
+                                    return@onClick
+                                }
+                                if (agent.coreSync.value != AgentCoreSyncState.Ready ||
+                                    (control != AgentRuntimeControl.Stop && agent.timelineCommandInProgress.value) ||
+                                    control !in agent.state.value.runtimeControls(agent.turnState.value)
+                                ) return@onClick
+                                when (control) {
+                                    AgentRuntimeControl.Stop -> agent.cancel()
+                                    AgentRuntimeControl.ClearPending -> agent.clearPending()
+                                    AgentRuntimeControl.Resume -> agent.resume()
+                                    AgentRuntimeControl.Compact -> agent.forceCompact()
+                                }
+                            },
+                            enabled = inputs.coreSync == AgentCoreSyncState.Ready &&
+                                (control == AgentRuntimeControl.Stop || !inputs.timelineCommandInProgress),
+                            colors = ButtonDefaults.textButtonColors(
+                                contentColor = if (control == AgentRuntimeControl.Stop) colors.error else colors.primary,
+                                containerColor = colors.surfaceContainer,
+                            ),
+                        ) { Text(control.label(), maxLines = 1) }
+                    }
+                    if (control == AgentRuntimeControl.Compact && runner is AgentRunnerSettings.Acp) {
+                        ToolWindowTooltip(AcpCompactHelp, content = button)
+                    } else button()
+                }
+            }
         },
     )
 }
@@ -498,26 +437,12 @@ private fun SessionHeaderFrame(
 }
 
 @Composable
-private fun HeaderStatusTag(
-    label: String,
-    isError: Boolean,
-    awaitingRecovery: Boolean = false,
-) {
+private fun WorkspaceStatusTag(label: String) {
     val colors = MaterialTheme.colorScheme
-    val container = when {
-        isError -> colors.errorContainer.copy(alpha = 0.45f)
-        awaitingRecovery -> colors.tertiaryContainer
-        else -> colors.surfaceContainerHigh
-    }
-    val content = when {
-        isError -> colors.onErrorContainer
-        awaitingRecovery -> colors.onTertiaryContainer
-        else -> colors.onSurfaceVariant
-    }
     Surface(
         shape = RoundedCornerShape(6.dp),
-        color = container,
-        contentColor = content,
+        color = colors.errorContainer.copy(alpha = 0.45f),
+        contentColor = colors.onErrorContainer,
     ) {
         Text(
             label,
@@ -612,7 +537,6 @@ private fun ContextUsageSectionContent(metrics: AgentStatusMetrics?) {
 @Composable
 private fun ConfigSection(
     title: String,
-    trailing: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Column(
@@ -621,19 +545,12 @@ private fun ConfigSection(
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                title,
-                style = MaterialTheme.typography.labelMedium,
-                fontWeight = FontWeight.SemiBold,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            trailing?.invoke()
-        }
+        Text(
+            title,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
         content()
     }
 }
@@ -641,14 +558,18 @@ private fun ConfigSection(
 @Composable
 private fun ConfigField(
     label: String,
+    trailing: (@Composable () -> Unit)? = null,
     content: @Composable () -> Unit,
 ) {
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text(
-            label,
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.outline,
-        )
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(label, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            trailing?.invoke()
+        }
         content()
     }
 }
@@ -658,36 +579,26 @@ private fun ConfigSectionDivider() {
     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 }
 
-@Composable
-private fun ExecutionUnavailableBanner(reason: ExecutionUnavailableReason, acpClientName: String?) {
-    val colors = MaterialTheme.colorScheme
-    Surface(
-        modifier = Modifier.fillMaxWidth().semantics {
-            contentDescription = executionUnavailablePillLabel(reason)
-        },
-        shape = RoundedCornerShape(8.dp),
-        color = colors.errorContainer.copy(alpha = 0.45f),
-        border = BorderStroke(1.dp, colors.error.copy(alpha = 0.5f)),
-    ) {
-        Text(
-            text = executionUnavailableDetail(reason, acpClientName),
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-            style = MaterialTheme.typography.bodySmall,
-            color = colors.onErrorContainer,
-        )
+private fun executionWarningDetail(
+    reason: ExecutionUnavailableReason?, runtime: RuntimeConfigurationState?,
+): String? {
+    val effectiveReason = when (val runner = runtime?.runner) {
+        is RuntimeRunnerConfiguration.Unselected -> return null
+        is RuntimeRunnerConfiguration.Acp -> runner.unavailableReason ?: reason as? ExecutionUnavailableReason.AcpClientUnavailable
+        is RuntimeRunnerConfiguration.Responses -> runner.unavailableReason ?: reason as? ExecutionUnavailableReason.ProviderUnavailable
+        null -> reason
+    } ?: return null
+    val clientName = (effectiveReason as? ExecutionUnavailableReason.AcpClientUnavailable)?.let {
+        runtime?.acpClientName(it.clientConfigId)
     }
-}
-
-private fun executionUnavailablePillLabel(reason: ExecutionUnavailableReason): String = when (reason) {
-    is ExecutionUnavailableReason.ProviderUnavailable -> "Provider unavailable"
-    is ExecutionUnavailableReason.AcpClientUnavailable -> "ACP client unavailable"
+    return executionUnavailableDetail(effectiveReason, clientName)
 }
 
 private fun executionUnavailableDetail(reason: ExecutionUnavailableReason, acpClientName: String?): String = when (reason) {
     is ExecutionUnavailableReason.ProviderUnavailable ->
         "Bound provider '${reason.providerId}' is unavailable. Select another provider to continue."
     is ExecutionUnavailableReason.AcpClientUnavailable ->
-        "Bound ACP client${acpClientName?.let { " '$it'" }.orEmpty()} is unavailable. Select another provider to continue."
+        "Bound ACP client '${acpClientName ?: reason.clientConfigId}' is unavailable. Select another provider to continue."
 }
 
 private fun RuntimeConfigurationState.acpClientName(clientConfigId: String): String? =
@@ -699,7 +610,7 @@ internal fun sessionHeaderModelSummary(
     runner: AgentRunnerSettings,
     acpConfigOptions: List<AcpConfigOption>,
     runtimeConfiguration: RuntimeConfigurationState? = null,
-): String = when (runner) {
+): String = if (runtimeConfiguration?.runner is RuntimeRunnerConfiguration.Unselected) "Select provider" else when (runner) {
     is AgentRunnerSettings.Responses -> runtimeConfigurationLabel(
         runner.providerConfig.model, runner.reasoning.effort, runner.providerConfig.serviceTier,
     )
@@ -717,30 +628,9 @@ internal fun sessionHeaderModelSummary(
                 opt, runner.providerConfig.configOverrides, client?.defaults.orEmpty(), runner.lastKnownConfigOptions, live,
             )
             opt.options.firstOrNull { it.value == effectiveValue }?.name?.takeIf(String::isNotBlank)
-        } ?: runtimeConfiguration?.acpClientName(id) ?: "ACP"
+        } ?: runtimeConfiguration?.acpClientName(id) ?: "Provider"
     }
 }
 
 private const val AcpCompactHelp =
     "Uses native /compact in the current external session when the ACP client supports it. Otherwise, Kodex summarizes locally and starts a new external session."
-
-private fun AgentTimelineControlFeedback.statusLabel(): String? {
-    val action = when (kind) {
-        AgentTimelineControlKind.Revert -> "Revert"
-        AgentTimelineControlKind.ClearPending -> "Clear pending"
-        AgentTimelineControlKind.Compact -> "Compact"
-    }
-    return when (this) {
-        is AgentTimelineControlFeedback.Accepted -> "$action submitted."
-        is AgentTimelineControlFeedback.Settled -> when (val result = outcome) {
-            is AgentTimelineControlOutcome.Applied -> null
-            is AgentTimelineControlOutcome.Rejected -> "$action rejected: ${result.error.message}"
-            AgentTimelineControlOutcome.Unknown -> "$action outcome unknown."
-        }
-    }
-}
-
-private fun AgentTimelineControlFeedback.isErrorFeedback(): Boolean = when (this) {
-    is AgentTimelineControlFeedback.Accepted -> false
-    is AgentTimelineControlFeedback.Settled -> outcome !is AgentTimelineControlOutcome.Applied
-}

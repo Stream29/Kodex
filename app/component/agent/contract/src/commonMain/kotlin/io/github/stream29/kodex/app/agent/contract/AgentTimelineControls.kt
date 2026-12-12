@@ -15,7 +15,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
-import kotlinx.coroutines.completeWith
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -29,7 +28,6 @@ import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.supervisorScope
-import kotlinx.coroutines.sync.Mutex
 import kotlin.time.Duration.Companion.seconds
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
@@ -47,67 +45,54 @@ private class ObservedTimelineControls(
     private val storage: KodexAgentStorage,
     private val submit: suspend (TurnControl) -> TurnControlAccepted,
 ) : AgentTimelineControls {
-    private val settlement = Mutex()
-    private val mutableFeedback = MutableStateFlow<AgentTimelineControlFeedback?>(null)
-    override val feedback: StateFlow<AgentTimelineControlFeedback?> = mutableFeedback.asStateFlow()
+    private val busy = MutableStateFlow(false)
+    override val inProgress: StateFlow<Boolean> = busy.asStateFlow()
 
     override suspend fun revert(untilExclusive: Int, expectedEpoch: RevertClock) {
-        val (commandId, outcome) = run(AgentTimelineControlKind.Revert) { id, head ->
+        run(ignoreBusy = false) { id, head ->
             if (head.revertClock != expectedEpoch) throw RevertClockMismatchException(expectedEpoch, head.revertClock)
             require(untilExclusive > 0 && untilExclusive.toLong() <= head.headIndex.toLong() + 1) {
                 "Invalid history boundary: $untilExclusive."
             }
             TurnControl.Revert(id, expectedEpoch, untilExclusive)
         }
-        when (outcome) {
-            is AgentTimelineControlOutcome.Applied -> Unit
-            is AgentTimelineControlOutcome.Rejected -> throw AgentTimelineControlRejected(outcome.error)
-            AgentTimelineControlOutcome.Unknown -> throw AgentTimelineControlOutcomeUnknown(commandId)
-        }
     }
 
-    override suspend fun clearPending(): AgentTimelineControlOutcome =
-        run(AgentTimelineControlKind.ClearPending) { id, head -> TurnControl.ClearPending(id, head.revertClock) }.second
+    override suspend fun clearPending(): Unit =
+        run(ignoreBusy = true) { id, head -> TurnControl.ClearPending(id, head.revertClock) }
 
-    override suspend fun compact(): AgentTimelineControlOutcome =
-        run(AgentTimelineControlKind.Compact) { id, head -> TurnControl.Compact(id, head.revertClock) }.second
+    override suspend fun compact(): Unit =
+        run(ignoreBusy = true) { id, head -> TurnControl.Compact(id, head.revertClock) }
 
     @OptIn(ExperimentalUuidApi::class)
     private suspend fun run(
-        kind: AgentTimelineControlKind,
+        ignoreBusy: Boolean,
         createCommand: (String, TimelineHead) -> TurnControl,
-    ): Pair<String, AgentTimelineControlOutcome> {
+    ) {
         currentCoroutineContext().ensureActive()
+        if (!busy.compareAndSet(expect = false, update = true)) {
+            check(ignoreBusy) { "Wait for the current timeline command before reverting history." }
+            return
+        }
         // An admission failure belongs to this caller, not to the Agent's other children.
-        val result = CompletableDeferred<Pair<String, AgentTimelineControlOutcome>>()
-        val operation = owner.launch {
-            if (!settlement.tryLock()) {
-                result.completeExceptionally(IllegalStateException("A timeline command is already pending."))
-                return@launch
-            }
-            val settled = try {
-                mutableFeedback.value = null
+        val operation = owner.async {
+            try {
                 val before = observations.head.value
                 val command = createCommand(Uuid.random().toString(), before)
-                val outcome = observe(command, before, kind)
-                mutableFeedback.value = AgentTimelineControlFeedback.Settled(kind, command.commandId, outcome)
-                Result.success(command.commandId to outcome)
+                observe(command, before)
+                Result.success(Unit)
             } catch (failure: Exception) {
                 Result.failure(failure)
-            } finally {
-                settlement.unlock()
             }
-            result.completeWith(settled)
         }
-        operation.invokeOnCompletion { cause -> if (cause != null) result.completeExceptionally(cause) }
-        return result.await()
+        operation.invokeOnCompletion { busy.value = false }
+        operation.await().getOrThrow()
     }
 
     private suspend fun observe(
         command: TurnControl,
         before: TimelineHead,
-        kind: AgentTimelineControlKind,
-    ): AgentTimelineControlOutcome = supervisorScope {
+    ): Unit = supervisorScope {
         val rejection = CompletableDeferred<TurnError>()
         val errors = launch(start = CoroutineStart.UNDISPATCHED) {
             observations.turnErrors.collect { if (it.commandId == command.commandId) rejection.complete(it) }
@@ -116,12 +101,11 @@ private class ObservedTimelineControls(
         try {
             val admission = submit(command)
             check(admission.commandId == command.commandId) { "Timeline admission ID did not match the request." }
-            mutableFeedback.value = AgentTimelineControlFeedback.Accepted(kind, command.commandId)
             val effect = async { awaitEffect(command, before, queueBefore) }
             try {
-                select {
-                    rejection.onAwait { AgentTimelineControlOutcome.Rejected(it) }
-                    effect.onAwait { it }
+                select<Unit> {
+                    rejection.onAwait { throw AgentTimelineControlRejected(it) }
+                    effect.onAwait {}
                 }
             } finally {
                 effect.cancel()
@@ -136,9 +120,9 @@ private class ObservedTimelineControls(
         command: TurnControl,
         before: TimelineHead,
         queueBefore: Long,
-    ): AgentTimelineControlOutcome {
+    ) {
         var seenQueued = false
-        return combine(observations.head, observations.controls, observations.turnState) { head, queue, turn ->
+        combine(observations.head, observations.controls, observations.turnState) { head, queue, turn ->
             val queued = queue.commands.any { it.commandId == command.commandId }
             seenQueued = seenQueued || queued
             // The state flow may conflate enqueue + claim, which each advance the queue version.
@@ -148,12 +132,12 @@ private class ObservedTimelineControls(
         }.distinctUntilChanged().transformLatest { snapshot ->
             val (head, idle) = snapshot ?: return@transformLatest
             if (hasEffect(command, before, head)) {
-                emit(AgentTimelineControlOutcome.Applied(head))
+                emit(Unit)
             } else if (idle) {
                 // Queue claim precedes execution. Head and errors can also arrive after the idle
                 // snapshot on independent streams. Unknown is deliberately not a failure receipt.
                 delay(2.seconds)
-                emit(AgentTimelineControlOutcome.Unknown)
+                throw AgentTimelineControlOutcomeUnknown(command.commandId)
             }
         }.first()
     }

@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRowActions
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Instant
@@ -46,6 +47,11 @@ public data class SchedulesCatalogState(
     public val actionError: String? = null,
 )
 
+public sealed interface ScheduleMutation {
+    public data class Edit(public val trigger: ScheduleTriggerSpec?, public val description: String?) : ScheduleMutation
+    public data object Delete : ScheduleMutation
+}
+
 public interface SchedulesCatalogPort {
     /** Standalone query. The live catalog does not use this result to populate its state. */
     public suspend fun listAllSchedules(): List<ManagedScheduleEntry>
@@ -56,6 +62,10 @@ public interface SchedulesCatalogPort {
      * This is separate from the SessionCatalog subscription.
      */
     public fun getSchedulesFlow(): Flow<List<ManagedScheduleEntry>>
+    /** Observe an interrupted attempt and indicate whether automatic resubscription is appropriate. */
+    public fun onSubscriptionInterrupted(failure: Throwable): Boolean = true
+    /** Clears an interruption on fresh data, manual restart, or when the last viewer leaves. */
+    public fun onSubscriptionRecovered(): Unit = Unit
     public suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?)
     public suspend fun deleteSchedule(scheduleId: Long)
 }
@@ -67,6 +77,14 @@ public interface SchedulesCatalogViewModel : SessionRowActions, AutoCloseable {
     public fun refresh()
     public fun setShowArchived(enabled: Boolean)
     public fun toggleSession(rootAgentId: AgentId)
+    /** Clears the most recent sidebar command diagnostic, without refreshing or changing rows. */
+    public fun clearActionError()
+    /**
+     * Dispatches a mutation for the exact schedule under [rootAgentId]. Its receipt is owned by the
+     * catalog, not by the dialog. `null` means the backend returned successfully; a non-null value
+     * is the full failure diagnostic for this request. Only live snapshots change the rows.
+     */
+    public fun submitScheduleMutation(rootAgentId: AgentId, scheduleId: Long, mutation: ScheduleMutation): Deferred<String?>
     public fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?)
     public fun deleteSchedule(scheduleId: Long)
 }

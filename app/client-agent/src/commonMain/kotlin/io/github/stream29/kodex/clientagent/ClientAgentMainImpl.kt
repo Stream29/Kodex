@@ -112,9 +112,10 @@ internal suspend fun runDaemonLoop(
     output: (message: String, error: Boolean) -> Unit,
     env: (String) -> String?,
     createDaemon: CoroutineScope.(ClientAgentConfig) -> ClientAgentDaemon = { config ->
-        ClientAgentDaemon(this, config, null, null) {
-            ClientAgentAutoUpdater.create(config.backendUrl, it, env)
-        }
+        ClientAgentDaemon(
+            this, config, null, null,
+            createAutoUpdater = { ClientAgentAutoUpdater.create(config.backendUrl, it, env) },
+        )
     },
 ): Int = coroutineScope {
     val explicitConfigPath = options.configPath?.trim()?.takeIf(String::isNotEmpty)?.let(::Path)

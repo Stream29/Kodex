@@ -111,7 +111,7 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.EventTerminalExited to ("event_terminal_exited" to AgentCommitFamily.Work),
             AgentCommitType.EventSubagentCreated to ("event_subagent_created" to AgentCommitFamily.Index),
             AgentCommitType.EventSubagentCompleted to ("event_subagent_completed" to AgentCommitFamily.Index),
-            AgentCommitType.ToolCommandExecution to ("tool_command_execution" to AgentCommitFamily.Work),
+            AgentCommitType.ToolSpawnTerminal to ("tool_spawn_terminal" to AgentCommitFamily.Work),
             AgentCommitType.ToolAwaitEvent to ("tool_await_event" to AgentCommitFamily.Work),
             AgentCommitType.ToolPatch to ("tool_patch" to AgentCommitFamily.Work),
             AgentCommitType.ToolReadMedia to ("tool_read_media" to AgentCommitFamily.Work),
@@ -137,7 +137,7 @@ val agentCommitSerializationTest by testSuite {
             AgentCommitType.Continuation to ("continuation" to AgentCommitFamily.Continuation),
             AgentCommitType.ContinuationInvalid to ("continuation_invalid" to AgentCommitFamily.Continuation),
             AgentCommitType.Retry to ("retry" to AgentCommitFamily.Observation),
-            AgentCommitType.Error to ("error" to AgentCommitFamily.Observation),
+            AgentCommitType.Error to ("error" to AgentCommitFamily.Index),
             AgentCommitType.MessageCommit to ("message_commit" to AgentCommitFamily.Observation),
         )
         assertEquals(AgentCommitType.entries.toSet(), expected.keys)
@@ -163,7 +163,7 @@ val agentCommitSerializationTest by testSuite {
         assertFalse(type.track.invalidatesDisplayStream)
         assertEquals(setOf(type), AgentCommitType.MessageCommitTypes)
         assertEquals(AgentCommitType.WorkTypes + type, AgentCommitType.WorkSpanTypes)
-        assertEquals(AgentCommitType.AskUserTypes + type, AgentCommitType.NonMainTrackTypes)
+        assertEquals(AgentCommitType.AskUserTypes + type + AgentCommitType.EventSubagentCreated, AgentCommitType.NonMainTrackTypes)
         assertEquals(AgentCommitType.All - AgentCommitType.NonMainTrackTypes, AgentCommitType.MainTrackTypes)
         assertFalse(type in AgentCommitType.WorkTypes)
         assertFalse(type in AgentCommitType.CleanEventTypes)
@@ -336,6 +336,7 @@ val agentCommitSerializationTest by testSuite {
             totalTokens = 9_007_199_254_740_993L,
             elapsedNanoseconds = 200_000_000L,
             outputTokens = 20,
+            ttftNanoseconds = 50_000_000L,
             usage = TokenUsage(
                 inputTokens = 100,
                 outputTokens = 20,
@@ -371,6 +372,10 @@ val agentCommitSerializationTest by testSuite {
             assertEquals(snapshot, OpenAiJsonCodec.decodeFromString(LlmRequestMeta.serializer(), payload))
             assertEquals(snapshot, OpenAiJsonCodec.decodeFromString(AgentCommit.serializer(), payload))
         }
+        val responsePayload = OpenAiJsonCodec.parseToJsonElement(response.encodePayloadJson()).jsonObject
+        assertEquals(JsonPrimitive(50_000_000L), responsePayload["ttft_ns"])
+        assertFailsWith<IllegalArgumentException> { response.copy(ttftNanoseconds = 0L) }
+        assertFailsWith<IllegalArgumentException> { response.copy(ttftNanoseconds = -1L) }
         assertFailsWith<IllegalArgumentException> { LlmRequestMeta.Usage(totalTokens = 10, contextWindowTokens = 0) }
         assertFailsWith<IllegalArgumentException> { LlmRequestMeta.Usage(totalTokens = 10, contextWindowTokens = -5) }
 
@@ -381,6 +386,7 @@ val agentCommitSerializationTest by testSuite {
             usage = TokenUsage(0, 0, 0, TokenUsageInputDetails(0), TokenUsageOutputDetails(0)),
             diagnostics = TokenCountDiagnostics(turnStateSent = false),
         )
+        assertEquals(null, missing.ttftNanoseconds)
         assertEquals(LlmRequestMeta.Response(0, elapsedNanoseconds = 1_000_000L, outputTokens = 0), missing)
         assertNotEquals<LlmRequestMeta>(missing, reported)
     }

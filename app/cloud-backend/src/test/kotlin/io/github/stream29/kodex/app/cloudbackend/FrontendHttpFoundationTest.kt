@@ -186,7 +186,7 @@ val frontendHttpFoundationTest by testSuite(
                 assertEquals(200, f.http(client, statePath, bearer = cli).status.value)
                 assertError(BusinessErrorCode.AGENT_NOT_FOUND, f.http(client, "/api/agents/38/history/head", bearer = cli))
                 assertEquals(202, f.http(client, submitPath, HttpMethod.Post, bearer = cli, json = """{"commandId":"fixture-submit","content":[]}""").status.value)
-                assertEquals(200, f.http(client, complete, HttpMethod.Post, bearer = cli, json = """{"expectedInvocationId":"explicit"}""",
+                assertEquals(200, f.http(client, complete, HttpMethod.Post, bearer = cli, json = """{"outcome":"success","expectedInvocationId":"explicit"}""",
                     commandNonce = newNonce()).status.value)
                 assertEquals("explicit", f.boundInvocation.get())
                 val source = SessionSpawnSource(AgentId(38), "cross-agent")
@@ -242,6 +242,7 @@ val frontendHttpFoundationTest by testSuite(
                 assertEquals(uuid, legal.headers[HttpHeaders.XRequestId])
                 assertIs<DirectoryValidationResult.Failure>(GlobalBusinessRoutes.validateDirectory.decodeValue(legal.bodyAsText().encodeToByteArray()))
                 assertEquals(1, f.directoryCalls.get())
+                eventually { f.observations.any { it.requestId == uuid && it.stage == BusinessStage.End } }
                 val stageTrace = f.observations.filter { it.requestId == uuid }
                 assertEquals(listOf(BusinessStage.Auth, BusinessStage.Daemon, BusinessStage.Handler, BusinessStage.End), stageTrace.map { it.stage })
                 assertTrue(stageTrace.all { it.operation == "G08" && it.route == validatePath && privateMarker !in it.toString() && bearer !in it.toString() })
@@ -345,7 +346,7 @@ val frontendHttpFoundationTest by testSuite(
                 requests.filter { it.status.value != 200 }.forEach { assertUnconfirmed(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED, it) }
                 for (id in listOf(38, FixtureAgent.value)) {
                     assertUnconfirmed(BusinessErrorCode.COMMAND_ATTEMPT_UNCONFIRMED,
-                        f.http(client, "/api/agents/$id/complete", HttpMethod.Post, bearer = bearer, commandNonce = nonce, json = "{}"))
+                        f.http(client, "/api/agents/$id/complete", HttpMethod.Post, bearer = bearer, commandNonce = nonce, json = """{"outcome":"success"}"""))
                 }
                 assertEquals(1, f.accepted.get())
                 assertEquals(1, f.observations.count { it.stage == BusinessStage.Handler })

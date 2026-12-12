@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.*
 import com.jakewharton.mosaic.LocalTerminalState
+import com.jakewharton.mosaic.focus.FocusRequester
 import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Column
@@ -26,28 +27,47 @@ internal class MosaicAccessSettingsRenderer(override val fields: SettingsRendere
     }
 
     @Composable
-    override fun PasswordField(label: String, value: String, onChange: (String) -> Unit) {
-        key(label) {
-            val state = remember { TextInputState(TextInputValue(value)) }
-            val columns = LocalTerminalState.current.size.columns.coerceAtLeast(1)
-            LaunchedEffect(value) {
-                if (state.value.text != value) state.reset(TextInputValue(value))
-            }
-            DisposableEffect(state) { onDispose { state.reset() } }
-            Column(Modifier.fillMaxWidth()) {
-                UiText(label)
-                SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->
-                    val width = minOf(constraints.maxWidth, columns).coerceAtLeast(1)
-                    val nodes = subcompose(label) {
-                        // Preserve UTF-16 offsets for selection and cursor movement without drawing plaintext.
-                        TextInput(
-                            state, TextInputLayout.create(maskPassword(state.value), width), Modifier.fillMaxWidth(),
-                            onValueChanged = { onChange(it.text) },
-                        )
-                    }.map { it.measure(constraints) }
-                    layout(nodes.maxOfOrNull { it.width } ?: 0, nodes.maxOfOrNull { it.height } ?: 0) {
-                        nodes.forEach { it.place(0, 0) }
+    override fun PasswordField(
+        label: String, value: String, autoFocus: Boolean, readOnly: Boolean, onChange: (String) -> Unit,
+    ) {
+        MosaicPasswordField(label, value, autoFocus, readOnly, onChange)
+    }
+}
+
+@Composable
+internal fun MosaicPasswordField(
+    label: String, value: String, autoFocus: Boolean, readOnly: Boolean, onChange: (String) -> Unit,
+) {
+    key(label) {
+        val state = remember { TextInputState(TextInputValue(value)) }
+        val focus = remember { FocusRequester() }
+        val columns = LocalTerminalState.current.size.columns.coerceAtLeast(1)
+        LaunchedEffect(value) {
+            if (state.value.text != value) state.reset(TextInputValue(value))
+        }
+        DisposableEffect(state) { onDispose { state.reset() } }
+        Column(Modifier.fillMaxWidth()) {
+            UiText(label)
+            SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->
+                val width = minOf(constraints.maxWidth, columns).coerceAtLeast(1)
+                val nodes = subcompose(label) {
+                    // Preserve UTF-16 offsets for selection and cursor movement without drawing plaintext.
+                    TextInput(
+                        state, TextInputLayout.create(maskPassword(state.value), width), Modifier.fillMaxWidth(),
+                        focusRequester = focus,
+                        autoFocus = autoFocus,
+                        readOnly = readOnly,
+                        onValueChanged = { onChange(it.text) },
+                    )
+                    LaunchedEffect(autoFocus, focus) {
+                        if (autoFocus) {
+                            withFrameNanos { }
+                            focus.requestFocus()
+                        }
                     }
+                }.map { it.measure(constraints) }
+                layout(nodes.maxOfOrNull { it.width } ?: 0, nodes.maxOfOrNull { it.height } ?: 0) {
+                    nodes.forEach { it.place(0, 0) }
                 }
             }
         }

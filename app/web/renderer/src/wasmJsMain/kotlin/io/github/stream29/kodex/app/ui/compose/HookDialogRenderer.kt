@@ -35,15 +35,17 @@ private class ComposeHookDialogs : HookDialogRenderer {
         }
     }
     @Composable override fun Details(
-        hook: NotificationHook, environments: List<EnvironmentDescriptor>,
+        hook: NotificationHook, environments: List<EnvironmentDescriptor>, operationError: String?,
         onDismiss: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit,
     ) {
-        HookDetailsContent(hook, environments, onDismiss, onEdit, onDelete) { title, dismiss, content ->
+        HookDetailsContent(hook, environments, operationError, onDismiss, onEdit, onDelete) { title, dismiss, content ->
             HookDialogFrame(title, dismiss, content)
         }
     }
-    @Composable override fun Deleting(hook: NotificationHook, error: String?, onDismiss: () -> Unit, onConfirm: () -> Unit) {
-        HookDeleteContent(hook, error, onDismiss, onConfirm) { title, dismiss, content ->
+    @Composable override fun Deleting(
+        hook: NotificationHook, error: String?, deleting: Boolean, onDismiss: () -> Unit, onConfirm: () -> Unit,
+    ) {
+        HookDeleteContent(hook, error, deleting, onDismiss, onConfirm) { title, dismiss, content ->
             HookDialogFrame(title, dismiss, content)
         }
     }
@@ -53,7 +55,7 @@ private class ComposeHookDialogs : HookDialogRenderer {
 private fun HookDialogFrame(title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) {
     Dialog(onDismissRequest = onDismiss) {
         Surface(modifier = Modifier.semantics { paneTitle = title },
-            shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+            shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
             Column(
                 Modifier.widthIn(max = 720.dp).heightIn(max = 640.dp)
                     .semantics { contentDescription = "Hook dialog content" }.verticalScroll(rememberScrollState()).padding(12.dp),

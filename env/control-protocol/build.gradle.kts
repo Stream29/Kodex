@@ -13,6 +13,8 @@ kotlin {
             api(project(":agent-context-settings"))
             api(project(":agent-storage-clean-models"))
             api(project(":mcp-contract"))
+            api(project(":tool-spawn-terminal-contract"))
+            api(project(":utils-shell-client"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.serialization.core)
             api(libs.kotlinx.serialization.json)

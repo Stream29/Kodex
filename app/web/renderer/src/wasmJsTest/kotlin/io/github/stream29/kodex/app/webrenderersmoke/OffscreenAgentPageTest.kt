@@ -19,30 +19,68 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
+import io.github.stream29.kodex.app.ui.BrowserUiRenderer
+import io.github.stream29.kodex.app.ui.UiRenderer
 import io.github.stream29.kodex.app.ui.UiText
+import io.github.stream29.kodex.app.ui.WithUiRenderer
 import io.github.stream29.kodex.app.ui.compose.*
 import io.github.stream29.kodex.cli.agent.*
 import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.history.AgentHistorySource
 import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
 import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.cli.settings.SubmitKey
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.io.files.Path
 import kotlin.test.*
 import kotlin.time.Instant
 
 val offscreenAgentPageTest by testSuite {
+    test("during a turn the composer keeps Send and the header owns Stop") { runtimeScene { _, runtime, owner ->
+        val agent = pageAgent("send", runtime, owner)
+        agent.turnState.value = activeTestTurnState(TurnPhase.Compacting)
+        agent.composer.update(" \t ")
+        val scene = OffscreenScene.create {
+            val renderer = rememberComposeAgentPageRenderer(remember { ComposeHistoryViewState() }, agent = agent)
+            WithUiRenderer(OffscreenComposerEditorRenderer) {
+                AgentPageContent(agent, NewLineKey.ShiftEnter, renderer, {}, {})
+            }
+        }
+        fun send(): SemanticsNode? = scene.nodes().firstOrNull { node ->
+            node.config.getOrNull(SemanticsProperties.Role) == Role.Button &&
+                sequenceOf(node).plus(node.children.asSequence()).any { candidate ->
+                    candidate.config.getOrNull(SemanticsProperties.Text)?.any { it.text == "Send" } == true
+                }
+        }
+        try {
+            scene.settle { scene.hasText("Send") && scene.hasText("Stop") }
+            assertTrue(SemanticsProperties.Disabled in assertNotNull(send()).config)
+            agent.composer.update("steer")
+            scene.settle { send()?.config?.let { SemanticsProperties.Disabled !in it } == true }
+            val staleClick = assertNotNull(send()?.config?.getOrNull(SemanticsActions.OnClick)?.action)
+            agent.composer.update(" ")
+            staleClick()
+            assertTrue(agent.submittedDrafts.isEmpty())
+            agent.composer.update("steer")
+            scene.settle { send()?.config?.let { SemanticsProperties.Disabled !in it } == true }
+            scene.click("Send")
+            scene.settle { agent.composer.state.value.text.isEmpty() }
+            assertEquals(listOf("steer"), agent.submittedDrafts)
+            agent.composer.update("hold")
+            agent.coreSync.value = AgentCoreSyncState.Reconnecting
+            scene.settle { send()?.config?.let { SemanticsProperties.Disabled in it } == true }
+        } finally {
+            try { scene.close() } finally { agent.closeFixture() }
+        }
+    } }
     test("model selection and compaction update usage without replacing the latest response speed") { runtimeScene { _, runtime, owner ->
         val agent = pageAgent("usage", runtime, owner)
         val initialRunner = agent.settings.value.runner as AgentRunnerSettings.Responses
@@ -78,12 +116,14 @@ val offscreenAgentPageTest by testSuite {
         try {
             scene.settle { scene.hasText("History recovery") && scene.hasText("120t") && probe.canEdit }
             agent.coreSync.value = AgentCoreSyncState.Reconnecting
-            scene.settle { scene.hasText("Reconnecting…") && !scene.hasText("120t") && !probe.canEdit }
+            scene.settle { !scene.hasText("120t") && !probe.canEdit }
+            assertFalse(scene.hasText("Reconnecting…"))
             assertTrue(scene.hasText("History recovery"))
             assertSame(agent.composer, probe.composer)
             agent.composer.update("edited while disconnected")
             agent.coreSync.value = AgentCoreSyncState.Busy
-            scene.settle { scene.hasText("Backend busy; reconnecting…") }
+            scene.settle { !probe.canEdit }
+            assertFalse(scene.hasText("Backend busy; reconnecting…"))
             agent.coreSync.value = AgentCoreSyncState.Ready
             scene.settle { scene.hasText("120t") && probe.canEdit }
             assertEquals("edited while disconnected", agent.composer.state.value.text)
@@ -251,6 +291,18 @@ val offscreenAgentPageTest by testSuite {
     } }
 }
 
+private object OffscreenComposerEditorRenderer : UiRenderer by BrowserUiRenderer {
+    @Composable
+    override fun UiEditor(
+        text: String, cursorOffset: Int, onChange: (String, Int) -> Long?,
+        onSubmit: (String, Int) -> Unit, label: String, enabled: Boolean,
+        readOnly: Boolean, autoFocus: Boolean, multiline: Boolean, maximumLines: Int,
+        submitKey: SubmitKey, revision: Long?,
+    ) {
+        androidx.compose.material3.Text(text)
+    }
+}
+
 /** DOM Composer is probed as a slot here; its actual root mount/focus remains a host integration check. */
 @Composable
 private fun ProbedAgentPage(agent: PageTestAgent, probe: AgentPageProbe) {
@@ -329,10 +381,11 @@ internal class PageTestAgent(
 ) : SidebarTestAgent() {
     override val state = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.AssistantFinal)
     override val coreSync = MutableStateFlow(AgentCoreSyncState.Ready)
+    override val executionUnavailable =
+        MutableStateFlow<io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason?>(null)
     override val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
     override val head = MutableStateFlow(TimelineHead(RevertClock(0), 1))
-    override val timelineControlFeedback = MutableStateFlow<AgentTimelineControlFeedback?>(null)
-    val composerRunning = MutableStateFlow(false)
+    override val timelineCommandInProgress = MutableStateFlow(false)
     override val pendingSteer = MutableStateFlow<List<AgentCommit.Steerable>>(emptyList())
     override val historyAction = MutableStateFlow<AgentHistoryActionState>(AgentHistoryActionState.None)
     override val tokenCount = MutableStateFlow<Long?>(null)
@@ -355,16 +408,12 @@ internal class PageTestAgent(
     override val requestUserInput = object : RequestUserInputViewModel by inputOwner {
         override fun close() { inputCloses++; inputOwner.close() }
     }
+    val submittedDrafts = mutableListOf<String>()
     override val composer = createComposerViewModel(ComposerOwnerId(name), object : ComposerDependencies {
-        override val runtime = object : ComposerRuntimePort {
-            override val running = this@PageTestAgent.composerRunning
-            override val controlsSnapshot = MutableStateFlow(emptyControlsSnapshot())
-            override val turnErrors = emptyFlow<TurnError>()
+        override val submit = ComposerSubmitPort { _, request ->
+            submittedDrafts += (request.content.single() as ContentItem.InputText).text
+            io.github.stream29.kodex.rpc.models.TurnControlAccepted(request.commandId)
         }
-        override val requestInput = object : ComposerRequestInputPort {
-            override val presentation = MutableStateFlow<ComposerRequestInputPresentation>(ComposerRequestInputPresentation.None)
-        }
-        override val submit = ComposerSubmitPort { _, _ -> error("No DOM submit in page wiring test") }
         override val failures = ComposerFailureReporter { _, _ -> error("No failure in page wiring test") }
     }, owner).also { it.update("retained $name") }
 

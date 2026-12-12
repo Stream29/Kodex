@@ -35,7 +35,7 @@ val hookSettingsContentTest by testSuite {
                 }
             }
 
-            assertTrue("Hooks [Add]" in snapshot, snapshot)
+            assertTrue("[Add]" in snapshot, snapshot)
             assertTrue("notify Assistant message, Unhandled error" in snapshot, snapshot)
             assertFalse("Enabled" in snapshot, snapshot)
             assertFalse("matcher" in snapshot.lowercase(), snapshot)
@@ -64,7 +64,7 @@ val hookSettingsContentTest by testSuite {
             assertTrue("notify" in snapshot, snapshot)
             assertTrue("Types: Assistant message, Unhandled error" in snapshot, snapshot)
             assertTrue("[Close] [Edit] [Delete]" in snapshot, snapshot)
-            assertFalse("Command:" in snapshot, snapshot)
+            assertTrue("Command: notify-command" in snapshot, snapshot)
         }
     }
 

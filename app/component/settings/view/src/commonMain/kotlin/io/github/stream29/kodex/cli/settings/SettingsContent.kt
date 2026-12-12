@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.app.providerssettings.ProvidersRoute
 import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
@@ -8,6 +9,8 @@ import io.github.stream29.kodex.cli.newsessiondefaults.NewSessionDefaultsContent
 import io.github.stream29.kodex.cli.sessionsettings.SessionSettingsChildren
 import io.github.stream29.kodex.cli.sessionsettings.SessionSettingsContent
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 
 @Composable
 public actual fun SettingsContent(
@@ -19,9 +22,25 @@ public actual fun SettingsContent(
 ) {
     key(viewModel) {
         val selectedPage = viewModel.selectedPage.collectAsState().value
+        val providersState = viewModel.global.providersSettings.state.collectAsState().value
         val failure = viewModel.global.operationFailure.collectAsState().value
         val currentOpenLogin by rememberUpdatedState(onOpenLogin)
         val loginAvailable by rememberUpdatedState(capabilities.providerLogin)
+        val routeKey: Any = if (
+            selectedPage == SettingsPage.Providers &&
+            providersState.route != ProvidersRoute.Overview
+        ) {
+            providersState.route
+        } else {
+            Unit
+        }
+        val onEscape: () -> Unit = {
+            val handled = when (selectedPage) {
+                SettingsPage.Providers -> viewModel.global.providersSettings.handleEscape()
+                else -> false
+            }
+            if (!handled) onDismissRequest()
+        }
         LaunchedEffect(viewModel.global) {
             viewModel.global.effects.collect { effect ->
                 when (effect) {
@@ -37,13 +56,18 @@ public actual fun SettingsContent(
         if (access != null) DisposableEffect(access) { onDispose(access::dismissTokenReveal) }
         renderer.Frame(
             selectedPage,
+            routeKey,
             SettingsPage.entries.map { SettingsNavigationEntry(it, it.settingsLabel()) },
             viewModel::selectPage,
             onDismissRequest,
+            onEscape,
             banner = { failure?.let { renderer.FailureBanner(it, viewModel.global::dismissOperationFailure) } },
         ) {
             when (selectedPage) {
-                SettingsPage.General -> ApplicationPreferencesContent(viewModel.global.applicationPreferences, fields.preferences)
+                SettingsPage.General -> ApplicationPreferencesContent(
+                    viewModel.global.applicationPreferences, fields.preferences,
+                    showSidebarWidths = capabilities.sidebarWidths,
+                )
                 SettingsPage.Environments -> EnvironmentSettingsPage(viewModel.global.environmentSettings, fields.preferences)
                 SettingsPage.ContextSources -> if (capabilities.contextPathEditing) {
                     ContextSourceSettingsContent(viewModel.global.contextSourceSettings, fields.preferences)
@@ -61,9 +85,8 @@ public actual fun SettingsContent(
                     fields.preferences.Section("Backend notifications") {
                         HookSettingsPage(viewModel.global.hookSettings, fields.preferences)
                     }
-                    fields.preferences.Section(renderer.frontendErrorHooksLabel) {
-                        if (capabilities.frontendErrorHooks) HookSettingsPage(viewModel.global.frontendErrorHooks, fields.preferences)
-                        else UiText("Frontend shell hooks are unavailable in this host.", UiTextRole.Supporting)
+                    if (capabilities.frontendErrorHooks) fields.preferences.Section(renderer.frontendErrorHooksLabel) {
+                        HookSettingsPage(viewModel.global.frontendErrorHooks, fields.preferences)
                     }
                 }
                 SettingsPage.CurrentSession -> SessionSettingsContent(viewModel.session, fields.session, capabilities.directoryBrowsing)
@@ -116,6 +139,15 @@ public actual fun SettingsContent(
         McpSettingsDialogHost(viewModel.global.mcpSettings, renderer.mcp, viewModel.global.environmentSettings.environments)
         HookSettingsDialogHost(viewModel.global.hookSettings, renderer.hooks)
         if (capabilities.frontendErrorHooks) HookSettingsDialogHost(viewModel.global.frontendErrorHooks, renderer.hooks)
+    }
+}
+
+public actual fun EnvironmentDescriptor.settingsDisplayLabel(): String {
+    val name = displayName.takeIf(String::isNotBlank) ?: environmentId.value
+    return when (status) {
+        EnvironmentStatus.Online -> name
+        EnvironmentStatus.Offline -> "$name (offline)"
+        EnvironmentStatus.Revoked -> "$name (revoked)"
     }
 }
 

@@ -1,8 +1,6 @@
 @file:OptIn(org.jetbrains.kotlin.gradle.ExperimentalWasmDsl::class)
 
-import java.net.URI
-import java.security.MessageDigest
-import java.util.HexFormat
+import org.gradle.api.tasks.PathSensitivity
 import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
 
 plugins {
@@ -28,47 +26,52 @@ kotlin {
         commonTest.dependencies { implementation(libs.kotlinx.coroutines.test) }
         nativeTest.dependencies { implementation(libs.kotlinx.io.core) }
     }
+    val hostOs = providers.systemProperty("os.name").get()
+    val hostArch = providers.systemProperty("os.arch").get()
+    val sqliteSources = layout.projectDirectory.dir("src/nativeInterop")
     targets.withType<KotlinNativeTarget>().configureEach {
         val targetName = name
         val output = layout.buildDirectory.dir("sqlite/$targetName")
-        val isMac = System.getProperty("os.name") == "Mac OS X"
+        val isMac = hostOs == "Mac OS X"
+        val macosSdk = if (targetName == "macosArm64" && isMac) {
+            providers.exec { commandLine("xcrun", "--sdk", "macosx", "--show-sdk-build-version") }
+                .standardOutput.asText.map(String::trim)
+        } else null
         val compileSqlite = tasks.register<Exec>("compileBundledSqlite${targetName.replaceFirstChar(Char::uppercaseChar)}") {
             onlyIf { targetName != "macosArm64" || isMac }
-            inputs.dir("src/nativeInterop")
+            inputs.file(sqliteSources.file("build-sqlite.sh")).withPathSensitivity(PathSensitivity.RELATIVE)
+            inputs.files(sqliteSources.asFileTree.matching { include("sqlite-amalgamation-*.zip") })
+                .withPathSensitivity(PathSensitivity.RELATIVE)
             inputs.property("target", targetName)
+            inputs.property("compilerHost", "$hostOs/$hostArch")
+            if (macosSdk != null) inputs.property("macosSdk", macosSdk)
             outputs.dir(output)
-            commandLine("bash", project.file("src/nativeInterop/build-sqlite.sh"), targetName, output.get().asFile)
+            outputs.cacheIf { true }
+            commandLine("bash", sqliteSources.file("build-sqlite.sh").asFile, targetName, output.get().asFile)
         }
         compilations["main"].cinterops.create("bundledSqlite") {
-            definitionFile.set(output.map { it.file("bundled.def") })
-            tasks.named(interopProcessingTaskName).configure { dependsOn(compileSqlite) }
+            definitionFile.set(sqliteSources.file("bundled.def"))
+            includeDirs.allHeaders(output.map { it.dir("include") })
+            extraOpts("-libraryPath", output.get().asFile.absolutePath)
+            tasks.named(interopProcessingTaskName).configure {
+                dependsOn(compileSqlite)
+                inputs.dir(output).withPathSensitivity(PathSensitivity.RELATIVE)
+            }
         }
     }
 }
 
 val sqliteWasmVersion = libs.versions.sqlite.wasm.get()
-val sqliteWasmArchive = tasks.register("downloadSqliteWasm") {
-    val archive = layout.buildDirectory.file("sqlite/sqlite-wasm-$sqliteWasmVersion.tgz")
-    val sha256 = "06aaad2dd0b58a46631000a31a4469afff4abeffbc383f37372b6590396d9bbd"
-    inputs.property("version", sqliteWasmVersion)
-    inputs.property("sha256", sha256)
-    outputs.file(archive)
-    doLast {
-        val url = URI("https://registry.npmjs.org/@sqlite.org/sqlite-wasm/-/sqlite-wasm-$sqliteWasmVersion.tgz").toURL()
-        val bytes = url.openConnection().apply {
-            connectTimeout = 15_000
-            readTimeout = 30_000
-        }.getInputStream().use { it.readBytes() }
-        check(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)) == sha256) {
-            "Unexpected @sqlite.org/sqlite-wasm archive SHA-256"
-        }
-        archive.get().asFile.apply { parentFile.mkdirs(); writeBytes(bytes) }
-    }
+val sqliteWasmArchive = tasks.register<DownloadSqliteWasm>("downloadSqliteWasm") {
+    version.set(sqliteWasmVersion)
+    sha256.set("06aaad2dd0b58a46631000a31a4469afff4abeffbc383f37372b6590396d9bbd")
+    archive.set(layout.buildDirectory.file("sqlite/sqlite-wasm-$sqliteWasmVersion.tgz"))
 }
 
+val sqliteWasmContents = tarTree(resources.gzip(sqliteWasmArchive.flatMap { it.archive }))
 val webAssets = tasks.register<Sync>("sqliteWebAssets") {
     dependsOn(sqliteWasmArchive)
-    from(sqliteWasmArchive.map { tarTree(resources.gzip(it.outputs.files.singleFile)) }) {
+    from(sqliteWasmContents) {
         include("package/dist/index.mjs", "package/dist/sqlite3.wasm")
         eachFile { path = if (name == "index.mjs") "kodex-sqlite-runtime.js" else name }
         includeEmptyDirs = false

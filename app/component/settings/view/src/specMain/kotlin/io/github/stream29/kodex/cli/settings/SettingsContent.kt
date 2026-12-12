@@ -7,13 +7,14 @@ import io.github.stream29.kodex.app.settings.contract.SettingsViewModel
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 
 public data class SettingsPageFields(
     public val preferences: SettingsRenderer,
     public val title: SettingsRenderer,
     public val defaults: SettingsRenderer,
     public val session: SettingsRenderer,
-    public val providers: SettingsRenderer,
+    public val providers: PasswordSettingsRenderer,
 )
 
 public data class SettingsNavigationEntry(public val page: SettingsPage, public val label: String)
@@ -26,6 +27,7 @@ public data class SettingsHostCapabilities(
     public val contextPathEditing: Boolean = true,
     public val providerLogin: Boolean = true,
     public val frontendErrorHooks: Boolean = true,
+    public val sidebarWidths: Boolean = true,
 )
 
 /** Renderer state and component frames only; no Settings child ownership or page authority. */
@@ -43,6 +45,18 @@ public interface SettingsRootRenderer {
         navigation: List<SettingsNavigationEntry>,
         onSelect: (SettingsPage) -> Unit,
         onDismiss: () -> Unit,
+        banner: @Composable () -> Unit,
+        content: @Composable () -> Unit,
+    )
+
+    @Composable
+    public fun Frame(
+        selectedPage: SettingsPage,
+        routeKey: Any,
+        navigation: List<SettingsNavigationEntry>,
+        onSelect: (SettingsPage) -> Unit,
+        onDismiss: () -> Unit,
+        onEscape: () -> Unit,
         banner: @Composable () -> Unit,
         content: @Composable () -> Unit,
     )
@@ -70,6 +84,8 @@ public const val SettingsOperationFailureMessage: String =
     "Could not confirm a Settings operation. Check current values before retrying."
 
 public expect fun SettingsPage.settingsLabel(): String
+
+public expect fun EnvironmentDescriptor.settingsDisplayLabel(): String
 
 /**
  * Shared navigation and child composition. Borrows the exact owner; MCP URL effects

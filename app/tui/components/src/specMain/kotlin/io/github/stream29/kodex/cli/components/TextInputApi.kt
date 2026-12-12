@@ -165,4 +165,5 @@ public expect fun TextInput(
     onKeyEvent: ((KeyEvent) -> Boolean)? = null,
     onValueChanged: ((TextInputValue) -> Unit)? = null,
     readOnly: Boolean = false,
+    multiline: Boolean = true,
 ): Unit

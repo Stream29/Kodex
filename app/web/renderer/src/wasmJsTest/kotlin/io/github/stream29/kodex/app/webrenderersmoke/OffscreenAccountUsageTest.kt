@@ -1,17 +1,16 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.accountusage.*
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
-import io.github.stream29.kodex.cli.accountusage.AccountUsageComponent
 import io.github.stream29.kodex.cli.accountusage.AccountUsageContent
 import io.github.stream29.kodex.openai.accountusage.CodexAccountTokenUsage
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageSnapshot
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetCredits
-import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 import kotlin.time.Instant
@@ -73,24 +72,15 @@ val offscreenAccountUsageTest by testSuite {
             } finally { scene.close() }
         } }
     }
-    test("real usage child preserves borrowed lifetime and sends only refresh reset and dismiss intents") { offscreenTest {
+    test("usage loading prevents refresh and reset without moving focus") { offscreenTest {
         val usage = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Available(usageSnapshot(2)))
-        val failure = MutableStateFlow(false)
         var refreshes = 0
         var resets = 0
-        var dismissals = 0
-        val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
-        val child = createAccountUsageViewModel(object : AccountUsageDependencies {
-            override val usage = usage
-            override val operationFailure = failure
-            override suspend fun refresh() { refreshes++ }
-            override fun requestReset() { resets++ }
-            override fun reportFailure(failure: Throwable) { throw AssertionError("Unexpected command failure", failure) }
-            override fun dismissFailure() { dismissals++; failure.value = false }
-        }, owner)
-        var output: OffscreenScene? = null
+        val scene = OffscreenScene.create {
+            val current = usage.collectAsState().value
+            AccountUsageContent(AccountUsageState(current), { refreshes++ }, { resets++ })
+        }
         try {
-            val scene = OffscreenScene.create { AccountUsageComponent(child) }.also { output = it }
             scene.settle { scene.hasText("Usage limit resets: 2 available") }
             assertEquals(0, refreshes)
             scene.click("Refresh")
@@ -106,15 +96,8 @@ val offscreenAccountUsageTest by testSuite {
             assertEquals(2, refreshes)
             assertEquals(1, resets)
             assertIs<SettingsAccountUsageState.Loading>(usage.value)
-            scene.close()
-            output = null
-            assertFalse(child.state.value.closed)
-            child.refresh()
-            withTimeout(5_000) { while (refreshes != 3) delay(1) }
         } finally {
-            output?.close()
-            child.close()
-            owner.coroutineContext.job.cancelAndJoin()
+            scene.close()
         }
     } }
 }

@@ -3,6 +3,8 @@ package io.github.stream29.kodex.app.ui.compose
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -10,6 +12,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -18,7 +22,7 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
-import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
@@ -34,6 +38,7 @@ import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.io.files.Path
@@ -70,6 +75,17 @@ private fun GraphicalApplication(
     val configuration = sidebarSettings.state.collectAsState().value
     val observedWidths = sidebarSettings.requestedWidths.collectAsState()
     val actions = rememberApplicationRootActions(viewModel, onOperationFailure)
+    val files = viewModel.workspaceFiles
+    val preview = viewModel.workspacePreview
+    val workspaceAvailable = files != null && preview != null
+    val filesState = files?.state?.collectAsState()?.value
+    val previewState = preview?.state?.collectAsState()?.value ?: WorkspacePreviewState.Empty
+    val previewFile = previewState as? WorkspacePreviewState.File
+    val htmlBundle = (previewFile?.htmlBundleState as? WorkspaceHtmlBundleState.Loaded)?.bundle
+    val htmlPlacement = remember { WorkspaceHtmlPlacement() }
+    val environments = if (workspaceAvailable) viewModel.newSession.environments.collectAsState().value else emptyList()
+    val filesEnvironment = environments.firstOrNull { it.environmentId.value == filesState?.location?.environmentId }
+    val previewEnvironment = environments.firstOrNull { it.environmentId.value == previewFile?.target?.environmentId }
     val leftExpanded = configuration.activeLeft != null
     val rightTool = configuration.activeRight
     val rightContent = when (rightTool) {
@@ -167,7 +183,9 @@ private fun GraphicalApplication(
                     onOpenTabMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
                     onOpenSettings = { openSettings { viewModel.openSettingsPopup(null, SettingsPage.General) } },
                 )
-                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().onGloballyPositioned {
+                    htmlPlacement.workspaceOrigin = it.positionInRoot()
+                }) {
                     val railWidth = minOf(40.dp, maxWidth / 4f)
                     val viewportPixels = with(density) { maxWidth.toPx() }
                     val viewportColumns = (viewportPixels / columnPixels).toInt().coerceAtLeast(1)
@@ -184,6 +202,20 @@ private fun GraphicalApplication(
                     val dockSingle = dockBudget >= minimumSidebar + splitterPixels
                     val canShowPanel = panelSpace >= drawerMinimum
                     var preferredNarrowSide by remember(dockBoth) { mutableStateOf<ToolWindowSide?>(null) }
+                    val showPreviewOnNarrowScreen by rememberUpdatedState<() -> Unit> {
+                        if (!dockBoth) preferredNarrowSide = ToolWindowSide.Right
+                    }
+                    LaunchedEffect(preview, sidebarSettings) {
+                        preview?.activationRequests?.collect { request ->
+                            if (request != 0L) {
+                                showPreviewOnNarrowScreen()
+                                clearToolWindowOverlay(ToolWindowSide.Right)
+                                try { sidebarSettings.select(ToolWindowId.Preview) }
+                                catch (cancelled: CancellationException) { throw cancelled }
+                                catch (failure: Throwable) { report(failure) }
+                            }
+                        }
+                    }
                     val narrowSide = when (preferredNarrowSide) {
                         ToolWindowSide.Left -> ToolWindowSide.Left.takeIf { leftExpanded }
                         ToolWindowSide.Right -> ToolWindowSide.Right.takeIf { rightExpanded }
@@ -195,6 +227,15 @@ private fun GraphicalApplication(
                     }
                     val leftShown = canShowPanel && leftExpanded && (dockBoth || narrowSide == ToolWindowSide.Left)
                     val rightShown = canShowPanel && rightExpanded && (dockBoth || narrowSide == ToolWindowSide.Right)
+                    val filesShown = leftShown && configuration.activeLeft == ToolWindowId.Files
+                    if (filesShown && filesState?.location == null) {
+                        val activeAgentWorkspace = frame.selectedAgent?.settings?.collectAsState()?.value?.cwd
+                        LaunchedEffect(viewModel, frame.selectedAgent, activeAgentWorkspace) {
+                            viewModel.initializeWorkspaceFiles()
+                        }
+                    }
+                    val enlargedHtml = rightShown && rightTool == ToolWindowId.Preview &&
+                        previewFile?.expandedInApp == true && previewFile.documentMode == DocumentPreviewMode.Render && htmlBundle != null
                     val drawerSide = narrowSide.takeIf { canShowPanel && !dockSingle }
                     val leftDocked = leftShown && drawerSide == null
                     val rightDocked = rightShown && drawerSide == null
@@ -248,8 +289,39 @@ private fun GraphicalApplication(
                         if (!dockBoth) preferredNarrowSide = side
                         collapse(side)
                     }
+                    val previewPanel: @Composable () -> Unit = {
+                        if (preview != null) {
+                            WorkspacePreviewPane(
+                                previewState, preview, htmlPlacement, previewEnvironment?.displayName,
+                                onCollapse = {
+                                    if (enlargedHtml) preview.toggleExpanded()
+                                    else collapsePanel(ToolWindowSide.Right)
+                                },
+                            )
+                        } else {
+                            WorkspacePaneMessage("Preview unavailable.")
+                        }
+                    }
                     val leftPanel: @Composable (Modifier) -> Unit = { modifier ->
                         Box(modifier.semantics { contentDescription = "Left sidebar" }) {
+                            if (configuration.activeLeft == ToolWindowId.Files) {
+                                if (files != null && filesState != null && preview != null) {
+                                    WorkspaceFilesPane(
+                                        state = filesState,
+                                        selectedFile = previewFile?.target,
+                                        environmentStatus = filesEnvironment?.status,
+                                        onBrowse = { command { viewModel.openWorkspaceFilesDirectoryPopup() } },
+                                        onCollapse = { collapsePanel(ToolWindowSide.Left) },
+                                        onToggleDirectory = files::toggleDirectory,
+                                        onRefreshDirectory = files::refreshDirectory,
+                                        onOpenFile = { preview.openFile(it) },
+                                        controlInset = leftControlInset,
+                                    )
+                                } else {
+                                    WorkspacePaneMessage("Files unavailable.")
+                                }
+                                return@Box
+                            }
                             if (configuration.activeLeft == ToolWindowId.Tasks) {
                                 val catalog = viewModel.tasksCatalog
                                 if (catalog != null) {
@@ -296,7 +368,9 @@ private fun GraphicalApplication(
                         DisposableEffect(Unit) { rightMounted = true; onDispose { rightMounted = false } }
                         Box(modifier.semantics { contentDescription = "Right sidebar" }) {
                             val onCollapse = { collapsePanel(ToolWindowSide.Right) }
-                            if (rightTool == ToolWindowId.Subagents) {
+                            if (rightTool == ToolWindowId.Preview) {
+                                if (!enlargedHtml) previewPanel()
+                            } else if (rightTool == ToolWindowId.Subagents) {
                                 rightRenderer.Frame(rightSide, {
                                     rightRenderer.Header(rightSide, rightContent, "Subagents", onCollapse)
                                 }) {
@@ -313,20 +387,17 @@ private fun GraphicalApplication(
                                         selectedBuiltIn != null && selectedAgent != null -> {
                                             key(GraphicalRootOwnerKey(selectedBuiltIn), GraphicalRootOwnerKey(selectedAgent)) {
                                                 val pageTarget = rememberAgentPageActionTarget(selectedBuiltIn, selectedAgent)
-                                                val retryWorkspaceSync = remember(GraphicalRootOwnerKey(selectedAgent)) {
-                                                    { selectedAgent.retryWorkspaceSync() }
-                                                }
                                                 ComposeBuiltInSessionConfigBody(
                                                     agent = selectedAgent,
+                                                    environments = viewModel.sessionCatalog?.environments,
                                                     onBrowseWorkingDirectory = {
-                                                        if (selectedAgent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
+                                                        if (selectedAgent.coreSync.value == AgentCoreSyncState.Ready) {
                                                             actions.browseAgentWorkingDirectory(pageTarget)
                                                         }
                                                     },
                                                     onOpenSettings = {
                                                         openSettings { viewModel.openAgentSettingsPopup(pageTarget) }
                                                     },
-                                                    onRetryWorkspaceSync = retryWorkspaceSync,
                                                     onOperationFailure = onOperationFailure,
                                                     isCurrent = {
                                                         viewModel.navigation.value.selectedTab === selectedBuiltIn &&
@@ -367,6 +438,7 @@ private fun GraphicalApplication(
                             ToolWindowSide.Left, configuration.activeLeft.takeIf { leftShown || !canShowPanel }, ::toggle,
                             Modifier.width(railWidth).focusRequester(leftRailFocus),
                             itemFocusRequester = toolRailRequesters::get,
+                            workspaceAvailable = workspaceAvailable,
                         )
                         if (leftDocked) {
                             leftPanel(Modifier.width(with(density) { leftPixels.toDp() }).fillMaxHeight())
@@ -388,6 +460,7 @@ private fun GraphicalApplication(
                                         viewModel = draft,
                                         newLineKey = currentNewLineKey,
                                         onSubmit = submit,
+                                        submissionPending = viewModel.newSessionSubmitting,
                                         onBrowseWorkingDirectory = { actions.browseWorkingDirectory(draft) },
                                         onOpenSettings = { openSettings { viewModel.openSettingsPopup(null, SettingsPage.NewSession) } },
                                         onOperationFailure = onOperationFailure,
@@ -397,18 +470,7 @@ private fun GraphicalApplication(
                                     )
                                 },
                                 agentTab = { selected ->
-                                    val selectedTitle = selected.name.collectAsState().value
                                     ApplicationPersistedSurfaceContent(frame, agent = { agent ->
-                                        val workspaceSyncState = agent.workspaceSyncState.collectAsState().value
-                                        val acpConfigOptions = agent.acpConfigOptions.collectAsState().value
-                                        val executionUnavailable = agent.executionUnavailable.collectAsState().value
-                                        val runtimeConfiguration = agent.runtimeConfiguration.state.collectAsState().value
-                                        val retryWorkspaceSync = remember(GraphicalRootOwnerKey(agent)) {
-                                            { agent.retryWorkspaceSync() }
-                                        }
-                                        val cancelAgent = remember(GraphicalRootOwnerKey(agent)) {
-                                            { agent.cancel() }
-                                        }
                                         val retained = applicationHistoryWidgetStateFor(historyStates, agent.history, ::ComposeHistoryViewState)
                                         val renderer = rememberComposeAgentPageRenderer(
                                             retained, composerFocus = composerFocus,
@@ -441,25 +503,34 @@ private fun GraphicalApplication(
                                                     ))
                                                 }
                                             },
-                                            workspaceSyncState = workspaceSyncState,
-                                            onRetryWorkspaceSync = retryWorkspaceSync,
-                                            sessionTitle = selectedTitle,
-                                            onCancel = cancelAgent,
-                                            acpConfigOptions = acpConfigOptions,
-                                            executionUnavailable = executionUnavailable,
-                                            runtimeConfiguration = runtimeConfiguration,
+                                            agent = agent,
+                                            sessionConfigExpanded = rightShown && rightTool == ToolWindowId.SessionConfig,
                                         )
                                         val pageTarget = rememberAgentPageActionTarget(selected, agent)
-                                        AgentPageContent(
-                                            agent, currentNewLineKey, renderer,
-                                            {
-                                                if (agent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
-                                                    actions.browseAgentWorkingDirectory(pageTarget)
+                                        Column(Modifier.fillMaxSize()) {
+                                            AgentParentNavigation(viewModel, pageTarget, onOperationFailure) { label, onReturn ->
+                                                CompactTextButton(onReturn, Modifier.padding(horizontal = 12.dp)) {
+                                                    Text(label, maxLines = 1)
                                                 }
-                                            },
-                                            { openSettings { viewModel.openAgentSettingsPopup(pageTarget) } },
-                                        )
-                                    }, status = { Text(it, Modifier.padding(16.dp)) })
+                                            }
+                                        WithWorkspaceConversationPreview(viewModel, selected, agent, environments) {
+                                            AgentPageContent(
+                                                agent, currentNewLineKey, renderer,
+                                                {
+                                                    if (agent.coreSync.value == AgentCoreSyncState.Ready) {
+                                                        actions.browseAgentWorkingDirectory(pageTarget)
+                                                    }
+                                                },
+                                                { openSettings { viewModel.openAgentSettingsPopup(pageTarget) } },
+                                            )
+                                        }
+                                        }
+                                    }, status = { detail, onRetry ->
+                                        Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
+                                            Text(detail)
+                                            if (onRetry != null) Button(onClick = onRetry) { Text("Retry") }
+                                        }
+                                    })
                                 },
                             )
                             if (drawerSide != null) {
@@ -501,6 +572,7 @@ private fun GraphicalApplication(
                             ToolWindowSide.Right, configuration.activeRight.takeIf { rightShown || !canShowPanel }, ::toggle,
                             Modifier.width(railWidth).focusRequester(rightRailFocus),
                             itemFocusRequester = toolRailRequesters::get,
+                            workspaceAvailable = workspaceAvailable,
                         )
                     }
                     // Only these two strips are in front of the Row. They don't participate in
@@ -519,6 +591,35 @@ private fun GraphicalApplication(
                     if (rightDocked) Splitter(
                         ToolWindowSide.Right, viewportWidth - railPixels - rightPixels - splitterPixels, rightPixels, rightPreview,
                     )
+                    if (enlargedHtml && preview != null) {
+                        UiEditorOverlay {
+                            Surface(
+                                Modifier.matchParentSize().zIndex(2f)
+                                    .clickable(interactionSource = null, indication = null, onClick = {})
+                                    .onKeyEvent { event ->
+                                        if (frame.popup == ApplicationPopupState.Closed && overlays.menu == null &&
+                                            event.type == KeyEventType.KeyDown && event.key == Key.Escape
+                                        ) {
+                                            preview.toggleExpanded()
+                                            true
+                                        } else false
+                                    },
+                                color = MaterialTheme.colorScheme.surfaceContainer,
+                            ) { previewPanel() }
+                        }
+                    }
+                    if (htmlBundle != null) {
+                        key(previewFile.target) {
+                            WorkspaceHtmlOverlay(
+                                srcdoc = htmlBundle.srcdoc,
+                                title = workspaceFileName(previewFile.target.path),
+                                placement = htmlPlacement,
+                                visible = rightShown && rightTool == ToolWindowId.Preview &&
+                                    previewFile.documentMode == DocumentPreviewMode.Render &&
+                                    frame.popup == ApplicationPopupState.Closed && overlays.menu == null,
+                            )
+                        }
+                    }
                 }
             }
             ApplicationSidebarOverlaysContent(

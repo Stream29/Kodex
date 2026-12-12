@@ -49,8 +49,16 @@ private fun ScheduleEditDraft.parseTrigger(): ScheduleTriggerSpec = when (mode) 
     }
 }
 
-public actual fun scheduleTriggerTimeLabel(instant: Instant): String =
-    instant.toLocalDateTime(TimeZone.currentSystemDefault()).toString().replace('T', ' ')
+public actual fun scheduleTriggerTimeLabel(instant: Instant, now: Instant): String {
+    val zone = TimeZone.currentSystemDefault()
+    val local = instant.toLocalDateTime(zone)
+    val day = when (local.date.toEpochDays() - now.toLocalDateTime(zone).date.toEpochDays()) {
+        0L -> "Today"
+        1L -> "Tomorrow"
+        else -> local.date.toString()
+    }
+    return "Next $day ${local.time.toString().take(5)}"
+}
 
 public actual fun schedulePeriodLabel(cron: String): String {
     val fields = cron.trim().split(Regex("\\s+"))

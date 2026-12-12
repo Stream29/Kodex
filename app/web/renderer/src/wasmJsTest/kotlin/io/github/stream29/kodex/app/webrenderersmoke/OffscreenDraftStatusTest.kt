@@ -77,21 +77,20 @@ val offscreenDraftStatusTest by testSuite {
             scene.clickDescription("Working directory: Select directory")
             assertEquals(1, openedPicker)
             selectedEnvId = "macbook"
-            scene.settle { scene.hasDescription("Working directory: MacBook Pro: /Users/stream/proj") }
-            assertFalse(scene.hasText("MacBook Pro · Online"))
+            scene.settle { scene.hasDescription("Working directory: MacBook Pro:/Users/stream/proj") }
+            assertFalse(scene.hasText("Online"))
             assertFalse(scene.hasText("/Users/stream/proj"))
-            scene.clickDescription("Working directory: MacBook Pro: /Users/stream/proj")
+            scene.clickDescription("Working directory: MacBook Pro:/Users/stream/proj")
             assertEquals(2, openedPicker)
         } finally { scene.close() }
     } }
 
-    test("onboarding copies the exact registration command and preserves access to Settings") { offscreenTest {
+    test("onboarding copies the exact registration command") { offscreenTest {
         val command = "kodex daemon register --backend-url https://kodex.example --env-id <name>"
         val copied = mutableListOf<String>()
-        var openedSettings = 0
         val scene = OffscreenScene.create {
             Column {
-                ComposeDaemonOnboarding(command, { openedSettings++ }) { text, done ->
+                ComposeDaemonOnboarding(command) { text, done ->
                     copied += text
                     done(true)
                 }
@@ -102,8 +101,7 @@ val offscreenDraftStatusTest by testSuite {
             scene.click("Copy registration command")
             scene.settle { scene.hasText("Command copied.") }
             assertEquals(listOf(command), copied)
-            scene.click("Settings")
-            assertEquals(1, openedSettings)
+            assertFalse(scene.hasText("Settings"))
         } finally { scene.close() }
     } }
 }

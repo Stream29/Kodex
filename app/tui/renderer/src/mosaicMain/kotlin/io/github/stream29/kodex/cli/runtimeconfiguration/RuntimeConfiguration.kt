@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.cli.runtimeconfiguration
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -12,7 +13,7 @@ import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.Color
-import com.jakewharton.mosaic.ui.Column
+import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
@@ -20,6 +21,7 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationVie
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
+import io.github.stream29.kodex.app.runtimeconfiguration.projectRuntimeMenuControls
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.cli.components.TuiDropdownMenu
 import io.github.stream29.kodex.cli.components.TuiDropdownState
@@ -76,8 +78,12 @@ internal fun RuntimeConfigurationStatusItemsWithoutSpacing(
 ) {
     key(viewModel) {
         val state by viewModel.state.collectAsState()
+        val controls by viewModel.controls.collectAsState()
+        val effectiveState = state.withExecutionUnavailable(executionUnavailable)
         RuntimeConfigurationStatusItemsWithoutSpacing(
-            state = state.withExecutionUnavailable(executionUnavailable),
+            controls = if (effectiveState === state) controls else remember(effectiveState) {
+                projectRuntimeMenuControls(effectiveState)
+            },
             dropdowns = dropdowns,
             enabled = enabled,
         )
@@ -90,16 +96,31 @@ internal fun RuntimeConfigurationStatusItemsWithoutSpacing(
     dropdowns: RuntimeConfigurationDropdowns,
     enabled: Boolean = true,
 ) {
-    val menu = runtimeConfigurationMenu(state) {} ?: return
+    RuntimeConfigurationStatusItemsWithoutSpacing(
+        remember(state) { projectRuntimeMenuControls(state) }, dropdowns, enabled,
+    )
+}
+
+@Composable
+private fun RuntimeConfigurationStatusItemsWithoutSpacing(
+    controls: List<RuntimeMenuControl>,
+    dropdowns: RuntimeConfigurationDropdowns,
+    enabled: Boolean,
+) {
     val colors = TuiTheme.colorScheme
-    menu.controls.forEach { control ->
+    controls.forEach { control ->
         key(control.id) {
+            val warning = (control as? RuntimeMenuControl.Cascade)?.warning == true
+            val hasOptions = when (control) {
+                is RuntimeMenuControl.Cascade -> control.roots.isNotEmpty()
+                is RuntimeMenuControl.Picker -> control.choices.isNotEmpty()
+            }
             TuiDropdownTrigger(
                 dropdownState = dropdowns.stateFor(control.id),
                 label = control.triggerLabel,
-                modifier = Modifier.background(if (control.warning) colors.error else colors.primaryContainer),
-                color = if (control.warning) colors.onError else colors.onPrimaryContainer,
-                enabled = enabled && control.enabled,
+                modifier = Modifier.background(if (warning) colors.error else colors.primaryContainer),
+                color = if (warning) colors.onError else colors.onPrimaryContainer,
+                enabled = enabled && control.enabled && hasOptions,
             )
         }
     }
@@ -130,11 +151,25 @@ internal fun BoxScope.RuntimeConfigurationMenus(
 @Composable
 private fun BoxScope.RuntimeConfigurationMenus(menu: RuntimeConfigurationMenu, dropdowns: RuntimeConfigurationDropdowns) {
     val background = PopupMenuBackground
+    val activeControlIds = menu.controls.mapTo(mutableSetOf()) { it.id }
+    LaunchedEffect(dropdowns, activeControlIds) {
+        if (RuntimeMenuControl.ProviderModelId !in activeControlIds && dropdowns.model.expanded) {
+            dropdowns.model.dismiss()
+        }
+        if ("questions_mode" !in activeControlIds && dropdowns.requestUserInputMode.expanded) {
+            dropdowns.requestUserInputMode.dismiss()
+        }
+    }
     menu.controls.forEach { control ->
-        if (control.roots.isNotEmpty()) {
-            key(control.id) {
+        val dropdownState = dropdowns.stateFor(control.id)
+        key(control.id) {
+            if (control.roots.isEmpty() || !control.enabled) {
+                LaunchedEffect(dropdownState, dropdownState.expanded) {
+                    if (dropdownState.expanded) dropdownState.dismiss()
+                }
+            } else {
                 TuiDropdownMenu(
-                    dropdownState = dropdowns.stateFor(control.id),
+                    dropdownState = dropdownState,
                     backgroundColor = background,
                 ) {
                     RuntimeNodes(control.roots, background, enabled = control.enabled)
@@ -164,8 +199,17 @@ internal fun TuiPopupMenuScope.RuntimeNodes(entries: List<RuntimeMenuEntry>, bac
 
 @Composable
 private fun RuntimeNodeLabel(entry: RuntimeMenuEntry) {
-    Column {
-        Text(entry.label)
-        entry.supportingText?.takeIf(String::isNotBlank)?.let { Text(it, textStyle = TextStyle.Dim) }
+    val label = entry.label.singleLineMenuText()
+    val supporting = entry.supportingText?.singleLineMenuText()?.takeIf(String::isNotEmpty)
+    if (supporting == null) {
+        Text(label)
+    } else {
+        Row {
+            Text(label)
+            Text("  $supporting", textStyle = TextStyle.Dim)
+        }
     }
 }
+
+private fun String.singleLineMenuText(): String =
+    lineSequence().map(String::trim).filter(String::isNotEmpty).joinToString(" ")

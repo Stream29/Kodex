@@ -21,6 +21,7 @@ import kotlinx.serialization.json.jsonObject
 
 internal class OpenAiSessionTitleGenerator(
     private val client: OpenAiClient,
+    private val requireTarget: Boolean = false,
     private val targetResolver: suspend () -> ProviderTarget? = { null },
 ) : SessionTitleGenerator {
     @OptIn(ExperimentalUuidApi::class)
@@ -29,13 +30,16 @@ internal class OpenAiSessionTitleGenerator(
         model: OpenAiModelId,
         reasoningEffort: ReasoningEffort,
     ): SessionTitleGenerationResult {
+        val target = targetResolver()
+        if (requireTarget && target == null) {
+            return SessionTitleGenerationResult.Rejected("No title provider is configured.")
+        }
         val streamedText = StringBuilder()
         val completedItemsText = StringBuilder()
         var terminal: TitleStreamTerminal = TitleStreamTerminal.Open
         val threadId = Uuid.generateV7().toString()
         val turnId = Uuid.generateV7().toString()
         val windowId = "$threadId:0"
-        val target = targetResolver()
         client.createResponse(
             model = model,
             threadId = threadId,

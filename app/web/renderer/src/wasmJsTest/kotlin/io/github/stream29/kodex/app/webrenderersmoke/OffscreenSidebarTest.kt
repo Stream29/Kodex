@@ -35,7 +35,7 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
@@ -90,11 +90,11 @@ val offscreenSidebarTest by testSuite {
             try {
                 scene.settle { scene.hasDescription("Shell session 32") }
                 assertTrue(scene.hasText(title))
-                assertFalse(scene.hasText(shell.arguments.command))
+                assertFalse(scene.hasText(shell.arguments.cmd))
                 assertEquals(0, shell.readCount)
                 scene.secondaryShell(32)
-                scene.settle { scene.hasText("View output") && scene.hasText("Close session") && scene.hasText("Terminal #32") }
-                assertFalse(scene.hasText(shell.arguments.command))
+                scene.settle { scene.hasText("View output") && scene.hasText("Close session") && scene.hasText("$title (#32)") }
+                assertFalse(scene.hasText(shell.arguments.cmd))
                 assertEquals(0, shell.readCount)
                 scene.click("View output")
                 scene.settle { scene.hasTerminalOutput(title) && scene.hasText("record 100 终端") }
@@ -302,7 +302,7 @@ val offscreenSidebarTest by testSuite {
             assertTrue(assertNotNull(scene.shellNodes(19).single().config.getOrNull(SemanticsActions.RequestFocus)?.action).invoke())
             scene.settle { scene.shellNodes(19).single().config.getOrNull(SemanticsProperties.Focused) == true }
             scene.key(Key.Menu)
-            scene.settle { scene.hasText("Terminal #19") && scene.hasText("View output") && scene.hasText("Close session") }
+            scene.settle { scene.hasText("Named terminal (#19)") && scene.hasText("View output") && scene.hasText("Close session") }
             assertFalse(scene.hasText(command))
             assertTrue(scene.text("Close session").boundsInWindow.bottom <= 240)
             scene.escape()
@@ -315,12 +315,12 @@ val offscreenSidebarTest by testSuite {
                 it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Open menu for shell session 19") == true
             }
             assertTrue(assertNotNull(action.config.getOrNull(SemanticsActions.OnClick)?.action).invoke())
-            scene.settle { assertNotNull(overlays).menu != null && scene.hasText("Terminal #19") }
+            scene.settle { assertNotNull(overlays).menu != null && scene.hasText("Named terminal (#19)") }
             assertFalse(scene.hasText(command))
             scene.escape()
             scene.settle { assertNotNull(overlays).menu == null }
             scene.key(Key.F10, shift = true)
-            scene.settle { assertNotNull(overlays).menu != null && scene.hasText("Terminal #19") }
+            scene.settle { assertNotNull(overlays).menu != null && scene.hasText("Named terminal (#19)") }
             assertEquals(readsBeforeMenu, shell.readCount)
             scene.key(Key.Tab)
             scene.key(Key.Enter)
@@ -447,7 +447,7 @@ val offscreenSidebarTest by testSuite {
 
     test("terminal hover renders full command, metadata and live output; exit cancels the suspended read") { offscreenTest {
         val command = "echo first\n  echo second\n" + "x".repeat(300)
-        val shell = SidebarTestShell(42, command, "Live terminal", "/tmp/example", Shell(ShellType.Bash, Path("/bin/bash")))
+        val shell = SidebarTestShell(42, command, "Live terminal", "/tmp/example", "/bin/bash")
         var source = byteArrayOf()
         var blocked = false
         var cancelled = false
@@ -485,7 +485,10 @@ val offscreenSidebarTest by testSuite {
             assertTrue(scene.hasText("Shell: /bin/bash"))
             assertSame(shell, assertIs<ApplicationOverlayHover.Shell>(assertNotNull(overlays).hover).interaction.session)
             source = newest
-            scene.settle { scene.hasText("new line") && scene.hasText("Reading output…") && blocked }
+            scene.settle {
+                scene.hasText("new line") && !scene.hasText("Reading output…") &&
+                    !scene.hasText("Waiting for output…") && blocked
+            }
             shell.exitCode.value = 0
             shell.completed.value = true
             scene.settle { cancelled && assertNotNull(overlays).hover == null && !scene.hasText(command) }
@@ -583,9 +586,9 @@ private fun OffscreenScene.hasTerminalOutput(title: String): Boolean =
     nodes().any { it.config.getOrNull(SemanticsProperties.PaneTitle) == title }
 
 internal class SidebarTestShell(
-    override val sessionId: Int, command: String, name: String = "Run terminal fixture", workdir: String? = null, shell: Shell? = null,
+    override val sessionId: Int, command: String, name: String = "Run terminal fixture", workdir: String? = null, shell: String? = null,
 ) : AgentShellSession {
-    override val arguments = ExecCommandArguments(command, name = name, workdir = workdir, shell = shell, yieldTimeMillis = 10_000)
+    override val arguments = SpawnTerminalArguments(command, name = name, timeout = 0, notifyOnExit = false, workdir = workdir, shell = shell)
     override val completed = MutableStateFlow(false)
     override val exitCode = MutableStateFlow<Int?>(null)
     var read: suspend (ULong, UInt) -> StdoutSlice = { _, _ -> error("Unexpected shell read") }
@@ -614,7 +617,7 @@ internal open class SidebarTestAgent(
     override val state: StateFlow<AgentStateSnapshot> get() = unused()
     override val turnState: StateFlow<TurnState> = MutableStateFlow(TurnState.NotActive)
     override val head: StateFlow<TimelineHead> = MutableStateFlow(TimelineHead(RevertClock(0), -1))
-    override val timelineControlFeedback: StateFlow<AgentTimelineControlFeedback?> = MutableStateFlow(null)
+    override val timelineCommandInProgress: StateFlow<Boolean> = MutableStateFlow(false)
     override val tokenCount: StateFlow<Long?> get() = unused()
     override val pendingSteer: StateFlow<List<AgentCommit.Steerable>> get() = unused()
     override val historyAction: StateFlow<AgentHistoryActionState> get() = unused()
@@ -627,7 +630,6 @@ internal open class SidebarTestAgent(
     override suspend fun updateServiceTier(serviceTier: ServiceTier): Unit = unused()
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode): Unit = unused()
     override suspend fun updateModelConfiguration(model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier): Unit = unused()
-    override suspend fun submit(content: List<ContentItem>): Unit = unused()
     override fun resume(): Unit = unused()
     override fun cancel(): Unit = unused()
     override fun clearPending(): Unit = unused()

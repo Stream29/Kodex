@@ -16,7 +16,7 @@ val scopedLoggingTest by testSuite {
         val global = factory.logger("runtime").global()
         val session = global.session(42)
         val agent = session.agent()
-        val tool = agent.tool("unified_exec", "call-3")
+        val tool = agent.tool("spawn_terminal", "call-3")
 
         global.info { "global event" }
         session.info { "session event" }
@@ -52,7 +52,7 @@ val scopedLoggingTest by testSuite {
                     payload = mapOf(
                         "scope" to "tool",
                         "agent_id" to 42,
-                        "tool_name" to "unified_exec",
+                        "tool_name" to "spawn_terminal",
                         "call_id" to "call-3",
                     ),
                 ),

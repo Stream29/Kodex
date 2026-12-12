@@ -271,7 +271,7 @@ moduleTree("tool") {
         module("contract")
     }
     module("request-user-input")
-    moduleTree("unified-exec") {
+    moduleTree("spawn-terminal") {
         module("contract")
     }
     module("web-run")

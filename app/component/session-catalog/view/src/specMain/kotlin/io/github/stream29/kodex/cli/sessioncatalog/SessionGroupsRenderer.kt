@@ -152,6 +152,7 @@ public interface SessionGroupsRenderer {
         onDismiss: () -> Unit,
         onRename: () -> Unit,
         onToggleArchived: () -> Unit,
+        onCompleteFailed: () -> Unit,
         onDelete: (() -> Unit)?,
     )
 

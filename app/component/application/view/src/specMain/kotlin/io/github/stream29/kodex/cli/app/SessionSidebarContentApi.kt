@@ -76,7 +76,7 @@ public interface SessionSidebarRenderer : SidebarShellRenderer {
     @Composable public fun Frame(side: SessionSidebarSide, header: @Composable () -> Unit, body: @Composable () -> Unit)
     @Composable public fun Header(side: SessionSidebarSide, content: SidebarContent, label: String, onToggleExpanded: () -> Unit)
     @Composable public fun Shells(sessions: List<AgentShellSession>, content: (SidebarShellListScope) -> Unit)
-    @Composable public fun ShellStatus(message: String) {}
+    @Composable public fun ShellStatus(message: String, failed: Boolean = false, onRetry: (() -> Unit)? = null) {}
     @Composable public fun Index(viewModel: HistoryIndexViewModel, side: HistoryIndexSide)
 }
 

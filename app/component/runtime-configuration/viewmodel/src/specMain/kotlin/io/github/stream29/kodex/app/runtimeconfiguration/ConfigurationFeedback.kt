@@ -3,20 +3,6 @@ package io.github.stream29.kodex.app.runtimeconfiguration
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.agentturn.contract.TurnError
 
-public fun configurationPendingLabel(queued: Boolean, applying: Boolean): String? = when {
-    queued -> "Queued for a safe point…"
-    applying -> "Applying configuration…"
-    else -> null
-}
-
-public fun RuntimeConfigurationResult.configurationMessage(): String? = when (this) {
-    RuntimeConfigurationResult.Applied -> "Configuration applied."
-    is RuntimeConfigurationResult.Rejected -> rejection.message?.takeIf(String::isNotBlank) ?: message
-    is RuntimeConfigurationResult.TurnRejected -> error.configurationRejectionMessage()
-    is RuntimeConfigurationResult.OutcomeUnknown -> "Configuration outcome unknown. Check the current configuration."
-    RuntimeConfigurationResult.Closed -> null
-}
-
 /** Replay refusals have their own reasons; they are not busy or compaction failures. */
 public fun TurnError.configurationRejectionMessage(): String {
     val headline = when (code) {

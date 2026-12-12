@@ -7,6 +7,9 @@ import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
 import kotlinx.coroutines.flow.StateFlow
 
+/** Opens an external URL with the browser launcher or throws its credential-free diagnostic. */
+public expect suspend fun openBrowserExternalUrl(url: String): Boolean
+
 /** Host-owned browser session display; a null [signOut] means authentication is host-managed. */
 public data class BrowserSessionDisplay(
     val label: String?,

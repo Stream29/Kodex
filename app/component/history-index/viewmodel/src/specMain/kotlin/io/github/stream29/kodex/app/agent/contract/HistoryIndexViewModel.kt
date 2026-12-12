@@ -13,6 +13,20 @@ import kotlin.time.Instant
 /** Default revert/fork capability flow used by callers and fakes that do not gate on runner kind. */
 public expect fun defaultHistoryIndexCanRevertAndForkState(): StateFlow<Boolean>
 
+/** Default load-failure flow used by callers and fakes without recoverable scan failure state. */
+public expect fun defaultHistoryIndexLoadFailureState(): StateFlow<HistoryIndexLoadFailure?>
+
+/** Recoverable failure of the latest sparse index scan or older-page read. */
+public data class HistoryIndexLoadFailure(
+    public val message: String,
+    public val cause: Throwable? = null,
+    public val isOlderPage: Boolean = false,
+) {
+    init {
+        require(message.isNotBlank()) { "A history index failure message must not be blank." }
+    }
+}
+
 /**
  * Oldest-first snapshot of one captured Agent's sparse index timeline. Indexes are actual stored
  * positions, not offsets or a contiguous range. Initial index-zero compaction is omitted.
@@ -61,7 +75,7 @@ public data class HistoryIndexWindow(
 /** Exact entry classification; renderer uses the corresponding message/tool title in hover. */
 public enum class HistoryIndexEntryKind {
     CompactionPoint, UserMessage, AssistantCommentary, AssistantFinal,
-    DeveloperMessage, AgentMessage, RequestUserInput, PlanUpdate, TurnAborted,
+    DeveloperMessage, AgentMessage, RequestUserInput, PlanUpdate, TurnAborted, ScheduleEvent,
 }
 
 /**
@@ -76,6 +90,7 @@ public data class HistoryIndexEntryDetail(
     public val content: String,
     public val requestUserInput: StableAskUserEvent? = null,
     public val plan: PlanCommit? = null,
+    public val titleOverride: String? = null,
 )
 
 /**
@@ -111,6 +126,12 @@ public interface HistoryIndexDependencies {
     public val storage: KodexAgentStorage
     /** Authoritative atomic head; null for pre-v0.15 adapters. */
     public val head: StateFlow<TimelineHead>? get() = null
+    /** Increments on recovery of the same Agent binding. */
+    public val recoverySignal: StateFlow<Long>? get() = null
+    /** When false, defer automatic retries until the core is ready. */
+    public val coreReady: StateFlow<Boolean>? get() = null
+    /** Classifies temporary read failures; local adapters do not retry by default. */
+    public val isRetryableFailure: (Throwable) -> Boolean get() = { false }
     /** Index timeline's own latest position; -1 means empty. */
     public val latestIndex: StateFlow<Int>
     /**
@@ -146,6 +167,9 @@ public interface HistoryIndexDependencies {
 public interface HistoryIndexViewModel : AutoCloseable {
     /** Sparse oldest-first projection. Initial empty value is not proof that scanning succeeded. */
     public val window: StateFlow<HistoryIndexWindow>
+    /** Recoverable failure of the latest index scan or older-page load; null when healthy. */
+    public val loadFailure: StateFlow<HistoryIndexLoadFailure?>
+        get() = defaultHistoryIndexLoadFailureState()
     /** Whether this binding supports Revert / Edit / Fork, independent of current runtime availability. */
     public val canRevertAndFork: StateFlow<Boolean>
         get() = defaultHistoryIndexCanRevertAndForkState()
@@ -170,6 +194,8 @@ public interface HistoryIndexViewModel : AutoCloseable {
     public fun checkOut(generation: Long, index: Int): Boolean
     public fun checkOut(generation: Long, index: Int, ordinal: Int): Boolean =
         window.value.entryAtOrNull(index, ordinal) != null && checkOut(generation, index)
+    /** Retries the failed index scan or older-page load without tearing down live subscriptions. */
+    public fun retry(): Unit {}
     /** Idempotently cancel child jobs only; never closes borrowed sources. */
     override fun close(): Unit
 }

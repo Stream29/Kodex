@@ -135,10 +135,13 @@ internal suspend fun postgresWatchdogReconcilesExpiredTurns() = withIsolatedTurn
         )
         now = 11L
         assertEquals(4, watchdog.reconcileExpired())
-        assertEquals(setOf(parked.agentId, cancelling.agentId, missing), evictions)
-        assertEquals(listOf(interrupted.agentId), wakeups)
+        assertEquals(setOf(parked.agentId, missing), evictions)
+        assertEquals(setOf(cancelling.agentId, interrupted.agentId), wakeups.toSet())
         for (id in ids) assertEquals(TurnState.NotActive, turns.getTurnState(id))
         for (id in evictions) assertTrue(turns.listControlsWithVersion(id).commands.isEmpty())
+        val cancelRecovery = assertIs<TurnControl.FailTurn>(turns.listControlsWithVersion(cancelling.agentId).commands.single())
+        assertEquals(frontiers.getValue(cancelling.agentId).revertClock, cancelRecovery.targetEpoch)
+        assertEquals("Turn cancelled.", cancelRecovery.message)
         val recovery = assertIs<TurnControl.Resume>(turns.listControlsWithVersion(interrupted.agentId).commands.single())
         val interruptedAt = frontiers.getValue(interrupted.agentId)
         assertEquals(ResumeReason.RecoveryAfterDisconnect, recovery.reason)
@@ -168,7 +171,7 @@ internal suspend fun PostgresDatabase.seedTurnTestAgent(
             it[agentId] = id.value
             it[rootAgentId] = parent?.value ?: id.value
             it[parentAgentId] = parent?.value
-            it[AgentsTable.completed] = completed
+            it[AgentsTable.completionStatus] = "success".takeIf { completed }
             it[cwdEnvironment] = "watchdog-test"
             it[cwdPath] = "."
             it[providerConfig] = AgentProviderConfig.Responses(providerId = "fixture", model = OpenAiModelId("test"))

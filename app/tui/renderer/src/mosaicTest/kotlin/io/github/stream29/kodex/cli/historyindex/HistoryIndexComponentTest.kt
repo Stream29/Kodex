@@ -614,6 +614,7 @@ private suspend fun TestMosaic<String>.awaitContaining(text: String, stage: Stri
 private fun expectedIndexKindName(kind: HistoryIndexEntryKind): String = when (kind) {
     HistoryIndexEntryKind.CompactionPoint -> "Compaction point"
     HistoryIndexEntryKind.UserMessage -> "User message"
+    HistoryIndexEntryKind.ScheduleEvent -> "Schedule"
     HistoryIndexEntryKind.AssistantCommentary -> "Assistant commentary"
     HistoryIndexEntryKind.AssistantFinal -> "Assistant final"
     HistoryIndexEntryKind.DeveloperMessage -> "Developer message"

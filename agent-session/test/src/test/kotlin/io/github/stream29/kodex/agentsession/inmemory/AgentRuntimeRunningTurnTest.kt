@@ -9,14 +9,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
@@ -46,7 +45,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -71,13 +70,15 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 val agentRuntimeRunningTurnTest by testSuite {
-    test("fresh runners rotate the request turn ID and reuse only durable Responses continuation") {
+    test("fresh runners rotate the request turn ID and replay durable history without storing Responses") {
         coroutineScope {
-            val previousIds = mutableListOf<String?>()
+            val requestInputs = mutableListOf<List<ResponseItem>>()
             testKodexAgentDependencies(mockOpenAiClient {
                 createResponse { request ->
-                    previousIds += request.previousResponseId
-                    finalResponse("response-${previousIds.size}")
+                    assertFalse(request.store)
+                    assertNull(request.previousResponseId)
+                    requestInputs += request.input
+                    finalResponse("response-${requestInputs.size}")
                 }
             }).use { dependencies ->
                 val repo = InMemoryKodexSessionRepository(dependencies)
@@ -98,10 +99,15 @@ val agentRuntimeRunningTurnTest by testSuite {
                 val secondAt = storage.currentMainTrackFrontier()
                 assertEquals(firstAt.turnClock.value + 1, secondAt.turnClock.value)
                 assertNotEquals(firstSettings.turnId, storage.getSettingsAt(secondAt.mainTrackIndex).turnId)
-                assertEquals(listOf(null, "response-1"), previousIds)
                 val history = storage.getCommitsIn(0..secondAt.mainTrackIndex, AgentCommitType.IndexTypes).map { it.commit }
-                assertEquals(listOf(userMessage("first"), userMessage("second")), history.filterIsInstance<StableUserMessage>())
-                assertEquals(2, history.filterIsInstance<StableAssistantMessage>().size)
+                val users = history.filterIsInstance<StableUserMessage>()
+                val assistants = history.filterIsInstance<StableAssistantMessage>()
+                assertEquals(listOf(userMessage("first"), userMessage("second")), users)
+                assertEquals(2, assistants.size)
+                val replay = users[0].toResponseHistoryItems() + assistants[0].toResponseHistoryItems() +
+                    users[1].toResponseHistoryItems()
+                assertEquals(2, requestInputs.size)
+                assertEquals(replay, requestInputs[1].takeLast(replay.size))
                 assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
             }
         }
@@ -148,7 +154,6 @@ val agentRuntimeRunningTurnTest by testSuite {
                     override fun close() { order += "catalog"; throw catalogFailure }
                 },
                 contextSettings = base.contextSettings,
-                shellSettings = base.shellSettings,
             )
             val failure = assertFailsWith<IllegalStateException> { dependencies.close() }
             assertSame(catalogFailure, failure)
@@ -226,9 +231,7 @@ val agentRuntimeRunningTurnTest by testSuite {
                 val before = storage.append(userMessage())
                 val actual = assertFailsWith<IllegalStateException> { repo.newRuntime(id).manualCompact() }
                 assertTrue(generateSequence<Throwable>(actual) { it.cause }.any { it === failure })
-                val failureGroup = storage.getCommitExact(storage.latestIndex())
-                assertTrue(failureGroup.all { it.commit.commitType == AgentCommitType.Error })
-                assertTrue(failureGroup.isNotEmpty())
+                assertEquals(before, storage.latestIndex())
                 assertEquals(AgentState.UserMessage, storage.projectState())
                 assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
                 assertTrue(repo.newRuntime(id).manualCompact() > before)
@@ -360,7 +363,7 @@ val agentRuntimeRunningTurnTest by testSuite {
                     assertFailsWith<CancellationException> { turn.await() }
                     assertEquals(before, repo.turnStore.listControlsWithVersion(id))
                     assertEquals(listOf(queued), before.commands)
-                    assertEquals(AgentState.UserMessage, storage.projectState())
+                    assertEquals(AgentState.Error, storage.projectState())
                     assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
                 } finally {
                     finishCleanup.complete(Unit)
@@ -432,11 +435,9 @@ val agentRuntimeRunningTurnTest by testSuite {
                 val repo = InMemoryKodexSessionRepository(dependencies)
                 val id = repo.createInitialized()
                 val storage = checkNotNull(repo.storageOrNull(id))
-                val pending = PendingCommandExecution(
+                val pending = PendingSpawnTerminal(
                     callId = "crash-leftover",
-                    action = PendingCommandExecutionAction.ExecCommand(
-                        ExecCommandArguments(command = "unused fixture command", name = "Previous tool", yieldTimeMillis = 1_000),
-                    ),
+                    arguments = SpawnTerminalArguments(cmd = "unused fixture command", name = "Previous tool", timeout = 1L),
                 )
                 storage.append(userMessage("before-crash"), UnstableSnapshot(listOf(pending)))
                 val steer = steer("after-crash")
@@ -448,8 +449,8 @@ val agentRuntimeRunningTurnTest by testSuite {
                 assertTrue(repo.turnStore.listControlsWithVersion(id).commands.isEmpty())
                 assertEquals(AgentState.AssistantFinal, storage.projectState())
                 val history = storage.getCommitsIn(0..storage.latestIndex()).map { it.commit }
-                val recovered = history.filterIsInstance<StableCommandExecution>().single { it.callId == pending.callId }
-                assertIs<StableCommandExecutionResult.Failure>(recovered.result)
+                val recovered = history.filterIsInstance<StableSpawnTerminal>().single { it.callId == pending.callId }
+                assertIs<StableSpawnTerminalResult.Failure>(recovered.result)
                 assertTrue(userMessage("after-crash") in history)
                 assertEquals(TurnState.NotActive, repo.turnStore.getTurnState(id))
             }

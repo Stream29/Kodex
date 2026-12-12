@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.Composable
+import io.github.stream29.kodex.app.environmentsettings.EnvironmentShellDraft
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialog
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
 import io.github.stream29.kodex.app.ui.SettingsRenderer
@@ -9,14 +10,27 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 public typealias EnvironmentDialogFrameSlot =
     @Composable (title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) -> Unit
 
+/** Choice field keys scoped to the shell editor dialog. */
+public enum class EnvironmentShellChoiceField {
+    Mode,
+    Kind,
+    Base,
+    Login,
+}
+
 /** Mounts shared environment forms only; modal geometry and scrolling stay in the renderer. */
 public interface EnvironmentDialogRenderer {
     @Composable
     public fun Details(
-        environment: EnvironmentDescriptor,
+        details: EnvironmentSettingsDialog.Details,
         onDismiss: () -> Unit,
         onEdit: () -> Unit,
         onDelete: () -> Unit,
+        onRefreshShells: () -> Unit,
+        onSetDefaultShell: (String?) -> Unit,
+        onAddShell: () -> Unit,
+        onEditShell: (String) -> Unit,
+        onDeleteShell: (String) -> Unit,
     ): Unit
 
     @Composable
@@ -46,9 +60,18 @@ public interface EnvironmentDialogRenderer {
     ): Unit
 
     @Composable
-    public fun CopyableText(
-        value: String,
-        copyLabel: String,
+    public fun ShellEditor(
+        editor: EnvironmentSettingsDialog.EditingShell,
+        onDraftChange: ((EnvironmentShellDraft) -> EnvironmentShellDraft) -> Unit,
+        onDismiss: () -> Unit,
+        onSave: () -> Unit,
+    ): Unit
+
+    @Composable
+    public fun DeletingShell(
+        deleting: EnvironmentSettingsDialog.DeletingShell,
+        onDismiss: () -> Unit,
+        onConfirm: () -> Unit,
     ): Unit
 }
 
@@ -74,10 +97,16 @@ public expect fun EnvironmentSettingsContent(
 
 @Composable
 public expect fun EnvironmentDetailsContent(
-    environment: EnvironmentDescriptor,
+    details: EnvironmentSettingsDialog.Details,
+    renderer: SettingsRenderer,
     onDismiss: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    onRefreshShells: () -> Unit,
+    onSetDefaultShell: (String?) -> Unit,
+    onAddShell: () -> Unit,
+    onEditShell: (String) -> Unit,
+    onDeleteShell: (String) -> Unit,
     frame: EnvironmentDialogFrameSlot,
 ): Unit
 
@@ -110,5 +139,23 @@ public expect fun EnvironmentConnectContent(
     onForegroundChange: (Boolean) -> Unit,
     onDismiss: () -> Unit,
     onGenerate: () -> Unit,
+    frame: EnvironmentDialogFrameSlot,
+): Unit
+
+@Composable
+public expect fun EnvironmentShellEditorContent(
+    editor: EnvironmentSettingsDialog.EditingShell,
+    renderer: SettingsRenderer,
+    onDraftChange: ((EnvironmentShellDraft) -> EnvironmentShellDraft) -> Unit,
+    onDismiss: () -> Unit,
+    onSave: () -> Unit,
+    frame: EnvironmentDialogFrameSlot,
+): Unit
+
+@Composable
+public expect fun EnvironmentShellDeleteContent(
+    deleting: EnvironmentSettingsDialog.DeletingShell,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
     frame: EnvironmentDialogFrameSlot,
 ): Unit

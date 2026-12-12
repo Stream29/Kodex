@@ -9,10 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
-import com.jakewharton.mosaic.layout.background
-import com.jakewharton.mosaic.layout.fillMaxSize
-import com.jakewharton.mosaic.layout.fillMaxWidth
-import com.jakewharton.mosaic.layout.padding
+import com.jakewharton.mosaic.layout.*
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.Column
@@ -21,49 +18,50 @@ import com.jakewharton.mosaic.ui.Spacer
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.schedules.ScheduleItem
-import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
-import io.github.stream29.kodex.app.schedules.SchedulesCatalogState
-import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
-import io.github.stream29.kodex.app.schedules.scheduleTriggerTimeLabel
+import io.github.stream29.kodex.app.schedules.*
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogActions
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
-import io.github.stream29.kodex.cli.components.EllipsizedText
-import io.github.stream29.kodex.cli.components.LazyColumn
-import io.github.stream29.kodex.cli.components.TuiButton
-import io.github.stream29.kodex.cli.components.TuiCheckbox
-import io.github.stream29.kodex.cli.components.TuiContextMenu
-import io.github.stream29.kodex.cli.components.TuiPopupAnchor
-import io.github.stream29.kodex.cli.components.TuiPopupMenuItem
-import io.github.stream29.kodex.cli.components.TuiPressable
-import io.github.stream29.kodex.cli.components.TuiTheme
-import io.github.stream29.kodex.cli.components.ellipsizeToTerminalWidth
-import io.github.stream29.kodex.cli.components.rememberLazyListState
-import io.github.stream29.kodex.cli.components.rememberRunningIndicatorFrame
-import io.github.stream29.kodex.cli.components.rememberTuiPopupAnchor
-import io.github.stream29.kodex.cli.components.runningIndicatorLabel
-import io.github.stream29.kodex.cli.components.terminalDiagnosticText
-import io.github.stream29.kodex.cli.components.tuiPopupAnchor
-import io.github.stream29.kodex.cli.components.tuiInteractionTextStyle
-import io.github.stream29.kodex.cli.components.wrapToTerminalWidth
+import io.github.stream29.kodex.app.ui.UiTextInput
+import io.github.stream29.kodex.cli.components.*
+import io.github.stream29.kodex.cli.history.WrappedHistoryText
 import io.github.stream29.kodex.cli.sessioncatalog.HostOverlaySlot
 import io.github.stream29.kodex.cli.sessioncatalog.MosaicCatalogOrigin
 import io.github.stream29.kodex.cli.sessioncatalog.visiblePathText
+import io.github.stream29.kodex.cli.settings.*
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
+import kotlinx.coroutines.Deferred
 
 @Composable
 public actual fun BoxScope.rememberMosaicSchedulesCatalog(
     viewModel: SchedulesCatalogViewModel,
     onFailure: (Throwable) -> Unit,
+): MosaicSchedulesCatalogRenderer = rememberMosaicSchedulesSidebar(viewModel, emptyList(), null, onFailure)
+
+/** Mount [MosaicSchedulesCatalogRenderer.Overlays] at the root popup host. */
+@Composable
+@Suppress("PublicApiOutsideSpec") // Host wiring for this slice; the spec file is outside its write scope.
+public fun BoxScope.rememberMosaicSchedulesSidebar(
+    viewModel: SchedulesCatalogViewModel,
+    environments: List<EnvironmentDescriptor>,
+    onCollapse: (() -> Unit)?,
+    onFailure: (Throwable) -> Unit,
 ): MosaicSchedulesCatalogRenderer {
     val report = rememberUpdatedState(onFailure)
-    return remember(this, viewModel) { SchedulesRenderer(this, viewModel) { report.value(it) } }
+    val collapse = rememberUpdatedState(onCollapse)
+    val labels = remember(environments) {
+        environments.associate { it.environmentId.value to it.displayName.ifBlank { it.hostname } }
+    }
+    val names = rememberUpdatedState(labels)
+    return remember(this, viewModel) { SchedulesRenderer(this, viewModel, names, collapse) { report.value(it) } }
 }
 
 private class SchedulesRenderer(
     private val host: BoxScope,
     private val model: SchedulesCatalogViewModel,
+    private val environmentLabels: androidx.compose.runtime.State<Map<String, String>>,
+    private val collapse: androidx.compose.runtime.State<(() -> Unit)?>,
     private val onFailure: (Throwable) -> Unit,
 ) : MosaicSchedulesCatalogRenderer {
     private val overlays = HostOverlaySlot()
@@ -75,6 +73,7 @@ private class SchedulesRenderer(
         if (columns <= 0) return
         SchedulesCatalogContent(model, onFailure) { state, actions ->
             val list = rememberLazyListState()
+            val options = rememberTuiDropdownState()
             val collapsedEnvironments = remember { mutableStateMapOf<String, Unit>() }
             val collapsedDirectories = remember { mutableStateMapOf<SessionGroupKey, Unit>() }
             fun openMenu(target: ScheduleRowTarget, anchor: TuiPopupAnchor, click: IntOffset?) {
@@ -85,18 +84,22 @@ private class SchedulesRenderer(
             }
             val colors = TuiTheme.colorScheme
             Column(Modifier.fillMaxSize().background(colors.surfaceContainer)) {
-                EllipsizedText("Schedules", Modifier.fillMaxWidth().background(colors.surfaceContainerHigh),
-                    textStyle = TuiTheme.typography.headline)
-                TuiCheckbox("Show archived".ellipsizeToTerminalWidth((columns - 4).coerceAtLeast(0)),
-                    state.showArchived, actions::showArchived)
+                Row(Modifier.fillMaxWidth().background(colors.surfaceContainerHigh)) {
+                    EllipsizedText("Schedules", Modifier.weight(1f), textStyle = TuiTheme.typography.headline)
+                    TuiDropdownTrigger(options, "…")
+                    collapse.value?.let { onCollapse -> TuiButton("‹", onClick = onCollapse) }
+                }
                 if (state.loadError != null) {
                     TuiButton("Retry", onClick = actions::refresh)
                 }
                 LazyColumn(Modifier.fillMaxWidth().weight(1f), state = list) {
-                    listOfNotNull(state.loadError, state.actionError).forEach { diagnostic ->
+                    listOfNotNull(state.loadError, state.actionError?.takeIf { dialog == null }).forEach { diagnostic ->
                         for (line in diagnostic.terminalDiagnosticText().wrapToTerminalWidth(columns)) {
                             item { Text(line.ifEmpty { " " }, color = colors.error) }
                         }
+                    }
+                    if (state.actionError != null && dialog == null) item {
+                        TuiButton("Dismiss error", onClick = model::clearActionError)
                     }
                     if (state.loading) item { EllipsizedText("Loading schedules…") }
                     if (!state.loading && state.groups.isEmpty() && state.loadError == null) item { Text("No schedules") }
@@ -105,7 +108,8 @@ private class SchedulesRenderer(
                         val environmentExpanded = environmentId !in collapsedEnvironments
                         item(key = EnvironmentRowKey(environmentId)) {
                             ScheduleGroupHeading(
-                                environmentId.ifBlank { "Unbound environment" }, environmentExpanded,
+                                environmentLabels.value[environmentId]?.takeIf(String::isNotBlank)
+                                    ?: environmentId.ifBlank { "Unbound environment" }, environmentExpanded,
                                 Modifier.background(colors.surfaceContainerHigh),
                             ) {
                                 if (environmentExpanded) collapsedEnvironments[environmentId] = Unit
@@ -138,6 +142,9 @@ private class SchedulesRenderer(
                                     ) {
                                         if (session.hasPendingAsk) ScheduleMetadata("Awaiting reply")
                                         if (session.archived) ScheduleMetadata("Archived")
+                                        if (!session.environmentOnline) {
+                                            EllipsizedText("Offline", color = colors.error, textStyle = TuiTheme.typography.supporting)
+                                        }
                                     }
                                 }
                                 if (session.expanded) for (item in session.items) {
@@ -155,7 +162,16 @@ private class SchedulesRenderer(
                     }
                 }
             }
-            overlays.Publish { with(host) { MenusAndDialogs(state, actions) } }
+            overlays.Publish {
+                with(host) {
+                    TuiDropdownMenu(options) {
+                        TuiPopupMenuItem(key = "archived", selected = state.showArchived, onClick = {
+                            actions.showArchived(!model.state.value.showArchived)
+                        }) { Text("Show archived") }
+                    }
+                    MenusAndDialogs(state, actions)
+                }
+            }
         }
     }
 
@@ -189,6 +205,9 @@ private class SchedulesRenderer(
                     }
                     when (target) {
                         is ScheduleRowTarget.Session -> {
+                            action(if (session.expanded) "Collapse schedules" else "Expand schedules") {
+                                actions.toggleSession(it.rootAgentId)
+                            }
                             action("Rename") { actions.renameSession(it.rootAgentId) }
                             action(if (session.archived) "Unarchive" else "Archive") {
                                 actions.archiveSession(it.rootAgentId, !it.archived)
@@ -196,31 +215,36 @@ private class SchedulesRenderer(
                             if (!session.running) action("Delete") { if (!it.running) actions.deleteSession(it.rootAgentId) }
                         }
                         is ScheduleRowTarget.Item -> {
-                            action("Edit…") { dialog = ScheduleDialog(target, checkNotNull(it.visibleItem(target.id)), false) }
-                            action("Delete…") { dialog = ScheduleDialog(target, checkNotNull(it.visibleItem(target.id)), true) }
+                            action("Edit…") { dialog = ScheduleDialog(target, it.title, checkNotNull(it.visibleItem(target.id)), false) }
+                            action("Delete…") { dialog = ScheduleDialog(target, it.title, checkNotNull(it.visibleItem(target.id)), true) }
                         }
                     }
                 }
             }
         }
-        dialog?.let { opening ->
+        dialog?.let { opening -> key(opening) {
             val session = state.session(opening.target.rootAgentId)
             val live = session?.items?.any { it.scheduleId == opening.target.id } == true
-            fun dismiss() { if (dialog === opening) dialog = null }
-            fun consume(command: (Long) -> Unit) {
-                if (dialog !== opening) return
-                val current = model.state.value.session(opening.target.rootAgentId)
-                if (current?.items?.any { it.scheduleId == opening.target.id } == true) command(opening.target.id)
-                dismiss()
+            var receipt by remember { mutableStateOf<Deferred<String?>?>(null) }
+            var error by remember { mutableStateOf<String?>(null) }
+            fun dismiss() { if (dialog === opening && receipt == null) dialog = null }
+            LaunchedEffect(live, receipt, error) {
+                if (!live && receipt == null && error == null) dismiss()
             }
-            LaunchedEffect(opening, live) { if (!live) dismiss() }
-            if (live) key(opening) {
-                if (opening.deleting) DeleteScheduleDialog(session, opening.item, ::dismiss) { consume(actions::deleteSchedule) }
-                else EditScheduleDialog(opening.item, ::dismiss) { trigger, description ->
-                    consume { actions.updateSchedule(it, trigger, description) }
+            receipt?.let { request -> LaunchedEffect(request) {
+                error = request.await()
+                receipt = null
+                if (error == null) dismiss()
+            } }
+            if (live || receipt != null || error != null) {
+                ScheduleMutationDialog(opening, receipt != null, error, live, ::dismiss) { mutation ->
+                    if (dialog === opening && receipt == null) {
+                        error = null
+                        receipt = model.submitScheduleMutation(opening.target.rootAgentId, opening.target.id, mutation)
+                    }
                 }
             }
-        }
+        } }
     }
 }
 
@@ -249,18 +273,16 @@ private fun ScheduleSidebarRow(
     val arrow = disclosure?.takeIf { width >= it.terminalCellWidth() + 5 }
         ?: disclosure?.take(1)?.takeIf { width >= 3 }
     val titleBudget = width - (arrow?.terminalCellWidth()?.plus(2) ?: 0)
-    val menuFits = titleBudget >= 8
     val anchor = rememberTuiPopupAnchor()
     Column(Modifier.fillMaxWidth().padding(left = depth)) {
         Row(Modifier.fillMaxWidth()) {
             if (arrow != null) TuiButton(arrow, onClick = onToggle)
             if (titleBudget >= 3) {
                 TuiButton(
-                    title.ellipsizeToTerminalWidth(titleBudget - if (menuFits) 5 else 2),
+                    title.ellipsizeToTerminalWidth(titleBudget - 2),
                     modifier = Modifier.weight(1f).tuiPopupAnchor(anchor),
                     onClick = onOpen, onSecondaryClick = { onMenu(anchor, it) },
                 )
-                if (menuFits) TuiButton("…", onClick = { onMenu(anchor, null) })
             }
         }
         metadata()
@@ -276,7 +298,7 @@ private fun ScheduleMetadata(value: String) {
 private fun ScheduleItemMetadata(item: ScheduleItem, width: Int) {
     if (width <= 0) return
     val period = item.periodLabel.visiblePathText()
-    val next = "Next ${scheduleTriggerTimeLabel(item.nextTriggerAt)}"
+    val next = scheduleTriggerTimeLabel(item.nextTriggerAt)
     if (period.terminalCellWidth() + next.terminalCellWidth() + 1 <= width) {
         Row(Modifier.fillMaxWidth()) {
             ScheduleMetadata(period)
@@ -302,7 +324,69 @@ private sealed interface ScheduleRowTarget {
 }
 
 private class ScheduleMenu(val target: ScheduleRowTarget, val origin: MosaicCatalogOrigin)
-private class ScheduleDialog(val target: ScheduleRowTarget.Item, val item: ScheduleItem, val deleting: Boolean)
+private class ScheduleDialog(val target: ScheduleRowTarget.Item, val sessionTitle: String, val item: ScheduleItem, val deleting: Boolean)
+
+@Composable
+private fun BoxScope.ScheduleMutationDialog(
+    opening: ScheduleDialog, pending: Boolean, actionError: String?, live: Boolean,
+    onDismiss: () -> Unit, onSubmit: (ScheduleMutation) -> Unit,
+) {
+    var draft by remember { mutableStateOf(ScheduleEditDraft.from(opening.item)) }
+    val modes = rememberTuiDropdownState()
+    val result = remember(draft) { if (opening.deleting) null else runCatching { draft.changesFrom(opening.item) } }
+    val changes = result?.getOrNull()
+    val canSubmit = live && !pending && (opening.deleting || changes?.changed == true)
+    SettingsModalDialogFrame(
+        if (opening.deleting) "Delete schedule" else "Edit schedule", if (opening.deleting) 56 else 60,
+        onDismiss, scrollContent = true, content = {
+            if (opening.deleting) {
+                WrappedHistoryText("Delete “${opening.item.title().visiblePathText()}” from ${opening.sessionTitle.visiblePathText()}?")
+            } else {
+                UiTextInput(draft.description, { draft = draft.copy(description = it) }, "Description", autoFocus = true, enabled = !pending)
+                SettingsDropdownField("Trigger type", draft.mode.scheduleLabel(), modes, enabled = !pending)
+                key(draft.mode) {
+                    when (draft.mode) {
+                        ScheduleEditMode.At -> UiTextInput(draft.at, { draft = draft.copy(at = it) }, "ISO-8601 instant", enabled = !pending)
+                        ScheduleEditMode.DelaySeconds -> UiTextInput(
+                            draft.delaySeconds, { draft = draft.copy(delaySeconds = it) }, "Seconds from save", enabled = !pending,
+                        )
+                        ScheduleEditMode.Cron -> {
+                            UiTextInput(draft.cron, { draft = draft.copy(cron = it) }, "Cron expression", enabled = !pending)
+                            WrappedHistoryText("5 fields, evaluated in the backend time zone.")
+                        }
+                    }
+                }
+                result?.exceptionOrNull()?.let {
+                    WrappedHistoryText(it.message ?: it.toString(), color = TuiTheme.colorScheme.error)
+                }
+            }
+            actionError?.let { WrappedHistoryText(it.terminalDiagnosticText(), color = TuiTheme.colorScheme.error) }
+            TuiDialogActionRow(Modifier.fillMaxWidth()) {
+                SettingsActionButton("Cancel", enabled = !pending, autoFocus = opening.deleting, onClick = onDismiss)
+                if (opening.deleting) {
+                    SettingsDangerButton(if (pending) "Deleting…" else "Delete", enabled = canSubmit) {
+                        onSubmit(ScheduleMutation.Delete)
+                    }
+                } else {
+                    SettingsPrimaryButton(if (pending) "Saving…" else "Save", enabled = canSubmit) {
+                        changes?.takeIf { it.changed }?.let { onSubmit(ScheduleMutation.Edit(it.trigger, it.description)) }
+                    }
+                }
+            }
+        },
+    )
+    if (!opening.deleting && !pending) TuiDropdownMenu(
+        dropdownState = modes, options = ScheduleEditMode.entries, selected = draft.mode,
+        optionLabel = { it.scheduleLabel() }, onSelect = { draft = draft.copy(mode = it) },
+        backgroundColor = TuiTheme.colorScheme.surfaceContainer,
+    )
+}
+
+private fun ScheduleEditMode.scheduleLabel() = when (this) {
+    ScheduleEditMode.At -> "One-shot at"
+    ScheduleEditMode.DelaySeconds -> "Delay seconds"
+    ScheduleEditMode.Cron -> "Cron"
+}
 
 private fun SchedulesCatalogState.session(rootAgentId: AgentId) = groups.asSequence()
     .flatMap { it.directories.asSequence() }.flatMap { it.sessions.asSequence() }.find { it.rootAgentId == rootAgentId }

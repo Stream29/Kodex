@@ -142,7 +142,7 @@ private val EmptyByteArray: ByteArray = ByteArray(0)
  * Non-destructive bounded stream retaining leading `head` (`headTailRetentionPercent` of [quotaByteCount])
  * and trailing `tail` (`headTailRetentionPercent` of [quotaByteCount]).
  */
-private class RetainedStdoutBytes(
+internal class RetainedStdoutBytes(
     quotaByteCount: Int,
     headTailRetentionPercent: Int,
 ) {

@@ -13,8 +13,11 @@ import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemStat
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
+import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.app.agent.contract.editableHistoryText
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.app.sessioncatalog.contract.canDeleteSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.datetime.TimeZone
@@ -24,16 +27,18 @@ import kotlin.time.Instant
 public actual fun applicationTabMenuEntries(
     rootAgentId: AgentId, createdAt: String?, updatedAt: String?,
     onRename: () -> Unit, onClose: () -> Unit, onCloseAndArchive: () -> Unit, onDelete: () -> Unit,
+    sessionName: String?, canDelete: Boolean,
 ): List<ApplicationMenuEntry> = listOf(
     ApplicationMenuEntry.Information("session-index-information", buildList {
+        sessionName?.let(::add)
         add("Session #$rootAgentId")
         createdAt?.let { add("Created at: $it") }
         updatedAt?.let { add("Updated at: $it") }
     }),
-    ApplicationMenuEntry.Action("rename", "Rename Session", onClick = onRename),
-    ApplicationMenuEntry.Action("close", "Close Agent tab", onClick = onClose),
-    ApplicationMenuEntry.Action("close-and-archive", "Archive Session and close tab", onClick = onCloseAndArchive),
-    ApplicationMenuEntry.Action("delete", "Delete Session", onClick = onDelete),
+    ApplicationMenuEntry.Action("rename", "Rename", onClick = onRename),
+    ApplicationMenuEntry.Action("close", "Close tab", onClick = onClose),
+    ApplicationMenuEntry.Action("close-and-archive", "Archive", onClick = onCloseAndArchive),
+    ApplicationMenuEntry.Action("delete", "Delete", enabled = canDelete, destructive = true, onClick = onDelete),
 )
 
 public actual fun applicationHistoryMenuEntries(
@@ -74,20 +79,45 @@ public actual fun ApplicationTabMenuContent(
     onDelete: (ApplicationTabMenuTarget) -> Unit,
 ) {
     val current = opening ?: return
-    val valid = targetIsOpen && renderer.isTabPlaced(current.placement)
+    val lifecycle = current.target.lifecycle.collectAsState().value
+    val binding = current.target.agent.collectAsState().value
+    // Bind a popup to its original Agent generation; failed/loading tabs expose only Close tab, never stale Agent actions.
+    val openedOn = remember(current) { binding }
+    val openedLifecycle = remember(current) { lifecycle }
+    val openReady = lifecycle == PersistedSessionLifecycleState.Open && binding != null
+    val valid = targetIsOpen && renderer.isTabPlaced(current.placement) &&
+        if (openedOn != null) openReady && binding === openedOn else lifecycle == openedLifecycle && binding == null
     LaunchedEffect(current, valid) { if (!valid) onDismiss(current) }
     if (!valid) return
+    fun isCurrent() = renderer.isTabPlaced(current.placement) &&
+        if (openedOn != null) {
+            current.target.lifecycle.value == PersistedSessionLifecycleState.Open && current.target.agent.value === openedOn
+        } else {
+            current.target.lifecycle.value == openedLifecycle && current.target.agent.value == null
+        }
     val name = current.target.name.collectAsState().value
     val root = current.target as? PersistedSessionViewModel
-    val entries = listOf(ApplicationMenuEntry.Information("agent-name-information", listOf(name, "Agent #${current.target.agentId}"))) +
-        if (root == null) listOf(ApplicationMenuEntry.Action("close", "Close Agent tab") { onClose(current) })
+    val entries = if (root == null || !openReady) listOf(
+        ApplicationMenuEntry.Information(
+            "agent-name-information",
+            listOf(name, if (root != null) "Session #${root.rootAgentId}" else "Agent #${current.target.agentId}"),
+        ),
+        ApplicationMenuEntry.Action("close", "Close tab") { if (isCurrent()) onClose(current) },
+    )
         else {
+            val turn = key(ApplicationChildKey(binding)) { binding.turnState.collectAsState().value }
             val created = rememberApplicationMenuTimestamp(current) { root.readCreatedAt() }
             val updated = rememberApplicationMenuTimestamp(current) { root.readUpdatedAt() }
             applicationTabMenuEntries(
                 root.rootAgentId, created, updated,
-                onRename = { onRename(current) }, onClose = { onClose(current) },
-                onCloseAndArchive = { onCloseAndArchive(current) }, onDelete = { onDelete(current) },
+                onRename = { if (isCurrent()) onRename(current) }, onClose = { if (isCurrent()) onClose(current) },
+                onCloseAndArchive = { if (isCurrent()) onCloseAndArchive(current) },
+                onDelete = {
+                    val liveTurn = root.agent.value?.turnState?.value
+                    if (isCurrent() && canDeleteSession(liveTurn != null && liveTurn != TurnState.NotActive)) onDelete(current)
+                },
+                sessionName = name,
+                canDelete = canDeleteSession(turn != TurnState.NotActive),
             )
         }
     key(current) { renderer.Tab(current.placement, entries) { onDismiss(current) } }
@@ -118,14 +148,21 @@ public actual fun ApplicationHistoryMenuContent(
     val placed = renderer.isHistoryPlaced(current.placement)
     LaunchedEffect(current, targetMatches, placed) { if (!targetMatches || !placed) onDismiss(current) }
     if (!targetMatches || !placed) return
-    val text = messageState.revertAndEditText()
+    val text = messageState.revertAndEditText()?.takeIf { current.storageIndex > 0 }
     val timestamp = if (canEdit) rememberApplicationMenuTimestamp(current) { message?.readTimestamp() } else null
     val entries = buildList {
-        if (canEdit) addAll(applicationHistoryMenuEntries(
-            message?.index, timestamp, { onRevert(current) },
-            { onFork(current) },
-            text?.let { value -> { onRevertAndEdit(current, value) } },
-        ))
+        if (canEdit) {
+            addAll(applicationHistoryMenuEntries(
+                message?.index, timestamp, { onRevert(current) },
+                { onFork(current) },
+                text?.let { value -> { onRevertAndEdit(current, value) } },
+            ))
+        } else if (message != null) {
+            add(ApplicationMenuEntry.Information("history-index-information", buildList {
+                add("Index: ${message.index}")
+                timestamp?.let { add("Timestamp: $it") }
+            }))
+        }
         display?.let { add(ApplicationMenuEntry.Action("history-display-mode", it.label, onClick = it.onToggle)) }
     }
     key(current) { renderer.History(current.placement, entries) { onDismiss(current) } }

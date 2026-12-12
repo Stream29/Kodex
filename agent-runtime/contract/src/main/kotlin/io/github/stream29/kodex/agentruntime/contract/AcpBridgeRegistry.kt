@@ -20,12 +20,6 @@ public interface AcpBridgeRegistry {
     /** Observe the last known options, then live updates, without requiring an active Turn. */
     public fun observeConfigOptions(key: AcpBridgeKey): Flow<List<AcpConfigOption>>
 
-    /**
-     * Serializes option updates for this binding. May attach on demand and must report an offline
-     * device instead of accepting an unconfirmed value.
-     */
-    public suspend fun setConfigOption(key: AcpBridgeKey, configId: String, value: String): List<AcpConfigOption>
-
     /** Retires only the disconnected generation; a replacement connection stays live. */
     public suspend fun onEnvironmentDisconnected(envId: String, generation: Long)
 

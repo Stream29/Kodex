@@ -20,6 +20,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -82,10 +83,11 @@ public actual class TerminalOutputReader public actual constructor(
         try {
             while (registered()) {
                 val exitBeforeRead = session.exitCode.value
+                val completedBeforeRead = exitBeforeRead != null || session.completed.value
                 val slice = session.readOutput(offset, ReadLimit)
                 currentCoroutineContext().ensureActive()
                 if (!registered()) break
-                slice.checkCursor(offset, total, exited = exitBeforeRead != null)
+                slice.checkCursor(offset, total, exited = completedBeforeRead)
 
                 // G66 can round the start forward independently of the gap between head and tail.
                 val leadingOmission = slice.offset - offset
@@ -100,20 +102,27 @@ public actual class TerminalOutputReader public actual constructor(
                 val advanced = slice.nextOffset > offset
                 offset = slice.nextOffset
                 total = slice.totalByteCount
-                val drained = exitBeforeRead != null && offset == total
+                val drained = completedBeforeRead && offset == total
                 if (drained) decoder.finish()
                 val items = window.takeSnapshot()
                 if (items != null || drained) {
+                    val finalPhase = if (exitBeforeRead != null) {
+                        TerminalOutputPhase.Complete(exitBeforeRead)
+                    } else {
+                        TerminalOutputPhase.Killed
+                    }
                     mutableState.update { old ->
                         if (old.phase != TerminalOutputPhase.Reading) old else TerminalOutputState(
                             items ?: old.items,
-                            if (drained) TerminalOutputPhase.Complete(checkNotNull(exitBeforeRead)) else old.phase,
+                            if (drained) finalPhase else old.phase,
                         )
                     }
                 }
                 if (drained) return
                 if (advanced && offset != total) yield()
-                else withTimeoutOrNull(IdleMillis) { session.exitCode.first { it != null } }
+                else withTimeoutOrNull(IdleMillis) {
+                    combine(session.exitCode, session.completed) { exit, done -> exit != null || done }.first { it }
+                }
             }
             finish(TerminalOutputPhase.Removed)
         } catch (cancelled: CancellationException) {

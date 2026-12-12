@@ -5,7 +5,7 @@ import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExpandableToolCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
@@ -83,16 +83,15 @@ public sealed interface ToolHistoryItemHeader {
     }
 
     /**
-     * A recorded command interaction whose title and color are independent of live processes.
+     * A recorded command execution whose title and color are independent of live processes.
      *
-     * Only the command/session identity and small outcome discriminators are retained. Process
-     * output remains exclusive to [ToolHistoryItemState.Expanded]. Session ids are retained
-     * as recorded identity only, not shown or used to supplement the completed row.
+     * Only the recorded intent name and small outcome discriminators are retained. Process
+     * output remains exclusive to [ToolHistoryItemState.Expanded].
      * @throws IllegalArgumentException if [elapsed] is negative or infinite.
      */
-    public data class CommandExecution(
-        public val action: CommandExecutionHistoryAction,
-        public val result: CommandExecutionHistoryResult,
+    public data class SpawnTerminal(
+        public val intentName: String,
+        public val result: SpawnTerminalHistoryResult,
         override val elapsed: Duration,
     ) : ToolHistoryItemHeader {
         init {
@@ -101,45 +100,12 @@ public sealed interface ToolHistoryItemHeader {
     }
 }
 
-public sealed interface CommandExecutionHistoryAction {
-    /** Single-line intent name recorded by this call. */
-    public data class Run(
-        public val intentName: String,
-    ) : CommandExecutionHistoryAction
-
-    /** @throws IllegalArgumentException if [sessionId] is negative. */
-    public data class Interact(
-        public val sessionId: Int,
-    ) : CommandExecutionHistoryAction {
-        init {
-            require(sessionId >= 0) { "A terminal session id must be non-negative." }
-        }
-    }
-
-    /** @throws IllegalArgumentException if [sessionId] is negative. */
-    public data class Wait(
-        public val sessionId: Int,
-    ) : CommandExecutionHistoryAction {
-        init {
-            require(sessionId >= 0) { "A terminal session id must be non-negative." }
-        }
-    }
-}
-
-public sealed interface CommandExecutionHistoryResult {
-    /** @throws IllegalArgumentException if [sessionId] is non-null and negative. */
+public sealed interface SpawnTerminalHistoryResult {
     public data class Output(
         public val exitCode: Int?,
-        public val sessionId: Int?,
-    ) : CommandExecutionHistoryResult {
-        init {
-            require(sessionId == null || sessionId >= 0) {
-                "A terminal session id must be null or non-negative."
-            }
-        }
-    }
+    ) : SpawnTerminalHistoryResult
 
-    public data object Failure : CommandExecutionHistoryResult
+    public data object Failure : SpawnTerminalHistoryResult
 }
 
 /** Exhaustive classification shared by the loader and its expanded-state invariant. */
@@ -149,7 +115,7 @@ public val ExpandableToolCommit.isOrdinaryHistoryToolEvent: Boolean
 
         is StableAcpToolCall,
         is StableAwait,
-        is StableCommandExecution,
+        is StableSpawnTerminal,
         is StableFallbackJsonTool,
         is StableImageGenerationCall,
         is StableInvalidToolCall,

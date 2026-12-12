@@ -4,14 +4,11 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.agent.contract.ComposerFailure
-import io.github.stream29.kodex.app.agent.contract.ComposerOperation
 import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
-import io.github.stream29.kodex.app.agent.contract.ComposerQueueStatus
-import io.github.stream29.kodex.app.agent.contract.ComposerRequestInputPresentation
 import io.github.stream29.kodex.app.agent.contract.ComposerState
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
@@ -71,32 +68,15 @@ val composerPresentationTest by testSuite {
         )
         assertEquals(listOf("Pending steer (5)", "  ↳ message 0"), pendingSteerPreviewContent(pending, 2))
     }
-    test("status never manufactures a hint for a blank or idle draft") {
-        val state = ComposerState(ComposerOwnerId("fixture"), running = true)
-        assertNull(composerStatusLine(state))
-        assertEquals("Submit to steer", composerStatusLine(state.copy(text = "继续", cursorOffset = 2)))
-        assertNull(composerStatusLine(state.copy(running = false)))
-    }
-    test("admission, queue evidence and rejection are distinct even while submission is disabled") {
+    test("status only presents real admission failure with raw text") {
         val state = ComposerState(ComposerOwnerId("fixture"), submitEnabled = false)
-        fun status(queue: ComposerQueueStatus) =
-            composerStatusLine(state.copy(submission = ComposerSubmissionState.Accepted("command", queue)))
-
-        assertEquals("Input accepted for processing", status(ComposerQueueStatus.Unobserved))
-        assertEquals("Input queued", status(ComposerQueueStatus.Queued))
-        assertEquals("Input no longer queued; result unknown", status(ComposerQueueStatus.OutcomeUnknown))
+        assertNull(composerStatusLine(state))
+        assertNull(composerStatusLine(state.copy(submission = ComposerSubmissionState.Submitting("command"))))
         assertEquals(
-            "Input rejected",
+            "Input\nrejected",
             composerStatusLine(state.copy(submission = ComposerSubmissionState.Failed(
-                ComposerFailure(ComposerOperation.Steer, "Input\nrejected"),
+                ComposerFailure("Input\nrejected"),
             ))),
-        )
-        assertEquals(
-            "Input requested: Pick one (1)",
-            composerStatusLine(state.copy(
-                requestInput = ComposerRequestInputPresentation.Pending("Pick one", 1),
-                submission = ComposerSubmissionState.Accepted("command", ComposerQueueStatus.OutcomeUnknown),
-            )),
         )
     }
 }

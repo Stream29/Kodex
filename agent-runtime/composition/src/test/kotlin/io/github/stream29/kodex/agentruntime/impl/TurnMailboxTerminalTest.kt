@@ -12,12 +12,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
@@ -25,13 +24,13 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.tool.plan.updatePlanTool
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalStart
-import io.github.stream29.kodex.tool.unifiedexec.TerminalExecutionStatus
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecToolException
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalStart
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalToolException
+import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -50,7 +49,7 @@ val turnMailboxTerminalTest by testSuite {
             val terminal = TerminalFixture()
             val call = spawnCall(if (status == TerminalExecutionStatus.Running) 0 else 5)
             terminal.start = {
-                if (status == null) throw UnifiedExecToolException("Cannot start terminal")
+                if (status == null) throw SpawnTerminalToolException("Cannot start terminal")
                 SpawnTerminalStart(terminal.id, terminal.output(status))
             }
             scriptedBatch(listOf(call)) { provider, samples ->
@@ -61,9 +60,9 @@ val turnMailboxTerminalTest by testSuite {
                     assertTrue(terminal.snapshots.isEmpty())
                     val result = f.commandResult()
                     if (status == null) {
-                        assertContains(assertIs<StableCommandExecutionResult.Failure>(result).message, "Cannot start terminal")
+                        assertContains(assertIs<StableSpawnTerminalResult.Failure>(result).message, "Cannot start terminal")
                     } else {
-                        val output = assertIs<StableCommandExecutionResult.Output>(result).value
+                        val output = assertIs<StableSpawnTerminalResult.Output>(result).value
                         assertEquals(status, output.status)
                         assertEquals(terminal.id, output.terminalId)
                     }
@@ -91,7 +90,7 @@ val turnMailboxTerminalTest by testSuite {
                             waiting.events.single(),
                         )
                         assertEquals(1, f.commits(AgentCommitType.PlanUpdate).size)
-                        assertTrue(f.commits(AgentCommitType.ToolCommandExecution).isEmpty())
+                        assertTrue(f.commits(AgentCommitType.ToolSpawnTerminal).isEmpty())
                         assertEquals(1, samples.size)
                         assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
 
@@ -103,7 +102,7 @@ val turnMailboxTerminalTest by testSuite {
                         assertEquals(interrupt.events, samples.last().inputs)
                         val commitType = if (interruptByTerminal) AgentCommitType.EventTerminalExited else AgentCommitType.UserMessage
                         assertEquals(interrupt.events.single(), f.commits(commitType).last())
-                        val result = assertIs<StableCommandExecutionResult.Output>(f.commandResult()).value
+                        val result = assertIs<StableSpawnTerminalResult.Output>(f.commandResult()).value
                         assertEquals(TerminalExecutionStatus.Running, result.status)
                         assertFalse(result.timedOut)
                         assertEquals(1, terminal.starts)
@@ -116,7 +115,7 @@ val turnMailboxTerminalTest by testSuite {
     }
 
     test("a terminal event arriving before lease release is absorbed when it settles its own spawn") {
-        for (status in listOf(TerminalExecutionStatus.Exited, TerminalExecutionStatus.Disconnected)) coroutineScope {
+        for (status in listOf(TerminalExecutionStatus.Exited, TerminalExecutionStatus.Killed, TerminalExecutionStatus.Disconnected)) coroutineScope {
             val terminal = TerminalFixture().apply { snapshotStatus = status }
             val started = CompletableDeferred<Unit>()
             val returned = CompletableDeferred<Unit>()
@@ -131,8 +130,11 @@ val turnMailboxTerminalTest by testSuite {
                     withTimeout(5_000) { started.await() }
                     assertIs<TurnState.Active>(f.store.getTurnState(testAgent))
                     val event = terminalExit(terminal.id).let {
-                        if (status == TerminalExecutionStatus.Exited) it
-                        else it.copy(status = StableTerminalExitedEvent.Status.Disconnected, exitCode = null)
+                        when (status) {
+                            TerminalExecutionStatus.Exited -> it
+                            TerminalExecutionStatus.Killed -> it.copy(status = StableTerminalExitedEvent.Status.Killed, exitCode = null)
+                            else -> it.copy(status = StableTerminalExitedEvent.Status.Disconnected, exitCode = null)
+                        }
                     }
                     val otherInputs = if (status == TerminalExecutionStatus.Disconnected) steer("also queued").events else emptyList()
                     f.store.enqueueControl(testAgent, TurnControl.Steer("self-exit", events = listOf(event) + otherInputs))
@@ -141,11 +143,33 @@ val turnMailboxTerminalTest by testSuite {
                     assertEquals(2, samples.size)
                     assertEquals(otherInputs, samples.last().inputs)
                     assertTrue(f.commits(AgentCommitType.EventTerminalExited).isEmpty())
-                    assertEquals(status, assertIs<StableCommandExecutionResult.Output>(f.commandResult()).value.status)
+                    assertEquals(status, assertIs<StableSpawnTerminalResult.Output>(f.commandResult()).value.status)
                     assertEquals(1, terminal.starts)
                     assertEquals(listOf(false), terminal.snapshots)
                     assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
                 }
+            }
+        }
+    }
+
+    test("timeout with notify_on_exit=false disables future background notifications when still running") {
+        val terminal = TerminalFixture().apply { snapshotStatus = TerminalExecutionStatus.Running }
+        var now = testNow
+        val spawn = PendingSpawnTerminal(
+            "spawn",
+            arguments = SpawnTerminalArguments("sleep 30", "Wait without exit notify", timeout = 5L, notifyOnExit = false, maxOutputTokens = 128),
+        )
+        scriptedBatch(listOf(spawn)) { provider, samples ->
+            fixture(provider, execClient = terminal, clock = testClock { now }) { f ->
+                f.startBatch()
+                now = testNow + 5.seconds
+                f.store.enqueueControl(testAgent, TurnControl.AwaitTimeout("timeout-no-notify", f.storage.currentHead().revertClock, "spawn"))
+                f.runtime.drainControls()
+                assertEquals(listOf(terminal.id), terminal.disabledNotifications)
+                assertEquals(2, samples.size)
+                val out = assertIs<StableSpawnTerminalResult.Output>(f.commandResult()).value
+                assertEquals(TerminalExecutionStatus.Running, out.status)
+                assertTrue(out.timedOut)
             }
         }
     }
@@ -164,7 +188,7 @@ val turnMailboxTerminalTest by testSuite {
                 f.runtime.drainControls()
                 assertEquals(2, samples.size)
                 assertEquals(listOf(true), terminal.snapshots)
-                val result = assertIs<StableCommandExecutionResult.Output>(f.commandResult()).value
+                val result = assertIs<StableSpawnTerminalResult.Output>(f.commandResult()).value
                 assertTrue(result.timedOut)
                 assertEquals(TerminalExecutionStatus.Running, result.status)
                 val outcomes = f.commits(AgentCommitType.ToolAwaitEvent).map { assertIs<StableAwait>(it) }.associate {
@@ -185,7 +209,7 @@ val turnMailboxTerminalTest by testSuite {
                 f.startBatch()
                 f.store.enqueueControl(testAgent, steer("wake"))
                 f.runtime.drainControls()
-                val result = assertIs<StableCommandExecutionResult.Failure>(f.commandResult())
+                val result = assertIs<StableSpawnTerminalResult.Failure>(f.commandResult())
                 assertContains(result.message, "Terminal ${terminal.id.value} is no longer available")
                 assertEquals(1, terminal.starts)
                 assertEquals(2, samples.size)
@@ -224,25 +248,29 @@ private suspend fun RuntimeFixture.startBatch() {
 private suspend fun RuntimeFixture.commits(type: AgentCommitType): List<AgentCommit> =
     storage.getCommitsIn(0..storage.latestIndex(), setOf(type)).map { it.commit }
 
-private suspend fun RuntimeFixture.commandResult(): StableCommandExecutionResult =
-    assertIs<StableCommandExecution>(commits(AgentCommitType.ToolCommandExecution).single()).result
+private suspend fun RuntimeFixture.commandResult(): StableSpawnTerminalResult =
+    assertIs<StableSpawnTerminal>(commits(AgentCommitType.ToolSpawnTerminal).single()).result
 
-private fun spawnCall(timeout: Long = 5) = PendingCommandExecution(
-    "spawn", action = PendingCommandExecutionAction.SpawnTerminal(
-        SpawnTerminalArguments("printf test", "Run test command", timeout, notifyOnExit = timeout > 0, maxOutputTokens = 128),
-    ),
+private fun spawnCall(timeout: Long = 5) = PendingSpawnTerminal(
+    "spawn",
+    arguments = SpawnTerminalArguments("printf test", "Run test command", timeout, notifyOnExit = timeout > 0, maxOutputTokens = 128),
 )
 
 private fun terminalExit(id: EnvironmentTerminalRef) =
     StableTerminalExitedEvent(terminalId = id, name = "Run test command", command = "printf test", exitCode = 0)
 
-private class TerminalFixture : UnifiedExecClient by NoopUnifiedExecClient {
+private class TerminalFixture : SpawnTerminalClient by NoopSpawnTerminalClient {
     val id = EnvironmentTerminalRef.random()
     lateinit var args: SpawnTerminalArguments
     var starts = 0
     val snapshots = mutableListOf<Boolean>()
+    val disabledNotifications = mutableListOf<EnvironmentTerminalRef>()
     var snapshotStatus: TerminalExecutionStatus? = TerminalExecutionStatus.Running
     var start: suspend () -> SpawnTerminalStart = { SpawnTerminalStart(id, null) }
+
+    override suspend fun disableExitNotification(terminalId: EnvironmentTerminalRef) {
+        disabledNotifications += terminalId
+    }
 
     override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart {
         starts++
@@ -252,7 +280,7 @@ private class TerminalFixture : UnifiedExecClient by NoopUnifiedExecClient {
 
     override suspend fun snapshotTerminal(
         terminalId: EnvironmentTerminalRef, maxOutputTokens: Long, startedAt: Instant, timedOut: Boolean,
-    ): UnifiedExecOutput? {
+    ): SpawnTerminalOutput? {
         assertEquals(id, terminalId)
         assertEquals(args.maxOutputTokens, maxOutputTokens)
         assertEquals(testNow, startedAt)
@@ -260,7 +288,7 @@ private class TerminalFixture : UnifiedExecClient by NoopUnifiedExecClient {
         return snapshotStatus?.let { output(it, timedOut) }
     }
 
-    fun output(status: TerminalExecutionStatus, timedOut: Boolean = false) = UnifiedExecOutput(
+    fun output(status: TerminalExecutionStatus, timedOut: Boolean = false) = SpawnTerminalOutput(
         "chunk", 0.0, exitCode = 0.takeIf { status == TerminalExecutionStatus.Exited },
         originalTokenCount = 1, output = "test", terminalId = id, status = status, timedOut = timedOut,
     )

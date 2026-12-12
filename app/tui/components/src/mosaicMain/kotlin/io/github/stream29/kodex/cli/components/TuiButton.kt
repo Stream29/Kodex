@@ -9,6 +9,7 @@ import com.jakewharton.mosaic.text.buildAnnotatedString
 import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
+import com.jakewharton.mosaic.ui.UnderlineStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
 
 @Composable
@@ -37,11 +38,12 @@ public actual fun TuiButton(
         idleTextStyle = idleTextStyle,
         interactionStyle = interactionStyle,
         onClick = onClick,
-    ) { resolvedTextStyle ->
+    ) { resolvedTextStyle, underlineStyle ->
         Text(
             value = "[$label]",
             color = color,
             textStyle = resolvedTextStyle,
+            underlineStyle = underlineStyle,
         )
     }
 }
@@ -77,11 +79,12 @@ public actual fun TuiButton(
         idleTextStyle = idleTextStyle,
         interactionStyle = interactionStyle,
         onClick = onClick,
-    ) { resolvedTextStyle ->
+    ) { resolvedTextStyle, underlineStyle ->
         Text(
             value = bracketedLabel,
             color = color,
             textStyle = resolvedTextStyle,
+            underlineStyle = underlineStyle,
         )
     }
 }
@@ -98,7 +101,7 @@ private fun TuiButtonContent(
     idleTextStyle: TextStyle,
     interactionStyle: TuiInteractionStyle,
     onClick: () -> Unit,
-    content: @Composable (TextStyle) -> Unit,
+    content: @Composable (TextStyle, UnderlineStyle) -> Unit,
 ) {
     TuiPressable(
         onClick = onClick,
@@ -108,7 +111,7 @@ private fun TuiButtonContent(
         onKeyEvent = onKeyEvent,
         autoFocus = autoFocus,
         onSecondaryClick = onSecondaryClick,
-    ) { _, isHovered, isPressed ->
+    ) { isFocused, isHovered, isPressed ->
         val resolvedTextStyle = tuiInteractionTextStyle(
             enabled = enabled,
             hovered = isHovered,
@@ -116,7 +119,13 @@ private fun TuiButtonContent(
             selected = selected,
             idleTextStyle = idleTextStyle,
             interactionStyle = interactionStyle,
+            focused = isFocused,
         )
-        content(resolvedTextStyle)
+        val underlineStyle = if (enabled && isFocused && interactionStyle == TuiInteractionStyle.PreserveColors) {
+            UnderlineStyle.Straight
+        } else {
+            UnderlineStyle.Unspecified
+        }
+        content(resolvedTextStyle, underlineStyle)
     }
 }

@@ -15,7 +15,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.RemoteCallState
@@ -72,7 +71,6 @@ internal class LiveAgentSession(
     @Volatile var disconnect: EnvironmentDisconnect? = null
     val maxConcurrentCalls: Int = capabilities.maxConcurrentCalls
     val pendingCalls: MutableMap<ExecutionCallId, PendingCallHandle> = mutableMapOf()
-    val terminals: MutableMap<Int, RemoteTerminalHandle> = mutableMapOf()
     // Accessed only under the hub state lock.
     val acpBridges: MutableMap<String, EnvironmentAcpTransport> = mutableMapOf()
     var stdioSync: EnvironmentControlFrame.McpStdioConfigSync? = null
@@ -161,6 +159,13 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
                     hostname = hello.hostname,
                     capabilities = capabilities,
                 )
+                if (hello.discoveredShells.isNotEmpty() || hello.hostDefaultShell != null) {
+                    tokenStore.syncAutoDetectedShells(
+                        environmentId = hello.environmentId,
+                        discoveredShells = hello.discoveredShells,
+                        hostDefaultShell = hello.hostDefaultShell,
+                    )
+                }
             }
             val revokedAfterUpsert = withContext(tokenStore.ioDispatcher) {
                 tokenStore.isEnvironmentRevoked(hello.environmentId)
@@ -419,7 +424,6 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
             }
 
             is EnvironmentControlFrame.CallResult -> {
-                var exitedTerminal: Pair<RemoteTerminalHandle, Int>? = null
                 val completion = synchronized(hub.stateLock) {
                     if (receivingSession.closed ||
                         hub.liveSessions[receivingSession.environmentId] !== receivingSession ||
@@ -437,17 +441,6 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
                     receivingSession.pendingCalls.remove(controlFrame.callId)
                     val terminalState = outcomeToRemoteCallState(controlFrame.outcome)
                     hub.recordTerminalCallStateLocked(controlFrame.callId, terminalState)
-
-                    // Update connection-bound terminal state directly on frame receipt BEFORE
-                    // completing the caller Deferred.
-                    val shellOut = (controlFrame.outcome as? EnvironmentCallOutcome.Succeeded)?.result
-                        as? EnvironmentOperationResult.ShellOutput
-                    if (shellOut != null && !shellOut.running && shellOut.exitCode != null && shellOut.sessionId != null) {
-                        val term = receivingSession.terminals[shellOut.sessionId]
-                        if (term != null && (shellOut.registrationNonce == null || term.registrationNonce == shellOut.registrationNonce)) {
-                            exitedTerminal = term to shellOut.exitCode!!
-                        }
-                    }
                     handle to terminalState
                 }
                 if (completion == null) {
@@ -456,96 +449,9 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
                             "generation=${controlFrame.generation} env='${receivingSession.environmentId}'"
                     }
                 } else {
-                    exitedTerminal?.let { (term, code) -> term.onRemoteExited(code) }
                     val (handle, terminalState) = completion
                     handle.deferred.complete(terminalState)
                 }
-            }
-
-            is EnvironmentControlFrame.TerminalOutputPush -> {
-                val valid = synchronized(hub.stateLock) {
-                    !receivingSession.closed &&
-                        hub.liveSessions[receivingSession.environmentId] === receivingSession &&
-                        controlFrame.generation == receivingSession.generation
-                }
-                if (!valid) {
-                    wsSessionLogger.warn {
-                        "Dropping stale TerminalOutputPush from '${receivingSession.environmentId}' " +
-                            "frameGen=${controlFrame.generation} activeGen=${receivingSession.generation}"
-                    }
-                    continue
-                }
-                val bytes = runCatching {
-                    if (controlFrame.dataBase64.isEmpty()) {
-                        byteArrayOf()
-                    } else {
-                        java.util.Base64.getDecoder().decode(controlFrame.dataBase64)
-                    }
-                }.getOrElse { failure ->
-                    wsSessionLogger.warn(failure) {
-                        "Dropping invalid base64 TerminalOutputPush from '${receivingSession.environmentId}' session=${controlFrame.sessionId}"
-                    }
-                    continue
-                }
-                hub.terminalStore?.recordOutputPush(
-                    environmentId = receivingSession.environmentId,
-                    generation = controlFrame.generation,
-                    sessionId = controlFrame.sessionId,
-                    registrationNonce = controlFrame.registrationNonce,
-                    offset = controlFrame.offset,
-                    bytes = bytes,
-                )
-            }
-
-            is EnvironmentControlFrame.TerminalExitedPush -> {
-                val (valid, matchedTerminal, exitedBgTokenId) = synchronized(hub.stateLock) {
-                    if (receivingSession.closed ||
-                        hub.liveSessions[receivingSession.environmentId] !== receivingSession ||
-                        controlFrame.generation != receivingSession.generation
-                    ) {
-                        return@synchronized Triple(false, null, null)
-                    }
-                    val term = receivingSession.terminals[controlFrame.sessionId]
-                        ?.takeIf { it.registrationNonce == controlFrame.registrationNonce }
-                    val bgKey = BackgroundShellKey(
-                        receivingSession.environmentId,
-                        controlFrame.generation,
-                        controlFrame.sessionId,
-                    )
-                    val bgTok = hub.backgroundShellCliTokens.remove(bgKey)
-                    Triple(true, term, bgTok)
-                }
-                if (!valid) {
-                    wsSessionLogger.warn {
-                        "Dropping stale TerminalExitedPush from '${receivingSession.environmentId}' " +
-                            "frameGen=${controlFrame.generation} activeGen=${receivingSession.generation}"
-                    }
-                    continue
-                }
-                // Update connection-bound terminal state directly on frame receipt before emitting event.
-                hub.terminalStore?.markExited(
-                    environmentId = receivingSession.environmentId,
-                    generation = controlFrame.generation,
-                    sessionId = controlFrame.sessionId,
-                    registrationNonce = controlFrame.registrationNonce,
-                    exitCode = controlFrame.exitCode,
-                )
-                matchedTerminal?.onRemoteExited(controlFrame.exitCode)
-                if (exitedBgTokenId != null) {
-                    hub.agentCliRegistry.revokeByCredentialId(exitedBgTokenId)
-                }
-                hub.emitTerminalExited(
-                    EnvironmentTerminalExitedEvent(
-                        environmentId = receivingSession.environmentId,
-                        generation = controlFrame.generation,
-                        agentId = controlFrame.agentId,
-                        sessionId = controlFrame.sessionId,
-                        registrationNonce = controlFrame.registrationNonce,
-                        commandName = controlFrame.commandName,
-                        tailOutput = controlFrame.tailOutput,
-                        exitCode = controlFrame.exitCode,
-                    ),
-                )
             }
 
             is EnvironmentControlFrame.McpStdioStatePush -> hub.stdioMcp.accept(receivingSession, controlFrame)

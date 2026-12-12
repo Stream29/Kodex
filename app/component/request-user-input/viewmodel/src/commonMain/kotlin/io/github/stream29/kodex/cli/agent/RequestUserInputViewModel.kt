@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.agent
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnError
@@ -10,7 +9,6 @@ import io.github.stream29.kodex.app.agent.contract.RequestUserInputDraftAnswer
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputSubmissionState
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputViewModel
-import io.github.stream29.kodex.app.agent.contract.allowsOtherAnswer
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -21,6 +19,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -74,7 +73,7 @@ internal class RequestUserInputViewModelImpl(
             } else {
                 existing.selectedLabels + label
             }
-            if (nextLabels.isEmpty() && !existing.otherSelected) {
+            if (nextLabels.isEmpty() && !existing.otherSelected && existing.otherText.isEmpty()) {
                 current.answers - questionId
             } else {
                 current.answers + (questionId to existing.copy(selectedLabels = nextLabels))
@@ -93,17 +92,24 @@ internal class RequestUserInputViewModelImpl(
         askId: AskId,
         questionId: String,
     ): Boolean = edit(askId, questionId) { current, question ->
-        if (!question.allowsOtherAnswer) return@edit null
-        val updatedAnswers = if (question.isMultiSelect && question.options.orEmpty().isNotEmpty()) {
-            val existing = current.answers[questionId] as? RequestUserInputDraftAnswer.MultiSelect
+        if (question.options.isNullOrEmpty()) return@edit null
+        val answer = current.answers[questionId]
+        val updatedAnswers = if (question.isMultiSelect) {
+            val existing = answer as? RequestUserInputDraftAnswer.MultiSelect
                 ?: RequestUserInputDraftAnswer.MultiSelect()
             val nextOther = !existing.otherSelected
-            if (!nextOther && existing.selectedLabels.isEmpty()) {
+            if (!nextOther && existing.selectedLabels.isEmpty() && existing.otherText.isEmpty()) {
                 current.answers - questionId
             } else {
-                current.answers + (questionId to existing.copy(otherSelected = nextOther, otherText = ""))
+                current.answers + (questionId to existing.copy(otherSelected = nextOther))
             }
         } else {
+            if (answer is RequestUserInputDraftAnswer.FreeForm) {
+                return@edit if (current.submission is RequestUserInputSubmissionState.Editing) current else current.copy(
+                    revision = current.nextRevision(),
+                    submission = RequestUserInputSubmissionState.Editing,
+                )
+            }
             current.answers + (questionId to RequestUserInputDraftAnswer.FreeForm(""))
         }
         current.copy(
@@ -173,8 +179,11 @@ internal class RequestUserInputViewModelImpl(
         )
         if (!mutableState.compareAndSet(captured, submitting)) return@async
         try {
+            ensureActive()
             val receipt = dependencies.submitAnswer(askId, TurnControlRequests.SubmitAskUserAnswer(commandId, response))
-            check(receipt.commandId == commandId) { "The answer receipt did not match its command ID." }
+            check(receipt.commandId == commandId) {
+                "Answer receipt for ask #${askId.value} has command ID ${receipt.commandId}; expected $commandId."
+            }
             mutableState.compareAndSet(
                 submitting,
                 submitting.copy(
@@ -183,9 +192,17 @@ internal class RequestUserInputViewModelImpl(
                 ),
             )
         } catch (failure: CancellationException) {
+            // Awaiter cancellation does not reach this owner operation. If the operation
+            // itself is cancelled, admission is unknown; an unchanged retry keeps its ID.
+            fail(
+                submitting,
+                "Answer submission for ask #${askId.value} (command $commandId) was cancelled before admission was confirmed: " +
+                    failure.diagnostic(),
+                retryCommandId = commandId,
+            )
             throw failure
         } catch (failure: Throwable) {
-            fail(submitting, failure.message.orElse(failure.toString()), retryCommandId = commandId)
+            fail(submitting, failure.diagnostic(), retryCommandId = commandId)
         }
     }.await()
 
@@ -200,7 +217,6 @@ internal class RequestUserInputViewModelImpl(
             RequestUserInputState.Pending(
                 askId = entry.askId,
                 arguments = entry.questions,
-                waitForAnswer = entry.deliveryMode == AskUserDeliveryMode.SynchronousCli,
                 revision = nextPendingRevision,
             )
         } ?: RequestUserInputState.Idle
@@ -214,7 +230,9 @@ internal class RequestUserInputViewModelImpl(
             is RequestUserInputSubmissionState.Failed -> phase.retryCommandId
             RequestUserInputSubmissionState.Editing -> null
         }
-        if (commandId == error.commandId) fail(current, error.message.orElse(error.code))
+        if (commandId == error.commandId) {
+            fail(current, "Ask #${current.askId.value}, command ${error.commandId} (${error.kind}, ${error.code}): ${error.message}")
+        }
     }
 
     private fun fail(
@@ -265,8 +283,9 @@ internal class RequestUserInputViewModelImpl(
     }
 }
 
-private fun String?.orElse(fallback: String): String =
-    this?.takeIf(String::isNotBlank) ?: fallback.ifBlank { "Answer submission failed." }
+private fun Throwable.diagnostic(): String =
+    if (cause != null || suppressedExceptions.isNotEmpty()) stackTraceToString()
+    else message?.takeIf(String::isNotBlank) ?: toString()
 
 internal fun RequestUserInputState.Pending.nextRevision(): Long {
     check(revision < Long.MAX_VALUE) { "Request-user-input revisions are exhausted." }

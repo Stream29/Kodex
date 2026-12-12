@@ -6,6 +6,7 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -20,6 +21,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentShellSessionsLoadState
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.SubagentsSidebarState
+import io.github.stream29.kodex.app.application.contract.TerminalSessionsRetry
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
@@ -57,9 +59,7 @@ import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellType
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -74,8 +74,8 @@ import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
-import kotlinx.io.files.Path
 import kotlin.test.assertEquals
+import kotlin.test.assertContains
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
@@ -148,7 +148,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 assertSame(history, agent.history)
                 assertSame(composer, agent.composer)
                 assertEquals("still editing", composer.state.value.text)
-                assertEquals(1, http.count("G54"))
+                assertEquals(0, http.count("A66"))
                 assertEquals(0, http.count(S.submit.id))
                 assertTrue(root.closeTab(tab))
             } finally {
@@ -158,13 +158,13 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
     }
 
     test("selects loading tab before first HTTP reply, overlaps core reads, enforces dependencies, and isolates slow/failed auxiliaries") {
-        val http = GatedSessionHttp()
-        val g54Gate = http.gate("G54")
+        val http = GatedSessionHttp(completionStatus = AgentCompletionOutcome.Success)
+        http.appendMetadata(LlmRequestMeta.Response(64_000, 2_000_000_000, 40))
+        val g54Gate = http.gate("A66")
         val headGate = http.gate(S.headChanges.id)
         val turnGate = http.gate(S.turnState.id)
         val controlsGate = http.gate(S.controlsSnapshot.id)
         val stateAtGate = http.gate(S.stateAt.id)
-        val a35Gate = http.gate("A35")
         val g64Gate = http.gate("G64")
         val tokenGate = http.gate("A10:token")
         val sampleGate = http.gate("A10:sample")
@@ -191,15 +191,14 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 assertNull(tab.rootAgent.value)
                 assertEquals("Alpha Session", tab.name.value)
 
-                // Immediately after opening, G54, A35, and the 5-stream subscriptions overlap concurrently!
+                // Opening overlaps unarchive and core subscriptions without a second workspace read.
                 withTimeout(5.seconds) {
                     g54Gate.entered.await()
-                    a35Gate.entered.await()
                     headGate.entered.await()
                     turnGate.entered.await()
                     controlsGate.entered.await()
                 }
-                // Re-clicking while loading reuses the exact same tab and does not issue a second G54.
+                // Re-clicking while loading reuses the exact same tab and does not issue a second A66.
                 catalog.open(target)
                 assertSame(tab, root.navigation.value.selectedSession)
                 assertEquals(1, root.navigation.value.tabs.size)
@@ -215,18 +214,17 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                     settingsGate.entered.await()
                 }
 
-                // Release all core reads EXCEPT G54: tab must NOT become Open until G54 confirms receipt!
+                // The tab must wait for A66 even after all core reads return.
                 turnGate.release.complete(Unit)
                 controlsGate.release.complete(Unit)
                 stateAtGate.release.complete(Unit)
-                a35Gate.release.complete(Unit)
                 askGate.release.complete(Unit)
                 settingsGate.release.complete(Unit)
                 delay(40)
                 assertEquals(PersistedSessionLifecycleState.Loading, tab.lifecycle.value)
                 assertNull(tab.rootAgent.value)
 
-                // Confirm G54 while G64 (terminals) and A10:token remain intentionally stalled!
+                // Confirm A66 while terminal and token reads remain intentionally stalled.
                 g54Gate.release.complete(Unit)
                 val agent = withTimeout(5.seconds) { tab.rootAgent.first { it != null }!! }
                 withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
@@ -240,8 +238,8 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                     sampleGate.entered.await()
                 }
                 assertNull(agent.latestResponseTpsSample.value)
-                assertEquals(1, http.count("G54"))
-                assertEquals(1, http.count("A35"))
+                assertEquals(1, http.count("A66"))
+                assertEquals(0, http.count("A35"))
                 assertEquals(1, http.count("A10:ask"))
                 assertEquals(1, http.count("A10:settings"))
 
@@ -263,6 +261,20 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 assertNull(agent.tokenCount.value)
                 assertNull(agent.latestResponseTpsSample.value)
                 assertEquals(AgentCoreSyncState.Ready, agent.coreSync.value)
+                http.clearFailure("G64")
+                assertIs<TerminalSessionsRetry>(agent.shellSessions.loadState).retry(failedTerminals)
+                withTimeout(5.seconds) { agent.shellSessions.loadState.first { it == AgentShellSessionsLoadState.Ready } }
+                assertEquals(2, http.count("G64"))
+                http.clearFailure("A10:token")
+                http.clearFailure("A10:sample")
+                val binding = assertIs<RpcAgentViewModel>(agent).binding
+                val epoch = binding.recoveryEpoch.value
+                http.disconnectHeadStream()
+                withTimeout(5.seconds) {
+                    binding.recoveryEpoch.first { it > epoch }
+                    assertEquals(ResponseTpsSample(40, 2_000_000_000), agent.latestResponseTpsSample.first { it != null })
+                }
+                assertSame(agent, tab.rootAgent.value)
             } finally {
                 observer.cancel()
             }
@@ -313,8 +325,8 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
     }
 
     test("switching away while loading does not steal focus; closing cancels in-flight reads/streams and reopening creates a clean binding") {
-        val http = GatedSessionHttp()
-        val firstG54 = http.gate("G54")
+        val http = GatedSessionHttp(completionStatus = AgentCompletionOutcome.Success)
+        val firstReopen = http.gate("A66")
         withFrontendApplication(httpFrontendServices(http), workingDirectory = "/workspace") { app ->
             val root = app.viewModel
             val catalog = assertNotNull(root.sessionCatalog)
@@ -327,15 +339,15 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 }
                 val target = entry.rootAgentId
 
-                // Open tab -> immediately switch away to NewSession while G54 is stalled.
+                // Switch away to New Session before A66 returns.
                 catalog.open(target)
                 val firstTab = assertNotNull(root.navigation.value.selectedSession)
-                withTimeout(5.seconds) { firstG54.entered.await() }
+                withTimeout(5.seconds) { firstReopen.entered.await() }
                 root.openNewSession()
                 assertEquals(ApplicationTabSelection.NewSession, root.navigation.value.selection)
 
                 // Complete load: firstTab becomes Ready in background, MUST NOT steal focus!
-                firstG54.release.complete(Unit)
+                firstReopen.release.complete(Unit)
                 withTimeout(5.seconds) { firstTab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
                 assertEquals(ApplicationTabSelection.NewSession, root.navigation.value.selection)
                 assertTrue(http.activeStreams > 0)
@@ -348,7 +360,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 }
 
                 // Now test closing while STILL loading, then reopening cleanly without stale overwrite.
-                http.clearGate("G54")
+                http.clearGate("A66")
                 val secondStateAt = http.gate(S.stateAt.id)
                 catalog.open(target)
                 val loadingTab = assertNotNull(root.navigation.value.selectedSession)
@@ -378,11 +390,36 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
         }
     }
 
-    test("unarchive unknown receipt and explicit rejection fail the tab without blind replay; missing/forbidden target fails cleanly") {
-        // Case 1: G54 returns BusinessCallFailure.Unconfirmed (unknown receipt)
-        run {
-            val http = GatedSessionHttp()
-            http.failRoute("G54", BusinessCallException(BusinessCallFailure.Unconfirmed))
+    test("an Open catalog row recovers on the original tab without issuing A66") {
+        val http = GatedSessionHttp()
+        http.failNextHead = BusinessCallException(BusinessCallFailure.Transient, S.headChanges.id)
+        withFrontendApplication(httpFrontendServices(http), workingDirectory = "/workspace") { app ->
+            val root = app.viewModel
+            val catalog = assertNotNull(root.sessionCatalog)
+            val key = SessionGroupKey(environmentId = "local", cwd = "/workspace")
+            val observer = launch { catalog.observeGroups(MutableStateFlow(null)) { throw it } }
+            try {
+                val entry = withTimeout(5.seconds) {
+                    catalog.state.first { it.pages[key]?.entries?.isNotEmpty() == true }
+                        .pages.getValue(key).entries.single()
+                }
+                catalog.open(entry.rootAgentId)
+                val tab = assertNotNull(root.navigation.value.selectedSession)
+                withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
+                assertSame(tab, root.navigation.value.selectedSession)
+                assertEquals(2, http.count(S.headChanges.id))
+                assertEquals(0, http.count("A66"))
+                assertTrue(app.toasts.value.isEmpty())
+            } finally {
+                observer.cancel()
+            }
+        }
+    }
+
+    test("A66 unknown receipt requires explicit retry; missing and forbidden targets fail cleanly") {
+        for (outcome in AgentCompletionOutcome.entries) {
+            val http = GatedSessionHttp(completionStatus = outcome)
+            http.failRoute("A66", BusinessCallException(BusinessCallFailure.Unconfirmed, S.reopenAgent.id))
             withFrontendApplication(httpFrontendServices(http), workingDirectory = "/workspace") { app ->
                 val root = app.viewModel
                 val catalog = assertNotNull(root.sessionCatalog)
@@ -399,25 +436,30 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                         tab.lifecycle.first { it is PersistedSessionLifecycleState.Failed }
                     }
                     assertIs<PersistedSessionLifecycleState.Failed>(failed)
+                    assertTrue(failed.retryable)
                     assertNull(tab.rootAgent.value)
                     delay(80)
-                    // Must NOT blindly replay G54!
-                    assertEquals(1, http.count("G54"))
+                    assertEquals(1, http.count("A66"))
                     assertEquals(0, http.activeStreams)
+                    http.clearFailure("A66")
+                    if (outcome == AgentCompletionOutcome.Success) tab.retry() else catalog.open(entry.rootAgentId)
+                    withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
+                    assertEquals(2, http.count("A66"))
+                    assertSame(tab, root.navigation.value.selectedSession)
                 } finally {
                     observer.cancel()
                 }
             }
         }
 
-        // Case 2: G54 explicitly rejected with SESSION_NOT_FOUND
+        // A66 reports that the target no longer exists.
         run {
-            val http = GatedSessionHttp()
+            val http = GatedSessionHttp(completionStatus = AgentCompletionOutcome.Success)
             http.failRoute(
-                "G54",
+                "A66",
                 BusinessCallException(
                     BusinessCallFailure.Reported(
-                        BusinessError(BusinessErrorCode.SESSION_NOT_FOUND, "req-1", BusinessEffect.NotApplied),
+                        BusinessError(BusinessErrorCode.AGENT_NOT_FOUND, "req-1", BusinessEffect.NotApplied),
                     ),
                 ),
             )
@@ -437,9 +479,11 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                         tab.lifecycle.first { it is PersistedSessionLifecycleState.Failed }
                     }
                     assertIs<PersistedSessionLifecycleState.Failed>(failed)
-                    assertEquals("Session no longer exists.", failed.detail)
+                    assertContains(failed.detail, "Session #${tab.agentId.value} no longer exists.")
+                    assertContains(failed.detail, "requestId=req-1")
+                    assertEquals(false, failed.retryable)
                     assertNull(tab.rootAgent.value)
-                    assertEquals(1, http.count("G54"))
+                    assertEquals(1, http.count("A66"))
                     assertEquals(0, http.activeStreams)
                 } finally {
                     observer.cancel()
@@ -506,7 +550,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 http.updateNonce(200L)
                 withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
                 val agent = assertNotNull(tab.rootAgent.value)
-                assertEquals("Alpha Session", agent.settings.value.name)
+                assertEquals("Alpha Session", tab.name.value)
                 assertEquals(200L, agent.history.historyItems.value.generation.let { http.nonceFlow.value })
                 assertTrue(http.count("A10:settings") >= 2)
             } finally {
@@ -524,7 +568,10 @@ private class Gate {
     val release = CompletableDeferred<Unit>()
 }
 
-private class GatedSessionHttp(private val includeSecondSession: Boolean = false) : BusinessHttpClient {
+private class GatedSessionHttp(
+    private val includeSecondSession: Boolean = false,
+    private val completionStatus: AgentCompletionOutcome? = null,
+) : BusinessHttpClient {
     private val env = EnvironmentDescriptor(
         EnvironmentId("local"), "local", OsPlatform.Linux, "local",
         EnvironmentCapabilities(), EnvironmentStatus.Online,
@@ -534,7 +581,6 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
         0,
         KodexAgentSettings(
             cwd = AgentCwd("local", "/workspace"),
-            name = "Alpha Session",
             runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("gpt-6.2-sol"))),
         ),
         ts,
@@ -551,9 +597,6 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
         environmentId = "local",
         environmentName = "local",
         agentId = SessionAId,
-        sessionId = 1,
-        agentSessionId = 1,
-        registrationNonce = "nonce-1",
         name = "watch",
         command = "echo hi",
         cwd = "/workspace",
@@ -566,6 +609,7 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
     private val failures = mutableMapOf<String, Throwable>()
     private val enteredRoutesState = MutableStateFlow<List<String>>(emptyList())
     val enteredRoutes: List<String> get() = enteredRoutesState.value
+    var failNextHead: Throwable? = null
     val nonceFlow = MutableStateFlow(100L)
     val headFlow = MutableStateFlow(TimelineHead(RevertClock(100L), 1))
     val catalogNonce = MutableStateFlow(1L)
@@ -606,6 +650,7 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
     fun gate(key: String): Gate = Gate().also { gates[key] = it }
     fun clearGate(key: String) { gates.remove(key) }
     fun failRoute(key: String, error: Throwable) { failures[key] = error }
+    fun clearFailure(key: String) { failures.remove(key) }
     fun count(key: String): Int = enteredRoutes.count { it == key }
 
     private fun routeKey(route: BusinessHttpRoute<*, *, *>, body: Any?): String = when (route) {
@@ -630,7 +675,7 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
         mayRetry: () -> Boolean,
     ): R {
         val key = routeKey(route, body)
-        if (key in setOf("G54", S.stateAt.id, S.submit.id, "A35", "G64", "A10:ask", "A10:settings", "A10:token", "A10:sample")) {
+        if (key in setOf("A66", S.stateAt.id, S.submit.id, "A35", "G64", "A10:ask", "A10:settings", "A10:token", "A10:sample")) {
             enteredRoutesState.update { it + key }
         }
         gates[key]?.let { gate ->
@@ -652,10 +697,9 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
         val result: Any = when (route.id) {
             G.getFrontendSettings.id -> CliFrontendSettings()
             G.getSettings.id -> BackendSettings(
-                shell = Shell(ShellType.Bash, Path("/bin/bash")),
                 contextSources = AgentContextSourceSettings(),
                 newSession = KodexNewSessionSettings(),
-                sessionTitle = SessionTitleSettings(enabled = false),
+                sessionTitle = SessionTitleSettings(),
                 mcpServers = emptyMap(),
             )
             G.listProviders.id, G.getProviderCatalogs.id, G.listAcpClientConfigs.id, G.getMcpServers.id -> emptyList<Nothing>()
@@ -670,7 +714,6 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
                     cwd = "/workspace",
                     createdAt = ts,
                     updatedAt = ts,
-                    archived = false,
                     running = false,
                     hasSchedule = false,
                     hasPendingAsk = false,
@@ -678,6 +721,7 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
                     taskStatus = TaskSessionStatus.Idle,
                     environmentOnline = true,
                     environmentId = "local",
+                    completionStatus = completionStatus,
                 ).let { entry ->
                     if (includeSecondSession) listOf(entry, entry.copy(rootAgentId = SessionBId, name = "Beta Session"))
                     else listOf(entry)
@@ -685,7 +729,9 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
                 hiddenCount = 0,
                 environmentId = "local",
             )
-            G.unarchiveSession.id -> Unit
+            S.reopenAgent.id -> io.github.stream29.kodex.rpc.models.AgentReopenReceipt(
+                (parameters as BusinessParameters.Agent).agentId, true,
+            )
             G.listSubagents.id -> {
                 subagentReads.update { it + (parameters as BusinessParameters.Agent).agentId }
                 SubagentsSnapshot(emptyList(), null)
@@ -694,6 +740,13 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
             S.submit.id -> TurnControlAccepted((body as TurnControlRequests.Submit).commandId)
             S.stateAt.id -> AgentStateSnapshot.AssistantFinal
             A.getWorkspace.id -> AgentCwd("local", "/workspace")
+            A.getSessionName.id -> BusinessRequests.SessionName(
+                when ((parameters as BusinessParameters.Agent).agentId) {
+                    SessionAId -> "Alpha Session"
+                    SessionBId -> "Beta Session"
+                    else -> null
+                },
+            )
             A.countCommitsIn.id -> 0
             A.getFirstCommitsIn.id -> emptyList<IndexedAgentCommit>()
             A.getLastCommitsIn.id -> {
@@ -717,6 +770,10 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
         try {
             if (route.id in setOf(S.headChanges.id, S.turnState.id, S.controlsSnapshot.id)) {
                 enteredRoutesState.update { it + route.id }
+                if (route == S.headChanges) failNextHead?.let { failure ->
+                    failNextHead = null
+                    throw failure
+                }
                 gates[route.id]?.let { gate ->
                     gate.entered.complete(Unit)
                     gate.release.await()
@@ -725,6 +782,10 @@ private class GatedSessionHttp(private val includeSecondSession: Boolean = false
             }
             when (route) {
                 G.unifiedSessionCatalogNonce -> catalogNonce.collect { emit(it as R) }
+                G.getSessionGroupsNonceFlow -> {
+                    emit(1L as R)
+                    awaitCancellation()
+                }
                 S.headChanges -> {
                     val agentId = (parameters as BusinessParameters.Agent).agentId
                     if (agentId == SessionAId) {

@@ -3,7 +3,6 @@ package io.github.stream29.kodex.app.settings.contract
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.formatBusinessCallFailureMessage
-import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import io.github.stream29.kodex.rpc.models.*
 import kotlinx.coroutines.*
@@ -50,14 +49,14 @@ private class AccessSettingsPageOwner(
         reveal.value = null
     }
 
-    override fun refresh() = runOperation("Could not load access metadata.") {
+    override fun refresh() = runOperation("Could not load access metadata.", refreshing = true) {
         val tokenFailure = metadataFailure("Could not load device tokens.", ::refreshTokens)
         val passkeyFailure = metadataFailure("Could not load passkeys.", ::refreshPasskeys)
         val failures = listOfNotNull(tokenFailure, passkeyFailure)
         if (failures.isNotEmpty()) fail(failures.joinToString("\n"))
     }
 
-    override fun createToken(request: CreateAccessDeviceToken) =
+    override fun createToken(request: CreateAccessDeviceToken, onCreated: () -> Unit) =
         runOperation("Could not confirm token creation. Refresh and check the token list before retrying.", credentialPayload = true) {
             val version = revealVersion
             val issued = source.createDeviceToken(request)
@@ -68,6 +67,7 @@ private class AccessSettingsPageOwner(
             if (version == revealVersion) {
                 reveal.value = AccessTokenReveal(issued.token, accessTokenCommand(backendUrl, issued))
             }
+            onCreated()
         }
 
     override fun revokeToken(id: String) = runOperation("Could not confirm token revocation. Refresh before retrying.") {
@@ -106,28 +106,27 @@ private class AccessSettingsPageOwner(
         }
     }
 
-    override fun changePassword(currentPassword: String, newPassword: String) =
+    override fun changePassword(currentPassword: String, newPassword: String, onResult: (String?) -> Unit) =
         runOperation(
             "Could not confirm the password change. Browser sessions may have been signed out.",
             credentialPayload = true,
             knownSecrets = listOf(currentPassword, newPassword),
+            onFailure = onResult,
         ) {
             val result = source.changePassword(ChangeAccessPassword(currentPassword, newPassword))
             currentCoroutineContext().ensureActive()
-            when (result) {
-                AccessPasswordChangeResult.Changed -> notice("Password changed. All browser sessions were signed out.")
-                AccessPasswordChangeResult.WrongPassword -> fail("The current password is incorrect.")
-                AccessPasswordChangeResult.InvalidNewPassword -> fail("The new password does not meet the backend requirements.")
-                AccessPasswordChangeResult.RateLimited -> fail("Too many attempts. Wait before trying again.")
-                AccessPasswordChangeResult.Uninitialized -> fail("Set up the administrator account before changing its password.")
-            }
+            onResult(when (result) {
+                AccessPasswordChangeResult.Changed -> null
+                AccessPasswordChangeResult.WrongPassword -> "The current password is incorrect."
+                AccessPasswordChangeResult.InvalidNewPassword -> "The new password does not meet the backend requirements."
+                AccessPasswordChangeResult.RateLimited -> "Too many attempts. Wait before trying again."
+                AccessPasswordChangeResult.Uninitialized -> "Set up the administrator account before changing its password."
+            })
         }
 
     override fun logoutAllBrowsers() =
         runOperation("Could not confirm browser sign-out. Check your browser sessions before retrying.") {
             source.logoutAllBrowserSessions()
-            currentCoroutineContext().ensureActive()
-            notice("All browser sessions were signed out.")
         }
 
     override fun close() {
@@ -156,18 +155,21 @@ private class AccessSettingsPageOwner(
         throw cancelled
     } catch (failure: Exception) {
         currentCoroutineContext().ensureActive()
-        "$message\n${formatMcpDiagnostic(failure)}"
+        failure.settingsDiagnostic(message)
     }
 
     private fun runOperation(
         error: String,
         credentialPayload: Boolean = false,
         knownSecrets: List<String> = emptyList(),
+        refreshing: Boolean = false,
+        onFailure: (String) -> Unit = ::fail,
         block: suspend () -> Unit,
     ) {
         val scope = pageScope ?: return
-        if (!scope.isActive || snapshot.value.busy || reveal.value != null) return
-        snapshot.update { it.copy(busy = true, error = null, notice = null) }
+        val state = snapshot.value
+        if (!scope.isActive || state.busy || state.refreshing || reveal.value != null) return
+        snapshot.update { it.copy(busy = !refreshing, refreshing = refreshing, error = null) }
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try {
                 block()
@@ -175,12 +177,13 @@ private class AccessSettingsPageOwner(
                 throw cancelled
             } catch (failure: Exception) {
                 if (pageScope === scope && isActive) {
-                    val diagnostic = if (credentialPayload) failure.credentialOperationDiagnostic(knownSecrets)
-                    else formatMcpDiagnostic(failure)
-                    fail(listOfNotNull(error, diagnostic).joinToString("\n"))
+                    val diagnostic = if (credentialPayload) {
+                        listOfNotNull(error, failure.credentialOperationDiagnostic(knownSecrets)).joinToString("\n")
+                    } else failure.settingsDiagnostic(error)
+                    onFailure(diagnostic)
                 }
             } finally {
-                if (pageScope === scope) snapshot.update { it.copy(busy = false) }
+                if (pageScope === scope) snapshot.update { it.copy(busy = false, refreshing = false) }
             }
         }
     }
@@ -188,7 +191,6 @@ private class AccessSettingsPageOwner(
     private fun fail(message: String) {
         if (pageScope?.isActive == true) snapshot.update { it.copy(error = message) }
     }
-    private fun notice(message: String) = snapshot.update { it.copy(notice = message) }
 }
 
 /**

@@ -20,7 +20,6 @@ import kotlinx.coroutines.flow.StateFlow
 public interface ApplicationPreferencesDependencies {
     public val widths: StateFlow<Pair<Int, Int>>
     public val newLineKey: StateFlow<NewLineKey>
-    public val operationFailure: StateFlow<Boolean>
     /** @throws IllegalArgumentException columns is negative.
      * @throws Exception Unexpected resize failure.
      */
@@ -32,7 +31,7 @@ public interface ApplicationPreferencesDependencies {
     /** True freezes the canonical key in the application queue, not a persistence receipt.
      * @throws Exception Unexpected queue admission failure.
      */
-    public fun setNewLineKey(newLineKey: NewLineKey): Boolean
+    public fun setNewLineKey(newLineKey: NewLineKey)
     public fun reportFailure(failure: Throwable): Unit
     public fun dismissFailure(): Unit
 }
@@ -49,7 +48,6 @@ public data class ApplicationPreferencesState(
     public val leftWidth: Int,
     public val rightWidth: Int,
     public val newLineKey: NewLineKey,
-    public val operationFailure: Boolean = false,
     public val closed: Boolean = false,
 ) {
     public val submitKey: SubmitKey get() = newLineKey.submitKey

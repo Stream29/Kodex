@@ -1,8 +1,5 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
-import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.semantics.getOrNull
-import androidx.compose.ui.state.ToggleableState
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.sessiontitlesettings.*
 import io.github.stream29.kodex.app.settings.contract.*
@@ -20,37 +17,33 @@ import kotlin.test.*
 import kotlin.time.Instant
 
 val offscreenTitleSettingsTest by testSuite {
-    test("controlled title toggle waits for source and disabled menus do not reject programmatic commands") {
+    test("Disabled provider selection waits for source and disables the other menus") {
         titleScene { ports, child, scene ->
-            scene.click("Automatic session title")
-            scene.settle { ports.enabledWrites.size == 1 }
-            assertEquals(listOf(true to false), ports.enabledWrites)
-            assertTrue(ports.settings.value.enabled)
-            assertEquals(ToggleableState.On, scene.nodes().mapNotNull {
-                it.config.getOrNull(SemanticsProperties.ToggleableState)
-            }.single())
-            ports.settings.value = ports.settings.value.copy(enabled = false)
-            scene.settle { scene.hasText("Available when automatic session titles are enabled.") }
-            assertEquals(ToggleableState.Off, scene.nodes().mapNotNull {
-                it.config.getOrNull(SemanticsProperties.ToggleableState)
-            }.single())
+            scene.clickDescription("Title provider: Default")
+            scene.settle { scene.hasDescription("Title provider: Disabled") }
+            scene.clickDescription("Title provider: Disabled")
+            scene.settle { ports.providerWrites.size == 1 }
+            assertEquals(listOf<Pair<String?, String?>>("default-provider" to null), ports.providerWrites)
+            assertEquals("default-provider", ports.settings.value.providerId)
+            ports.settings.value = ports.settings.value.copy(providerId = null)
+            scene.settle { scene.hasDescription("Title provider: Disabled") }
             scene.clickDescription("Title model: compiled-title")
             assertFalse(scene.hasDescription("Title model: first"))
             assertTrue(ports.modelWrites.isEmpty())
             child.setModel(OpenAiModelId("programmatic"))
-            assertEquals<List<Pair<OpenAiModelId?, OpenAiModelId?>>>(listOf(null to OpenAiModelId("programmatic")), ports.modelWrites)
-            assertFalse(ports.settings.value.enabled)
+            assertEquals(listOf(OpenAiModelId("compiled-title") to OpenAiModelId("programmatic")), ports.modelWrites)
+            assertNull(ports.settings.value.providerId)
         }
     }
-    test("title menus retain injected default and custom reasoning without optimistic publication or hidden writes") {
+    test("title menus retain the stored model and custom reasoning without optimistic publication or hidden writes") {
         titleScene { ports, _, scene ->
-            assertTrue(ports.enabledWrites.isEmpty() && ports.modelWrites.isEmpty() && ports.reasoningWrites.isEmpty())
+            assertTrue(ports.providerWrites.isEmpty() && ports.modelWrites.isEmpty() && ports.reasoningWrites.isEmpty())
             scene.clickDescription("Title model: compiled-title")
             scene.settle { scene.hasDescription("Title model: first") }
             scene.clickDescription("Title model: first")
             scene.settle { ports.modelWrites.size == 1 }
-            assertEquals<List<Pair<OpenAiModelId?, OpenAiModelId?>>>(listOf(null to OpenAiModelId("first")), ports.modelWrites)
-            assertNull(ports.settings.value.model)
+            assertEquals(listOf(OpenAiModelId("compiled-title") to OpenAiModelId("first")), ports.modelWrites)
+            assertEquals(OpenAiModelId("compiled-title"), ports.settings.value.model)
             assertTrue(scene.hasDescription("Title model: compiled-title"))
             scene.clickDescription("Title reasoning: provider-effort")
             scene.settle { scene.hasDescription("Title reasoning: max") }
@@ -92,8 +85,12 @@ private suspend fun titleScene(block: suspend (TitlePorts, SessionTitleSettingsV
 }
 
 internal class TitlePorts : SessionTitleSettingsDependencies {
-    override val settings = MutableStateFlow(SessionTitleSettings(reasoningEffort = ReasoningEffort.Custom("provider-effort")))
-    override val defaultModel = OpenAiModelId("compiled-title")
+    override val settings = MutableStateFlow(
+        SessionTitleSettings(
+            providerId = "default-provider", model = OpenAiModelId("compiled-title"),
+            reasoningEffort = ReasoningEffort.Custom("provider-effort"),
+        ),
+    )
     override val providerCatalogs = MutableStateFlow(listOf(
         ProviderCatalogEntry(
             provider = ProviderSummary(
@@ -104,32 +101,23 @@ internal class TitlePorts : SessionTitleSettingsDependencies {
                 compactionStrategy = ProviderCompactionStrategy.RemoteV2,
                 updatedAt = Instant.fromEpochMilliseconds(0),
             ),
-            models = listOf(ModelInfo(OpenAiModelId("first"), "First")),
+            baseModels = listOf(ModelInfo(OpenAiModelId("first"), "First")),
             catalogStatus = ModelCatalogStatus(ModelCatalogSource.BuiltIn, 1),
         ),
     ))
-    override val operationFailure = MutableStateFlow(false)
-    val enabledWrites = mutableListOf<Pair<Boolean, Boolean>>()
     val providerWrites = mutableListOf<Pair<String?, String?>>()
-    val modelWrites = mutableListOf<Pair<OpenAiModelId?, OpenAiModelId?>>()
+    val modelWrites = mutableListOf<Pair<OpenAiModelId, OpenAiModelId>>()
     val reasoningWrites = mutableListOf<Pair<ReasoningEffort, ReasoningEffort>>()
     var dismissals = 0
-    override fun setEnabled(expected: Boolean, enabled: Boolean): Boolean {
-        enabledWrites += expected to enabled
-        return true
-    }
-    override fun setProviderId(expected: String?, providerId: String?): Boolean {
+    override fun setProviderId(expected: String?, providerId: String?) {
         providerWrites += expected to providerId
-        return true
     }
-    override fun setModel(expected: OpenAiModelId?, model: OpenAiModelId?): Boolean {
+    override fun setModel(expected: OpenAiModelId, model: OpenAiModelId) {
         modelWrites += expected to model
-        return true
     }
-    override fun setReasoningEffort(expected: ReasoningEffort, reasoningEffort: ReasoningEffort): Boolean {
+    override fun setReasoningEffort(expected: ReasoningEffort, reasoningEffort: ReasoningEffort) {
         reasoningWrites += expected to reasoningEffort
-        return true
     }
-    override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-    override fun dismissFailure() { dismissals++; operationFailure.value = false }
+    override fun reportFailure(failure: Throwable) { throw AssertionError("Unexpected title settings failure", failure) }
+    override fun dismissFailure() { dismissals++ }
 }

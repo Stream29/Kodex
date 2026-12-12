@@ -14,11 +14,9 @@ public data class SidebarWidthRequests(val left: Double, val right: Double)
  * One application-scoped owner supplies both renderers. Its existing implementation
  * receives the real preferences/content source and application-width input directly;
  * this contract adds no factory, second state authority or duplicated preferences values.
- * Content persists in frontend settings; widths are invocation-local. Render [state]
+ * Saved frontend settings provide the initial selection; active panels and widths are invocation-local. Render [state]
  * directly, with local focus/scroll/hover/drag and popup geometry in the renderer.
  * A collapsed/unmounted sidebar does not close its borrowed Agent or process children.
- * Content writes use the existing preferences owner; ordinary persistence failures propagate
- * to the caller, not an empty/None content fallback.
  *
  * None renders an empty body; TerminalSessions borrows the Agent's raw registry and
  * displays only ongoing processes sorted by session id, without deleting retained
@@ -46,6 +44,15 @@ public interface SidebarSettingsViewModel {
 
     /** Opens or closes this tool window on its own side; widths remain unchanged. */
     public suspend fun toggle(id: ToolWindowId)
+
+    /** Selects this tool on its own side without closing it if it is already active. */
+    public suspend fun select(id: ToolWindowId) {
+        val current = when (id.side) {
+            ToolWindowSide.Left -> state.value.activeLeft
+            ToolWindowSide.Right -> state.value.activeRight
+        }
+        if (current != id) toggle(id)
+    }
 
     /** Closes the tool window on this side only. */
     public suspend fun collapse(side: ToolWindowSide)

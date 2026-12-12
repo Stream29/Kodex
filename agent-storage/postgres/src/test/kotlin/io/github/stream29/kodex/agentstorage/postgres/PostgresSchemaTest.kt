@@ -147,10 +147,11 @@ val postgresSchemaTest by testSuite {
 
             db.transaction {
                 rootAgent(0)
-                val agentRow = AgentsTable.select(AgentsTable.cacheNonce, AgentsTable.completed, AgentsTable.turnClock)
+                val agentRow = AgentsTable.select(AgentsTable.cacheNonce, AgentsTable.completionStatus, AgentsTable.turnClock)
                     .where { AgentsTable.agentId eq 0 }
                     .single()
-                assertEquals(1L to false, agentRow[AgentsTable.cacheNonce] to agentRow[AgentsTable.completed])
+                assertEquals(1L, agentRow[AgentsTable.cacheNonce])
+                assertEquals(null, agentRow[AgentsTable.completionStatus])
                 assertEquals(0L, agentRow[AgentsTable.turnClock])
             }
 
@@ -373,13 +374,13 @@ val postgresSchemaTest by testSuite {
             db.transaction {
                 rootAgent(1)
                 insertTestAgent(9, 1, 1)
-                exec("UPDATE agents SET completed = TRUE WHERE agent_id = 9")
+                exec("UPDATE agents SET completion_status = 'success' WHERE agent_id = 9")
             }
             fun reject(sql: String, state: String) =
                 assertEquals(state, assertFailsWith<PostgresFailure> { db.transaction { exec(sql) } }.sqlState)
             reject("INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path) VALUES (9, 'env', '.')", "23503")
             reject("INSERT INTO schedules (root_agent_id, description, created_at) VALUES (9, 'child', now())", "23503")
-            reject("UPDATE agents SET completed = TRUE WHERE agent_id = 1", "23514")
+            reject("UPDATE agents SET completion_status = 'unknown' WHERE agent_id = 1", "23514")
             reject("UPDATE agents SET cwd_environment = E' \\t' WHERE agent_id = 1", "23514")
             reject("UPDATE agents SET cwd_path = '' WHERE agent_id = 1", "23514")
             reject("UPDATE agents SET provider_config = '{}' WHERE agent_id = 1", "23514")
@@ -400,7 +401,8 @@ val postgresSchemaTest by testSuite {
                 val t2 = Instant.fromEpochSeconds(100, 999_000)
                 put(0, "settings_snapshot", 2, defaultPayload, createdAt = t2)
                 recomputeAgentExecution(AgentId(0), isRoot = true)
-                assertEquals(listOf("", "."), catalog(0).subList(2, 4))
+                assertEquals(listOf(null, "."), catalog(0).subList(2, 4))
+                exec("UPDATE sessions SET name = 'independent title' WHERE root_agent_id = 0")
                 assertNull(catalog(0)[4]) // created_at requires exact commit_index 0.
                 assertEquals(t2, catalog(0)[5])
 
@@ -410,13 +412,13 @@ val postgresSchemaTest by testSuite {
                 put(0, "settings_snapshot", 12, settingsPayload("new", "/new"), createdAt = t2)
                 put(0, "user_message", 15, "{}", createdAt = t15)
                 recomputeAgentExecution(AgentId(0), isRoot = true)
-                assertEquals(listOf(0, StorageTestDaemonId, "new", "/new", t0, t15), catalog(0))
+                assertEquals(listOf(0, StorageTestDaemonId, "independent title", "/new", t0, t15), catalog(0))
 
                 AgentCommitsTable.deleteWhere {
                     (agentId eq 0) and (commitIndex greaterEq 12)
                 }
                 recomputeAgentExecution(AgentId(0), isRoot = true)
-                assertEquals(listOf(0, StorageTestDaemonId, "", ".", t0, t2), catalog(0))
+                assertEquals(listOf(0, StorageTestDaemonId, "independent title", ".", t0, t2), catalog(0))
 
                 put(0, "assistant_message_final", 0, "{}", createdAt = t15, ordinal = 1)
                 insertTestAgent(100, 0, 0)
@@ -424,7 +426,7 @@ val postgresSchemaTest by testSuite {
                 put(100, "settings_snapshot", 20, settingsPayload("child", "/child"), createdAt = Instant.fromEpochSeconds(1000))
                 recomputeAgentExecution(AgentId(100), isRoot = false)
                 recomputeAgentExecution(AgentId(0), isRoot = true)
-                assertEquals(listOf(0, StorageTestDaemonId, "", ".", t0, t2), catalog(0))
+                assertEquals(listOf(0, StorageTestDaemonId, "independent title", ".", t0, t2), catalog(0))
                 assertTrue(
                     SessionCatalogViewTable
                         .selectAll()
@@ -466,7 +468,7 @@ val postgresSchemaTest by testSuite {
                     ),
                 )
                 recomputeAgentExecution(AgentId(1), isRoot = true)
-                assertEquals(listOf("forkable", "/kept", t0, t0), catalog(1).subList(2, 6))
+                assertEquals(listOf(null, "/kept", t0, t0), catalog(1).subList(2, 6))
                 assertEquals(3, AgentCommitsTable.selectAll().where { AgentCommitsTable.agentId eq 1 }.map { it[AgentCommitsTable.id] }.distinct().size)
 
                 insertTestAgent(10, 0, 0)

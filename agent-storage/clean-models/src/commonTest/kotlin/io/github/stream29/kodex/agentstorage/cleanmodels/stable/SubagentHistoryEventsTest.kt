@@ -32,7 +32,7 @@ val subagentHistoryEventsTest by testSuite {
             val json = event.encodePayloadJson()
             val payload = Json.parseToJsonElement(json).jsonObject
             val expectedKeys = setOf("type", "child_agent_id") +
-                if (event == created) setOf("child_name", "prompt") else emptySet()
+                if (event == created) setOf("child_name", "prompt") else setOf("outcome")
             assertEquals(expectedKeys, payload.keys)
             assertEquals(JsonPrimitive(id), payload["child_agent_id"])
             assertEquals(event, event.commitType.decodePayloadJson(json))
@@ -46,10 +46,15 @@ val subagentHistoryEventsTest by testSuite {
         assertTrue(completed.commitType in AgentCommitType.TurnStartBoundaryTypes)
         assertFalse(completed.commitType in AgentCommitType.CompactionRetainedTypes)
         val oldPayload = """{"type":"event_subagent_completed","child_agent_id":92}"""
-        assertEquals(oldPayload, completed.encodePayloadJson())
+        val newPayload = """{"type":"event_subagent_completed","child_agent_id":92,"outcome":"success"}"""
+        assertEquals(newPayload, completed.encodePayloadJson())
         assertEquals(completed, AgentCommitType.EventSubagentCompleted.decodePayloadJson(oldPayload))
         val steerableJson = Json.encodeToString(AgentCommit.Steerable.serializer(), completed)
         assertEquals(oldPayload, steerableJson)
         assertEquals(completed, Json.decodeFromString(AgentCommit.Steerable.serializer(), oldPayload))
+        val reason = "First failure line\n" + "details ".repeat(1000) + "\nLast failure line"
+        val failed = StableSubagentCompletedEvent(AgentId(92), AgentCompletionOutcome.Failure, reason)
+        assertEquals(failed, AgentCommitType.EventSubagentCompleted.decodePayloadJson(failed.encodePayloadJson()))
+        assertEquals("Subagent #92 failed\n$reason", failed.notice)
     }
 }

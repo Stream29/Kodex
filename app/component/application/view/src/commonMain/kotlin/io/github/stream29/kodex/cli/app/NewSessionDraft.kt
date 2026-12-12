@@ -14,6 +14,7 @@ public actual fun NewSessionDraft(
     newLineKey: NewLineKey,
     onSubmit: (expectedRevision: Long) -> Unit,
     maximumEditorLines: Int,
+    readOnly: Boolean,
     frame: @Composable (content: @Composable () -> Unit) -> Unit,
 ) {
     val state by composerViewModel.state.collectAsState()
@@ -22,12 +23,12 @@ public actual fun NewSessionDraft(
             UiEditor(
                 state.text, state.cursorOffset,
                 revision = state.revision,
-                onChange = { text, cursor -> composerViewModel.update(text, cursor) },
+                onChange = { text, cursor -> if (readOnly) null else composerViewModel.update(text, cursor) },
                 onSubmit = { text, cursor ->
-                    val revision = composerViewModel.update(text, cursor)
-                    onSubmit(revision)
+                    if (!readOnly) onSubmit(composerViewModel.update(text, cursor))
                 },
                 autoFocus = true,
+                readOnly = readOnly,
                 maximumLines = maximumEditorLines,
                 submitKey = newLineKey.submitKey,
             )

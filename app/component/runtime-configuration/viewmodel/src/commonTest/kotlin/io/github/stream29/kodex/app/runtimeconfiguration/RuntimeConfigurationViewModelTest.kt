@@ -6,9 +6,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigChoice
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
-import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
-import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
@@ -27,22 +24,18 @@ import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
-import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertNull
 import kotlin.test.assertIs
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -62,10 +55,7 @@ val runtimeConfigurationViewModelTest by testSuite {
                 val result = RuntimeConfigurationResult.Rejected(rejection, "Backend detail")
                 dependencies.result = result
                 assertSame(result, vm.select(selection))
-                val state = vm.state.value
-                assertEquals(original, state.copy(configurationDraft = null, configurationFeedback = null))
-                assertEquals(selection, state.configurationDraft?.selection)
-                assertEquals(result.message, state.configurationFeedback)
+                assertEquals(original, vm.state.value)
             }
             dependencies.result = RuntimeConfigurationResult.Applied
             assertEquals(RuntimeConfigurationResult.Applied, vm.select(selection))
@@ -409,10 +399,11 @@ val runtimeConfigurationViewModelTest by testSuite {
             assertEquals("Antigravity", vm.controls.value.single().triggerLabel)
             deps.runner.value = runner.copy(probingOptions = true)
             runCurrent()
-            assertEquals("Antigravity (Loading options…)", vm.controls.value.single().triggerLabel)
+            assertEquals("Antigravity", vm.controls.value.single().triggerLabel)
             deps.runner.value = runner.copy(probeError = "probe failed")
             runCurrent()
-            assertEquals("Antigravity (Options unavailable)", vm.controls.value.single().triggerLabel)
+            assertEquals("Antigravity", vm.controls.value.single().triggerLabel)
+            assertTrue(assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.single()).warning)
             deps.runner.value = runner.copy(online = false)
             runCurrent()
             val offline = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.single())
@@ -420,140 +411,69 @@ val runtimeConfigurationViewModelTest by testSuite {
             assertFalse(offline.roots.last().enabled)
 
             deps.acpClients.value = listOf(client("agy", environmentId = "other", name = "Antigravity"))
-            deps.runner.value = runner
+            deps.runner.value = runner.copy(unavailableReason = ExecutionUnavailableReason.AcpClientUnavailable("agy"))
             runCurrent()
             val unavailable = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.single())
             assertEquals("Antigravity (unavailable)", unavailable.triggerLabel)
             assertTrue(unavailable.warning)
             assertTrue(unavailable.enabled)
             assertEquals(listOf("Relay"), unavailable.roots.map { it.label })
+
+            deps.acpClients.value = emptyList()
+            deps.runner.value = runner
+            runCurrent()
+            val loading = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.single())
+            assertEquals("Provider", loading.triggerLabel)
+            assertFalse(loading.warning)
         }
     }
 
-    test("pending feedback follows the queue and local receipt rather than overriding the applied runner") {
+    test("a menu submission continues after the caller is cancelled and reports only the original failure") {
         runTest {
             val ports = RuntimePorts()
-            val runner = ports.runner.value
-            val vm = createRuntimeConfigurationViewModel(ports, backgroundScope)
+            val errors = mutableListOf<Throwable>()
+            val vm = createRuntimeConfigurationViewModel(ports, backgroundScope) { errors += it }
+            val original = vm.state.value
+            val originalControls = vm.controls.value
             ports.gate = CompletableDeferred()
-            val write = async { vm.updateModelConfiguration(null, OpenAiModelId("next"), ReasoningEffort.High, ServiceTier.Default) }
+            val menu = async { vm.submit(nextModel); CompletableDeferred<Unit>().await() }
             runCurrent()
-            assertEquals("Applying configuration…", vm.state.value.pendingConfigurationLabel)
-            assertEquals(runner, vm.state.value.runner)
-            ports.controlsSnapshot.value = ControlsSnapshot(1, listOf(configurationControl("external")))
-            runCurrent()
-            assertEquals("Queued for a safe point…", vm.state.value.pendingConfigurationLabel)
+            menu.cancel()
+            assertEquals(0, ports.cancelled)
+            assertEquals(original, vm.state.value)
+            assertSame(originalControls, vm.controls.value)
+            val rejection = ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy, "Backend detail")
+            ports.result = RuntimeConfigurationResult.Rejected(rejection, checkNotNull(rejection.message))
             ports.gate?.complete(Unit)
-            assertEquals(RuntimeConfigurationResult.Applied, write.await())
-            assertEquals("Queued for a safe point…", vm.state.value.pendingConfigurationLabel)
-            ports.controlsSnapshot.value = ControlsSnapshot(2, listOf(TurnControl.Compact("compact", null)))
             runCurrent()
-            assertNull(vm.state.value.pendingConfigurationLabel)
+            assertEquals("Backend detail", errors.single().message)
+            assertEquals(1, ports.completed)
+            assertSame(originalControls, vm.controls.value)
+
+            vm.submit(RuntimeMenuSelection.RetryAcpProbe)
+            runCurrent()
+            assertEquals(1, ports.probeRetries)
         }
     }
 
-    test("a queued switch clears the draft only when the persisted tuple reaches the target") {
-        runTest {
-            val ports = QueuedRuntimePorts()
-            val vm = createRuntimeConfigurationViewModel(ports, backgroundScope)
-            val write = async { vm.select(nextModel) }
-            runCurrent()
-            val commandId = ports.submissions.single().commandId
-            assertEquals(RuntimeConfigurationDraft(commandId, nextModel), vm.state.value.configurationDraft)
-            assertEquals("Queued for a safe point…", vm.state.value.pendingConfigurationLabel)
-            assertFalse(write.isCompleted)
-
-            ports.dequeue()
-            ports.updateAppliedModel(nextModel.copy(tier = ServiceTier.Fast))
-            runCurrent()
-            assertFalse(vm.state.value.executionConfigurationQueued)
-            assertFalse(write.isCompleted)
-            ports.updateAppliedModel()
-            assertEquals(RuntimeConfigurationResult.Applied, write.await())
-            assertEquals(nextModel.model, vm.state.value.responsesConfiguration?.model)
-            assertNull(vm.state.value.configurationDraft)
-            assertNull(vm.state.value.pendingConfigurationLabel)
-            assertEquals("Configuration applied.", vm.state.value.configurationFeedback)
-            assertTrue(vm.controls.value.first().triggerLabel.endsWith("(Configuration applied.)"))
+    test("ACP probe diagnostics and retry are available with or without cached options") {
+        val runner = RuntimeRunnerConfiguration.Acp("agy", clientName = "Antigravity", probeError = "peer disconnected")
+        for (options in listOf(emptyList(), listOf(select("mode", "model", "code")))) {
+            val cascade = assertIs<RuntimeMenuControl.Cascade>(projectRuntimeMenuControls(RuntimeConfigurationState(
+                runner, effectiveEnvironmentId = "local", acpClients = listOf(client("agy", options = options)),
+            )).single())
+            val provider = assertIs<RuntimeMenuOption.Branch>(cascade.roots.single())
+            val retry = assertIs<RuntimeMenuOption.Leaf>(provider.children().first())
+            assertEquals(RuntimeMenuSelection.RetryAcpProbe, retry.selection)
+            assertEquals("peer disconnected", retry.description)
+            assertTrue(retry.enabled)
+            assertFalse(cascade.triggerLabel.contains("Options unavailable"))
         }
     }
 
-    test("a matching live TurnError received before admission preserves the exact draft") {
-        runTest {
-            val ports = QueuedRuntimePorts()
-            ports.admissionGate = CompletableDeferred()
-            val vm = createRuntimeConfigurationViewModel(ports, backgroundScope)
-            val write = async { vm.select(nextModel) }
-            runCurrent()
-            val draft = ports.submissions.single()
-            assertTrue(vm.state.value.executionConfigurationQueued)
-            ports.dequeue()
-            val error = TurnError(draft.commandId, "reconfigure_execution", "PROVIDER_UNAVAILABLE", "Provider no longer available.")
-            ports.turnErrors.emit(error.copy(commandId = "another-command"))
-            ports.turnErrors.emit(error)
-            assertFalse(write.isCompleted)
-            ports.admissionGate!!.complete(Unit)
-            assertEquals(RuntimeConfigurationResult.TurnRejected(error), write.await())
-            assertEquals(draft, vm.state.value.configurationDraft)
-            assertEquals(error.message, vm.state.value.configurationFeedback)
-            assertNull(vm.state.value.pendingConfigurationLabel)
-        }
-    }
-
-    test("a fast dequeue without matching rejection or progress reports outcome unknown even with other queued controls") {
-        runTest {
-            val ports = QueuedRuntimePorts()
-            ports.admissionGate = CompletableDeferred()
-            val vm = createRuntimeConfigurationViewModel(ports, backgroundScope)
-            val write = async { vm.select(nextModel) }
-            runCurrent()
-            val draft = ports.submissions.single()
-            ports.controlsSnapshot.value = ControlsSnapshot(3, listOf(configurationControl("another-command")))
-            ports.turnErrors.emit(TurnError("another-command", "reconfigure_execution", "FAILURE", "Unrelated"))
-            ports.admissionGate!!.complete(Unit)
-            assertEquals(RuntimeConfigurationResult.OutcomeUnknown(draft.commandId), write.await())
-            assertEquals(draft, vm.state.value.configurationDraft)
-            assertEquals("Configuration outcome unknown. Check the current configuration.", vm.state.value.configurationFeedback)
-            assertTrue(vm.state.value.executionConfigurationQueued)
-            assertEquals("Queued for a safe point…", vm.state.value.pendingConfigurationLabel)
-            assertTrue(vm.controls.value.first().triggerLabel.contains("outcome unknown"))
-            assertEquals(1, ports.submissions.size)
-        }
-    }
-
-    test("reconnect reconciles against fresh live ACP options, not stale or cached values") {
-        runTest {
-            val ports = QueuedRuntimePorts()
-            val option = AcpConfigOption("model", "Model", currentValue = "target")
-            val initial = RuntimeRunnerConfiguration.Acp(
-                clientConfigId = "agy",
-                configOptions = listOf(option.copy(currentValue = "old")),
-                lastKnownConfigOptions = listOf(option),
-            )
-            ports.runner.value = initial
-            ports.appliedRunner.value = initial
-            val vm = createRuntimeConfigurationViewModel(ports, backgroundScope)
-            val write = async { vm.select(RuntimeMenuSelection.AcpOption(option.id, option.currentValue)) }
-            runCurrent()
-            assertTrue(vm.state.value.executionConfigurationQueued)
-            assertFalse(write.isCompleted)
-
-            ports.controlsSnapshot.value = null
-            ports.appliedRunner.value = null
-            advanceTimeBy(10_000)
-            runCurrent()
-            assertFalse(write.isCompleted)
-            assertFalse(vm.state.value.executionConfigurationQueued)
-            ports.dequeue()
-            val refreshed = initial.copy(configOptions = listOf(option))
-            ports.runner.value = refreshed
-            ports.appliedRunner.value = refreshed
-            assertEquals(RuntimeConfigurationResult.Applied, write.await())
-            assertEquals(refreshed, vm.state.value.runner)
-            assertNull(vm.state.value.configurationDraft)
-            assertEquals("Configuration applied.", vm.state.value.configurationFeedback)
-            assertFalse(vm.state.value.executionConfigurationQueued)
-        }
+    test("replay rejections retain the backend detail and distinct headline") {
+        val error = TurnError("command", "reconfigure_execution", "DIRECT_REPLAY:ContextBudgetExceeded", "Budget 42")
+        assertEquals("The replay exceeds the target runner's context budget. Budget 42", error.configurationRejectionMessage())
     }
 
     test("ACP resolution keeps the session snapshot ahead of client defaults and cache") {
@@ -710,7 +630,7 @@ private data class ModelTuple(
     val tier: ServiceTier,
 )
 
-private open class RuntimePorts : RuntimeConfigurationDependencies, AutoCloseable {
+private class RuntimePorts : RuntimeConfigurationDependencies, AutoCloseable {
     override val runner = MutableStateFlow<RuntimeRunnerConfiguration>(
         RuntimeRunnerConfiguration.Responses(
             providerId = null,
@@ -723,7 +643,6 @@ private open class RuntimePorts : RuntimeConfigurationDependencies, AutoCloseabl
     override val providerCatalog = MutableStateFlow(emptyList<ProviderCatalogEntry>())
     override val effectiveEnvironmentId = MutableStateFlow("local")
     override val acpClients = MutableStateFlow(emptyList<AcpClientConfig>())
-    override val controlsSnapshot = MutableStateFlow<ControlsSnapshot?>(ControlsSnapshot(0, emptyList()))
     val tuples = mutableListOf<ModelTuple>()
     val modes = mutableListOf<RequestUserInputMode>()
     val acpUpdates = mutableListOf<Pair<String, String>>()
@@ -733,6 +652,7 @@ private open class RuntimePorts : RuntimeConfigurationDependencies, AutoCloseabl
     var result: RuntimeConfigurationResult = RuntimeConfigurationResult.Applied
     var cancelled = 0
     var completed = 0
+    var probeRetries = 0
     var borrowedOwnerClosed = false
 
     override suspend fun updateModelConfiguration(
@@ -757,6 +677,10 @@ private open class RuntimePorts : RuntimeConfigurationDependencies, AutoCloseabl
         failure?.let { throw it }
         acpUpdates += configId to value
         waitForReceipt()
+    }
+
+    override fun retryAcpProbe() {
+        probeRetries++
     }
 
     override suspend fun selectAcpConfiguration(
@@ -787,41 +711,6 @@ private open class RuntimePorts : RuntimeConfigurationDependencies, AutoCloseabl
 private val nextModel = RuntimeMenuSelection.ResponsesModel(
     "target-provider", OpenAiModelId("next"), ReasoningEffort.High, ServiceTier.Default,
 )
-
-private fun configurationControl(commandId: String): TurnControl =
-    TurnControl.ReconfigureExecution(commandId, null, ExecutionConfigurationIntent.Patch.Model(nextModel.model))
-
-private class QueuedRuntimePorts : RuntimePorts() {
-    override val appliedRunner = MutableStateFlow<RuntimeRunnerConfiguration?>(runner.value)
-    override val turnErrors = MutableSharedFlow<TurnError>()
-    val submissions = mutableListOf<RuntimeConfigurationDraft>()
-    var admissionGate: CompletableDeferred<Unit>? = null
-
-    override suspend fun submitConfiguration(
-        commandId: String,
-        selection: RuntimeMenuSelection,
-    ): RuntimeConfigurationSubmission {
-        submissions += RuntimeConfigurationDraft(commandId, selection)
-        controlsSnapshot.value = ControlsSnapshot(1, listOf(configurationControl(commandId)))
-        admissionGate?.await()
-        return RuntimeConfigurationSubmission.Accepted(TurnControlAccepted(commandId))
-    }
-
-    fun dequeue() {
-        controlsSnapshot.value = ControlsSnapshot(2, emptyList())
-    }
-
-    fun updateAppliedModel(selection: RuntimeMenuSelection.ResponsesModel = nextModel) {
-        val updated = (runner.value as RuntimeRunnerConfiguration.Responses).copy(
-            providerId = selection.providerId,
-            model = selection.model,
-            reasoning = selection.effort,
-            tier = selection.tier,
-        )
-        runner.value = updated
-        appliedRunner.value = updated
-    }
-}
 
 private fun Throwable.originalFailure(): Throwable = generateSequence(this) { it.cause }.last()
 
@@ -865,6 +754,6 @@ private fun providerEntry(
         compactionStrategy = ProviderCompactionStrategy.LocalSummary(),
         updatedAt = Instant.parse("2026-12-08T00:00:00Z"),
     ),
-    models = models,
+    baseModels = models,
     catalogStatus = ModelCatalogStatus(source = ModelCatalogSource.Remote, modelCount = models.size),
 )

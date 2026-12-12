@@ -100,7 +100,7 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
             val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, global.providerCatalogs), this)
             try {
                 assertEquals(SessionSettingsDataState.Unavailable, source.state.value)
-                assertEquals(SessionSettingsState.Unavailable, vm.state.value)
+                assertEquals(SessionSettingsDataState.Unavailable, vm.state.value)
                 assertFalse(source.tryRenameSession(0, "not a draft name"))
                 assertFalse(
                     source.tryUpdateSettings(
@@ -176,14 +176,14 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                 val defaultPage = if (defaults) RpcNewSessionSettings(observed, this) else null
                 try {
                     if (defaults) defaultPage!!.updateModel(defaultPage.state.value.revision, OpenAiModelId("cancelled"))
-                    else page!!.sessionTitleSettings.setEnabled(true)
+                    else page!!.sessionTitleSettings.setModel(OpenAiModelId("cancelled"))
                     entered.await()
                     cancelCommand.complete(Unit)
                     yield(); yield()
                     assertTrue(coroutineContext[Job]!!.isActive)
                     assertFalse(observed.operationFailure.value)
                     if (defaults) defaultPage!!.updateModel(defaultPage.state.value.revision, OpenAiModelId("must-reject"))
-                    else page!!.sessionTitleSettings.setEnabled(true)
+                    else page!!.sessionTitleSettings.setModel(OpenAiModelId("must-reject"))
                     observed.operationFailure.first { it }
                     assertEquals(1, writes, "Dead consumer must reject, not falsely admit a later write.")
                     assertNotEquals(OpenAiModelId("must-reject"), (services.global.getSettings().newSession.providerConfig as AgentProviderSelection.Responses).model)
@@ -515,9 +515,11 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     vm.settings.first { it.cwd?.path == "/Users/alice" }
                     assertEquals(DirectoryQuery("~", "", "remote-mac"), validateQueries.last())
 
-                    // Selecting an offline daemon cannot change the current target.
+                    // An exact target is retained, but neither home resolution nor submission uses an offline daemon.
                     vm.selectEnvironment("remote-offline")
-                    assertEquals("remote-mac", vm.environmentId.value)
+                    vm.settings.first { it.cwd == AgentCwd("remote-offline", "~") }
+                    assertEquals("remote-offline", vm.environmentId.value)
+                    assertNull(vm.submit(rev))
                     assertEquals(listOf(DirectoryQuery("~", "", "remote-mac")), validateQueries)
 
                     val other = remoteMac.copy(environmentId = EnvironmentId("other-mac"), displayName = "Other Mac")
@@ -536,10 +538,26 @@ val draftAndSettingsBoundaryTest by testSuite(compartment = { TestCompartment.Re
                     assertNull(request.requestUserInputMode)
                     assertNull(request.source)
 
-                    editor.environmentSettings.revokeEnvironment(EnvironmentId("remote-mac"))
-                    vm.environmentId.first { it == "other-mac" }
-                    editor.environmentSettings.revokeEnvironment(other.environmentId)
-                    vm.environmentId.first { it.isEmpty() }
+                    suspend fun removeEnvironment(id: EnvironmentId) {
+                        val settings = editor.environmentSettings
+                        settings.details(id)
+                        val details = settings.state.first {
+                            it.dialog is io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialog.Details
+                        }.dialog as io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialog.Details
+                        settings.requestDelete(details.token)
+                        val deleting = settings.state.first {
+                            it.dialog is io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialog.Deleting
+                        }.dialog as io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialog.Deleting
+                        settings.confirmDelete(deleting.token)
+                    }
+                    removeEnvironment(EnvironmentId("remote-mac"))
+                    vm.environments.first { envs ->
+                        envs.any { it.environmentId == remoteMac.environmentId && it.status == EnvironmentStatus.Revoked }
+                    }
+                    assertEquals("remote-mac", vm.environmentId.value)
+                    removeEnvironment(other.environmentId)
+                    vm.environments.first { envs -> envs.none { it.status == EnvironmentStatus.Online } }
+                    assertEquals("remote-mac", vm.environmentId.value)
 
                 } finally {
                     editor.close()

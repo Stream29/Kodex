@@ -151,6 +151,8 @@ val agentCwdMigrationTest by testSuite {
             }
             db.migrate(v6ToV7Migration)
             assertEquals(7, version())
+            db.migrate(v7ToV8Migration)
+            assertEquals(8, version())
             requireKodexPostgresSchema(db)
             grantReadOnlySqlRole(db, readPgTestEnv().roCredentials.username, enforceReadOnlyRole = false)
 
@@ -265,6 +267,7 @@ val agentCwdMigrationTest by testSuite {
                 db.migrate(providerIdMigration)
             }
             db.migrate(v6ToV7Migration)
+            db.migrate(v7ToV8Migration)
             requireKodexPostgresSchema(db)
         }
     }

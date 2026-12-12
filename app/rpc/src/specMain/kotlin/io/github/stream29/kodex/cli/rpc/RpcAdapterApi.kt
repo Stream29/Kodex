@@ -10,15 +10,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
-import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
@@ -64,8 +60,6 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
-import io.github.stream29.kodex.rpc.models.TurnControlAccepted
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
@@ -149,15 +143,10 @@ public expect class RpcSessionBinding {
     public suspend fun submit(content: List<ContentItem>): Unit
     public suspend fun resume(): Unit
     public suspend fun stop(): Unit
-    public suspend fun forcedCompact(): Int
-    public suspend fun clearPending(): Int
-    public suspend fun submitAskUserAnswer(askId: AskId, response: RequestUserInputResponse): Unit
     public suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): StdoutSlice
     public suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef): Unit
     public suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult
     public suspend fun renameSession(name: String): Unit
-    public suspend fun setAcpConfigOption(configId: String, value: String): List<AcpConfigOption>
-    public suspend fun revertHistory(untilExclusive: Int, selectedCacheNonce: Long): Unit
     public suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId
     public suspend fun readCreatedAt(): Instant?
     public suspend fun readUpdatedAt(): Instant?
@@ -188,6 +177,9 @@ public expect class RpcSessionViews : PersistedSessionViewModelRegistry, AutoClo
     override suspend fun release(rootAgentId: AgentId): Unit
     override suspend fun archive(rootAgentId: AgentId): Unit
     override suspend fun unarchive(rootAgentId: AgentId): Unit
+    override suspend fun completeAgent(
+        agentId: AgentId, outcome: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome,
+    ): Unit
     override suspend fun delete(rootAgentId: AgentId): Boolean
     override suspend fun shutdown(): Unit
 
@@ -295,17 +287,10 @@ public expect class RpcSessionSettingsSource(
     scope: CoroutineScope,
 ) : SessionSettingsDataSource {
     override val state: StateFlow<SessionSettingsDataState>
-    override val controlsSnapshot: StateFlow<ControlsSnapshot?>
-    override val turnErrors: Flow<TurnError>
     override suspend fun tryUpdateSettings(
         expectedRevision: Long,
         settings: KodexAgentSettings,
     ): Boolean
-    override suspend fun submitExecutionConfiguration(
-        expectedRevision: Long,
-        commandId: String,
-        intent: ExecutionConfigurationIntent,
-    ): TurnControlAccepted?
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean
     override fun close(): Unit
 }
@@ -316,17 +301,10 @@ public expect class RpcSessionSettingsSource(
  */
 public expect object UnavailableSessionSettingsDataSource : SessionSettingsDataSource {
     override val state: StateFlow<SessionSettingsDataState>
-    override val controlsSnapshot: StateFlow<ControlsSnapshot?>
-    override val turnErrors: Flow<TurnError>
     override suspend fun tryUpdateSettings(
         expectedRevision: Long,
         settings: KodexAgentSettings,
     ): Boolean
-    override suspend fun submitExecutionConfiguration(
-        expectedRevision: Long,
-        commandId: String,
-        intent: ExecutionConfigurationIntent,
-    ): TurnControlAccepted?
     override suspend fun tryRenameSession(expectedRevision: Long, sessionName: String): Boolean
     override fun close(): Unit
 }

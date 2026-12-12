@@ -2,9 +2,7 @@ package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -40,20 +38,6 @@ internal fun HistoryToolDisclosureMark(
             ),
         contentAlignment = Alignment.CenterStart,
     ) {
-        if (state == HistoryDisclosureState.Loading) {
-            HistoryDisclosureIndicator(state, color)
-        } else {
-            val icon = if (state == HistoryDisclosureState.Expanded) {
-                ToolWindowIcon.ChevronDown
-            } else {
-                ToolWindowIcon.ChevronRight
-            }
-            Icon(
-                imageVector = icon.vector,
-                contentDescription = null,
-                tint = color,
-                modifier = Modifier.size(iconSizeDp),
-            )
-        }
+        HistoryDisclosureIndicator(state, color, iconSize = iconSizeDp)
     }
 }

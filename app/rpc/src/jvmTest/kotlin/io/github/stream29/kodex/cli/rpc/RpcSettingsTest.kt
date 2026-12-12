@@ -48,6 +48,49 @@ private fun queueHook(page: RpcGlobalEditor, hook: NotificationHook, frontend: B
 }
 
 val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("all six startup reads overlap and ACP client configs recover without an environment change") {
+        frontend {
+            val arrived = MutableStateFlow<Set<String>>(emptySet())
+            val release = CompletableDeferred<Unit>()
+            val firstAcp = CompletableDeferred<Unit>()
+            var acpAttempts = 0
+            suspend fun <T> held(name: String, read: suspend () -> T): T {
+                arrived.update { it + name }
+                release.await()
+                return read()
+            }
+            val delegate = services.global
+            val rpc = object : GlobalRpc by delegate {
+                override suspend fun getSettings() = held("settings", delegate::getSettings)
+                override suspend fun listProviders() = held("providers", delegate::listProviders)
+                override suspend fun getProviderCatalogs() = held("catalogs", delegate::getProviderCatalogs)
+                override suspend fun getMcpServers() = held("mcp", delegate::getMcpServers)
+                override suspend fun getEnvironments() = held("environments", delegate::getEnvironments)
+                override suspend fun getFrontendSettings() = held("frontend", delegate::getFrontendSettings)
+                override suspend fun listAcpClientConfigs(): List<io.github.stream29.kodex.acp.contract.AcpClientConfig> {
+                    if (++acpAttempts == 1) {
+                        firstAcp.complete(Unit)
+                        throw io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable("temporary ACP read failure")
+                    }
+                    return emptyList()
+                }
+            }
+            val owner = this
+            val opening = async { RpcGlobalSettings.open(rpc, owner, 80) }
+            withTimeout(5_000) { arrived.first { it.size == 6 } }
+            release.complete(Unit)
+            val global = opening.await()
+            try {
+                firstAcp.await()
+                withTimeout(5_000) { global.acpClientsOrNull.first { it != null } }
+                assertEquals(2, acpAttempts)
+            } finally {
+                global.close()
+                global.join()
+            }
+        }
+    }
+
     for (closing in listOf(true, false)) {
         test("global observation reports live failures without closing the owner, closing=$closing") {
             frontend { supervisorScope {
@@ -107,7 +150,8 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val dependencies = RpcHookSettingsDependencies(
                 global, global.frontend.settings.projectState { it.hooks },
             ) { action ->
-                accepting && queue.submit { action(); global.dismissOperationFailure() }
+                check(accepting)
+                queue.write(action)
             }
             val original = NotificationHook(
                 "same", setOf(NotificationHookType.StopUnhandledError), "echo original", "env-1",
@@ -121,28 +165,31 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 val stale = requireNotNull(dependencies.captureEditor(original.name))
                 val conflictingAdd = requireNotNull(dependencies.captureEditor(null))
                 val admittedAdd = requireNotNull(dependencies.captureEditor(null))
-                assertEquals(SettingsWriteAdmission.Accepted,
-                    stale.save(original.copy(command = "echo stale")))
-                assertEquals(SettingsWriteAdmission.Accepted,
-                    conflictingAdd.save(original.copy(command = "echo conflict")))
-                assertEquals(SettingsWriteAdmission.Accepted,
-                    admittedAdd.save(added))
-                assertEquals(SettingsWriteAdmission.Accepted,
-                    dependencies.delete(original))
+                val staleWrite = async(start = CoroutineStart.UNDISPATCHED) {
+                    assertFailsWith<IllegalStateException> { stale.save(original.copy(command = "echo stale")) }
+                }
+                val duplicate = async(start = CoroutineStart.UNDISPATCHED) {
+                    assertFailsWith<IllegalStateException> { conflictingAdd.save(original.copy(command = "echo conflict")) }
+                }
+                val add = async(start = CoroutineStart.UNDISPATCHED) { admittedAdd.save(added) }
+                val remove = async(start = CoroutineStart.UNDISPATCHED) {
+                    assertFailsWith<IllegalStateException> { dependencies.delete(original) }
+                }
                 stale.release()
                 conflictingAdd.release()
                 admittedAdd.release()
-                assertIs<SettingsWriteAdmission.Rejected>(
-                    admittedAdd.save(added.copy(command = "echo too late")),
-                )
+                assertFailsWith<IllegalStateException> { admittedAdd.save(added.copy(command = "echo too late")) }
                 // Mutate the backend-managed frontend projection before queued closures execute.
                 store.update { it.copy(hooks = listOf(replacement)) }
                 accepting = false
                 queue.close { drained.complete(Unit) }
                 store.settings.first { it.hooks == listOf(replacement) }
-                global.reportOperationFailure(IllegalStateException("safe test failure"))
                 proceed.complete(Unit)
                 drained.await()
+                assertContains(staleWrite.await().message.orEmpty(), "changed")
+                assertContains(duplicate.await().message.orEmpty(), "already exists")
+                add.await()
+                assertContains(remove.await().message.orEmpty(), "changed")
                 store.settings.first { it.hooks == listOf(replacement, added) }
                 assertEquals(listOf(replacement, added), services.global.getFrontendSettings().hooks)
                 assertEquals(null, global.operationFailure.value)
@@ -219,11 +266,11 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                     global.settings.editField(
                         initial,
                         { it.sessionTitle },
-                        { it.copy(sessionTitle = initial.copy(enabled = true)) },
+                        { it.copy(sessionTitle = initial.copy(model = OpenAiModelId("persisted-title"))) },
                         global::ensureActive,
                     ),
                 )
-                global.settings.first { it.sessionTitle.enabled }
+                global.settings.first { it.sessionTitle.model == OpenAiModelId("persisted-title") }
                 store.settings.first { it.hooks == hooks }
                 assertEquals(store.settings.value, services.global.getFrontendSettings())
                 assertEquals(17 to 29, global.sidebarWidths.value)
@@ -275,8 +322,8 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val view = views.open(services.global.spawnFixtureSession(home.toString()))
             val source = RpcSessionSettingsSource(view, this)
             val vm = createSessionSettingsViewModel(SessionSettingsDependencies(source, MutableStateFlow(emptyList())), this)
-            val initial = assertIs<SessionSettingsState.Available>(vm.state.value).snapshot
-            vm.updateRequestUserInputMode(initial.revision, RequestUserInputMode.NoQuestion)
+            val initial = assertIs<SessionSettingsDataState.Available>(vm.state.value).snapshot
+            vm.updateAutoCompactionTokenLimit(initial.revision, 100_000L)
             calls.first { it > 0 }
             vm.close()
             val stopped = calls.value
@@ -306,12 +353,11 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val global = RpcGlobalSettings.open(services.global, this, 120)
             val page = RpcGlobalEditor(global, services.global, this, home.toString())
             try {
-                page.sessionTitleSettings.setEnabled(true)
                 page.sessionTitleSettings.setModel(OpenAiModelId("title-model"))
                 page.applicationPreferences.setNewLineKey(NewLineKey.Enter)
                 page.applicationPreferences.setLeftWidth(19)
                 page.sessionTitleSettings.state.first {
-                    it.enabled && it.effectiveModel == OpenAiModelId("title-model")
+                    it.effectiveModel == OpenAiModelId("title-model")
                 }
                 page.applicationPreferences.state.first { it.newLineKey == NewLineKey.Enter && it.leftWidth == 19 }
                 val envId = global.environments.first { it.isNotEmpty() }.first().environmentId.value
@@ -323,8 +369,8 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 assertEquals(listOf(hook), loaded.current.frontend.hooks)
                 assertEquals(OpenAiModelId("title-model"), services.global.getSettings().sessionTitle.model)
                 page.close()
-                page.sessionTitleSettings.setEnabled(false)
-                assertTrue(services.global.getSettings().sessionTitle.enabled)
+                page.sessionTitleSettings.setModel(OpenAiModelId("ignored-after-close"))
+                assertEquals(OpenAiModelId("title-model"), services.global.getSettings().sessionTitle.model)
             } finally { page.close(); global.close(); global.join() }
         }
     }
@@ -347,13 +393,13 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val global = RpcGlobalSettings.open(services.global, this, 80)
             val page = RpcGlobalEditor(global, services.global, this, home.toString())
             try {
-                page.sessionTitleSettings.setEnabled(true)
+                page.sessionTitleSettings.setModel(OpenAiModelId("title-model"))
                 entered.await()
                 page.close()
                 proceed.complete(Unit)
-                global.settings.first { it.sessionTitle.enabled }
+                global.settings.first { it.sessionTitle.model == OpenAiModelId("title-model") }
                 assertEquals(1, calls)
-                assertTrue(services.global.getSettings().sessionTitle.enabled)
+                assertEquals(OpenAiModelId("title-model"), services.global.getSettings().sessionTitle.model)
             } finally { proceed.complete(Unit); page.close(); global.close(); global.join() }
         }
     }
@@ -569,7 +615,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             } finally { page.close(); global.close(); global.join() }
         }
     }
-    test("a failed global write remains visible after popup close and clears on success") {
+    test("a global write failure after popup close does not appear on the reopened page") {
         val entered = CompletableDeferred<Unit>()
         val proceed = CompletableDeferred<Unit>()
         var reject = true
@@ -589,17 +635,17 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val global = RpcGlobalSettings.open(services.global, this, 80)
             val page = RpcGlobalEditor(global, services.global, this, home.toString())
             try {
-                page.sessionTitleSettings.setEnabled(true)
+                val initialModel = global.settings.value.sessionTitle.model
+                page.sessionTitleSettings.setModel(OpenAiModelId("title-model"))
                 entered.await()
                 page.close()
                 proceed.complete(Unit)
-                global.operationFailure.first { it != null }
-                assertFalse(services.global.getSettings().sessionTitle.enabled)
+                assertEquals(initialModel, services.global.getSettings().sessionTitle.model)
                 val reopened = RpcGlobalEditor(global, services.global, this, home.toString())
                 try {
-                    assertTrue(reopened.operationFailure.value != null)
-        reopened.sessionTitleSettings.setEnabled(true)
-                    global.settings.first { it.sessionTitle.enabled }
+                    assertNull(reopened.operationFailure.value)
+                    reopened.sessionTitleSettings.setModel(OpenAiModelId("title-model"))
+                    global.settings.first { it.sessionTitle.model == OpenAiModelId("title-model") }
                     global.operationFailure.first { it == null }
                     reopened.dismissOperationFailure()
                     assertEquals(null, global.operationFailure.value)
@@ -638,7 +684,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 assertTrue(view.current().settings.compareAndSet(old, old.copy(instructions = "external")))
                 view.current().settings.first { it.instructions == "external" }
                 assertTrue(source.tryRenameSession(before.revision, "edited"))
-                view.current().settings.first { it.name == "edited" }
+                view.name.first { it == "edited" }
                 assertEquals("external", view.current().settings.value.instructions)
             } finally { source.close() }
         }
@@ -651,7 +697,7 @@ val rpcSettingsTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 global.settings.first { (it.newSession.providerConfig as AgentProviderSelection.Responses).model == OpenAiModelId("shared") }
                 assertTrue(services.global.getSessionCatalog(true).isEmpty())
                 val view = assertNotNull(draft.submit(draft.composer.update("first"), views::open))
-                assertEquals("Session ${view.rootAgentId}", view.current().settings.value.name)
+                assertEquals("Session ${view.rootAgentId}", view.name.value)
                 assertEquals(OpenAiModelId("shared"), (view.current().settings.value.runner as AgentRunnerSettings.Responses).providerConfig.model)
                 val source = RpcSessionSettingsSource(view, this)
                 try {

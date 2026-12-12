@@ -9,7 +9,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
-import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -174,44 +173,31 @@ public interface AgentViewModel :
     public val latestResponseTpsSample: StateFlow<ResponseTpsSample?> get() = noResponseTpsSample
     public val pendingSteer: StateFlow<List<AgentCommit.Steerable>>
     public val historyAction: StateFlow<AgentHistoryActionState>
-    /** Borrow the feedback of the binding's [AgentTimelineControls], not another renderer-owned tracker. */
-    public val timelineControlFeedback: StateFlow<AgentTimelineControlFeedback?>
+    /** True while the binding owns a pending timeline command. */
+    public val timelineCommandInProgress: StateFlow<Boolean> get() = noTimelineCommandInProgress
     public val lifecycle: StateFlow<AgentLifecycleState>
     /** Non-ready values retain the last view and draft, but cannot authorize core commands. */
     public val coreSync: StateFlow<AgentCoreSyncState> get() = defaultAgentCoreSyncState()
-    /** Daemon binding of this Agent's root Session, or empty until loaded. */
+    /** Committed environment of this Agent, or empty until loaded. */
     public val environmentId: StateFlow<String>
         get() = defaultAgentEnvironmentIdState()
-    /** Live status snapshot for [environmentId] when present in the Backend's environment inventory. */
+    /** Live descriptor for `(pendingWorkspace ?: settings.cwd).environmentId`, when known. */
     public val environment: StateFlow<EnvironmentDescriptor?>
         get() = defaultAgentEnvironmentDescriptorState()
-    /** Atomic `(environmentId, workingDirectory)` snapshot when backed by a workspace-aware store. */
-    public val workspace: StateFlow<AgentCwd?>
-        get() = defaultAgentWorkspaceState()
-    /** Frontend-only workspace awaiting an explicit provider; [workspace] remains committed. */
+    /** Frontend-only workspace awaiting an explicit provider; `settings.cwd` remains committed. */
     public val pendingWorkspace: StateFlow<AgentCwd?>
-        get() = defaultAgentWorkspaceState()
-    /** Synchronization state of background workspace reads and change notifications. */
-    public val workspaceSyncState: StateFlow<AgentWorkspaceSyncState>
-        get() = defaultAgentWorkspaceSyncState()
+        get() = defaultAgentPendingWorkspaceState()
 
-    /**
-     * Requests manual recovery of background workspace synchronization for this exact Agent binding.
-     *
-     * Coalesces concurrent recovery attempts, reopens a stopped workspace change subscription when
-     * needed, and never replays workspace writes.
-     */
-    public fun retryWorkspaceSync(): Unit = Unit
+    /** Discards the local draft without changing the committed execution binding. */
+    public fun cancelPendingWorkspace(): Unit = Unit
 
     /**
      * Atomically updates workspace environment and directory when supported by the backend, or delegates
      * same-environment path updates to [updateWorkingDirectory].
      * An incompatible ACP move may be staged locally until a provider is selected.
      *
-     * Rejects edits while [workspaceSyncState] is not [AgentWorkspaceSyncState.Synced] so an
-     * unconfirmed workspace snapshot is never used as a write baseline.
-     *
-     * @throws IllegalStateException when [workspaceSyncState] is not [AgentWorkspaceSyncState.Synced].
+     * @throws IllegalStateException when [coreSync] is not [AgentCoreSyncState.Ready] or the
+     * expected location no longer matches the displayed workspace.
      */
     public suspend fun updateWorkspace(
         expectedEnvironmentId: String,
@@ -219,8 +205,10 @@ public interface AgentViewModel :
         targetEnvironmentId: String,
         targetWorkingDirectory: String,
     ): AgentCwd {
-        check(workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
-            "Workspace is unsynced. Retry workspace sync before changing the working directory."
+        check(coreSync.value == AgentCoreSyncState.Ready) { "The Agent is not synchronized." }
+        val displayed = pendingWorkspace.value ?: settings.value.cwd
+        check(displayed.environmentId == expectedEnvironmentId && displayed.path == expectedWorkingDirectory) {
+            "The working directory changed. Open the picker again."
         }
         require(targetEnvironmentId == expectedEnvironmentId) {
             "Cross-environment workspace updates are not supported by this Agent view."
@@ -238,22 +226,6 @@ public interface AgentViewModel :
     ): KodexAgentSettings = throw UnsupportedOperationException(
         "Execution reconfiguration is not supported by this Agent view.",
     )
-
-    /** Sets one live ACP config option (`A40`) on an active ACP session. */
-    public suspend fun setAcpConfigOption(
-        configId: String,
-        value: String,
-    ): Unit = throw UnsupportedOperationException(
-        "ACP config options are not supported by this Agent view.",
-    )
-
-    /**
-     * Submits content to this exact Agent address; accepted append is not replayed on recovery.
-     *
-     * @throws CancellationException when this owner/binding is closed or the caller stops waiting.
-     * @throws Exception when append/steer fails; caller cancellation stops waiting.
-     */
-    public suspend fun submit(content: List<ContentItem>): Unit
 
     /**
      * Starts waiting for a backend-owned continuation; closing this view only cancels the wait.
@@ -351,3 +323,4 @@ public interface AgentViewModel :
 }
 
 private val noResponseTpsSample = MutableStateFlow<ResponseTpsSample?>(null).asStateFlow()
+private val noTimelineCommandInProgress = MutableStateFlow(false).asStateFlow()

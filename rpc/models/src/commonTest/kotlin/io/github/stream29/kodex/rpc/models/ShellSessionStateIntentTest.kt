@@ -4,35 +4,35 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
 val shellSessionStateIntentTest by testSuite {
-    test("ExecCommandArguments preserves valid single-line intent name and rejects missing or invalid names on the wire") {
-        val decoded = Json.decodeFromString<ExecCommandArguments>(
-            """{"cmd":"pwd","yield_time_ms":10,"name":" 检查日志 🧪 "}""",
+    test("SpawnTerminalArguments preserves valid single-line intent name and rejects missing or invalid names on the wire") {
+        val decoded = Json.decodeFromString<SpawnTerminalArguments>(
+            """{"cmd":"pwd","timeout":10,"name":" 检查日志 🧪 "}""",
         )
         assertEquals(" 检查日志 🧪 ", decoded.name)
         assertEquals(
             decoded,
-            Json.decodeFromString<ExecCommandArguments>(Json.encodeToString(ExecCommandArguments.serializer(), decoded)),
+            Json.decodeFromString<SpawnTerminalArguments>(Json.encodeToString(SpawnTerminalArguments.serializer(), decoded)),
         )
 
         for (missingOrNullField in listOf("", ",\"name\":null")) {
             assertFailsWith<SerializationException> {
-                Json.decodeFromString<ExecCommandArguments>(
-                    """{"cmd":"pwd","yield_time_ms":10$missingOrNullField}""",
+                Json.decodeFromString<SpawnTerminalArguments>(
+                    """{"cmd":"pwd","timeout":10$missingOrNullField}""",
                 )
             }
         }
 
         for (invalidNameField in listOf(",\"name\":\"\"", ",\"name\":\" 检查\\n日志 🧪 \"")) {
             assertFailsWith<IllegalArgumentException> {
-                Json.decodeFromString<ExecCommandArguments>(
-                    """{"cmd":"pwd","yield_time_ms":10$invalidNameField}""",
+                Json.decodeFromString<SpawnTerminalArguments>(
+                    """{"cmd":"pwd","timeout":10$invalidNameField}""",
                 )
             }
         }

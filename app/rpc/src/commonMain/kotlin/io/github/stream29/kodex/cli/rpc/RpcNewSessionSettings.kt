@@ -6,7 +6,6 @@ import io.github.stream29.kodex.app.settings.contract.*
 import io.github.stream29.kodex.app.settings.createNewSessionDefaultsViewModel
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.openai.*
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 
 public actual fun RpcNewSessionSettings(
@@ -36,7 +35,6 @@ private class RpcNewSessionDefaultsDependencies(
     private var closed = false
     override val defaults = global.settings.projectState { it.newSession }
     override val providerCatalogs = global.providerCatalogs
-    override val operationFailure = global.hasOperationFailure
     override val environments = global.environments
     override val acpClients = global.acpClients
 
@@ -54,15 +52,13 @@ private class RpcNewSessionDefaultsDependencies(
         expected: F,
         select: (KodexNewSessionSettings) -> F,
         replace: (KodexNewSessionSettings) -> KodexNewSessionSettings,
-    ): Boolean {
-        if (closed) return false
-        return updates.submit {
-            try {
-                global.settings.editField(expected, { select(it.newSession) },
-                    { it.copy(newSession = replace(it.newSession)) }, global::ensureActive)
-                global.dismissOperationFailure()
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (failure: Throwable) { reportFailure(failure) }
+    ) {
+        check(!closed) { "The New Session defaults editor is closed." }
+        updates.enqueue(global.captureFailureReporter()) {
+            check(global.settings.editField(expected, { select(it.newSession) },
+                { it.copy(newSession = replace(it.newSession)) }, global::ensureActive)) {
+                "The New Session defaults changed before this edit was applied."
+            }
         }
     }
     private fun <F> admitResponses(

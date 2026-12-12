@@ -4,9 +4,11 @@ import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.settings.contract.AccessSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.AccessTokenReveal
 import io.github.stream29.kodex.app.ui.*
+import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.rpc.models.AccessDeviceRole
 import io.github.stream29.kodex.rpc.models.AccessDeviceToken
 import io.github.stream29.kodex.rpc.models.CreateAccessDeviceToken
+import kotlinx.datetime.TimeZone
 import kotlin.time.Clock
 import kotlin.time.Instant
 
@@ -18,22 +20,26 @@ internal fun AccessSettingsContent(
     revealingToken: Boolean,
 ) {
     val state by viewModel.state.collectAsState()
-    val enabled = !state.busy && !revealingToken
+    val enabled = !state.busy && !state.refreshing && !revealingToken
     val fields = renderer.fields
     var passkeyLabel by remember(viewModel) { mutableStateOf("") }
 
     state.error?.let { UiProse(it, UiTextRole.Error) }
-    state.notice?.let { UiText(it, UiTextRole.Supporting) }
-    fields.AccessAction(if (state.busy) "Working…" else "Refresh access metadata", viewModel::refresh, enabled = enabled)
+    fields.AccessAction(
+        if (state.refreshing) "Refreshing access metadata…" else "Refresh access metadata",
+        viewModel::refresh,
+        enabled = enabled,
+    )
+    val zone = TimeZone.currentSystemDefault()
 
     fields.Section("Device tokens") {
         when (val tokens = state.tokens) {
-            null -> if (!state.busy) UiText("Device token metadata is unavailable.", UiTextRole.Supporting)
+            null -> if (!state.refreshing) UiText("Device token metadata is unavailable.", UiTextRole.Supporting)
             else -> if (tokens.isEmpty()) UiText("No device tokens.", UiTextRole.Supporting) else {
                 val now = Clock.System.now()
                 tokens.forEach { token ->
                     key(token.id) {
-                        fields.Item(safeLabel(token.label), tokenDescription(token, now), enabled) {
+                        fields.Item(safeLabel(token.label), tokenDescription(token, now, zone), enabled) {
                             if (token.revokedAt == null) {
                                 fields.AccessAction("Revoke", onClick = {
                                     presentation.dialog = AccessDialog.Confirm(
@@ -53,13 +59,14 @@ internal fun AccessSettingsContent(
 
     fields.Section("Passkeys") {
         when (val passkeys = state.passkeys) {
-            null -> if (!state.busy) UiText("Passkey metadata is unavailable.", UiTextRole.Supporting)
+            null -> if (!state.refreshing) UiText("Passkey metadata is unavailable.", UiTextRole.Supporting)
             else -> if (passkeys.isEmpty()) UiText("No passkeys.", UiTextRole.Supporting) else {
                 passkeys.forEach { passkey ->
                     key(passkey.id) {
                         fields.Item(
                             safeLabel(passkey.label),
-                            "Created ${passkey.createdAt}; last used ${passkey.lastUsedAt ?: "never"}",
+                            "Created ${formatPopupTimestamp(passkey.createdAt, zone)}; last used " +
+                                (passkey.lastUsedAt?.let { formatPopupTimestamp(it, zone) } ?: "never"),
                             enabled,
                         ) {
                             fields.AccessAction("Delete", onClick = {
@@ -114,27 +121,37 @@ internal fun AccessDialogHost(
     val dismiss = { presentation.dialog = null }
     when (val dialog = presentation.dialog) {
         null -> Unit
-        AccessDialog.Password -> root.Modal(SettingsModalFrame.Access, "Change password", dismiss) {
+        AccessDialog.Password -> root.Modal(SettingsModalFrame.Access, "Change password", {
+            if (!viewModel.state.value.busy) dismiss()
+        }) {
+            val state by viewModel.state.collectAsState()
             var current by remember { mutableStateOf("") }
             var replacement by remember { mutableStateOf("") }
             var confirmation by remember { mutableStateOf("") }
-            renderer.PasswordField("Current password", current) { current = it }
-            renderer.PasswordField("New password", replacement) { replacement = it }
-            renderer.PasswordField("Confirm new password", confirmation) { confirmation = it }
+            var error by remember { mutableStateOf<String?>(null) }
+            renderer.PasswordField("Current password", current, autoFocus = true, readOnly = state.busy) { current = it }
+            renderer.PasswordField("New password", replacement, readOnly = state.busy) { replacement = it }
+            renderer.PasswordField("Confirm new password", confirmation, readOnly = state.busy) { confirmation = it }
             if (confirmation.isNotEmpty() && replacement != confirmation) {
                 UiText("The new passwords do not match.", UiTextRole.Error)
             }
+            error?.let { UiProse(it, UiTextRole.Error) }
             UiActions {
-                fields.AccessAction("Cancel", dismiss, autoFocus = true)
-                fields.AccessAction("Change password", onClick = {
-                    val old = current
-                    val new = replacement
-                    current = ""
-                    replacement = ""
-                    confirmation = ""
-                    dismiss()
-                    viewModel.changePassword(old, new)
-                }, enabled = current.isNotEmpty() && replacement.isNotEmpty() && replacement == confirmation,
+                fields.AccessAction("Cancel", { if (!viewModel.state.value.busy) dismiss() }, enabled = !state.busy)
+                fields.AccessAction(if (state.busy) "Changing password…" else "Change password", onClick = {
+                    if (!viewModel.state.value.busy && !viewModel.state.value.refreshing) {
+                        error = null
+                        viewModel.changePassword(current, replacement) { failure ->
+                            if (failure == null) {
+                                current = ""
+                                replacement = ""
+                                confirmation = ""
+                                dismiss()
+                            } else error = failure
+                        }
+                    }
+                }, enabled = !state.busy && !state.refreshing && current.isNotEmpty() &&
+                    replacement.isNotEmpty() && replacement == confirmation,
                     role = UiActionRole.Primary)
             }
         }
@@ -167,7 +184,7 @@ internal fun AccessDialogHost(
 private fun CreateTokenFields(
     fields: SettingsRenderer,
     enabled: Boolean,
-    create: (CreateAccessDeviceToken) -> Unit,
+    create: (CreateAccessDeviceToken, () -> Unit) -> Unit,
 ) {
     var label by remember { mutableStateOf("") }
     var role by remember { mutableStateOf(AccessDeviceRole.Frontend) }
@@ -193,7 +210,12 @@ private fun CreateTokenFields(
     if (!validExpiry) UiText("Enter a lifetime between 1 and 3650 days.", UiTextRole.Error)
     fields.AccessAction("Create token", onClick = {
         create(CreateAccessDeviceToken(label.trim(), role,
-            environmentId.trim().takeIf { role == AccessDeviceRole.Agent }, days))
+            environmentId.trim().takeIf { role == AccessDeviceRole.Agent }, days)) {
+            label = ""
+            role = AccessDeviceRole.Frontend
+            environmentId = ""
+            expires = ""
+        }
     }, enabled = enabled && valid, role = UiActionRole.Primary)
 }
 
@@ -214,13 +236,13 @@ internal sealed interface AccessDialog {
 private fun validLabel(label: String): Boolean = label.length in 1..128 && label.none(Char::isISOControl)
 private fun safeLabel(label: String): String = label.map { if (it.isISOControl()) '�' else it }.joinToString("")
 
-private fun tokenDescription(token: AccessDeviceToken, now: Instant): String = buildString {
+private fun tokenDescription(token: AccessDeviceToken, now: Instant, zone: TimeZone): String = buildString {
     append(if (token.role == AccessDeviceRole.Agent) "agent" else "frontend")
     token.environmentId?.let { append("; Environment ").append(safeLabel(it)) }
-    append("; Created ").append(token.createdAt)
+    append("; Created ").append(formatPopupTimestamp(token.createdAt, zone))
     val revoked = token.revokedAt
     val expires = token.expiresAt
     if (expires == null) append("; No expiry")
-    else append(if (expires <= now) "; Expired " else "; Expires ").append(expires)
-    if (revoked != null) append("; Revoked ").append(revoked)
+    else append(if (expires <= now) "; Expired " else "; Expires ").append(formatPopupTimestamp(expires, zone))
+    if (revoked != null) append("; Revoked ").append(formatPopupTimestamp(revoked, zone))
 }

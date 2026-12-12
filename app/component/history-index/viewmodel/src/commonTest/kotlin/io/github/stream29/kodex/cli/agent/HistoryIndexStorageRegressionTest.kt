@@ -8,6 +8,8 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
@@ -63,6 +65,52 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val historyIndexViewModelTest by testSuite {
+    test("a failed older page recovers at the same head and resumes paging") {
+        val backing = HistoryTestStorage(testIndexSettings("retry"))
+        repeat(201) { backing.commit(StableUserMessage(listOf(ContentItem.InputText("row $it")))) }
+        val outage = IllegalStateException("history proxy returned 503")
+        val ready = MutableStateFlow(true)
+        val epoch = MutableStateFlow(0L)
+        val readStorage = object : KodexAgentStorage by backing {
+            override suspend fun getLastCommitsIn(
+                range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
+            ): List<IndexedAgentCommit> {
+                if (!ready.value) throw outage
+                return backing.getLastCommitsIn(range, types, limit, expectedRevertClock)
+            }
+        }
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        val model = createHistoryIndexViewModel(object : HistoryIndexDependencies {
+            override val storage = readStorage
+            override val latestIndex = backing.latestIndexFlow
+            override val cacheNonce = null
+            override val externalWrite = MutableStateFlow(false)
+            override val recoverySignal = epoch
+            override val coreReady = ready
+            override val isRetryableFailure: (Throwable) -> Boolean = { it.message == outage.message }
+            override fun requestScrollToStorageIndex(index: Int) = Unit
+        }, scope)
+        try {
+            withContext(Dispatchers.Default) {
+                withTimeout(5.seconds) {
+                    val initial = model.window.first { it.indexes.isNotEmpty() }
+                    ready.value = false
+                    model.onRowVisible(initial.generation, initial.indexes.first())
+                    assertTrue(model.loadFailure.first { it != null }?.isOlderPage == true)
+                    ready.value = true
+                    epoch.value++
+                    val recovered = model.window.first { it.indexes.size > initial.indexes.size }
+                    assertNull(model.loadFailure.value)
+                    model.onRowVisible(recovered.generation, recovered.indexes.first())
+                    model.window.first { it.indexes.size > recovered.indexes.size }
+                }
+            }
+        } finally {
+            model.close()
+            scope.cancelAndJoin()
+        }
+    }
+
     test("message commits advance the head but are not index entries or checkout targets") {
         val storage = HistoryTestStorage(testIndexSettings("commit-notes"))
         val prompt = storage.commit(StableUserMessage(listOf(ContentItem.InputText("prompt"))))
@@ -147,16 +195,19 @@ val historyIndexViewModelTest by testSuite {
             assertFalse(model.checkOut(window.generation, acpTool))
             val spawn = assertNotNull(window.entryAtOrNull(entered))
             assertEquals(AgentId(90), spawn.createdChildAgentId)
-            assertEquals("Reviewer (spawned)", spawn.summary)
+            assertEquals("Subagent Reviewer (#90) created", spawn.summary)
+            assertEquals("Subagent created", spawn.detail.titleOverride)
             val legacySpawn = assertNotNull(window.entryAtOrNull(legacy))
             assertEquals(AgentId(91), legacySpawn.createdChildAgentId)
             assertEquals("Subagent #91 created", legacySpawn.summary)
+            assertEquals("Subagent created", legacySpawn.detail.titleOverride)
             assertTrue(window.entries.none { '\u00B7' in it.summary || '\u00B7' in it.detail.content })
             assertFalse("inspect the output" in spawn.detail.content)
             val notice = assertNotNull(window.entryAtOrNull(completed))
             assertNull(notice.createdChildAgentId)
             assertEquals(HistoryIndexEntryKind.AgentMessage, notice.kind)
-            assertEquals("Subagent #90 completed", notice.detail.content)
+            assertEquals("Subagent completed", notice.detail.titleOverride)
+            assertEquals("Subagent #90 completed (success)", notice.detail.content)
             assertTrue(model.checkOut(window.generation, completed))
             assertEquals(listOf(completed), scrolled)
         } finally {

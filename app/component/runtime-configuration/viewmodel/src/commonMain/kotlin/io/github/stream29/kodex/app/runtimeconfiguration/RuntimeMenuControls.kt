@@ -18,8 +18,7 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
     }
     val clients = state.acpClients.filter { environmentId.isNotEmpty() && it.environmentId == environmentId }
     val activeClient = clients.firstOrNull { it.id == acp?.clientConfigId }
-    val acpUnavailable = acp?.unavailableReason != null ||
-        (acp != null && environmentId.isNotEmpty() && activeClient == null)
+    val acpUnavailable = acp?.unavailableReason != null
     val acpOffline = acp != null && (!acp.online || activeClient?.online == false)
     val triggerLabel = when (runner) {
         is RuntimeRunnerConfiguration.Responses -> formatResponsesTriggerLabel(
@@ -44,9 +43,8 @@ public actual fun projectRuntimeMenuControls(state: RuntimeConfigurationState): 
     return buildList {
         add(RuntimeMenuControl.Cascade(
             id = RuntimeMenuControl.ProviderModelId,
-            fieldLabel = "Provider / Model",
-            triggerLabel = listOfNotNull(state.pendingConfigurationLabel, state.configurationFeedback)
-                .fold(triggerLabel) { label, feedback -> "$label ($feedback)" },
+            fieldLabel = "Runtime",
+            triggerLabel = triggerLabel,
             roots = roots,
             warning = runner is RuntimeRunnerConfiguration.Unselected || responses?.unavailableReason != null ||
                 acpUnavailable || acpOffline || acp?.probeError != null,
@@ -169,7 +167,16 @@ private fun buildAcpRoot(client: AcpClientConfig, active: RuntimeRunnerConfigura
     val online = client.online && active?.online != false
     val options = if (online) acpOptions(client, active) else emptyList()
     val overrides = active?.configOverrides ?: client.defaults
-    if (!online || options.isEmpty()) {
+    val retry = active?.probeError?.takeIf { online }?.let { message ->
+        RuntimeMenuOption.Leaf(
+            key = RuntimeMenuSelection.RetryAcpProbe,
+            label = "Retry loading options",
+            selected = false,
+            selection = RuntimeMenuSelection.RetryAcpProbe,
+            description = message,
+        )
+    }
+    if (!online || (options.isEmpty() && retry == null)) {
         return RuntimeMenuOption.Leaf(
             key = key,
             label = if (online) client.name else "${client.name} (offline)",
@@ -183,8 +190,12 @@ private fun buildAcpRoot(client: AcpClientConfig, active: RuntimeRunnerConfigura
         key = key,
         label = client.name,
         selected = active != null,
-        initialChildKey = options.first().preferredChoice(client, active),
-        children = { buildAcpChoices(client, active, options, 0, overrides, active != null) },
+        initialChildKey = retry?.key ?: options.first().preferredChoice(client, active),
+        children = {
+            val choices = if (options.isEmpty()) emptyList() else
+                buildAcpChoices(client, active, options, 0, overrides, active != null)
+            listOfNotNull(retry) + choices
+        },
     )
 }
 
@@ -252,11 +263,9 @@ private fun acpTriggerLabel(
     unavailable: Boolean,
     offline: Boolean,
 ): String {
-    val name = runner.clientName?.takeIf(String::isNotBlank) ?: client?.name?.takeIf(String::isNotBlank) ?: "ACP"
+    val name = runner.clientName?.takeIf(String::isNotBlank) ?: client?.name?.takeIf(String::isNotBlank) ?: "Provider"
     if (unavailable) return "$name (unavailable)"
     if (offline) return "$name (offline)"
-    if (runner.probingOptions) return "$name (Loading options…)"
-    if (runner.probeError != null) return "$name (Options unavailable)"
     val summary = acpOptions(client, runner).map { option ->
         val value = option.effectiveValue(client, runner)
         option.displayValue(value)

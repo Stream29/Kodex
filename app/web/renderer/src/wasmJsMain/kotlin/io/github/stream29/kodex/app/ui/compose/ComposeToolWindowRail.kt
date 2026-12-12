@@ -49,6 +49,7 @@ internal fun ComposeToolWindowRail(
     onToggle: (ToolWindowId) -> Unit,
     modifier: Modifier = Modifier,
     itemFocusRequester: (ToolWindowId) -> FocusRequester? = { null },
+    workspaceAvailable: Boolean = false,
 ) {
     val colors = MaterialTheme.colorScheme
     val isLtr = LocalLayoutDirection.current == LayoutDirection.Ltr
@@ -67,10 +68,14 @@ internal fun ComposeToolWindowRail(
         verticalArrangement = Arrangement.spacedBy(4.dp),
     ) {
         val ordered = when (side) {
-            ToolWindowSide.Left -> listOf(ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules)
-            ToolWindowSide.Right -> listOf(ToolWindowId.SessionConfig, ToolWindowId.HistoryIndex, ToolWindowId.Subagents, ToolWindowId.TerminalSessions)
+            ToolWindowSide.Left -> listOf(ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules, ToolWindowId.Files)
+            ToolWindowSide.Right -> listOf(
+                ToolWindowId.SessionConfig, ToolWindowId.HistoryIndex, ToolWindowId.Subagents,
+                ToolWindowId.TerminalSessions, ToolWindowId.Preview,
+            )
         }
         for (id in ordered) {
+            if (!workspaceAvailable && (id == ToolWindowId.Files || id == ToolWindowId.Preview)) continue
             val label = when (id) {
                 ToolWindowId.Sessions -> "Sessions"
                 ToolWindowId.Tasks -> "Tasks"
@@ -79,6 +84,8 @@ internal fun ComposeToolWindowRail(
                 ToolWindowId.HistoryIndex -> "History Index"
                 ToolWindowId.Subagents -> "Subagents"
                 ToolWindowId.TerminalSessions -> "Terminal"
+                ToolWindowId.Files -> "Files"
+                ToolWindowId.Preview -> "Preview"
             }
             val icon = when (id) {
                 ToolWindowId.Sessions -> ToolWindowIcon.Sessions
@@ -88,6 +95,8 @@ internal fun ComposeToolWindowRail(
                 ToolWindowId.HistoryIndex -> ToolWindowIcon.History
                 ToolWindowId.Subagents -> ToolWindowIcon.Subagents
                 ToolWindowId.TerminalSessions -> ToolWindowIcon.Terminal
+                ToolWindowId.Files -> ToolWindowIcon.Folder
+                ToolWindowId.Preview -> ToolWindowIcon.Preview
             }
             val itemModifier = itemFocusRequester(id)?.let { Modifier.focusRequester(it) } ?: Modifier
             Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
@@ -246,6 +255,40 @@ internal enum class ToolWindowIcon(val vector: ImageVector) {
         moveTo(2f, 4f); lineTo(18f, 4f); lineTo(18f, 16f); lineTo(2f, 16f); close()
         moveTo(5f, 7.5f); lineTo(8f, 10f); lineTo(5f, 12.5f)
         moveTo(10f, 12.5f); lineTo(14.5f, 12.5f)
+    }),
+    Folder(toolWindowVector("Folder") {
+        moveTo(2f, 15.5f); lineTo(2f, 4.5f); lineTo(7.5f, 4.5f); lineTo(10f, 7f)
+        lineTo(18f, 7f); lineTo(18f, 15.5f); close()
+    }),
+    File(toolWindowVector("File") {
+        moveTo(5f, 2.5f); lineTo(12f, 2.5f); lineTo(16f, 6.5f); lineTo(16f, 17.5f)
+        lineTo(5f, 17.5f); close()
+        moveTo(12f, 2.5f); lineTo(12f, 6.5f); lineTo(16f, 6.5f)
+    }),
+    Preview(toolWindowVector("Preview") {
+        moveTo(2f, 4f); lineTo(18f, 4f); lineTo(18f, 16f); lineTo(2f, 16f); close()
+        moveTo(11.5f, 4f); lineTo(11.5f, 16f)
+    }),
+    Enlarge(toolWindowVector("Enlarge") {
+        moveTo(3f, 8f); lineTo(3f, 3f); lineTo(8f, 3f)
+        moveTo(12f, 3f); lineTo(17f, 3f); lineTo(17f, 8f)
+        moveTo(17f, 12f); lineTo(17f, 17f); lineTo(12f, 17f)
+        moveTo(8f, 17f); lineTo(3f, 17f); lineTo(3f, 12f)
+    }),
+    Restore(toolWindowVector("Restore") {
+        moveTo(3f, 8f); lineTo(8f, 8f); lineTo(8f, 3f)
+        moveTo(12f, 3f); lineTo(12f, 8f); lineTo(17f, 8f)
+        moveTo(17f, 12f); lineTo(12f, 12f); lineTo(12f, 17f)
+        moveTo(8f, 17f); lineTo(8f, 12f); lineTo(3f, 12f)
+    }),
+    Details(toolWindowVector("Details") {
+        moveTo(17.5f, 10f)
+        curveTo(17.5f, 14.14f, 14.14f, 17.5f, 10f, 17.5f)
+        curveTo(5.86f, 17.5f, 2.5f, 14.14f, 2.5f, 10f)
+        curveTo(2.5f, 5.86f, 5.86f, 2.5f, 10f, 2.5f)
+        curveTo(14.14f, 2.5f, 17.5f, 5.86f, 17.5f, 10f)
+        moveTo(10f, 9f); lineTo(10f, 13.5f)
+        moveTo(10f, 6.3f); lineTo(10.1f, 6.3f)
     }),
     Refresh(toolWindowVector("Refresh") {
         moveTo(16f, 4f); lineTo(16f, 8f); lineTo(12f, 8f)

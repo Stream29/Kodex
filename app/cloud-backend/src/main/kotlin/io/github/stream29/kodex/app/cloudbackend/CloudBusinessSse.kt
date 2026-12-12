@@ -225,7 +225,18 @@ private suspend fun <R> next(lease: CloudBusinessSubscriptions.Lease, updates: C
     }
 
 internal suspend fun ByteWriteChannel.writeFrame(bytes: ByteArray, wait: Duration, beforeChunk: suspend () -> Unit = {}) {
-    if (withTimeoutOrNull(wait) { writeBusinessBytes(bytes, beforeChunk); true } != true) throw BusinessSlowWriter(wait)
+    val maxFrameWait = wait * 4
+    val written = withTimeoutOrNull(maxFrameWait) {
+        writeBusinessBytes(bytes) { write ->
+            withTimeoutOrNull(wait) {
+                beforeChunk()
+                write()
+                true
+            } ?: throw BusinessSlowWriter(wait)
+        }
+        true
+    }
+    if (written != true) throw BusinessSlowWriter(maxFrameWait)
 }
 
 internal class BusinessSlowWriter(wait: Duration) : IOException("SSE socket write exceeded $wait.")

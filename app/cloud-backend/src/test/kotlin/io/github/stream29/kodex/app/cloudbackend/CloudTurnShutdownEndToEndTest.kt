@@ -15,8 +15,8 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
@@ -45,7 +45,7 @@ import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecTools
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalTools
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.ktor.client.HttpClient
@@ -168,7 +168,7 @@ private suspend fun runTurnShutdownScenario(
     val executing = CompletableDeferred<Unit>()
     val model = ShutdownModelEndpoint()
     val tool: suspend (EnvironmentOperation) -> EnvironmentOperationResult? = { operation ->
-        if (operation is EnvironmentOperation.ExecCommand) {
+        if (operation is EnvironmentOperation.SpawnTerminal) {
             executions.incrementAndGet()
             executing.complete(Unit)
             awaitCancellation()
@@ -189,7 +189,7 @@ private suspend fun runTurnShutdownScenario(
                     newSession = defaults.newSession.copy(
                         providerConfig = (defaults.newSession.providerConfig as AgentProviderSelection.Responses).copy(providerId = provider.id),
                     ),
-                    sessionTitle = defaults.sessionTitle.copy(enabled = false),
+                    sessionTitle = defaults.sessionTitle.copy(providerId = null),
                 ),
                 CliFrontendSettings(),
             ),
@@ -281,11 +281,11 @@ private suspend fun runTurnShutdownScenario(
                     assertEquals(1, storage.getCommitsIn(0..index, setOf(AgentCommitType.UserMessage)).size)
                 }
                 val storage = PostgresAgentStorage.open(database, inFlight)
-                val completion = assertIs<StableCommandExecution>(
-                    storage.getCommitsIn(0..storage.latestIndex(), setOf(AgentCommitType.ToolCommandExecution)).single().commit,
+                val completion = assertIs<StableSpawnTerminal>(
+                    storage.getCommitsIn(0..storage.latestIndex(), setOf(AgentCommitType.ToolSpawnTerminal)).single().commit,
                 )
                 assertEquals(ToolCallId, completion.callId)
-                assertIs<StableCommandExecutionResult.Failure>(completion.result)
+                assertIs<StableSpawnTerminalResult.Failure>(completion.result)
             }
             replacement.signal("TERM")
         }
@@ -345,7 +345,7 @@ private class ShutdownModelEndpoint {
                     val item = if (tool) {
                         ResponseItem.FunctionCall(
                             id = ResponseItemId("item-$prompt"),
-                            name = UnifiedExecTools.SpawnTerminalName,
+                            name = SpawnTerminalTools.Name,
                             arguments = """{"cmd":"echo never-executed-on-a-real-shell","name":"Unknown result","timeout":5}""",
                             callId = ToolCallId,
                         )

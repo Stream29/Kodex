@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
@@ -19,6 +20,7 @@ internal class SubagentsSidebarViewModelImpl(
     private val scope: CoroutineScope,
     private val catalog: SubagentsCatalogPort,
     private val selectedTab: () -> AgentTabViewModel?,
+    private val changeCompletion: suspend (AgentId, AgentCompletionOutcome?) -> Unit,
     private val navigate: suspend (AgentTabViewModel, AgentId, Pair<AgentId, AgentId>, () -> Boolean) -> Boolean,
 ) : SubagentsSidebarViewModel {
     private val mutableState = MutableStateFlow<SubagentsSidebarState>(SubagentsSidebarState.Closed)
@@ -132,6 +134,16 @@ internal class SubagentsSidebarViewModelImpl(
                 else latest.groups.any { group -> group.rows.any { it.agentId == target } }
         }
     }
+
+    override suspend fun setCompletion(
+        from: SubagentsSidebarState.Ready, target: AgentId, outcome: AgentCompletionOutcome?,
+    ) {
+        val current = observed ?: return
+        if (!isCurrent(current) || state.value !== from) return
+        val row = from.groups.asSequence().flatMap { it.rows.asSequence() }.firstOrNull { it.agentId == target } ?: return
+        if ((row.completionStatus == null) != (outcome != null)) return
+        changeCompletion(target, outcome)
+    }
 }
 
 internal fun SubagentsSnapshot.sidebarState(agentId: AgentId): SubagentsSidebarState.Ready {
@@ -163,5 +175,5 @@ private fun SubagentSummary.groupKind(): SubagentGroupKind {
 private fun SubagentSummary.title(): String = name?.takeIf(String::isNotBlank) ?: "Agent #${agentId.value}"
 
 private fun SubagentSummary.toRow(title: String) = SubagentSidebarRow(
-    agentId, title, cwd.path.takeIf(String::isNotBlank), updatedAt, running, completed && running,
+    agentId, title, cwd.path.takeIf(String::isNotBlank), updatedAt, running, completed && running, completionStatus,
 )

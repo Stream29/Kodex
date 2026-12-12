@@ -21,11 +21,27 @@ internal object CloudEnvironmentsTable : Table("cloud_environments") {
     val osPlatform = text("os_platform")
     val hostname = text("hostname")
     val capabilitiesJson = text("capabilities_json")
+    val autoDetectedShellsJson = text("auto_detected_shells_json").default("[]")
+    val hostDefaultShell = text("host_default_shell").nullable()
+    val defaultShellOverride = text("default_shell_override").nullable()
     val revokedAt = instantWithTimeZone("revoked_at").nullable()
     val lastHeartbeatAt = instantWithTimeZone("last_heartbeat_at").nullable()
     val createdAt = instantWithTimeZone("created_at")
 
     override val primaryKey = PrimaryKey(environmentId)
+}
+
+internal object CloudEnvironmentShellsTable : Table("cloud_environment_shells") {
+    val environmentId = text("environment_id")
+        .references(CloudEnvironmentsTable.environmentId, onDelete = ReferenceOption.CASCADE)
+    val name = text("name")
+    val kind = text("kind")
+    val specJson = text("spec_json")
+    val description = text("description").default("")
+    val createdAt = instantWithTimeZone("created_at")
+    val updatedAt = instantWithTimeZone("updated_at")
+
+    override val primaryKey = PrimaryKey(environmentId, name)
 }
 
 internal object CloudDeviceTokensTable : Table("cloud_device_tokens") {
@@ -116,7 +132,8 @@ internal object CloudProvidersTable : Table("cloud_providers") {
     val baseUrl = text("base_url").nullable()
     val apiKey = text("api_key").nullable()
     val imageModel = text("image_model").nullable()
-    val customModelsJson = text("custom_models_json").default("[]")
+    val extraModelsJson = text("extra_models_json").default("[]")
+    val modelOverridesJson = text("model_overrides_json").default("[]")
     val accountId = text("account_id").nullable()
     val email = text("email").nullable()
     val subscriptionPlan = text("subscription_plan").nullable()
@@ -148,6 +165,7 @@ internal object CloudSettingsTable : Table("cloud_settings") {
 internal val CloudAuthTables: List<Table> = listOf(
     CloudBackendMetadataTable,
     CloudEnvironmentsTable,
+    CloudEnvironmentShellsTable,
     CloudDeviceTokensTable,
     CloudBrowserSessionsTable,
     CloudAdminUserTable,

@@ -2,8 +2,12 @@
 
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
+
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
@@ -27,6 +31,9 @@ import io.github.stream29.kodex.app.cloudbackend.AgentCliHostKey
 import io.github.stream29.kodex.app.cloudbackend.BusinessCredential
 import io.github.stream29.kodex.app.cloudbackend.BusinessCredentialKey
 import io.github.stream29.kodex.app.cloudbackend.CallerIdentity
+import io.github.stream29.kodex.app.cloudbackend.EnvironmentShellResolver
+import io.github.stream29.kodex.app.cloudbackend.EnvironmentShellState
+import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
@@ -37,6 +44,7 @@ import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResu
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.CliInputFile
 import io.github.stream29.kodex.backend.http.CliRequest
 import io.github.stream29.kodex.backend.http.CliStreamFrame
@@ -69,8 +77,10 @@ import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
+import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
+import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
@@ -81,17 +91,18 @@ import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
+import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
+import io.github.stream29.kodex.utils.shellclient.ShellKind
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellType
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
-import kotlinx.io.files.Path
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -183,12 +194,25 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         val ref = FakeCliCoreBackend.SampleTerminalRef.value
 
         val spawned = assertIs<CliResult.Text>(
-            engine.execute(operatorContext(listOf("terminal", "spawn", "--env", "workstation", "--cwd", "/repo", "--no-tty", "--no-notify", "echo hi"))),
+            engine.execute(operatorContext(listOf("terminal", "spawn", "--env", "workstation", "--cwd", "/repo", "--timeout", "3", "--no-tty", "--no-notify", "echo hi"))),
         )
         assertEquals(0, spawned.exitCode)
         assertEquals(ref, Json.parseToJsonElement(spawned.body).jsonObject["ref"]?.jsonPrimitive?.content)
+        assertEquals(3L, fake.lastTerminalSpawn?.timeoutSeconds)
         assertEquals(false, fake.lastTerminalSpawn?.tty)
         assertEquals(false, fake.lastTerminalSpawn?.notifyOnExit)
+
+        val spawnedFromStdin = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("terminal", "spawn", "--env", "workstation", "--stdin"), stdin = "echo from stdin")),
+        )
+        assertEquals(0, spawnedFromStdin.exitCode)
+        assertEquals("echo from stdin", fake.lastTerminalSpawn?.command)
+        assertEquals(10L, fake.lastTerminalSpawn?.timeoutSeconds)
+
+        val badSpawn = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("terminal", "spawn", "--env", "workstation", "--stdin", "echo conflict"), stdin = "x")),
+        )
+        assertEquals(2, badSpawn.exitCode)
 
         val listed = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("terminal", "list", "-e", "workstation"))))
         assertEquals(0, listed.exitCode)
@@ -315,14 +339,14 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         assertTrue(sSpawnResult["submitted"]?.jsonPrimitive?.boolean == true)
 
         val legacySession = assertIs<CliResult.Text>(
-            engine.execute(operatorContext(listOf("session", "archive", "--session", "10"))),
+            engine.execute(operatorContext(listOf("session", "rename", "--session", "10"))),
         )
         assertEquals(2, legacySession.exitCode)
         assertContains(legacySession.body, LegacySessionOptionError)
 
         assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "rename", "--agent", "7", "--name", "Renamed")))).exitCode)
-        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "archive", "--agent", "7")))).exitCode)
-        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "unarchive", "--agent", "7")))).exitCode)
+        assertTrue(assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "archive", "--agent", "7")))).exitCode != 0)
+        assertTrue(assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "unarchive", "--agent", "7")))).exitCode != 0)
         assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "delete", "--agent", "7")))).exitCode)
 
         val aSpawn = assertIs<CliResult.Text>(
@@ -358,10 +382,22 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         val stop = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "stop", "--agent", "7"))))
         assertEquals(0, stop.exitCode)
 
-        val complete = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "complete", "--agent", "21"))))
+        val complete = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "complete", "--agent", "21", "--success"))))
         assertEquals(0, complete.exitCode)
         assertEquals(HttpStatusCode.OK, complete.status)
-        assertTrue(Json.parseToJsonElement(complete.body).jsonObject["result"]?.jsonObject?.get("completed")?.jsonPrimitive?.boolean == true)
+        assertEquals("success", Json.parseToJsonElement(complete.body).jsonObject["result"]?.jsonObject?.get("outcome")?.jsonPrimitive?.content)
+        suspend fun runCompletion(vararg options: String) = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("agent", "complete", "--agent", "21") + options)),
+        )
+        assertTrue(runCompletion().exitCode != 0)
+        assertTrue(runCompletion("--success", "--failure").exitCode != 0)
+        val reason = "Failure first line\n" + "complete details ".repeat(200)
+        val failed = runCompletion("--failure", "--reason", reason)
+        assertEquals(0, failed.exitCode)
+        assertEquals(reason, fake.lastCompletionReason)
+        assertEquals("failure", Json.parseToJsonElement(failed.body).jsonObject["result"]?.jsonObject?.get("outcome")?.jsonPrimitive?.content)
+        val reopened = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "reopen", "--agent", "21"))))
+        assertEquals(0, reopened.exitCode)
 
         val fork = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("agent", "fork", "--agent", "7"))))
         assertEquals(0, fork.exitCode)
@@ -417,17 +453,76 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("mcp", "logout", "git-mcp")))).exitCode)
         assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("mcp", "remove", "git-mcp")))).exitCode)
 
-        // Provider (non-OAuth, masked summaries only)
+        // Provider (non-OAuth, masked summaries only; retired --custom-model rejected; new extra-model & model-override flags)
         val provList = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("provider", "list"))))
         assertEquals(0, provList.exitCode)
         assertContains(provList.body, "sk-***1234")
+        assertContains(provList.body, "\"generation\"")
+        assertContains(provList.body, "\"extraModelIds\"")
+        assertContains(provList.body, "\"modelOverrides\"")
+
+        val retiredAdd = assertIs<CliResult.Text>(engine.execute(operatorContext(
+            listOf("provider", "add-codex-api", "--label", "relay", "--base-url", "https://relay.example.test/v1", "--api-key-stdin", "--custom-model", "gpt-x:128000:90"),
+            stdin = "sk-raw-secret-never-echoed\n",
+        )))
+        assertEquals(2, retiredAdd.exitCode)
+        assertContains(retiredAdd.body, "--custom-model has been retired")
+
+        val retiredClear = assertIs<CliResult.Text>(engine.execute(operatorContext(
+            listOf("provider", "update", "prov-1", "--clear-custom-models"),
+        )))
+        assertEquals(2, retiredClear.exitCode)
+        assertContains(retiredClear.body, "--clear-custom-models has been retired")
+
         val provAdd = assertIs<CliResult.Text>(engine.execute(operatorContext(
-            listOf("provider", "add-codex-api", "--label", "relay", "--base-url", "https://relay.example.test/v1", "--api-key-stdin", "--capability", "llm", "--custom-model", "gpt-x:128000:90"),
+            listOf(
+                "provider", "add-codex-api",
+                "--label", "relay",
+                "--base-url", "https://relay.example.test/v1",
+                "--api-key-stdin",
+                "--capability", "llm",
+                "--extra-model", "gpt-x",
+                "--model-override", "gpt-x*:ctx=128k,pct=90,auto_compact=100k",
+            ),
             stdin = "sk-raw-secret-never-echoed\n",
         )))
         assertEquals(0, provAdd.exitCode)
         assertFalse("sk-raw-secret-never-echoed" in provAdd.body)
-        assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("provider", "update", "prov-1", "--label", "relay-2", "--compaction", "disabled")))).exitCode)
+        assertContains(provAdd.body, "gpt-x")
+        assertContains(provAdd.body, "128000")
+        assertContains(provAdd.body, "100000")
+
+        assertEquals(
+            0,
+            assertIs<CliResult.Text>(
+                engine.execute(
+                    operatorContext(
+                        listOf(
+                            "provider", "update", "prov-1",
+                            "--label", "relay-2",
+                            "--compaction", "disabled",
+                            "--extra-model", "custom-a",
+                            "--model-override-json", """[{"pattern":"custom-*","contextWindow":256000}]""",
+                        ),
+                    ),
+                ),
+            ).exitCode,
+        )
+        assertEquals(
+            0,
+            assertIs<CliResult.Text>(
+                engine.execute(
+                    operatorContext(
+                        listOf(
+                            "provider", "update", "prov-1",
+                            "--expected-generation", "1",
+                            "--clear-extra-models",
+                            "--clear-model-overrides",
+                        ),
+                    ),
+                ),
+            ).exitCode,
+        )
         assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("provider", "test", "prov-1")))).exitCode)
         assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("provider", "routing", "--web-search", "prov-1", "--image", "none")))).exitCode)
         assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("provider", "models", "refresh", "prov-1")))).exitCode)
@@ -631,7 +726,6 @@ internal class FakeCliCoreBackend : CliCoreBackend {
 
     var settings = BackendSettings(
         toolRouting = ToolRoutingSettings(webSearchProviderId = "prov-1"),
-        shell = Shell(ShellType.Bash, Path("/bin/bash")),
         contextSources = AgentContextSourceSettings(),
         newSession = KodexNewSessionSettings(),
         sessionTitle = SessionTitleSettings(),
@@ -743,6 +837,87 @@ internal class FakeCliCoreBackend : CliCoreBackend {
         return true
     }
 
+    val shellStates: MutableMap<EnvironmentId, EnvironmentShellState> = linkedMapOf(
+        EnvironmentId("env-raw-1") to EnvironmentShellState(
+            environmentId = EnvironmentId("env-raw-1"),
+            osPlatform = OsPlatform.Linux,
+            autoDetected = listOf(
+                AutoDetectedShell("bash", ShellKind.Bash, "/bin/bash", version = "5.2.26"),
+                AutoDetectedShell("sh", ShellKind.Sh, "/bin/sh", version = "ok"),
+                AutoDetectedShell("python", ShellKind.Python, "/usr/bin/python3", version = "3.12.3"),
+            ),
+            hostDefaultShell = "bash",
+        ),
+        EnvironmentId("env-raw-2") to EnvironmentShellState(
+            environmentId = EnvironmentId("env-raw-2"),
+            osPlatform = OsPlatform.Macos,
+            autoDetected = listOf(
+                AutoDetectedShell("zsh", ShellKind.Zsh, "/bin/zsh", version = "5.9"),
+            ),
+            hostDefaultShell = "zsh",
+        ),
+    )
+    var refreshShellProbeOverride: ((EnvironmentId) -> Pair<List<AutoDetectedShell>, String?>)? = null
+    val refreshedShellEnvIds: MutableList<EnvironmentId> = mutableListOf()
+
+    private fun requireActiveShellState(environmentId: EnvironmentId): EnvironmentShellState {
+        val env = environments.firstOrNull { it.environmentId == environmentId && it.status != EnvironmentStatus.Revoked }
+            ?: rejectBusiness(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, "Environment '${environmentId.value}' does not exist or has been revoked.")
+        return shellStates.getOrPut(environmentId) {
+            EnvironmentShellState(environmentId = environmentId, osPlatform = env.osPlatform)
+        }
+    }
+
+    override suspend fun listEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog =
+        EnvironmentShellResolver.buildCatalog(requireActiveShellState(environmentId))
+
+    override suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog {
+        val state = requireActiveShellState(request.environmentId)
+        val validated = EnvironmentShellResolver.validateUpsert(state, request)
+        val updated = state.copy(registered = state.registered.filterNot { it.name == validated.name } + validated)
+        shellStates[request.environmentId] = updated
+        return EnvironmentShellResolver.buildCatalog(updated)
+    }
+
+    override suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog {
+        val state = requireActiveShellState(request.environmentId)
+        val targetName = EnvironmentShellResolver.validateDelete(state, request.name)
+        val nextOverride = if (state.defaultShellOverride == targetName) null else state.defaultShellOverride
+        val updated = state.copy(
+            defaultShellOverride = nextOverride,
+            registered = state.registered.filterNot { it.name == targetName },
+        )
+        shellStates[request.environmentId] = updated
+        return EnvironmentShellResolver.buildCatalog(updated)
+    }
+
+    override suspend fun setEnvironmentDefaultShell(request: SetEnvironmentDefaultShellRequest): EnvironmentShellCatalog {
+        val state = requireActiveShellState(request.environmentId)
+        val validated = EnvironmentShellResolver.validateSetDefault(state, request.name)
+        val updated = state.copy(defaultShellOverride = validated)
+        shellStates[request.environmentId] = updated
+        return EnvironmentShellResolver.buildCatalog(updated)
+    }
+
+    override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog {
+        val env = environments.firstOrNull { it.environmentId == environmentId && it.status != EnvironmentStatus.Revoked }
+            ?: rejectBusiness(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, "Environment '${environmentId.value}' does not exist or has been revoked.")
+        if (env.status != EnvironmentStatus.Online) {
+            rejectBusiness(BusinessErrorCode.UNAVAILABLE, "Environment '${environmentId.value}' is offline.")
+        }
+        refreshedShellEnvIds += environmentId
+        val state = requireActiveShellState(environmentId)
+        val override = refreshShellProbeOverride?.invoke(environmentId)
+        val updated = if (override != null) {
+            val filtered = EnvironmentShellResolver.filterAutoDetectedConflicts(override.first, override.second, state.registered)
+            state.copy(autoDetected = filtered.surviving, hostDefaultShell = filtered.resolvedHostDefault)
+        } else {
+            state
+        }
+        shellStates[environmentId] = updated
+        return EnvironmentShellResolver.buildCatalog(updated)
+    }
+
     override suspend fun spawnEnvironmentTerminal(
         host: AgentCliHostKey?,
         request: EnvironmentTerminalSpawnRequest,
@@ -766,8 +941,6 @@ internal class FakeCliCoreBackend : CliCoreBackend {
             ref = SampleTerminalRef,
             environmentId = "env-raw-1",
             environmentName = "workstation",
-            sessionId = 1,
-            registrationNonce = "nonce-1",
             name = "echo hi",
             command = "echo hi",
             cwd = "/repo",
@@ -888,8 +1061,6 @@ internal class FakeCliCoreBackend : CliCoreBackend {
     }
 
     override suspend fun renameSession(rootAgentId: AgentId, name: String) = Unit
-    override suspend fun archiveSession(rootAgentId: AgentId) = Unit
-    override suspend fun unarchiveSession(rootAgentId: AgentId) = Unit
     override suspend fun deleteSession(rootAgentId: AgentId): Boolean = true
 
     override suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot {
@@ -945,10 +1116,17 @@ internal class FakeCliCoreBackend : CliCoreBackend {
     override suspend fun getActiveTurnLeaseId(agentId: AgentId): TurnLeaseId = TurnLeaseId("lease-1")
     override suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult = StopResult.Requested
 
-    override suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String?): AgentCompletionReceipt {
+    var lastCompletionReason: String? = null
+
+    override suspend fun completeAgent(
+        agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?, expectedInvocationId: String?,
+    ): AgentCompletionReceipt {
         lastCompleteCall = agentId to expectedInvocationId
-        return AgentCompletionReceipt(agentId)
+        lastCompletionReason = reason
+        return AgentCompletionReceipt(agentId, outcome)
     }
+
+    override suspend fun reopenAgent(agentId: AgentId) = AgentReopenReceipt(agentId, true)
 
     override suspend fun forkAgent(agentId: AgentId): AgentId = AgentId(33)
 
@@ -966,6 +1144,10 @@ internal class FakeCliCoreBackend : CliCoreBackend {
             updatedAt = FixedNow,
         ),
     )
+
+    override suspend fun getAcpClientAccountUsage(id: String): AcpAccountUsageState = AcpAccountUsageState.Idle
+
+    override suspend fun refreshAcpClientAccountUsage(id: String, maxAgeSeconds: Long?) = Unit
 
     override suspend fun upsertAcpClientConfig(
         id: String?,
@@ -1022,7 +1204,7 @@ internal class FakeCliCoreBackend : CliCoreBackend {
     override suspend fun getProviderCatalogs(): List<ProviderCatalogEntry> = listOf(
         ProviderCatalogEntry(
             provider = providers.first(),
-            models = listOf(
+            baseModels = listOf(
                 ModelInfo(
                     slug = OpenAiModelId("gpt-5"),
                     displayName = "GPT-5",
@@ -1044,15 +1226,36 @@ internal class FakeCliCoreBackend : CliCoreBackend {
             baseUrl = request.baseUrl,
             apiKeyMasked = "sk-***masked",
             imageModel = request.imageModel,
-            customModels = request.customModels,
+            extraModelIds = request.extraModelIds,
+            modelOverrides = request.modelOverrides,
+            generation = 0L,
             updatedAt = FixedNow,
         )
         providers += created
         return created
     }
 
-    override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary =
-        providers.first().copy(label = request.label ?: providers.first().label)
+    override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary {
+        val idx = providers.indexOfFirst { it.id == request.id }
+        val existing = providers[idx]
+        if (existing.generation != request.expectedGeneration) {
+            rejectBusiness(BusinessErrorCode.PROVIDER_GENERATION_CONFLICT)
+        }
+        val updated = existing.copy(
+            label = request.label ?: existing.label,
+            capabilities = request.capabilities ?: existing.capabilities,
+            compactionStrategy = request.compactionStrategy ?: existing.compactionStrategy,
+            imageModel = when (val patch = request.imageModel) {
+                null -> existing.imageModel
+                else -> patch.value
+            },
+            extraModelIds = request.extraModelIds ?: existing.extraModelIds,
+            modelOverrides = request.modelOverrides ?: existing.modelOverrides,
+            generation = existing.generation + 1L,
+        )
+        providers[idx] = updated
+        return updated
+    }
 
     override suspend fun deleteProvider(providerId: String): Boolean = true
     override suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult =

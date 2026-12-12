@@ -4,6 +4,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatal
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.cli.rpc.RpcCatalogReads
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginDependencies
@@ -31,7 +32,7 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
 ): FrontendGlobalDomains {
     val notifications = rpcReconnectNotifications()
     val settings = RpcGlobalSettings.open(global, scope, applicationWidth ?: 0, notifications)
-    val reads = RpcCatalogReads(scope, global, settings.environments, notifications, settings.acpClients)
+    val reads = RpcCatalogReads(scope, global, settings.environments, notifications)
     onClose { settings.close() }
     val accessBackendUrl = backendUrl?.let { url ->
         try {
@@ -59,7 +60,6 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
             val env = settings.environments.value.firstOrNull { it.environmentId.value == normalized }
             val label = env?.displayName?.takeIf(String::isNotBlank)
                 ?: env?.hostname?.takeIf(String::isNotBlank)
-                ?: normalized.takeIf(String::isNotBlank)
             val deps = object : DirectoryPickerDependencies {
                 override val browser = RpcDirectoryPickerBrowser(global, path, normalized)
             }
@@ -76,7 +76,10 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
         catalog = { openEntry, renameEntry ->
             object : ApplicationSessionCatalog, SessionGroupReads by reads {
                 override suspend fun isCurrentRoot(id: AgentId) = global.isRootAgent(id)
-                override suspend fun open(id: AgentId, name: String?, environmentId: String) = openEntry(id, name, environmentId)
+                override suspend fun open(id: AgentId, name: String?, environmentId: String) =
+                    openEntry(id, name, environmentId, false)
+                override suspend fun open(id: AgentId, name: String?, environmentId: String, completionStatus: AgentCompletionOutcome?) =
+                    openEntry(id, name, environmentId, completionStatus != null)
                 override suspend fun rename(id: AgentId, name: String) = renameEntry(id, name)
             }
         },

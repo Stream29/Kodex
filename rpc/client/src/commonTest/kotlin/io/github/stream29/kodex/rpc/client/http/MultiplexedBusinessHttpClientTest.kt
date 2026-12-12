@@ -9,13 +9,26 @@ import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessHttpClientDeadlineGrace
 import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.backend.http.BusinessJsonContentType
 import io.github.stream29.kodex.backend.http.BusinessSse
 import io.github.stream29.kodex.backend.http.BusinessSseContentType
 import io.github.stream29.kodex.backend.http.BusinessSseEvent
+import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
+import io.github.stream29.kodex.backend.http.BusinessSseKeepaliveInterval
+import io.github.stream29.kodex.backend.http.BusinessSseMaxBackoff
+import io.github.stream29.kodex.backend.http.BusinessSseMaxConsecutiveFailures
+import io.github.stream29.kodex.rpc.contract.http.BusinessBudget
+import io.github.stream29.kodex.rpc.contract.http.BusinessFamily
+import io.github.stream29.kodex.rpc.contract.http.BusinessHttpResponse
+import io.github.stream29.kodex.rpc.contract.http.BusinessOperation
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
+import io.github.stream29.kodex.rpc.contract.http.BusinessScope
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
+import io.github.stream29.kodex.rpc.contract.http.get
+import io.github.stream29.kodex.rpc.contract.http.noUrl
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionItem
 import io.github.stream29.kodex.rpc.models.OpenSubscriptionStreamRequest
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
@@ -26,8 +39,10 @@ import io.github.stream29.kodex.rpc.models.SubscriptionStreamRef
 import io.github.stream29.kodex.rpc.models.UpdateSubscriptionStreamRequest
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
@@ -37,15 +52,23 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.builtins.serializer
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
-import kotlin.test.assertContains
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class MultiplexedBusinessHttpClientTest {
     private val streamRef = SubscriptionStreamRef("AAAAAAAAAAAAAAAAAAAAAA")
     private val secondRef = SubscriptionStreamRef("AAAAAAAAAAAAAAAAAAAAAQ")
@@ -515,6 +538,620 @@ class MultiplexedBusinessHttpClientTest {
         }
     }
 
+    @Test
+    fun siblingActivityEstablishesHealthOnlyAfterTheIntervalAndOwnDecodedValue() = runTest {
+        val transport = ControlledMux()
+        val attempts = mutableListOf<Long>()
+        var healthy = 0
+        var missingHealthy = 0
+        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+            val ready = launch {
+                (http as SessionHttpAttempts).observeOnce(headChanges, BusinessParameters.Agent(agentId), Unit) {
+                    healthy++
+                }.collect { attempts += it.revertClock.value }
+            }
+            val missing = async {
+                assertFailsWith<BusinessCallException> {
+                    (http as SessionHttpAttempts).observeOnce(headChanges, BusinessParameters.Agent(badAgentId), Unit) {
+                        missingHealthy++
+                    }.collect { error("A sibling snapshot is not an initial value") }
+                }
+            }
+            val active = launch {
+                http.snapshots(GlobalBusinessRoutes.unifiedSessionCatalogNonce, Unit, Unit).collect {}
+            }
+            runCurrent()
+            val stream = transport.streams.single()
+            val state = stream.item(headChanges.id, agentId)
+            val traffic = stream.item(GlobalBusinessRoutes.unifiedSessionCatalogNonce.id)
+            stream.head(state, 1)
+            runCurrent()
+            assertEquals(listOf(1L), attempts)
+
+            advanceTimeBy(BusinessSseKeepaliveInterval - 1.milliseconds)
+            stream.nonce(traffic, 1)
+            runCurrent()
+            assertEquals(0, healthy, "Valid activity just before the interval is not enough")
+            assertFalse(missing.isCompleted)
+
+            advanceTimeBy(1.milliseconds)
+            stream.nonce(traffic, 2)
+            runCurrent()
+            assertEquals(1, healthy, "A sibling's frame can establish health without a heartbeat")
+            assertEquals(0, missingHealthy)
+            assertFalse(missing.isCompleted)
+
+            val firstDeadline = headChanges.wait + BusinessHttpClientDeadlineGrace
+            advanceTimeBy(firstDeadline - BusinessSseKeepaliveInterval - 1.milliseconds)
+            stream.nonce(traffic, 3)
+            runCurrent()
+            assertFalse(missing.isCompleted)
+            advanceTimeBy(1.milliseconds)
+            runCurrent()
+            assertTrue(missing.isCompleted, "Sibling activity must not extend the first-value deadline")
+            val failure = missing.await()
+            assertEquals(BusinessCallFailure.Transient, failure.failure)
+            assertContains(failure.message.orEmpty(), "waiting for multiplexed ${headChanges.id} first value")
+            assertEquals(0, missingHealthy)
+            assertEquals(1, healthy, "Health is reported once per attempt")
+
+            stream.head(state, 2)
+            runCurrent()
+            assertEquals(listOf(1L, 2L), attempts)
+            assertEquals(1, transport.streams.size)
+            ready.cancelAndJoin()
+            active.cancelAndJoin()
+        }
+        assertTrue(transport.streams.single().closed)
+    }
+
+    @Test
+    fun heartbeatKeepsBothQuietStatesOpenButAnIncompleteFrameDoesNot() = runTest {
+        val transport = ControlledMux()
+        val states = listOf(agentId, badAgentId)
+        val initial = mutableListOf<AgentId>()
+        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+            val observations = states.map { id ->
+                async {
+                    assertFailsWith<BusinessCallException> {
+                        (http as SessionHttpAttempts).observeOnce(headChanges, BusinessParameters.Agent(id), Unit) {}
+                            .collect { initial += id }
+                    }
+                }
+            }
+            runCurrent()
+            val stream = transport.streams.single()
+            states.forEach { stream.head(stream.item(headChanges.id, it), 1) }
+            runCurrent()
+            assertEquals(states.toSet(), initial.toSet())
+            repeat(4) {
+                advanceTimeBy(BusinessSseKeepaliveInterval)
+                stream.keepalive()
+                runCurrent()
+                assertTrue(observations.none { it.isCompleted })
+                assertFalse(stream.closed)
+            }
+
+            val idle = checkNotNull(GlobalBusinessRoutes.openSubscriptionStream.budget.streamIdleTimeout)
+            // A partial frame renews the idle budget once, but still fails if no more bytes arrive.
+            advanceTimeBy(idle - 5.seconds)
+            stream.raw("event: snapshot\n")
+            runCurrent()
+            advanceTimeBy(idle - 1.milliseconds)
+            runCurrent()
+            assertTrue(observations.none { it.isCompleted })
+            advanceTimeBy(1.milliseconds)
+            runCurrent()
+            for (failure in observations.awaitAll()) {
+                assertEquals(BusinessCallFailure.Transient, failure.failure)
+                assertContains(failure.message.orEmpty(), "reading SSE frame")
+                assertContains(failure.message.orEmpty(), "Timed out after")
+            }
+            assertTrue(stream.closed)
+            assertEquals(1, transport.streams.size, "observeOnce must not start a retry loop")
+        }
+    }
+
+    @Test
+    fun openingHeartbeatsDoNotReplaceOpenedOrExtendItsAbsoluteDeadline() = runTest {
+        val transport = ControlledMux(sendOpened = false)
+        val route = GlobalBusinessRoutes.openSubscriptionStream
+        val deadline = route.wait + BusinessHttpClientDeadlineGrace
+        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+            val observed = async {
+                assertFailsWith<BusinessCallException> {
+                    // Finite flow has no first-value deadline of its own to mask the G82 deadline.
+                    http.snapshots(StatelessAgentRoutes.turnErrors, BusinessParameters.Agent(agentId), Unit).toList()
+                }
+            }
+            runCurrent()
+            val stream = transport.streams.single()
+            repeat(3) {
+                advanceTimeBy(5.seconds)
+                stream.keepalive()
+                runCurrent()
+                assertFalse(observed.isCompleted)
+            }
+            advanceTimeBy(deadline - 15.seconds - 1.milliseconds)
+            runCurrent()
+            assertFalse(observed.isCompleted)
+            advanceTimeBy(1.milliseconds)
+            runCurrent()
+            assertTrue(observed.isCompleted, "Opening must fail at its original deadline")
+            val failure = observed.await()
+            assertContains(failure.message.orEmpty(), route.id)
+            assertContains(failure.message.orEmpty(), "Timed out after")
+            assertTrue(stream.closed)
+            assertTrue(transport.updates.isEmpty())
+        }
+    }
+
+    @Test
+    fun cancellingTheLastOpeningSubscriptionReleasesItBeforeTheNextGeneration() = runTest {
+        val transport = ControlledMux(sendOpened = false)
+        val route = GlobalBusinessRoutes.unifiedSessionCatalogNonce
+        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+            val first = launch { http.snapshots(route, Unit, Unit).collect {} }
+            val opening = transport.nextOpen()
+            first.cancelAndJoin()
+            runCurrent()
+            assertTrue(opening.closed, "Do not leave G82 open waiting for its handshake deadline")
+            val next = async { http.snapshots(route, Unit, Unit).first() }
+            val replacement = transport.nextOpen()
+            val sub = replacement.item(route.id)
+            assertNotEquals(opening.item(route.id).subId, sub.subId)
+            assertTrue(opening.frames.trySend(frame(SubscriptionStreamFrame.Opened(opening.ref))).isFailure)
+            replacement.emit(SubscriptionStreamFrame.Opened(replacement.ref))
+            replacement.nonce(sub, 42L)
+            assertEquals(42L, next.await())
+            runCurrent()
+            assertTrue(replacement.closed)
+            assertTrue(transport.updates.isEmpty())
+        }
+    }
+
+    @Test
+    fun oneLostUpdateReceiptRecoversOnTheSameStreamAndStartsFirstValueWaitAfterAdmission() = runTest {
+        var attempts = 0
+        val transport = ControlledMux(updateReply = { request ->
+            if (++attempts == 1) StaticReply(503, "text/plain", request.requestId, "proxy unavailable".encodeToByteArray())
+            else null
+        })
+        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+            val original = launch { http.snapshots(headChanges, BusinessParameters.Agent(agentId), Unit).collect {} }
+            val stream = transport.nextOpen()
+            stream.head(stream.item(headChanges.id, agentId), 1)
+            runCurrent()
+            val added = async { http.snapshots(headChanges, BusinessParameters.Agent(badAgentId), Unit).first() }
+            runCurrent()
+            assertEquals(1, transport.updates.size)
+            advanceTimeBy(600.milliseconds)
+            runCurrent()
+            assertEquals(2, transport.updates.size)
+            assertEquals(transport.updates.first(), transport.updates.last())
+            assertEquals(1, transport.streams.size)
+            val firstWait = headChanges.wait + BusinessHttpClientDeadlineGrace
+            advanceTimeBy(firstWait - 300.milliseconds)
+            runCurrent()
+            assertFalse(added.isCompleted)
+            stream.head(stream.item(headChanges.id, badAgentId), 2)
+            assertEquals(2L, added.await().revertClock.value)
+            assertFalse(stream.closed)
+            original.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun missingUpdateReceiptsRetryExactlyOneRevisionBeforeResettingTheGeneration() = runTest {
+        val transport = ControlledMux(updateReply = { awaitCancellation() })
+        val updateDeadline = GlobalBusinessRoutes.updateSubscriptionStream.wait + BusinessHttpClientDeadlineGrace
+        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+            val attempts = http as SessionHttpAttempts
+            val seen = CompletableDeferred<TimelineHead>()
+            val original = async {
+                assertFailsWith<BusinessCallException> {
+                    attempts.observeOnce(headChanges, BusinessParameters.Agent(agentId), Unit) {}
+                        .collect { seen.complete(it) }
+                }
+            }
+            runCurrent()
+            val stream = transport.streams.single()
+            stream.head(stream.item(headChanges.id), 1)
+            runCurrent()
+            assertEquals(1L, seen.await().revertClock.value)
+
+            // Use a finite sibling so its own first-value deadline cannot win the race with G83.
+            val added = async {
+                assertFailsWith<BusinessCallException> {
+                    http.snapshots(StatelessAgentRoutes.turnErrors, BusinessParameters.Agent(badAgentId), Unit).toList()
+                }
+            }
+            runCurrent()
+            val update = transport.updates.single()
+            assertEquals(stream.ref, update.first)
+            assertEquals(1L, update.second.revision)
+            assertEquals(StatelessAgentRoutes.turnErrors.id, update.second.subscribe.single().target.routeId)
+            advanceTimeBy(updateDeadline - 1.milliseconds)
+            runCurrent()
+            assertFalse(original.isCompleted)
+            assertFalse(added.isCompleted)
+            advanceTimeBy(1.milliseconds)
+            runCurrent()
+            assertEquals(listOf(update), transport.updates, "Do not retry without backoff")
+            assertFalse(original.isCompleted)
+            advanceTimeBy(updateDeadline + 600.milliseconds)
+            runCurrent()
+            assertEquals(listOf(update, update), transport.updates, "Retry the exact same desired-state revision once")
+            assertTrue(original.isCompleted && added.isCompleted, "G83 timeout must fail the current generation")
+            for (failure in listOf(original.await(), added.await())) {
+                assertContains(failure.message.orEmpty(), "subscription update failed")
+                assertContains(failure.message.orEmpty(), GlobalBusinessRoutes.updateSubscriptionStream.id)
+                assertContains(failure.message.orEmpty(), "Timed out after")
+            }
+            assertEquals(1, transport.streams.size)
+            assertTrue(stream.closed)
+        }
+    }
+
+    @Test
+    fun structuredAuthenticationFailureOnUpdateStopsStateRecovery() = runTest {
+        val transport = ControlledMux(updateReply = { request ->
+            val error = BusinessError(BusinessErrorCode.UNAUTHENTICATED, request.requestId)
+            StaticReply(401, BusinessJsonContentType, request.requestId,
+                BusinessJson.encode(BusinessError.serializer(), error).encodeToByteArray())
+        })
+        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+            val original = async {
+                assertFailsWith<BusinessCallException> {
+                    http.snapshots(headChanges, BusinessParameters.Agent(agentId), Unit).toList()
+                }
+            }
+            val stream = transport.nextOpen()
+            stream.head(stream.item(headChanges.id), 1)
+            runCurrent()
+            val added = async {
+                assertFailsWith<BusinessCallException> {
+                    http.snapshots(StatelessAgentRoutes.turnErrors, BusinessParameters.Agent(agentId), Unit).toList()
+                }
+            }
+            runCurrent()
+            for (failure in listOf(original.await(), added.await())) {
+                assertEquals(BusinessErrorCode.UNAUTHENTICATED, failure.reportedError?.code)
+                assertContains(failure.message.orEmpty(), GlobalBusinessRoutes.updateSubscriptionStream.id)
+            }
+            assertEquals(1, transport.streams.size)
+            assertEquals(1, transport.updates.size)
+            assertTrue(stream.closed)
+        }
+    }
+
+    @Test
+    fun orderedOverflowEvictsOnlyTheSlowSubscription() = runTest {
+        val transport = ControlledMux()
+        val route = StatelessAgentRoutes.turnErrors
+        val enter = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val event = TurnError("one", "resume", "turn_busy", "First error")
+        val values = mutableListOf<TurnError>()
+        val state = mutableListOf<Long>()
+        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+            val slow = async {
+                assertFailsWith<BusinessCallException> {
+                    http.snapshots(route, BusinessParameters.Agent(agentId), Unit).collect {
+                        values += it
+                        enter.complete(Unit)
+                        resume.await()
+                    }
+                }
+            }
+            val sibling = launch {
+                http.snapshots(headChanges, BusinessParameters.Agent(agentId), Unit).collect {
+                    state += it.revertClock.value
+                }
+            }
+            val stream = transport.nextOpen()
+            val ordered = stream.item(route.id)
+            val quiet = stream.item(headChanges.id)
+            val frame = SubscriptionStreamFrame.Snapshot(
+                ordered.subId, BusinessJson.encodeToElement(route.responseSerializer, event),
+            )
+            stream.head(quiet, 1)
+            stream.emit(frame)
+            enter.await()
+            repeat(257) { stream.emit(frame) }
+            stream.head(quiet, 2)
+            runCurrent()
+            assertEquals(listOf(1L, 2L), state)
+            assertEquals(listOf(ordered.subId), transport.updates.single().second.unsubscribe)
+            resume.complete(Unit)
+            assertContains(slow.await().message.orEmpty(), "exceeded 256 queued frames")
+            assertEquals(listOf(event), values)
+            assertEquals(1, transport.streams.size)
+            assertFalse(stream.closed)
+            sibling.cancelAndJoin()
+        }
+    }
+
+    @Test
+    fun finiteStreamsCanBeEmptyOrDeliverOnlyRealEventsAfterLongSilence() = runTest {
+        val transport = ControlledMux()
+        val route = StatelessAgentRoutes.turnErrors
+        val values = mutableListOf<TurnError>()
+        val lastState = mutableListOf<Long>()
+        val expected = listOf(
+            TurnError("one", "resume", "turn_busy", "First error"),
+            TurnError("two", "compact", "turn_busy", "Second error"),
+        )
+        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+            val finite = launch {
+                httpStatelessAgentBusiness(http).observeTurnErrors(agentId).collect { values += it }
+            }
+            val empty = async { httpStatelessAgentBusiness(http).observeTurnErrors(badAgentId).toList() }
+            val sibling = launch {
+                http.snapshots(headChanges, BusinessParameters.Agent(agentId), Unit).collect {
+                    lastState += it.revertClock.value
+                }
+            }
+            runCurrent()
+            val stream = transport.streams.single()
+            val waiting = stream.item(route.id, agentId)
+            val silent = stream.item(route.id, badAgentId)
+            val state = stream.item(headChanges.id)
+            stream.head(state, 1)
+            runCurrent()
+            // First keep the connection alive only with sibling traffic; then only with heartbeats.
+            repeat(5) { index ->
+                advanceTimeBy(10.seconds)
+                stream.head(state, index + 2L)
+                runCurrent()
+            }
+            repeat(4) {
+                advanceTimeBy(BusinessSseKeepaliveInterval)
+                stream.keepalive()
+                runCurrent()
+            }
+            assertTrue(finite.isActive)
+            assertFalse(empty.isCompleted)
+            assertTrue(values.isEmpty(), "Silence must never synthesize a result")
+
+            for (value in expected) {
+                stream.emit(SubscriptionStreamFrame.Snapshot(waiting.subId, BusinessJson.encodeToElement(route.responseSerializer, value)))
+            }
+            stream.emit(SubscriptionStreamFrame.SubEof(waiting.subId))
+            stream.emit(SubscriptionStreamFrame.SubEof(silent.subId))
+            finite.join()
+            assertEquals(expected, values)
+            assertEquals(emptyList(), empty.await())
+            stream.head(state, 10)
+            runCurrent()
+            assertEquals(10L, lastState.last())
+            assertEquals(1, transport.streams.size)
+            sibling.cancelAndJoin()
+        }
+        assertTrue(transport.streams.single().closed)
+    }
+
+    @Test
+    fun textReceivesOrderedValuesIncludingEmptyTextAfterLongSilence() = runTest {
+        // BusinessWire currently registers no Text route. Exercise the Hub branch directly, without
+        // registering a production route, inferring empty text from silence, or changing the wire.
+        val route = BusinessOperation(BusinessFamily.Agent, "TestText", "testText", "/test-text", BusinessScope.ActiveOutput, emptySet())
+            .get(noUrl, String.serializer(), BusinessBudget.T, BusinessHttpResponse.Text)
+        val transport = ControlledMux()
+        val hub = ClientSubscriptionMultiplexer(this, transport, testScheduler.timeSource)
+        try {
+            val values = mutableListOf<String>()
+            val observed = async {
+                val prepared = prepare(route, Unit, Unit)
+                assertFailsWith<BusinessTransportUnavailable> {
+                    hub.stream(route, prepared, prepared.request().requestId, {}) { text ->
+                        values += text
+                        true
+                    }
+                }
+            }
+            runCurrent()
+            val stream = transport.streams.single()
+            val sub = stream.item(route.id)
+            repeat(4) {
+                advanceTimeBy(BusinessSseKeepaliveInterval)
+                stream.keepalive()
+                runCurrent()
+            }
+            assertFalse(observed.isCompleted)
+            assertTrue(values.isEmpty())
+            val expected = listOf("", "a", "é")
+            expected.forEach { stream.emit(SubscriptionStreamFrame.Text(sub.subId, it)) }
+            stream.emit(SubscriptionStreamFrame.SubEof(sub.subId))
+            assertContains(observed.await().message.orEmpty(), "closed unexpectedly (EOF)")
+            assertEquals(expected, values)
+            assertEquals(1, transport.streams.size)
+        } finally {
+            hub.closeAndJoin()
+        }
+        assertTrue(transport.streams.single().closed)
+    }
+
+    @Test
+    fun aBrokenGenerationRetriesStateOnlyAndIgnoresOldSubscriptionIds() = runTest {
+        val transport = ControlledMux()
+        val route = StatelessAgentRoutes.turnErrors
+        val expected = TurnError("one", "resume", "turn_busy", "First error")
+        val finiteValues = mutableListOf<TurnError>()
+        val stateValues = mutableListOf<Long>()
+        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+            val finite = async {
+                assertFailsWith<BusinessCallException> {
+                    httpStatelessAgentBusiness(http).observeTurnErrors(agentId).collect { finiteValues += it }
+                }
+            }
+            val state = launch {
+                http.snapshots(headChanges, BusinessParameters.Agent(agentId), Unit).collect {
+                    stateValues += it.revertClock.value
+                }
+            }
+            val old = transport.nextOpen()
+            val oldState = old.item(headChanges.id)
+            val oldFinite = old.item(route.id)
+            old.head(oldState, 1)
+            old.emit(SubscriptionStreamFrame.Snapshot(oldFinite.subId, BusinessJson.encodeToElement(route.responseSerializer, expected)))
+            runCurrent()
+            assertEquals(listOf(expected), finiteValues)
+            assertEquals(listOf(1L), stateValues)
+            old.disconnect()
+            assertContains(finite.await().message.orEmpty(), "Unexpected EOF")
+
+            val replacement = transport.nextOpen()
+            val replacementItem = replacement.initial.single()
+            assertEquals(headChanges.id, replacementItem.target.routeId, "Do not replay the finite subscription")
+            assertNotEquals(old.ref, replacement.ref)
+            assertNotEquals(oldState.subId, replacementItem.subId)
+            assertTrue(old.closed)
+            assertTrue(old.frames.trySend(BusinessSseKeepalive).isFailure)
+
+            // Even if delayed data is supplied to the current reader, old logical IDs must not
+            // deliver values or apply terminal effects to the replacement.
+            replacement.head(oldState, 99)
+            replacement.emit(SubscriptionStreamFrame.SubEof(oldState.subId))
+            replacement.emit(SubscriptionStreamFrame.SubError(oldFinite.subId, BusinessError(BusinessErrorCode.INTERNAL, oldFinite.requestId)))
+            runCurrent()
+            assertEquals(listOf(1L), stateValues)
+            replacement.head(replacementItem, 2)
+            runCurrent()
+            assertEquals(listOf(1L, 2L), stateValues)
+            assertEquals(listOf(expected), finiteValues)
+            assertEquals(2, transport.streams.size)
+            assertTrue(transport.updates.isEmpty())
+            state.cancelAndJoin()
+            runCurrent()
+            assertTrue(replacement.closed, "Cancelling the last subscription closes the replacement")
+            assertTrue(transport.updates.isEmpty(), "Closing the final stream does not require a G83 update")
+        }
+    }
+
+    @Test
+    fun shortLivedGenerationsDoNotResetConsecutiveFailures() = runTest {
+        val transport = ControlledMux()
+        val values = mutableListOf<Long>()
+        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+            val outcome = async {
+                assertFailsWith<BusinessCallException> {
+                    http.snapshots(headChanges, BusinessParameters.Agent(agentId), Unit).collect {
+                        values += it.revertClock.value
+                    }
+                }
+            }
+            repeat(BusinessSseMaxConsecutiveFailures) { index ->
+                val stream = transport.nextOpen()
+                stream.head(stream.item(headChanges.id), index.toLong())
+                runCurrent()
+                advanceTimeBy(BusinessSseKeepaliveInterval - 1.milliseconds)
+                stream.keepalive()
+                runCurrent()
+                stream.disconnect()
+                runCurrent()
+            }
+            assertTrue(outcome.isCompleted, "Short-lived successes must not prevent retry exhaustion")
+            assertContains(outcome.await().message.orEmpty(), "Unexpected EOF")
+            assertEquals(List(BusinessSseMaxConsecutiveFailures) { it.toLong() }, values)
+            assertEquals(BusinessSseMaxConsecutiveFailures, transport.streams.size)
+            assertTrue(transport.streams.all { it.closed })
+        }
+    }
+
+    @Test
+    fun quietEstablishedStateDoesNotExhaustRetriesAcrossNonconsecutiveFailures() = runTest {
+        val transport = ControlledMux()
+        val values = mutableListOf<Long>()
+        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+            val observed = launch {
+                http.snapshots(headChanges, BusinessParameters.Agent(agentId), Unit).collect {
+                    values += it.revertClock.value
+                }
+            }
+            repeat(BusinessSseMaxConsecutiveFailures + 1) { index ->
+                val stream = transport.nextOpen()
+                stream.head(stream.item(headChanges.id), index.toLong())
+                runCurrent()
+                advanceTimeBy(BusinessSseKeepaliveInterval)
+                stream.keepalive()
+                runCurrent()
+                stream.disconnect()
+            }
+            val recovered = transport.nextOpen()
+            recovered.head(recovered.item(headChanges.id), 99)
+            runCurrent()
+            assertEquals(List(BusinessSseMaxConsecutiveFailures + 1) { it.toLong() } + 99L, values)
+            assertTrue(observed.isActive)
+            assertEquals(BusinessSseMaxConsecutiveFailures + 2, transport.streams.size)
+            assertTrue(transport.updates.isEmpty())
+            observed.cancelAndJoin()
+        }
+        assertTrue(transport.streams.all { it.closed })
+    }
+
+    private inner class ControlledMux(
+        private val sendOpened: Boolean = true,
+        private val updateReply: suspend (BusinessHttpRequest) -> BusinessHttpReply? = { null },
+    ) : BusinessHttpTransport {
+        val streams = mutableListOf<ControlledStream>()
+        val updates = mutableListOf<Pair<SubscriptionStreamRef, UpdateSubscriptionStreamRequest>>()
+        private val opens = Channel<ControlledStream>(Channel.UNLIMITED)
+
+        suspend fun nextOpen(): ControlledStream = withTimeout(BusinessSseMaxBackoff + 1.seconds) { opens.receive() }
+
+        override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
+            if (request.target == GlobalBusinessRoutes.openSubscriptionStream.pathTemplate) {
+                val body = BusinessJson.decode(OpenSubscriptionStreamRequest.serializer(), checkNotNull(request.body))
+                // A 128-bit base64url reference uses only two bits in its last character.
+                val encodedRef = streams.size.toString(36).padStart(21, 'A') + "A"
+                val stream = ControlledStream(SubscriptionStreamRef(encodedRef), request.requestId, body.subscriptions)
+                streams += stream
+                if (sendOpened) stream.emit(SubscriptionStreamFrame.Opened(stream.ref))
+                check(opens.trySend(stream).isSuccess)
+                return stream.reply
+            }
+            val stream = streams.single { request.target == "/api/subscriptions/streams/${it.ref.value}/update" }
+            val body = BusinessJson.decode(UpdateSubscriptionStreamRequest.serializer(), checkNotNull(request.body))
+            updates += stream.ref to body
+            stream.items += body.subscribe.filterNot { item -> stream.items.any { it.subId == item.subId } }
+            return updateReply(request) ?: StaticReply(204, null, request.requestId, ByteArray(0))
+        }
+    }
+
+    private inner class ControlledStream(
+        val ref: SubscriptionStreamRef,
+        requestId: String,
+        val initial: List<BusinessSubscriptionItem>,
+    ) {
+        val items = initial.toMutableList()
+        val frames = Channel<String>(Channel.UNLIMITED)
+        val reply = StreamingReply(200, BusinessSseContentType, requestId, frames)
+        val closed: Boolean get() = reply.closed
+
+        fun item(routeId: String, agent: AgentId? = null): BusinessSubscriptionItem =
+            items.single { it.target.routeId == routeId && (agent == null || it.target.path["agentId"] == "${agent.value}") }
+
+        fun raw(bytes: String) { check(frames.trySend(bytes).isSuccess) }
+        fun emit(value: SubscriptionStreamFrame) = raw(frame(value))
+        fun keepalive() = raw(BusinessSseKeepalive)
+        fun disconnect() { frames.close() }
+
+        fun head(item: BusinessSubscriptionItem, value: Long) = emit(
+            SubscriptionStreamFrame.Snapshot(
+                item.subId,
+                BusinessJson.encodeToElement(headChanges.responseSerializer, TimelineHead(RevertClock(value), -1)),
+            ),
+        )
+
+        fun nonce(item: BusinessSubscriptionItem, value: Long) = emit(
+            SubscriptionStreamFrame.Snapshot(
+                item.subId,
+                BusinessJson.encodeToElement(GlobalBusinessRoutes.unifiedSessionCatalogNonce.responseSerializer, value),
+            ),
+        )
+    }
+
     private class StaticReply(
         override val status: Int,
         override val contentType: String?,
@@ -540,6 +1177,8 @@ class MultiplexedBusinessHttpClientTest {
     ) : BusinessHttpReply {
         private var current: ByteArray = ByteArray(0)
         private var cursor = 0
+        var closed = false
+            private set
         override suspend fun read(destination: ByteArray, offset: Int, length: Int): Int {
             while (cursor >= current.size) {
                 val next = frames.receiveCatching().getOrNull() ?: return -1
@@ -552,6 +1191,7 @@ class MultiplexedBusinessHttpClientTest {
             return count
         }
         override fun close() {
+            closed = true
             frames.close()
         }
     }

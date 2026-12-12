@@ -19,6 +19,36 @@ val cliCommandsTest by testSuite {
         assertContains(messages.single(), "kodex tool list")
     }
 
+    test("config and daemon group help stays local and succeeds without a configured backend") {
+        val groups = mapOf("config" to listOf("login", "status", "logout"), "daemon" to listOf("register", "enroll", "run"))
+        for ((group, verbs) in groups) {
+            for (help in listOf(emptyList(), listOf("--help"), listOf("-h"))) {
+                val messages = mutableListOf<String>()
+                val exit = dispatchCli(listOf(group) + help, { message, error ->
+                    assertFalse(error)
+                    messages += message
+                }, forward = { fail("Local help made a request: $it") }) { fail("Help executed a command") }
+                assertEquals(0, exit)
+                assertContains(messages.single(), group)
+                verbs.forEach { assertContains(messages.single(), it) }
+            }
+        }
+    }
+
+    test("app and web require an explicit backend URL with an explicit token before launching") {
+        for (name in listOf("app", "web")) {
+            val token = "fixture-explicit-token"
+            val messages = mutableListOf<String>()
+            val exit = dispatchCli(listOf(name, "--token=$token"), { message, error ->
+                assertTrue(error)
+                messages += message
+            }, forward = { fail("Invalid local arguments were forwarded") }) { fail("An incomplete explicit target launched") }
+            assertTrue(exit != 0)
+            assertContains(messages.single(), "--token requires --backend-url")
+            assertFalse(token in messages.single())
+        }
+    }
+
     test("UI, config and daemon verbs still dispatch locally with parsed options") {
         suspend fun run(vararg args: String, check: (KodexLeafCommand) -> Unit) {
             val status = dispatchCli(args.toList(), { text, _ -> fail(text) }, forward = { fail("Not local: $it") }) {

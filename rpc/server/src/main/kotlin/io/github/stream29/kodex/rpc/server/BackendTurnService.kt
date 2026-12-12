@@ -56,7 +56,7 @@ internal class BackendTurnService(
             access.record(agentId)
             require(control.commandId.isNotBlank()) { "Command ID must not be blank." }
             require(control !is TurnControl.Steer || control.events.isNotEmpty()) { "Steer must contain events." }
-            sessions.reopenChildIfCompleted(agentId)
+            sessions.reopenAgent(agentId)
         }
         return when (if (reopen) controls.submitControl(agentId, control) else enqueue(agentId, control)) {
             ControlAdmission.Accepted -> TurnControlAccepted(control.commandId)

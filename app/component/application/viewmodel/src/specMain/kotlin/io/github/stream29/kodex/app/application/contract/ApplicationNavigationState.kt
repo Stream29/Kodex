@@ -9,6 +9,13 @@ public sealed interface ApplicationTab {
     public class BuiltInAgent(public val tab: AgentTabViewModel) : ApplicationTab
 }
 
+/** Immutable ancestry supplied by the tab registry for directly opened subagents. */
+public interface SubagentTabAncestry {
+    public val parentAgentId: AgentId?
+    public val rootAgentId: AgentId?
+    public val parentName: String?
+}
+
 public sealed interface ApplicationTabSelection {
     public data object NewSession : ApplicationTabSelection
     public data class SelectedTab(public val index: Int) : ApplicationTabSelection
@@ -35,11 +42,8 @@ public data class ApplicationNavigationState(
             "The selected tab index must address the same navigation snapshot."
         }
         val agents = mutableSetOf<AgentId>()
-        for (tab in tabs) {
-            when (tab) {
-                is ApplicationTab.BuiltInAgent ->
-                    require(agents.add(tab.tab.agentId)) { "An Agent ID must not appear in more than one tab." }
-            }
+        require(tabs.all { agents.add((it as ApplicationTab.BuiltInAgent).tab.agentId) }) {
+            "An Agent ID must not appear in more than one tab."
         }
     }
 
@@ -49,11 +53,9 @@ public data class ApplicationNavigationState(
             is ApplicationTabSelection.SelectedTab -> tabs[selection.index]
         }
 
-    /** Agent handles in tab order. Selection indices always index [tabs], not this projection. */
     public val builtInTabs: List<AgentTabViewModel>
-        get() = tabs.mapNotNull { (it as? ApplicationTab.BuiltInAgent)?.tab }
+        get() = tabs.map { (it as ApplicationTab.BuiltInAgent).tab }
 
-    /** The selected Agent handle; null on creation drafts. */
     public val selectedTab: AgentTabViewModel?
         get() = (selectedApplicationTab as? ApplicationTab.BuiltInAgent)?.tab
 
@@ -63,12 +65,17 @@ public data class ApplicationNavigationState(
 
     /** Resolves a selected Agent's session through its direct parent chain. */
     public val selectedRootAgentId: AgentId?
-        get() {
-            var current = selectedTab?.agentId ?: return null
-            val visited = mutableSetOf<AgentId>()
-            while (visited.add(current)) {
-                current = parentAgentIds[current] ?: return current
-            }
-            return null
+        get() = selectedTab?.let(::rootAgentIdOf)
+
+    public fun rootAgentIdOf(tab: AgentTabViewModel): AgentId? {
+        var current = tab.agentId
+        val visited = mutableSetOf<AgentId>()
+        while (visited.add(current)) {
+            val handle = if (current == tab.agentId) tab else builtInTabs.firstOrNull { it.agentId == current }
+            if (handle is SubagentTabAncestry) handle.rootAgentId?.let { return it }
+            if (handle is PersistedSessionViewModel) return handle.rootAgentId
+            current = parentAgentIds[current] ?: return current
         }
+        return null
+    }
 }

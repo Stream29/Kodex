@@ -38,6 +38,8 @@ internal suspend fun HistoryStreamingSource.collectOutput(
             val openParts = mutableSetOf<UInt>()
             var nextPart = 0u
             var nextOffset = 0uL
+            var retryDelayMillis = InitialStreamRetryDelayMillis
+            var lastReportedFailureSignature: String? = null
             val identity = stream.streamingCursor()
             while (true) {
                 val requested = identity.copy(offset = nextOffset)
@@ -93,6 +95,8 @@ internal suspend fun HistoryStreamingSource.collectOutput(
                                 }
                                 if (part != null && index !in openParts) throw InvalidHistoryStreamFrame()
                                 nextOffset++
+                                retryDelayMillis = InitialStreamRetryDelayMillis
+                                lastReportedFailureSignature = null
                                 if (part != null) {
                                     parts[index] = part
                                     publish(HistoryStreamingOutput(stream, parts.values.sortedBy { it.partIndex }))
@@ -105,11 +109,22 @@ internal suspend fun HistoryStreamingSource.collectOutput(
                 } catch (failure: Exception) {
                     if (isRetiredStreamFailure(failure)) return@collectLatest
                     // A gap, or a disconnected subscription, leaves the next unapplied cursor intact.
-                    reportFailure(failure)
+                    val signature = failure.streamFailureSignature()
+                    if (signature != lastReportedFailureSignature) {
+                        lastReportedFailureSignature = signature
+                        reportFailure(failure)
+                    }
                 }
-                delay(250)
+                delay(retryDelayMillis)
+                retryDelayMillis = (retryDelayMillis * 2).coerceAtMost(MaxStreamRetryDelayMillis)
             }
         }
 }
+
+private const val InitialStreamRetryDelayMillis: Long = 250L
+private const val MaxStreamRetryDelayMillis: Long = 15_000L
+
+private fun Throwable.streamFailureSignature(): String =
+    "${this::class.simpleName}:${message.orEmpty()}"
 
 private class InvalidHistoryStreamFrame : Exception("History stream returned an invalid frame for the current output cursor.")

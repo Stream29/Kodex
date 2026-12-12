@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.ui.compose
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -20,19 +21,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.schedules.ScheduleItem
-import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
-import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
+import io.github.stream29.kodex.app.schedules.*
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogActions
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
-import io.github.stream29.kodex.app.ui.UiAction
-import io.github.stream29.kodex.app.ui.UiText
-import io.github.stream29.kodex.app.ui.UiTextRole
-import kotlinx.datetime.TimeZone
-import kotlinx.datetime.toLocalDateTime
-import kotlin.time.Clock
-import kotlin.time.Instant
+import io.github.stream29.kodex.app.ui.*
+import kotlinx.coroutines.Deferred
 
 @Composable
 internal fun ComposeSchedulesCatalog(
@@ -64,7 +58,12 @@ internal fun ComposeSchedulesCatalog(
                 contentPadding = PaddingValues(start = 4.dp, end = 4.dp + endInset, top = 4.dp, bottom = 4.dp),
             ) {
                 state.loadError?.let { item(key = "load-error") { UiText(it, UiTextRole.Error) } }
-                state.actionError?.let { item(key = "action-error") { UiText(it, UiTextRole.Error) } }
+                state.actionError?.takeIf { dialog == null }?.let {
+                    item(key = "action-error") {
+                        UiText(it, UiTextRole.Error)
+                        UiAction("Dismiss error", viewModel::clearActionError)
+                    }
+                }
                 if (state.loading) item { CatalogListNotice("Loading schedules…") }
                 if (!state.loading && state.groups.isEmpty() && state.loadError == null) item { CatalogListNotice("No schedules") }
                 for (environment in state.groups) {
@@ -101,8 +100,8 @@ internal fun ComposeSchedulesCatalog(
                                     Box(Modifier.sidebarTreeGuides(3, colors.outline).padding(start = SidebarLevel4Indent)) {
                                         ScheduleChildRow(
                                             schedule, { actions.openSession(session.rootAgentId) }, fallback, restoration,
-                                            edit = { dialog = ScheduleDialog(session.rootAgentId, schedule, false) },
-                                            delete = { dialog = ScheduleDialog(session.rootAgentId, schedule, true) },
+                                            edit = { dialog = ScheduleDialog(session.rootAgentId, session.title, schedule, false) },
+                                            delete = { dialog = ScheduleDialog(session.rootAgentId, session.title, schedule, true) },
                                         )
                                     }
                                 }
@@ -112,17 +111,30 @@ internal fun ComposeSchedulesCatalog(
                 }
             }
         }
-        dialog?.let { opening ->
+        dialog?.let { opening -> key(opening) {
             val session = state.groups.asSequence().flatMap { it.directories.asSequence() }
                 .flatMap { it.sessions.asSequence() }.find { it.rootAgentId == opening.rootAgentId }
             val live = session?.items?.any { it.scheduleId == opening.item.scheduleId } == true
-            val dismiss = { if (dialog === opening) dialog = null }
-            LaunchedEffect(opening, live) { if (!live) dismiss() }
-            if (session != null && live) {
-                if (opening.deleting) DeleteScheduleDialog(opening.item, session.title, dismiss, actions::deleteSchedule)
-                else EditScheduleDialog(opening.item, dismiss, actions::updateSchedule)
+            var receipt by remember { mutableStateOf<Deferred<String?>?>(null) }
+            var error by remember { mutableStateOf<String?>(null) }
+            val dismiss = { if (dialog === opening && receipt == null) dialog = null }
+            LaunchedEffect(live, receipt, error) {
+                if (!live && receipt == null && error == null) dismiss()
             }
-        }
+            receipt?.let { request -> LaunchedEffect(request) {
+                error = request.await()
+                receipt = null
+                if (error == null) dismiss()
+            } }
+            if (live || receipt != null || error != null) {
+                ScheduleMutationDialog(opening, receipt != null, error, live, dismiss) { mutation ->
+                    if (dialog === opening && receipt == null) {
+                        error = null
+                        receipt = viewModel.submitScheduleMutation(opening.rootAgentId, opening.item.scheduleId, mutation)
+                    }
+                }
+            }
+        } }
     }
 }
 
@@ -161,7 +173,7 @@ private fun ScheduleSessionRow(
     val toggle = { actions.toggleSession(session.rootAgentId) }
     val toggleLabel = if (session.expanded) "Collapse schedules" else "Expand schedules"
     SidebarMenuRow(
-        title = session.title, identity = session.rootAgentId, item = session, fallback = fallback, selected = selected,
+        title = session.title, identity = session.rootAgentId, fallback = fallback, selected = selected,
         onOpen = { actions.openSession(session.rootAgentId) }, onMenu = { menu = it },
         leading = {
             ToolWindowIconButton("$toggleLabel for ${session.title}", disclosureIcon(session.expanded), toggle, size = 22.dp)
@@ -188,7 +200,7 @@ private fun ScheduleChildRow(
     var menu by remember { mutableStateOf<ComposeCatalogOrigin?>(null) }
     val colors = MaterialTheme.colorScheme
     val style = MaterialTheme.typography.bodySmall
-    SidebarMenuRow(item.scheduleDisplayTitle(), item.scheduleId, item, fallback, onOpen, onMenu = { menu = it }) {
+    SidebarMenuRow(item.scheduleDisplayTitle(), item.scheduleId, fallback, onOpen, onMenu = { menu = it }) {
         Text(item.scheduleDisplayTitle(), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelLarge)
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Icon(ToolWindowIcon.Schedules.vector, contentDescription = null,
@@ -196,7 +208,7 @@ private fun ScheduleChildRow(
             Spacer(Modifier.width(3.dp))
             Text(item.periodLabel, Modifier.weight(1f), color = colors.onSurfaceVariant, style = style,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Text(nextScheduleLabel(item.nextTriggerAt, Clock.System.now(), TimeZone.currentSystemDefault()),
+            Text(scheduleTriggerTimeLabel(item.nextTriggerAt),
                 Modifier.weight(1f).padding(start = 4.dp), color = colors.onSurfaceVariant,
                 style = style.copy(fontFeatureSettings = "tnum"), textAlign = TextAlign.End, maxLines = 2,
                 overflow = TextOverflow.Ellipsis)
@@ -234,15 +246,65 @@ private fun ScheduleRowMenu(
 
 private fun disclosureIcon(expanded: Boolean) = if (expanded) ToolWindowIcon.ChevronDown else ToolWindowIcon.ChevronRight
 
-private fun nextScheduleLabel(at: Instant, now: Instant, zone: TimeZone): String {
-    val local = at.toLocalDateTime(zone)
-    val day = when (local.date.toEpochDays() - now.toLocalDateTime(zone).date.toEpochDays()) {
-        0L -> "Today"
-        1L -> "Tomorrow"
-        else -> local.date.toString()
-    }
-    val time = local.time.toString().take(5)
-    return "Next $day $time"
-}
+private class ScheduleDialog(val rootAgentId: AgentId, val sessionTitle: String, val item: ScheduleItem, val deleting: Boolean)
 
-private class ScheduleDialog(val rootAgentId: AgentId, val item: ScheduleItem, val deleting: Boolean)
+@Composable
+private fun ScheduleMutationDialog(
+    opening: ScheduleDialog, pending: Boolean, actionError: String?, live: Boolean,
+    onDismiss: () -> Unit, onSubmit: (ScheduleMutation) -> Unit,
+) {
+    var draft by remember { mutableStateOf(ScheduleEditDraft.from(opening.item)) }
+    val (changes, validationError) = remember(draft) {
+        if (opening.deleting) null to null else try {
+            draft.changesFrom(opening.item) to null
+        } catch (failure: IllegalArgumentException) {
+            null to (failure.message ?: failure.toString())
+        }
+    }
+    val canSubmit = live && !pending && (opening.deleting || changes?.changed == true)
+    val commit = {
+        if (canSubmit) {
+            onSubmit(if (opening.deleting) ScheduleMutation.Delete else {
+                val edit = checkNotNull(changes)
+                ScheduleMutation.Edit(edit.trigger, edit.description)
+            })
+        }
+    }
+    ApplicationDialog(if (opening.deleting) "Delete schedule" else "Edit schedule", onDismiss) {
+        if (opening.deleting) {
+            UiText("Delete “${opening.item.scheduleDisplayTitle()}” from ${opening.sessionTitle}?")
+        } else {
+            UiTextInput(draft.description, { draft = draft.copy(description = it) }, "Description", autoFocus = true, enabled = !pending)
+            UiText("Trigger")
+            FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for (mode in ScheduleEditMode.entries) FilterChip(
+                    selected = draft.mode == mode, enabled = !pending, onClick = { draft = draft.copy(mode = mode) },
+                    label = { Text(when (mode) {
+                        ScheduleEditMode.At -> "One-shot at"
+                        ScheduleEditMode.DelaySeconds -> "Delay seconds"
+                        ScheduleEditMode.Cron -> "Cron"
+                    }) },
+                )
+            }
+            when (draft.mode) {
+                ScheduleEditMode.At ->
+                    UiTextInput(draft.at, { draft = draft.copy(at = it) }, "Trigger instant", onSubmit = commit, enabled = !pending)
+                ScheduleEditMode.DelaySeconds ->
+                    UiTextInput(draft.delaySeconds, { draft = draft.copy(delaySeconds = it) }, "Delay in seconds", onSubmit = commit, enabled = !pending)
+                ScheduleEditMode.Cron -> {
+                    UiTextInput(draft.cron, { draft = draft.copy(cron = it) }, "Cron expression", onSubmit = commit, enabled = !pending)
+                    UiText("A five-field cron expression, evaluated in the backend time zone.", UiTextRole.Supporting)
+                }
+            }
+        }
+        validationError?.let { UiText(it, UiTextRole.Error) }
+        actionError?.let { UiText(it, UiTextRole.Error) }
+        UiActions {
+            UiAction("Cancel", onDismiss, enabled = !pending, autoFocus = opening.deleting)
+            UiAction(
+                if (opening.deleting) { if (pending) "Deleting…" else "Delete" } else { if (pending) "Saving…" else "Save" },
+                commit, enabled = canSubmit, role = if (opening.deleting) UiActionRole.Destructive else UiActionRole.Primary,
+            )
+        }
+    }
+}

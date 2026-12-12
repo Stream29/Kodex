@@ -117,8 +117,10 @@ val offscreenApplicationFrameTest by testSuite {
 
     test("selected lifecycle is keyed by exact child and the frame never rereads a replaced Agent") { offscreenTest {
         val agent = SidebarTestAgent()
+        var retries = 0
         val first = object : NavigationSession(1, "first", agent) {
-            override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Failed("first failure"))
+            override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Failed("first failure", true))
+            override fun retry() { retries++ }
         }.also { it.rootAgent.value = null }
         val second = object : NavigationSession(2, "second", agent) {
             override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Loading)
@@ -134,12 +136,18 @@ val offscreenApplicationFrameTest by testSuite {
             frame = current
             seen += current.navigation.selectedSession to current.selectedLifecycle
             UiText("Root frame")
-            ApplicationPersistedSurfaceContent(current, { UiText("Agent surface") }, { UiText(it) })
+            ApplicationPersistedSurfaceContent(current, { UiText("Agent surface") }) { detail, retry ->
+                UiText(detail)
+                if (retry != null) io.github.stream29.kodex.app.ui.UiAction("Retry", onClick = retry)
+            }
         }
         try {
             scene.settle { scene.hasText("first failure") }
+            scene.click("Retry")
+            assertEquals(1, retries)
             app.navigation.value = app.navigation.value.copy(selection = ApplicationTabSelection.SelectedTab(1))
             scene.settle { frame?.navigation?.selectedSession === second && scene.hasText("Loading Agent…") }
+            assertFalse(scene.hasText("Retry"))
             assertTrue(seen.filter { it.first === second }.all { it.second == PersistedSessionLifecycleState.Loading })
             val frozen = assertNotNull(frame)
             first.lifecycle.value = PersistedSessionLifecycleState.Closed

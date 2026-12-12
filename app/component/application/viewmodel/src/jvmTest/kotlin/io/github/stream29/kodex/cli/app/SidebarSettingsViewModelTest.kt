@@ -7,7 +7,22 @@ import kotlinx.coroutines.flow.first
 import kotlin.test.*
 
 val sidebarSettingsViewModelTest by testSuite {
-    test("contents persist through the backend while widths remain invocation-local") {
+    test("selecting an active tool does not toggle it closed or change the opposite side") {
+        applicationFixture { app, _ ->
+            val vm = app.sidebarSettings
+            vm.select(ToolWindowId.Files)
+            vm.state.first { it.activeLeft == ToolWindowId.Files }
+            vm.select(ToolWindowId.Preview)
+            vm.state.first { it.activeRight == ToolWindowId.Preview }
+            vm.select(ToolWindowId.Preview)
+
+            val settings = vm.state.value
+            assertEquals(ToolWindowId.Files, settings.activeLeft)
+            assertEquals(ToolWindowId.Preview, settings.activeRight)
+        }
+    }
+
+    test("active tools and widths remain invocation-local") {
         applicationFixture { app, home ->
             val vm = app.sidebarSettings
             assertEquals(30, vm.state.value.leftWidth)
@@ -20,7 +35,7 @@ val sidebarSettingsViewModelTest by testSuite {
             vm.toggle(ToolWindowId.Schedules)
             vm.state.first { it.activeLeft == ToolWindowId.Schedules && it.activeRight == ToolWindowId.TerminalSessions }
             val schedules = UnifiedSettingsStore.open(home, defaultBackendSettings()).frontendSettings.value.sidebars
-            assertEquals(ToolWindowId.Schedules, schedules.activeLeft)
+            assertNull(schedules.activeLeft)
             vm.collapse(ToolWindowSide.Left)
             vm.resizeLeft(19)
             vm.resizeRight(17)
@@ -32,7 +47,7 @@ val sidebarSettingsViewModelTest by testSuite {
             assertEquals(result, vm.state.value)
             val persisted = UnifiedSettingsStore.open(home, defaultBackendSettings()).frontendSettings.value
             assertNull(persisted.sidebars.activeLeft)
-            assertEquals(ToolWindowId.TerminalSessions, persisted.sidebars.activeRight)
+            assertNull(persisted.sidebars.activeRight)
         }
     }
 }

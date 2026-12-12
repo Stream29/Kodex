@@ -16,7 +16,7 @@ import kotlinx.serialization.encoding.Encoder
 
 public enum class ToolWindowSide { Left, Right }
 
-/** The side also determines scope: application on the left, focused Agent on the right. */
+/** A tool's side determines its layout, not its state owner. */
 @OptIn(ExperimentalSerializationApi::class)
 @KeepGeneratedSerializer
 @Serializable(with = ToolWindowIdSerializer::class)
@@ -34,7 +34,11 @@ public enum class ToolWindowId(public val side: ToolWindowSide) {
     @SerialName("session_config")
     SessionConfig(ToolWindowSide.Right),
     @SerialName("subagents")
-    Subagents(ToolWindowSide.Right);
+    Subagents(ToolWindowSide.Right),
+    @SerialName("files")
+    Files(ToolWindowSide.Left),
+    @SerialName("preview")
+    Preview(ToolWindowSide.Right);
 
     /** Clicking the active tool closes its own side; selecting another leaves that side open. */
     public fun toggle(current: ToolWindowId?): ToolWindowId? {

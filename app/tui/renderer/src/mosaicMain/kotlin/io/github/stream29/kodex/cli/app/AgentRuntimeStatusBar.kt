@@ -2,20 +2,11 @@ package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.compositionLocalOf
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import com.jakewharton.mosaic.layout.background
-import com.jakewharton.mosaic.layout.heightIn
-import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
-import com.jakewharton.mosaic.ui.Box
-import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text as MosaicText
-import com.jakewharton.mosaic.ui.TextStyle
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
-import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
@@ -33,11 +24,6 @@ import io.github.stream29.kodex.cli.components.SettingsStatusButton
 import io.github.stream29.kodex.cli.components.StatusBarLayout
 import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.components.TuiTheme
-import io.github.stream29.kodex.cli.components.TuiDialog
-import io.github.stream29.kodex.cli.components.rememberScrollState
-import io.github.stream29.kodex.cli.components.verticalScroll
-import io.github.stream29.kodex.cli.components.wrapToTerminalWidth
-import io.github.stream29.kodex.cli.components.WorkingDirectoryStatusButton
 import io.github.stream29.kodex.cli.components.buttonWidth
 import io.github.stream29.kodex.cli.components.ellipsizeToTerminalWidth
 import io.github.stream29.kodex.cli.components.statusBarLayoutPlan
@@ -45,44 +31,20 @@ import io.github.stream29.kodex.cli.components.statusBarWidth
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import io.github.stream29.kodex.cli.workingdirectory.workspaceDirectoryButtonLabel
 import io.github.stream29.kodex.utils.terminaltext.takeLastFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 
 internal val LocalStatusMetricsActionWidths = compositionLocalOf<List<Int>> { emptyList() }
-private val LocalOpenWorkspaceDiagnostic = compositionLocalOf<() -> Unit> { {} }
-
 internal class MosaicAgentStatusRenderer(
     private val columns: Int,
     private val dropdowns: RuntimeConfigurationDropdowns,
-    private val workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
-    private val onRetryWorkspaceSync: () -> Unit = {},
     private val executionUnavailable: ExecutionUnavailableReason? = null,
-    private val rows: Int = 16,
 ) : AgentStatusRenderer {
     @Composable
     override fun Frame(regular: @Composable () -> Unit, settings: @Composable () -> Unit) {
-        val details = (workspaceSyncState as? AgentWorkspaceSyncState.Unsynced)?.detail
-        val showing = remember(details) { mutableStateOf(false) }
-        Box {
-            CompositionLocalProvider(LocalOpenWorkspaceDiagnostic provides { showing.value = true }) {
-                StatusBarLayout(columns = columns, regularContent = regular, settingsContent = settings)
-            }
-            if (showing.value && details != null) {
-                val width = columns.coerceIn(1, 96)
-                val close = { showing.value = false }
-                val colors = TuiTheme.colorScheme
-                TuiDialog(onDismissRequest = close, modifier = Modifier.width(width).background(colors.surfaceContainer)) {
-                    Column {
-                        MosaicText("Workspace sync failure", color = colors.error)
-                        Column(Modifier.heightIn(max = (rows / 2).coerceAtLeast(1)).verticalScroll(rememberScrollState())) {
-                            details.wrapToTerminalWidth(width).forEach { MosaicText(it, color = colors.onSurface) }
-                        }
-                        TuiButton("Close", autoFocus = true, onClick = close)
-                    }
-                }
-            }
-        }
+        StatusBarLayout(columns = columns, regularContent = regular, settingsContent = settings)
     }
 
     @Composable
@@ -111,115 +73,36 @@ internal class MosaicAgentStatusRenderer(
     }
 
     @Composable
-    override fun Configuration(viewModel: io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel) {
+    override fun Configuration(
+        viewModel: io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel,
+        enabled: Boolean,
+    ) {
         RuntimeConfigurationStatusItemsWithoutSpacing(
             viewModel = viewModel,
             dropdowns = dropdowns,
+            enabled = enabled,
             executionUnavailable = executionUnavailable,
         )
     }
 
     @Composable
-    override fun Environment(environment: AgentEnvironmentStatus) {
-        val label = agentEnvironmentBadgeText(environment, columns)
-        val isWarning = environment.status == EnvironmentStatus.Offline ||
-            environment.status == EnvironmentStatus.Revoked
-        val colors = TuiTheme.colorScheme
-        val bg = if (isWarning) colors.error else colors.secondaryContainer
-        val fg = if (isWarning) colors.onError else colors.onSecondaryContainer
-        MosaicText(
-            value = " $label ",
-            modifier = Modifier.background(bg),
-            color = fg,
-        )
-    }
-
-    @Composable
-    override fun EnvironmentSelector(
-        selectedEnvironmentId: String,
-        environments: List<EnvironmentDescriptor>,
-        onSelectEnvironment: (String) -> Unit,
-    ) = Unit // The draft chooses its target only inside Workspace.
-
-    @Composable
-    override fun Directory(directory: String, onBrowse: () -> Unit) {
-        val browseEnabled = workspaceSyncState is AgentWorkspaceSyncState.Synced
-        WorkingDirectoryStatusButton(
-            columns = columns,
-            workingDirectory = directory,
-            enabled = browseEnabled,
-            onBrowse = { if (browseEnabled) onBrowse() },
-        )
-    }
-
-    @Composable
     override fun Workspace(
-        environmentName: String?, directory: String, status: EnvironmentStatus?, onBrowse: () -> Unit,
+        environmentName: String?, directory: String, status: EnvironmentStatus?, enabled: Boolean, onBrowse: () -> Unit,
     ) {
-        val syncState = workspaceSyncState
-        val browseEnabled = syncState is AgentWorkspaceSyncState.Synced
         val warning = status == EnvironmentStatus.Offline ||
-            status == EnvironmentStatus.Revoked ||
-            syncState is AgentWorkspaceSyncState.Unsynced
+            status == EnvironmentStatus.Revoked
         val colors = TuiTheme.colorScheme
         TuiButton(
             label = workspaceButtonLabel(environmentName, directory, columns),
             modifier = Modifier.background(if (warning) colors.error else SessionButtonBackground),
             color = if (warning) colors.onError else SessionButtonForeground,
-            enabled = browseEnabled,
-            onClick = { if (browseEnabled) onBrowse() },
+            enabled = enabled,
+            onClick = onBrowse,
         )
-        when (syncState) {
-            AgentWorkspaceSyncState.Synced -> Unit
-            AgentWorkspaceSyncState.Refreshing -> {
-                workspaceSyncStatusLabel(syncState, columns)?.let { label ->
-                    MosaicText(
-                        value = label,
-                        color = colors.onSurfaceVariant,
-                        textStyle = TextStyle.Dim,
-                    )
-                }
-            }
-            is AgentWorkspaceSyncState.Unsynced -> {
-                workspaceSyncStatusLabel(syncState, columns)?.let { label ->
-                    TuiButton(
-                        label = label.trim(),
-                        modifier = Modifier.background(colors.error),
-                        color = colors.onError,
-                        onClick = LocalOpenWorkspaceDiagnostic.current,
-                    )
-                }
-                TuiButton(
-                    label = WorkspaceSyncRetryLabel,
-                    modifier = Modifier.background(SessionButtonBackground),
-                    color = SessionButtonForeground,
-                    enabled = true,
-                    onClick = onRetryWorkspaceSync,
-                )
-            }
-        }
     }
 
     @Composable
     override fun Settings(onOpen: () -> Unit) { SettingsStatusButton(onOpen) }
-}
-
-internal fun agentEnvironmentBadgeText(
-    environment: AgentEnvironmentStatus,
-    columns: Int,
-): String {
-    val statusSuffix = when (environment.status) {
-        EnvironmentStatus.Offline -> " (offline)"
-        EnvironmentStatus.Revoked -> " (revoked)"
-        EnvironmentStatus.Online -> ""
-        null -> " (unknown)"
-    }
-    val name = if (columns < 72) {
-        environment.environmentId.ellipsizeToTerminalWidth(12)
-    } else {
-        environment.displayName.ellipsizeToTerminalWidth(20)
-    }
-    return "env: $name$statusSuffix"
 }
 
 internal fun agentStatusActionWidths(actions: List<AgentRuntimeControl>): List<Int> =
@@ -256,12 +139,10 @@ internal fun agentRuntimeStatusBarRows(
     metrics: AgentStatusMetrics?,
     environmentId: String = "",
     environment: EnvironmentDescriptor? = null,
-    workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
     coreSync: AgentCoreSyncState = AgentCoreSyncState.Ready,
     runtimeState: RuntimeConfigurationState? = null,
     executionUnavailable: ExecutionUnavailableReason? = null,
     pendingWorkspace: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd? = null,
-    timelineControlFeedback: String? = null,
 ): Int = agentRuntimeStatusBarRows(
     columns = columns,
     actions = state.runtimeControls(turnState),
@@ -269,12 +150,10 @@ internal fun agentRuntimeStatusBarRows(
     metrics = metrics,
     environmentId = environmentId,
     environment = environment,
-    workspaceSyncState = workspaceSyncState,
     coreSync = coreSync,
     runtimeState = runtimeState,
     executionUnavailable = executionUnavailable,
     pendingWorkspace = pendingWorkspace,
-    timelineControlFeedback = timelineControlFeedback,
 )
 
 internal fun agentRuntimeStatusBarRows(
@@ -284,14 +163,12 @@ internal fun agentRuntimeStatusBarRows(
     metrics: AgentStatusMetrics?,
     environmentId: String = "",
     environment: EnvironmentDescriptor? = null,
-    workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
     coreSync: AgentCoreSyncState = AgentCoreSyncState.Ready,
     runtimeState: RuntimeConfigurationState? = null,
     executionUnavailable: ExecutionUnavailableReason? = null,
     pendingWorkspace: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd? = null,
-    timelineControlFeedback: String? = null,
 ): Int {
-    val resolvedEnvironmentId = pendingWorkspace?.environmentId ?: environmentId.trim()
+    val resolvedEnvironmentId = (pendingWorkspace ?: settings.cwd).environmentId
     val width = statusBarWidth(columns)
     val settingsWidth = buttonWidth(SettingsLabel)
     val descriptor = environment?.takeIf { it.environmentId.value == resolvedEnvironmentId }
@@ -302,37 +179,23 @@ internal fun agentRuntimeStatusBarRows(
     }
     val actionWidths = agentStatusActionWidths(actions)
     val widths = buildList {
-        val reconnecting = agentCoreSyncStatusLabel(coreSync)
-        if (reconnecting != null) {
-            val label = statusBarSingleLineText(reconnecting, width)
-            if (label.isNotEmpty()) add(label.terminalCellWidth())
-        } else {
+        if (coreSync == AgentCoreSyncState.Ready) {
             metrics?.let {
                 val label = terminalStatusMetricsLabel(it, width, actionWidths, settingsWidth)
                 if (label.isNotEmpty()) add(label.terminalCellWidth())
             }
         }
         addAll(actionWidths)
-        timelineControlFeedback?.let {
-            val label = statusBarSingleLineText(it, width)
-            if (label.isNotEmpty()) add(label.terminalCellWidth())
-        }
         addAll(configurationWidths)
         add(
             buttonWidth(
                 workspaceButtonLabel(
-                    descriptor?.displayName ?: pendingWorkspace?.environmentId,
+                    descriptor?.displayName?.takeIf(String::isNotBlank) ?: UnknownEnvironmentLabel,
                     pendingWorkspace?.path ?: settings.cwd.path,
                     columns,
                 ),
             ),
         )
-        workspaceSyncStatusLabel(workspaceSyncState, columns)?.let { label ->
-            add(if (workspaceSyncState is AgentWorkspaceSyncState.Unsynced) buttonWidth(label.trim()) else label.terminalCellWidth())
-        }
-        if (workspaceSyncState is AgentWorkspaceSyncState.Unsynced) {
-            add(buttonWidth(WorkspaceSyncRetryLabel))
-        }
     }
     return statusBarLayoutPlan(
         width = width,
@@ -343,39 +206,6 @@ internal fun agentRuntimeStatusBarRows(
 
 private fun statusBarSingleLineText(value: String, width: Int): String =
     value.replace('\r', ' ').replace('\n', ' ').ellipsizeToTerminalWidth(width)
-
-internal const val WorkspaceSyncRetryLabel: String = "Retry"
-
-internal fun workspaceSyncStatusLabel(
-    syncState: AgentWorkspaceSyncState,
-    columns: Int,
-): String? {
-    val maximum = statusBarWidth(columns)
-    return when (syncState) {
-        AgentWorkspaceSyncState.Synced -> null
-        AgentWorkspaceSyncState.Refreshing ->
-            "Syncing workspace...".ellipsizeToTerminalWidth(maximum)
-        is AgentWorkspaceSyncState.Unsynced -> {
-            val metadata = buildList {
-                syncState.errorCode.sanitizeStatusToken()?.let(::add)
-                syncState.requestId.sanitizeStatusToken()?.let(::add)
-            }
-            val core = if (metadata.isEmpty()) {
-                "Workspace unsynced"
-            } else {
-                "Workspace unsynced (${metadata.joinToString(", ")})"
-            }
-            if (maximum <= 2) {
-                core.ellipsizeToTerminalWidth(maximum)
-            } else {
-                " ${core.ellipsizeToTerminalWidth(maximum - 2)} "
-            }
-        }
-    }
-}
-
-private fun String?.sanitizeStatusToken(): String? =
-    this?.replace(Regex("\\s+"), " ")?.trim()?.takeIf(String::isNotBlank)
 
 internal fun workspaceButtonLabel(environmentName: String?, directory: String, columns: Int): String {
     val workspace = workspaceDirectoryButtonLabel(environmentName, directory)

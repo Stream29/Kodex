@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
+import io.github.stream29.kodex.acp.backend.AcpClientNotFoundException
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
@@ -49,10 +52,12 @@ import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.ContextPathQuery
+import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
@@ -62,7 +67,14 @@ import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
+import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
+import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
+import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
+import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
+import io.github.stream29.kodex.rpc.models.WorkspaceFileQuery
+import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
@@ -152,6 +164,22 @@ public class BackendGlobalService internal constructor(
         return persistence.listEnvironmentDirectories(envId, query)
             ?: DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
     }
+
+    public suspend fun listWorkspaceEntries(query: WorkspaceEntriesQuery): WorkspaceEntriesResult {
+        ensureAdmission()
+        return workspaceFiles().listWorkspaceEntries(query)
+    }
+
+    public suspend fun readWorkspaceFile(query: WorkspaceFileQuery): WorkspaceFileReadResult {
+        ensureAdmission()
+        return workspaceFiles().readWorkspaceFile(query)
+    }
+
+    public suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult =
+        inBackend { workspaceFiles().openWorkspaceFileLocally(query) }
+
+    private fun workspaceFiles(): BackendWorkspaceFiles = persistence.workspaceFiles
+        ?: throw globalRejection(BusinessErrorCode.UNAVAILABLE, "Workspace environments are unavailable.")
 
     public suspend fun evaluateContextPaths(query: ContextPathQuery): ContextPathEvaluation {
         ensureAdmission()
@@ -295,6 +323,29 @@ public class BackendGlobalService internal constructor(
 
     // --- ACP Client Profiles ---
 
+    public suspend fun getAcpClientAccountUsage(clientId: String): AcpAccountUsageState =
+        inBackend(cancelWithCaller = true) { withAcpUsage(clientId) { it.getUsage(clientId) } }
+
+    public suspend fun getAcpClientAccountUsageFlow(clientId: String): Flow<AcpAccountUsageState> =
+        inBackend(cancelWithCaller = true) { withAcpUsage(clientId) { it.getUsageFlow(clientId) } }
+
+    public suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long?): Unit =
+        inBackend {
+            if (maxAgeSeconds != null && maxAgeSeconds < 0) {
+                throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "maxAgeSeconds must be non-negative.")
+            }
+            withAcpUsage<Unit>(clientId) { it.refreshUsage(clientId, maxAgeSeconds?.seconds) }
+        }
+
+    private suspend inline fun <T> withAcpUsage(
+        clientId: String,
+        operation: (AcpAccountUsageStore) -> T,
+    ): T = try {
+        operation(persistence.acpAccountUsageStore ?: throw AcpClientNotFoundException(clientId))
+    } catch (failure: AcpClientNotFoundException) {
+        throw globalRejection(BusinessErrorCode.ACP_CLIENT_NOT_FOUND, requireNotNull(failure.message))
+    }
+
     public suspend fun listAcpEnvironments(): List<AcpEnvironmentSummary> = observation {
         persistence.acpClientConfigService?.listEnvironments().orEmpty()
     }
@@ -422,6 +473,26 @@ public class BackendGlobalService internal constructor(
             )
     }
 
+    public suspend fun listEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog {
+        ensureAdmission()
+        return environmentShells().listEnvironmentShells(environmentId)
+    }
+
+    public suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog =
+        inBackend { environmentShells().upsertEnvironmentShell(request) }
+
+    public suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog =
+        inBackend { environmentShells().deleteEnvironmentShell(request) }
+
+    public suspend fun setEnvironmentDefaultShell(request: SetEnvironmentDefaultShellRequest): EnvironmentShellCatalog =
+        inBackend { environmentShells().setEnvironmentDefaultShell(request) }
+
+    public suspend fun refreshEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog =
+        inBackend { environmentShells().refreshEnvironmentShells(environmentId) }
+
+    private fun environmentShells(): BackendEnvironmentShells = persistence.environmentShells
+        ?: throw globalRejection(BusinessErrorCode.UNAVAILABLE, "Environment shell management is unavailable.")
+
     // --- Session Catalog & Lifecycle ---
 
     public suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> =
@@ -496,8 +567,6 @@ public class BackendGlobalService internal constructor(
 
     public suspend fun isRootAgent(agentId: AgentId): Boolean = sessions.isRootAgent(agentId)
     public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult = sessions.spawnSession(request)
-    public suspend fun archiveSession(rootAgentId: AgentId): Unit = sessions.archiveSession(rootAgentId)
-    public suspend fun unarchiveSession(rootAgentId: AgentId): Unit = sessions.unarchiveSession(rootAgentId)
     public suspend fun forkAgent(agentId: AgentId): AgentId = sessions.forkAgent(agentId)
     public suspend fun forkAgentHistory(
         agentId: AgentId,

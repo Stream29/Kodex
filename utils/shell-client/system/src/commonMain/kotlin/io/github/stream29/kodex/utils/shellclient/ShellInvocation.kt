@@ -8,12 +8,6 @@ internal enum class ShellHostPlatform {
 
 internal expect val shellHostPlatform: ShellHostPlatform
 
-internal data class ShellInvocation(
-    val executable: String,
-    val argumentsBeforeCommand: List<String>,
-    val command: String,
-)
-
 /** Initial terminal width used by backends that explicitly set a terminal size. */
 internal const val DefaultPtyColumns: Int = 80
 

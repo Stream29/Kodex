@@ -1,8 +1,8 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
 import io.github.stream29.kodex.openai.ResponseItemId
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant

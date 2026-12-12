@@ -49,10 +49,12 @@ import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.FailedResponse
 import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.ReasoningEffort
+import io.github.stream29.kodex.openai.compactionThreshold
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseError
 import io.github.stream29.kodex.openai.ResponseItem
@@ -72,6 +74,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Clock
 
 private val sourceConfig = AgentProviderConfig.Responses(
     providerId = "source",
@@ -350,8 +353,66 @@ val switchLlmTest by testSuite {
             assertTrue(storage.getCommitsIn((before + 1)..storage.latestIndex(), setOf(
                 AgentCommitType.Retry, AgentCommitType.Error,
             )).isEmpty())
-            assertEquals(window + followup, storage.activeMessageWindowAt(storage.latestIndex()))
+            assertEquals(window + StableError("old error") + followup, storage.activeMessageWindowAt(storage.latestIndex()))
         }
+    }
+
+    test("ResponsesSwitchCodec evaluates target replay budget with compactionThreshold(targetSettings.autoCompactionTokenLimit)") {
+        val model = ModelInfo(
+            slug = OpenAiModelId("target-model"),
+            displayName = "Target",
+            contextWindow = 200_000L,
+            effectiveContextWindowPercent = 80L,
+            autoCompactionTokenLimit = 100_000L,
+        )
+        val codec = ResponsesSwitchCodec(
+            providerResolver = null,
+            contextBudgetTokens = { _, sessionLimit -> model.compactionThreshold(sessionLimit) },
+            estimateRequestInput = { _, _ -> 150_000L },
+        )
+        val targetConfig = sourceConfig.copy(model = model.slug)
+        val request = SwitchLlmRequest(sourceSettings.cwd, targetConfig)
+
+        // Default model auto limit = 100k < 150k estimated -> rejected
+        val rejectedDefault = codec.validateReplay(
+            window = emptyList(),
+            target = request,
+            targetSettings = sourceSettings.copy(
+                runner = AgentRunnerSettings.Responses(targetConfig),
+                autoCompactionTokenLimit = null,
+            ),
+            nativeCheckpointProviderId = null,
+        )
+        assertEquals(SwitchReplayFailure.ContextBudgetExceeded, rejectedDefault?.reason)
+
+        // Explicit session limit = 170k replaces model auto 100k, capped by effectiveContextWindow = 160k >= 150k -> accepted!
+        val acceptedSessionRaise = codec.validateReplay(
+            window = emptyList(),
+            target = request,
+            targetSettings = sourceSettings.copy(
+                runner = AgentRunnerSettings.Responses(targetConfig),
+                autoCompactionTokenLimit = 170_000L,
+            ),
+            nativeCheckpointProviderId = null,
+        )
+        assertNull(acceptedSessionRaise)
+
+        // Even with session limit = 190k, effectiveContextWindow = 160k caps compactionThreshold at 160k < 165k -> rejected!
+        val codecOverEffective = ResponsesSwitchCodec(
+            providerResolver = null,
+            contextBudgetTokens = { _, sessionLimit -> model.compactionThreshold(sessionLimit) },
+            estimateRequestInput = { _, _ -> 165_000L },
+        )
+        val rejectedEffectiveCap = codecOverEffective.validateReplay(
+            window = emptyList(),
+            target = request,
+            targetSettings = sourceSettings.copy(
+                runner = AgentRunnerSettings.Responses(targetConfig),
+                autoCompactionTokenLimit = 190_000L,
+            ),
+            nativeCheckpointProviderId = null,
+        )
+        assertEquals(SwitchReplayFailure.ContextBudgetExceeded, rejectedEffectiveCap?.reason)
     }
 }
 
@@ -483,7 +544,7 @@ private suspend fun withSwitchFixture(
                     ResponsesCompactionMode.Disabled,
                 )
             },
-            contextBudgetTokens = { targetBudget },
+            contextBudgetTokens = { _, _ -> targetBudget },
             replayPrefix = { replayPrefix },
             storeResponses = storeResponses,
         )
@@ -518,11 +579,9 @@ internal class ProjectionTestHost(override val storage: InMemoryKodexAgentStorag
     override suspend fun hasValidPreemptingControl() = false
 
     override suspend fun <T> withStreamingOutput(
-        expected: MainTrackFrontier,
         block: suspend ProviderStreamSink.() -> T,
     ): T {
         requireActiveTurn()
-        check(expected == currentFrontier())
         return ProviderStreamSink {}.block()
     }
 
@@ -531,7 +590,19 @@ internal class ProjectionTestHost(override val storage: InMemoryKodexAgentStorag
         return storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits)
     }
 
-    override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int =
+    override suspend fun append(commits: List<AgentCommit>, patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?): Int {
+        requireActiveTurn()
+        return if (patchSettings == null) storage.commitIfAt(owner.revertClock, owner.turnClock, null, commits)
+        else storage.patchSettingsIfAt(owner.revertClock, owner.turnClock, commits, Clock.System.now(), patchSettings)
+            ?: currentFrontier().mainTrackIndex
+    }
+
+    override suspend fun addPending(pending: PendingRecord): Int = error("Unexpected pending addition")
+
+    override suspend fun settlePending(
+        pending: PendingRecord, completed: AgentCommit.CompletedTool?, trailingCommits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+    ): Int =
         error("Unexpected pending settlement")
 
     override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int =

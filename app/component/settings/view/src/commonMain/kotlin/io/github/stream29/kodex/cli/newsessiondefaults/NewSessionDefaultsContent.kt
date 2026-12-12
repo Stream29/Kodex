@@ -9,6 +9,7 @@ import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.settings.KnownReasoningEfforts
 import io.github.stream29.kodex.cli.settings.ProviderChoice
 import io.github.stream29.kodex.cli.settings.settingsLabel
+import io.github.stream29.kodex.cli.settings.settingsDisplayLabel
 import io.github.stream29.kodex.openai.*
 
 @Composable
@@ -33,7 +34,7 @@ public actual fun NewSessionDefaultsContent(
                         for (env in state.environments) {
                             val id = env.environmentId.value
                             if (env.status != EnvironmentStatus.Revoked || id == environmentId) {
-                                add(UiChoiceOption(id, env.displayName.ifBlank { id }))
+                                add(UiChoiceOption(id, env.settingsDisplayLabel(), enabled = env.status != EnvironmentStatus.Revoked))
                             }
                         }
                         if (environmentId != null && state.environments.none { it.environmentId.value == environmentId }) {
@@ -56,7 +57,7 @@ public actual fun NewSessionDefaultsContent(
                     enabled = state.active,
                     selectResponses = { viewModel.updateProvider(state.revision, it) },
                     selectAcp = { viewModel.selectAcpClient(state.revision, it) },
-                    selectAutomatic = responses?.let { { viewModel.updateProvider(state.revision, null) } },
+                    selectAutomatic = { viewModel.updateProvider(state.revision, null) },
                 )
                 if (responses != null) {
                     renderer.Choice(

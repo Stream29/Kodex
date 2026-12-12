@@ -1,7 +1,8 @@
 package io.github.stream29.kodex.app.sessiontitlesettings
 
-import io.github.stream29.kodex.app.settings.admitBooleanWrite
+import kotlinx.coroutines.CancellationException
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
+import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import kotlinx.coroutines.CoroutineScope
@@ -32,8 +33,7 @@ private class DefaultSessionTitleSettingsViewModel(
             combine(
                 dependencies.settings,
                 dependencies.providerCatalogs,
-                dependencies.operationFailure,
-            ) { _, _, _ -> Unit }
+            ) { _, _ -> Unit }
                 .collect { if (active) mutable.value = project() }
         }
         owner.invokeOnCompletion { close() }
@@ -42,32 +42,17 @@ private class DefaultSessionTitleSettingsViewModel(
 
     private fun project(): SessionTitleSettingsState {
         val settings = dependencies.settings.value
-        val effective = settings.model ?: dependencies.defaultModel
         val llmEntries = dependencies.providerCatalogs.value
             .filter { ProviderCapability.Llm in it.provider.capabilities }
-        val selectedEntry = if (settings.providerId != null) {
-            llmEntries.firstOrNull { it.provider.id == settings.providerId }
-        } else {
-            llmEntries.firstOrNull()
-        }
+        val selectedEntry = settings.providerId?.let { id -> llmEntries.firstOrNull { it.provider.id == id } }
         return SessionTitleSettingsState(
-            enabled = settings.enabled,
             providerId = settings.providerId,
             providerOptions = llmEntries.map { it.provider },
             selectedProviderUnavailable = settings.providerId != null && selectedEntry == null,
-            effectiveModel = effective,
-            modelOptions = (selectedEntry?.models.orEmpty().map { it.slug } + effective).distinct(),
+            effectiveModel = settings.model,
+            modelOptions = (selectedEntry?.models.orEmpty().map { it.slug } + settings.model).distinct(),
             reasoningEffort = settings.reasoningEffort,
-            operationFailure = dependencies.operationFailure.value,
         )
-    }
-
-    override fun setEnabled(enabled: Boolean) {
-        if (!active) return
-        val expected = dependencies.settings.value.enabled
-        admitBooleanWrite(dependencies::reportFailure, "Session title admission rejected.") {
-            dependencies.setEnabled(expected, enabled)
-        }
     }
 
     override fun setProviderId(providerId: String?) {
@@ -75,26 +60,24 @@ private class DefaultSessionTitleSettingsViewModel(
         val normalized = providerId?.trim()?.takeIf(String::isNotEmpty)
         val current = dependencies.settings.value
         val expected = current.providerId
-        admitBooleanWrite(dependencies::reportFailure, "Session title admission rejected.") {
-            val admitted = dependencies.setProviderId(expected, normalized)
-            if (admitted && normalized != null) {
+        write {
+            dependencies.setProviderId(expected, normalized)
+            if (normalized != null) {
                 val targetModels = dependencies.providerCatalogs.value
                     .firstOrNull { it.provider.id == normalized && ProviderCapability.Llm in it.provider.capabilities }
                     ?.models
                     .orEmpty()
-                val effective = current.model ?: dependencies.defaultModel
-                if (targetModels.isNotEmpty() && targetModels.none { it.slug == effective }) {
+                if (targetModels.isNotEmpty() && targetModels.none { it.slug == current.model }) {
                     dependencies.setModel(current.model, targetModels.first().slug)
                 }
             }
-            admitted
         }
     }
 
-    override fun setModel(model: OpenAiModelId?) {
+    override fun setModel(model: OpenAiModelId) {
         if (!active) return
         val expected = dependencies.settings.value.model
-        admitBooleanWrite(dependencies::reportFailure, "Session title admission rejected.") {
+        write {
             dependencies.setModel(expected, model)
         }
     }
@@ -102,8 +85,18 @@ private class DefaultSessionTitleSettingsViewModel(
     override fun setReasoningEffort(reasoningEffort: ReasoningEffort) {
         if (!active) return
         val expected = dependencies.settings.value.reasoningEffort
-        admitBooleanWrite(dependencies::reportFailure, "Session title admission rejected.") {
+        write {
             dependencies.setReasoningEffort(expected, reasoningEffort)
+        }
+    }
+
+    private fun write(action: () -> Unit) {
+        try {
+            action()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            dependencies.reportFailure(failure)
         }
     }
 

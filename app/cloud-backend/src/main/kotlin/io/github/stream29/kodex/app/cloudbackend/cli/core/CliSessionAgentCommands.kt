@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+
 import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -20,6 +22,7 @@ import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.CallerIdentity
 import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
+import io.github.stream29.kodex.app.settings.contract.resolveModel
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -31,6 +34,7 @@ import io.github.stream29.kodex.env.workspace.isCwdEnvironmentName
 import io.github.stream29.kodex.env.workspace.matchCwdEnvironment
 import io.github.stream29.kodex.env.workspace.parseQualifiedCwd
 import io.github.stream29.kodex.mcp.contract.ReservedMcpServerNames
+import io.github.stream29.kodex.openai.BuiltInModelCatalog
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -41,6 +45,7 @@ import io.github.stream29.kodex.openai.SearchQuery
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.contextWindowTokenStatus
 import io.github.stream29.kodex.openai.effectiveContextWindow
+import io.github.stream29.kodex.openai.resolveModelInfo
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
@@ -230,24 +235,33 @@ private fun CliCommandRegistry.registerTerminalCommands(backend: CliCoreBackend)
     command(
         "terminal", "spawn",
         summary = "Execute a shell command on an environment and keep long-running commands alive as a tracked terminal.",
-        usage = "<command>",
+        usage = "[command]",
         options = listOf(
             EnvOption,
             CliOption("--cwd", "DIR", "Working directory on the target environment (defaults to '~')."),
-            CliOption("--yield-ms", "MS", "Milliseconds to wait for initial output before returning (default 10000)."),
-            CliOption("--max-output-tokens", "TOKENS", "Optional output token cap for initial yield response."),
-            CliOption("--shell", "SHELL", "Optional shell executable override on the target environment."),
+            CliOption("--timeout", "SECONDS", "Seconds to wait for initial output before returning (default 10; 0 returns immediately)."),
+            CliOption("--max-output-tokens", "TOKENS", "Optional output token cap for initial response."),
+            CliOption("--shell", "SHELL", "Optional shell name from the target environment's shell catalog (see 'kodex shell list')."),
+            StdinFlag,
             CliOption("--no-tty", description = "Disable PTY allocation and run with piped stdio."),
             CliOption("--no-login", description = "Disable login shell initialization."),
             CliOption("--no-notify", description = "Do not notify the owning agent when the terminal exits."),
             CliOption("--ttl", "SECONDS", "Optional maximum runtime lease in seconds before automatic termination."),
         ),
     ) { args ->
-        args.operands(1)
-        val command = args.operand(0, "command").also { if (it.isBlank()) cliUsage("Command must not be blank.") }
-        val yieldMs = args.option("--yield-ms")?.let {
-            it.toLongOrNull()?.takeIf { v -> v >= 0L } ?: cliUsage("yield-ms must be non-negative.")
-        } ?: 10_000L
+        args.operands(0, 1)
+        val positional = args.positionals.getOrNull(0)
+        val useStdin = args.flag("--stdin")
+        if (positional != null && useStdin) cliUsage("Cannot combine positional command with --stdin.")
+        val command = when {
+            useStdin -> args.stdin ?: cliUsage("--stdin requires standard input.")
+            positional != null -> positional
+            else -> cliUsage("Provide a command argument or --stdin.")
+        }
+        if (command.isBlank()) cliUsage("Command must not be blank.")
+        val timeoutSeconds = args.option("--timeout")?.let {
+            it.toLongOrNull()?.takeIf { v -> v >= 0L } ?: cliUsage("timeout must be non-negative.")
+        } ?: 10L
         val maxTokens = args.option("--max-output-tokens")?.let {
             it.toUIntOrNull() ?: cliUsage("Invalid --max-output-tokens value.")
         }
@@ -261,7 +275,7 @@ private fun CliCommandRegistry.registerTerminalCommands(backend: CliCoreBackend)
                 command = command,
                 cwd = args.option("--cwd") ?: "~",
                 shell = args.option("--shell"),
-                yieldTimeMs = yieldMs,
+                timeoutSeconds = timeoutSeconds,
                 maxOutputTokens = maxTokens,
                 tty = !args.flag("--no-tty"),
                 login = !args.flag("--no-login"),
@@ -319,8 +333,6 @@ private fun CliCommandRegistry.registerTerminalCommands(backend: CliCoreBackend)
         options = listOf(
             StdinFlag,
             CliOption("--eof", description = "Close process stdin after writing."),
-            CliOption("--yield-ms", "MS", "Milliseconds to wait for post-write output (default 250)."),
-            CliOption("--max-output-tokens", "TOKENS", "Optional output token cap for write response."),
         ),
     ) { args ->
         args.operands(1, 2)
@@ -330,12 +342,6 @@ private fun CliCommandRegistry.registerTerminalCommands(backend: CliCoreBackend)
         val closeInput = args.flag("--eof")
         if (chars != null && useStdin) cliUsage("Cannot combine positional chars with --stdin.")
         if (chars == null && !useStdin && !closeInput) cliUsage("Provide positional chars, --stdin, or --eof.")
-        val yieldMs = args.option("--yield-ms")?.let {
-            it.toLongOrNull()?.takeIf { v -> v >= 0L } ?: cliUsage("yield-ms must be non-negative.")
-        } ?: 250L
-        val maxTokens = args.option("--max-output-tokens")?.let {
-            it.toUIntOrNull() ?: cliUsage("Invalid --max-output-tokens value.")
-        }
         val text = when {
             useStdin -> args.stdin ?: cliUsage("--stdin requires standard input.")
             chars != null -> chars
@@ -347,8 +353,6 @@ private fun CliCommandRegistry.registerTerminalCommands(backend: CliCoreBackend)
             EnvironmentTerminalWriteRequest(
                 chars = text,
                 closeInput = closeInput,
-                yieldTimeMs = yieldMs,
-                maxOutputTokens = maxTokens,
             ),
         )
         cliJson(EnvironmentTerminalOutputResult.serializer(), result)
@@ -518,7 +522,7 @@ private fun CliCommandRegistry.registerSessionCommands(backend: CliCoreBackend) 
                 CliSessionCatalogRow(
                     rootAgentId = entry.rootAgentId,
                     name = entry.name,
-                    archived = entry.archived,
+                    completionStatus = entry.completionStatus,
                     running = entry.running,
                     isActive = entry.isActive,
                     createdAt = entry.createdAt?.toString(),
@@ -540,9 +544,9 @@ private fun CliCommandRegistry.registerSessionCommands(backend: CliCoreBackend) 
             if (it.isEmpty()) cliUsage("Initial message must not be empty.")
         }
         val source = callerSourceOrNull()
-        executeSessionAgentEnvelope(initialPhase = "spawn") { setPhase ->
-            val (cwd, provider) = foldSpawnOptions(backend, spawn, source, setPhase)
-            setPhase("spawn")
+        executeSessionAgentEnvelope(initialPhase = "spawn") {
+            val (cwd, provider) = foldSpawnOptions(backend, spawn, source) { phase = it }
+            phase = "spawn"
             when (val reply = backend.spawnSession(
                 SessionSpawnRequest(
                     cwd = cwd,
@@ -552,13 +556,14 @@ private fun CliCommandRegistry.registerSessionCommands(backend: CliCoreBackend) 
                 ),
             )) {
                 is SessionSpawnResult.Created -> {
+                    rootAgentId = reply.rootAgentId
                     if (initialMessage != null) {
-                        setPhase("submit")
+                        phase = "submit"
                         backend.submitAgentMessage(
                             agentId = reply.rootAgentId,
                             commandId = Uuid.generateV7().toString(),
                             content = listOf(ContentItem.InputText(initialMessage)),
-                            expectedInvocationId = reply.invocationId,
+                            expectedInvocationId = reply.invocationId.takeIf { it.isNotEmpty() },
                         )
                     }
                     buildJsonObject {
@@ -585,46 +590,12 @@ private fun CliCommandRegistry.registerSessionCommands(backend: CliCoreBackend) 
         val rootId = args.requiredAgentId()
         val name = args.option("--name")?.trim()?.takeIf { it.isNotEmpty() }
             ?: cliUsage("Missing or blank --name.")
-        executeSessionAgentEnvelope(rootAgentId = rootId, initialPhase = "rename") {
+        executeSessionAgentEnvelope(initialRootAgentId = rootId, initialPhase = "rename") {
             if (!backend.isRootAgent(rootId)) throw CliOperationRejected("target_not_found", "The target does not exist.")
             backend.renameSession(rootId, name)
             buildJsonObject {
                 put("root_agent_id", rootId.value)
                 put("name", name)
-            }
-        }
-    }
-
-    command(
-        "session", "archive",
-        summary = "Archive the Session while preserving its history. Any running turn continues.",
-        options = listOf(AgentOption, LegacySessionOption),
-    ) { args ->
-        args.operands(0)
-        rejectLegacySessionOption(args)
-        val rootId = args.requiredAgentId()
-        executeSessionAgentEnvelope(rootAgentId = rootId, initialPhase = "archive") {
-            backend.archiveSession(rootId)
-            buildJsonObject {
-                put("root_agent_id", rootId.value)
-                put("archived", true)
-            }
-        }
-    }
-
-    command(
-        "session", "unarchive",
-        summary = "Remove the Session's archived flag.",
-        options = listOf(AgentOption, LegacySessionOption),
-    ) { args ->
-        args.operands(0)
-        rejectLegacySessionOption(args)
-        val rootId = args.requiredAgentId()
-        executeSessionAgentEnvelope(rootAgentId = rootId, initialPhase = "unarchive") {
-            backend.unarchiveSession(rootId)
-            buildJsonObject {
-                put("root_agent_id", rootId.value)
-                put("archived", false)
             }
         }
     }
@@ -637,7 +608,7 @@ private fun CliCommandRegistry.registerSessionCommands(backend: CliCoreBackend) 
         args.operands(0)
         rejectLegacySessionOption(args)
         val rootId = args.requiredAgentId()
-        executeSessionAgentEnvelope(rootAgentId = rootId, initialPhase = "delete") {
+        executeSessionAgentEnvelope(initialRootAgentId = rootId, initialPhase = "delete") {
             val deleted = backend.deleteSession(rootId)
             buildJsonObject {
                 put("root_agent_id", rootId.value)
@@ -665,11 +636,11 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
         val spawn = parseSpawnArguments(args)
         val message = args.textInput("--message", required = true)!!
         if (message.isBlank()) cliUsage("Task text must not be blank.")
-        executeSessionAgentEnvelope(initialPhase = "spawn") { setPhase ->
+        executeSessionAgentEnvelope(initialPhase = "spawn") {
             val source = callerSourceOrNull()
                 ?: throw CliOperationRejected("invalid_source", "Run this command from the calling Agent's tool context.")
-            val (cwd, provider) = foldSpawnOptions(backend, spawn, source, setPhase)
-            setPhase("spawn")
+            val (cwd, provider) = foldSpawnOptions(backend, spawn, source) { phase = it }
+            phase = "spawn"
             when (val reply = backend.spawnSubagent(
                 SubagentSpawnRequest(
                     source = source,
@@ -854,10 +825,24 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
 
     command(
         "agent", "complete",
-        summary = "Complete a child or archive a root Session without stopping it.",
-        options = listOf(AgentOption),
+        summary = "Complete an Agent with a success or failure outcome.",
+        options = listOf(
+            AgentOption, CliOption("--success", description = "Mark the Agent successful."),
+            CliOption("--failure", description = "Mark the Agent failed."),
+            CliOption("--reason", "TEXT", "Explain why the Agent failed."), StdinFlag,
+        ),
     ) { args ->
         args.operands(0)
+        val success = args.flag("--success")
+        val failure = args.flag("--failure")
+        if (success == failure) cliUsage("Provide exactly one of --success or --failure.")
+        val outcome = if (success) AgentCompletionOutcome.Success else AgentCompletionOutcome.Failure
+        val reasonText = args.option("--reason")
+        val fromStdin = args.flag("--stdin")
+        if (success && (reasonText != null || fromStdin)) cliUsage("A reason requires --failure.")
+        if (reasonText != null && fromStdin) cliUsage("Provide either --reason or --stdin.")
+        val reason = if (fromStdin) args.stdin ?: cliUsage("--stdin requires standard input.") else reasonText
+        if (reason != null && '\u0000' in reason) cliUsage("Completion reason must not contain NUL.")
         val explicit = args.option("--agent")?.let { raw ->
             raw.toIntOrNull()?.takeIf { it >= 0 }?.let(::AgentId) ?: cliUsage("Invalid --agent ID.")
         }
@@ -877,10 +862,27 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
             else -> null
         }
         executeSessionAgentEnvelope(agentId = target, initialPhase = "complete") {
-            val receipt = backend.completeAgent(target, expectedInvocation)
+            val receipt = backend.completeAgent(target, outcome, reason, expectedInvocation)
             buildJsonObject {
                 put("agent_id", receipt.agentId.value)
-                put("completed", true)
+                put("outcome", receipt.outcome.wireName)
+            }
+        }
+    }
+
+    command(
+        "agent", "reopen",
+        summary = "Reopen a completed Agent without starting a turn.",
+        options = listOf(AgentOption),
+    ) { args ->
+        args.operands(0)
+        val target = if (args.option("--agent") != null) args.requiredAgentId()
+            else callerSourceOrNull()?.agentId ?: cliUsage("Reopen requires a calling Agent or --agent ID.")
+        executeSessionAgentEnvelope(agentId = target, initialPhase = "reopen") {
+            val receipt = backend.reopenAgent(target)
+            buildJsonObject {
+                put("agent_id", receipt.agentId.value)
+                put("reopened", receipt.reopened)
             }
         }
     }
@@ -1110,9 +1112,10 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
     val contextWindow = when (provider) {
         is AgentProviderConfig.Responses -> {
             val catalogs = backend.getProviderCatalogs()
-            val modelInfo = catalogs.firstOrNull { it.provider.id == provider.providerId }?.models
-                ?.firstOrNull { it.slug == provider.model }
-            val effective = modelInfo?.effectiveContextWindow()
+            val entry = catalogs.firstOrNull { it.provider.id == provider.providerId }
+            val modelInfo = entry?.resolveModel(provider.model)
+                ?: resolveModelInfo(BuiltInModelCatalog, provider.model)
+            val effective = modelInfo.effectiveContextWindow()
             if (effective != null && effective > 0L) {
                 val used = snapshot.tokenMeta?.totalTokens
                 val remaining = used?.let {
@@ -1143,6 +1146,7 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
         serviceTier = responses?.serviceTier,
         requestUserInputMode = settings.requestUserInputMode,
         running = snapshot.running,
+        completionStatus = snapshot.completionStatus,
         latestIndex = snapshot.latestIndex,
         now = backend.clock.now().toString(),
         contextWindow = contextWindow,
@@ -1252,16 +1256,19 @@ private suspend inline fun <T> withRootScheduleTarget(agentId: AgentId, call: ()
 
 private class CliSubagentPartialException(val partial: SubagentSpawnResult.Partial) : Exception()
 
+private class SessionAgentOperation(var phase: String, var rootAgentId: AgentId?)
+
 private suspend fun executeSessionAgentEnvelope(
     agentId: AgentId? = null,
-    rootAgentId: AgentId? = null,
+    initialRootAgentId: AgentId? = null,
     initialPhase: String,
     successStatus: HttpStatusCode = HttpStatusCode.OK,
-    block: suspend (setPhase: (String) -> Unit) -> JsonElement,
-): CliResult.Text {
-    var phase = initialPhase
-    return try {
-        val result = block { phase = it }
+    block: suspend SessionAgentOperation.() -> JsonElement,
+): CliResult.Text = with(SessionAgentOperation(initialPhase, initialRootAgentId)) {
+    fun submittingToCreatedRoot(): Boolean = initialPhase == "spawn" && phase == "submit" && rootAgentId != null
+
+    try {
+        val result = block()
         cliJson(CliOperationEnvelope.serializer(), CliOperationEnvelope(ok = true, result = result), status = successStatus)
     } catch (cancelled: CancellationException) {
         throw cancelled
@@ -1310,7 +1317,9 @@ private suspend fun executeSessionAgentEnvelope(
             rootAgentId,
         )
     } catch (business: BusinessRejected) {
-        if (business.code == BusinessErrorCode.FORBIDDEN || business.code == BusinessErrorCode.UNAUTHENTICATED) {
+        if (!submittingToCreatedRoot() &&
+            (business.code == BusinessErrorCode.FORBIDDEN || business.code == BusinessErrorCode.UNAUTHENTICATED)
+        ) {
             throw business
         }
         operationFailure(
@@ -1321,6 +1330,17 @@ private suspend fun executeSessionAgentEnvelope(
             agentId,
             rootAgentId,
             status = HttpStatusCode.fromValue(business.code.status),
+        )
+    } catch (failure: Exception) {
+        if (!submittingToCreatedRoot()) throw failure
+        operationFailure(
+            "internal",
+            "The Session was created, but submission could not be confirmed. Do not replay spawn.",
+            phase,
+            CliOperationOutcome.Failed,
+            agentId,
+            rootAgentId,
+            status = HttpStatusCode.InternalServerError,
         )
     }
 }

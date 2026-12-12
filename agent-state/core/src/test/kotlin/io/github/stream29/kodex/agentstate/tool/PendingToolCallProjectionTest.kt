@@ -14,8 +14,8 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventTools
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecTools
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalTools
 import io.github.stream29.kodex.utils.applypatch.parsePatch
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -30,7 +30,7 @@ private val ItemId = ResponseItemId("item_1")
 
 val pendingToolEventProjectionTest by testSuite {
     test("projects spawn_terminal with zero timeout and with explicit options") {
-        val name = UnifiedExecTools.SpawnTerminalName
+        val name = SpawnTerminalTools.Name
         val defaults = SpawnTerminalArguments(cmd = "pwd", name = "  检查结果 🧪  ", timeout = 0)
         for ((args, expected) in listOf(
             """{"cmd":"pwd","name":"  检查结果 🧪  ","timeout":0}""" to defaults,
@@ -39,7 +39,7 @@ val pendingToolEventProjectionTest by testSuite {
         )) {
             val call = functionCall(name, args)
             assertEquals(
-                PendingCommandExecution(call.callId, ItemId, PendingCommandExecutionAction.SpawnTerminal(expected)),
+                PendingSpawnTerminal(call.callId, ItemId, expected),
                 call.toPendingToolEvent(CallTimestamp),
             )
         }
@@ -59,7 +59,7 @@ val pendingToolEventProjectionTest by testSuite {
             """{$valid,"max_output_tokens":"50"}""", """{$valid,"workdir":false}""",
             """{$valid,"shell":42}""", """{$valid,"yield_time_ms":10}""",
         )) {
-            assertInvalidArguments(UnifiedExecTools.SpawnTerminalName, args)
+            assertInvalidArguments(SpawnTerminalTools.Name, args)
         }
     }
 

@@ -2,15 +2,12 @@
 
 package io.github.stream29.kodex.app.web
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -24,15 +21,16 @@ import io.github.stream29.kodex.app.ui.compose.BrowserSessionDisplay
 import io.github.stream29.kodex.app.ui.compose.BrowserSignOutAction
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.app.ui.compose.FrontendToastOverlay
+import io.github.stream29.kodex.app.ui.compose.openBrowserExternalUrl
 import io.github.stream29.kodex.app.application.contract.FrontendToast
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.cli.app.httpFrontendServices
+import io.github.stream29.kodex.cli.app.isRetryableFrontendReadFailure
 import io.github.stream29.kodex.cli.app.withFrontendApplication
 import io.github.stream29.kodex.cli.settings.SettingsHostCapabilities
 import io.github.stream29.kodex.rpc.browser.CloudSessionException
 import io.github.stream29.kodex.rpc.browser.CloudSessionStatus
 import io.github.stream29.kodex.rpc.browser.withCloudBrowserBusinessClient
-import io.github.stream29.kodex.rpc.local.BackendConnectionState
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreLocation
 import io.github.stream29.kodex.utils.localstorage.openClientLocalStore
@@ -42,8 +40,14 @@ import kotlinx.coroutines.await
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.launch
+import kotlinx.browser.window
+import org.w3c.dom.events.Event
 import org.w3c.dom.HTMLElement
 import kotlin.js.Promise
 
@@ -77,35 +81,51 @@ internal interface CloudBrowserHost {
     suspend fun withWorkspace(status: CloudSessionStatus, show: suspend (CloudWorkspace) -> Unit)
     suspend fun signOut()
     suspend fun waitForSignIn(reason: String? = null)
-    fun reloadPage()
+    val onlineWakeups: Flow<Unit> get() = browserOnlineWakeups()
+}
+
+private fun browserOnlineWakeups(): Flow<Unit> = callbackFlow {
+    val listener: (Event) -> Unit = { trySend(Unit) }
+    window.addEventListener("online", listener)
+    awaitClose { window.removeEventListener("online", listener) }
 }
 
 internal class CloudWorkspace(
-    val connectionState: StateFlow<BackendConnectionState>,
-    val connectionFailureReason: StateFlow<String?>,
     val authenticationExpired: StateFlow<String?>,
     val toasts: StateFlow<List<FrontendToast>>,
     val dismissToast: (Long) -> Unit,
     val content: @Composable (SettingsHostCapabilities, BrowserSessionDisplay) -> Unit,
 )
 
+private class DesktopAuthenticationRejected(message: String) : CloudSessionException(message, hostManagedAuth = true)
+internal class TemporaryBrowserSessionFailure(message: String, hostManagedAuth: Boolean) :
+    CloudSessionException(message, hostManagedAuth = hostManagedAuth)
+
 private class BrowserCloudHost : CloudBrowserHost {
     override fun isHostManaged() = isBrowserHostManaged()
     override suspend fun fetchSession(): CloudSessionStatus {
         val result = fetchBrowserSession().await()
-        result.failure?.let { throw CloudSessionException(it, hostManagedAuth = result.hostManaged) }
+        if (result.hostAuthenticationRejected) {
+            throw DesktopAuthenticationRejected(result.failure ?: "Desktop host session is not authenticated.")
+        }
+        result.failure?.let {
+            if (result.transientUnavailable) throw TemporaryBrowserSessionFailure(it, result.hostManaged)
+            throw CloudSessionException(it, hostManagedAuth = result.hostManaged)
+        }
         return CloudSessionStatus(result.authenticated, result.protocol, result.tokenLabel, result.hostManaged, result.backendUrl)
     }
     override suspend fun withWorkspace(status: CloudSessionStatus, show: suspend (CloudWorkspace) -> Unit) {
         withCloudBrowserBusinessClient { http ->
-            withFrontendApplication(httpFrontendServices(http), backendUrl = status.backendUrl) { app ->
+            withFrontendApplication(
+                httpFrontendServices(http, onlineWakeups, workspaceFiles = ::BrowserWorkspaceFilesPort),
+                backendUrl = status.backendUrl,
+            ) { app ->
                 show(CloudWorkspace(
-                    app.connectionState, app.connectionFailureReason, app.authenticationExpired, app.toasts, app::dismissToast,
+                    app.authenticationExpired, app.toasts, app::dismissToast,
                 ) { capabilities, session ->
                     ComposeApplicationScreen(
                         app.viewModel, app.newLineKey, app.sidebarSettings, app.reportUnhandledError,
-                        // OAuth already belongs to the backend; the dialog presents the exact URL.
-                        openExternalUrl = { false },
+                        openExternalUrl = ::openBrowserExternalUrl,
                         capabilities = capabilities,
                         browserSession = session,
                     )
@@ -117,7 +137,6 @@ private class BrowserCloudHost : CloudBrowserHost {
         signOutBrowserSession().await()?.let { throw IllegalStateException(it.toString()) }
     }
     override suspend fun waitForSignIn(reason: String?) { waitForBrowserSignIn(reason).await() }
-    override fun reloadPage() = reloadBrowserPage()
 }
 
 private fun Throwable.browserDiagnostic(): String = buildString {
@@ -144,9 +163,22 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
     var signOutFailure by remember { mutableStateOf<String?>(null) }
     var application by remember { mutableStateOf<CloudWorkspace?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
+    var desktopSignInRequired by remember { mutableStateOf(false) }
+    var transientUnavailable by remember { mutableStateOf(false) }
+    var retryDelay by remember { mutableStateOf(1_000L) }
+
+    LaunchedEffect(retry, phase, transientUnavailable) {
+        if (phase == CloudAuthPhase.Unavailable && transientUnavailable) {
+            withTimeoutOrNull(retryDelay) { host.onlineWakeups.first() }
+            retryDelay = (retryDelay * 2).coerceAtMost(15_000L)
+            retry++
+        }
+    }
 
     LaunchedEffect(retry) {
         message = null
+        desktopSignInRequired = false
+        transientUnavailable = false
         phase = CloudAuthPhase.CheckingSession
         var workspaceFailure: String? = null
         try {
@@ -156,6 +188,7 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
                 if (!status.authenticated) {
                     if (hostManagedAuth) {
                         message = "The desktop host did not confirm an authenticated session."
+                        desktopSignInRequired = true
                         phase = CloudAuthPhase.Unavailable
                         break
                     }
@@ -181,6 +214,7 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
                 var expired: String? = null
                 workspaceFailure = try {
                     host.withWorkspace(status) { app ->
+                        retryDelay = 1_000L
                         application = app
                         try {
                             expired = app.authenticationExpired.first { it != null }
@@ -196,6 +230,7 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
                     if (failure is CloudSessionException && failure.hostManagedAuth) {
                         hostManagedAuth = true
                     }
+                    transientUnavailable = failure is TemporaryBrowserSessionFailure || failure.isRetryableFrontendReadFailure()
                     failure.browserDiagnostic()
                 } finally {
                     application = null
@@ -203,7 +238,10 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
                 }
 
                 expired?.let { diagnostic ->
-                    message = "Authentication expired. Sign in again.\n${protectBrowserDiagnostic(diagnostic)}"
+                    message = listOfNotNull(
+                        "Authentication expired. Sign in again.", protectBrowserDiagnostic(diagnostic), workspaceFailure,
+                    ).joinToString("\n")
+                    desktopSignInRequired = hostManagedAuth
                     phase = if (hostManagedAuth) CloudAuthPhase.Unavailable else CloudAuthPhase.BrowserSignIn
                 }
                 if (expired != null) {
@@ -217,7 +255,7 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
 
                 // Distinguish expiry/revocation from a protocol mismatch or failed transport.
                 // The failed client/application scopes have closed before handing back to the DOM.
-                if (!hostManagedAuth) {
+                if (!hostManagedAuth && !transientUnavailable) {
                     status = host.fetchSession()
                     if (!status.authenticated) continue
                 }
@@ -232,6 +270,8 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
             if (failure is CloudSessionException && failure.hostManagedAuth) {
                 hostManagedAuth = true
             }
+            desktopSignInRequired = failure is DesktopAuthenticationRejected
+            transientUnavailable = failure is TemporaryBrowserSessionFailure || failure.isRetryableFrontendReadFailure()
             message = listOfNotNull(workspaceFailure, failure.browserDiagnostic()).joinToString("\n")
             phase = CloudAuthPhase.Unavailable
         }
@@ -259,11 +299,6 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
     if (phase == CloudAuthPhase.BrowserSignIn) return
 
     val app = application.takeIf { phase == CloudAuthPhase.Authenticated }
-    val connectionState = app?.connectionState?.collectAsState()?.value
-    val connectionFailure = app?.connectionFailureReason?.collectAsState()?.value
-    val isDisconnected = connectionState == BackendConnectionState.Failed || phase == CloudAuthPhase.Unavailable
-    val bannerMessage = message ?: connectionFailure?.takeIf { connectionState == BackendConnectionState.Failed }
-        ?.let(::protectBrowserDiagnostic)
 
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val viewportHeight = maxHeight
@@ -277,57 +312,6 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
                 )
                 HorizontalDivider(color = colors.outlineVariant)
             }
-            if (isDisconnected || bannerMessage != null) {
-                Surface(
-                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(8.dp),
-                    color = colors.errorContainer.copy(alpha = 0.55f),
-                    border = BorderStroke(1.dp, colors.error.copy(alpha = 0.45f)),
-                ) {
-                    Row(
-                        Modifier.fillMaxWidth().heightIn(max = viewportHeight / 3)
-                            .verticalScroll(rememberScrollState()).padding(horizontal = 12.dp, vertical = 8.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            if (isDisconnected) {
-                                Text(
-                                    "网络已断开，点击刷新",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = colors.onErrorContainer,
-                                )
-                            }
-                            bannerMessage?.let { errorText ->
-                                Text(
-                                    errorText,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = colors.onErrorContainer.copy(alpha = 0.85f),
-                                )
-                            }
-                        }
-                        UiActions {
-                            if (isDisconnected && !hostManagedAuth) {
-                                UiAction(
-                                    label = "刷新页面",
-                                    onClick = host::reloadPage,
-                                    role = UiActionRole.Primary,
-                                )
-                            }
-                            if (hostManagedAuth && phase == CloudAuthPhase.Authenticated && connectionState == BackendConnectionState.Failed) {
-                                UiAction(
-                                    label = "Reconnect",
-                                    onClick = { retry++ },
-                                    role = UiActionRole.Primary,
-                                )
-                            }
-                            if (message != null) {
-                                UiAction("Dismiss", { message = null })
-                            }
-                        }
-                    }
-                }
-            }
             val authenticatedApp = app
             when {
                 authenticatedApp != null -> {
@@ -336,7 +320,7 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
                     CompositionLocalProvider(LocalClientLocalStore provides localStore) {
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             authenticatedApp.content(
-                                checkNotNull(connectionState).settingsCapabilities(),
+                                webWorkspaceCapabilities,
                                 BrowserSessionDisplay(
                                     label = tokenLabel,
                                     signOut = if (hostManagedAuth) null else BrowserSignOutAction(
@@ -373,18 +357,16 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
                         Box(Modifier.widthIn(max = 480.dp).fillMaxWidth()) {
                             UiColumn {
                                 UiText(title, UiTextRole.Title)
-                                if (hostManagedAuth) {
+                                message?.let { UiProse(it, UiTextRole.Error) }
+                                if (desktopSignInRequired) {
                                     UiText(
-                                        "Authentication and backend connectivity are managed by the Kodex desktop host.",
+                                        "Close this window and run `kodex app` again to sign in through Desktop Connect.",
                                         UiTextRole.Supporting,
                                     )
-                                }
-                                UiActions {
-                                    UiAction(
-                                        label = "Retry",
-                                        onClick = { retry++ },
-                                        role = UiActionRole.Primary,
-                                    )
+                                } else {
+                                    UiActions {
+                                        UiAction("Retry", onClick = { retryDelay = 1_000L; retry++ }, role = UiActionRole.Primary)
+                                    }
                                 }
                             }
                         }
@@ -400,8 +382,10 @@ private external interface BrowserSessionResult : JsAny {
     val protocol: String
     val tokenLabel: String?
     val hostManaged: Boolean
+    val hostAuthenticationRejected: Boolean
     val backendUrl: String?
     val failure: String?
+    val transientUnavailable: Boolean
 }
 
 @JsFun("() => globalThis.kodexBrowserAuth.workspaceSession()")
@@ -418,6 +402,3 @@ private external fun signOutBrowserSession(): Promise<JsString?>
 
 @JsFun("(reason) => globalThis.kodexBrowserAuth.waitForSignIn(reason)")
 private external fun waitForBrowserSignIn(reason: String?): Promise<JsAny?>
-
-@JsFun("() => { globalThis.location.reload(); }")
-private external fun reloadBrowserPage()

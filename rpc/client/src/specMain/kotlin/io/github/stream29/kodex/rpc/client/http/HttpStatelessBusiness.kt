@@ -13,7 +13,9 @@ public expect fun httpStatelessSessionBusiness(client: BusinessHttpClient): Stat
 
 /**
  * Emits only the ordered deltas of [start]'s flow, resuming gaps and disconnects at the next
- * unapplied offset. The collector owns the flow's identity and must cancel on replacement.
+ * unapplied offset. A clean end completes the flow once it has applied the initial replay range
+ * advertised by that attempt's snapshot. The collector owns the flow's identity and must cancel
+ * on replacement.
  * Retirement, lost retention, and exhausted recovery propagate for Head/TurnState reconciliation.
  */
 public expect fun StatelessAgentBusiness.followStreamingContent(

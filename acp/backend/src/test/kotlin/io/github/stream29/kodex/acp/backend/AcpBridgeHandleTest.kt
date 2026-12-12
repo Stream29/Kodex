@@ -22,40 +22,12 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcpBridgeHandleTest {
-    @Test
-    fun concurrentConfigWritesAreSerializedWithoutWaitingForThePrompt() = runTest {
-        val transport = HandleCompactTransport(advertiseCompact = false, hangPrompt = true, manualConfig = true)
-        val (handle, client) = createHandle(backgroundScope, transport)
-        handle.use {
-            handle.ensureAttached(client, "/repo", "external", emptyMap())
-            val prompt = async { handle.prompt("external", listOf(AcpPromptPart.Text("Work"))) }
-            transport.promptSent.await()
-            val model = async { handle.setLiveConfigOptions(client.id, "/repo", "external", mapOf("model" to "new")) }
-            val first = transport.configCalls.receive()
-            val thought = async { handle.setLiveConfigOptions(client.id, "/repo", "external", mapOf("thought_level" to "high")) }
-            runCurrent()
-            assertTrue(transport.configCalls.tryReceive().isFailure)
-            transport.replyConfig(first, "model" to "new")
-            val second = transport.configCalls.receive()
-            assertEquals("model", first.params.getValue("configId").jsonPrimitive.content)
-            assertEquals("thought_level", second.params.getValue("configId").jsonPrimitive.content)
-            transport.replyConfig(second, "model" to "new", "thought_level" to "high")
-            assertEquals("new", model.await().single().currentValue)
-            assertEquals(listOf("new", "high"), thought.await().map { it.currentValue })
-            assertEquals(thought.await(), handle.sessionConfig.value?.options)
-            assertFalse(prompt.isCompleted)
-            transport.finishPrompt()
-            prompt.await()
-        }
-    }
-
     @Test
     fun resumedAttachmentReconcilesOnlyMismatchedPersistedOverrides() = runTest {
         val transport = HandleCompactTransport(
@@ -107,44 +79,6 @@ class AcpBridgeHandleTest {
                 listOf("initialize", "session/resume", "session/set_config_option", "session/set_config_option"),
                 transport.calls.map { it.first },
             )
-        }
-    }
-
-    @Test
-    fun busyLiveWriteSignalsFallbackAndIdleWriteSucceedsAfterStop() = runTest {
-        // Complete the stopped prompt with its ACP cancelled reply; idle modification is a separate request.
-        val transport = HandleCompactTransport(advertiseCompact = false, hangPrompt = true, manualConfig = true)
-        val (handle, client) = createHandle(backgroundScope, transport)
-        handle.use {
-            handle.ensureAttached(client, "/repo", "external", emptyMap())
-            val steers = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
-            val prompt = async { handle.prompt("external", emptyList(), steers, canPreempt = { true }) }
-            transport.promptSent.await()
-            val live = async {
-                assertFailsWith<AcpLiveConfigRequiresIdleException> {
-                    handle.setLiveConfigOptions(client.id, "/repo", "external", mapOf("model" to "new"))
-                }
-            }
-            transport.rejectConfig(transport.configCalls.receive(), "Busy: prompt in progress")
-            val rejection = live.await()
-            assertEquals("model", rejection.configId)
-            assertIs<AcpRpcException>(rejection.cause)
-            assertTrue(rejection.message.orEmpty().contains("Stop, modify"))
-            assertFalse(prompt.isCompleted)
-            steers.subscriptionCount.first { it > 0 }
-            steers.emit(Unit)
-            runCurrent()
-            assertEquals(1, transport.cancelCount)
-            transport.finishPrompt("cancelled")
-            assertEquals("cancelled", prompt.await().stopReason)
-            val idle = async { handle.setLiveConfigOptions(client.id, "/repo", "external", mapOf("model" to "new")) }
-            transport.replyConfig(transport.configCalls.receive(), "model" to "new")
-            assertEquals("new", idle.await().single().currentValue)
-            val resumed = async { handle.prompt("external", listOf(AcpPromptPart.Text("Continue"))) }
-            transport.promptIds.receive()
-            transport.promptIds.receive()
-            transport.finishPrompt()
-            assertEquals("end_turn", resumed.await().stopReason)
         }
     }
 
@@ -269,7 +203,6 @@ private class HandleCompactTransport(
     private val incoming = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
     val calls = mutableListOf<Pair<String, JsonObject>>()
     val configCalls = Channel<ConfigCall>(Channel.UNLIMITED)
-    val promptIds = Channel<kotlinx.serialization.json.JsonElement>(Channel.UNLIMITED)
     private lateinit var promptId: kotlinx.serialization.json.JsonElement
     val promptSent = CompletableDeferred<Unit>()
     var cancelCount = 0
@@ -291,7 +224,6 @@ private class HandleCompactTransport(
         }
         if (method == "session/prompt") {
             promptId = request.getValue("id")
-            promptIds.send(promptId)
             promptSent.complete(Unit)
             onPrompt()
             if (hangPrompt) return
@@ -329,14 +261,6 @@ private class HandleCompactTransport(
 
     suspend fun replyConfig(call: ConfigCall, vararg values: Pair<String, String>) =
         reply(call.id, buildJsonObject { put("configOptions", options(values.toMap())) })
-
-    suspend fun rejectConfig(call: ConfigCall, message: String) {
-        incoming.send(buildJsonObject {
-            put("jsonrpc", "2.0")
-            put("id", call.id)
-            put("error", buildJsonObject { put("code", -32000); put("message", message) })
-        }.toString())
-    }
 
     private fun options(values: Map<String, String>) = kotlinx.serialization.json.JsonArray(values.map { (id, value) ->
         buildJsonObject { put("id", id); put("currentValue", value) }

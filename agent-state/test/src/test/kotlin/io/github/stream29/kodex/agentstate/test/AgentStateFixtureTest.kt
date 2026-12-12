@@ -13,16 +13,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.time.Duration.Companion.seconds
@@ -37,7 +36,7 @@ val agentStateFixtureTest by testSuite {
             ),
         )
         val command = SpawnTerminalArguments(cmd = "pwd", name = "Inspect cwd", timeout = 2)
-        val ordinary = PendingCommandExecution(callId = "spawn", action = PendingCommandExecutionAction.SpawnTerminal(command))
+        val ordinary = PendingSpawnTerminal(callId = "spawn", arguments = command)
         val startedAt = Instant.fromEpochSeconds(1_700_000_000)
         val spawnAwait = PendingSpawnTerminalAwait(
             callId = ordinary.callId,

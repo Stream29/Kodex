@@ -32,20 +32,28 @@ public actual fun SessionDeleteContent(
     val id = viewModel.rootAgentId.value
     val title = viewModel.name?.takeIf { it.isNotBlank() } ?: "Session $id"
     var deleting by remember(viewModel) { mutableStateOf(false) }
+    var notDeleted by remember(viewModel) { mutableStateOf(false) }
     DisposableEffect(viewModel) { onDispose(viewModel::close) }
     frame {
         UiColumn {
             UiText("Delete $title?", UiTextRole.Title)
             UiText("This removes Kodex's session record and history, not workspace files.", UiTextRole.Supporting)
+            if (notDeleted) {
+                UiText("Session #$id was not deleted. It may no longer exist.", UiTextRole.Error)
+            }
             UiActions {
                 UiAction("Cancel", onClick = onCancel, autoFocus = true)
                 UiAction("Delete", role = UiActionRole.Destructive, enabled = !deleting, onClick = {
                     if (!deleting && viewModel.isActive) {
                         deleting = true
+                        notDeleted = false
                         scope.launch {
                             try {
                                 val result = viewModel.delete()
-                                if (viewModel.isActive) currentOnResult(result)
+                                if (viewModel.isActive) {
+                                    notDeleted = !result
+                                    currentOnResult(result)
+                                }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (failure: Exception) {

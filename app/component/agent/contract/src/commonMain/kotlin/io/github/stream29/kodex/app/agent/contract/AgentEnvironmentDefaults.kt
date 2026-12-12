@@ -18,8 +18,6 @@ private val DefaultNullEnvironmentDescriptorFlow: StateFlow<EnvironmentDescripto
 private val DefaultNullWorkspaceFlow: StateFlow<AgentCwd?> =
     MutableStateFlow<AgentCwd?>(null).asStateFlow()
 
-private val DefaultSyncedWorkspaceFlow: StateFlow<AgentWorkspaceSyncState> =
-    MutableStateFlow<AgentWorkspaceSyncState>(AgentWorkspaceSyncState.Synced).asStateFlow()
 
 private val DefaultNullLlmRequestMetaFlow: StateFlow<LlmRequestMeta?> =
     MutableStateFlow<LlmRequestMeta?>(null).asStateFlow()
@@ -38,11 +36,8 @@ public actual fun defaultAgentEnvironmentIdState(): StateFlow<String> = UnboundE
 public actual fun defaultAgentEnvironmentDescriptorState(): StateFlow<EnvironmentDescriptor?> =
     DefaultNullEnvironmentDescriptorFlow
 
-public actual fun defaultAgentWorkspaceState(): StateFlow<AgentCwd?> =
+public actual fun defaultAgentPendingWorkspaceState(): StateFlow<AgentCwd?> =
     DefaultNullWorkspaceFlow
-
-public actual fun defaultAgentWorkspaceSyncState(): StateFlow<AgentWorkspaceSyncState> =
-    DefaultSyncedWorkspaceFlow
 
 public actual fun defaultAgentLlmRequestMetaState(): StateFlow<LlmRequestMeta?> =
     DefaultNullLlmRequestMetaFlow

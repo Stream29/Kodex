@@ -18,27 +18,34 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.app.applicationpreferences.createApplicationPreferencesViewModel
 import io.github.stream29.kodex.app.contextsourcesettings.*
 import io.github.stream29.kodex.app.environmentsettings.*
 import io.github.stream29.kodex.app.hooksettings.*
 import io.github.stream29.kodex.app.mcpsettings.*
+import io.github.stream29.kodex.app.providerssettings.ProvidersDialog
+import io.github.stream29.kodex.app.providerssettings.ProvidersRoute
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsDataSource
 import io.github.stream29.kodex.app.providerssettings.createProvidersSettingsViewModel
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelCatalogStatus
+import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.sessiontitlesettings.createSessionTitleSettingsViewModel
 import io.github.stream29.kodex.app.settings.*
 import io.github.stream29.kodex.app.settings.contract.*
-import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
-import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.app.ui.UiChoiceOption
+import io.github.stream29.kodex.app.ui.UiRenderer
+import io.github.stream29.kodex.app.ui.UiText
+import io.github.stream29.kodex.app.ui.UiTextRole
+import io.github.stream29.kodex.app.ui.WithUiRenderer
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSettingsRootRenderer
 import io.github.stream29.kodex.cli.settings.*
@@ -48,9 +55,17 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
-import io.github.stream29.kodex.rpc.models.NotificationHookType
+import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
+import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
+import io.github.stream29.kodex.rpc.models.EnvironmentShellDescriptor
+import io.github.stream29.kodex.rpc.models.EnvironmentShellSource
 import io.github.stream29.kodex.rpc.models.NotificationHook
+import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
+import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
+import io.github.stream29.kodex.utils.shellclient.ShellKind
+import io.github.stream29.kodex.utils.shellclient.ShellLaunchSpec
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
@@ -229,13 +244,18 @@ val offscreenSettingsRootTest by testSuite {
                 scene.settle { scene.hasDescription("Settings content ${page.name}") }
                 scene.key(Key.DirectionRight)
                 scene.settle { !navigationFocused(page) }
-                var lefts = 0
-                while (SettingsPage.entries.none(::navigationFocused) && lefts++ < 12) {
-                    scene.key(Key.DirectionLeft)
+                var steps = 0
+                while (SettingsPage.entries.none(::navigationFocused) && steps++ < 12) {
+                    val editorFocused = scene.nodes().any {
+                        it.config.getOrNull(SemanticsProperties.Focused) == true &&
+                            it.config.getOrNull(SemanticsProperties.IsEditable) == true
+                    }
+                    // Arrow keys edit text inside a field; Tab is the way out of it.
+                    if (editorFocused) scene.key(Key.Tab, shift = true) else scene.key(Key.DirectionLeft)
                     scene.settle { true }
                 }
                 assertTrue(SettingsPage.entries.any(::navigationFocused),
-                    "Left returns to Settings navigation from $page; focused=" + scene.nodes().filter {
+                    "Focus returns to Settings navigation from $page; focused=" + scene.nodes().filter {
                         it.config.getOrNull(SemanticsProperties.Focused) == true
                     }.map { it.config.toString() })
                 var tabs = 0
@@ -246,8 +266,6 @@ val offscreenSettingsRootTest by testSuite {
                 }
                 assertTrue(navigationFocused(page), "Tab returns to the selected $page navigation entry")
             }
-            scene.key(Key.DirectionUp)
-            scene.settle { navigationFocused(SettingsPage.NewSession) }
             scene.key(Key.DirectionUp)
             scene.settle { navigationFocused(SettingsPage.CurrentSession) }
             scene.key(Key.Tab, shift = true)
@@ -463,6 +481,7 @@ val offscreenSettingsRootTest by testSuite {
                     scene.settle { scene.hasText("Input") }
                     for (page in SettingsPage.entries) {
                         fixture.root.selectPage(page)
+                        fixture.global.operationFailure.value = settingsFailure
                         scene.settle {
                             scene.hasDescription("Settings content ${page.name}") &&
                                 scene.nodes().any {
@@ -475,7 +494,9 @@ val offscreenSettingsRootTest by testSuite {
                         }
                         assertEquals(Role.Tab, selected.config.getOrNull(SemanticsProperties.Role))
                         assertTrue(selected.boundsInWindow.left >= 0 && selected.boundsInWindow.right <= width)
-                        val close = scene.text("Close").boundsInWindow
+                        val close = scene.nodes().single {
+                            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Dismiss settings") == true
+                        }.boundsInWindow
                         assertTrue(close.top >= 0 && close.bottom <= height, "$page Close at $close")
                         assertEquals(1, scene.textCount(settingsFailure.displayText()))
                         val body = scene.nodes().single {
@@ -491,7 +512,7 @@ val offscreenSettingsRootTest by testSuite {
                             scene.settle { scroll.value() == 0f }
                         }
                     }
-                    scene.click("Close")
+                    scene.clickDescription("Dismiss settings")
                     assertEquals(1, fixture.dismissals)
                     assertEquals(0, fixture.global.closes + fixture.source.closes)
                     scene.frame()
@@ -530,45 +551,38 @@ val offscreenSettingsRootTest by testSuite {
             assertEquals(0, logins)
             assertTrue(scene.hasText("ChatGPT OAuth sign-in is unavailable in this host."))
             scene.selectSettingsPage(SettingsPage.Hooks)
-            scene.settle { scene.hasText("Frontend shell hooks are unavailable in this host.") }
+            scene.settle { scene.hasText("Backend notifications") }
+            assertFalse(scene.hasText("Frontend shell hooks are unavailable in this host."))
             scene.selectSettingsPage(SettingsPage.CurrentSession)
-            scene.settle { scene.hasText("Browse") }
-            scene.click("Browse")
-            scene.frame()
-            assertNull(fixture.root.session.directoryPicker.value)
-            assertTrue(fixture.browsers.isEmpty())
+            scene.settle { scene.hasText("Rename") }
+            assertFalse(scene.hasText("Browse"))
             scene.click("Rename")
             scene.settle { fixture.root.session.rename.value != null && scene.hasText("Available exact Rename slot") }
             assertNotNull(fixture.root.session.rename.value)
             assertEquals(0, fixture.source.closes)
         } finally { scene.close() }
     } }
-    test("all seven pages share navigation and suppress child failure duplicates without closing their owner") { settingsRootScene { fixture ->
+    test("Settings navigation clears the single host failure without closing its owner") { settingsRootScene { fixture ->
         fixture.global.operationFailure.value = settingsFailure
-        fixture.global.preferencesPorts.operationFailure.value = true
-        fixture.global.titlePorts.operationFailure.value = true
-        fixture.global.authPorts.operationFailure.value = true
-        fixture.global.contextPorts.operationFailure.value = true
-        fixture.global.hookPorts.operationFailure.value = true
-        fixture.global.mcpPorts.operationFailure.value = true
         var capturedNavigation = emptyList<SettingsNavigationEntry>()
         val scene = OffscreenScene.create {
             val graphical = rememberComposeSettingsRootRenderer()
             val renderer = object : SettingsRootRenderer by graphical {
                 @Composable
                 override fun Frame(
-                    selectedPage: SettingsPage, navigation: List<SettingsNavigationEntry>,
-                    onSelect: (SettingsPage) -> Unit, onDismiss: () -> Unit,
+                    selectedPage: SettingsPage, routeKey: Any, navigation: List<SettingsNavigationEntry>,
+                    onSelect: (SettingsPage) -> Unit, onDismiss: () -> Unit, onEscape: () -> Unit,
                     banner: @Composable () -> Unit, content: @Composable () -> Unit,
                 ) {
                     capturedNavigation = navigation
-                    graphical.Frame(selectedPage, navigation, onSelect, onDismiss, banner, content)
+                    graphical.Frame(selectedPage, routeKey, navigation, onSelect, onDismiss, onEscape, banner, content)
                 }
             }
             SettingsContent(fixture.root, renderer, { fixture.dismissals++ }, {})
         }
         try {
             scene.settle { scene.hasText("Input") }
+            assertEquals(1, scene.textCount(settingsFailure.displayText()))
             assertEquals(SettingsPage.entries, capturedNavigation.map { it.page })
             val markers = linkedMapOf(
                 SettingsPage.General to "Input", SettingsPage.Environments to "Execution environments",
@@ -581,14 +595,16 @@ val offscreenSettingsRootTest by testSuite {
                 scene.selectSettingsPage(page)
                 scene.settle { scene.hasText(marker) }
                 assertEquals(page, fixture.root.selectedPage.value)
-                assertEquals(1, scene.textCount(settingsFailure.displayText()))
+                if (page != SettingsPage.General) assertEquals(0, scene.textCount(settingsFailure.displayText()))
                 assertFalse(scene.hasText("A settings operation failed."))
                 scene.frame()
             }
+            fixture.global.operationFailure.value = settingsFailure
+            scene.settle { scene.hasText("Dismiss") }
             scene.click("Dismiss")
             scene.settle { !scene.hasText(settingsFailure.displayText()) }
             assertNull(fixture.global.operationFailure.value)
-            scene.click("Close")
+            scene.clickDescription("Dismiss settings")
             assertEquals(1, fixture.dismissals)
         } finally { scene.close() }
         assertEquals(0, fixture.global.closes)
@@ -643,7 +659,7 @@ val offscreenSettingsRootTest by testSuite {
             scene.settle("Leaving Rename clears its child") { scene.hasText("Input") && fixture.root.session.rename.value == null }
             assertFalse(rename.viewModel.isActive)
             scene.selectSettingsPage(SettingsPage.CurrentSession)
-            scene.settle("Returned Current Session page") { scene.hasText("Browse") }
+            scene.settle("Returned Current Session page") { scene.hasText("Rename") }
             scene.click("Rename")
             scene.settle { scene.hasText("Captured rename slot") && fixture.root.session.rename.value != null }
             val next = assertNotNull(fixture.root.session.rename.value)
@@ -651,12 +667,7 @@ val offscreenSettingsRootTest by testSuite {
             assertSame(next, fixture.root.session.rename.value)
             assertNotNull(dismissRename)()
             scene.settle { fixture.root.session.rename.value == null && !scene.hasText("Captured rename slot") }
-            scene.click("Browse")
-            scene.settle("Working Directory modal opens") { scene.hasText("Select directory") }
-            val browser = fixture.browsers.single()
-            fixture.root.selectPage(SettingsPage.General)
-            scene.settle { scene.hasText("Input") && !scene.hasText("Select directory") }
-            assertEquals(1, browser.closes)
+            assertFalse(scene.hasText("Browse"))
             scene.selectSettingsPage(SettingsPage.Hooks)
             scene.settle { scene.hasText("Frontend errors") && scene.nodes().any {
                 it.config.getOrNull(SemanticsProperties.Text)?.any { text ->
@@ -747,14 +758,13 @@ val offscreenSettingsRootTest by testSuite {
             scene.selectSettingsPage(SettingsPage.Environments)
             scene.settle {
                 scene.hasText("Execution environments") &&
-                    scene.hasText("Workshop") &&
-                    scene.hasText("Offline")
+                    scene.hasText("Workshop (offline)")
             }
             assertFalse(scene.hasText("Remote Mac"))
             assertFalse(scene.hasText("local"))
             assertFalse(scene.hasText("remote-mac"))
 
-            scene.click("Workshop")
+            scene.click("Workshop (offline)")
             scene.settle {
                 scene.hasText("Platform: Linux") &&
                     scene.hasText("Hostname: workshop-box") &&
@@ -769,9 +779,9 @@ val offscreenSettingsRootTest by testSuite {
             )
             assertTrue(editAction(androidx.compose.ui.text.AnnotatedString("Workshop renamed")))
             scene.click("Save")
-            scene.settle { scene.hasText("Workshop renamed") && !scene.hasText("Edit environment") }
+            scene.settle { scene.hasText("Workshop renamed (offline)") && !scene.hasText("Edit environment") }
 
-            scene.click("Workshop renamed")
+            scene.click("Workshop renamed (offline)")
             scene.settle { scene.hasText("Platform: Linux") && scene.hasText("Remove") }
             scene.click("Remove")
             scene.settle { scene.hasText("Remove environment") && scene.hasText("Remove 'Workshop renamed'?") }
@@ -779,7 +789,7 @@ val offscreenSettingsRootTest by testSuite {
             scene.settle {
                 fixture.global.revokedEnvironmentIds == listOf(EnvironmentId("local")) &&
                     scene.hasText("No execution environments available") &&
-                    !scene.hasText("Workshop renamed")
+                    !scene.hasText("Workshop renamed (offline)")
             }
 
             scene.click("Connect")
@@ -793,6 +803,267 @@ val offscreenSettingsRootTest by testSuite {
                     scene.hasText("Copy PowerShell command") &&
                     scene.hasText("Regenerate command")
             }
+        } finally { scene.close() }
+    } }
+
+    test("ACP overview entries open an independently navigable client detail") { settingsRootScene { fixture ->
+        fixture.global.acpClients = listOf(AcpClientConfig(
+            "agy-1", "Local agy", "host", command = "agy", online = true, updatedAt = Instant.fromEpochMilliseconds(0),
+        ))
+        val scene = OffscreenScene.create(width = 960, height = 720) {
+            SettingsContent(fixture.root, rememberComposeSettingsRootRenderer(), { fixture.dismissals++ }, {})
+        }
+        try {
+            scene.settle { scene.hasText("Input") }
+            scene.selectSettingsPage(SettingsPage.Providers)
+            scene.settle { scene.hasText("Local agy") }
+            scene.click("Local agy")
+            scene.settle { scene.hasText("Account usage") && scene.hasText("Connection") }
+            assertEquals(ProvidersRoute.AcpClientDetail("agy-1"), fixture.global.providersSettings.state.value.route)
+            scene.click("Edit…")
+            scene.settle { fixture.global.providersSettings.state.value.dialog is ProvidersDialog.EditAcpClient }
+            scene.key(Key.Escape)
+            scene.settle { fixture.global.providersSettings.state.value.dialog == ProvidersDialog.Hidden }
+            assertEquals(ProvidersRoute.AcpClientDetail("agy-1"), fixture.global.providersSettings.state.value.route)
+            scene.key(Key.Escape)
+            scene.settle { fixture.global.providersSettings.state.value.route == ProvidersRoute.Overview }
+            assertEquals("agy-1", fixture.global.providersSettings.state.value.returnFocusAcpClientId)
+            assertEquals(0, fixture.dismissals)
+        } finally { scene.close() }
+    } }
+
+    test("SettingsPage.Providers U2 supports L1 overview, L2 detail drilldown, live rule preview, and layered Escape") { settingsRootScene { fixture ->
+        val relay = ProviderSummary(
+            id = "relay-1",
+            label = "Code4AI Relay",
+            protocol = ProviderProtocol.CodexApi,
+            capabilities = setOf(ProviderCapability.Llm, ProviderCapability.Image),
+            compactionStrategy = ProviderCompactionStrategy.LocalSummary(),
+            baseUrl = "https://code4ai.top/v1",
+            apiKeyMasked = "sk-...1234",
+            imageModel = "gpt-image-1.5",
+            generation = 1L,
+            updatedAt = Instant.fromEpochMilliseconds(0),
+        )
+        fixture.global.providerCatalogs.value = listOf(
+            ProviderCatalogEntry(
+                provider = relay,
+                baseModels = listOf(
+                    ModelInfo(OpenAiModelId("gpt-5.4"), "GPT 5.4", contextWindow = 272_000L),
+                    ModelInfo(OpenAiModelId("gpt-5.4-mini"), "GPT 5.4 Mini", contextWindow = 272_000L),
+                ),
+                catalogStatus = ModelCatalogStatus(ModelCatalogSource.Remote, 2),
+            ),
+        )
+        val scene = OffscreenScene.create(width = 960, height = 720) {
+            SettingsContent(fixture.root, rememberComposeSettingsRootRenderer(), { fixture.dismissals++ }, {})
+        }
+        try {
+            scene.settle { scene.hasText("Input") }
+            scene.selectSettingsPage(SettingsPage.Providers)
+            scene.settle {
+                scene.hasText("Code4AI Relay") &&
+                    scene.hasText("code4ai.top") &&
+                    scene.hasText("ACP clients") &&
+                    scene.hasText("Tool routing")
+            }
+
+            // Drill from L1 Overview into L2 ProviderDetail
+            scene.click("Code4AI Relay")
+            scene.settle {
+                fixture.global.providersSettings.state.value.route == ProvidersRoute.ProviderDetail("relay-1") &&
+                    scene.hasText("← Providers") &&
+                    scene.hasText("Connection") &&
+                    scene.hasText("Capabilities") &&
+                    scene.hasText("Compaction") &&
+                    scene.hasText("Models") &&
+                    scene.hasText("Danger zone")
+            }
+
+            // Open Add override rule modal and verify live KMP preview + RaisedAboveCatalog warning
+            fixture.global.providersSettings.openAddRule("relay-1")
+            scene.settle { scene.hasText("Add override rule") }
+            val ruleDlg = assertIs<ProvidersDialog.EditRule>(fixture.global.providersSettings.state.value.dialog)
+            fixture.global.providersSettings.updateRuleDraft(ruleDlg.token) {
+                it.copy(pattern = "gpt-5*", contextWindowText = "1m")
+            }
+            scene.settle {
+                scene.hasText("Parsed context window: 1,000,000 tokens") &&
+                    scene.hasText("Live preview (2/2 matched)") &&
+                    scene.hasText("Warning: Raises above catalog context window.")
+            }
+
+            // Layer 1: clicking Cancel closes the Rule modal while staying on L2 ProviderDetail
+            scene.click("Cancel")
+            scene.settle {
+                fixture.global.providersSettings.state.value.dialog == ProvidersDialog.Hidden &&
+                    scene.hasText("← Providers")
+            }
+            assertEquals(0, fixture.dismissals)
+
+            // Layer 2 Key.Escape returns from L2 ProviderDetail to L1 Overview without closing Settings
+            scene.key(Key.Escape)
+            scene.settle {
+                fixture.global.providersSettings.state.value.route == ProvidersRoute.Overview &&
+                    scene.hasText("Tool routing")
+            }
+            assertEquals(0, fixture.dismissals)
+
+            // Layer 3 Key.Escape on L1 Overview dismisses Settings
+            scene.key(Key.Escape)
+            scene.settle { fixture.dismissals == 1 }
+            assertEquals(1, fixture.dismissals)
+        } finally { scene.close() }
+    } }
+
+    test("SettingsPage.Environments Details manages shells with Refresh, default override, Direct and minimal Derived forms, and Remove") { settingsRootScene { fixture ->
+        val devEnvId = EnvironmentId("dev-box")
+        fixture.global.environmentsState.value = listOf(
+            EnvironmentDescriptor(
+                environmentId = devEnvId,
+                displayName = "Dev Box",
+                osPlatform = OsPlatform.Linux,
+                hostname = "dev.local",
+                capabilities = EnvironmentCapabilities(),
+                status = EnvironmentStatus.Online,
+            ),
+        )
+        fixture.global.shellCatalogs[devEnvId] = EnvironmentShellCatalog(
+            environmentId = devEnvId,
+            osPlatform = OsPlatform.Linux,
+            defaultShell = "bash",
+            hostDefaultShell = "bash",
+            shells = listOf(
+                EnvironmentShellDescriptor(
+                    name = "bash",
+                    kind = ShellKind.Bash,
+                    source = EnvironmentShellSource.AutoDetected,
+                    spec = ShellLaunchSpec.Direct("/bin/bash"),
+                    version = "5.2",
+                    isDefault = true,
+                ),
+                EnvironmentShellDescriptor(
+                    name = "python",
+                    kind = ShellKind.Python,
+                    source = EnvironmentShellSource.AutoDetected,
+                    spec = ShellLaunchSpec.Direct("/usr/bin/python3"),
+                    version = "3.12",
+                ),
+                EnvironmentShellDescriptor(
+                    name = "ml-py",
+                    kind = ShellKind.Python,
+                    source = EnvironmentShellSource.Registered,
+                    spec = ShellLaunchSpec.Derived("python", "import math"),
+                    description = "ML python",
+                ),
+            ),
+        )
+        fixture.global.refreshShellsBody = { envId ->
+            val cur = fixture.global.shellCatalogs.getValue(envId)
+            val updated = cur.copy(
+                shells = cur.shells + EnvironmentShellDescriptor(
+                    name = "zsh",
+                    kind = ShellKind.Zsh,
+                    source = EnvironmentShellSource.AutoDetected,
+                    spec = ShellLaunchSpec.Direct("/bin/zsh"),
+                    version = "5.9",
+                ),
+            )
+            fixture.global.shellCatalogs[envId] = updated
+            updated
+        }
+        val rasterWithMultiline = object : UiRenderer by RasterUiRenderer {
+            @Composable
+            override fun UiEditor(
+                text: String, cursorOffset: Int, onChange: (String, Int) -> Long?,
+                onSubmit: (text: String, cursorOffset: Int) -> Unit, label: String, enabled: Boolean,
+                readOnly: Boolean, autoFocus: Boolean, multiline: Boolean, maximumLines: Int,
+                submitKey: SubmitKey, revision: Long?,
+            ) {
+                if (!multiline) {
+                    RasterUiRenderer.UiEditor(
+                        text, cursorOffset, onChange, onSubmit, label, enabled,
+                        readOnly, autoFocus, false, maximumLines, submitKey, revision,
+                    )
+                } else {
+                    androidx.compose.material3.OutlinedTextField(
+                        value = text,
+                        onValueChange = { next -> if (enabled && !readOnly) onChange(next, next.length) },
+                        label = if (label.isEmpty()) null else ({ androidx.compose.material3.Text(label) }),
+                        enabled = enabled,
+                        readOnly = readOnly,
+                        maxLines = maximumLines,
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = label },
+                    )
+                }
+            }
+        }
+        val scene = OffscreenScene.create(width = 960, height = 760) {
+            WithUiRenderer(rasterWithMultiline) {
+                SettingsContent(fixture.root, rememberComposeSettingsRootRenderer(), { fixture.dismissals++ }, {})
+            }
+        }
+        fun assertNoMiddleDot() {
+            val allText = scene.nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }.joinToString("\n") { it.text }
+            assertFalse(0x00B7.toChar() in allText, allText)
+        }
+        try {
+            scene.settle { scene.hasText("Input") }
+            scene.selectSettingsPage(SettingsPage.Environments)
+            scene.settle { scene.hasText("Dev Box") }
+            scene.click("Dev Box")
+            scene.settle {
+                scene.hasText("Shells") &&
+                    scene.hasText("Default shell: bash (host default)") &&
+                    scene.hasText("bash (bash, Auto-detected, default)") &&
+                    scene.hasText("python (python, Auto-detected)") &&
+                    scene.hasText("ml-py (python, Registered)")
+            }
+            assertNoMiddleDot()
+
+            // Refresh discovers zsh
+            scene.click("Refresh")
+            scene.settle { scene.hasText("zsh (zsh, Auto-detected)") }
+            assertNoMiddleDot()
+
+            // Set default -> Reset to host default
+            scene.click("Set default")
+            scene.settle { scene.hasText("Reset to host default") }
+            scene.click("Reset to host default")
+            scene.settle { scene.hasText("Default shell: bash (host default)") && !scene.hasText("Reset to host default") }
+
+            // Add shell -> Direct fields visible -> Derived with python base locks Kind to python & hides env/login
+            scene.click("Add shell")
+            scene.settle {
+                scene.hasText("Add shell") &&
+                    scene.hasText("Executable") &&
+                    scene.hasText("Environment variables (KEY=VALUE, one per line)") &&
+                    scene.hasText("Login mode")
+            }
+            val addDlg = assertIs<EnvironmentSettingsDialog.EditingShell>(fixture.global.environmentSettings.state.value.dialog)
+            fixture.global.environmentSettings.updateShellDraft(addDlg.token) {
+                it.copy(name = "py-extra", mode = EnvironmentShellFormMode.Derived, base = "python", script = "import os")
+            }
+            scene.settle {
+                scene.hasText("Init script") &&
+                    scene.hasText("Locked to Python because base shell 'python' is Python.") &&
+                    !scene.hasText("Environment variables (KEY=VALUE, one per line)") &&
+                    !scene.hasText("Login mode")
+            }
+            assertNoMiddleDot()
+            scene.click("Save")
+            scene.settle {
+                scene.hasText("py-extra (python, Registered)") &&
+                    !scene.hasText("Init script")
+            }
+
+            // Remove registered shell 'ml-py'
+            val detailsAfterAdd = assertIs<EnvironmentSettingsDialog.Details>(fixture.global.environmentSettings.state.value.dialog)
+            fixture.global.environmentSettings.requestDeleteShell(detailsAfterAdd.token, "ml-py")
+            scene.settle { scene.hasText("Remove shell") && scene.hasText("Remove shell 'ml-py' from 'Dev Box'?") }
+            scene.click("Remove")
+            scene.settle { !scene.hasText("ml-py (python, Registered)") && scene.hasText("py-extra (python, Registered)") }
+            assertNoMiddleDot()
         } finally { scene.close() }
     } }
 }
@@ -815,13 +1086,11 @@ internal suspend fun settingsRootScene(block: suspend (RootSettingsFixture) -> U
 internal class RootSettingsFixture(owner: CoroutineScope) {
     val global = RootGlobalFixture(owner)
     val source = SessionSettingsSource()
-    val browsers = mutableListOf<SettingsDirectoryFixture>()
     val root = createSettingsViewModel(
         SettingsPage.General, global,
         createSessionSettingsViewModel(SessionSettingsDependencies(
             source = source,
             providerCatalogs = DefaultsPorts().providerCatalogs,
-            createDirectoryPicker = { _, path -> SettingsDirectoryFixture(path).also(browsers::add) },
             reportUnhandledError = { failure, _ -> throw AssertionError("Unexpected Session failure", failure) },
         ), owner),
         createNewSessionDefaultsViewModel(DefaultsPorts(), owner),
@@ -832,7 +1101,6 @@ internal class RootSettingsFixture(owner: CoroutineScope) {
 internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewModel {
     val preferencesPorts = PreferencePorts(20 to 30)
     val titlePorts = TitlePorts()
-    val authPorts = AuthPorts()
     val contextPorts = ContextPorts()
     val hookPorts = HookPorts(NotificationHookType.entries.toSet())
     val frontendHookPorts = HookPorts(setOf(NotificationHookType.StopUnhandledError)).apply {
@@ -859,6 +1127,8 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
         ),
     )
     val revokedEnvironmentIds = mutableListOf<EnvironmentId>()
+    val shellCatalogs = mutableMapOf<EnvironmentId, EnvironmentShellCatalog>()
+    var refreshShellsBody: (suspend (EnvironmentId) -> EnvironmentShellCatalog)? = null
     val loginTargets = mutableListOf<OpenAiOAuthTarget>()
     val providerCatalogs = MutableStateFlow(DefaultsPorts().providerCatalogs.value)
     val toolRouting = MutableStateFlow(ToolRoutingSettings())
@@ -869,10 +1139,8 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
     override val frontendErrorHooks = createHookSettingsViewModel(frontendHookPorts, owner)
     override val mcpSettings = createMcpSettingsViewModel(mcpPorts, owner)
     override val operationFailure = MutableStateFlow<io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure?>(null)
-    private val childOperationFailure = MutableStateFlow(false)
     override val environmentSettings = createEnvironmentSettingsViewModel(object : EnvironmentSettingsDependencies {
         override val environments = environmentsState
-        override val operationFailure = childOperationFailure
         override suspend fun revoke(environmentId: EnvironmentId): Boolean {
             revokedEnvironmentIds += environmentId
             environmentsState.value = environmentsState.value.map {
@@ -898,18 +1166,56 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
                 displayName = displayName,
                 foreground = foreground,
             )
-        override fun reportFailure(failure: Throwable) { reportChildFailure(failure) }
-        override fun dismissFailure() { dismissOperationFailure() }
+        override suspend fun listShells(environmentId: EnvironmentId): EnvironmentShellCatalog =
+            shellCatalogs[environmentId] ?: EnvironmentShellCatalog(
+                environmentId = environmentId,
+                osPlatform = environmentsState.value.firstOrNull { it.environmentId == environmentId }?.osPlatform ?: OsPlatform.Linux,
+            )
+        override suspend fun upsertShell(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog {
+            val current = listShells(request.environmentId)
+            val desc = EnvironmentShellDescriptor(
+                name = request.name,
+                kind = request.kind,
+                source = EnvironmentShellSource.Registered,
+                spec = request.spec,
+                description = request.description,
+                isDefault = current.defaultShell == request.name,
+            )
+            return current.copy(shells = current.shells.filterNot { it.name == request.name } + desc).also {
+                shellCatalogs[request.environmentId] = it
+            }
+        }
+        override suspend fun deleteShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog {
+            val current = listShells(request.environmentId)
+            val nextOverride = current.defaultShellOverride?.takeUnless { it == request.name }
+            val nextDefault = nextOverride ?: current.hostDefaultShell
+            return current.copy(
+                defaultShellOverride = nextOverride,
+                defaultShell = nextDefault,
+                shells = current.shells.filterNot { it.name == request.name }.map { it.copy(isDefault = it.name == nextDefault) },
+            ).also { shellCatalogs[request.environmentId] = it }
+        }
+        override suspend fun setDefaultShell(request: SetEnvironmentDefaultShellRequest): EnvironmentShellCatalog {
+            val current = listShells(request.environmentId)
+            val nextDefault = request.name ?: current.hostDefaultShell
+            return current.copy(
+                defaultShellOverride = request.name,
+                defaultShell = nextDefault,
+                shells = current.shells.map { it.copy(isDefault = it.name == nextDefault) },
+            ).also { shellCatalogs[request.environmentId] = it }
+        }
+        override suspend fun refreshShells(environmentId: EnvironmentId): EnvironmentShellCatalog =
+            refreshShellsBody?.invoke(environmentId) ?: listShells(environmentId)
     }, owner)
     private val usage = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Unavailable)
     var usageRefreshes = 0
+    var acpClients = emptyList<AcpClientConfig>()
     val intents = Channel<GlobalSettingsEffect>(Channel.BUFFERED)
     override val effects = intents.receiveAsFlow()
     override val providersSettings = createProvidersSettingsViewModel(object : ProvidersSettingsDataSource {
         override val providerCatalogs = this@RootGlobalFixture.providerCatalogs
         override val toolRouting = this@RootGlobalFixture.toolRouting
         override val environments = this@RootGlobalFixture.environmentsState
-        override val operationFailure = childOperationFailure
         override fun openChatGptOAuthLogin(target: OpenAiOAuthTarget) {
             loginTargets += target
             intents.trySend(GlobalSettingsEffect.OpenLogin(target))
@@ -930,7 +1236,10 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
         override suspend fun refreshProviderAccountUsage(providerId: String) { usageRefreshes++ }
         override suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome =
             error("No credit in fixture")
-        override suspend fun listAcpClientConfigs(): List<AcpClientConfig> = emptyList()
+        override suspend fun listAcpClientConfigs(): List<AcpClientConfig> = acpClients
+        override fun observeAcpClientAccountUsage(clientId: String): Flow<AcpAccountUsageState> =
+            MutableStateFlow(AcpAccountUsageState.Idle)
+        override suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long?) = Unit
         override suspend fun upsertAcpClientConfig(
             id: String?, name: String, environmentId: String, command: String,
             args: List<String>, defaults: Map<String, String>,
@@ -938,21 +1247,17 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
         override suspend fun deleteAcpClientConfig(id: String): Boolean = true
         override suspend fun probeAcpClientConfigOptions(id: String): AcpClientConfig =
             error("Not used in root fixture")
-        override fun admitToolRouting(expected: ToolRoutingSettings, requested: ToolRoutingSettings): Boolean {
+        override fun admitToolRouting(expected: ToolRoutingSettings, requested: ToolRoutingSettings) {
             toolRouting.value = requested
-            return true
         }
         override fun reportFailure(failure: Throwable) { reportChildFailure(failure) }
-        override fun dismissFailure() { dismissOperationFailure() }
     }, owner)
     var closes = 0
     private fun reportChildFailure(failure: Throwable) {
-        childOperationFailure.value = true
         operationFailure.value = settingsFailure.copy(message = failure.toString())
     }
 
     override fun dismissOperationFailure() {
-        childOperationFailure.value = false
         operationFailure.value = null
     }
     override fun close() {

@@ -259,19 +259,69 @@ private class TelemetryFixture(
                 assertEquals(StopResult.Requested, BusinessJson.decode(StopResult.serializer(), stopped.bodyAsText()))
                 listOf(first, generic, batch, invalid, legacy, midstream, retry, cancel, recovery, compact, malformed)
                     .forEach { waitIdle(it) }
+                val (_, firstTraceId, firstSpanId) = firstParent.split('-')
+                val (_, recoveryTraceId, recoverySpanId) = recoveryParent.split('-')
+                val batchSpanIds = batchParents.map { it.split('-')[2] }.toSet()
+                val requiredTraceSpans = mapOf(
+                    firstTraceId to setOf("command process", "model responses", "provider HTTP attempt"),
+                    genericParent.split('-')[1] to setOf("provider HTTP attempt"),
+                    midParent.split('-')[1] to setOf("provider HTTP attempt"),
+                    malformedParent.split('-')[1] to setOf("provider HTTP attempt"),
+                    compactParent.split('-')[1] to setOf("model compaction", "provider HTTP attempt"),
+                    retryParent.split('-')[1] to setOf("command process", "model responses", "provider HTTP attempt"),
+                    cancelParent.split('-')[1] to setOf("provider HTTP attempt"),
+                )
+                fun Span.isBatchConsumer() = name == "command process" &&
+                    linksList.map { it.spanId.hex() }.toSet() == batchSpanIds
+                fun Span.isUnlinkedConsumer() = name == "command process" && parentSpanId.isEmpty && linksCount == 0
+                fun Span.isRecoveryConsumer() = name == "command process" && (
+                    (traceId.hex() == recoveryTraceId && parentSpanId.hex() == recoverySpanId) ||
+                        linksList.any { it.traceId.hex() == recoveryTraceId && it.spanId.hex() == recoverySpanId }
+                    )
+                fun missingSpans(spans: List<ExportedSpan>): List<String> {
+                    val exported = spans.map { it.span }
+                    val byTrace = exported.groupBy { it.traceId.hex() }
+                    return buildList {
+                        for ((trace, names) in requiredTraceSpans) {
+                            val actual = byTrace[trace].orEmpty().map { it.name }.toSet()
+                            for (name in names - actual) add("$trace/$name")
+                        }
+                        if (exported.none { it.name == "command enqueue" && it.spanId.hex() == firstSpanId }) add("rich producer")
+                        if (byTrace[firstTraceId].orEmpty().none { it.kind == Span.SpanKind.SPAN_KIND_SERVER }) add("rich server")
+                        if (exported.none { it.kind == Span.SpanKind.SPAN_KIND_SERVER && it.attrs()["http.response.status_code"] == "400" }) {
+                            add("bad request server")
+                        }
+                        if (exported.none { it.isBatchConsumer() }) add("batch consumer")
+                        if (exported.count { it.isUnlinkedConsumer() } < 2) add("unlinked consumers")
+                        val recoveryConsumers = exported.filter { it.isRecoveryConsumer() }
+                        if (recoveryConsumers.none { consumer ->
+                                byTrace[consumer.traceId.hex()].orEmpty().any { it.name == "model responses" }
+                            }) add("recovery consumer/model")
+                        if (byTrace[retryParent.split('-')[1]].orEmpty().count { it.name == "provider HTTP attempt" } < 2) {
+                            add("retry attempts")
+                        }
+                        if (exported.count { it.name == "provider HTTP attempt" } < 13) add("provider attempts")
+                    }
+                }
+
+                var spans = emptyList<ExportedSpan>()
                 try {
                     waitFor {
-                        wire.spans().count { it.span.name == "provider HTTP attempt" } >= 13 &&
-                            wire.metricTotal("kodex.turns") >= 10L
+                        spans = wire.spans()
+                        missingSpans(spans).isEmpty() &&
+                            wire.metricTotal("kodex.turns") >= 10L &&
+                            wire.metricTotal("kodex.provider.attempts") >= 13L &&
+                            wire.metricTotal("kodex.model.calls") >= 12L &&
+                            wire.histogramCount("kodex.turn.enqueue.wait") >= 8L &&
+                            wire.histogramCount("kodex.turn.execution.duration") >= 9L
                     }
                 } catch (failure: kotlinx.coroutines.TimeoutCancellationException) {
-                    error("Missing OTLP receipts: attempts=${wire.spans().count { it.span.name == "provider HTTP attempt" }}, " +
-                        "turns=${wire.metricTotal("kodex.turns")}, provider calls=${wire.providerCalls.mapValues { it.value.get() }}")
+                    throw AssertionError("Missing OTLP receipts: spans=${missingSpans(spans)}, " +
+                        "turns=${wire.metricTotal("kodex.turns")}, provider calls=${wire.providerCalls.mapValues { it.value.get() }}", failure)
                 }
                 assertEquals(1L, wire.metricTotal("kodex.turns", "outcome", "cancelled"))
-                val spans = wire.spans()
                 val producers = spans.filter { it.span.name == "command enqueue" }
-                val richProducer = producers.single { it.span.spanId.hex() == firstParent.split('-')[2] }
+                val richProducer = producers.single { it.span.spanId.hex() == firstSpanId }
                 val richTrace = spans.filter { it.span.traceId == richProducer.span.traceId }
                 val richConsumer = richTrace.single { it.span.name == "command process" }
                 val richModel = richTrace.single { it.span.name == "model responses" }
@@ -296,30 +346,16 @@ private class TelemetryFixture(
                 val genericAttempt = spans.single { it.span.traceId.hex() == genericParent.split('-')[1] && it.span.name == "provider HTTP attempt" }
                 assertEquals("400", genericAttempt.span.attrs()["http.status_code"])
                 assertFalse(genericAttempt.span.attrs().keys.any { it == "error.param" || it == "error.code" || it.startsWith("upstream.") })
-                val batchConsumer = spans.single {
-                    it.span.name == "command process" && it.span.linksList.map { link -> link.spanId.hex() }.toSet() ==
-                        batchParents.map { p -> p.split('-')[2] }.toSet()
-                }
+                val batchConsumer = spans.single { it.span.isBatchConsumer() }
                 assertTrue(batchConsumer.span.parentSpanId.isEmpty)
                 assertEquals(2, commits(batch, AgentCommitType.UserMessage))
                 assertEquals(1, wire.count("batch"))
-                assertEquals(2, spans.count {
-                    it.span.name == "command process" && it.span.parentSpanId.isEmpty && it.span.linksCount == 0
-                })
+                assertEquals(2, spans.count { it.span.isUnlinkedConsumer() })
                 assertEquals(1, wire.count("legacy"))
                 assertEquals(1, wire.count("invalid"))
                 // The queued submit may make progress before the watchdog's Resume is consumed.
                 // Preserve the producer edge whether the worker observes recovery before or after inference starts.
-                val (_, recoveryTraceId, recoverySpanId) = recoveryParent.split('-')
-                val recovered = spans.single { exported ->
-                    val span = exported.span
-                    span.name == "command process" && (
-                        (span.traceId.hex() == recoveryTraceId && span.parentSpanId.hex() == recoverySpanId) ||
-                            span.linksList.any { link ->
-                                link.traceId.hex() == recoveryTraceId && link.spanId.hex() == recoverySpanId
-                            }
-                        )
-                }.span
+                val recovered = spans.single { it.span.isRecoveryConsumer() }.span
                 assertTrue(spans.any { it.span.name == "model responses" &&
                     it.span.traceId == recovered.traceId && it.span.parentSpanId == recovered.spanId })
                 assertEquals(1, wire.count("recovered"))

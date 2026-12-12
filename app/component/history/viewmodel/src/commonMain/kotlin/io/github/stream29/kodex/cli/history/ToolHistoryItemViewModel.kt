@@ -70,7 +70,7 @@ internal fun ExpandableToolCommit.isOrdinaryHistoryTool(): Boolean = isOrdinaryH
 private fun ExpandableToolCommit.acpHistoryCallId(): String? = when (this) {
     is StableAcpToolCall -> toolCallId
     is StableAwait -> callId
-    is StableCommandExecution -> callId
+    is StableSpawnTerminal -> callId
     is StableFallbackJsonTool -> callId
     is StableInvalidToolCall -> callId
     is StablePatch -> callId

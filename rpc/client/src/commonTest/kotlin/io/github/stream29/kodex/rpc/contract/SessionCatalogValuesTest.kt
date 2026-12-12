@@ -37,7 +37,7 @@ val sessionCatalogValuesTest by testSuite {
         )
         val encoded = json.encodeToJsonElement(serializer, entry)
         assertEquals(
-            setOf("rootAgentId", "cwd", "providerConfig", "name", "createdAt", "updatedAt", "archived", "running", "isActive"),
+            setOf("rootAgentId", "cwd", "providerConfig", "name", "createdAt", "updatedAt", "completionStatus", "running", "isActive"),
             encoded.jsonObject.keys,
         )
         assertEquals("Test session", encoded.jsonObject.getValue("name").jsonPrimitive.content)

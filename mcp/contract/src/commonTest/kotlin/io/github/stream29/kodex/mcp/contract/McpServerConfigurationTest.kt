@@ -118,6 +118,7 @@ val mcpServerConfigurationTest by testSuite {
         assertTrue("config" in ReservedMcpServerNames)
         assertTrue("daemon" in ReservedMcpServerNames)
         assertTrue("environment" in ReservedMcpServerNames)
+        assertTrue("shell" in ReservedMcpServerNames)
         assertTrue("acp" in ReservedMcpServerNames)
         assertTrue("event" in ReservedMcpServerNames)
         ReservedMcpServerNames.forEach { reserved ->

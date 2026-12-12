@@ -28,24 +28,25 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 internal suspend fun CoroutineScope.startPipeProcess(
     client: ProcessClient,
-    invocation: ShellInvocation,
-    command: ShellProcessCommand,
+    command: RawProcessCommand,
+    markers: ShellMarkers?,
 ): ProcessSession {
     val process = client.start(
         ProcessCommand(
-            executable = invocation.executable,
-            arguments = invocation.argumentsBeforeCommand + invocation.command,
+            executable = command.executable,
+            arguments = command.argv,
             workingDirectory = command.workingDirectory,
             environment = command.environment,
         ),
     )
-    return PipeProcessSession(process, this)
+    return PipeProcessSession(process, this, markers)
 }
 
 @OptIn(ExperimentalAtomicApi::class)
 internal class PipeProcessSession(
     private val process: io.github.stream29.kodex.utils.processclient.ProcessSession,
     parentScope: CoroutineScope,
+    private val markers: ShellMarkers? = null,
 ) : ProcessSession {
     private val sessionJob: CompletableJob = SupervisorJob(parentScope.coroutineContext[Job])
     override val scope: CoroutineScope = CoroutineScope(parentScope.coroutineContext + sessionJob)
@@ -132,18 +133,23 @@ internal class PipeProcessSession(
     private suspend fun emitStandardOutput(bytes: ByteArray) {
         if (bytes.isEmpty()) return
         sessionJob.ensureActive()
-        stdout.send(bytes)
-        standardOutput.send(bytes)
+        if (markers == null) {
+            stdout.send(bytes)
+            standardOutput.send(bytes)
+        } else markers.emit(bytes, stdout, standardOutput)
     }
 
     private suspend fun emitStandardError(bytes: ByteArray) {
         if (bytes.isEmpty()) return
         sessionJob.ensureActive()
-        stdout.send(bytes)
-        standardError.send(bytes)
+        if (markers == null) {
+            stdout.send(bytes)
+            standardError.send(bytes)
+        } else markers.emit(bytes, stdout, standardError, stderr = true)
     }
 
     private suspend fun complete(code: Int) {
+        markers?.finish()
         stdout.close()
         standardOutput.close()
         standardError.close()

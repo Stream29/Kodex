@@ -41,12 +41,6 @@ private data class DispatchedCallRegistration(
     val handle: PendingCallHandle?,
 )
 
-internal data class BackgroundShellKey(
-    val environmentId: EnvironmentId,
-    val generation: ConnectionGeneration,
-    val sessionId: Int,
-)
-
 internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
     environmentId: EnvironmentId,
     operation: EnvironmentOperation,
@@ -133,16 +127,17 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
 
     var issuedCliTokenId: String? = null
     var frameSendAttempted = isStdio
-    var retainCliTokenForBackgroundShell = false
+    var retainCliTokenForTerminal = false
 
     try {
-        val injectedEnv = if (operation is EnvironmentOperation.ExecCommand && agentId != null) {
+        val injectedEnv = if (operation is EnvironmentOperation.SpawnTerminal && agentId != null) {
             val issuedCli = agentCliRegistry.issue(
                 hostKey = AgentCliHostKey(
                     agentId = agentId,
                     invocationId = invocationId.orEmpty(),
                     environmentId = environmentId,
-                    connectionGeneration = handle.generation,
+                    connectionGeneration = null,
+                    terminalId = operation.terminalId,
                 ),
                 ttl = config.agentCliTokenTtlSeconds.seconds,
             )
@@ -178,22 +173,11 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
             }
         }
         val terminal = handle.deferred.await()
-        val shellResult = (terminal as? RemoteCallState.Succeeded)?.result as? EnvironmentOperationResult.ShellOutput
-        if (issuedCliTokenId != null && shellResult != null && shellResult.running && shellResult.sessionId != null) {
-            val bgKey = BackgroundShellKey(environmentId, handle.generation, shellResult.sessionId!!)
-            val stillLive = synchronized(stateLock) {
-                val active = liveSessions[environmentId]?.let { it === live && !it.closed } == true
-                if (active) backgroundShellCliTokens[bgKey] = issuedCliTokenId
-                active
-            }
-            retainCliTokenForBackgroundShell = stillLive
-        } else if (operation is EnvironmentOperation.WriteStdin && shellResult != null && !shellResult.running) {
-            val finishedSessionId = shellResult.sessionId ?: operation.sessionId
-            val bgKey = BackgroundShellKey(environmentId, handle.generation, finishedSessionId)
-            val bgTokenId = synchronized(stateLock) { backgroundShellCliTokens.remove(bgKey) }
-            if (bgTokenId != null) {
-                agentCliRegistry.revokeByCredentialId(bgTokenId)
-            }
+        if (operation is EnvironmentOperation.SpawnTerminal && issuedCliTokenId != null) {
+            // Keep terminal-scoped AgentCli credentials alive across short WS disconnects.
+            // They are revoked explicitly on terminal exit, kill, spawn rollback, env revoke, or TTL.
+            retainCliTokenForTerminal = terminal is RemoteCallState.Succeeded ||
+                terminal is RemoteCallState.FailedDisconnectedUnknownOutcome
         }
         return DispatchedCallOutcome(terminal, live)
     } catch (cancel: CancellationException) {
@@ -240,7 +224,7 @@ internal suspend fun EnvironmentConnectionHub.executeDispatchCall(
         }
         throw failure
     } finally {
-        if (!retainCliTokenForBackgroundShell) {
+        if (!retainCliTokenForTerminal) {
             issuedCliTokenId?.let { ephemeralCredentialId ->
                 agentCliRegistry.revokeByCredentialId(ephemeralCredentialId)
             }
@@ -307,34 +291,21 @@ public class RemoteEnvironmentExecutionGateway(
     public val agentId: AgentId? = null,
     public val invocationId: String? = null,
 ) {
-    public suspend fun execCommand(
-        operation: EnvironmentOperation.ExecCommand,
-    ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> = dispatchTyped(operation)
+    public suspend fun spawnTerminal(
+        operation: EnvironmentOperation.SpawnTerminal,
+    ): RemoteExecutionResult<EnvironmentOperationResult.SpawnTerminalStarted> = dispatchTyped(operation)
 
-    internal suspend fun execCommandWithSession(
-        operation: EnvironmentOperation.ExecCommand,
-    ): Pair<RemoteExecutionResult<EnvironmentOperationResult.ShellOutput>, LiveAgentSession?> =
-        dispatchTypedWithSession(operation, exactSession = null)
+    public suspend fun writeTerminal(
+        operation: EnvironmentOperation.WriteTerminal,
+    ): RemoteExecutionResult<EnvironmentOperationResult.WriteTerminalAccepted> = dispatchTyped(operation)
 
-    public suspend fun writeStdin(
-        operation: EnvironmentOperation.WriteStdin,
-    ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> = dispatchTyped(operation)
+    public suspend fun killTerminal(
+        operation: EnvironmentOperation.KillTerminal,
+    ): RemoteExecutionResult<EnvironmentOperationResult.KillTerminalAccepted> = dispatchTyped(operation)
 
-    internal suspend fun writeStdinOnSession(
-        session: LiveAgentSession,
-        operation: EnvironmentOperation.WriteStdin,
-    ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> =
-        dispatchTypedWithSession<EnvironmentOperationResult.ShellOutput>(operation, exactSession = session).first
-
-    public suspend fun closeShellSession(
-        operation: EnvironmentOperation.CloseShellSession,
-    ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> = dispatchTyped(operation)
-
-    internal suspend fun closeShellSessionOnSession(
-        session: LiveAgentSession,
-        operation: EnvironmentOperation.CloseShellSession,
-    ): RemoteExecutionResult<EnvironmentOperationResult.ShellOutput> =
-        dispatchTypedWithSession<EnvironmentOperationResult.ShellOutput>(operation, exactSession = session).first
+    public suspend fun runOneShotCommand(
+        operation: EnvironmentOperation.RunOneShotCommand,
+    ): RemoteExecutionResult<EnvironmentOperationResult.OneShotCommandOutput> = dispatchTyped(operation)
 
     public suspend fun applyPatch(
         operation: EnvironmentOperation.ApplyPatch,
@@ -351,6 +322,18 @@ public class RemoteEnvironmentExecutionGateway(
     public suspend fun listDirectories(
         operation: EnvironmentOperation.ListDirectories,
     ): RemoteExecutionResult<EnvironmentOperationResult.DirectoryListing> = dispatchTyped(operation)
+
+    internal suspend fun listWorkspaceEntries(
+        operation: EnvironmentOperation.ListWorkspaceEntries,
+    ): RemoteExecutionResult<EnvironmentOperationResult.WorkspaceDirectoryListing> = dispatchTyped(operation)
+
+    internal suspend fun readWorkspaceFile(
+        operation: EnvironmentOperation.ReadWorkspaceFile,
+    ): RemoteExecutionResult<EnvironmentOperationResult.WorkspaceFileContent> = dispatchTyped(operation)
+
+    internal suspend fun openWorkspaceFileLocally(
+        operation: EnvironmentOperation.OpenWorkspaceFileLocally,
+    ): RemoteExecutionResult<EnvironmentOperationResult.LocalFileOpened> = dispatchTyped(operation)
 
     public suspend fun scanEnvironmentContext(
         operation: EnvironmentOperation.ScanEnvironmentContext,

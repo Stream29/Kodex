@@ -16,6 +16,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuati
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -27,7 +29,9 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
@@ -63,6 +67,54 @@ class AcpLlmProviderCompactionContinuationTest {
     }
 
     @Test
+    fun sameTurnCompactionFrontierConflictIsRecordedAndPropagated() = runTest {
+        val host = seededHost("ext-existing")
+        val wire = ProviderWire(advertiseCompact = true)
+        withProvider(host, { wire }) { provider ->
+            val running = async { assertFailsWith<MainTrackFrontierMismatchException> { compact(provider, host) } }
+            val prompt = wire.prompts.receive()
+            val expected = host.currentFrontier()
+            val renamed = host.storage.commit(listOf(host.settings().copy(name = "Renamed")))
+            wire.complete(prompt, "end_turn")
+
+            val failure = running.await()
+            assertEquals(expected.turnClock, failure.actual.turnClock)
+            assertEquals(renamed, failure.actual.mainTrackIndex)
+            assertEquals("Renamed", host.settings().name)
+            assertTrue(host.history().none { it is StableSummaryCompaction || it is StableError })
+        }
+    }
+
+    @Test
+    fun abandonedCompactionOmitsStableErrorForTurnAndRevertClockChanges() = runTest {
+        for (revert in listOf(false, true)) {
+            val host = seededHost("ext-existing")
+            val wire = ProviderWire(advertiseCompact = true)
+            withProvider(host, { wire }) { provider ->
+                val running = async { assertFailsWith<IllegalStateException> { compact(provider, host) } }
+                val prompt = wire.prompts.receive()
+                val frontier = host.currentFrontier()
+                if (revert) {
+                    host.storage.revertTo(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex)
+                } else {
+                    host.storage.beginTurn()
+                }
+                val head = host.storage.currentHead()
+                wire.complete(prompt, "end_turn")
+
+                val failure = running.await()
+                if (revert) {
+                    assertIs<RevertClockMismatchException>(failure)
+                } else {
+                    assertEquals(frontier.turnClock, assertIs<MainTrackFrontierMismatchException>(failure).expectedTurnClock)
+                }
+                assertEquals(head, host.storage.currentHead())
+                assertTrue(host.history().none { it is StableSummaryCompaction || it is StableError })
+            }
+        }
+    }
+
+    @Test
     fun noCompactCapabilityCommitsLocalCheckpointAndRebuildsOnNextTurn() = runTest {
         val host = TestHost(acpSettings())
         host.accept(user("Keep prior task history"))
@@ -90,6 +142,7 @@ class AcpLlmProviderCompactionContinuationTest {
             val next = newWire.prompts.receive()
             assertEquals("ext-next", next.sid)
             assertEquals(renderAcpHistoryReadInstruction(AgentId(1)), next.texts.first())
+            assertContains(next.texts.first(), "Continue from the recorded state in the conversation's language")
             assertFalse(next.texts.first().contains("Previous work"))
             assertFalse(next.texts.first().contains("Keep prior task history"))
             assertEquals("Next input", next.texts.last())
@@ -293,7 +346,10 @@ class AcpLlmProviderCompactionContinuationTest {
         val wire = ProviderWire(onPrompt = { answer(it, "Done") })
         withProvider(host, { wire }) { provider ->
             request(provider, host, host.accept().copy(resumeReason = ResumeReason.UserRequested))
-            assertEquals(listOf("Please continue where you left off and review the latest session state."), wire.prompts.receive().texts)
+            assertEquals(
+                listOf("Continue where you left off in the conversation's language and review the latest session state."),
+                wire.prompts.receive().texts,
+            )
             assertEquals(AcpRecoveryContinuationPrompt, AcpLlmProvider.continuationPrompt())
             request(provider, host, host.accept(user("New task")).copy(resumeReason = ResumeReason.UserRequested))
             assertEquals(listOf("New task"), wire.prompts.receive().texts)

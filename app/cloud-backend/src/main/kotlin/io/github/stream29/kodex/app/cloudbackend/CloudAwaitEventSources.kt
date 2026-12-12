@@ -93,7 +93,7 @@ internal class CloudAwaitEventSources(
 private fun AgentState.awaitPhase(): AwaitAgentPhase = when (this) {
     AgentState.Empty -> AwaitAgentPhase.Empty
     AgentState.UserMessage -> AwaitAgentPhase.UserMessage
-    AgentState.AssistantCommentary, AgentState.AssistantFinal, AgentState.Compacted -> AwaitAgentPhase.AssistantMessage
+    AgentState.AssistantCommentary, AgentState.AssistantFinal, AgentState.Compacted, AgentState.Error -> AwaitAgentPhase.AssistantMessage
     is AgentState.ToolPending, is AgentState.AwaitPending -> AwaitAgentPhase.ToolPending
     AgentState.ToolCompleted -> AwaitAgentPhase.ToolCompleted
 }

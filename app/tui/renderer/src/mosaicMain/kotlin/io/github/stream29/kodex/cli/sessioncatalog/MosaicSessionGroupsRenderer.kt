@@ -30,6 +30,7 @@ import com.jakewharton.mosaic.ui.TextStyle
 import com.jakewharton.mosaic.ui.unit.IntSize
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
+import io.github.stream29.kodex.app.sessioncatalog.contract.canStartSessionIn
 import io.github.stream29.kodex.cli.app.SessionSidebarSide
 import io.github.stream29.kodex.cli.app.SessionSidebarSplitterColumns
 import io.github.stream29.kodex.cli.app.SidebarHoverPopupPositionProvider
@@ -137,9 +138,14 @@ private class MosaicSessionGroupsRendererImpl(
             LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f), state = listState) {
                 items(rows, key = SessionGroupRow::mosaicKey, contentType = SessionGroupRow::mosaicType) { row ->
                     when (row) {
-                        SessionGroupRow.Loading -> SessionCatalogLoadingIndicator()
-                        SessionGroupRow.Empty -> EllipsizedText("No persisted sessions", color = TuiTheme.colorScheme.onSurface)
-                        is SessionGroupRow.TaskHeader -> EllipsizedText(row.title, textStyle = TuiTheme.typography.headline)
+                        SessionGroupRow.Loading -> SessionCatalogLoadingIndicator(if (title == "Tasks") "Loading tasks…" else "Loading sessions…")
+                        SessionGroupRow.Empty -> EllipsizedText(
+                            if (title == "Tasks") "No tasks" else "No persisted sessions",
+                            color = TuiTheme.colorScheme.onSurface,
+                        )
+                        is SessionGroupRow.TaskHeader -> EllipsizedText(
+                            "${row.title} (${row.count})", textStyle = TuiTheme.typography.headline,
+                        )
                         is SessionGroupRow.EnvironmentHeader -> EnvironmentHeader(
                             row, width, runningFrame, onToggleEnvironment, onNewInEnvironment,
                         )
@@ -204,7 +210,6 @@ private class MosaicSessionGroupsRendererImpl(
     ) {
         val colors = TuiTheme.colorScheme
         val isWarning = row.status == EnvironmentStatus.Offline || row.status == EnvironmentStatus.Revoked
-        val dot = if (row.status == null) "○ " else "● "
         val statusSuffix = when (row.status) {
             EnvironmentStatus.Offline -> " (offline)"
             EnvironmentStatus.Revoked -> " (revoked)"
@@ -219,23 +224,23 @@ private class MosaicSessionGroupsRendererImpl(
                 onClick = { onToggleEnvironment(row.environmentId) },
             ) { _, hovered, pressed ->
                 val showSpinner = !row.expanded && row.hasRunning
-                val label = (if (row.expanded) "▾ " else "▸ ") + dot + runningIndicatorLabel(
-                    name = row.title.visiblePathText() + statusSuffix,
+                val countSuffix = if (row.expanded) "" else " (${row.directoryCount})"
+                val label = (if (row.expanded) "▾ " else "▸ ") + runningIndicatorLabel(
+                    name = row.title.visiblePathText() + statusSuffix + countSuffix,
                     running = showSpinner,
                     frame = if (showSpinner) runningFrame.value else "",
                 )
                 EllipsizedText(
                     value = label,
-                    color = when {
-                        isWarning -> colors.error
-                        row.status == EnvironmentStatus.Online -> colors.primary
-                        else -> colors.onSurfaceVariant
-                    },
+                    color = if (isWarning) colors.error else colors.onSurfaceVariant,
                     textStyle = tuiInteractionTextStyle(hovered = hovered, pressed = pressed),
                 )
             }
             if (newFits) {
-                TuiButton(label = "+", color = colors.onSurface, onClick = { onNewInEnvironment(row.environmentId) })
+                TuiButton(
+                    label = "+", color = colors.onSurface, enabled = canStartSessionIn(row.environmentId, row.status),
+                    onClick = { onNewInEnvironment(row.environmentId) },
+                )
             }
         }
     }
@@ -250,13 +255,12 @@ private class MosaicSessionGroupsRendererImpl(
         val colors = TuiTheme.colorScheme
         val isWarning = row.environmentStatus == EnvironmentStatus.Offline ||
             row.environmentStatus == EnvironmentStatus.Revoked
-        val dot = if (row.environmentStatus == null) "○ " else "● "
         val statusSuffix = when (row.environmentStatus) {
             EnvironmentStatus.Offline -> " (offline)"
             EnvironmentStatus.Revoked -> " (revoked)"
             EnvironmentStatus.Online, null -> ""
         }
-        val countSuffix = if (!row.expanded) " (${row.taskCount})" else ""
+        val countSuffix = " (${row.taskCount})"
         Row(Modifier.fillMaxWidth().height(1).background(colors.surfaceContainerHigh)) {
             TuiPressable(
                 modifier = Modifier.weight(1f),
@@ -264,18 +268,14 @@ private class MosaicSessionGroupsRendererImpl(
                 onClick = { onToggleTaskEnvironment(row.key) },
             ) { _, hovered, pressed ->
                 val showSpinner = !row.expanded && row.hasRunning
-                val label = (if (row.expanded) "▾ " else "▸ ") + dot + runningIndicatorLabel(
+                val label = (if (row.expanded) "▾ " else "▸ ") + runningIndicatorLabel(
                     name = row.title.visiblePathText() + statusSuffix + countSuffix,
                     running = showSpinner,
                     frame = if (showSpinner) runningFrame.value else "",
                 )
                 EllipsizedText(
                     value = label,
-                    color = when {
-                        isWarning -> colors.error
-                        row.environmentStatus == EnvironmentStatus.Online -> colors.primary
-                        else -> colors.onSurfaceVariant
-                    },
+                    color = if (isWarning) colors.error else colors.onSurfaceVariant,
                     textStyle = tuiInteractionTextStyle(hovered = hovered, pressed = pressed),
                 )
             }
@@ -379,7 +379,11 @@ private class MosaicSessionGroupsRendererImpl(
                 }
             }
             if (newFits) {
-                TuiButton(label = "+", color = colors.onSurface, onClick = { onNewInGroup(row.key) })
+                TuiButton(
+                    label = "+", color = colors.onSurface,
+                    enabled = canStartSessionIn(row.environmentId, row.environmentStatus),
+                    onClick = { onNewInGroup(row.key) },
+                )
             }
         }
     }
@@ -391,6 +395,7 @@ private class MosaicSessionGroupsRendererImpl(
         onDismiss: () -> Unit,
         onRename: () -> Unit,
         onToggleArchived: () -> Unit,
+        onCompleteFailed: () -> Unit,
         onDelete: (() -> Unit)?,
     ) {
         val native = origin as MosaicCatalogOrigin
@@ -408,6 +413,7 @@ private class MosaicSessionGroupsRendererImpl(
                         onRename = onRename,
                         onArchive = onToggleArchived,
                         onUnarchive = onToggleArchived,
+                        onCompleteFailed = onCompleteFailed,
                         onDelete = onDelete,
                     )
                 }

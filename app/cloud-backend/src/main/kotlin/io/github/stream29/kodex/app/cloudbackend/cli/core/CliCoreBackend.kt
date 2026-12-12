@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
+
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
@@ -40,8 +43,10 @@ import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
+import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
+import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
@@ -50,9 +55,11 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
+import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
@@ -72,6 +79,7 @@ internal data class CliAgentSnapshot(
     val settings: KodexAgentSettings,
     val running: Boolean,
     val tokenMeta: LlmRequestMeta? = null,
+    val completionStatus: AgentCompletionOutcome? = null,
 )
 
 /**
@@ -92,6 +100,13 @@ internal interface CliCoreBackend {
     suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand
     suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor
     suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean
+
+    // --- Environment Shells ---
+    suspend fun listEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog
+    suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog
+    suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog
+    suspend fun setEnvironmentDefaultShell(request: SetEnvironmentDefaultShellRequest): EnvironmentShellCatalog
+    suspend fun refreshEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog
 
     // --- Terminals (non-follow) ---
     suspend fun spawnEnvironmentTerminal(
@@ -134,8 +149,6 @@ internal interface CliCoreBackend {
     suspend fun isRootAgent(agentId: AgentId): Boolean
     suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
     suspend fun renameSession(rootAgentId: AgentId, name: String)
-    suspend fun archiveSession(rootAgentId: AgentId)
-    suspend fun unarchiveSession(rootAgentId: AgentId)
     suspend fun deleteSession(rootAgentId: AgentId): Boolean
 
     // --- Agents (entity receipts + async 202 controls; no `agent revert`) ---
@@ -154,12 +167,17 @@ internal interface CliCoreBackend {
     suspend fun clearPendingTools(agentId: AgentId, commandId: String): TurnControlAccepted
     suspend fun getActiveTurnLeaseId(agentId: AgentId): TurnLeaseId?
     suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult
-    suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String? = null): AgentCompletionReceipt
+    suspend fun completeAgent(
+        agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?, expectedInvocationId: String?,
+    ): AgentCompletionReceipt
+    suspend fun reopenAgent(agentId: AgentId): AgentReopenReceipt
     suspend fun forkAgent(agentId: AgentId): AgentId
 
     // --- ACP ---
     suspend fun listAcpEnvironments(): List<AcpEnvironmentSummary>
     suspend fun listAcpClientConfigs(): List<AcpClientConfig>
+    suspend fun getAcpClientAccountUsage(id: String): io.github.stream29.kodex.acp.contract.AcpAccountUsageState
+    suspend fun refreshAcpClientAccountUsage(id: String, maxAgeSeconds: Long?)
     suspend fun upsertAcpClientConfig(
         id: String?,
         name: String,
@@ -296,7 +314,7 @@ internal data class CliSessionCatalogOutput(val sessions: List<CliSessionCatalog
 internal data class CliSessionCatalogRow(
     @SerialName("root_agent_id") val rootAgentId: AgentId,
     val name: String?,
-    val archived: Boolean,
+    @SerialName("completion_status") val completionStatus: AgentCompletionOutcome?,
     val running: Boolean,
     @SerialName("is_active") val isActive: Boolean,
     @SerialName("created_at") val createdAt: String?,
@@ -317,6 +335,7 @@ internal data class CliAgentStatusOutput(
     @SerialName("request_user_input_mode") val requestUserInputMode: RequestUserInputMode,
     val running: Boolean,
     @SerialName("latest_index") val latestIndex: Int,
+    @SerialName("completion_status") val completionStatus: AgentCompletionOutcome?,
     val now: String,
     @SerialName("context_window") val contextWindow: CliContextWindowSummary? = null,
 )

@@ -76,7 +76,10 @@ val sessionGroupRowsTest by testSuite {
     test("a group with archived scheduled rows requires both switches") {
         assertEquals(listOf(SessionGroupRow.Loading), SessionGroupsState().rows(null))
         assertEquals(listOf(SessionGroupRow.Empty), SessionGroupsState(groups = emptyList()).rows(null))
-        val archived = row(7).copy(archived = true, hasSchedule = true)
+        val archived = row(7).copy(
+            completionStatus = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Success,
+            hasSchedule = true,
+        )
         val unsetKey = SessionGroupKey("", null)
         val state = SessionGroupsState(
             groups = listOf(group(null).copy(hasDefaultVisible = false, hasArchivedAndScheduled = true)),
@@ -185,11 +188,7 @@ val sessionGroupRowsTest by testSuite {
             groups = TaskSessionStatus.entries.map { TaskSessionGroup(it, emptyList()) },
         )
         val rows = tasksCatalogRows(emptyState, selected = null)
-        assertEquals(SessionGroupRow.Empty, rows.first())
-        val headers = rows.filterIsInstance<SessionGroupRow.TaskHeader>()
-        assertEquals(listOf("Awaiting reply", "Running", "Awaiting event", "Idle"), headers.map { it.title })
-        assertTrue(headers.all { it.count == 0 })
-        assertTrue(rows.filterIsInstance<SessionGroupRow.TaskEnvironmentHeader>().isEmpty())
+        assertEquals(listOf(SessionGroupRow.Empty), rows)
     }
 
     test("tasksCatalogRows groups by status then environment, isolates collapse keys, and keeps duplicate folders distinct") {
@@ -237,7 +236,7 @@ val sessionGroupRowsTest by testSuite {
         val rows = tasksCatalogRows(state, selected = linuxRunning.rootAgentId, environments = environments)
         assertTrue(rows.filterIsInstance<SessionGroupRow.Header>().isEmpty(), "Tasks must not add cwd sub-group headers")
         val taskHeaders = rows.filterIsInstance<SessionGroupRow.TaskHeader>()
-        assertEquals(listOf(0, 3, 0, 3), taskHeaders.map { it.count })
+        assertEquals(listOf(3, 3), taskHeaders.map { it.count })
 
         val envHeaders = rows.filterIsInstance<SessionGroupRow.TaskEnvironmentHeader>()
         assertEquals(

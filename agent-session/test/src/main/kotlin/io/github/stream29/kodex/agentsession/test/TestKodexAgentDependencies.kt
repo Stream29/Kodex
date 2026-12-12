@@ -13,11 +13,11 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalProcessSession
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalStart
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Clock
@@ -27,7 +27,7 @@ public fun testKodexAgentDependencies(
     client: OpenAiClient = mockOpenAiClient(),
     clock: Clock = Clock.System,
     turnStore: TurnStore? = null,
-    execClient: UnifiedExecClient? = null,
+    execClient: SpawnTerminalClient? = null,
     acpProviderFactory: AcpProviderFactory? = null,
 ): KodexAgentDependencies {
     val model = ModelInfo(
@@ -40,7 +40,6 @@ public fun testKodexAgentDependencies(
         client = client,
         modelCatalog = TestModelCatalogStore(model),
         contextSettings = TestAgentContextSettings,
-        shellSettings = TestAgentContextSettings,
         clock = clock,
         turnStore = turnStore,
         acpProviderFactory = acpProviderFactory,
@@ -57,7 +56,6 @@ public fun KodexAgentDependencies.withTestToolSet(): KodexAgentDependencies {
         client = client,
         modelCatalog = modelCatalog,
         contextSettings = contextSettings,
-        shellSettings = shellSettings,
         clock = clock,
         turnStore = turnStore,
         remoteContextProvider = remoteContextProvider,
@@ -66,14 +64,15 @@ public fun KodexAgentDependencies.withTestToolSet(): KodexAgentDependencies {
         providerResolver = providerResolver,
         modelResolver = modelResolver,
         acpProviderFactory = acpProviderFactory,
+        loadAgentPath = loadAgentPath,
         toolSetFactory = { _, _, _ -> emptyList<io.github.stream29.kodex.tool.contract.Tool>() to TestExecClient },
     )
 }
 
-private object TestExecClient : UnifiedExecClient {
-    override val activeSessions: StateFlow<Map<EnvironmentTerminalRef, UnifiedExecProcessSession>> = MutableStateFlow(emptyMap())
+private object TestExecClient : SpawnTerminalClient {
+    override val activeSessions: StateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>> = MutableStateFlow(emptyMap())
 
-    override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput =
+    override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart =
         error("This test did not configure daemon command execution.")
 
     override fun close(): Unit = Unit

@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -28,6 +29,7 @@ import io.github.stream29.kodex.rpc.client.http.httpCachedAgentStorage
 import io.github.stream29.kodex.rpc.client.http.httpStatelessAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
@@ -48,6 +50,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -86,6 +89,9 @@ internal class BuiltInSessionCore(
 
     private val head = MutableStateFlow<TimelineHead?>(null)
     private val turn = MutableStateFlow<TurnState?>(null)
+    private val activeTurnClock = MutableStateFlow<TurnClock?>(null)
+    /** Keep the last start even if the turn stops before admission returns or before a commit. */
+    val lastActiveTurnClock = activeTurnClock.asStateFlow()
     private val queue = MutableStateFlow<ControlsSnapshot?>(null)
     private val errors = MutableSharedFlow<TurnError>()
     private val derived = MutableStateFlow<Derived?>(null)
@@ -93,6 +99,8 @@ internal class BuiltInSessionCore(
     private val initialized = CompletableDeferred<Unit>()
     private val mutableSync = MutableStateFlow(AgentCoreSyncState.Reconnecting)
     val sync = mutableSync.asStateFlow()
+    private val mutableRecoveryEpoch = MutableStateFlow(0L)
+    val recoveryEpoch: StateFlow<Long> = mutableRecoveryEpoch.asStateFlow()
 
     val subscriptions: AgentSessionSubscriptions = object : AgentSessionSubscriptions {
         override val head = this@BuiltInSessionCore.head.projectState { checkNotNull(it) }
@@ -202,59 +210,88 @@ internal class BuiltInSessionCore(
         }
     }
 
-    private suspend fun coordinate() {
-        val backoff = SessionRecoveryBackoff(jitter)
-        var recovered = false
-        while (true) {
-            val (failure, healthy) = runRound(recovered)
-            if (healthy) backoff.reset()
-            if (!initialized.isCompleted || failure.recoveryState() == null) {
-                if (failure.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) notifications.onAuthExpired(failure)
-                coreSyncLogger.warn(failure) { "Agent #${agentId.value} observations stopped." }
-                val reason = when (failure.businessErrorCode) {
-                    BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound().also { it.addSuppressed(failure) }
-                    BusinessErrorCode.SESSION_NOT_FOUND -> SessionNotFound().also { it.addSuppressed(failure) }
-                    else -> failure
+    private suspend fun coordinate() = coroutineScope {
+        val outage = RpcOutage(this, notifications)
+        try {
+            val backoff = SessionRecoveryBackoff(jitter = jitter)
+            val expired = async { notifications.authenticationExpired.filterNotNull().first() }
+            var interrupted = false
+            while (notifications.authenticationExpired.value == null) {
+                val recovering = interrupted
+                val attempt = async { runRound(outage, recovering) }
+                val result = select<Pair<RoundFailure, Boolean>?> {
+                    expired.onAwait { null }
+                    attempt.onAwait { it }
                 }
-                initialized.completeExceptionally(reason)
-                invalidate(reason)
-                return
+                if (result == null) {
+                    attempt.cancel()
+                    break
+                }
+                val (ended, healthy) = result
+                val (stream, failure) = ended
+                if (healthy) backoff.reset()
+                if (failure.recoveryState() == null) {
+                    if (failure.businessErrorCode == BusinessErrorCode.UNAUTHENTICATED) notifications.onAuthExpired(failure)
+                    coreSyncLogger.warn(failure) { "Agent #${agentId.value} $stream observations stopped." }
+                    val reason = when (failure.businessErrorCode) {
+                        BusinessErrorCode.AGENT_NOT_FOUND -> AgentNotFound().also { it.addSuppressed(failure) }
+                        BusinessErrorCode.SESSION_NOT_FOUND -> SessionNotFound().also { it.addSuppressed(failure) }
+                        else -> failure
+                    }
+                    initialized.completeExceptionally(reason)
+                    invalidate(reason)
+                    expired.cancel()
+                    return@coroutineScope
+                }
+                interrupted = true
+                outage.interrupted("Agent #${agentId.value} $stream", failure)
+                notifications.waitForRetry(backoff.next())
             }
-            recovered = true
-            notifications.onFailure("Agent #${agentId.value}", failure)
-            delay(backoff.next())
+            expired.cancel()
+            available.value = null
+            mutableSync.value = AgentCoreSyncState.Reconnecting
+            val expiredFailure = IllegalStateException(checkNotNull(notifications.authenticationExpired.value))
+            initialized.completeExceptionally(expiredFailure)
+            invalidate(expiredFailure)
+        } finally {
+            outage.close()
         }
     }
 
-    private suspend fun runRound(recovering: Boolean): Pair<Throwable, Boolean> = coroutineScope {
+    private suspend fun runRound(outage: RpcOutage, recovering: Boolean): Pair<RoundFailure, Boolean> = coroutineScope {
         val round = Round()
         val localHead = MutableStateFlow<TimelineHead?>(null)
         val haveTurn = CompletableDeferred<Unit>()
         val haveQueue = CompletableDeferred<Unit>()
         val haveErrors = CompletableDeferred<Unit>()
-        fun <T> observe(name: String, stream: () -> Flow<T>, receive: suspend (T) -> Unit) = launch {
+        fun <T> observe(
+            route: io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute<*, *, *>,
+            stream: () -> Flow<T>, receive: suspend (T) -> Unit,
+        ) = launch {
+            val name = "${route.businessMethod} (${route.id} ${route.pathTemplate})"
             try {
                 stream().collect(receive)
-                round.failure.complete(BusinessCallException(BusinessCallFailure.Transient, detail = "$name ended (EOF)"))
+                round.failure.complete(RoundFailure(name, BusinessCallException(BusinessCallFailure.Transient, route.id, "$name ended (EOF)")))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                round.failure.complete(failure)
+                round.failure.complete(RoundFailure(name, failure))
             }
         }
-        observe("TurnErrors", { errorSubscription.observe(agentId) { haveErrors.complete(Unit) } }) {
+        observe(StatelessAgentRoutes.turnErrors, { errorSubscription.observe(agentId) { haveErrors.complete(Unit) } }) {
             check(haveErrors.isCompleted) { "TurnErrors was delivered before subscription registration." }
             errors.emit(it)
         }
-        observe("ControlsSnapshot", { runtime.observeControlsSnapshot(agentId) }) {
+        observe(StatelessAgentRoutes.controlsSnapshot, { runtime.observeControlsSnapshot(agentId) }) {
             queue.value = it
             haveQueue.complete(Unit)
         }
-        observe("TurnState", { runtime.observeTurnState(agentId) }) {
+        observe(StatelessAgentRoutes.turnState, { runtime.observeTurnState(agentId) }) {
+            if (it is TurnState.Active && it.turnClock != null) activeTurnClock.value = it.turnClock
             turn.value = it
             haveTurn.complete(Unit)
         }
-        observe("Head", { runtime.observeHead(agentId) }) {
+        observe(StatelessAgentRoutes.headChanges, { runtime.observeHead(agentId) }) {
             head.value = it
             localHead.value = it
         }
@@ -279,8 +316,9 @@ internal class BuiltInSessionCore(
                     if (available.value == null) {
                         available.value = round
                         mutableSync.value = AgentCoreSyncState.Ready
+                        if (recovering) mutableRecoveryEpoch.value++
                         initialized.complete(Unit)
-                        if (recovering) notifications.onRecovered()
+                        outage.recovered()
                         launch {
                             delay(BusinessSseKeepaliveInterval)
                             round.healthy = true
@@ -290,12 +328,12 @@ internal class BuiltInSessionCore(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                round.failure.complete(failure)
+                round.failure.complete(RoundFailure("state snapshot", failure))
             }
         }
         val failure = round.failure.await()
         available.value = null
-        mutableSync.value = failure.recoveryState() ?: AgentCoreSyncState.Reconnecting
+        mutableSync.value = failure.cause.recoveryState() ?: AgentCoreSyncState.Reconnecting
         coroutineContext.cancelChildren()
         failure to round.healthy
     }
@@ -313,28 +351,32 @@ internal class BuiltInSessionCore(
         Derived(state.await(), checkNotNull(settings.await()) { "Agent timeline is missing settings." }, ask.await())
     }
 
+    private data class RoundFailure(val stream: String, val cause: Throwable)
+
     private class Round {
-        val failure = CompletableDeferred<Throwable>()
+        val failure = CompletableDeferred<RoundFailure>()
         var healthy = false
     }
 }
 
-internal class SessionRecoveryBackoff(private val jitter: () -> Double) {
-    private var base = BusinessSseInitialBackoff
+internal class SessionRecoveryBackoff(
+    private val initial: Duration = BusinessSseInitialBackoff,
+    private val jitter: () -> Double,
+) {
+    private var base = initial
 
     fun next(): Duration =
         (base.coerceAtMost(BusinessSseMaxBackoff / 1.2) * jitter()).also {
             base = (base * 2).coerceAtMost(BusinessSseMaxBackoff)
         }
 
-    fun reset() { base = BusinessSseInitialBackoff }
+    fun reset() { base = initial }
 }
 
 private val coreSyncLogger = KotlinLogging.logger {}
 
 private fun Throwable.recoveryState(): AgentCoreSyncState? = when {
     businessErrorCode == BusinessErrorCode.BUSY -> AgentCoreSyncState.Busy
-    businessErrorCode in setOf(BusinessErrorCode.UNAVAILABLE, BusinessErrorCode.DEADLINE_EXCEEDED) ||
-        (this is BusinessCallException && failure == BusinessCallFailure.Transient) -> AgentCoreSyncState.Reconnecting
+    isRetryableRpcRead() -> AgentCoreSyncState.Reconnecting
     else -> null
 }

@@ -18,6 +18,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -35,7 +36,8 @@ import io.github.stream29.kodex.cli.historyindex.HistoryIndexNavigation
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexTarget
 import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.applypatch.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -84,7 +86,7 @@ val offscreenHistoryItemsTest by testSuite {
         test("parent History keeps one subagent title and independent actions dark=$dark width=$width") { offscreenTest {
             val child = AgentId(37)
             val legacyChild = AgentId(38)
-            val spawn = StableSubagentCreatedEvent(child, "Reviewer", "**Read the report**")
+            val spawn = StableSubagentCreatedEvent(child, "Workspace Integration Reviewer", "**Read the report**")
             val completion = StableSubagentCompletedEvent(child)
             val legacy = StableSubagentCreatedEvent(legacyChild)
             val owner = IndexRenderFixture(listOf(4, 6))
@@ -121,8 +123,8 @@ val offscreenHistoryItemsTest by testSuite {
                 }
             }
             try {
-                val title = "Subagent Reviewer (#37) created"
-                val completed = "Subagent Reviewer (#37) completed"
+                val title = "Subagent Workspace Integration Reviewer (#37) created"
+                val completed = "Subagent Workspace Integration Reviewer (#37) completed"
                 val unnamed = "Subagent #38 created"
                 val disclosure = "Show prompt for $title"
                 scene.settle { scene.hasDescription(disclosure) && scene.hasText(completed) && scene.hasText(unnamed) }
@@ -134,7 +136,10 @@ val offscreenHistoryItemsTest by testSuite {
                 }
                 val collapsed = layout(title)
                 assertEquals(1, collapsed.lineCount)
-                assertEquals(withNavigation, collapsed.isLineEllipsized(0))
+                assertEquals(androidx.compose.ui.text.style.TextOverflow.Ellipsis, collapsed.layoutInput.overflow)
+                val clipped = collapsed.isLineEllipsized(0) || collapsed.hasVisualOverflow ||
+                    collapsed.getLineEnd(0, visibleEnd = true) < title.length
+                assertEquals(withNavigation, clipped, "Collapsed title fits only without the narrow navigation controls")
                 assertEquals(14.sp, collapsed.layoutInput.style.fontSize)
                 assertEquals(21.sp, collapsed.layoutInput.style.lineHeight)
                 assertEquals(FontWeight.SemiBold, collapsed.layoutInput.style.fontWeight)
@@ -286,8 +291,9 @@ val offscreenHistoryItemsTest by testSuite {
         }
         val leaf = object : MessageCommitHistoryItemViewModel by item {
             override val commitIndex = 5
-            override val message = "No actions were recorded"
+            override val message = "No actions were recorded\nFull leaf note"
             override val workItemCount = 0
+            override val elapsed = Duration.ZERO
             override val state = MutableStateFlow<MessageCommitHistoryItemState>(MessageCommitHistoryItemState.Leaf)
             override fun toggle() = error("A leaf has no toggle")
         }
@@ -297,22 +303,253 @@ val offscreenHistoryItemsTest by testSuite {
             HistoryItemContent(leaf, renderer)
         }
         try {
-            scene.settle { scene.hasText("Could not load commit actions: fixture failure") }
-            assertTrue(scene.hasText(item.message))
+            val description = "History commit: ${item.message}"
+            val error = "Could not load commit actions: fixture failure"
+            scene.settle { scene.hasText(error) }
+            val failedHeading = scene.nodes().single {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(description) == true
+            }
+            val collapsedMessage = "Progress note Second line"
+            assertTrue(failedHeading.boundsInRoot.bottom <= scene.text(error).boundsInRoot.top)
+            assertTrue(scene.hasText(collapsedMessage))
             assertTrue(scene.hasText(leaf.message))
-            assertTrue(scene.hasText("(1 action) +2s"))
-            assertFalse(scene.hasText("(0 actions) +2s"))
-            assertEquals(1, scene.nodes().count { it.config.getOrNull(SemanticsActions.OnClick) != null })
-            scene.clickDescription("Commit actions")
-            scene.awaitAnimatedState("Commit actions", "Loading")
-            assertTrue(scene.hasText("(1 action) +2s Loading…"))
-            assertTrue(scene.hasText(item.message))
-            scene.clickDescription("Commit actions")
-            scene.settle { loading.isCancelled && scene.hasText("(1 action) +2s") }
+            assertTrue(scene.hasText("1 action +2s"))
+            assertFalse(scene.hasDescription("History commit: ${leaf.message}"))
+            assertFalse(scene.hasText("(0 actions)"))
+            assertFalse(scene.hasText("+0s"))
+            assertTrue(scene.hasText("Retry"))
+            assertEquals(2, scene.nodes().count { it.config.getOrNull(SemanticsActions.OnClick) != null })
+            scene.clickDescription(description)
+            scene.awaitAnimatedState(description, "Loading")
+            val loadingFrame = scene.frame()
+            repeat(10) { scene.advance() }
+            assertFalse(loadingFrame.contentEquals(scene.frame()), "The loading disclosure must animate.")
+            assertTrue(scene.nodes().none { node ->
+                node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { "Loading…" in it.text }
+            })
+            assertTrue(scene.hasText("1 action +2s"))
+            assertTrue(scene.hasText(collapsedMessage))
+            scene.assertNoHistoryMiddleDot()
+            scene.clickDescription(description)
+            scene.settle { loading.isCancelled && scene.hasText("1 action +2s") }
             assertIs<MessageCommitHistoryItemState.Collapsed>(item.state.value)
         } finally {
             scene.close()
             loading.cancel()
+        }
+    } }
+
+    for (dark in listOf(false, true)) for (fontScale in listOf(1f, 1.5f)) {
+        test("commit title keeps bold body typography and keyboard focus at 560dp dark=$dark font=$fontScale") { offscreenTest {
+            val message = "Short\nSecond line"
+            val foldedMessage = "Short Second line"
+            val description = "History commit: $message"
+            val item = object : MessageCommitHistoryItemViewModel {
+                override val commitIndex = 1
+                override val message = message
+                override val workItemCount = 1
+                override val elapsed = 2.seconds
+                override val state = MutableStateFlow<MessageCommitHistoryItemState>(MessageCommitHistoryItemState.Collapsed)
+                override fun toggle() = error("The heading receives its own toggle callback")
+            }
+            var disclosure by mutableStateOf<HistoryDisclosureState?>(null)
+            val scheme = if (dark) darkColorScheme() else lightColorScheme()
+            var bodySize = 0.sp
+            var metadataSize = 0.sp
+            val scene = OffscreenScene.create(width = 560) {
+                UiTheme {
+                    MaterialTheme(colorScheme = scheme) {
+                        CompositionLocalProvider(LocalDensity provides Density(1f, fontScale)) {
+                            bodySize = MaterialTheme.typography.bodyLarge.fontSize
+                            metadataSize = MaterialTheme.typography.bodySmall.fontSize
+                            rememberComposeHistoryItemRenderer().MessageCommitHeading(item, disclosure) {
+                                disclosure = if (disclosure == HistoryDisclosureState.Expanded) {
+                                    HistoryDisclosureState.Collapsed
+                                } else {
+                                    HistoryDisclosureState.Expanded
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            try {
+                fun heading() = scene.nodes().single {
+                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(description) == true
+                }
+                fun layout(value: String): TextLayoutResult = mutableListOf<TextLayoutResult>().also { result ->
+                    assertTrue(assertNotNull(scene.text(value).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(result))
+                }.single()
+                fun checkTitle(expectedText: String): TextLayoutResult = layout(expectedText).also {
+                    assertEquals(bodySize, it.layoutInput.style.fontSize)
+                    assertEquals(FontWeight.Bold, it.layoutInput.style.fontWeight)
+                    assertEquals(scheme.onSurface, it.layoutInput.style.color)
+                    assertEquals(fontScale, it.layoutInput.density.fontScale)
+                }
+                scene.settle { scene.hasText(message) }
+                assertEquals(2, checkTitle(message).lineCount)
+                assertFalse(scene.hasDescription(description))
+                assertFalse(scene.hasText("1 action +2s"))
+
+                disclosure = HistoryDisclosureState.Collapsed
+                scene.settle { scene.hasDescription(description) && scene.hasText(foldedMessage) }
+                val collapsed = checkTitle(foldedMessage)
+                assertEquals(1, collapsed.lineCount)
+                assertEquals(1, collapsed.layoutInput.maxLines)
+                assertEquals(TextOverflow.Ellipsis, collapsed.layoutInput.overflow)
+                assertFalse(collapsed.hasVisualOverflow)
+                assertFalse(collapsed.isLineEllipsized(0))
+                val metadata = layout("1 action +2s")
+                assertEquals(metadataSize, metadata.layoutInput.style.fontSize)
+                assertEquals("tnum", metadata.layoutInput.style.fontFeatureSettings)
+                assertEquals(scheme.onSurfaceVariant, metadata.layoutInput.style.color)
+
+                scene.key(Key.Tab)
+                scene.settle { heading().config.getOrNull(SemanticsProperties.Focused) == true }
+                scene.key(Key.Spacebar)
+                scene.settle { heading().config.getOrNull(SemanticsProperties.StateDescription) == "Expanded" }
+                assertEquals(true, heading().config.getOrNull(SemanticsProperties.Focused))
+                val expanded = checkTitle(message)
+                assertEquals(2, expanded.lineCount)
+                assertEquals(message, expanded.layoutInput.text.text)
+                assertFalse(expanded.hasVisualOverflow)
+                scene.key(Key.Enter)
+                scene.settle { heading().config.getOrNull(SemanticsProperties.StateDescription) == "Collapsed" }
+                assertEquals(true, heading().config.getOrNull(SemanticsProperties.Focused))
+                assertEquals(1, checkTitle(foldedMessage).lineCount)
+                scene.assertNoHistoryMiddleDot()
+            } finally { scene.close() }
+        } }
+    }
+
+    test("Think and message commit share single-line collapsed preview layout across wide and narrow viewports") { offscreenTest {
+        val multilineSummary = "Short first\r\nSecond part\nThird part\rFourth part"
+        val foldedMultilineSummary = "Short first Second part Third part Fourth part"
+        val longUnwrappedSummary = "Verify single line preview without premature 120-char truncation " +
+            "so a wide viewport keeps the full summary visible all the way to the trailing marker END_MARKER"
+        assertTrue(longUnwrappedSummary.length > 140)
+        val thinkMultiline = object : ReasoningHistoryItemViewModel {
+            override val index = 10
+            override val summary = multilineSummary
+            override val elapsed = 3.seconds
+            override val expanded = MutableStateFlow(false)
+            override fun toggleExpanded() { expanded.value = !expanded.value }
+        }
+        val thinkLong = object : ReasoningHistoryItemViewModel {
+            override val index = 11
+            override val summary = longUnwrappedSummary
+            override val elapsed = 4.seconds
+            override val expanded = MutableStateFlow(false)
+            override fun toggleExpanded() { expanded.value = !expanded.value }
+        }
+        val commitChild = object : ReasoningHistoryItemViewModel {
+            override val index = 99
+            override val summary = "Child reasoning step"
+            override val elapsed = 1.seconds
+            override val expanded = MutableStateFlow(false)
+            override fun toggleExpanded() = Unit
+        }
+        val commitMultiline = object : MessageCommitHistoryItemViewModel {
+            override val commitIndex = 12
+            override val message = "Step one\r\nStep two\nStep three\rStep four"
+            override val workItemCount = 2
+            override val elapsed = 5.seconds
+            override val state = MutableStateFlow<MessageCommitHistoryItemState>(MessageCommitHistoryItemState.Collapsed)
+            override fun toggle() {
+                state.value = if (state.value is MessageCommitHistoryItemState.Expanded) {
+                    MessageCommitHistoryItemState.Collapsed
+                } else {
+                    MessageCommitHistoryItemState.Expanded(listOf(commitChild))
+                }
+            }
+        }
+        val commitLong = object : MessageCommitHistoryItemViewModel {
+            override val commitIndex = 13
+            override val message = "Long single line commit message without any line breaks " +
+                "that must fit without ellipsis when wide and ellipsize when narrow TAIL_TAG"
+            override val workItemCount = 1
+            override val elapsed = 6.seconds
+            override val state = MutableStateFlow<MessageCommitHistoryItemState>(MessageCommitHistoryItemState.Collapsed)
+            override fun toggle() = Unit
+        }
+        fun OffscreenScene.textLayout(value: String): TextLayoutResult = mutableListOf<TextLayoutResult>().also { result ->
+            assertTrue(assertNotNull(text(value).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(result))
+        }.single()
+
+        // Wide viewport: explicit newlines fold into spaces without ellipsis; >120 chars are not truncated
+        val wide = OffscreenScene.create(width = 1600) {
+            UiTheme {
+                val renderer = rememberComposeHistoryItemRenderer()
+                HistoryItemContent(thinkMultiline, renderer)
+                HistoryItemContent(thinkLong, renderer)
+                HistoryItemContent(commitMultiline, renderer)
+                HistoryItemContent(commitLong, renderer)
+            }
+        }
+        try {
+            val expectedThinkMultiline = "Think: $foldedMultilineSummary"
+            val expectedThinkLong = "Think: $longUnwrappedSummary"
+            val expectedCommitMultiline = "Step one Step two Step three Step four"
+            wide.settle { wide.hasText(expectedThinkMultiline) && wide.hasText(expectedThinkLong) && wide.hasText(expectedCommitMultiline) }
+
+            for (preview in listOf(expectedThinkMultiline, expectedThinkLong, expectedCommitMultiline, commitLong.message)) {
+                val tl = wide.textLayout(preview)
+                assertEquals(1, tl.lineCount, preview)
+                assertEquals(1, tl.layoutInput.maxLines, preview)
+                assertEquals(TextOverflow.Ellipsis, tl.layoutInput.overflow, preview)
+                assertFalse(tl.isLineEllipsized(0), "Wide viewport should fit without ellipsis: $preview")
+                assertFalse(tl.hasVisualOverflow, "Wide viewport should not overflow: $preview")
+            }
+            assertTrue(wide.hasText(" +3s"))
+            assertTrue(wide.hasText("2 actions +5s"))
+
+            // Expand Think -> heading becomes "Think" and full summary renders below; re-collapse restores single-line preview
+            thinkMultiline.toggleExpanded()
+            wide.settle("think expanded") {
+                wide.hasText("Think") && !wide.hasText(expectedThinkMultiline) && wide.nodes().any { node ->
+                    node.config.getOrNull(SemanticsProperties.Text).orEmpty().any {
+                        "Short first" in it.text && "Fourth part" in it.text && !it.text.startsWith("Think:")
+                    }
+                }
+            }
+            thinkMultiline.toggleExpanded()
+            wide.settle("think re-collapsed") { wide.hasText(expectedThinkMultiline) && !wide.hasText("Think") }
+
+            // Expand commit -> full multiline text renders; re-collapse restores single-line preview
+            commitMultiline.toggle()
+            wide.settle { wide.hasText(commitMultiline.message) }
+            val expandedCommit = wide.textLayout(commitMultiline.message)
+            assertEquals(Int.MAX_VALUE, expandedCommit.layoutInput.maxLines)
+            assertTrue(expandedCommit.lineCount >= 3, "Expanded commit must render multiline: ${expandedCommit.lineCount}")
+            commitMultiline.toggle()
+            wide.settle { wide.hasText(expectedCommitMultiline) }
+            assertEquals(1, wide.textLayout(expectedCommitMultiline).lineCount)
+        } finally {
+            wide.close()
+        }
+
+        // Narrow viewport: both multiline and long unwrapped stay 1 line and ellipsize
+        val narrow = OffscreenScene.create(width = 240) {
+            UiTheme {
+                val renderer = rememberComposeHistoryItemRenderer()
+                HistoryItemContent(thinkMultiline, renderer)
+                HistoryItemContent(thinkLong, renderer)
+                HistoryItemContent(commitMultiline, renderer)
+                HistoryItemContent(commitLong, renderer)
+            }
+        }
+        try {
+            val expectedThinkMultiline = "Think: $foldedMultilineSummary"
+            val expectedThinkLong = "Think: $longUnwrappedSummary"
+            val expectedCommitMultiline = "Step one Step two Step three Step four"
+            narrow.settle { narrow.hasText(expectedThinkMultiline) && narrow.hasText(expectedCommitMultiline) }
+            for (preview in listOf(expectedThinkMultiline, expectedThinkLong, expectedCommitMultiline, commitLong.message)) {
+                val tl = narrow.textLayout(preview)
+                assertEquals(1, tl.lineCount, preview)
+                assertTrue(tl.isLineEllipsized(0) || tl.hasVisualOverflow, "Narrow viewport should ellipsize: $preview")
+            }
+        } finally {
+            narrow.close()
         }
     } }
 
@@ -654,11 +891,12 @@ val offscreenHistoryItemsTest by testSuite {
             rendered.settle { rendered.hasDescription("History tool: demo") && rendered.hasText("Result") }
             assertIs<ToolHistoryItemState.Expanded>(tool.state.value)
             rendered.click("Result")
-            rendered.settle { rendered.hasText("Result: Full tool output") }
+            rendered.settle { rendered.hasText("Full tool output") }
+            assertFalse(rendered.hasText("Result: Full tool output"))
             rendered.clickDescription("History tool: demo")
             rendered.settle { rendered.hasDescription("Expand History item: demo") }
             assertIs<ToolHistoryItemState.Collapsed>(tool.state.value)
-            assertFalse(rendered.hasText("Result: Full tool output"))
+            assertFalse(rendered.hasText("Full tool output"))
             rendered.clickDescription("Expand History item: Failed to edit new.txt")
             rendered.settle { rendered.hasText("Error: cannot apply") }
             assertIs<PatchHistoryItemState.Expanded>(patch.state.value)
@@ -711,8 +949,8 @@ val offscreenHistoryItemsTest by testSuite {
         val scene = OffscreenScene.create { HistoryItemContent(item, rememberComposeHistoryItemRenderer()) }
         try {
             scene.settle { scene.hasDescription("History entry 42") && scene.hasText(unavailable) }
-            val header = ToolHistoryItemHeader.CommandExecution(
-                CommandExecutionHistoryAction.Run("Check cwd"), CommandExecutionHistoryResult.Failure, 1.milliseconds,
+            val header = ToolHistoryItemHeader.SpawnTerminal(
+                "Check cwd", SpawnTerminalHistoryResult.Failure, 1.milliseconds,
             )
             states.value = ToolHistoryItemState.Collapsed(header)
             scene.settle { scene.hasDescription("Expand History item: Check cwd") }
@@ -722,16 +960,14 @@ val offscreenHistoryItemsTest by testSuite {
             assertEquals(0, collapses)
             states.value = ToolHistoryItemState.Expanded(
                 header,
-                StableCommandExecution(
+                StableSpawnTerminal(
                     callId = "pwd",
-                    action = StableCommandExecutionAction.ExecCommand(
-                        io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments(
-                            command = "pwd",
-                            name = "Check cwd",
-                            yieldTimeMillis = 10_000,
-                        ),
+                    arguments = SpawnTerminalArguments(
+                        cmd = "pwd",
+                        name = "Check cwd",
+                        timeout = 10,
                     ),
-                    result = StableCommandExecutionResult.Failure("permission denied"),
+                    result = StableSpawnTerminalResult.Failure("permission denied"),
                 ),
             )
             scene.settle { scene.hasDescription("History tool: Check cwd") && scene.hasText("error: permission denied") }
@@ -910,8 +1146,8 @@ val offscreenHistoryItemsTest by testSuite {
             rendered.clickDescription("Expand History item: Open page")
             rendered.settle { rendered.hasDescription("History tool: Open page") && rendered.hasText("Result") }
             rendered.click("Result")
-            rendered.settle { rendered.hasText("Result: opened-page") }
-            assertTrue(rendered.text("Result: opened-page").boundsInRoot.top < rendered.text("Take snapshot").boundsInRoot.top)
+            rendered.settle { rendered.hasText("opened-page") }
+            assertTrue(rendered.text("opened-page").boundsInRoot.top < rendered.text("Take snapshot").boundsInRoot.top)
         } finally {
             scene?.close()
             model.close()
@@ -921,14 +1157,11 @@ val offscreenHistoryItemsTest by testSuite {
 }
 
 private suspend fun OffscreenScene.awaitAnimatedState(description: String, state: String) {
-    withTimeout(10_000) {
-        do {
-            advance()
-            delay(1)
-        } while (nodes().none {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(description) == true &&
-                    it.config.getOrNull(SemanticsProperties.StateDescription) == state &&
-                    it.config.getOrNull(SemanticsActions.OnClick) != null
-            })
+    settle("$description reaches $state", waitForIdle = false) {
+        nodes().any {
+            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(description) == true &&
+                it.config.getOrNull(SemanticsProperties.StateDescription) == state &&
+                it.config.getOrNull(SemanticsActions.OnClick) != null
+        }
     }
 }

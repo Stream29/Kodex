@@ -144,6 +144,9 @@ val settingsCompatibilityEvidenceTest by testSuite(compartment = { TestCompartme
 
     test("original snake-case file golden remains distinct from camel-case RPC values") {
         val backendGolden = """
+            shell:
+              type: bash
+              path: /bin/bash
             new_session:
               default_environment_id: remote
               model: golden-model
@@ -152,6 +155,7 @@ val settingsCompatibilityEvidenceTest by testSuite(compartment = { TestCompartme
               request_user_input_mode: no_question
             session_title:
               enabled: false
+              provider_id: old-provider
               model: null
               reasoning_effort: medium
             mcp_servers: {}
@@ -165,13 +169,19 @@ val settingsCompatibilityEvidenceTest by testSuite(compartment = { TestCompartme
                 ),
                 requestUserInputMode = RequestUserInputMode.NoQuestion,
             ),
-            sessionTitle = SessionTitleSettings(enabled = false, reasoningEffort = ReasoningEffort.Medium),
+            sessionTitle = SessionTitleSettings(reasoningEffort = ReasoningEffort.Medium),
         )
         assertEquals(expected, decodeBackendSettingsFile(yamlMap(backendGolden), defaults))
         val encoded = encodeBackendSettingsFile(expected)
+        assertFalse("shell:" in encoded)
         assertTrue("default_environment_id: remote" in encoded)
         assertTrue("request_user_input_mode: no_question" in encoded)
-        assertTrue("model: null" in encoded)
+        assertTrue("model: gpt-6-luna" in encoded)
+        assertFalse("enabled:" in encoded)
+        val missingModel = decodeBackendSettingsFile(
+            yamlMap("session_title: {enabled: true, provider_id: explicit}"), defaults,
+        ).sessionTitle
+        assertEquals(SessionTitleSettings(providerId = "explicit"), missingModel)
         assertEquals(expected, decodeBackendSettingsFile(yamlMap(encoded), defaults))
         val frontendGolden = "new_line_key: enter\nsidebars: {active_left: null, active_right: history_index}\nhooks: []"
         val frontend = decodeCliFrontendSettingsFile(yamlMap(frontendGolden), CliFrontendSettings())

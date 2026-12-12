@@ -32,6 +32,12 @@ public data class AgentHistorySource(
     public val head: StateFlow<TimelineHead>? = null,
     /** Null only for pre-v0.15 adapters. */
     public val streaming: HistoryStreamingSource? = null,
+    /** Increments on recovery of the same Agent binding, without invalidating its history. */
+    public val recoverySignal: StateFlow<Long>? = null,
+    /** When false, defer automatic retries until the core is ready. */
+    public val coreReady: StateFlow<Boolean>? = null,
+    /** Identifies temporary read failures; local adapters do not retry by default. */
+    public val isRetryableFailure: (Throwable) -> Boolean = { false },
 )
 
 /** The v0.15 runtime and its ordered replay-and-live subscription, bound to the same Agent. */

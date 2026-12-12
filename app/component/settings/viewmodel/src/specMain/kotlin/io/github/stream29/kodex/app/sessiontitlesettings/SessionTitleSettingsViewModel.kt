@@ -16,48 +16,38 @@ import kotlinx.coroutines.flow.StateFlow
 public interface SessionTitleSettingsDependencies {
     public val settings: StateFlow<SessionTitleSettings>
     public val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>
-    public val defaultModel: OpenAiModelId
-    public val operationFailure: StateFlow<Boolean>
+
+    /**
+     * Null disables automatic session titles.
+     * @throws Exception Unexpected admission failure.
+     */
+    public fun setProviderId(expected: String?, providerId: String?)
 
     /** @throws Exception Unexpected admission failure. */
-    public fun setEnabled(expected: Boolean, enabled: Boolean): Boolean
-
-    /**
-     * Null means automatic/default provider resolution.
-     * @throws Exception Unexpected admission failure.
-     */
-    public fun setProviderId(expected: String?, providerId: String?): Boolean
-
-    /**
-     * Null means canonical default, not a missing/invalid model.
-     * @throws Exception Unexpected admission failure.
-     */
-    public fun setModel(expected: OpenAiModelId?, model: OpenAiModelId?): Boolean
+    public fun setModel(expected: OpenAiModelId, model: OpenAiModelId)
 
     /** @throws Exception Unexpected admission failure. */
     public fun setReasoningEffort(
         expected: ReasoningEffort,
         reasoningEffort: ReasoningEffort,
-    ): Boolean
+    )
 
     public fun reportFailure(failure: Throwable): Unit
     public fun dismissFailure(): Unit
 }
 
 /**
- * Render Title generation: Automatic session title, Title provider, Title model, Title reasoning, in that order.
+ * Title generation controls: provider, model, and reasoning effort.
  * [modelOptions] dynamically reflects the selected provider's [ProviderCatalogEntry.models] plus [effectiveModel],
  * first-occurrence distinct; unavailable current models remain visible/selectable.
  */
 public data class SessionTitleSettingsState(
-    public val enabled: Boolean,
     public val providerId: String? = null,
     public val providerOptions: List<ProviderSummary> = emptyList(),
     public val selectedProviderUnavailable: Boolean = false,
     public val effectiveModel: OpenAiModelId,
     public val modelOptions: List<OpenAiModelId>,
     public val reasoningEffort: ReasoningEffort,
-    public val operationFailure: Boolean = false,
     public val closed: Boolean = false,
 ) {
     public val reasoningOptions: List<ReasoningEffort>
@@ -73,24 +63,21 @@ public data class SessionTitleSettingsState(
 public interface SessionTitleSettingsViewModel : AutoCloseable {
     public val state: StateFlow<SessionTitleSettingsState>
 
-    /** @throws kotlinx.coroutines.CancellationException Admission was cancelled. */
-    public fun setEnabled(enabled: Boolean): Unit
-
     /**
-     * null restores default provider resolution; switching to a provider whose catalog omits
+     * Null disables generation; switching to a provider whose catalog omits
      * the current effective model also admits that provider's first catalog model.
      * @throws kotlinx.coroutines.CancellationException Admission was cancelled.
      */
     public fun setProviderId(providerId: String?): Unit
 
     /**
-     * null restores canonical default; any nonnull model is retained, even outside the catalog.
+     * The selected model is retained even outside the catalog.
      * @throws kotlinx.coroutines.CancellationException Admission was cancelled.
      */
-    public fun setModel(model: OpenAiModelId?): Unit
+    public fun setModel(model: OpenAiModelId): Unit
 
     /**
-     * No catalog filtering or enabled-state rejection.
+     * No catalog filtering.
      * @throws kotlinx.coroutines.CancellationException Admission was cancelled.
      */
     public fun setReasoningEffort(reasoningEffort: ReasoningEffort): Unit

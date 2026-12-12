@@ -15,8 +15,8 @@ import io.github.stream29.kodex.cli.agent.runtimeControls
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -42,6 +42,7 @@ private val matrix = mapOf(
     AgentStateSnapshot.UserMessage to listOf(Resume, Compact),
     AgentStateSnapshot.AssistantCommentary to listOf(Resume, Compact),
     AgentStateSnapshot.AssistantFinal to listOf(Compact),
+    AgentStateSnapshot.Error to listOf(Resume, Compact),
     AgentStateSnapshot.ToolCompleted to listOf(Resume, Compact),
     AgentStateSnapshot.Compacted to listOf(Compact),
     AgentStateSnapshot.ToolPending(listOf(PendingReadMedia(

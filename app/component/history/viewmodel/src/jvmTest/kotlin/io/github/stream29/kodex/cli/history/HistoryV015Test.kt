@@ -9,21 +9,23 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStream
+import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingOutput
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingPart
 import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
 import io.github.stream29.kodex.app.history.contract.item.ObservationHistoryItemViewModel
@@ -38,15 +40,20 @@ import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingDelta
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
@@ -57,6 +64,7 @@ import kotlin.test.assertNotSame
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val historyV015Test by testSuite {
@@ -80,10 +88,11 @@ val historyV015Test by testSuite {
             try {
                 val pending = withTimeout(5_000) { model.pendingTools.first { it.size == 2 } }
                 assertEquals(listOf(mailbox, terminal), pending)
-                val command = StableCommandExecution(
-                    terminal.callId, action = StableCommandExecutionAction.SpawnTerminal(args),
-                    result = StableCommandExecutionResult.Output(
-                        UnifiedExecOutput("chunk", 0.1, exitCode = 0, originalTokenCount = 1, output = "ok", terminalId = id),
+                val command = StableSpawnTerminal(
+                    terminal.callId,
+                    arguments = args,
+                    result = StableSpawnTerminalResult.Output(
+                        SpawnTerminalOutput("chunk", 0.1, exitCode = 0, originalTokenCount = 1, output = "ok", terminalId = id),
                     ),
                 )
                 storage.commit(listOf(command, UnstableSnapshot(emptyList())), deadline)
@@ -268,7 +277,7 @@ val historyV015Test by testSuite {
                 )
                 storage.commit(AskUserSnapshot(emptyList()))
                 val note = storage.appendMessageCommit("Progress without invalidating the stream")
-                storage.commit(listOf(StableRetry(1, "retrying"), StableError("error")))
+                storage.commit(listOf(StableRetry(1, "retrying"), StableRetry(2, "still retrying")))
                 val observed = withTimeout(5_000) { frames.first { it.window.size == 4 } }
                 assertEquals(output, observed.streaming)
                 assertEquals(0L, observed.window.generation)
@@ -284,6 +293,172 @@ val historyV015Test by testSuite {
             } finally {
                 model.close()
             }
+        }
+    }
+
+    test("work group failure preserves elapsed, allows collapse, and recovers on retry via expand") {
+        withContext(Dispatchers.Default) {
+            val storage = HistoryTestStorage()
+            val start = Instant.fromEpochSeconds(100)
+            storage.commit(user("prompt"), start)
+            val tools = List(2) { ordinal ->
+                StableFallbackJsonTool(
+                    callId = "call-$ordinal", name = "tool", arguments = JsonObject(emptyMap()),
+                    result = JsonPrimitive("ok"), success = true,
+                )
+            }
+            storage.commit(tools + StableAssistantMessage(listOf(ContentItem.OutputText("answer"))), start + 3.seconds)
+            val workFailure = MutableStateFlow<Throwable?>(IllegalStateException("work range unavailable"))
+            val proxy = object : KodexAgentStorage by storage {
+                override suspend fun getFirstCommitsIn(
+                    range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
+                ): List<IndexedAgentCommit> {
+                    if (types == AgentCommitType.WorkTypes) workFailure.value?.let { throw it }
+                    return storage.getFirstCommitsIn(range, types, limit, expectedRevertClock)
+                }
+            }
+            val model = createAgentHistoryViewModel(
+                AgentHistorySource(proxy, storage.latestIndexFlow, head = storage.head),
+                supervisorChildScope(), MutableStateFlow(false),
+            )
+            try {
+                val window = withTimeout(5_000) { model.historyItems.first { it.size == 3 } }
+                val group = assertIs<WorkGroupHistoryItemViewModel>(window.peek(1))
+                val initial = assertIs<WorkGroupHistoryItemState.Collapsed>(group.state.value)
+                assertEquals(3.seconds, initial.elapsed)
+
+                group.expand()
+                val failed = assertIs<WorkGroupHistoryItemState.Failed>(
+                    withTimeout(5_000) { group.state.first { it is WorkGroupHistoryItemState.Failed } },
+                )
+                assertEquals(3.seconds, failed.elapsed)
+                assertEquals("work range unavailable", failed.failure.message)
+
+                group.collapse()
+                val collapsed = assertIs<WorkGroupHistoryItemState.Collapsed>(group.state.value)
+                assertEquals(3.seconds, collapsed.elapsed)
+
+                group.expand()
+                withTimeout(5_000) { group.state.first { it is WorkGroupHistoryItemState.Failed } }
+
+                workFailure.value = null
+                group.expand()
+                val expanded = assertIs<WorkGroupHistoryItemState.Expanded>(
+                    withTimeout(5_000) { group.state.first { it is WorkGroupHistoryItemState.Expanded } },
+                )
+                assertEquals(3.seconds, expanded.elapsed)
+                assertEquals(2, expanded.children.size)
+            } finally {
+                model.close()
+            }
+        }
+    }
+
+    test("history load failure preserves raw exception and recovers via retry") {
+        withContext(Dispatchers.Default) {
+            val storage = HistoryTestStorage()
+            storage.commit(user("prompt"))
+            val rawFailure = RevertClockMismatchException(RevertClock(1), RevertClock(2))
+            val readFailure = MutableStateFlow<Throwable?>(rawFailure)
+            val proxy = object : KodexAgentStorage by storage {
+                override suspend fun getLastCommitsIn(
+                    range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
+                ): List<IndexedAgentCommit> {
+                    if (types != AgentCommitType.UnstableTypes) readFailure.value?.let { throw it }
+                    return storage.getLastCommitsIn(range, types, limit, expectedRevertClock)
+                }
+            }
+            val model = createAgentHistoryViewModel(
+                AgentHistorySource(proxy, storage.latestIndexFlow),
+                supervisorChildScope(), MutableStateFlow(false),
+            )
+            try {
+                val failed = assertIs<AgentHistoryLoadState.Failed>(
+                    withTimeout(5_000) { model.loadState.first { it is AgentHistoryLoadState.Failed } },
+                )
+                assertSame(rawFailure, failed.cause)
+                assertEquals(rawFailure.message, failed.message)
+
+                readFailure.value = null
+                model.retry()
+                withTimeout(5_000) { model.loadState.first { it is AgentHistoryLoadState.Ready } }
+                val window = withTimeout(5_000) { model.historyItems.first { it.size == 1 } }
+                assertEquals(1, window.size)
+            } finally {
+                model.close()
+            }
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    test("typed history streaming deduplicates identical consecutive failures and backs off exponentially") {
+        runTest {
+            val stream = TurnStream(RevertClock(0), TurnClock(1), "flow-backoff", 0)
+            val turn = MutableStateFlow<TurnState>(
+                TurnState.Active(TurnLeaseId("lease"), TurnClock(1), TurnPhase.RequestLlm(stream)),
+            )
+            var attempts = 0
+            val reported = mutableListOf<String>()
+            val published = mutableListOf<HistoryStreamingOutput>()
+            val source = HistoryStreamingSource(
+                turnState = turn,
+                reportFailure = { reported += it.message.orEmpty() },
+                observe = { cursor ->
+                    flow {
+                        attempts++
+                        when (attempts) {
+                            1, 2, 3 -> throw IllegalStateException("stream broken")
+                            4 -> {
+                                emit(StreamingContentFrame.Snapshot(cursor, 2uL))
+                                emit(StreamingContentFrame.Delta(cursor, StreamingDelta.PartStarted(0u)))
+                                emit(
+                                    StreamingContentFrame.Delta(
+                                        cursor.copy(offset = 1uL),
+                                        StreamingDelta.MessageDelta(0u, MessagePhase.FinalAnswer, "hi"),
+                                    ),
+                                )
+                                throw IllegalStateException("stream broken")
+                            }
+                            else -> throw IllegalStateException("stream broken again")
+                        }
+                    }
+                },
+            )
+            val job = backgroundScope.launch { source.collectOutput { published += it } }
+            runCurrent()
+            assertEquals(1, attempts)
+            assertEquals(listOf("stream broken"), reported)
+
+            // Backoff 250ms -> attempt 2 (duplicate failure not re-reported)
+            advanceTimeBy(249); runCurrent()
+            assertEquals(1, attempts)
+            advanceTimeBy(1); runCurrent()
+            assertEquals(2, attempts)
+            assertEquals(listOf("stream broken"), reported)
+
+            // Backoff 500ms -> attempt 3 (duplicate failure still not re-reported)
+            advanceTimeBy(499); runCurrent()
+            assertEquals(2, attempts)
+            advanceTimeBy(1); runCurrent()
+            assertEquals(3, attempts)
+            assertEquals(listOf("stream broken"), reported)
+
+            // Backoff 1000ms -> attempt 4 advances nextOffset (resets delay to 250ms & clears dedup signature)
+            advanceTimeBy(999); runCurrent()
+            assertEquals(3, attempts)
+            advanceTimeBy(1); runCurrent()
+            assertEquals(4, attempts)
+            assertEquals(1, published.size)
+            assertEquals(listOf("stream broken", "stream broken"), reported)
+
+            // Delay reset to 250ms -> attempt 5 with different message reports immediately
+            advanceTimeBy(249); runCurrent()
+            assertEquals(4, attempts)
+            advanceTimeBy(1); runCurrent()
+            assertEquals(5, attempts)
+            assertEquals(listOf("stream broken", "stream broken", "stream broken again"), reported)
+
+            job.cancel()
         }
     }
 }

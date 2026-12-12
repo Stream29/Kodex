@@ -679,7 +679,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         }
     }
 
-    test("a resident ACP configuration patch settles during the prompt and idle observations preserve durable overrides") {
+    test("an ACP configuration control settles at a safe point and idle observations preserve durable overrides") {
         val peer = ControlledAcpPeer(confirmConfigWrites = true)
         withTimeout(45.seconds) {
             withDualCloudBackend(stack(), acpPeer = peer) { ctx ->
@@ -688,17 +688,20 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                 HttpClient(CIO).use { http ->
                     http.submitToA15(ctx, id, "hold this prompt")
                     val prompt = peer.nextPrompt("hold this prompt")
-                    val lease = assertIs<TurnState.Active>(ctx.nodeB.turnStore.getTurnState(id)).leaseId
+                    peer.message(prompt, "done")
+                    peer.finish(prompt)
+                    ctx.nodeB.turnStore.awaitSwitchIdle(id)
                     withTestBearerBusiness("http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken) { api ->
-                        val options = api.agent.setAcpConfigOption(id, "fixture-option", "live")
-                        assertEquals("live", options.single().currentValue)
+                        val before = storage.currentHead()
+                        val command = TurnControlRequests.SwitchLlm(
+                            UUID.randomUUID().toString(), before.revertClock,
+                            ExecutionConfigurationIntent.Patch.AcpOption("fixture-option", "live"),
+                        )
+                        assertEquals(command.commandId, api.turns.switchLlm(id, command).commandId)
+                        ctx.nodeB.turnStore.awaitQueueDrain(id)
                         val runner = assertIs<AgentRunnerSettings.Acp>(storage.getSettingsAt(storage.latestIndex()).runner)
                         assertEquals("live", runner.providerConfig.configOverrides["fixture-option"])
-                        assertEquals("live", runner.lastKnownConfigOptions.single().currentValue)
-                        assertEquals(lease, assertIs<TurnState.Active>(ctx.nodeB.turnStore.getTurnState(id)).leaseId)
-                        peer.message(prompt, "done")
-                        peer.finish(prompt)
-                        ctx.nodeB.turnStore.awaitSwitchIdle(id)
+                        assertTrue(runner.lastKnownConfigOptions.isEmpty())
                         val idleHead = storage.currentHead()
                         peer.update(prompt, buildJsonObject {
                             put("sessionUpdate", "config_option_update")
@@ -714,7 +717,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                         assertEquals("idle-observed", observed.single { it.id == "fixture-option" }.currentValue)
                         val durable = assertIs<AgentRunnerSettings.Acp>(storage.getSettingsAt(storage.latestIndex()).runner)
                         assertEquals("live", durable.providerConfig.configOverrides["fixture-option"])
-                        assertEquals("live", durable.lastKnownConfigOptions.single { it.id == "fixture-option" }.currentValue)
+                        assertEquals(runner.lastKnownConfigOptions, durable.lastKnownConfigOptions)
                         assertEquals(idleHead, storage.currentHead())
                         peer.expectNoRequest()
                     }
@@ -723,8 +726,8 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
         }
     }
 
-    test("a busy ACP live write retains earlier overrides while a leading option switch cancels and automatically resumes") {
-        val peer = ControlledAcpPeer(confirmConfigWrites = true, rejectConfigWriteOnce = "idle-only")
+    test("a leading ACP option control cancels and automatically resumes with both overrides") {
+        val peer = ControlledAcpPeer(confirmConfigWrites = true)
         withTimeout(45.seconds) {
             withDualCloudBackend(stack(), acpPeer = peer) { ctx ->
                 val id = ctx.createAcpRoot()
@@ -734,17 +737,12 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                     val prompt = peer.nextPrompt("continue this work")
                     val lease = assertIs<TurnState.Active>(ctx.nodeB.turnStore.getTurnState(id)).leaseId
                     withTestBearerBusiness("http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken) { api ->
-                        api.agent.setAcpConfigOption(id, "fixture-option", "first")
-                        val confirmed = storage.currentHead()
-                        val rejected = assertFails { api.agent.setAcpConfigOption(id, "idle-only", "second") }
-                        assertContains(rejected.message.orEmpty(), "Prompt in progress")
-                        assertEquals(confirmed, storage.currentHead())
-                        val original = assertIs<AgentRunnerSettings.Acp>(storage.getSettingsAt(storage.latestIndex()).runner)
-                        assertEquals(mapOf("fixture-option" to "first"), original.providerConfig.configOverrides)
                         val head = storage.currentHead()
                         val command = TurnControlRequests.SwitchLlm(
                             UUID.randomUUID().toString(), head.revertClock,
-                            ExecutionConfigurationIntent.Patch.AcpOption("idle-only", "second"),
+                            ExecutionConfigurationIntent.Patch.AcpOptions(
+                                mapOf("fixture-option" to "first", "idle-only" to "second"),
+                            ),
                         )
                         assertEquals(command.commandId, api.turns.switchLlm(id, command).commandId)
                         assertEquals(head, storage.currentHead())

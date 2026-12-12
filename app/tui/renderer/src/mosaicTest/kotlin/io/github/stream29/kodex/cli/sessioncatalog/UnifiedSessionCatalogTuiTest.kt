@@ -41,19 +41,20 @@ val unifiedSessionCatalogTuiTest by testSuite {
                         }
                     }
                     val first = screen { "Local draft" in it && "Review" in it }
-                    assertTrue("[ACP]" in first, first)
+                    assertFalse("[ACP]" in first, first)
                     val reply = first.lines().first { "Review" in it }
                     assertTrue(Regex("[⠋-⠿]Review \\(Offline\\)").containsMatchIn(reply), first)
                     assertFalse("5m ago" in reply, reply)
                     val localLine = first.lines().first { "Local draft" in it }
                     assertTrue("5m ago" in localLine, localLine)
                     if (tasks) {
-                        val headings = listOf("Awaiting reply", "Running", "Awaiting event", "Idle")
+                        val headings = listOf("Awaiting reply (1)", "Idle (1)")
                         assertEquals(headings, first.lines().map(String::trim).filter { it in headings })
-                        assertTrue("▾ ● host (offline)" in first, first)
-                        assertTrue(first.indexOf("Awaiting reply") < first.indexOf("▾ ● host (offline)"), first)
-                        assertTrue(first.indexOf("▾ ● host (offline)") < first.indexOf("Review"), first)
-                        assertTrue(first.indexOf("Review") < first.indexOf("Running"), first)
+                        assertFalse("Running (" in first || "Awaiting event (" in first, first)
+                        assertTrue("▾ host (offline)" in first, first)
+                        assertTrue(first.indexOf("Awaiting reply") < first.indexOf("▾ host (offline)"), first)
+                        assertTrue(first.indexOf("▾ host (offline)") < first.indexOf("Review"), first)
+                        assertTrue(first.indexOf("Review") < first.indexOf("Idle (1)"), first)
                         assertTrue(reply.startsWith(" ["), first)
                         assertFalse("workspace" in first, first)
                     } else {
@@ -102,7 +103,7 @@ val unifiedSessionCatalogTuiTest by testSuite {
                     }
                     rowAction("Review", 8, "Rename", expectMenuDates = true)
                     screen { actions.renamed.isNotEmpty() && "Rename" !in it }
-                    rowAction("Review", 8, "Archive")
+                    rowAction("Review", 8, "Complete as successful")
                     screen { actions.archived.isNotEmpty() && "Rename" !in it }
                     rowAction("Local draft", 4, "Delete")
                     screen { actions.deleteRequested.isNotEmpty() && "Rename" !in it }
@@ -131,12 +132,16 @@ private class SidebarReads : SessionGroupReads {
     private val rows = listOf(
         review, local,
         entry(AgentId(5), "Old draft").copy(
-            archived = true, awaitingEvent = true, taskStatus = TaskSessionStatus.AwaitingEvent,
+            completionStatus = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Success,
+            awaitingEvent = true, taskStatus = TaskSessionStatus.AwaitingEvent,
         ),
         entry(AgentId(6), "Reminder").copy(
             hasSchedule = true, running = true, taskStatus = TaskSessionStatus.Running,
         ),
-        entry(AgentId(7), "Retired plan").copy(archived = true, hasSchedule = true),
+        entry(AgentId(7), "Retired plan").copy(
+            completionStatus = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Failure,
+            hasSchedule = true,
+        ),
     )
     override fun unifiedSessionCatalogNonce() = nonce
     override suspend fun listSessionGroups() = listOf(

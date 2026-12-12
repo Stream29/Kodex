@@ -51,6 +51,28 @@ val uiRendererDispatchTest by testSuite {
             renderer.calls,
         )
     }
+
+    test("UiTextInput dispatches directly to single-line UiEditor and folds embedded line breaks") {
+        val renderer = RecordingUiRenderer()
+        val edits = mutableListOf<String>()
+        var submitted = 0
+        compose(renderer) {
+            UiTextInput(
+                text = "initial",
+                onChange = { edits += it },
+                label = "Field label",
+                onSubmit = { submitted++ },
+            )
+        }
+        assertEquals(
+            listOf("editor:initial:7:Field label:true:false:false:false:1:Enter:null"),
+            renderer.calls,
+        )
+        renderer.lastOnChange?.invoke("first\r\nsecond\n", 14)
+        renderer.lastOnSubmit?.invoke("first second", 12)
+        assertEquals(listOf("first second"), edits)
+        assertEquals(1, submitted)
+    }
 }
 
 private fun compose(renderer: UiRenderer, content: @Composable () -> Unit) {
@@ -72,6 +94,8 @@ private fun compose(renderer: UiRenderer, content: @Composable () -> Unit) {
 
 private class RecordingUiRenderer : UiRenderer {
     val calls = mutableListOf<String>()
+    var lastOnChange: ((String, Int) -> Long?)? = null
+    var lastOnSubmit: ((String, Int) -> Unit)? = null
     @Composable override fun UiTheme(content: @Composable () -> Unit) { calls += "theme"; content() }
     @Composable override fun UiColumn(content: @Composable () -> Unit) { calls += "column"; content() }
     @Composable override fun UiActions(content: @Composable () -> Unit) { calls += "actions"; content() }
@@ -88,7 +112,8 @@ private class RecordingUiRenderer : UiRenderer {
         readOnly: Boolean, autoFocus: Boolean, multiline: Boolean, maximumLines: Int,
         submitKey: SubmitKey, revision: Long?,
     ) {
+        lastOnChange = onChange
+        lastOnSubmit = onSubmit
         calls += "editor:$text:$cursorOffset:$label:$enabled:$readOnly:$autoFocus:$multiline:$maximumLines:$submitKey:$revision"
     }
-    @Composable override fun TextInputFrame(label: String, content: @Composable () -> Unit) { content() }
 }

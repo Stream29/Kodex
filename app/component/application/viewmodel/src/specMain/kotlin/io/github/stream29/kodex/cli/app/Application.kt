@@ -7,7 +7,6 @@ import io.github.stream29.kodex.app.application.contract.FrontendToast
 import io.github.stream29.kodex.app.application.contract.FrontendToastHost
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.cli.settings.NewLineKey
-import io.github.stream29.kodex.rpc.local.BackendConnectionState
 import kotlinx.coroutines.flow.StateFlow
 
 /** Only local frontend presentation is passed to the renderer. */
@@ -16,8 +15,6 @@ public expect class KodexApplication(
     newLineKey: StateFlow<NewLineKey>,
     sidebarSettings: SidebarSettingsViewModel,
     reportUnhandledError: (Throwable) -> Unit,
-    connectionState: StateFlow<BackendConnectionState>,
-    connectionFailureReason: StateFlow<String?>,
     authenticationExpired: StateFlow<String?>,
     toastHost: FrontendToastHost,
 ) {
@@ -34,8 +31,6 @@ public expect class KodexApplication(
      * Application cancels unsent local observations, not work already admitted by the backend.
      */
     public val reportUnhandledError: (Throwable) -> Unit
-    public val connectionState: StateFlow<BackendConnectionState>
-    public val connectionFailureReason: StateFlow<String?>
     /** The first validated auth rejection for this workspace, retained until it is closed. */
     public val authenticationExpired: StateFlow<String?>
     public val toastHost: FrontendToastHost

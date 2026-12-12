@@ -16,6 +16,7 @@ dependencies {
     implementation(project(":agent-turn-in-memory"))
     implementation(project(":openai-model-catalog"))
     implementation(project(":openai-models"))
+    implementation(project(":utils-rpc-exception"))
     implementation(libs.kotlinx.serialization.json)
     testImplementation(project(":utils-coroutines"))
     testImplementation(libs.kotlinx.coroutines.test)

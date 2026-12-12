@@ -45,11 +45,13 @@ import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.close
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -224,17 +226,19 @@ private class RecordingTransportObserver : OpenAiTransportObserver {
     }
 }
 
+private data class MidStreamFailure(val afterBytes: Int, val afterEvents: Int, val cause: Throwable)
+
 private fun CoroutineScope.chunkedByteChannel(
     rawBytes: ByteArray,
     chunkSizes: List<Int>,
-    failAfterBytes: Int? = null,
-    failureFactory: (() -> Throwable)? = null,
+    failure: MidStreamFailure?,
+    prefixConsumed: CompletableDeferred<Unit>?,
 ): ByteReadChannel {
     val channel = ByteChannel(autoFlush = true)
     launch {
         try {
             val effectiveSizes = if (chunkSizes.isEmpty()) listOf(rawBytes.size.coerceAtLeast(1)) else chunkSizes
-            val limit = failAfterBytes?.coerceIn(0, rawBytes.size) ?: rawBytes.size
+            val limit = failure?.afterBytes ?: rawBytes.size
             var offset = 0
             var chunkIndex = 0
             while (offset < limit) {
@@ -246,8 +250,10 @@ private fun CoroutineScope.chunkedByteChannel(
                 chunkIndex += 1
                 yield()
             }
-            if (failAfterBytes != null) {
-                channel.close(failureFactory?.invoke() ?: IOException("synthetic mid-stream transport failure at byte $limit"))
+            if (failure != null) {
+                // A close with a cause discards unread bytes, so wait for the client to process the prefix.
+                withTimeout(5_000) { checkNotNull(prefixConsumed).await() }
+                channel.close(failure.cause)
             } else {
                 channel.flushAndClose()
             }
@@ -305,13 +311,14 @@ private suspend fun collectChunkedObservedEvents(
     retry: OpenAiClientRetryConfig = NoRetryConfig,
     onHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
     observer: RecordingTransportObserver? = null,
-    failAfterBytes: Int? = null,
-    failureFactory: (() -> Throwable)? = null,
+    midStreamFailure: MidStreamFailure? = null,
 ): List<ObservedResponseEvent> = coroutineScope {
+    val prefixConsumed = midStreamFailure?.let { CompletableDeferred<Unit>() }
+    var eventsRemaining = midStreamFailure?.afterEvents ?: 0
     val client = HttpClient(
         SseMockEngine {
             respond(
-                content = this@coroutineScope.chunkedByteChannel(rawBytes, chunkSizes, failAfterBytes, failureFactory),
+                content = this@coroutineScope.chunkedByteChannel(rawBytes, chunkSizes, midStreamFailure, prefixConsumed),
                 status = status,
                 headers = headersOf(
                     HttpHeaders.ContentType to listOf(contentType),
@@ -342,6 +349,8 @@ private suspend fun collectChunkedObservedEvents(
             },
         ) {
             url("https://example.test/responses")
+        }.onEach {
+            if (prefixConsumed != null && --eventsRemaining == 0) prefixConsumed.complete(Unit)
         }.toList()
     }
 }
@@ -1083,8 +1092,9 @@ private suspend fun verifyFailedStreamCase(case: FailedStreamCase) {
                 retry = RetryableStreamConfig,
                 onHeaders = { observedHeaders += it },
                 observer = observer,
-                failAfterBytes = prefixBytes.size,
-                failureFactory = { SocketTimeoutException("synthetic mid-stream socket timeout") },
+                midStreamFailure = MidStreamFailure(
+                    prefixBytes.size, 1 + deltaFrames.size, SocketTimeoutException("synthetic mid-stream socket timeout"),
+                ),
             )
             assertTrue(observed.none { it.event is ResponsesStreamEvent.Completed })
             assertTrue(observed.mapNotNull { it.completion }.isEmpty())
@@ -1106,8 +1116,9 @@ private suspend fun verifyFailedStreamCase(case: FailedStreamCase) {
                 retry = RetryableStreamConfig,
                 onHeaders = { observedHeaders += it },
                 observer = observer,
-                failAfterBytes = prefixBytes.size,
-                failureFactory = { IOException("synthetic mid-stream disconnect") },
+                midStreamFailure = MidStreamFailure(
+                    prefixBytes.size, 1 + deltaFrames.size, IOException("synthetic mid-stream disconnect"),
+                ),
             )
             assertTrue(observed.none { it.event is ResponsesStreamEvent.Completed })
             assertTrue(observed.mapNotNull { it.completion }.isEmpty())

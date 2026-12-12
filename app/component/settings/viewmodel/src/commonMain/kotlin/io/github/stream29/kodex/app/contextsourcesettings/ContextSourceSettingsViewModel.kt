@@ -6,7 +6,7 @@ import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluationFailure
 import io.github.stream29.kodex.app.settings.contract.BuiltInContextSource
 import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
-import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
+import io.github.stream29.kodex.app.settings.contract.settingsDiagnostic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -30,7 +30,6 @@ private class DefaultContextSourceSettingsViewModel(
     private val scope = CoroutineScope(ownerScope.coroutineContext + owner)
     private val mutable = MutableStateFlow(ContextSourceSettingsState(
         sources = dependencies.sources.value,
-        operationFailure = dependencies.operationFailure.value,
     ))
     override val state: StateFlow<ContextSourceSettingsState> = mutable.asStateFlow()
     private var pending: PendingEvaluation? = null
@@ -40,11 +39,6 @@ private class DefaultContextSourceSettingsViewModel(
     init {
         scope.launch {
             dependencies.sources.collect { if (active) mutable.value = mutable.value.copy(sources = it) }
-        }
-        scope.launch {
-            dependencies.operationFailure.collect {
-                if (active) mutable.value = mutable.value.copy(operationFailure = it)
-            }
         }
         owner.invokeOnCompletion { close() }
         if (!owner.isActive) close()
@@ -76,6 +70,7 @@ private class DefaultContextSourceSettingsViewModel(
             token, current.draft, current.draft.trim(), dependencies.sources.value.customSources.toList(),
         )
         pending = request
+        mutable.value = mutable.value.copy(dialog = current.copy(submitting = true, error = null))
         request.job = scope.launch(start = CoroutineStart.LAZY) { evaluate(request) }
         request.job?.start()
     }
@@ -116,25 +111,21 @@ private class DefaultContextSourceSettingsViewModel(
             else request.original.mapIndexed { index, source ->
                 if (index == duplicate) source.copy(enabled = true) else source
             }
-            // From here admission is synchronous; accepted writes belong to the application queue.
             submitting = request
-            when (val admission = dependencies.replaceCustomSources(request.original, updated.toList())) {
-                SettingsWriteAdmission.Accepted -> dismiss(token)
-                is SettingsWriteAdmission.Rejected -> {
-                    error(token, admission.message)
-                    dependencies.reportFailure(IllegalStateException(admission.message))
-                }
-            }
+            dependencies.replaceCustomSources(request.original, updated.toList())
+            if (current(request)) dismiss(token)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Throwable) {
-            if (current(request) && unchangedBaseline(request)) {
-                dependencies.reportFailure(failure)
-                val operation = if (submitting === request) "Could not queue" else "Could not evaluate"
-                error(token, "$operation '${request.input}': ${formatMcpDiagnostic(failure)}")
+            if (current(request)) {
+                val operation = if (submitting === request) "Could not add" else "Could not evaluate"
+                error(token, failure.settingsDiagnostic("$operation '${request.input}'"))
             }
         } finally {
-            if (pending === request) pending = null
+            if (pending === request) {
+                pending = null
+                adding(token)?.let { mutable.value = mutable.value.copy(dialog = it.copy(submitting = false)) }
+            }
             if (submitting === request) submitting = null
         }
     }

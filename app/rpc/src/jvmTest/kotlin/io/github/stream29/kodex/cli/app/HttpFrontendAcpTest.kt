@@ -1,3 +1,5 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
@@ -20,18 +22,24 @@ import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
+import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
-import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsDialog
+import io.github.stream29.kodex.app.providerssettings.ProvidersDialog
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfiguration
+import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksSnapshot
-import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessSseContentType
 import io.github.stream29.kodex.cli.rpc.RpcAgentViewModel
-import io.github.stream29.kodex.cli.rpc.RpcSessionSettingsSource
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.openai.ContentItem
@@ -41,6 +49,11 @@ import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ReasoningSummary
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpReply
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpRequest
+import io.github.stream29.kodex.rpc.client.http.BusinessHttpTransport
+import io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable
+import io.github.stream29.kodex.rpc.client.http.businessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as Agent
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
@@ -58,9 +71,7 @@ import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellType
-import kotlinx.io.files.Path
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -73,12 +84,16 @@ import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 
@@ -147,10 +162,8 @@ val httpFrontendAcpTest by testSuite {
             val child = popup.viewModel.global.providersSettings
             val initial = child.state.first { !it.acpClientsLoading && it.acpClients.isNotEmpty() }.acpClients.single()
             assertEquals(profile, initial)
-            val names = assertNotNull(sessions.acpClientNames)
-            assertEquals(mapOf(profile.id to profile.name), names.first { it.isNotEmpty() })
             child.openEditAcpClient(initial.id)
-            val editing = assertIs<ProvidersSettingsDialog.EditAcpClient>(child.state.value.dialog)
+            val editing = assertIs<ProvidersDialog.EditAcpClient>(child.state.value.dialog)
             child.updateAcpClientDraft(editing.token) { it.copy(defaults = mapOf("model" to "updated")) }
             child.saveAcpClientDraft(editing.token)
             child.state.first { it.acpClients.singleOrNull()?.defaults?.get("model") == "updated" }
@@ -191,49 +204,17 @@ val httpFrontendAcpTest by testSuite {
             val projected = assertIs<RuntimeRunnerConfiguration.Acp>(runtime.state.value.runner)
             assertEquals(listOf(known), projected.lastKnownConfigOptions)
             assertTrue(projected.configOptions.isEmpty())
-            var current = true
-            val settings = RpcSessionSettingsSource(agent, this, { current }, canRenameSession = true)
-            try {
-                val snapshot = assertIs<SessionSettingsDataState.Available>(settings.state.value).snapshot
-                assertEquals(runner, snapshot.settings.runner)
-                assertTrue(snapshot.liveAcpConfigOptions.isEmpty())
-                assertNotNull(settings.controlsSnapshot.value)
-
-                val runtimeChange = async { runtime.select(RuntimeMenuSelection.AcpOption("model", "new-model")) }
-                val pending = runtime.state.first { it.executionConfigurationQueued }
-                assertNotNull(pending.pendingConfigurationLabel)
-                settings.state.first { (it as? SessionSettingsDataState.Available)?.snapshot?.executionConfigurationQueued == true }
-                assertFalse(runtimeChange.isCompleted)
-                assertEquals(ExecutionConfigurationIntent.Patch.AcpOption("model", "new-model"), fixture.switches.single().intent)
-                fixture.rejectLatest()
-                val rejected = assertIs<RuntimeConfigurationResult.Rejected>(runtimeChange.await())
-                assertEquals(ReconfigureAgentExecutionRejection.AgentBusy, rejected.rejection.reason)
-
-                val stale = settings.submitExecutionConfiguration(
-                    snapshot.revision + 1, "cmd-stale", ExecutionConfigurationIntent.Patch.AcpOption("model", "stale"),
-                )
-                assertNull(stale)
-                assertEquals(1, fixture.switches.size)
-
-                val batch = ExecutionConfigurationIntent.Patch.AcpOptions(
-                    mapOf("model" to "settings-model", "mode" to null),
-                )
-                val accepted = settings.submitExecutionConfiguration(snapshot.revision, "cmd-settings", batch)
-                assertEquals(TurnControlAccepted("cmd-settings"), accepted)
-                assertEquals(batch, fixture.switches.last().intent)
-                assertEquals(RevertClock(1L), fixture.switches.last().targetEpoch)
-
-                current = false
-                assertNull(
-                    settings.submitExecutionConfiguration(
-                        snapshot.revision, "cmd-closed", ExecutionConfigurationIntent.Patch.AcpOption("model", "closed"),
-                    ),
-                )
-                assertEquals(2, fixture.switches.size)
-            } finally {
-                settings.close()
-            }
-            assertNull(settings.controlsSnapshot.value)
+            val runtimeChange = async { runtime.select(RuntimeMenuSelection.AcpOption("model", "new-model")) }
+            fixture.controls.first { it.commands.isNotEmpty() }
+            assertFalse(runtimeChange.isCompleted)
+            val request = fixture.switches.single()
+            assertEquals(ExecutionConfigurationIntent.Patch.AcpOption("model", "new-model"), request.intent)
+            assertEquals(RevertClock(1L), request.targetEpoch)
+            fixture.rejectLatest()
+            val rejected = assertIs<RuntimeConfigurationResult.Rejected>(runtimeChange.await())
+            assertEquals(ReconfigureAgentExecutionRejection.AgentBusy, rejected.rejection.reason)
+            assertContains(rejected.message, request.commandId)
+            assertContains(rejected.message, "Busy")
         }
     }
 
@@ -245,6 +226,10 @@ val httpFrontendAcpTest by testSuite {
         withExecutionFixture(runner) { _, agent, fixture ->
             fixture.rejectImmediately = true
             val runtime = agent.runtimeConfiguration
+            assertEquals(RuntimeConfigurationResult.Applied, runtime.updateModelConfiguration(
+                provider.providerId, provider.model, provider.reasoningEffort, provider.serviceTier,
+            ))
+            assertTrue(fixture.switches.isEmpty())
             runtime.updateModelConfiguration(null, provider.model, ReasoningEffort.XHigh, ServiceTier.Default)
             runtime.updateModelConfiguration(provider.providerId, provider.model, provider.reasoningEffort, ServiceTier.Fast)
             assertEquals(
@@ -266,42 +251,155 @@ val httpFrontendAcpTest by testSuite {
                 },
             )
 
-            val settings = RpcSessionSettingsSource(agent, this, { true }, canRenameSession = true)
-            try {
-                val snapshot = assertIs<SessionSettingsDataState.Available>(settings.state.value).snapshot
-                val writesBefore = fixture.switches.size
-                assertNull(settings.submitExecutionConfiguration(
-                    snapshot.revision, "cmd-acp-options", ExecutionConfigurationIntent.Patch.AcpOptions(mapOf("mode" to "code")),
-                ))
-                assertEquals(writesBefore, fixture.switches.size)
-                val patchAccepted = settings.submitExecutionConfiguration(
-                    snapshot.revision, "cmd-model", ExecutionConfigurationIntent.Patch.Model(otherModel),
-                )
-                assertEquals(TurnControlAccepted("cmd-model"), patchAccepted)
-                assertEquals(ExecutionConfigurationIntent.Patch.Model(otherModel), fixture.switches.last().intent)
+        }
+    }
 
-                val otherCwd = snapshot.settings.cwd.copy(path = "/another-workspace")
-                val targetIntent = ExecutionConfigurationIntent.Target(
-                    otherCwd,
-                    ExecutionRunnerTarget.Responses(
-                        model = provider.model,
-                        providerId = provider.providerId,
-                        reasoning = runner.reasoning,
-                        serviceTier = ServiceTier.Fast,
-                    ),
-                )
-                val targetAccepted = settings.submitExecutionConfiguration(snapshot.revision, "cmd-cwd", targetIntent)
-                assertEquals(TurnControlAccepted("cmd-cwd"), targetAccepted)
-                assertEquals(targetIntent, fixture.switches.last().intent)
-            } finally {
-                settings.close()
+    test("A54 transport loss reconnects without replacing the agent or closing the composer") {
+        runTest {
+            val wire = TurnErrorWire()
+            withExecutionFixture(responsesRunner, wire::observe) { app, agent, fixture ->
+                val tab = app.viewModel.navigation.value.builtInTabs.single()
+                val composer = agent.composer
+                val revision = composer.update("draft before disconnect", 6)
+                runCurrent()
+                assertEquals(1, wire.opens)
+                assertTrue(composer.state.value.submitEnabled)
+
+                wire.firstRead.completeExceptionally(BusinessTransportUnavailable("A54 connection reset"))
+                runCurrent()
+
+                assertEquals(AgentCoreSyncState.Reconnecting, agent.coreSync.value)
+                assertSame(agent, tab.agent.value)
+                assertEquals(ComposerLifecycle.Open, composer.state.value.lifecycle)
+                assertEquals(revision, composer.state.value.revision)
+                assertEquals("draft before disconnect", composer.state.value.text)
+                assertEquals(6, composer.state.value.cursorOffset)
+                assertFalse(composer.state.value.submitEnabled)
+                composer.submit(revision)
+                val editedRevision = composer.update("edited while disconnected", 5)
+
+                advanceTimeBy(1_000)
+                runCurrent()
+                assertEquals(2, wire.opens)
+                assertEquals(AgentCoreSyncState.Ready, agent.coreSync.value)
+                assertEquals(PersistedSessionLifecycleState.Open, tab.lifecycle.value)
+                assertSame(agent, tab.agent.value)
+                assertSame(composer, tab.agent.value?.composer)
+                assertEquals(ComposerLifecycle.Open, composer.state.value.lifecycle)
+                assertEquals(editedRevision, composer.state.value.revision)
+                assertEquals("edited while disconnected", composer.state.value.text)
+                assertEquals(5, composer.state.value.cursorOffset)
+                assertTrue(composer.state.value.submitEnabled)
+                assertTrue(fixture.submissions.isEmpty())
+                assertNull(app.authenticationExpired.value)
+
+                composer.submit(editedRevision)
+                assertEquals(listOf(ContentItem.InputText("edited while disconnected")), fixture.submissions.single().content)
+            }
+        }
+    }
+
+    test("A54 malformed SSE invalidates the composer instead of reconnecting") {
+        runTest {
+            val wire = TurnErrorWire()
+            withExecutionFixture(responsesRunner, wire::observe) { app, agent, _ ->
+                val tab = app.viewModel.navigation.value.builtInTabs.single()
+                val composer = agent.composer
+                runCurrent()
+                assertEquals(1, wire.opens)
+                wire.firstRead.complete("event: invalid\ndata: null\n\n".encodeToByteArray())
+                runCurrent()
+
+                assertIs<PersistedSessionLifecycleState.Failed>(tab.lifecycle.value)
+                assertNull(tab.agent.value)
+                assertEquals(ComposerLifecycle.Closed, composer.state.value.lifecycle)
+                advanceTimeBy(1_000)
+                runCurrent()
+                assertEquals(1, wire.opens)
+            }
+        }
+    }
+
+    test("reported auth or missing agent or session failures still invalidate the composer") {
+        runTest {
+            for (code in listOf(
+                BusinessErrorCode.UNAUTHENTICATED,
+                BusinessErrorCode.AGENT_NOT_FOUND,
+                BusinessErrorCode.SESSION_NOT_FOUND,
+            )) {
+                val end = CompletableDeferred<Unit>()
+                var attempts = 0
+                withExecutionFixture(responsesRunner, observeTurnErrors = {
+                    flow {
+                        attempts++
+                        end.await()
+                        throw BusinessCallException(BusinessCallFailure.Reported(BusinessError(code, "fixture")), Stateless.turnErrors.id)
+                    }
+                }) { app, agent, _ ->
+                    val tab = app.viewModel.navigation.value.builtInTabs.single()
+                    val composer = agent.composer
+                    runCurrent()
+                    assertEquals(1, attempts)
+                    end.complete(Unit)
+                    runCurrent()
+
+                    val failed = assertIs<PersistedSessionLifecycleState.Failed>(tab.lifecycle.value)
+                    assertNull(tab.agent.value)
+                    assertEquals(ComposerLifecycle.Closed, composer.state.value.lifecycle)
+                    if (code == BusinessErrorCode.UNAUTHENTICATED) {
+                        assertContains(assertNotNull(app.authenticationExpired.value), code.name)
+                    } else {
+                        assertContains(failed.detail, "Session #${tab.agentId.value} no longer exists.")
+                        assertContains(failed.detail, "requestId=fixture")
+                        assertNull(app.authenticationExpired.value)
+                    }
+                    advanceTimeBy(1_000)
+                    runCurrent()
+                    assertEquals(1, attempts)
+                }
             }
         }
     }
 }
 
+private val responsesRunner = AgentRunnerSettings.Responses(
+    AgentProviderConfig.Responses("provider", OpenAiModelId("fixture")),
+)
+
+/** A54 uses the real finite-stream reader; other fixture routes remain in memory. */
+private class TurnErrorWire : BusinessHttpTransport {
+    private val client = businessHttpClient(this)
+    val firstRead = CompletableDeferred<ByteArray>()
+    var opens = 0
+        private set
+
+    fun observe(agentId: AgentId): Flow<TurnError> =
+        client.snapshots(Stateless.turnErrors, BusinessParameters.Agent(agentId), Unit)
+
+    override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
+        val attempt = ++opens
+        return object : BusinessHttpReply {
+            override val status = 200
+            override val contentType = BusinessSseContentType
+            override val requestId = request.requestId
+            private var cursor = 0
+
+            override suspend fun read(destination: ByteArray, offset: Int, length: Int): Int {
+                if (attempt != 1) awaitCancellation()
+                val bytes = firstRead.await()
+                if (cursor == bytes.size) awaitCancellation()
+                val count = minOf(length, bytes.size - cursor)
+                bytes.copyInto(destination, offset, cursor, cursor + count)
+                cursor += count
+                return count
+            }
+
+            override fun close() = Unit
+        }
+    }
+}
+
 private fun testBackendSettings(): BackendSettings = BackendSettings(
-    shell = Shell(ShellType.Sh, Path("/bin/sh")),
     contextSources = AgentContextSourceSettings(),
     newSession = KodexNewSessionSettings(),
     sessionTitle = SessionTitleSettings(),
@@ -318,6 +416,7 @@ private class ExecutionFixture {
     val controls = MutableStateFlow(ControlsSnapshot(0L, emptyList()))
     val turnErrors = MutableSharedFlow<TurnError>(extraBufferCapacity = 16)
     var rejectImmediately = false
+    val submissions = mutableListOf<TurnControlRequests.Submit>()
 
     suspend fun emitError(error: TurnError) {
         turnErrors.emit(error)
@@ -332,6 +431,7 @@ private class ExecutionFixture {
 
 private suspend fun withExecutionFixture(
     runner: AgentRunnerSettings,
+    observeTurnErrors: ((AgentId) -> Flow<TurnError>)? = null,
     run: suspend CoroutineScope.(KodexApplication, RpcAgentViewModel, ExecutionFixture) -> Unit,
 ) {
     val agentId = AgentId(42)
@@ -360,9 +460,17 @@ private suspend fun withExecutionFixture(
             Global.listSessionGroupHeads.id -> emptyList<Nothing>()
             Global.listTaskSessions.id -> UnifiedTasksSnapshot(emptyList())
             Global.listAcpClientConfigs.id -> listOf(profile)
-            Global.unarchiveSession.id -> Unit
+            Stateless.reopenAgent.id -> io.github.stream29.kodex.rpc.models.AgentReopenReceipt(
+                (parameters as BusinessParameters.Agent).agentId, true,
+            )
             Stateless.stateAt.id -> AgentStateSnapshot.AssistantFinal
+            Stateless.submit.id -> {
+                val request = body as TurnControlRequests.Submit
+                fixture.submissions += request
+                TurnControlAccepted(request.commandId)
+            }
             Agent.getWorkspace.id -> AgentCwd("desktop", "/workspace")
+            Agent.getSessionName.id -> BusinessRequests.SessionName(fixture.renamedTo.lastOrNull() ?: "Session")
             Agent.getAcpConfigOptions.id -> emptyList<Nothing>()
             Stateless.switchLlm.id -> {
                 val req = body as TurnControlRequests.SwitchLlm
@@ -420,7 +528,7 @@ private suspend fun withExecutionFixture(
                 Stateless.headChanges -> emitAll(fixture.head as Flow<R>)
                 Stateless.turnState -> emitAll(fixture.turnState as Flow<R>)
                 Stateless.controlsSnapshot -> emitAll(fixture.controls as Flow<R>)
-                Stateless.turnErrors -> emitAll(fixture.turnErrors as Flow<R>)
+                Stateless.turnErrors -> emitAll((observeTurnErrors?.invoke(agentId) ?: fixture.turnErrors) as Flow<R>)
                 Agent.getAcpConfigOptionsFlow -> emit(emptyList<Nothing>() as R)
                 Global.listEnvironmentTerminalsFlow -> emit(emptyList<Nothing>() as R)
                 else -> {}

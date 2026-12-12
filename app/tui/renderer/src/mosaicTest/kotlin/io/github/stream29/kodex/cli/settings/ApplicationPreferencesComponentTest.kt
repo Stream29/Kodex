@@ -1,8 +1,6 @@
 package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
@@ -22,7 +20,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 
 val applicationPreferencesComponentTest by testSuite {
-    test("full General renderer orders all four fields and shows widths and canonical paired keys") {
+    test("General shows terminal widths followed by the canonical input key pair") {
         val deps = PreferencesRenderPorts()
         withPreferencesRenderer(deps) { vm ->
             runMosaicTest {
@@ -34,7 +32,7 @@ val applicationPreferencesComponentTest by testSuite {
                 var previous = -1
                 for (label in listOf(
                     "Sidebars", "Left sidebar width", "Right sidebar width",
-                    "Input", "New line key", "Submit key",
+                    "Input", "Send and new line",
                 )) {
                     val next = snapshot.indexOf(label)
                     assertTrue(next > previous, snapshot)
@@ -43,8 +41,8 @@ val applicationPreferencesComponentTest by testSuite {
                 assertTrue("28 columns" in snapshot, snapshot)
                 assertTrue("24 columns" in snapshot, snapshot)
                 assertTrue("Left sidebar width [-][+]" in snapshot, snapshot)
-                assertTrue("New line key [Shift+Enter]" in snapshot, snapshot)
-                assertTrue("Submit key [Enter]" in snapshot, snapshot)
+                assertTrue("Send and new line [$defaultKeys]" in snapshot, snapshot)
+                assertFalse("Submit key" in snapshot, snapshot)
                 assertTrue(deps.resizes.isEmpty())
                 assertTrue(deps.keys.isEmpty())
             }
@@ -108,7 +106,7 @@ val applicationPreferencesComponentTest by testSuite {
             }
         }
     }
-    test("both complete key menus keyboard selection map to one canonical write and Escape cancels") {
+    test("the combined key menu emits one canonical write per selection and Escape cancels") {
         val deps = PreferencesRenderPorts()
         withPreferencesRenderer(deps) { vm ->
             runMosaicTest {
@@ -117,31 +115,30 @@ val applicationPreferencesComponentTest by testSuite {
                         TuiPopupHost(Modifier.width(100).height(30)) { RenderPreferences(vm) }
                     }
                 }
-                clickPreferencesText(snapshot, "New line key [Shift+Enter]", offset = "New line key [".length)
-                preferencesSnapshot("[Enter")
+                clickPreferencesText(snapshot, "Send and new line [$defaultKeys]", offset = "Send and new line [".length)
+                preferencesSnapshot("[$alternateKeys")
                 sendKeyEvent(KeyboardEvent(codepoint = 57353))
-                preferencesSnapshot("[Enter")
+                preferencesSnapshot("[$alternateKeys")
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
-                preferencesSnapshot("Submit key [Ctrl+Enter]")
+                preferencesSnapshot("Send and new line [$alternateKeys]")
                 assertEquals(listOf(NewLineKey.Enter), deps.keys)
                 clickPreferencesText(
-                    preferencesSnapshot("Submit key"),
-                    "Submit key [Ctrl+Enter]",
-                    offset = "Submit key [".length,
+                    preferencesSnapshot("Send and new line"),
+                    "Send and new line [$alternateKeys]",
+                    offset = "Send and new line [".length,
                 )
-                val menu = preferencesSnapshot("[Enter")
-                assertTrue("[Ctrl+Enter]" in menu, menu)
+                preferencesSnapshot("[$defaultKeys")
                 sendKeyEvent(KeyboardEvent(codepoint = 57352))
-                preferencesSnapshot("[Enter")
+                preferencesSnapshot("[$defaultKeys")
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
-                preferencesSnapshot("New line key [Shift+Enter]")
+                preferencesSnapshot("Send and new line [$defaultKeys]")
                 assertEquals(listOf(NewLineKey.Enter, NewLineKey.ShiftEnter), deps.keys)
                 clickPreferencesText(
-                    preferencesSnapshot("New line key"),
-                    "New line key [Shift+Enter]",
-                    offset = "New line key [".length,
+                    preferencesSnapshot("Send and new line"),
+                    "Send and new line [$defaultKeys]",
+                    offset = "Send and new line [".length,
                 )
-                preferencesSnapshot("[Enter")
+                preferencesSnapshot("[$alternateKeys")
                 sendKeyEvent(KeyboardEvent(codepoint = 27))
                 preferencesSnapshot("Sidebars")
                 assertEquals(2, deps.keys.size)
@@ -149,52 +146,29 @@ val applicationPreferencesComponentTest by testSuite {
             }
         }
     }
-    test("shared failure acknowledgement in host and closed branch do not reset preferences") {
+    test("closing the child unmounts preferences without resetting terminal widths") {
         val deps = PreferencesRenderPorts()
-        deps.operationFailure.value = true
         withPreferencesRenderer(deps) { vm ->
             runMosaicTest {
-                val snapshot = setContentAndSnapshot {
+                setContentAndSnapshot {
                     WithMosaicComponentRenderers {
-                        TuiPopupHost(Modifier.width(100).height(30)) {
-                            val state by vm.state.collectAsState()
-                            val menus = rememberTwoChoiceDropdowns(
-                                PreferencesChoiceField.NewLineKey.name, PreferencesChoiceField.SubmitKey.name,
-                            )
-                            Column {
-                                SettingsOperationFailureBanner(state.operationFailure, vm::dismissFailure)
-                                ApplicationPreferencesContent(vm, menus.renderer)
-                            }
-                            with(menus.renderer) { Menus() }
-                        }
+                        TuiPopupHost(Modifier.width(100).height(30)) { RenderPreferences(vm) }
                     }
                 }
-                assertTrue("Could not confirm a Settings operation" in snapshot, snapshot)
-                clickPreferencesText(snapshot, "[Dismiss]")
-                assertFalse("Could not confirm a Settings operation" in preferencesSnapshot("Sidebars"))
                 vm.close()
                 assertFalse("Sidebars" in preferencesSnapshot(""))
                 assertEquals(28 to 24, deps.widths.value)
             }
         }
-        deps.operationFailure.value = true
-        withPreferencesRenderer(deps) { vm ->
-            runMosaicTest {
-                val snapshot = setContentAndSnapshot {
-                    WithMosaicComponentRenderers {
-                        TuiPopupHost(Modifier.width(100).height(30)) { RenderPreferences(vm) }
-                    }
-                }
-                assertFalse("Could not confirm a Settings operation" in snapshot, snapshot)
-                assertTrue(vm.state.value.operationFailure)
-            }
-        }
     }
 }
 
+private const val defaultKeys = "Enter sends; Shift+Enter adds a new line"
+private const val alternateKeys = "Ctrl+Enter sends; Enter adds a new line"
+
 @Composable
 private fun BoxScope.RenderPreferences(vm: ApplicationPreferencesViewModel) {
-    val menus = rememberTwoChoiceDropdowns(PreferencesChoiceField.NewLineKey.name, PreferencesChoiceField.SubmitKey.name)
+    val menus = rememberChoiceDropdowns(listOf(PreferencesChoiceField.InputKeys.name))
     Column { ApplicationPreferencesContent(vm, menus.renderer) }
     with(menus.renderer) { Menus() }
 }
@@ -233,7 +207,6 @@ private suspend fun TestMosaic<String>.clickPreferencesText(snapshot: String, te
 private class PreferencesRenderPorts : ApplicationPreferencesDependencies {
     override val widths = MutableStateFlow(28 to 24)
     override val newLineKey = MutableStateFlow(NewLineKey.ShiftEnter)
-    override val operationFailure = MutableStateFlow(false)
     val resizes = mutableListOf<Pair<Int, Int>>()
     val keys = mutableListOf<NewLineKey>()
     override fun setLeftWidth(columns: Int) {
@@ -244,11 +217,10 @@ private class PreferencesRenderPorts : ApplicationPreferencesDependencies {
         widths.value = widths.value.first to columns
         resizes += widths.value
     }
-    override fun setNewLineKey(newLineKey: NewLineKey): Boolean {
+    override fun setNewLineKey(newLineKey: NewLineKey) {
         keys += newLineKey
         this.newLineKey.value = newLineKey
-        return true
     }
-    override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-    override fun dismissFailure() { operationFailure.value = false }
+    override fun reportFailure(failure: Throwable) { throw AssertionError("Unexpected preferences failure", failure) }
+    override fun dismissFailure() = Unit
 }

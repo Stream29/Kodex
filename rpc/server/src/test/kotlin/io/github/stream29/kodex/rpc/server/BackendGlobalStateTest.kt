@@ -22,8 +22,6 @@ import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -362,7 +360,6 @@ private class GlobalTestFileSystem : CoroutineFileSystem by SystemCoroutineFileS
 }
 
 private fun globalDefaults(): BackendSettings = BackendSettings(
-    shell = Shell(ShellType.Sh, Path("/bin/sh")),
     contextSources = AgentContextSourceSettings(),
     newSession = KodexNewSessionSettings(),
     sessionTitle = SessionTitleSettings(),

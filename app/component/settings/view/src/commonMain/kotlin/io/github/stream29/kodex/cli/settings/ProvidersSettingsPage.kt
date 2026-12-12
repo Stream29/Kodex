@@ -11,10 +11,11 @@ import io.github.stream29.kodex.app.accountusage.AccountUsageState
 import io.github.stream29.kodex.app.modelcatalog.ModelCatalogSettingsState
 import io.github.stream29.kodex.app.providerssettings.CompactionStrategyKind
 import io.github.stream29.kodex.app.providerssettings.ProviderConnectionTestState
-import io.github.stream29.kodex.app.providerssettings.ProviderModelRefreshState
-import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsDialog
+import io.github.stream29.kodex.app.providerssettings.ProvidersDialog
+import io.github.stream29.kodex.app.providerssettings.ProvidersRoute
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsState
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
+import io.github.stream29.kodex.app.providerssettings.RuleDraft
 import io.github.stream29.kodex.app.runtimeconfiguration.displayValue
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
@@ -23,6 +24,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
+import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
@@ -33,10 +35,19 @@ import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.accountusage.AccountUsageContent
+import io.github.stream29.kodex.cli.accountusage.AcpAccountUsageContent
 import io.github.stream29.kodex.cli.modelcatalog.ModelCatalogStatusContent
 import io.github.stream29.kodex.cli.usagereset.UsageResetContent
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.openai.EffectiveModelProjection
+import io.github.stream29.kodex.openai.ModelFieldSource
+import io.github.stream29.kodex.openai.ModelOverrideWarning
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ProviderModelOverrideRule
+import io.github.stream29.kodex.openai.matchesModelPattern
+import io.github.stream29.kodex.openai.parseHumanTokenCount
+import io.github.stream29.kodex.openai.projectEffectiveModel
 
 @Composable
 public actual fun ProvidersSettingsPage(
@@ -47,9 +58,52 @@ public actual fun ProvidersSettingsPage(
     val state by viewModel.state.collectAsState()
     if (state.closed) return
     key(viewModel) {
-        UiColumn {
-            // Section 1: Cloud Providers
-            renderer.SectionHeader("Providers") {
+        when (val route = state.route) {
+            ProvidersRoute.Overview -> ProvidersOverviewContent(
+                state = state,
+                renderer = renderer,
+                loginAvailable = loginAvailable,
+                viewModel = viewModel,
+            )
+            is ProvidersRoute.ProviderDetail -> {
+                val entry = state.providerCatalogs.firstOrNull { it.provider.id == route.providerId }
+                if (entry == null) {
+                    ProvidersOverviewContent(
+                        state = state,
+                        renderer = renderer,
+                        loginAvailable = loginAvailable,
+                        viewModel = viewModel,
+                    )
+                } else {
+                    ProviderDetailContent(
+                        entry = entry,
+                        state = state,
+                        renderer = renderer,
+                        loginAvailable = loginAvailable,
+                        viewModel = viewModel,
+                    )
+                }
+            }
+            is ProvidersRoute.AcpClientDetail -> {
+                val client = state.acpClients.firstOrNull { it.id == route.clientId }
+                if (client != null) AcpClientDetailContent(client, state, renderer, viewModel)
+                else ProvidersOverviewContent(state, renderer, loginAvailable, viewModel)
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProvidersOverviewContent(
+    state: ProvidersSettingsState,
+    renderer: SettingsRenderer,
+    loginAvailable: Boolean,
+    viewModel: ProvidersSettingsViewModel,
+) {
+    UiColumn {
+        // Section 1: Cloud Providers
+        renderer.Section("Providers") {
+            UiActions {
                 renderer.Action(
                     label = "+ Add ChatGPT OAuth",
                     onClick = { viewModel.requestAddChatGptOAuth() },
@@ -68,26 +122,29 @@ public actual fun ProvidersSettingsPage(
             if (!loginAvailable) {
                 UiText("ChatGPT OAuth sign-in is unavailable in this host.", UiTextRole.Supporting)
             }
-            if (state.providers.isEmpty()) {
+            if (state.providerCatalogs.isEmpty()) {
                 UiText("No providers configured.", UiTextRole.Supporting)
             } else {
-                for (provider in state.providers) {
+                for (entry in state.providerCatalogs) {
+                    val provider = entry.provider
                     key(provider.id) {
-                        val testState = state.testStates[provider.id]
                         renderer.Entry(
                             label = provider.label,
-                            supportingText = provider.supportingSummary(testState),
-                            trailingText = provider.trailingBadge(),
+                            supportingText = provider.overviewIdentity(),
+                            trailingText = provider.overviewBadge(entry),
                             enabled = true,
+                            autoFocus = state.returnFocusProviderId == provider.id,
                         ) {
-                            viewModel.openProviderDetails(provider.id)
+                            viewModel.openProviderDetail(provider.id)
                         }
                     }
                 }
             }
+        }
 
-            // Section 2: ACP clients
-            renderer.SectionHeader("ACP clients") {
+        // Section 2: ACP Clients
+        renderer.Section("ACP clients") {
+            UiActions {
                 renderer.Action(
                     label = "+ Add ACP client",
                     onClick = { viewModel.openAddAcpClient() },
@@ -95,69 +152,133 @@ public actual fun ProvidersSettingsPage(
                     autoFocus = false,
                     role = UiActionRole.Secondary,
                 )
+                renderer.Action(
+                    label = if (state.acpClientsLoading) "Refreshing…" else "Refresh",
+                    onClick = viewModel::refreshAcpClients,
+                    enabled = !state.acpClientsLoading,
+                    autoFocus = false,
+                    role = UiActionRole.Normal,
+                )
             }
-            if (state.acpClientsLoading && state.acpClients.isEmpty()) {
-                UiText("Loading ACP clients…", UiTextRole.Supporting)
-            } else if (state.acpClients.isEmpty()) {
+            state.acpClientsError?.let { UiText(it, UiTextRole.Error) }
+            if (state.acpClients.isEmpty() && !state.acpClientsLoading) {
                 UiText("No ACP clients configured.", UiTextRole.Supporting)
             } else {
                 for (client in state.acpClients) {
                     key(client.id) {
+                        val envLabel = client.environmentName.ifBlank { client.environmentId }
                         renderer.Entry(
                             label = client.name,
-                            supportingText = if (client.args.any(::isHighPrivilegeFlag)) "⚠ Elevated permissions" else null,
-                            trailingText = client.environmentConnectivityLabel(),
+                            supportingText = "$envLabel: ${client.command}",
+                            trailingText = if (client.online) "Online" else "Offline",
                             enabled = true,
+                            autoFocus = state.returnFocusAcpClientId == client.id,
                         ) {
-                            viewModel.openAcpClientDetails(client.id)
+                            viewModel.openAcpClientDetail(client.id)
                         }
                     }
                 }
             }
-            state.acpClientsError?.let { error ->
-                UiText(error, UiTextRole.Error)
-                UiAction("Retry", onClick = viewModel::refreshAcpClients)
-            }
+        }
 
-            // Section 3: Tool routing
-            renderer.Section("Tool routing") {
-                val webSearchId = state.toolRouting.webSearchProviderId
-                val webSearchOptions = buildToolRoutingOptions(
+        // Section 3: Tool Routing
+        renderer.Section("Tool routing") {
+            val webSearchSelected = state.toolRouting.webSearchProviderId.orEmpty()
+            renderer.Choice(
+                fieldKey = ProvidersChoiceField.WebSearchProvider.name,
+                label = "Web search",
+                options = buildToolRoutingOptions(
                     providers = state.webSearchProviders,
-                    selectedId = webSearchId,
+                    selectedId = state.toolRouting.webSearchProviderId,
                     formatLabel = { it.choiceLabel() },
-                )
-                renderer.Choice(
-                    fieldKey = ProvidersChoiceField.WebSearchProvider.name,
-                    label = "Web search",
-                    options = webSearchOptions,
-                    selectedKey = webSearchId.orEmpty(),
-                    onSelect = { selected ->
-                        viewModel.setWebSearchProvider(selected.takeIf(String::isNotBlank))
-                    },
-                    enabled = true,
-                    supportingText = "Selects which provider handles web search requests.",
-                )
+                ),
+                selectedKey = webSearchSelected,
+                onSelect = { selected ->
+                    viewModel.setWebSearchProvider(selected.takeIf(String::isNotEmpty))
+                },
+                enabled = true,
+                supportingText = if (state.webSearchProviders.isEmpty()) {
+                    "Requires a ChatGPT OAuth provider with Web search enabled."
+                } else {
+                    "Provider used by built-in web search tools."
+                },
+            )
 
-                val imageId = state.toolRouting.imageProviderId
-                val imageOptions = buildToolRoutingOptions(
+            val imageSelected = state.toolRouting.imageProviderId.orEmpty()
+            renderer.Choice(
+                fieldKey = ProvidersChoiceField.ImageProvider.name,
+                label = "Image generation",
+                options = buildToolRoutingOptions(
                     providers = state.imageProviders,
-                    selectedId = imageId,
+                    selectedId = state.toolRouting.imageProviderId,
                     formatLabel = { provider ->
-                        val modelSuffix = provider.imageModel?.let { " ($it)" } ?: ""
+                        val modelSuffix = provider.imageModel?.let { " ($it)" }.orEmpty()
                         "${provider.choiceLabel()}$modelSuffix"
                     },
+                ),
+                selectedKey = imageSelected,
+                onSelect = { selected ->
+                    viewModel.setImageProvider(selected.takeIf(String::isNotEmpty))
+                },
+                enabled = true,
+                supportingText = if (state.imageProviders.isEmpty()) {
+                    "Enable Image capability on any provider to use image generation."
+                } else {
+                    "Provider used by built-in image generation and editing tools."
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun AcpClientDetailContent(
+    client: AcpClientConfig,
+    state: ProvidersSettingsState,
+    renderer: SettingsRenderer,
+    viewModel: ProvidersSettingsViewModel,
+) {
+    UiColumn {
+        UiActions { UiAction("← Providers", onClick = viewModel::navigateToOverview) }
+        UiText(client.name, UiTextRole.Title)
+        renderer.Section("Connection") {
+            val environment = client.environmentName.ifBlank { client.environmentId }
+            UiProse("Environment: $environment (${if (client.online) "Online" else "Offline"})")
+            UiProse("Command: ${client.command}")
+            UiProse("Arguments: ${client.args.joinToString(" ").ifEmpty { "none" }}")
+            AcpPrivilegeWarning(client.args)
+            UiActions {
+                UiAction("Edit…", onClick = { viewModel.openEditAcpClient(client.id) })
+                UiAction(
+                    if (state.acpClientProbing) "Probing…" else "Probe options",
+                    enabled = client.online && !state.acpClientProbing,
+                    onClick = { viewModel.probeAcpClientOptions(client.id) },
                 )
-                renderer.Choice(
-                    fieldKey = ProvidersChoiceField.ImageProvider.name,
-                    label = "Image generation",
-                    options = imageOptions,
-                    selectedKey = imageId.orEmpty(),
-                    onSelect = { selected ->
-                        viewModel.setImageProvider(selected.takeIf(String::isNotBlank))
-                    },
-                    enabled = true,
-                    supportingText = "Selects which provider handles image generation and edits.",
+            }
+            state.acpClientProbeError?.let { UiProse(it, UiTextRole.Error) }
+        }
+        state.acpClientUsage?.let { usage ->
+            AcpAccountUsageContent(usage, onRefresh = { viewModel.refreshAcpClientUsage(client.id) })
+        }
+        renderer.Section("Default options") {
+            if (client.cachedConfigOptions.isEmpty() && client.defaults.isEmpty()) {
+                UiText("No options cached. Probe options to discover what this client supports.", UiTextRole.Supporting)
+            }
+            client.cachedConfigOptions.forEach { option ->
+                val value = option.displayValue(client.defaults[option.id] ?: option.currentValue)
+                UiProse("${option.name}: $value")
+            }
+            val cachedIds = client.cachedConfigOptions.mapTo(mutableSetOf()) { it.id }
+            client.defaults.forEach { (id, value) ->
+                if (id !in cachedIds) UiProse("$id: $value")
+            }
+        }
+        renderer.Section("Danger zone") {
+            UiActions {
+                UiAction(
+                    "Delete ACP client",
+                    role = UiActionRole.Destructive,
+                    onClick = { viewModel.requestDeleteAcpClient(client.id) },
                 )
             }
         }
@@ -165,53 +286,424 @@ public actual fun ProvidersSettingsPage(
 }
 
 @Composable
+private fun ProviderDetailContent(
+    entry: ProviderCatalogEntry,
+    state: ProvidersSettingsState,
+    renderer: SettingsRenderer,
+    loginAvailable: Boolean,
+    viewModel: ProvidersSettingsViewModel,
+) {
+    val provider = entry.provider
+    val testState = state.testStates[provider.id]
+    val refreshState = state.catalogRefreshStates[provider.id]
+    val llmEnabled = ProviderCapability.Llm in provider.capabilities
+    val imageEnabled = ProviderCapability.Image in provider.capabilities
+
+    UiColumn {
+        // Top navigation bar: separate back action and title element (no '|' or middle-dot)
+        UiActions {
+            renderer.Action(
+                label = "← Providers",
+                onClick = viewModel::navigateToOverview,
+                enabled = true,
+                autoFocus = false,
+                role = UiActionRole.Normal,
+            )
+        }
+        UiText(provider.label, UiTextRole.Title)
+
+        state.detailError?.let { error ->
+            UiProse(error, UiTextRole.Error)
+            UiActions {
+                renderer.Action(
+                    label = "Dismiss",
+                    onClick = viewModel::dismissDetailError,
+                    enabled = true,
+                    autoFocus = false,
+                    role = UiActionRole.Normal,
+                )
+            }
+        }
+
+        // 1. Connection
+        renderer.Section("Connection") {
+            when (provider.protocol) {
+                ProviderProtocol.CodexApi -> {
+                    UiText("Protocol: ${provider.protocol.settingsLabel()}", UiTextRole.Supporting)
+                    UiText("Base URL: ${provider.baseUrl ?: "(not set)"}")
+                    UiText("API key: ${provider.apiKeyMasked ?: "(not set)"}")
+                    when (testState) {
+                        null -> Unit
+                        ProviderConnectionTestState.Testing ->
+                            UiText("Testing /models connectivity…", UiTextRole.Supporting)
+                        is ProviderConnectionTestState.Completed -> {
+                            val result = testState.result
+                            if (result.ok) {
+                                UiText(
+                                    "Connection OK (${result.modelCount} models, ${result.latencyMs} ms)",
+                                    UiTextRole.Supporting,
+                                )
+                            } else {
+                                UiProse(
+                                    "Connection failed: ${result.message ?: "Unknown error"}",
+                                    UiTextRole.Error,
+                                )
+                            }
+                        }
+                        is ProviderConnectionTestState.Failed ->
+                            UiProse("Connection test failed: ${testState.message}", UiTextRole.Error)
+                    }
+                    UiText(
+                        "Test checks the saved connection settings against /models.",
+                        UiTextRole.Supporting,
+                    )
+                    UiActions {
+                        renderer.Action(
+                            label = "Edit connection…",
+                            onClick = { viewModel.openEditConnection(provider.id) },
+                            enabled = !state.detailUpdating,
+                            autoFocus = false,
+                            role = UiActionRole.Normal,
+                        )
+                        renderer.Action(
+                            label = if (testState is ProviderConnectionTestState.Testing) "Testing…" else "Test",
+                            onClick = { viewModel.testProviderConnection(provider.id) },
+                            enabled = testState !is ProviderConnectionTestState.Testing,
+                            autoFocus = false,
+                            role = UiActionRole.Normal,
+                        )
+                    }
+                }
+                ProviderProtocol.ChatGptOAuth -> {
+                    UiText("Protocol: ${provider.protocol.settingsLabel()}", UiTextRole.Supporting)
+                    UiText("Account: ${provider.oauthIdentityLabel()}")
+                    if (provider.health == ProviderHealth.RefreshFailed) {
+                        val reason = provider.lastError?.takeIf(String::isNotBlank)?.let { ": $it" }.orEmpty()
+                        UiProse("Refresh failed$reason", UiTextRole.Error)
+                    }
+                    UiActions {
+                        renderer.Action(
+                            label = "Rename…",
+                            onClick = { viewModel.openEditConnection(provider.id) },
+                            enabled = !state.detailUpdating,
+                            autoFocus = false,
+                            role = UiActionRole.Normal,
+                        )
+                        renderer.Action(
+                            label = "Re-login",
+                            onClick = { viewModel.requestReloginProvider(provider.id) },
+                            enabled = loginAvailable,
+                            autoFocus = false,
+                            role = UiActionRole.Normal,
+                        )
+                    }
+                    if (!loginAvailable) {
+                        UiText("ChatGPT OAuth sign-in is unavailable in this host.", UiTextRole.Supporting)
+                    }
+                    AccountUsageContent(
+                        state = AccountUsageState(usage = state.detailUsage),
+                        onRefresh = { viewModel.refreshProviderUsage(provider.id) },
+                        onUseReset = { viewModel.requestProviderUsageReset(provider.id) },
+                    )
+                }
+            }
+        }
+
+        // 2. Capabilities
+        renderer.Section("Capabilities") {
+            val allowedCaps = provider.protocol.maxCapabilities()
+            renderer.Item(
+                label = "Enabled capabilities",
+                supportingText = if (provider.protocol == ProviderProtocol.CodexApi) {
+                    "Codex API supports LLM and Image. At least one capability must remain enabled."
+                } else {
+                    "At least one capability must remain enabled."
+                },
+                enabled = !state.detailUpdating,
+            ) {
+                for (cap in ProviderCapability.entries) {
+                    if (cap !in allowedCaps) continue
+                    val checked = cap in provider.capabilities
+                    val canChange = !state.detailUpdating && (!checked || provider.capabilities.size > 1)
+                    renderer.InlineToggle(
+                        label = cap.settingsLabel(),
+                        contentDescription = "${cap.settingsLabel()} capability",
+                        checked = checked,
+                        onChange = { next -> viewModel.toggleProviderCapability(provider.id, cap, next) },
+                        enabled = canChange,
+                    )
+                }
+            }
+            if (imageEnabled) {
+                renderer.Item(
+                    label = "Image model",
+                    supportingText = provider.imageModel ?: "Default model",
+                    enabled = !state.detailUpdating,
+                ) {
+                    renderer.Action(
+                        label = "Edit…",
+                        onClick = { viewModel.openEditImageModel(provider.id) },
+                        enabled = !state.detailUpdating,
+                        autoFocus = false,
+                        role = UiActionRole.Normal,
+                    )
+                }
+            }
+        }
+
+        // 3. Compaction (visible only when LLM is enabled)
+        if (llmEnabled) {
+            renderer.Section("Compaction") {
+                val strategyKind = provider.compactionStrategy.toKind()
+                renderer.Choice(
+                    fieldKey = ProvidersChoiceField.CompactionStrategy.name,
+                    label = "Compaction strategy",
+                    options = listOf(
+                        UiChoiceOption(CompactionStrategyKind.RemoteV2.name, "Remote V2"),
+                        UiChoiceOption(CompactionStrategyKind.LocalSummary.name, "Local summary"),
+                        UiChoiceOption(CompactionStrategyKind.Disabled.name, "Disabled"),
+                    ),
+                    selectedKey = strategyKind.name,
+                    onSelect = { picked ->
+                        val kind = CompactionStrategyKind.entries.firstOrNull { it.name == picked } ?: return@Choice
+                        viewModel.setProviderCompactionKind(provider.id, kind)
+                    },
+                    enabled = !state.detailUpdating,
+                    supportingText = "Remote V2 encrypted compaction cannot migrate directly across providers and fails without automatic downgrade.",
+                )
+                val localSummary = provider.compactionStrategy as? ProviderCompactionStrategy.LocalSummary
+                if (localSummary != null) {
+                    val selectedSummaryModel = localSummary.summaryModel?.value.orEmpty()
+                    val summaryOptions = buildSummaryModelOptions(entry, localSummary.summaryModel)
+                    renderer.Choice(
+                        fieldKey = ProvidersChoiceField.SummaryModel.name,
+                        label = "Summary model",
+                        options = summaryOptions,
+                        selectedKey = selectedSummaryModel,
+                        onSelect = { picked ->
+                            val modelId = picked.takeIf(String::isNotEmpty)?.let(::OpenAiModelId)
+                            viewModel.setProviderSummaryModel(provider.id, modelId)
+                        },
+                        enabled = !state.detailUpdating,
+                        supportingText = "Model used to synthesize local compaction summaries.",
+                    )
+                }
+            }
+        }
+
+        // 4. Models (visible only when LLM is enabled; available for both OAuth and CodexApi)
+        if (llmEnabled) {
+            renderer.Section("Models") {
+                ModelCatalogStatusContent(
+                    state = ModelCatalogSettingsState(
+                        status = entry.catalogStatus,
+                        refreshing = refreshState?.refreshing == true,
+                        lastRefreshOutcome = refreshState?.lastOutcome,
+                        retryAfterAt = refreshState?.retryAfterAt,
+                        statusLoadDiagnostic = refreshState?.error,
+                    ),
+                    onRefresh = { viewModel.refreshProviderModels(provider.id) },
+                )
+
+                // Extra model IDs
+                renderer.SectionHeader("Extra model IDs") {
+                    renderer.Action(
+                        label = "+ Add model ID",
+                        onClick = { viewModel.openAddExtraModel(provider.id) },
+                        enabled = !state.detailUpdating,
+                        autoFocus = false,
+                        role = UiActionRole.Normal,
+                    )
+                }
+                if (provider.extraModelIds.isEmpty()) {
+                    UiText(
+                        "No extra model IDs configured. Add exact model slugs not returned by /models.",
+                        UiTextRole.Supporting,
+                    )
+                } else {
+                    for (modelId in provider.extraModelIds) {
+                        key(modelId.value) {
+                            renderer.Entry(
+                                label = modelId.value,
+                                supportingText = "Appended to base catalog. Click to remove.",
+                                trailingText = "Remove",
+                                enabled = !state.detailUpdating,
+                            ) {
+                                viewModel.removeExtraModelId(provider.id, modelId)
+                            }
+                        }
+                    }
+                }
+
+                // Override rules
+                renderer.SectionHeader("Override rules") {
+                    renderer.Action(
+                        label = "+ Add rule",
+                        onClick = { viewModel.openAddRule(provider.id) },
+                        enabled = !state.detailUpdating,
+                        autoFocus = false,
+                        role = UiActionRole.Normal,
+                    )
+                }
+                if (provider.modelOverrides.isEmpty()) {
+                    UiText(
+                        "No override rules configured. Rules match exact slugs or * wildcards in order; later rules win.",
+                        UiTextRole.Supporting,
+                    )
+                } else {
+                    provider.modelOverrides.forEachIndexed { index, rule ->
+                        key("${index}:${rule.pattern}") {
+                            val matchedCount = entry.baseModels.count { matchesModelPattern(rule.pattern, it.slug.value) }
+                            renderer.Entry(
+                                label = rule.pattern,
+                                supportingText = rule.naturalSummary(),
+                                trailingText = "#${index + 1} ($matchedCount/${entry.baseModels.size})",
+                                enabled = !state.detailUpdating,
+                            ) {
+                                viewModel.openEditRule(provider.id, index)
+                            }
+                        }
+                    }
+                }
+
+                // Effective models preview
+                val projections = entry.baseModels.map { base ->
+                    projectEffectiveModel(
+                        baseModel = base,
+                        rules = provider.modelOverrides,
+                        catalogSource = entry.catalogStatus.source,
+                    )
+                }
+                val changedProjections = projections.filter { it.hasOverrideChange }
+                val showingAll = state.showAllEffectiveModels || (changedProjections.size == projections.size && projections.isNotEmpty())
+                val visibleProjections = if (showingAll) projections else changedProjections
+
+                renderer.SectionHeader("Effective models (${projections.size})") {
+                    if (projections.isNotEmpty() && changedProjections.size < projections.size) {
+                        renderer.Action(
+                            label = if (state.showAllEffectiveModels) "Show overridden only" else "Show all ${projections.size}",
+                            onClick = { viewModel.setShowAllEffectiveModels(!state.showAllEffectiveModels) },
+                            enabled = true,
+                            autoFocus = false,
+                            role = UiActionRole.Normal,
+                        )
+                    }
+                }
+                if (projections.isEmpty()) {
+                    UiText("No models in catalog.", UiTextRole.Supporting)
+                } else if (visibleProjections.isEmpty()) {
+                    UiText(
+                        "No models changed by override rules. Choose Show all ${projections.size} to inspect every model.",
+                        UiTextRole.Supporting,
+                    )
+                } else {
+                    for (projection in visibleProjections) {
+                        key(projection.effective.slug.value) {
+                            EffectiveModelRow(projection)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. Danger zone
+        renderer.Section("Danger zone") {
+            UiText(
+                "Deleting this provider removes its stored credentials and model overrides.",
+                UiTextRole.Supporting,
+            )
+            UiActions {
+                renderer.Action(
+                    label = "Delete provider",
+                    onClick = { viewModel.requestDeleteProvider(provider.id) },
+                    enabled = !state.detailUpdating,
+                    autoFocus = false,
+                    role = UiActionRole.Destructive,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EffectiveModelRow(projection: EffectiveModelProjection) {
+    UiColumn {
+        UiText(projection.effective.slug.value)
+        UiText(projection.metricsSummary(), UiTextRole.Supporting)
+        for (warning in projection.warnings) {
+            UiText(warning.displayText(), UiTextRole.Error)
+        }
+    }
+}
+
+@Composable
 public actual fun ProvidersSettingsDialogHost(
     viewModel: ProvidersSettingsViewModel,
-    renderer: SettingsRenderer,
+    renderer: PasswordSettingsRenderer,
     loginAvailable: Boolean,
     frame: ProvidersDialogFrameSlot,
     usageResetFrame: ProvidersDialogFrameSlot,
 ) {
     val state by viewModel.state.collectAsState()
+    val usageReset by viewModel.usageReset.collectAsState()
     if (state.closed) return
 
     when (val dialog = state.dialog) {
-        ProvidersSettingsDialog.Hidden -> Unit
-        is ProvidersSettingsDialog.ProviderDetails -> key(viewModel, dialog.token) {
-            val entry = state.providerCatalogs.firstOrNull { it.provider.id == dialog.providerId }
-            if (entry != null) {
-                ProviderDetailsModal(
-                    dialog = dialog,
-                    entry = entry,
-                    testState = state.testStates[entry.provider.id],
-                    refreshState = state.catalogRefreshStates[entry.provider.id],
-                    renderer = renderer,
-                    loginAvailable = loginAvailable,
-                    viewModel = viewModel,
-                    frame = frame,
-                )
-            }
-        }
-        is ProvidersSettingsDialog.EditProvider -> key(viewModel, dialog.token) {
-            ProviderEditorModal(
+        ProvidersDialog.Hidden -> Unit
+        is ProvidersDialog.AddCodexApi -> key(viewModel, dialog.token) {
+            AddCodexApiModal(
                 dialog = dialog,
                 renderer = renderer,
                 viewModel = viewModel,
                 frame = frame,
             )
         }
-        is ProvidersSettingsDialog.DeleteProvider -> key(viewModel, dialog.token) {
+        is ProvidersDialog.EditConnection -> key(viewModel, dialog.token) {
+            EditConnectionModal(
+                dialog = dialog,
+                renderer = renderer,
+                viewModel = viewModel,
+                frame = frame,
+            )
+        }
+        is ProvidersDialog.EditImageModel -> key(viewModel, dialog.token) {
+            EditImageModelModal(
+                dialog = dialog,
+                renderer = renderer,
+                viewModel = viewModel,
+                frame = frame,
+            )
+        }
+        is ProvidersDialog.AddExtraModel -> key(viewModel, dialog.token) {
+            AddExtraModelModal(
+                dialog = dialog,
+                renderer = renderer,
+                viewModel = viewModel,
+                frame = frame,
+            )
+        }
+        is ProvidersDialog.EditRule -> key(viewModel, dialog.token) {
+            val entry = state.providerCatalogs.firstOrNull { it.provider.id == dialog.providerId }
+            EditRuleModal(
+                dialog = dialog,
+                entry = entry,
+                renderer = renderer,
+                viewModel = viewModel,
+                frame = frame,
+            )
+        }
+        is ProvidersDialog.DeleteProvider -> key(viewModel, dialog.token) {
             val dismiss = { viewModel.dismissDialog(dialog.token) }
             frame("Delete provider", dismiss) {
                 UiColumn {
                     UiText("Delete '${dialog.provider.label}'?")
-                    UiText(
-                        "Bound tool routing or session defaults pointing to this provider will degrade until reassigned.",
+                    UiProse(
+                        "Global default routing (new sessions, session titles, web search, and image generation) will automatically reassign to another available provider, or become Disabled if none remains. Existing sessions bound to this provider will become ExecutionUnavailable and require explicit switching.",
                         UiTextRole.Supporting,
                     )
-                    dialog.error?.let { UiText(it, UiTextRole.Error) }
+                    dialog.error?.let { UiProse(it, UiTextRole.Error) }
                     UiActions {
-                        UiAction("Cancel", onClick = dismiss, enabled = !dialog.deleting, autoFocus = true)
+                        UiAction("Cancel", onClick = dismiss, enabled = !dialog.deleting)
                         UiAction(
                             label = if (dialog.deleting) "Deleting…" else "Delete",
                             onClick = { viewModel.confirmDeleteProvider(dialog.token) },
@@ -222,34 +714,31 @@ public actual fun ProvidersSettingsDialogHost(
                 }
             }
         }
-        is ProvidersSettingsDialog.AcpClientDetails -> key(viewModel, dialog.token) {
-            val client = state.acpClients.firstOrNull { it.id == dialog.clientId }
-            if (client != null) {
-                AcpClientDetailsModal(
-                    dialog = dialog,
-                    client = client,
-                    viewModel = viewModel,
-                    frame = frame,
-                )
+        is ProvidersDialog.EditAcpClient -> key(viewModel, dialog.token) {
+            val existingClient = dialog.draft.clientId?.let { id ->
+                state.acpClients.firstOrNull { it.id == id }
             }
-        }
-        is ProvidersSettingsDialog.EditAcpClient -> key(viewModel, dialog.token) {
-            AcpClientEditorModal(
+            EditAcpClientModal(
                 dialog = dialog,
+                existingClient = existingClient,
                 environments = state.environments,
                 renderer = renderer,
                 viewModel = viewModel,
                 frame = frame,
             )
         }
-        is ProvidersSettingsDialog.DeleteAcpClient -> key(viewModel, dialog.token) {
+        is ProvidersDialog.DeleteAcpClient -> key(viewModel, dialog.token) {
             val dismiss = { viewModel.dismissDialog(dialog.token) }
             frame("Delete ACP client", dismiss) {
                 UiColumn {
-                    UiText("Delete '${dialog.client.name}'?")
-                    dialog.error?.let { UiText(it, UiTextRole.Error) }
+                    UiText("Delete ACP client '${dialog.client.name}'?")
+                    UiText(
+                        "Existing sessions bound to this client will require switching to another provider.",
+                        UiTextRole.Supporting,
+                    )
+                    dialog.error?.let { UiProse(it, UiTextRole.Error) }
                     UiActions {
-                        UiAction("Cancel", onClick = dismiss, enabled = !dialog.deleting, autoFocus = true)
+                        UiAction("Cancel", onClick = dismiss, enabled = !dialog.deleting)
                         UiAction(
                             label = if (dialog.deleting) "Deleting…" else "Delete",
                             onClick = { viewModel.confirmDeleteAcpClient(dialog.token) },
@@ -262,312 +751,123 @@ public actual fun ProvidersSettingsDialogHost(
         }
     }
 
-    val usageReset by viewModel.usageReset.collectAsState()
-    usageReset?.let { resetVm ->
-        key(resetVm) {
-            UsageResetContent(resetVm) { title, dismiss, content ->
-                usageResetFrame(title, dismiss, content)
-            }
+    usageReset?.let { child ->
+        key(child) {
+            UsageResetContent(child, usageResetFrame)
         }
     }
 }
 
 @Composable
-private fun ProviderDetailsModal(
-    dialog: ProvidersSettingsDialog.ProviderDetails,
-    entry: ProviderCatalogEntry,
-    testState: ProviderConnectionTestState?,
-    refreshState: ProviderModelRefreshState?,
-    renderer: SettingsRenderer,
-    loginAvailable: Boolean,
-    viewModel: ProvidersSettingsViewModel,
-    frame: ProvidersDialogFrameSlot,
-) {
-    val provider = entry.provider
-    val dismiss = { viewModel.dismissDialog(dialog.token) }
-    val hasLlm = ProviderCapability.Llm in provider.capabilities
-    val hasImage = ProviderCapability.Image in provider.capabilities
-    val maxCaps = provider.protocol.maxCapabilities()
-    val testing = testState == ProviderConnectionTestState.Testing
-
-    frame(provider.label, dismiss) {
-        UiColumn {
-            UiText("Protocol: ${provider.protocol.settingsLabel()}", UiTextRole.Supporting)
-            when (provider.protocol) {
-                ProviderProtocol.ChatGptOAuth -> {
-                    UiText("Account: ${provider.oauthIdentityLabel()}", UiTextRole.Supporting)
-                }
-                ProviderProtocol.CodexApi -> {
-                    provider.baseUrl?.let { UiText("Base URL: $it", UiTextRole.Supporting) }
-                    provider.apiKeyMasked?.let { UiText("API key: $it", UiTextRole.Supporting) }
-                }
-            }
-            if (provider.health == ProviderHealth.RefreshFailed) {
-                UiText(
-                    "Status: ${provider.lastError ?: "Refresh failed"}",
-                    UiTextRole.Error,
-                )
-            } else {
-                UiText("Status: Active", UiTextRole.Supporting)
-            }
-            if (hasImage) {
-                UiText("Image model: ${provider.imageModel ?: "Default"}", UiTextRole.Supporting)
-            }
-            if (provider.customModels.isNotEmpty()) {
-                val formatted = provider.customModels.joinToString(", ") { spec ->
-                    if (spec.contextWindowTokens != null) "${spec.id} (${spec.contextWindowTokens})" else spec.id
-                }
-                UiText("Custom models: $formatted", UiTextRole.Supporting)
-            }
-
-            renderer.Item(
-                label = "Capabilities",
-                supportingText = if (provider.protocol == ProviderProtocol.CodexApi) {
-                    "Codex API providers support LLM and Image capabilities."
-                } else {
-                    null
-                },
-                enabled = !dialog.updating,
-            ) {
-                for (capability in ProviderCapability.entries) {
-                    if (capability in maxCaps) {
-                        val checked = capability in provider.capabilities
-                        renderer.InlineToggle(
-                            label = capability.settingsLabel(),
-                            contentDescription = "${provider.label} ${capability.settingsLabel()} capability",
-                            checked = checked,
-                            onChange = { next ->
-                                viewModel.toggleProviderCapability(provider.id, capability, next)
-                            },
-                            enabled = !dialog.updating,
-                        )
-                    }
-                }
-            }
-
-            if (hasLlm) {
-                val currentKind = provider.compactionStrategy.toKind()
-                val summaryDetail = (provider.compactionStrategy as? ProviderCompactionStrategy.LocalSummary)
-                    ?.summaryModel
-                    ?.let { "Summary model: ${it.value}. Use Edit to change." }
-                renderer.Choice(
-                    fieldKey = ProvidersChoiceField.CompactionStrategy.name,
-                    label = "Compaction",
-                    options = CompactionStrategyKind.entries.map {
-                        UiChoiceOption(it.name, it.settingsLabel())
-                    },
-                    selectedKey = currentKind.name,
-                    onSelect = { selected ->
-                        CompactionStrategyKind.entries.firstOrNull { it.name == selected }?.let { kind ->
-                            val strategy = when (kind) {
-                                CompactionStrategyKind.RemoteV2 -> ProviderCompactionStrategy.RemoteV2
-                                CompactionStrategyKind.LocalSummary -> {
-                                    val existing = (provider.compactionStrategy as? ProviderCompactionStrategy.LocalSummary)
-                                        ?.summaryModel
-                                    ProviderCompactionStrategy.LocalSummary(existing)
-                                }
-                                CompactionStrategyKind.Disabled -> ProviderCompactionStrategy.Disabled
-                            }
-                            viewModel.setProviderCompactionStrategy(provider.id, strategy)
-                        }
-                    },
-                    enabled = !dialog.updating,
-                    supportingText = summaryDetail,
-                )
-            }
-
-            when (testState) {
-                null -> Unit
-                ProviderConnectionTestState.Testing ->
-                    UiText("Testing connection…", UiTextRole.Supporting)
-                is ProviderConnectionTestState.Completed -> {
-                    val res = testState.result
-                    if (res.ok) {
-                        val modelsText = if (res.modelCount == 1) "1 model" else "${res.modelCount} models"
-                        UiText("Connection OK ($modelsText, ${res.latencyMs} ms).", UiTextRole.Supporting)
-                    } else {
-                        UiText(res.message ?: "Connection test failed.", UiTextRole.Error)
-                    }
-                }
-                is ProviderConnectionTestState.Failed ->
-                    UiText(testState.message, UiTextRole.Error)
-            }
-
-            if (hasLlm) {
-                ModelCatalogStatusContent(
-                    state = ModelCatalogSettingsState(
-                        status = entry.catalogStatus,
-                        refreshing = refreshState?.refreshing == true,
-                        lastRefreshOutcome = refreshState?.lastOutcome,
-                        retryAfterAt = refreshState?.retryAfterAt,
-                    ),
-                    onRefresh = { viewModel.refreshProviderModels(provider.id) },
-                )
-                refreshState?.error?.let { UiProse(it, UiTextRole.Error) }
-            }
-
-            if (provider.protocol == ProviderProtocol.ChatGptOAuth) {
-                AccountUsageContent(
-                    state = AccountUsageState(usage = dialog.usage),
-                    onRefresh = { viewModel.refreshProviderUsage(provider.id) },
-                    onUseReset = { viewModel.requestProviderUsageReset(provider.id) },
-                )
-            }
-
-            dialog.error?.let { UiText(it, UiTextRole.Error) }
-
-            UiActions {
-                UiAction(
-                    label = if (testing) "Testing…" else "Test",
-                    onClick = { viewModel.testProviderConnection(provider.id) },
-                    enabled = !testing && !dialog.updating,
-                )
-                UiAction(
-                    label = "Edit",
-                    onClick = { viewModel.openEditProvider(provider.id) },
-                    enabled = !dialog.updating,
-                )
-                if (provider.protocol == ProviderProtocol.ChatGptOAuth) {
-                    UiAction(
-                        label = "Re-login",
-                        onClick = { viewModel.requestReloginProvider(provider.id) },
-                        enabled = loginAvailable && !dialog.updating,
-                    )
-                }
-                UiAction(
-                    label = "Delete",
-                    onClick = { viewModel.requestDeleteProvider(provider.id) },
-                    enabled = !dialog.updating,
-                    role = UiActionRole.Destructive,
-                )
-                UiAction("Close", onClick = dismiss)
-            }
-        }
-    }
-}
-
-@Composable
-private fun ProviderEditorModal(
-    dialog: ProvidersSettingsDialog.EditProvider,
-    renderer: SettingsRenderer,
+private fun AddCodexApiModal(
+    dialog: ProvidersDialog.AddCodexApi,
+    renderer: PasswordSettingsRenderer,
     viewModel: ProvidersSettingsViewModel,
     frame: ProvidersDialogFrameSlot,
 ) {
     val draft = dialog.draft
+    val editable = !dialog.saving
     val dismiss = { viewModel.dismissDialog(dialog.token) }
-    val maxCaps = draft.protocol.maxCapabilities()
-    val title = if (draft.isNew) "Add Codex API provider" else "Edit provider"
+    val allowedCaps = ProviderProtocol.CodexApi.maxCapabilities()
 
-    frame(title, dismiss) {
+    frame("Add Codex API provider", dismiss) {
         UiColumn {
-            UiText("Protocol: ${draft.protocol.settingsLabel()}", UiTextRole.Supporting)
             renderer.TextField(
-                token = "provider-label-${dialog.token}",
+                token = "add-codex-label-${dialog.token}",
                 label = "Label",
                 value = draft.label,
                 autoFocus = true,
-                onChange = { value -> viewModel.updateProviderDraft(dialog.token) { it.copy(label = value) } },
+                onChange = { value ->
+                    viewModel.updateAddCodexApiDraft(dialog.token) { it.copy(label = value) }
+                },
             )
-            if (draft.protocol == ProviderProtocol.CodexApi) {
-                renderer.TextField(
-                    token = "provider-base-url-${dialog.token}",
-                    label = "Base URL",
-                    value = draft.baseUrl,
-                    autoFocus = false,
-                    onChange = { value -> viewModel.updateProviderDraft(dialog.token) { it.copy(baseUrl = value) } },
-                )
-                renderer.TextField(
-                    token = "provider-api-key-${dialog.token}",
-                    label = if (draft.isNew) "API key" else "API key (leave blank to keep current)",
-                    value = draft.apiKey,
-                    autoFocus = false,
-                    onChange = { value -> viewModel.updateProviderDraft(dialog.token) { it.copy(apiKey = value) } },
-                )
-            }
+            renderer.TextField(
+                token = "add-codex-baseurl-${dialog.token}",
+                label = "Base URL",
+                value = draft.baseUrl,
+                autoFocus = false,
+                onChange = { value ->
+                    viewModel.updateAddCodexApiDraft(dialog.token) { it.copy(baseUrl = value) }
+                },
+            )
+            renderer.PasswordField(
+                token = "add-codex-apikey-${dialog.token}",
+                label = "API key",
+                value = draft.apiKey,
+                autoFocus = false,
+                onChange = { value ->
+                    viewModel.updateAddCodexApiDraft(dialog.token) { it.copy(apiKey = value) }
+                },
+            )
             renderer.Item(
                 label = "Capabilities",
-                supportingText = null,
-                enabled = !dialog.saving,
+                supportingText = "Codex API supports LLM and Image.",
+                enabled = editable,
             ) {
-                for (capability in ProviderCapability.entries) {
-                    if (capability in maxCaps) {
-                        val checked = capability in draft.capabilities
-                        renderer.InlineToggle(
-                            label = capability.settingsLabel(),
-                            contentDescription = "Provider ${capability.settingsLabel()} capability",
-                            checked = checked,
-                            onChange = { next ->
-                                viewModel.updateProviderDraft(dialog.token) { current ->
-                                    val nextCaps = if (next) {
-                                        current.capabilities + capability
-                                    } else {
-                                        current.capabilities - capability
-                                    }
-                                    if (nextCaps.isEmpty()) current else current.copy(capabilities = nextCaps)
-                                }
-                            },
-                            enabled = !dialog.saving,
-                        )
-                    }
+                for (cap in ProviderCapability.entries) {
+                    if (cap !in allowedCaps) continue
+                    val checked = cap in draft.capabilities
+                    renderer.InlineToggle(
+                        label = cap.settingsLabel(),
+                        contentDescription = "${cap.settingsLabel()} capability",
+                        checked = checked,
+                        onChange = { next ->
+                            viewModel.updateAddCodexApiDraft(dialog.token) { cur ->
+                                val updated = if (next) cur.capabilities + cap else cur.capabilities - cap
+                                cur.copy(capabilities = updated)
+                            }
+                        },
+                        enabled = editable,
+                    )
                 }
             }
             if (ProviderCapability.Llm in draft.capabilities) {
                 renderer.Choice(
                     fieldKey = ProvidersChoiceField.CompactionStrategy.name,
-                    label = "Compaction",
-                    options = CompactionStrategyKind.entries.map {
-                        UiChoiceOption(it.name, it.settingsLabel())
-                    },
+                    label = "Compaction strategy",
+                    options = listOf(
+                        UiChoiceOption(CompactionStrategyKind.RemoteV2.name, "Remote V2"),
+                        UiChoiceOption(CompactionStrategyKind.LocalSummary.name, "Local summary"),
+                        UiChoiceOption(CompactionStrategyKind.Disabled.name, "Disabled"),
+                    ),
                     selectedKey = draft.compactionKind.name,
-                    onSelect = { selected ->
-                        CompactionStrategyKind.entries.firstOrNull { it.name == selected }?.let { kind ->
-                            viewModel.updateProviderDraft(dialog.token) { it.copy(compactionKind = kind) }
-                        }
+                    onSelect = { picked ->
+                        val kind = CompactionStrategyKind.entries.firstOrNull { it.name == picked } ?: return@Choice
+                        viewModel.updateAddCodexApiDraft(dialog.token) { it.copy(compactionKind = kind) }
                     },
-                    enabled = !dialog.saving,
-                    supportingText = null,
+                    enabled = editable,
+                    supportingText = "Remote V2 encrypted compaction cannot migrate directly across providers and fails without automatic downgrade.",
                 )
                 if (draft.compactionKind == CompactionStrategyKind.LocalSummary) {
                     renderer.TextField(
-                        token = "provider-summary-model-${dialog.token}",
+                        token = "add-codex-summary-${dialog.token}",
                         label = "Summary model (optional)",
                         value = draft.summaryModel,
                         autoFocus = false,
                         onChange = { value ->
-                            viewModel.updateProviderDraft(dialog.token) { it.copy(summaryModel = value) }
-                        },
-                    )
-                }
-                if (draft.protocol == ProviderProtocol.CodexApi) {
-                    renderer.TextField(
-                        token = "provider-custom-models-${dialog.token}",
-                        label = "Custom models (optional, comma-separated, id or id:contextWindow)",
-                        value = draft.customModelsText,
-                        autoFocus = false,
-                        onChange = { value ->
-                            viewModel.updateProviderDraft(dialog.token) { it.copy(customModelsText = value) }
+                            viewModel.updateAddCodexApiDraft(dialog.token) { it.copy(summaryModel = value) }
                         },
                     )
                 }
             }
             if (ProviderCapability.Image in draft.capabilities) {
                 renderer.TextField(
-                    token = "provider-image-model-${dialog.token}",
+                    token = "add-codex-image-${dialog.token}",
                     label = "Image model (optional)",
                     value = draft.imageModel,
                     autoFocus = false,
                     onChange = { value ->
-                        viewModel.updateProviderDraft(dialog.token) { it.copy(imageModel = value) }
+                        viewModel.updateAddCodexApiDraft(dialog.token) { it.copy(imageModel = value) }
                     },
                 )
             }
-            dialog.error?.let { UiText(it, UiTextRole.Error) }
+            dialog.error?.let { UiProse(it, UiTextRole.Error) }
             UiActions {
-                UiAction("Cancel", onClick = dismiss, enabled = !dialog.saving)
+                UiAction("Cancel", onClick = dismiss, enabled = editable)
                 UiAction(
                     label = if (dialog.saving) "Saving…" else "Save",
-                    onClick = { viewModel.saveProviderDraft(dialog.token) },
-                    enabled = !dialog.saving,
+                    onClick = { viewModel.saveAddCodexApi(dialog.token) },
+                    enabled = editable,
                     role = UiActionRole.Primary,
                 )
             }
@@ -576,90 +876,382 @@ private fun ProviderEditorModal(
 }
 
 @Composable
-private fun AcpClientDetailsModal(
-    dialog: ProvidersSettingsDialog.AcpClientDetails,
-    client: AcpClientConfig,
+private fun EditConnectionModal(
+    dialog: ProvidersDialog.EditConnection,
+    renderer: PasswordSettingsRenderer,
     viewModel: ProvidersSettingsViewModel,
     frame: ProvidersDialogFrameSlot,
 ) {
+    val draft = dialog.draft
+    val editable = !dialog.saving
     val dismiss = { viewModel.dismissDialog(dialog.token) }
-    val envLabel = client.environmentName.ifBlank { client.environmentId }
-    val argsText = client.args.joinToString(" ").ifEmpty { "None" }
-    val optionsById = client.cachedConfigOptions.associateBy { it.id }
-    val defaultsText = client.defaults.entries.joinToString(", ") { (id, value) ->
-        val option = optionsById[id]
-        "${option?.name?.ifBlank { id } ?: id}: ${option?.displayValue(value) ?: value}"
-    }.ifEmpty { "None" }
-    val cachedText = client.cachedConfigOptions.joinToString(", ") { option ->
-        "${option.name.ifBlank { option.id }}: ${option.displayValue(option.currentValue)}"
-    }.ifEmpty { "None" }
+    val title = if (draft.protocol == ProviderProtocol.CodexApi) "Edit connection" else "Rename provider"
 
-    frame("ACP client details", dismiss) {
+    frame(title, dismiss) {
         UiColumn {
-            UiText("Name: ${client.name}", UiTextRole.Supporting)
-            UiText("Environment: $envLabel", UiTextRole.Supporting)
-            UiText(client.environmentConnectivityLabel(), UiTextRole.Supporting)
-            UiText("Command: ${client.command}", UiTextRole.Supporting)
-            UiText("Arguments: $argsText", UiTextRole.Supporting)
-            AcpPrivilegeWarning(client.args)
-            UiText("Defaults: $defaultsText", UiTextRole.Supporting)
-            UiText("Cached options: $cachedText", UiTextRole.Supporting)
-            dialog.probedOptionNames?.let { names ->
-                UiText("Probed: ${names.joinToString(", ").ifEmpty { "no options advertised" }}", UiTextRole.Supporting)
+            renderer.TextField(
+                token = "edit-conn-label-${dialog.token}-${dialog.expectedGeneration}",
+                label = "Label",
+                value = draft.label,
+                autoFocus = true,
+                onChange = { value ->
+                    viewModel.updateConnectionDraft(dialog.token) { it.copy(label = value) }
+                },
+            )
+            if (draft.protocol == ProviderProtocol.CodexApi) {
+                renderer.TextField(
+                    token = "edit-conn-baseurl-${dialog.token}-${dialog.expectedGeneration}",
+                    label = "Base URL",
+                    value = draft.baseUrl,
+                    autoFocus = false,
+                    onChange = { value ->
+                        viewModel.updateConnectionDraft(dialog.token) { it.copy(baseUrl = value) }
+                    },
+                )
+                renderer.PasswordField(
+                    token = "edit-conn-apikey-${dialog.token}-${dialog.expectedGeneration}",
+                    label = "API key (leave blank to keep current)",
+                    value = draft.apiKey,
+                    autoFocus = false,
+                    onChange = { value ->
+                        viewModel.updateConnectionDraft(dialog.token) { it.copy(apiKey = value) }
+                    },
+                )
             }
-            dialog.probeError?.let { UiProse(it, UiTextRole.Error) }
+            dialog.error?.let { UiProse(it, UiTextRole.Error) }
             UiActions {
+                if (dialog.generationConflict) {
+                    UiAction(
+                        label = "Reload",
+                        onClick = { viewModel.reloadDialog(dialog.token) },
+                        enabled = editable,
+                        role = UiActionRole.Secondary,
+                    )
+                }
+                UiAction("Cancel", onClick = dismiss, enabled = editable)
                 UiAction(
-                    label = "Edit",
-                    onClick = { viewModel.openEditAcpClient(client.id) },
-                    enabled = !dialog.probing,
+                    label = if (dialog.saving) "Saving…" else "Save",
+                    onClick = { viewModel.saveConnectionDraft(dialog.token) },
+                    enabled = editable,
+                    role = UiActionRole.Primary,
                 )
-                UiAction(
-                    label = if (dialog.probing) "Probing options…" else "Probe options",
-                    onClick = { viewModel.probeAcpClientOptions(client.id) },
-                    enabled = client.online && !dialog.probing,
-                )
-                UiAction(
-                    label = "Delete",
-                    onClick = { viewModel.requestDeleteAcpClient(client.id) },
-                    enabled = !dialog.probing,
-                    role = UiActionRole.Destructive,
-                )
-                UiAction("Close", onClick = dismiss)
             }
         }
     }
 }
 
 @Composable
-private fun AcpClientEditorModal(
-    dialog: ProvidersSettingsDialog.EditAcpClient,
+private fun EditImageModelModal(
+    dialog: ProvidersDialog.EditImageModel,
+    renderer: SettingsRenderer,
+    viewModel: ProvidersSettingsViewModel,
+    frame: ProvidersDialogFrameSlot,
+) {
+    val editable = !dialog.saving
+    val dismiss = { viewModel.dismissDialog(dialog.token) }
+
+    frame("Edit image model", dismiss) {
+        UiColumn {
+            renderer.TextField(
+                token = "edit-image-model-${dialog.token}-${dialog.expectedGeneration}",
+                label = "Image model (leave blank for default)",
+                value = dialog.imageModel,
+                autoFocus = true,
+                onChange = { value -> viewModel.updateImageModelDraft(dialog.token, value) },
+            )
+            dialog.error?.let { UiProse(it, UiTextRole.Error) }
+            UiActions {
+                if (dialog.generationConflict) {
+                    UiAction(
+                        label = "Reload",
+                        onClick = { viewModel.reloadDialog(dialog.token) },
+                        enabled = editable,
+                        role = UiActionRole.Secondary,
+                    )
+                }
+                UiAction("Cancel", onClick = dismiss, enabled = editable)
+                UiAction(
+                    label = if (dialog.saving) "Saving…" else "Save",
+                    onClick = { viewModel.saveImageModel(dialog.token) },
+                    enabled = editable,
+                    role = UiActionRole.Primary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AddExtraModelModal(
+    dialog: ProvidersDialog.AddExtraModel,
+    renderer: SettingsRenderer,
+    viewModel: ProvidersSettingsViewModel,
+    frame: ProvidersDialogFrameSlot,
+) {
+    val editable = !dialog.saving
+    val dismiss = { viewModel.dismissDialog(dialog.token) }
+
+    frame("Add extra model ID", dismiss) {
+        UiColumn {
+            renderer.TextField(
+                token = "add-extra-model-${dialog.token}-${dialog.expectedGeneration}",
+                label = "Model ID",
+                value = dialog.modelId,
+                autoFocus = true,
+                onChange = { value -> viewModel.updateAddExtraModelDraft(dialog.token, value) },
+            )
+            UiText(
+                "Exact model slug to append to this provider's base catalog. Wildcards (*) are not allowed.",
+                UiTextRole.Supporting,
+            )
+            dialog.error?.let { UiProse(it, UiTextRole.Error) }
+            UiActions {
+                if (dialog.generationConflict) {
+                    UiAction(
+                        label = "Reload",
+                        onClick = { viewModel.reloadDialog(dialog.token) },
+                        enabled = editable,
+                        role = UiActionRole.Secondary,
+                    )
+                }
+                UiAction("Cancel", onClick = dismiss, enabled = editable)
+                UiAction(
+                    label = if (dialog.saving) "Adding…" else "Add",
+                    onClick = { viewModel.saveAddExtraModel(dialog.token) },
+                    enabled = editable,
+                    role = UiActionRole.Primary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditRuleModal(
+    dialog: ProvidersDialog.EditRule,
+    entry: ProviderCatalogEntry?,
+    renderer: SettingsRenderer,
+    viewModel: ProvidersSettingsViewModel,
+    frame: ProvidersDialogFrameSlot,
+) {
+    val draft = dialog.draft
+    val editable = !dialog.saving
+    val dismiss = { viewModel.dismissDialog(dialog.token) }
+    val ruleIndex = dialog.ruleIndex
+    val title = if (ruleIndex == null) "Add override rule" else "Edit override rule #${ruleIndex + 1}"
+    val existingRules = entry?.provider?.modelOverrides.orEmpty()
+
+    frame(title, dismiss) {
+        UiColumn {
+            renderer.TextField(
+                token = "rule-pattern-${dialog.token}-${dialog.expectedGeneration}",
+                label = "Pattern (exact slug or * wildcard)",
+                value = draft.pattern,
+                autoFocus = true,
+                onChange = { value ->
+                    viewModel.updateRuleDraft(dialog.token) { it.copy(pattern = value) }
+                },
+            )
+            renderer.TextField(
+                token = "rule-ctx-${dialog.token}-${dialog.expectedGeneration}",
+                label = "Context window (e.g. 256k, 1m)",
+                value = draft.contextWindowText,
+                autoFocus = false,
+                onChange = { value ->
+                    viewModel.updateRuleDraft(dialog.token) { it.copy(contextWindowText = value) }
+                },
+            )
+            if (draft.contextWindowText.isNotBlank()) {
+                val parsed = parseHumanTokenCount(draft.contextWindowText)
+                if (parsed != null) {
+                    UiText("Parsed context window: ${parsed.groupedDecimal()} tokens", UiTextRole.Supporting)
+                } else {
+                    UiText("Invalid token count. Use a positive integer or decimal k/m suffix.", UiTextRole.Error)
+                }
+            }
+            renderer.TextField(
+                token = "rule-pct-${dialog.token}-${dialog.expectedGeneration}",
+                label = "Usable % (1-100)",
+                value = draft.usablePercentText,
+                autoFocus = false,
+                onChange = { value ->
+                    viewModel.updateRuleDraft(dialog.token) { it.copy(usablePercentText = value) }
+                },
+            )
+            if (draft.usablePercentText.isNotBlank()) {
+                val parsed = draft.usablePercentText.trim().toLongOrNull()
+                if (parsed == null || parsed !in 1L..100L) {
+                    UiText("Usable % must be an integer between 1 and 100.", UiTextRole.Error)
+                }
+            }
+            renderer.TextField(
+                token = "rule-auto-${dialog.token}-${dialog.expectedGeneration}",
+                label = "Auto-compaction limit (e.g. 200k)",
+                value = draft.autoCompactionLimitText,
+                autoFocus = false,
+                onChange = { value ->
+                    viewModel.updateRuleDraft(dialog.token) { it.copy(autoCompactionLimitText = value) }
+                },
+            )
+            if (draft.autoCompactionLimitText.isNotBlank()) {
+                val parsed = parseHumanTokenCount(draft.autoCompactionLimitText)
+                if (parsed != null) {
+                    UiText("Parsed auto-compaction limit: ${parsed.groupedDecimal()} tokens", UiTextRole.Supporting)
+                } else {
+                    UiText("Invalid token count. Use a positive integer or decimal k/m suffix.", UiTextRole.Error)
+                }
+            }
+
+            // Live match & before -> after preview against baseModels
+            if (entry != null) {
+                RuleLivePreviewSection(
+                    entry = entry,
+                    ruleIndex = ruleIndex,
+                    draft = draft,
+                )
+            }
+
+            dialog.error?.let { UiProse(it, UiTextRole.Error) }
+            UiActions {
+                if (ruleIndex != null) {
+                    UiAction(
+                        label = "Move up",
+                        onClick = { viewModel.moveRuleInDialog(dialog.token, -1) },
+                        enabled = editable && ruleIndex > 0,
+                    )
+                    UiAction(
+                        label = "Move down",
+                        onClick = { viewModel.moveRuleInDialog(dialog.token, 1) },
+                        enabled = editable && ruleIndex < existingRules.lastIndex,
+                    )
+                    UiAction(
+                        label = "Remove",
+                        onClick = { viewModel.removeRuleInDialog(dialog.token) },
+                        enabled = editable,
+                        role = UiActionRole.Destructive,
+                    )
+                }
+                if (dialog.generationConflict) {
+                    UiAction(
+                        label = "Reload",
+                        onClick = { viewModel.reloadDialog(dialog.token) },
+                        enabled = editable,
+                        role = UiActionRole.Secondary,
+                    )
+                }
+                UiAction("Cancel", onClick = dismiss, enabled = editable)
+                UiAction(
+                    label = if (dialog.saving) "Saving…" else "Save",
+                    onClick = { viewModel.saveRuleDraft(dialog.token) },
+                    enabled = editable,
+                    role = UiActionRole.Primary,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RuleLivePreviewSection(
+    entry: ProviderCatalogEntry,
+    ruleIndex: Int?,
+    draft: RuleDraft,
+) {
+    val trimmedPattern = draft.pattern.trim()
+    val baseModels = entry.baseModels
+    val matchedBase = if (trimmedPattern.isEmpty()) {
+        emptyList()
+    } else {
+        baseModels.filter { matchesModelPattern(trimmedPattern, it.slug.value) }
+    }
+    UiText("Live preview (${matchedBase.size}/${baseModels.size} matched)", UiTextRole.Title)
+    if (trimmedPattern.isEmpty()) {
+        UiText("Enter a pattern to preview matching models.", UiTextRole.Supporting)
+        return
+    }
+    if (matchedBase.isEmpty()) {
+        UiText("Matches 0 models in this provider's base catalog.", UiTextRole.Supporting)
+        return
+    }
+
+    val existingRules = entry.provider.modelOverrides
+    val baselineRules = if (ruleIndex != null && ruleIndex in existingRules.indices) {
+        existingRules.filterIndexed { idx, _ -> idx != ruleIndex }
+    } else {
+        existingRules
+    }
+    val draftRule = tryBuildPreviewRule(draft)
+    val previewRules = if (draftRule == null) {
+        null
+    } else if (ruleIndex != null && ruleIndex in existingRules.indices) {
+        existingRules.toMutableList().apply { set(ruleIndex, draftRule) }
+    } else {
+        existingRules + draftRule
+    }
+
+    for (base in matchedBase) {
+        key(base.slug.value) {
+            if (previewRules == null) {
+                UiText(base.slug.value, UiTextRole.Supporting)
+            } else {
+                val before = projectEffectiveModel(
+                    baseModel = base,
+                    rules = baselineRules,
+                    catalogSource = entry.catalogStatus.source,
+                )
+                val after = projectEffectiveModel(
+                    baseModel = base,
+                    rules = previewRules,
+                    catalogSource = entry.catalogStatus.source,
+                )
+                UiText("${base.slug.value}: ${formatProjectionDiff(before, after)}")
+                for (warning in after.warnings) {
+                    UiText(warning.displayText(), UiTextRole.Error)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun EditAcpClientModal(
+    dialog: ProvidersDialog.EditAcpClient,
+    existingClient: AcpClientConfig?,
     environments: List<EnvironmentDescriptor>,
     renderer: SettingsRenderer,
     viewModel: ProvidersSettingsViewModel,
     frame: ProvidersDialogFrameSlot,
 ) {
     val draft = dialog.draft
+    val editable = !dialog.saving && !dialog.probing
     val dismiss = { viewModel.dismissDialog(dialog.token) }
-    val title = if (draft.isNew) "Add ACP client" else "Edit ACP client"
-    val editable = !dialog.saving
-    val launchEditable = editable && draft.isNew
+    val title = if (draft.isNew) {
+        "Add ACP client"
+    } else {
+        "ACP client: ${draft.name.ifBlank { draft.clientId.orEmpty() }}"
+    }
 
     frame(title, dismiss) {
         UiColumn {
+            if (existingClient != null) {
+                val envLabel = existingClient.environmentName.ifBlank { existingClient.environmentId }
+                UiText(
+                    "$envLabel (${existingClient.environmentConnectivityLabel()})",
+                    UiTextRole.Supporting,
+                )
+            }
             renderer.TextField(
                 token = "acp-name-${dialog.token}",
                 label = "Name",
                 value = draft.name,
                 autoFocus = true,
-                onChange = { value -> viewModel.updateAcpClientDraft(dialog.token) { it.copy(name = value) } },
+                onChange = { value ->
+                    viewModel.updateAcpClientDraft(dialog.token) { it.copy(name = value) }
+                },
             )
             val envOptions = buildList {
-                for (env in environments) {
-                    val id = env.environmentId.value
-                    val base = env.displayName.ifBlank { id }
-                    val label = if (env.status == EnvironmentStatus.Offline) "$base (offline)" else base
-                    add(UiChoiceOption(id, label))
+                for (env in environments.filter { !draft.isNew || it.status == EnvironmentStatus.Online }) {
+                    add(UiChoiceOption(env.environmentId.value, env.settingsDisplayLabel()))
                 }
                 if (draft.environmentId.isNotBlank() && environments.none { it.environmentId.value == draft.environmentId }) {
                     add(UiChoiceOption(draft.environmentId, draft.environmentId))
@@ -670,48 +1262,71 @@ private fun AcpClientEditorModal(
                 label = "Environment",
                 options = envOptions,
                 selectedKey = draft.environmentId.ifBlank { "Select an environment" },
-                onSelect = { id -> viewModel.updateAcpClientDraft(dialog.token) { it.copy(environmentId = id) } },
-                enabled = launchEditable,
+                onSelect = { envId ->
+                    viewModel.updateAcpClientDraft(dialog.token) { it.copy(environmentId = envId) }
+                },
+                enabled = editable && envOptions.isNotEmpty(),
                 supportingText = when {
                     !draft.isNew -> "Add a new ACP client to use a different environment, command, or arguments."
-                    environments.isEmpty() -> "Connect an execution environment in Settings first."
+                    envOptions.isEmpty() -> "Connect an execution environment in Settings first."
                     else -> null
                 },
             )
-            if (launchEditable) {
-                renderer.TextField(
-                    token = "acp-command-${dialog.token}",
-                    label = "Command",
-                    value = draft.command,
-                    autoFocus = false,
-                    onChange = { value -> viewModel.updateAcpClientDraft(dialog.token) { it.copy(command = value) } },
-                )
-                renderer.TextField(
-                    token = "acp-args-${dialog.token}",
-                    label = "Arguments",
-                    value = draft.argsText,
-                    autoFocus = false,
-                    onChange = { value -> viewModel.updateAcpClientDraft(dialog.token) { it.copy(argsText = value) } },
-                )
-            } else {
-                UiText("Command: ${draft.command}", UiTextRole.Supporting)
-                UiText("Arguments: ${draft.argsText.ifBlank { "None" }}", UiTextRole.Supporting)
-            }
-            AcpPrivilegeWarning(draft.argsText.split(Regex("\\s+")))
+            renderer.TextField(
+                token = "acp-cmd-${dialog.token}",
+                label = "Command",
+                value = draft.command,
+                autoFocus = false,
+                onChange = { value ->
+                    viewModel.updateAcpClientDraft(dialog.token) { it.copy(command = value) }
+                },
+            )
+            renderer.TextField(
+                token = "acp-args-${dialog.token}",
+                label = "Arguments (space-separated)",
+                value = draft.argsText,
+                autoFocus = false,
+                onChange = { value ->
+                    viewModel.updateAcpClientDraft(dialog.token) { it.copy(argsText = value) }
+                },
+            )
+            val parsedArgs = draft.argsText.trim().split(Regex("\\s+")).filter(String::isNotEmpty)
+            AcpPrivilegeWarning(parsedArgs)
 
-            UiText("Default options (optional)", UiTextRole.Title)
+            if (existingClient != null) {
+                renderer.SectionHeader("Probed options") {
+                    renderer.Action(
+                        label = if (dialog.probing) "Probing…" else "Probe options",
+                        onClick = { viewModel.probeAcpClientOptions(existingClient.id) },
+                        enabled = editable && existingClient.online,
+                        autoFocus = false,
+                        role = UiActionRole.Normal,
+                    )
+                }
+                if (!existingClient.online) {
+                    UiText("Environment is offline; connect it to probe live options.", UiTextRole.Supporting)
+                }
+                dialog.probeError?.let { UiProse(it, UiTextRole.Error) }
+            }
+
+            UiText("Default config options", UiTextRole.Title)
             val cachedIds = draft.cachedConfigOptions.map { it.id }.toSet()
             for (option in draft.cachedConfigOptions) {
                 key(option.id) {
                     val savedValue = draft.defaults[option.id]
-                    val choices = option.options.map { UiChoiceOption("value:${it.value}", it.name) }
-                    val unlisted = savedValue?.takeUnless { v -> option.options.any { it.value == v } }
+                    val choiceOptions = buildList {
+                        add(UiChoiceOption("", "Agent default"))
+                        option.options.forEach { choice ->
+                            add(UiChoiceOption("value:${choice.value}", choice.name.ifBlank { choice.value }))
+                        }
+                        if (savedValue != null && option.options.none { it.value == savedValue }) {
+                            add(UiChoiceOption("value:$savedValue", option.displayValue(savedValue)))
+                        }
+                    }
                     renderer.Choice(
                         fieldKey = "$ProvidersAcpDefaultChoicePrefix${option.id}",
-                        label = option.name,
-                        options = listOf(UiChoiceOption("", "Use client default")) +
-                            choices +
-                            listOfNotNull(unlisted?.let { UiChoiceOption("value:$it", it) }),
+                        label = option.name.ifBlank { option.id },
+                        options = choiceOptions,
                         selectedKey = savedValue?.let { "value:$it" }.orEmpty(),
                         onSelect = { picked ->
                             val nextVal = picked.takeIf(String::isNotEmpty)?.removePrefix("value:")
@@ -747,8 +1362,16 @@ private fun AcpClientEditorModal(
                 }
             }
 
-            dialog.error?.let { UiText(it, UiTextRole.Error) }
+            dialog.error?.let { UiProse(it, UiTextRole.Error) }
             UiActions {
+                if (existingClient != null) {
+                    UiAction(
+                        label = "Delete",
+                        onClick = { viewModel.requestDeleteAcpClient(existingClient.id) },
+                        enabled = editable,
+                        role = UiActionRole.Destructive,
+                    )
+                }
                 UiAction("Cancel", onClick = dismiss, enabled = !dialog.saving)
                 UiAction(
                     label = if (dialog.saving) "Saving…" else "Save",
@@ -775,35 +1398,128 @@ private fun buildToolRoutingOptions(
     }
 }
 
-private fun ProviderSummary.trailingBadge(): String =
-    if (health == ProviderHealth.RefreshFailed) "Refresh failed" else protocol.settingsLabel()
+private fun buildSummaryModelOptions(
+    entry: ProviderCatalogEntry,
+    selected: OpenAiModelId?,
+): List<UiChoiceOption> = buildList {
+    add(UiChoiceOption("", "Session model"))
+    val seen = LinkedHashSet<String>()
+    for (model in entry.models) {
+        if (seen.add(model.slug.value)) {
+            add(UiChoiceOption(model.slug.value, model.displayName.ifBlank { model.slug.value }))
+        }
+    }
+    if (selected != null && seen.add(selected.value)) {
+        add(UiChoiceOption(selected.value, selected.value))
+    }
+}
+
+private fun ProviderSummary.overviewIdentity(): String = when (protocol) {
+    ProviderProtocol.ChatGptOAuth -> oauthIdentityLabel()
+    ProviderProtocol.CodexApi -> extractUrlHost(baseUrl) ?: "Codex API"
+}
+
+private fun ProviderSummary.overviewBadge(entry: ProviderCatalogEntry): String {
+    if (health == ProviderHealth.RefreshFailed) return "Refresh failed"
+    if (ProviderCapability.Llm in capabilities && entry.catalogStatus.lastAttempt?.succeeded == false) {
+        return "Refresh failed"
+    }
+    return protocol.settingsLabel()
+}
 
 private fun ProviderSummary.oauthIdentityLabel(): String {
     val identity = email ?: accountId ?: "Signed in"
     return planType?.rawValue?.let { "$identity ($it)" } ?: identity
 }
 
-private fun ProviderSummary.supportingSummary(testState: ProviderConnectionTestState?): String {
-    val head = when (protocol) {
-        ProviderProtocol.ChatGptOAuth -> oauthIdentityLabel()
-        ProviderProtocol.CodexApi -> listOfNotNull(baseUrl, apiKeyMasked).joinToString(" | ").ifEmpty { "Codex API" }
+internal fun extractUrlHost(url: String?): String? {
+    val trimmed = url?.trim()?.takeIf(String::isNotEmpty) ?: return null
+    val afterScheme = trimmed.substringAfter("://", missingDelimiterValue = trimmed)
+    val authority = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+    val hostPort = authority.substringAfterLast('@')
+    if (hostPort.isEmpty()) return null
+    return if (hostPort.startsWith('[')) {
+        val end = hostPort.indexOf(']')
+        if (end >= 0) hostPort.substring(0, end + 1) else hostPort
+    } else {
+        hostPort.substringBefore(':')
+    }.takeIf(String::isNotEmpty)
+}
+
+private fun ProviderModelOverrideRule.naturalSummary(): String = buildList {
+    contextWindow?.let { add("Context ${it.groupedDecimal()}") }
+    effectiveContextWindowPercent?.let { add("usable $it%") }
+    autoCompactionTokenLimit?.let { add("auto-compact ${it.groupedDecimal()}") }
+}.joinToString("; ")
+
+private fun EffectiveModelProjection.metricsSummary(): String {
+    val ctx = contextWindow?.groupedDecimal() ?: "unknown"
+    val usable = effectiveContextWindow?.groupedDecimal() ?: "unknown"
+    val compact = compactionThreshold?.groupedDecimal() ?: "none"
+    return "Context $ctx (${contextWindowSource.displayLabel()}); usable $usable ($effectiveContextWindowPercent%, ${effectiveContextWindowPercentSource.displayLabel()}); auto-compact $compact (${autoCompactionTokenLimitSource.displayLabel()})"
+}
+
+private fun formatProjectionDiff(
+    before: EffectiveModelProjection,
+    after: EffectiveModelProjection,
+): String {
+    val changes = buildList {
+        if (before.contextWindow != after.contextWindow) {
+            add("Context ${before.contextWindow.formatTokens()} -> ${after.contextWindow.formatTokens()}")
+        }
+        if (before.effectiveContextWindowPercent != after.effectiveContextWindowPercent ||
+            before.effectiveContextWindow != after.effectiveContextWindow) {
+            add(
+                "usable ${before.effectiveContextWindow.formatTokens()} (${before.effectiveContextWindowPercent}%) -> ${after.effectiveContextWindow.formatTokens()} (${after.effectiveContextWindowPercent}%)",
+            )
+        }
+        if (before.compactionThreshold != after.compactionThreshold) {
+            add("auto-compact ${before.compactionThreshold.formatTokens()} -> ${after.compactionThreshold.formatTokens()}")
+        }
     }
-    val caps = ProviderCapability.entries
-        .filter { it in capabilities }
-        .joinToString(", ") { it.settingsLabel() }
-    val detail = when {
-        ProviderCapability.Llm in capabilities -> compactionStrategy.settingsLabel()
-        ProviderCapability.Image in capabilities && imageModel != null -> imageModel
-        else -> null
+    return if (changes.isNotEmpty()) {
+        changes.joinToString("; ")
+    } else {
+        "No effective change (Context ${after.contextWindow.formatTokens()}; usable ${after.effectiveContextWindow.formatTokens()}; auto-compact ${after.compactionThreshold.formatTokens()})"
     }
-    val testNote = when (testState) {
-        null -> null
-        ProviderConnectionTestState.Testing -> "Testing…"
-        is ProviderConnectionTestState.Completed ->
-            if (testState.result.ok) "Test OK (${testState.result.modelCount} models)" else "Test failed"
-        is ProviderConnectionTestState.Failed -> "Test failed"
+}
+
+private fun tryBuildPreviewRule(draft: RuleDraft): ProviderModelOverrideRule? {
+    val pattern = draft.pattern.trim().takeIf(String::isNotEmpty) ?: return null
+    val ctx = if (draft.contextWindowText.isBlank()) null else parseHumanTokenCount(draft.contextWindowText) ?: return null
+    val pct = if (draft.usablePercentText.isBlank()) null else {
+        draft.usablePercentText.trim().toLongOrNull()?.takeIf { it in 1L..100L } ?: return null
     }
-    return listOfNotNull(head, caps, detail, testNote).joinToString(" | ")
+    val auto = if (draft.autoCompactionLimitText.isBlank()) null else parseHumanTokenCount(draft.autoCompactionLimitText) ?: return null
+    if (ctx == null && pct == null && auto == null) return null
+    return ProviderModelOverrideRule(
+        pattern = pattern,
+        contextWindow = ctx,
+        effectiveContextWindowPercent = pct,
+        autoCompactionTokenLimit = auto,
+    )
+}
+
+private fun ModelFieldSource.displayLabel(): String = when (this) {
+    is ModelFieldSource.Rule -> "rule #${index + 1}"
+    ModelFieldSource.Catalog -> "catalog"
+    ModelFieldSource.BuiltIn -> "built-in"
+    ModelFieldSource.Fallback -> "fallback"
+}
+
+private fun ModelOverrideWarning.displayText(): String = when (this) {
+    ModelOverrideWarning.RaisedAboveCatalog -> "Warning: Raises above catalog context window."
+    ModelOverrideWarning.AutoLimitCappedAtNinetyPercent -> "Warning: Capped at 90% of resolved context window."
+    ModelOverrideWarning.UsableWindowBelowAutoLimit -> "Warning: Usable window < auto-compact threshold."
+}
+
+private fun Long?.formatTokens(): String = this?.groupedDecimal() ?: "none"
+
+private fun Long.groupedDecimal(): String {
+    val raw = toString()
+    val sign = raw.takeWhile { it == '-' }
+    val digits = raw.removePrefix(sign)
+    return sign + digits.reversed().chunked(3).joinToString(",").reversed()
 }
 
 private fun AcpClientConfig.environmentConnectivityLabel(): String =

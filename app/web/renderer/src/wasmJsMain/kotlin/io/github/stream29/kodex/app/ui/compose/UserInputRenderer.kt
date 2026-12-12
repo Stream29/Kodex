@@ -6,6 +6,8 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -18,6 +20,11 @@ import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.app.ui.*
@@ -29,41 +36,47 @@ internal fun rememberComposeUserInputRenderer(): UserInputRenderer = remember { 
 private class ComposeUserInputRenderer : UserInputRenderer {
     @Composable
     override fun Frame(
-        askId: AskId, revision: Long, questionCount: Int, content: @Composable (UserInputRenderScope) -> Unit,
+        askId: AskId, questionCount: Int, initialFocus: UserInputFocusTarget?,
+        content: @Composable (UserInputRenderScope) -> Unit,
     ) {
         key(askId) {
             val freeForms = List(questionCount) { rememberUiEditorFocusHandle() }
-            val focus = remember(questionCount) { ComposeUserInputFocus(questionCount, freeForms) }
+            val focus = remember(questionCount) { ComposeUserInputFocus(freeForms, initialFocus) }
             val controls = remember(focus) { ComposeUserInputScope(focus) }
             Column(
                 Modifier.fillMaxWidth().heightIn(max = 600.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) { content(controls) }
-            SideEffect { focus.applyPending() }
-            LaunchedEffect(focus.pending, revision) {
-                if (focus.applyPending()) return@LaunchedEffect
-                repeat(3) { withFrameNanos { }; if (focus.applyPending()) return@LaunchedEffect }
+            val pending = focus.pending
+            if (pending != null) LaunchedEffect(focus, pending) {
+                withFrameNanos { }
+                if (focus.pending == pending) {
+                    focus.pending = null
+                    focus.tryFocus(pending)
+                }
             }
         }
     }
 }
 
 @Stable
-private class ComposeUserInputFocus(count: Int, val freeForms: List<UiEditorFocusHandle>) {
-    val options = List(count) { FocusRequester() }
+private class ComposeUserInputFocus(
+    val freeForms: List<UiEditorFocusHandle>,
+    initial: UserInputFocusTarget?,
+) {
+    val options = List(freeForms.size) { FocusRequester() }
     val submit = FocusRequester()
-    var pending by mutableStateOf<UserInputFocusTarget?>(null)
-    fun request(target: UserInputFocusTarget) { pending = target; applyPending() }
-    fun applyPending(): Boolean {
-        val target = pending ?: return true
-        val focused = when (target) {
-            is UserInputFocusTarget.Option -> options.getOrNull(target.index)?.tryRequest()
-            is UserInputFocusTarget.FreeForm -> freeForms.getOrNull(target.index)?.requestFocus()
-            UserInputFocusTarget.Submit -> submit.tryRequest()
-        } == true
-        if (focused) { pending = null; return true }
-        return false
+    var pending by mutableStateOf(initial)
+
+    fun request(target: UserInputFocusTarget) {
+        pending = if (tryFocus(target) || target is UserInputFocusTarget.Option) null else target
     }
+
+    fun tryFocus(target: UserInputFocusTarget): Boolean = when (target) {
+        is UserInputFocusTarget.Option -> options.getOrNull(target.index)?.tryRequest()
+        is UserInputFocusTarget.FreeForm -> freeForms.getOrNull(target.index)?.requestFocus()
+        UserInputFocusTarget.Submit -> submit.tryRequest()
+    } == true
 }
 
 private fun FocusRequester.tryRequest(): Boolean = try {
@@ -107,25 +120,44 @@ private class ComposeUserInputQuestion(
     @Composable
     override fun Option(
         label: String, description: String, selected: Boolean, enabled: Boolean,
-        autoFocus: Boolean, first: Boolean, onClick: () -> Unit,
+        multiSelect: Boolean, first: Boolean, onClick: () -> Unit,
     ) {
-        UserInputChoiceRow(label, description, selected, enabled, onClick,
-            if (first) Modifier.focusRequester(optionFocus) else Modifier)
-        LaunchedEffect(autoFocus, enabled) {
-            if (autoFocus && enabled) { withFrameNanos { }; optionFocus.tryRequest() }
-        }
-    }
-    @Composable
-    override fun Other(selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
-        UserInputChoiceRow("Other", "", selected, enabled, onClick)
+        UserInputChoiceRow(
+            label, description, selected, enabled, onClick,
+            modifier = if (first) Modifier.focusRequester(optionFocus) else Modifier,
+            multiSelect = multiSelect,
+        )
     }
     @Composable
     override fun FreeForm(
-        text: String, enabled: Boolean, autoFocus: Boolean, onChange: (String) -> Boolean, onSubmitted: () -> Unit,
+        text: String, enabled: Boolean, isSecret: Boolean, onChange: (String) -> Boolean, onSubmitted: () -> Unit,
     ) {
+        val label = "Answer for $questionId"
         WithUiEditorFocus(freeFormFocus) {
-            UiTextInput(text, { onChange(it) }, label = "Answer for $questionId", enabled = enabled,
-                autoFocus = autoFocus, onSubmit = onSubmitted)
+            Box(Modifier.fillMaxWidth().height(56.dp)) {
+                if (isSecret) {
+                    val requester = remember { FocusRequester() }
+                    val interactive = enabled && !isUiEditorObscured()
+                    val admitted by rememberUpdatedState(interactive)
+                    val edit by rememberUpdatedState(onChange)
+                    val submit by rememberUpdatedState(onSubmitted)
+                    BindUiEditorFocus { admitted && requester.tryRequest() }
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = { if (admitted) edit(it) },
+                        modifier = Modifier.fillMaxWidth().focusRequester(requester)
+                            .semantics { contentDescription = label },
+                        label = { Text(label) },
+                        enabled = interactive,
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { if (admitted) submit() }),
+                    )
+                } else {
+                    UiTextInput(text, { onChange(it) }, label = label, enabled = enabled, onSubmit = onSubmitted)
+                }
+            }
         }
     }
 }
@@ -134,7 +166,7 @@ private class ComposeUserInputQuestion(
 internal fun UserInputChoiceRow(
     label: String, description: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    multiSelect: Boolean = false,
+    multiSelect: Boolean,
 ) {
     val admitted by rememberUpdatedState(enabled)
     val invoke by rememberUpdatedState(onClick)

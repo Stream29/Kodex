@@ -292,7 +292,7 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
             )
 
             // agent complete (no --agent) targets identity.host with identity.host.invocationId
-            val completeResp = postAgentCli(listOf("agent", "complete"))
+            val completeResp = postAgentCli(listOf("agent", "complete", "--success"))
             assertEquals(HttpStatusCode.OK, completeResp.status)
             assertEquals(fixture.host.agentId to fixture.host.invocationId, fixture.fake.lastCompleteCall)
 

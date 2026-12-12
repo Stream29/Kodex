@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.agent.contract
 
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -15,7 +15,7 @@ import kotlinx.coroutines.flow.asStateFlow
  */
 public interface AgentShellSession : AutoCloseable {
     public val sessionId: Int
-    public val arguments: ExecCommandArguments
+    public val arguments: SpawnTerminalArguments
     public val exitCode: StateFlow<Int?>
     public val completed: StateFlow<Boolean>
 
@@ -80,39 +80,6 @@ public sealed interface AgentHistoryActionState {
     ) : AgentHistoryActionState {
         init {
             require(requestId > 0) { "An Agent history request id must be positive." }
-        }
-    }
-}
-
-/**
- * Synchronization status for an Agent's background workspace observation (`A35` / `G39`).
- *
- * When [Unsynced], the last confirmed workspace snapshot is retained for viewing only and must not
- * be treated as a fresh baseline for workspace edits until synchronization is re-confirmed.
- */
-public sealed interface AgentWorkspaceSyncState {
-    /** Workspace observation and change notifications are healthy and up to date. */
-    public data object Synced : AgentWorkspaceSyncState
-
-    /** A workspace refresh or recovery attempt is currently in progress. */
-    public data object Refreshing : AgentWorkspaceSyncState
-
-    /**
-     * Background workspace refresh or group-change notification failed; the last confirmed
-     * workspace snapshot is retained for viewing until re-confirmed.
-     *
-     * @property detail Safe diagnostic summary without raw sensitive payloads.
-     * @property errorCode Optional machine-readable error code when reported.
-     * @property requestId Optional backend request correlation ID when reported.
-     * @throws IllegalArgumentException when [detail] is blank.
-     */
-    public data class Unsynced(
-        public val detail: String,
-        public val errorCode: String? = null,
-        public val requestId: String? = null,
-    ) : AgentWorkspaceSyncState {
-        init {
-            require(detail.isNotBlank()) { "A workspace sync failure detail must not be blank." }
         }
     }
 }

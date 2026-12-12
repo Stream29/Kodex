@@ -5,7 +5,6 @@ import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
-import io.github.stream29.kodex.utils.shellclient.Shell
 import kotlinx.serialization.Serializable
 
 /**
@@ -17,7 +16,6 @@ import kotlinx.serialization.Serializable
  * Nested values reuse their existing domain types.
  *
  * @property toolRouting Global routing for cloud tools (`webSearchProviderId`, `imageProviderId`).
- * @property shell Shell advertised to Agents and used by tools running on the backend.
  * @property contextSources Request-context sources resolved in the backend environment.
  * @property newSession Shared defaults for new Sessions, not a frontend draft or an existing
  * Session's versioned settings.
@@ -27,7 +25,6 @@ import kotlinx.serialization.Serializable
 @Serializable
 public data class BackendSettings(
     public val toolRouting: ToolRoutingSettings = ToolRoutingSettings(),
-    public val shell: Shell,
     public val contextSources: AgentContextSourceSettings,
     public val newSession: KodexNewSessionSettings,
     public val sessionTitle: SessionTitleSettings,

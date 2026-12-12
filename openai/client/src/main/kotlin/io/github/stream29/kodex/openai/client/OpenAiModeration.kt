@@ -100,7 +100,7 @@ public fun ResponsesStreamEvent.toFailureDiagnostic(): OpenAiFailureDiagnostic? 
     is ResponsesStreamEvent.InProgress -> response.missingTerminalDiagnostic()
     is ResponsesStreamEvent.Failed -> OpenAiFailureDiagnostic(
         termination = OpenAiFailureTermination.ResponseFailed,
-        reason = safeFailureReason(response.error?.code) ?: safeFailureReason(response.error?.type),
+        reason = providerFailureReason(response.error?.code, response.error?.type),
         responseId = response.id?.takeIf { it.isNotEmpty() },
         errorCode = response.error?.code,
         errorType = response.error?.type,
@@ -109,7 +109,7 @@ public fun ResponsesStreamEvent.toFailureDiagnostic(): OpenAiFailureDiagnostic? 
     )
     is ResponsesStreamEvent.Incomplete -> OpenAiFailureDiagnostic(
         termination = OpenAiFailureTermination.ResponseIncomplete,
-        reason = safeFailureReason(response.error?.code) ?: safeFailureReason(response.error?.type)
+        reason = providerFailureReason(response.error?.code, response.error?.type)
             ?: safeFailureReason(response.incompleteDetails?.reason),
         responseId = response.id?.takeIf { it.isNotEmpty() },
         errorCode = response.error?.code,
@@ -122,7 +122,7 @@ public fun ResponsesStreamEvent.toFailureDiagnostic(): OpenAiFailureDiagnostic? 
 
 private fun Response.missingTerminalDiagnostic(): OpenAiFailureDiagnostic = OpenAiFailureDiagnostic(
     termination = OpenAiFailureTermination.MissingTerminal,
-    reason = safeFailureReason(error?.code) ?: safeFailureReason(error?.type)
+    reason = providerFailureReason(error?.code, error?.type)
         ?: safeFailureReason(incompleteDetails?.reason),
     responseId = id.takeIf { it.isNotEmpty() },
     errorCode = error?.code,
@@ -131,11 +131,26 @@ private fun Response.missingTerminalDiagnostic(): OpenAiFailureDiagnostic = Open
     incompleteReason = incompleteDetails?.reason,
 )
 
+internal fun providerFailureReason(code: String?, type: String?): OpenAiFailureReason? {
+    val codeReason = safeFailureReason(code)
+    val typeReason = safeFailureReason(type)
+    return when {
+        codeReason == OpenAiFailureReason.ContentPolicyViolation || typeReason == OpenAiFailureReason.ContentPolicyViolation ->
+            OpenAiFailureReason.ContentPolicyViolation
+        codeReason == OpenAiFailureReason.InsufficientQuota || typeReason == OpenAiFailureReason.InsufficientQuota ->
+            OpenAiFailureReason.InsufficientQuota
+        codeReason == OpenAiFailureReason.InvalidEncryptedContent || typeReason == OpenAiFailureReason.InvalidEncryptedContent ->
+            OpenAiFailureReason.InvalidEncryptedContent
+        else -> codeReason ?: typeReason
+    }
+}
+
 internal fun safeFailureReason(value: String?): OpenAiFailureReason? = when (value) {
     "content_policy_violation" -> OpenAiFailureReason.ContentPolicyViolation
     "server_error" -> OpenAiFailureReason.ServerError
     "rate_limit_exceeded" -> OpenAiFailureReason.RateLimitExceeded
-    "insufficient_quota" -> OpenAiFailureReason.InsufficientQuota
+    "insufficient_quota", "usage_limit_reached" -> OpenAiFailureReason.InsufficientQuota
+    "invalid_encrypted_content" -> OpenAiFailureReason.InvalidEncryptedContent
     "invalid_request_error" -> OpenAiFailureReason.InvalidRequest
     "authentication_error" -> OpenAiFailureReason.AuthenticationError
     "context_length_exceeded" -> OpenAiFailureReason.ContextLengthExceeded
@@ -164,6 +179,7 @@ public class OpenAiHttpStreamException(
     cause: Throwable? = null,
 ) : IllegalStateException("OpenAI streaming request failed (HTTP $status).", cause), OpenAiFailureDiagnosticCarrier {
     internal var bodyLimitExceeded: Boolean = false
+    internal var retryAfter: io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter? = null
     override var failureDiagnostic: OpenAiFailureDiagnostic? =
         OpenAiFailureDiagnostic(OpenAiFailureTermination.HttpError, httpStatus = status, requestId = requestId)
         internal set

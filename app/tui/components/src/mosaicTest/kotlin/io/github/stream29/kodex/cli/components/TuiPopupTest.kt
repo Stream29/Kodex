@@ -131,7 +131,10 @@ val tuiPopupTest by testSuite {
                     PopupHarness()
                 }
             }
-            val initial = awaitSnapshot()
+            var initial = awaitSnapshot()
+            if (!initial.contains("\u001B[7m[low   ]\u001B[0m")) {
+                initial = awaitSnapshot()
+            }
 
             val lines = initial.lines()
             assertTrue(lines[4].contains("[low   ]"), initial)

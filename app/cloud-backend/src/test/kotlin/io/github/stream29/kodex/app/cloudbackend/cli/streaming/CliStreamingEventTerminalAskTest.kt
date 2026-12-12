@@ -715,8 +715,6 @@ private class FakeBoundedTerminalBuffer(
             ref = ref,
             environmentId = "env-raw-1",
             environmentName = "workstation",
-            sessionId = 0,
-            registrationNonce = "",
             command = "test",
             cwd = "/repo",
             status = status,

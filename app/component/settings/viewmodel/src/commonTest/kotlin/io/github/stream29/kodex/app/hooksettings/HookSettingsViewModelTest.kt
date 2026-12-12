@@ -3,7 +3,6 @@
 package io.github.stream29.kodex.app.hooksettings
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -12,6 +11,7 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
@@ -132,15 +132,23 @@ val hookSettingsViewModelTest by testSuite {
     test("known duplicate name or stale baseline rejection keeps exact editor for retry") {
         runTest {
             val deps = HookPorts()
-            deps.admission = SettingsWriteAdmission.Rejected("The Hook name is no longer available.")
             val vm = createHookSettingsViewModel(deps, backgroundScope)
             vm.add()
             val editor = vm.editor()
             vm.updateDraft(editor.token) { HookEditorDraft("existing", "echo", environmentId = "env-1") }
             vm.save(editor.token)
             assertSame(editor.token, vm.editor().token)
-            assertEquals("The Hook name is no longer available.", vm.editor().error)
-            assertEquals(0, deps.handles.single().releases)
+            assertEquals("A Hook named 'existing' already exists.", vm.editor().error)
+            assertTrue(deps.accepted.isEmpty())
+            assertEquals("echo", vm.editor().draft.command)
+            deps.hooks.value += deps.hooks.value.single().copy(name = "reserved")
+            vm.details("existing")
+            vm.edit(assertIs<HookSettingsDialog.Details>(vm.state.value.dialog).token)
+            val edit = vm.editor()
+            vm.updateDraft(edit.token) { it.copy(name = "reserved") }
+            vm.save(edit.token)
+            assertEquals("A Hook named 'reserved' already exists.", vm.editor().error)
+            assertEquals(0, deps.handles.last().releases)
             assertTrue(deps.failures.isEmpty())
             vm.close()
         }
@@ -201,26 +209,25 @@ val hookSettingsViewModelTest by testSuite {
             vm.close()
         }
     }
-    test("unknown admission reports once generically and failure survives reopening") {
+    test("a pending save cannot be repeated and failure stays local with the exact draft") {
         runTest {
             val deps = HookPorts()
-            deps.failure = IllegalStateException("private path and remote details")
+            val reply = CompletableDeferred<Unit>()
+            deps.onWrite = { reply.await() }
             val vm = createHookSettingsViewModel(deps, backgroundScope)
             vm.add()
             val token = vm.editor().token
             vm.updateDraft(token) { HookEditorDraft("name", "echo", environmentId = "env-1") }
             vm.save(token)
+            assertTrue(vm.editor().saving)
+            vm.save(token)
+            reply.completeExceptionally(IllegalStateException("private path and remote details"))
             runCurrent()
-            assertEquals(1, deps.failures.size)
-            assertEquals("The Hook configuration could not be queued.", vm.editor().error)
-            assertTrue(vm.state.value.operationFailure)
+            assertTrue(deps.failures.isEmpty())
+            assertTrue(vm.editor().error.orEmpty().startsWith("Save Hook: private path and remote details"))
+            assertEquals("name", vm.editor().draft.name)
+            assertFalse(vm.editor().saving)
             vm.close()
-            val reopened = createHookSettingsViewModel(deps, backgroundScope)
-            assertTrue(reopened.state.value.operationFailure)
-            reopened.dismissFailure()
-            runCurrent()
-            assertFalse(reopened.state.value.operationFailure)
-            reopened.close()
         }
     }
     test("cancellation propagates unchanged without application failure") {
@@ -232,9 +239,10 @@ val hookSettingsViewModelTest by testSuite {
             vm.add()
             val token = vm.editor().token
             vm.updateDraft(token) { HookEditorDraft("name", "echo", environmentId = "env-1") }
-            assertSame(cancelled, assertFailsWith<CancellationException> { vm.save(token) })
+            vm.save(token)
             assertTrue(deps.failures.isEmpty())
-            assertNotNull(vm.editor())
+            assertFalse(vm.editor().saving)
+            assertNull(vm.editor().error)
             vm.close()
         }
     }
@@ -266,7 +274,7 @@ val hookSettingsViewModelTest by testSuite {
             val token = vm.editor().token
             vm.updateDraft(token) { HookEditorDraft("name", "command", environmentId = "env-1") }
             deps.onWrite = { vm.close() }
-            deps.admission = SettingsWriteAdmission.Rejected("No longer accepting.")
+            deps.failure = IllegalStateException("No longer accepting.")
             vm.save(token)
             assertTrue(vm.state.value.closed)
             assertEquals(HookSettingsDialog.Hidden, vm.state.value.dialog)
@@ -292,33 +300,28 @@ private class HookPorts : HookSettingsDependencies {
             status = EnvironmentStatus.Online,
         ),
     ))
-    override val operationFailure = MutableStateFlow(false)
     val handles = mutableListOf<Editor>()
     val accepted = mutableListOf<Pair<NotificationHook?, NotificationHook>>()
     val deleted = mutableListOf<NotificationHook>()
     val failures = mutableListOf<Throwable>()
-    var admission: SettingsWriteAdmission = SettingsWriteAdmission.Accepted
     var failure: Throwable? = null
-    var onWrite: (() -> Unit)? = null
+    var onWrite: (suspend () -> Unit)? = null
     override fun captureEditor(name: String?): HookEditHandle? {
         val original = name?.let { target -> hooks.value.find { it.name == target } ?: return null }
         return Editor(original).also(handles::add)
     }
     inner class Editor(override val original: NotificationHook?) : HookEditHandle {
         var releases = 0
-        override fun save(updated: NotificationHook): SettingsWriteAdmission {
+        override suspend fun save(updated: NotificationHook) {
             onWrite?.invoke()
             failure?.let { throw it }
-            if (admission == SettingsWriteAdmission.Accepted) accepted += original to updated
-            return admission
+            accepted += original to updated
         }
         override fun release() { releases++ }
     }
-    override fun delete(original: NotificationHook): SettingsWriteAdmission {
+    override suspend fun delete(original: NotificationHook) {
         failure?.let { throw it }
-        if (admission == SettingsWriteAdmission.Accepted) deleted += original
-        return admission
+        deleted += original
     }
-    override fun reportFailure(failure: Throwable) { failures += failure; operationFailure.value = true }
-    override fun dismissFailure() { operationFailure.value = false }
+    override fun reportFailure(failure: Throwable) { failures += failure }
 }

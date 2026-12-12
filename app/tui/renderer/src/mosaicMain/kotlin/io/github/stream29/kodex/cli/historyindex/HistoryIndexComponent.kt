@@ -59,7 +59,11 @@ internal fun HistoryIndexSidebarBody(
 
 @Composable
 internal fun MosaicHistoryIndexRowText(
-    presentation: HistoryIndexRowPresentation, hovered: Boolean, pressed: Boolean, graphOverride: String? = null,
+    presentation: HistoryIndexRowPresentation,
+    hovered: Boolean,
+    pressed: Boolean,
+    graphOverride: String? = null,
+    focused: Boolean = false,
 ) {
     val graph = graphOverride ?: when (presentation.position) {
         HistoryIndexRowPosition.Single -> "●"
@@ -71,7 +75,7 @@ internal fun MosaicHistoryIndexRowText(
         value = "$graph ${presentation.summary}",
         modifier = Modifier.fillMaxWidth().background(TuiTheme.colorScheme.surfaceContainer),
         color = TuiTheme.colorScheme.onSurface,
-        textStyle = tuiInteractionTextStyle(hovered = hovered, pressed = pressed, idleTextStyle = TextStyle.Dim),
+        textStyle = tuiInteractionTextStyle(selected = focused, hovered = hovered, pressed = pressed, idleTextStyle = TextStyle.Dim),
     )
 }
 

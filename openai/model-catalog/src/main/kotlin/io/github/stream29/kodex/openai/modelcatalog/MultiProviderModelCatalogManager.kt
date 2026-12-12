@@ -1,12 +1,13 @@
 package io.github.stream29.kodex.openai.modelcatalog
 
-import io.github.stream29.kodex.openai.CustomModelSpec
+import io.github.stream29.kodex.openai.BuiltInModelCatalog
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
+import io.github.stream29.kodex.openai.resolveModelInfo
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -29,7 +30,7 @@ import kotlin.time.TimeSource
 public data class ProviderCatalogConfig(
     public val providerId: String,
     public val target: ProviderTarget?,
-    public val customModels: List<CustomModelSpec> = emptyList(),
+    public val extraModelIds: List<OpenAiModelId> = emptyList(),
     public val enrichWithBuiltIn: Boolean = true,
     public val fallbackModels: List<ModelInfo> = BuiltInModelCatalog,
 ) {
@@ -72,8 +73,9 @@ public fun CoroutineScope.ownedProviderModelCatalog(
 
 /**
  * Dynamically manages per-provider [OpenAiModelCatalogStore] instances keyed by
- * `providerId`, isolating remote model snapshots, diagnostics, backoff, and
- * `customModels` overlays across providers.
+ * `providerId`, isolating remote base model snapshots, diagnostics, backoff, and
+ * `extraModelIds` across providers. Model override rules are applied strictly at
+ * read/projection boundaries rather than inside the catalog store.
  *
  * Closing this manager cancels and closes all managed per-provider catalogs
  * without closing the shared [client].

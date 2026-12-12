@@ -49,16 +49,21 @@ public actual fun collectSessionGroupFocus(viewModel: ApplicationViewModel, fram
 @Composable
 public actual fun ApplicationPersistedSurfaceContent(
     frame: ApplicationFrame, agent: @Composable (AgentViewModel) -> Unit, status: @Composable (String) -> Unit,
+): Unit = ApplicationPersistedSurfaceContent(frame, agent) { detail, _ -> status(detail) }
+
+@Composable
+public actual fun ApplicationPersistedSurfaceContent(
+    frame: ApplicationFrame, agent: @Composable (AgentViewModel) -> Unit,
+    status: @Composable (detail: String, onRetry: (() -> Unit)?) -> Unit,
 ) {
     val selected = frame.navigation.selectedTab ?: return
     key(ApplicationChildKey(selected)) {
         val child = frame.selectedAgent
-        if (child != null) key(ApplicationChildKey(child)) { agent(child) }
-        else status(when (val lifecycle = frame.selectedLifecycle) {
-            is PersistedSessionLifecycleState.Failed -> lifecycle.detail
-            PersistedSessionLifecycleState.Closed -> "Agent view closed."
-            else -> "Loading Agent…"
-        })
+        when (val lifecycle = frame.selectedLifecycle) {
+            is PersistedSessionLifecycleState.Failed -> status(lifecycle.detail, if (lifecycle.retryable) selected::retry else null)
+            PersistedSessionLifecycleState.Closed -> status("Agent view closed.", null)
+            else -> if (child != null) key(ApplicationChildKey(child)) { agent(child) } else status("Loading Agent…", null)
+        }
     }
 }
 
@@ -108,7 +113,7 @@ public actual fun rememberApplicationIndexNavigation(
             agent.historyIndex,
             enterChild = { target, child ->
                 if (target.viewModel === agent.historyIndex) command { source ->
-                    viewModel.enterChild(source, target.index, target.generation, target.revision, child)
+                    viewModel.enterChild(source, target.index, target.generation, target.revision, child, target.ordinal)
                 }
             },
             returnToParent = if (parentId != null) { anchor ->

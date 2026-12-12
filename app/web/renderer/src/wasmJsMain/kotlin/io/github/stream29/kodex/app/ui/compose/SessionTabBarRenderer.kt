@@ -73,7 +73,10 @@ internal fun ComposeApplicationTabBar(
                     command { viewModel.selectTab(target) }
                 }
             },
-            rememberComposeSessionTabBarRenderer(tabMaximum),
+            rememberComposeSessionTabBarRenderer(tabMaximum) { identity ->
+                val target = resolve(identity) ?: return@rememberComposeSessionTabBarRenderer
+                command { viewModel.closeTab(target) }
+            },
             onOpenTabMenu = { request ->
                 val target = resolve(request.identity) ?: return@SessionTabBarContent
                 onOpenTabMenu(ApplicationTabMenuTarget(target, request.label, request.placement))
@@ -112,13 +115,21 @@ internal fun WorkspaceTopBar(
 private val MaximumTabWidth = 260.dp
 
 @Composable
-internal fun rememberComposeSessionTabBarRenderer(tabMaximum: Dp = MaximumTabWidth): SessionTabBarRenderer =
-    remember(tabMaximum) { ComposeSessionTabBarRenderer(tabMaximum) }
+internal fun rememberComposeSessionTabBarRenderer(
+    tabMaximum: Dp = MaximumTabWidth,
+    onClose: ((SessionTabIdentity) -> Unit)? = null,
+): SessionTabBarRenderer {
+    val close = rememberUpdatedState(onClose)
+    return remember(tabMaximum) { ComposeSessionTabBarRenderer(tabMaximum, close) }
+}
 
-private class ComposeSessionTabBarRenderer(private val tabMaximum: Dp) : SessionTabBarRenderer {
+private class ComposeSessionTabBarRenderer(
+    private val tabMaximum: Dp,
+    private val close: State<((SessionTabIdentity) -> Unit)?>,
+) : SessionTabBarRenderer {
     @Composable
     override fun Frame(
-        state: SessionTabBarState, sessions: (@Composable () -> Unit)?,
+        state: SessionTabBarState, leadingAction: (@Composable () -> Unit)?,
         tab: @Composable (SessionTabPresentation, Int) -> Unit,
     ) {
         val scroll = rememberLazyListState()
@@ -199,7 +210,7 @@ private class ComposeSessionTabBarRenderer(private val tabMaximum: Dp) : Session
                 }
                 true
             }, verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                if (sessions != null) Box(Modifier.widthIn(max = sessionsMaximum)) { sessions() }
+                if (leadingAction != null) Box(Modifier.widthIn(max = sessionsMaximum)) { leadingAction() }
                 LazyRow(
                     Modifier.weight(1f, fill = false).pointerInput(scroll, wheelInput, density, layoutDirection) {
                         awaitPointerEventScope {
@@ -244,13 +255,6 @@ private class ComposeSessionTabBarRenderer(private val tabMaximum: Dp) : Session
     }
 
     @Composable
-    override fun Sessions(onClick: () -> Unit) {
-        CompactTextButton(onClick, Modifier.semantics { contentDescription = "Sessions" }) {
-            Text("Sessions", maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-    }
-
-    @Composable
     override fun Tab(
         tab: SessionTabPresentation, selected: Boolean, first: Boolean,
         onSelect: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,
@@ -260,6 +264,18 @@ private class ComposeSessionTabBarRenderer(private val tabMaximum: Dp) : Session
         val colors = MaterialTheme.colorScheme
         val interaction = remember { MutableInteractionSource() }
         val hovered by interaction.collectIsHoveredAsState()
+        val hasClose = close.value != null
+        val closeWidth = 28.dp
+        Row(
+            Modifier.widthIn(max = tabMaximum).onGloballyPositioned { origin.bounds = it.boundsInWindow() }
+                .onPointerEvent(PointerEventType.Press) {
+                    if (it.buttons.isTertiaryPressed && close.value != null) {
+                        it.changes.forEach { change -> change.consume() }
+                        close.value?.invoke(tab.identity)
+                    }
+                },
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
         CompactTextButton(
             onClick = onSelect,
             interactionSource = interaction,
@@ -276,7 +292,7 @@ private class ComposeSessionTabBarRenderer(private val tabMaximum: Dp) : Session
                 },
             ),
             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-            modifier = Modifier.widthIn(max = tabMaximum).onGloballyPositioned { origin.bounds = it.boundsInWindow() }
+            modifier = Modifier.widthIn(max = if (hasClose) (tabMaximum - closeWidth).coerceAtLeast(0.dp) else tabMaximum)
                 .semantics {
                     this[SemanticsProperties.ContentDescription] = listOf(tab.label, "Session tab: ${tab.identity.value}")
                     role = Role.Tab
@@ -306,6 +322,14 @@ private class ComposeSessionTabBarRenderer(private val tabMaximum: Dp) : Session
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
             )
+        }
+        if (hasClose) {
+            CompactTextButton(
+                onClick = { close.value?.invoke(tab.identity) },
+                modifier = Modifier.width(closeWidth).semantics { contentDescription = "Close tab: ${tab.label}" },
+                contentPadding = PaddingValues(0.dp),
+            ) { Text("×") }
+        }
         }
     }
 }

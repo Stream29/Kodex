@@ -19,10 +19,19 @@ import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
+import io.github.stream29.kodex.app.application.contract.FakeWorkspaceFilesPort
+import io.github.stream29.kodex.app.application.contract.DocumentPreviewMode
 import io.github.stream29.kodex.app.application.contract.SubagentGroupKind
 import io.github.stream29.kodex.app.application.contract.SubagentsCatalogEvent
 import io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort
 import io.github.stream29.kodex.app.application.contract.SubagentsSidebarState
+import io.github.stream29.kodex.app.application.contract.WorkspaceDirectoryState
+import io.github.stream29.kodex.app.application.contract.WorkspaceFileTarget
+import io.github.stream29.kodex.app.application.contract.WorkspaceFilesLocation
+import io.github.stream29.kodex.app.application.contract.WorkspaceOpenLocalResult
+import io.github.stream29.kodex.app.application.contract.WorkspaceOpenLocalState
+import io.github.stream29.kodex.app.application.contract.WorkspacePreviewState
+import io.github.stream29.kodex.app.application.contract.WorkspaceReviewPatch
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.*
@@ -61,13 +70,87 @@ import kotlin.time.Instant
 
 class UnifiedApplicationViewModelTest {
     @Test
+    fun filesPickerAndPreviewStayApplicationOwnedThroughTabSwitchAndClose() = runTest {
+        val first = AgentId(1)
+        val second = AgentId(2)
+        val root = FakePersistedSession(first, subagentSettings())
+        val other = FakePersistedSession(second, subagentSettings().copy(cwd = AgentCwd("env-2", "/other-session")))
+        val registry = FakeSessionRegistry(mapOf(first to root, second to other))
+        val inventory = testEnvironment().apply {
+            value += value.single().copy(environmentId = EnvironmentId("env-2"), displayName = "Remote")
+        }
+        val opens = mutableListOf<Triple<String, String, String>>()
+        val vm = createApplicationViewModel(
+            sessions = registry,
+            newSessionFactory = DefaultNewSessionViewModelFactory(
+                { _, _ -> FakeDraftPort(inventory) }, MutableStateFlow(emptyList()), registry, backgroundScope,
+            ),
+            settingsFactory = SettingsViewModelFactory { error("Unused") },
+            loginFactory = OpenAiLoginViewModelFactory { error("Unused") },
+            createDirectoryPicker = { path, envId -> FakeDirectoryPicker(path, envId) },
+            newSessionArguments = NewSessionViewModelArguments(),
+            ownerScope = backgroundScope,
+            workspaceFilesPort = FakeWorkspaceFilesPort(open = { envId, rootDir, path ->
+                opens += Triple(envId, rootDir, path)
+                WorkspaceOpenLocalResult(true, "Launcher accepted")
+            }),
+        )
+        try {
+            val tree = assertNotNull(vm.workspaceFiles)
+            val preview = assertNotNull(vm.workspacePreview)
+            vm.initializeWorkspaceFiles()
+            assertNull(tree.state.value.location)
+            vm.openSession(first)
+            vm.initializeWorkspaceFiles()
+            preview.openFile("env-1", "Local", "/repo", "/repo/page.html")
+            runCurrent()
+            assertEquals(WorkspaceFilesLocation("env-1", "Local", "/repo"), tree.state.value.location)
+            assertIs<WorkspaceDirectoryState.Loaded>(tree.state.value.directories["/repo"])
+            preview.setMode(DocumentPreviewMode.Raw)
+
+            val popup = assertNotNull(vm.openWorkspaceFilesDirectoryPopup())
+            val picker = assertIs<WorkspaceDirectoryViewModel>(popup.viewModel)
+            assertEquals("env-1", picker.draft.value.environmentId)
+            val firstBrowser = picker.picker
+            picker.chooseEnvironment("env-2")
+            assertFalse(picker.select(firstBrowser, "/stale"))
+            vm.openSession(second)
+            vm.closeTab(root)
+            assertSame(other, vm.navigation.value.selectedTab)
+            assertSame(popup, vm.popup.value)
+            assertTrue(picker.select(picker.picker, "/repo"))
+            assertTrue(vm.dismissPopup(popup))
+            vm.initializeWorkspaceFiles()
+            assertEquals(WorkspaceFilesLocation("env-2", "Remote", "/repo"), tree.state.value.location)
+            assertEquals(AgentCwd("env-2", "/other-session"), assertNotNull(other.agent.value).settings.value.cwd)
+
+            preview.openHtmlLocally()
+            runCurrent()
+            val pinned = assertIs<WorkspacePreviewState.File>(preview.state.value)
+            assertEquals(WorkspaceFileTarget("env-1", "Local", "/repo", "/repo/page.html"), pinned.target)
+            assertEquals(DocumentPreviewMode.Raw, pinned.documentMode)
+            assertTrue(assertIs<WorkspaceOpenLocalState.Finished>(pinned.openLocalState).result.started)
+            assertEquals(listOf(Triple("env-1", "/repo", "/repo/page.html")), opens)
+
+            preview.openReview(second, "Second session", "Remote", "Turn 4", listOf(WorkspaceReviewPatch("file", emptyList())))
+            val review = assertIs<WorkspacePreviewState.Review>(preview.state.value)
+            vm.closeTab(other)
+            assertSame(tree, vm.workspaceFiles)
+            assertSame(review, preview.state.value)
+            assertEquals(WorkspaceFilesLocation("env-2", "Remote", "/repo"), tree.state.value.location)
+        } finally {
+            vm.shutdown()
+        }
+    }
+
+    @Test
     fun firstTurnRejectionIsObservedBeforeNavigationAndUntilTabCloses() = runTest {
         val tab = FakePersistedSession(AgentId(42), subagentSettings())
         val registry = FakeSessionRegistry(mapOf(tab.agentId to tab))
         val errors = MutableSharedFlow<TurnError>()
         val draft = FakeDraftPort(testEnvironment(), afterOpen = {
             assertEquals(1, errors.subscriptionCount.value)
-            errors.emit(TurnError("first", "resume", "REJECTED", "First turn rejected"))
+            errors.emit(TurnError("first", "resume", "REJECTED", "First turn rejected\nrequestId=raw"))
         })
         draft.selectProvider(draft.settings.value.cwd, subagentSettings().runner.providerConfig)
         val vm = createApplicationViewModel(
@@ -89,13 +172,13 @@ class UnifiedApplicationViewModelTest {
             val host = assertNotNull(vm.toastHost)
             val initial = host.toasts.value.single()
             assertEquals(FrontendToastSeverity.Error, initial.severity)
-            assertEquals("Agent #42: First turn rejected", initial.message)
+            assertEquals("Agent #42: resume (REJECTED), command first\nFirst turn rejected\nrequestId=raw", initial.message)
             assertEquals("", vm.newSession.composer.state.value.text)
 
             vm.openNewSession()
             errors.emit(TurnError("second", "compact", "REJECTED", "Compaction rejected"))
             runCurrent()
-            assertEquals("Agent #42: Compaction rejected", host.toasts.value.last().message)
+            assertEquals("Agent #42: compact (REJECTED), command second\nCompaction rejected", host.toasts.value.last().message)
             assertTrue(vm.closeTab(tab))
             runCurrent()
             assertEquals(0, errors.subscriptionCount.value)
@@ -182,7 +265,9 @@ class UnifiedApplicationViewModelTest {
             assertEquals(listOf(SubagentGroupKind.AwaitingReply, SubagentGroupKind.AwaitingEvent), before.groups.map { it.kind })
 
             // Completion arrives before the wait statuses have cleared.
-            children = waiting.map { it.copy(completed = true) }
+            children = waiting.map {
+                it.copy(completionStatus = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Success)
+            }
             port.frames.emit(SubagentsCatalogEvent.Refresh)
             runCurrent()
             val group = assertIs<SubagentsSidebarState.Ready>(sidebar.state.value).groups.single()
@@ -339,7 +424,7 @@ class UnifiedApplicationViewModelTest {
                 compactionStrategy = ProviderCompactionStrategy.Disabled,
                 updatedAt = Instant.fromEpochMilliseconds(0),
             ),
-            models = listOf(ModelInfo(OpenAiModelId("gpt-5.4"), "GPT-5.4")),
+            baseModels = listOf(ModelInfo(OpenAiModelId("gpt-5.4"), "GPT-5.4")),
             catalogStatus = ModelCatalogStatus(ModelCatalogSource.Remote, 1),
         )
         val draft = FakeDraftPort(
@@ -605,6 +690,7 @@ private class FakeRuntimeConfiguration : RuntimeConfigurationViewModel {
     )
     override val controls = MutableStateFlow<List<RuntimeMenuControl>>(emptyList())
     override suspend fun select(selection: RuntimeMenuSelection) = RuntimeConfigurationResult.Applied
+    override fun submit(selection: RuntimeMenuSelection) = Unit
     override suspend fun updateModelConfiguration(providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier) =
         RuntimeConfigurationResult.Applied
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) = Unit
@@ -704,16 +790,13 @@ private class FakeAgent(initialSettings: KodexAgentSettings) : AgentViewModel {
     override val state = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.AssistantFinal)
     override val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
     override val head = MutableStateFlow(TimelineHead(RevertClock(0), 0))
-    override val timelineControlFeedback = MutableStateFlow<AgentTimelineControlFeedback?>(null)
     override val tokenCount = MutableStateFlow<Long?>(null)
     override val pendingSteer = MutableStateFlow<List<AgentCommit.Steerable>>(emptyList())
     override val historyAction = MutableStateFlow<AgentHistoryActionState>(AgentHistoryActionState.None)
     override val lifecycle = MutableStateFlow(AgentLifecycleState.Open)
     override val environmentId = MutableStateFlow(initialSettings.cwd.environmentId)
-    override val workspace = MutableStateFlow<AgentCwd?>(
-        initialSettings.cwd,
-    )
-    override val workspaceSyncState = MutableStateFlow<AgentWorkspaceSyncState>(AgentWorkspaceSyncState.Synced)
+    override val coreSync = MutableStateFlow(AgentCoreSyncState.Ready)
+    override fun cancelPendingWorkspace() { pendingWorkspace.value = null }
 
     var reconfiguredEnvironmentId: String? = null
     var reconfiguredCwd: String? = null
@@ -729,7 +812,6 @@ private class FakeAgent(initialSettings: KodexAgentSettings) : AgentViewModel {
         val updated = mutableSettings.value.copy(cwd = targetCwd, runner = AgentRunnerSettings.fresh(targetProviderConfig))
         mutableSettings.value = updated
         environmentId.value = targetCwd.environmentId
-        workspace.value = targetCwd
         return updated
     }
 
@@ -756,7 +838,6 @@ private class FakeAgent(initialSettings: KodexAgentSettings) : AgentViewModel {
     override suspend fun updateServiceTier(serviceTier: ServiceTier) = Unit
     override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) = Unit
     override suspend fun updateModelConfiguration(model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier) = Unit
-    override suspend fun submit(content: List<ContentItem>) = Unit
     override fun resume() = Unit
     override fun cancel() = Unit
     override fun clearPending() = Unit

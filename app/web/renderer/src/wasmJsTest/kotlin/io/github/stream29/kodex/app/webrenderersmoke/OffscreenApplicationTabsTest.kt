@@ -161,12 +161,12 @@ internal open class NavigationSession(
     constructor(rootAgentId: Int, name: String, agent: AgentViewModel) : this(AgentId(rootAgentId), name, agent)
     override val name = MutableStateFlow(name)
     override val rootAgent = MutableStateFlow<AgentViewModel?>(agent)
-    override val lifecycle: StateFlow<PersistedSessionLifecycleState> get() = unused()
+    override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
     var closeCount = 0
     override fun close() { closeCount++ }
     override suspend fun rename(name: String): Unit = unused()
-    override suspend fun readCreatedAt(): Instant? = unused()
-    override suspend fun readUpdatedAt(): Instant? = unused()
+    override suspend fun readCreatedAt(): Instant? = null
+    override suspend fun readUpdatedAt(): Instant? = null
     override suspend fun shutdown(): Unit = unused()
     private fun unused(): Nothing = error("Unexpected Session API in navigation wiring fixture")
 }

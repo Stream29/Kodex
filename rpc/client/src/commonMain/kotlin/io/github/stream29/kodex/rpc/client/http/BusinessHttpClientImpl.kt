@@ -76,7 +76,7 @@ internal class HttpBusinessClient(
         send(route, prepared.request())
 
     private suspend fun <P, B, R> send(route: BusinessHttpRoute<P, B, R>, request: BusinessHttpRequest): R =
-        withReplyContext(route.id, request.requestId) {
+        withReplyContext(route.id, request) {
           timed(route.wait + BusinessHttpClientDeadlineGrace, "waiting for ${route.id} response") {
             coroutineScope {
                 transport.open(this, request).use { reply ->
@@ -158,7 +158,7 @@ internal class HttpBusinessClient(
         request: BusinessHttpRequest,
         healthy: () -> Unit,
         onValue: suspend (R) -> Boolean,
-    ) = withReplyContext(route.id, request.requestId) { coroutineScope {
+    ) = withReplyContext(route.id, request) { coroutineScope {
         if (mux != null && route.isMultiplexableStream()) {
             if (mux.stream(route, prepared, request.requestId, healthy, onValue)) return@coroutineScope
         }
@@ -216,18 +216,21 @@ internal class RejectedReply(
         BusinessCallException(failure, routeId, diagnostic, cause, error ?: ambiguousCommandError)
 }
 
-internal inline fun <T> withReplyContext(routeId: String, requestId: String, block: () -> T): T =
+internal inline fun <T> withReplyContext(routeId: String, request: BusinessHttpRequest, block: () -> T): T =
     try { block() } catch (failure: RejectedReply) {
         val sourceRoute = failure.routeId?.takeIf { it != routeId }
-        val detail = if (sourceRoute == null) failure.detail else listOfNotNull(
-            failure.detail, "source route=$sourceRoute; $routeId requestId=$requestId",
-        ).joinToString("; ")
+        val target = "${request.method} ${request.target}"
+        val detail = listOfNotNull(
+            failure.detail,
+            target.takeUnless { failure.detail?.contains(it) == true || failure.cause?.message?.contains(it) == true },
+            sourceRoute?.let { "source route=$it; $routeId requestId=${request.requestId}" },
+        ).joinToString("; ").ifEmpty { null }
         throw RejectedReply(
             failure.error, failure.transient, failure.ambiguousCommandError,
-            routeId, detail, failure.cause, failure.requestId ?: requestId,
+            routeId, detail, failure.cause, failure.requestId ?: request.requestId,
         )
     } catch (failure: BusinessTransportUnavailable) {
-        throw BusinessTransportUnavailable("HTTP call $routeId; requestId=$requestId", failure)
+        throw BusinessTransportUnavailable("HTTP call $routeId ${request.method} ${request.target}; requestId=${request.requestId}", failure)
     }
 
 private suspend inline fun <T> sessionAttempt(
@@ -351,9 +354,9 @@ private suspend fun BusinessHttpReply.unexpectedReply(
         else -> "unrecognized Content-Type"
     }
     var diagnosticCause = cause
-    // Keep bounded, non-JSON intermediary diagnostics for directory reads. Do not sample responses
-    // to auth, provider, settings, or other requests that may carry secret-bearing payloads.
-    val sample = if (route.scope == BusinessScope.Directory && content in setOf("text/html", "text/plain")) {
+    val transient = status in setOf(502, 503, 504) && replyMediaType() != BusinessJsonContentType
+    // Proxy diagnostics are bounded and must not include reflected credentials.
+    val sample = if ((transient || route.scope == BusinessScope.Directory) && content in setOf("text/html", "text/plain")) {
         val bytes = ByteArray(512)
         var count = 0
         try {
@@ -372,10 +375,13 @@ private suspend fun BusinessHttpReply.unexpectedReply(
         // including references cut off at the end of the bounded read.
         text.takeUnless { proxyCredentialMarker.containsMatchIn(it) }.orEmpty()
     } else ""
+    val detail = "${request.method} ${request.target}: Unexpected HTTP $status ($content): $reason" +
+        if (sample.isEmpty()) "" else "\n$sample"
     return RejectedReply(
-        null, transient = status in setOf(502, 503, 504), routeId = route.id,
-        detail = "Unexpected HTTP $status ($content): $reason" + if (sample.isEmpty()) "" else "\n$sample",
-        cause = diagnosticCause, requestId = request.requestId,
+        null, transient = transient, routeId = route.id,
+        detail = detail.takeUnless { transient },
+        cause = if (transient) BusinessTransportUnavailable(detail, diagnosticCause) else diagnosticCause,
+        requestId = request.requestId,
     )
 }
 
@@ -431,20 +437,29 @@ private suspend fun BusinessHttpReply.readBounded(limit: Int): ByteArray {
     }
 }
 
-internal class SseReader(private val reply: BusinessHttpReply) {
+internal class SseReader(
+    private val reply: BusinessHttpReply,
+    private val timeSource: TimeSource = TimeSource.Monotonic,
+) {
     private val chunk = ByteArray(8192)
     private var pos = 0
     private var end = 0
 
-    suspend fun frame(limit: Int, wait: Duration, allowEof: Boolean): ByteArray? {
-        val startTime = TimeSource.Monotonic.markNow()
+    suspend fun frame(
+        limit: Int, wait: Duration, allowEof: Boolean,
+        onBusinessStart: (suspend () -> Unit)? = null,
+    ): ByteArray? {
+        val startTime = timeSource.markNow()
+        val maxFrameWait = wait * 3
+        var lastProgress = startTime
         val frame = Buffer()
         var newline = false
         // Error frames are checked against their own smaller budget before JSON decoding.
         var budget = limit
         while (true) {
             if (pos == end) {
-                end = timed(wait - startTime.elapsedNow(), "reading SSE frame (HTTP ${reply.status})") {
+                val budget = minOf(wait - lastProgress.elapsedNow(), maxFrameWait - startTime.elapsedNow())
+                end = timed(budget, "reading SSE frame (HTTP ${reply.status}, ${frame.size} bytes received)") {
                     reply.read(chunk, 0, chunk.size)
                 }
                 if (end == -1) {
@@ -452,9 +467,11 @@ internal class SseReader(private val reply: BusinessHttpReply) {
                     val stage = if (frame.size == 0L) "before the next SSE frame" else "in an SSE frame after ${frame.size} bytes"
                     throw BusinessTransportUnavailable("Unexpected EOF $stage (HTTP ${reply.status})")
                 }
+                if (end > 0) lastProgress = timeSource.markNow()
                 pos = 0
             }
             val start = pos
+            if (frame.size == 0L && pos < end && chunk[pos] != ':'.code.toByte()) onBusinessStart?.invoke()
             while (pos < end) {
                 val isNewline = chunk[pos++] == 10.toByte()
                 if (frame.size + pos - start > budget) invalidReply("SSE frame (HTTP ${reply.status}) exceeds $budget bytes")

@@ -171,7 +171,8 @@ val oauthDomainTest by testSuite(
                         ),
                     )
                     assertEquals(OAuthAttemptState.Committed, observed.await().last())
-                    val renamed = g.updateProvider(UpdateProviderRequest(id = createdId, label = "work-primary"))
+                    val genAfterRelogin = g.listProviders().single { it.id == createdId }.generation
+                    val renamed = g.updateProvider(UpdateProviderRequest(id = createdId, expectedGeneration = genAfterRelogin, label = "work-primary"))
                     assertEquals(createdId, renamed.id)
                     assertEquals("work-primary", renamed.label)
 
@@ -186,8 +187,18 @@ val oauthDomainTest by testSuite(
                     fix.assertReported(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE) {
                         cli.observeOAuthAttempt(missing).first()
                     }
-                    assertEquals("work-primary", cli.listProviders().single { it.id == createdId }.label)
-                    assertEquals("cli-renamed", cli.updateProvider(UpdateProviderRequest(id = createdId, label = "cli-renamed")).label)
+                    val listedBeforeCliRename = cli.listProviders().single { it.id == createdId }
+                    assertEquals("work-primary", listedBeforeCliRename.label)
+                    assertEquals(
+                        "cli-renamed",
+                        cli.updateProvider(
+                            UpdateProviderRequest(
+                                id = createdId,
+                                expectedGeneration = listedBeforeCliRename.generation,
+                                label = "cli-renamed",
+                            ),
+                        ).label,
+                    )
                 }
             }
         }
@@ -660,7 +671,7 @@ private suspend fun withOAuthServerOnFixture(
             home = Path(tempRoot.resolve("home").toString()),
             codexHome = Path(tempRoot.resolve("codex").toString()),
             agentsHome = Path(tempRoot.resolve("agents").toString()),
-            defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings(enabled = false)),
+            defaults = defaultBackendSettings().copy(sessionTitle = SessionTitleSettings()),
             createLoginClient = { login },
             createClient = { mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse(emptyList())) } } },
             turnStore = InMemoryTurnStore(),

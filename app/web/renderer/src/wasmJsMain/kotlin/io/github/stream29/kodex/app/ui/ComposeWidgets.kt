@@ -34,9 +34,6 @@ internal fun BrowserUiProse(text: String, role: UiTextRole) {
 }
 
 @Composable
-internal fun BrowserTextInputFrame(label: String, content: @Composable () -> Unit): Unit = content()
-
-@Composable
 internal fun BrowserUiColumn(content: @Composable () -> Unit): Unit =
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) { content() }
 
@@ -80,28 +77,28 @@ internal fun BrowserUiAction(
     val invoke by rememberUpdatedState(onClick)
     val click = { if (admitted) invoke() }
     val modifier = rememberInitialFocusModifier(autoFocus, enabled)
-    val pillShape = RoundedCornerShape(50)
+    val buttonShape = RoundedCornerShape(6.dp)
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 32.dp) {
       when (role) {
         UiActionRole.Primary -> Button(
             click,
             modifier.defaultMinSize(minHeight = 36.dp),
             enabled = enabled,
-            shape = pillShape,
+            shape = buttonShape,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
         ) { Text(label) }
         UiActionRole.Secondary -> FilledTonalButton(
             click,
             modifier.defaultMinSize(minHeight = 36.dp),
             enabled = enabled,
-            shape = pillShape,
+            shape = buttonShape,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
         ) { Text(label) }
         UiActionRole.Normal -> TextButton(
             click,
             modifier.defaultMinSize(minWidth = 1.dp, minHeight = 32.dp),
             enabled = enabled,
-            shape = pillShape,
+            shape = buttonShape,
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
         ) { Text(label) }
         UiActionRole.Destructive -> TextButton(
@@ -109,7 +106,7 @@ internal fun BrowserUiAction(
             modifier.padding(start = if (LocalInlineUiActions.current) 4.dp else 0.dp)
                 .defaultMinSize(minWidth = 1.dp, minHeight = 32.dp),
             enabled = enabled,
-            shape = pillShape,
+            shape = buttonShape,
             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
         ) { Text(label) }

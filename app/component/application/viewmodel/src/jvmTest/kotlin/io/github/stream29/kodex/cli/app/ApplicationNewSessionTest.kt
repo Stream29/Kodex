@@ -14,7 +14,7 @@ import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependenc
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModelArguments
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
-import io.github.stream29.kodex.app.settings.contract.SessionSettingsState
+import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
 import io.github.stream29.kodex.app.test.withRpcFrontend
@@ -168,11 +168,11 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
             assertNull(settings.target)
             assertEquals(SettingsPage.NewSession, settings.viewModel.selectedPage.value)
             settings.viewModel.selectPage(SettingsPage.CurrentSession)
-            assertEquals(SessionSettingsState.Unavailable, settings.viewModel.session.state.value)
+            assertEquals(SessionSettingsDataState.Unavailable, settings.viewModel.session.state.value)
             val tab = vm.submitTestSession()
             assertSame(settings, vm.popup.value)
             assertNull(settings.target)
-            assertEquals(SessionSettingsState.Unavailable, settings.viewModel.session.state.value)
+            assertEquals(SessionSettingsDataState.Unavailable, settings.viewModel.session.state.value)
             val login = vm.openLoginPopup(settings)
             assertSame(settings, login.returnTo)
             assertNull(login.returnTo.target)
@@ -222,7 +222,7 @@ val applicationNewSessionTest by testSuite(compartment = { TestCompartment.RealT
                     runner.serviceTier == ServiceTier.Ultrafast && it.requestUserInputMode == RequestUserInputMode.AskUser
             }
             assertEquals(original, tab.settings.value)
-            assertEquals(SessionSettingsState.Unavailable, settings.viewModel.session.state.value)
+            assertEquals(SessionSettingsDataState.Unavailable, settings.viewModel.session.state.value)
         }
     }
     test("shutdown releases singleton and no-target Login and Settings without stopping backend turn") {

@@ -170,7 +170,7 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
                 assertEquals(bTail, services.runtime.getLatestIndex(bid))
                 services.runtime.completeAgent(aid)
                 assertFailsWith<io.github.stream29.kodex.utils.rpcexception.AgentCompleted> {
-                    a.submit(listOf(ContentItem.InputText("No new work.")))
+                    a.binding.submit(listOf(ContentItem.InputText("No new work.")))
                 }
             } finally {
                 settings.close()
@@ -200,7 +200,7 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
             val session = views.open(rootId)
             val agent = assertIs<RpcAgentViewModel>(session.rootAgent.value)
             val owner = CoroutineScope(coroutineContext + Job(coroutineContext[Job]))
-            val source = RpcSessionSettingsSource(agent, owner, { true }, canRenameSession = true)
+            val source = RpcSessionSettingsSource(agent, owner, { true }, canRenameSession = true, sessionNameFlow = session.name)
             val catalog = RpcApplicationSessionCatalog(
                 services = services,
                 views = views,
@@ -211,15 +211,15 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
                 session.name.first { it == "Renamed via Session" }
 
                 agent.rename("Renamed via Agent")
-                agent.settings.first { it.name == "Renamed via Agent" }
+                session.name.first { it == "Renamed via Agent" }
 
                 val snap = source.state.filterIsInstance<SessionSettingsDataState.Available>()
                     .first { it.snapshot.sessionName == "Renamed via Agent" }.snapshot
                 assertTrue(source.tryRenameSession(snap.revision, "Renamed via Settings"))
-                agent.settings.first { it.name == "Renamed via Settings" }
+                session.name.first { it == "Renamed via Settings" }
 
                 catalog.rename(rootId, "Renamed via Catalog")
-                agent.settings.first { it.name == "Renamed via Catalog" }
+                session.name.first { it == "Renamed via Catalog" }
 
                 assertEquals(4, renameCalls.size)
                 assertEquals(0, casCalls)

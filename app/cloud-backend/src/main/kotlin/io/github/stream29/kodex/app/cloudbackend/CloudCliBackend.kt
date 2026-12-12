@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -39,14 +41,17 @@ import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
+import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
+import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
+import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
@@ -74,6 +79,13 @@ internal class CloudCliBackend(
     override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String) =
         global.renameEnvironment(environmentId, displayName)
     override suspend fun revokeEnvironment(environmentId: EnvironmentId) = global.revokeEnvironment(environmentId)
+
+    override suspend fun listEnvironmentShells(environmentId: EnvironmentId) = global.listEnvironmentShells(environmentId)
+    override suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest) = global.upsertEnvironmentShell(request)
+    override suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest) = global.deleteEnvironmentShell(request)
+    override suspend fun setEnvironmentDefaultShell(request: SetEnvironmentDefaultShellRequest) =
+        global.setEnvironmentDefaultShell(request)
+    override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId) = global.refreshEnvironmentShells(environmentId)
 
     private fun terminals() = terminals ?: rejectBusiness(BusinessErrorCode.UNAVAILABLE)
     override suspend fun spawnEnvironmentTerminal(host: AgentCliHostKey?, request: EnvironmentTerminalSpawnRequest) =
@@ -107,8 +119,6 @@ internal class CloudCliBackend(
     override suspend fun isRootAgent(agentId: AgentId) = global.isRootAgent(agentId)
     override suspend fun spawnSession(request: SessionSpawnRequest) = global.spawnSession(request)
     override suspend fun renameSession(rootAgentId: AgentId, name: String) = agent.renameSession(rootAgentId, name)
-    override suspend fun archiveSession(rootAgentId: AgentId) = global.archiveSession(rootAgentId)
-    override suspend fun unarchiveSession(rootAgentId: AgentId) = global.unarchiveSession(rootAgentId)
     override suspend fun deleteSession(rootAgentId: AgentId) = global.deleteSession(rootAgentId)
 
     private suspend fun storage(agentId: AgentId) =
@@ -120,7 +130,10 @@ internal class CloudCliBackend(
         val settings = storage.getSettingsAt(head.headIndex)
         val meta = storage.getLlmRequestMetaAtOrNull(head.headIndex)
         if (storage.currentHead().revertClock != head.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
-        return CliAgentSnapshot(head.headIndex, settings, turnStore.getTurnState(agentId) is TurnState.Active, meta)
+        return CliAgentSnapshot(
+            head.headIndex, settings, turnStore.getTurnState(agentId) is TurnState.Active, meta,
+            services.sessionRepository.getAgentRecord(agentId)?.completionStatus,
+        )
     }
 
     override suspend fun appendMessageCommit(agentId: AgentId, message: String) = agent.appendMessageCommit(agentId, message)
@@ -219,12 +232,18 @@ internal class CloudCliBackend(
         (turnStore.getTurnState(agentId) as? TurnState.Active)?.leaseId
     override suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?) =
         agent.stop(agentId, AgentControlStopRequest(expectedLeaseId))
-    override suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String?) =
-        agent.completeAgent(agentId, BusinessRequests.CompleteAgent(expectedInvocationId))
+    override suspend fun completeAgent(
+        agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?, expectedInvocationId: String?,
+    ) = agent.completeAgent(agentId, BusinessRequests.CompleteAgent(outcome, reason, expectedInvocationId))
+
+    override suspend fun reopenAgent(agentId: AgentId) = agent.reopenAgent(agentId)
     override suspend fun forkAgent(agentId: AgentId) = global.forkAgent(agentId)
 
     override suspend fun listAcpEnvironments() = global.listAcpEnvironments()
     override suspend fun listAcpClientConfigs() = global.listAcpClientConfigs()
+    override suspend fun getAcpClientAccountUsage(id: String) = globalOutcome { global.getAcpClientAccountUsage(id) }
+    override suspend fun refreshAcpClientAccountUsage(id: String, maxAgeSeconds: Long?) =
+        globalOutcome { global.refreshAcpClientAccountUsage(id, maxAgeSeconds) }
     override suspend fun upsertAcpClientConfig(
         id: String?, name: String, environmentId: String, command: String, args: List<String>, defaults: Map<String, String>,
     ) = global.upsertAcpClientConfig(id, name, environmentId, command, args, defaults)

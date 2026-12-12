@@ -13,29 +13,40 @@ public enum class HistoryDisclosureState { Collapsed, Loading, Expanded }
 /** Item geometry, focus, context-menu anchors and expansion mounting; never a second row state machine. */
 public interface HistoryItemRenderer : HistoryContentRenderer {
     @Composable public fun Error(value: String)
+    @Composable public fun Error(value: String, onRetry: (() -> Unit)?) { Error(value) }
     @Composable public fun ItemHeading(value: String, elapsed: Duration, style: HistoryTextStyle)
+    @Composable public fun ItemHeading(
+        value: String, elapsed: Duration, style: HistoryTextStyle, role: HistoryHeadingRole,
+    ) {
+        ItemHeading(value, elapsed, style)
+    }
     @Composable public fun TurnMarker(duration: Duration)
     @Composable public fun Entry(item: HistoryItemViewModel, storageIndex: Int, content: @Composable () -> Unit)
     @Composable public fun GroupHeading(
         group: WorkGroupHistoryItemViewModel, value: String, elapsed: Duration,
         disclosure: HistoryDisclosureState, onClick: () -> Unit,
     )
-    /** Render the complete note. A null [disclosure] marks a leaf and must not show a toggle. */
+    /**
+     * Show the complete multiline note for a leaf or expanded commit, and an ellipsized single
+     * line when collapsed or loading. A null [disclosure] marks a leaf: show only the bold note,
+     * with no disclosure indicator or action metadata.
+     */
     @Composable public fun MessageCommitHeading(
         item: MessageCommitHistoryItemViewModel,
         disclosure: HistoryDisclosureState?,
         onToggle: () -> Unit,
     ) {
-        Text(item.message, HistoryTextStyle.Bold)
-        if (disclosure != null) {
-            val count = "${item.workItemCount} ${if (item.workItemCount == 1) "action" else "actions"}"
-            val label = when (disclosure) {
-                HistoryDisclosureState.Collapsed -> "Show $count"
-                HistoryDisclosureState.Loading -> "Loading $count"
-                HistoryDisclosureState.Expanded -> "Hide $count"
-            }
-            Collapsed(label, "", item.elapsed, onToggle)
+        if (disclosure == null) {
+            Text(item.message, HistoryTextStyle.Bold)
+            return
         }
+        val count = "${item.workItemCount} ${if (item.workItemCount == 1) "action" else "actions"}"
+        val status = when (disclosure) {
+            HistoryDisclosureState.Collapsed -> "Show $count"
+            HistoryDisclosureState.Loading -> "Loading $count"
+            HistoryDisclosureState.Expanded -> "Hide $count"
+        }
+        Collapsed(item.message, status, item.elapsed, onToggle)
     }
 
     /** Called once per nesting level to mount a group's children. */
@@ -45,11 +56,22 @@ public interface HistoryItemRenderer : HistoryContentRenderer {
         summary: String, status: String, elapsed: Duration, onClick: () -> Unit,
     )
     /** Disclosure for a reasoning row with a readable summary. */
-    @Composable public fun ReasoningHeading(elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
-        Collapsed(if (expanded) "Think (collapse)" else "Think", "", elapsed, onClick)
-    }
     @Composable public fun ReasoningHeading(title: String, elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
-        ReasoningHeading(elapsed, expanded, onClick)
+        Collapsed(if (expanded) "$title (collapse)" else title, "", elapsed, onClick)
+    }
+    /** Disclosure for a reasoning row providing both the default title and the untruncated summary. */
+    @Composable public fun ReasoningHeading(
+        title: String,
+        summary: String,
+        elapsed: Duration,
+        expanded: Boolean,
+        onClick: () -> Unit,
+    ) {
+        ReasoningHeading(title, elapsed, expanded, onClick)
+    }
+    /** Disclosure for a compaction checkpoint with a readable summary. */
+    @Composable public fun CompactionHeading(title: String, elapsed: Duration, expanded: Boolean, onClick: () -> Unit) {
+        ReasoningHeading(title, elapsed, expanded, onClick)
     }
     /** A non-null collapse callback mounts the event with externally controlled expanded=true. */
     @Composable public fun Event(

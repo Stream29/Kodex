@@ -52,7 +52,7 @@ public class AgentControlSubmission(
     }
 
     private fun StoredAgent.canReceiveSteer(event: AgentCommit.Steerable): Boolean =
-        event is StableUserMessage || parentAgentId == null || !completed
+        event is StableUserMessage || completionStatus == null
 
     /**
      * Delivers a terminal outbox event. Returns `null` when the owner is gone or a completed subagent.

@@ -53,8 +53,11 @@ val offscreenRunningSpinnerTest by testSuite {
             }
             assertTrue(scene.runningSpinners().single().boundsInWindow.right <= scene.text("catalog spinner").boundsInWindow.left)
             scene.assertRunningSpinnerAnimates()
-            entry = entry.copy(running = false, archived = true)
-            scene.settle { scene.runningSpinners().isEmpty() && !scene.hasText("Running") }
+            entry = entry.copy(
+                running = false, archived = true,
+                completionStatus = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Failure,
+            )
+            scene.settle { scene.runningSpinners().isEmpty() && scene.hasText("Failed") }
             scene.assertIdleFrameIsStable()
         } finally { scene.close() }
     } }

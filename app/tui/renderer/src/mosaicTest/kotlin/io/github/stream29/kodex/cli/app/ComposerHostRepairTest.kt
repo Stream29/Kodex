@@ -79,10 +79,10 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 sendKeyEvent(KeyboardEvent(13))
                 awaitSnapshot()
                 entered.await()
-                assertContains(snapshotContaining("Submitting…"), "Submitting…")
+                assertIs<ComposerSubmissionState.Submitting>(agent.composer.state.value.submission)
                 proceed.complete(Unit)
                 failures.first { it.size == 1 }
-                val snapshot = snapshotMatching { "Submitting…" !in it }
+                val snapshot = snapshotContaining("injected submit failure")
                 assertContains(snapshot, "injected submit failure")
                 assertFalse("Session operation failed." in snapshot, snapshot)
                 assertFalse("Unable to submit:" in snapshot, snapshot)
@@ -134,13 +134,13 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 assertEquals(1, fixture.backend.agent.getHead(view.agentId).headIndex) // No retry or compensating append.
                 // The binding is still usable, not merely a transient Ready snapshot.
                 agent.rename("usable after failure")
-                agent.settings.first { it.name == "usable after failure" }
-                assertEquals(2, fixture.backend.agent.getHead(view.agentId).headIndex)
+                view.name.first { it == "usable after failure" }
+                assertEquals(1, fixture.backend.agent.getHead(view.agentId).headIndex)
             }
         }
     }
 
-    test("real running host restores original steer hint and Enter never duplicates pending preview") {
+    test("real running host renders no steer hint and Enter never duplicates pending preview") {
         val entered = CompletableDeferred<Unit>()
         val finish = CompletableDeferred<Unit>()
         val preempted = CompletableDeferred<Unit>()
@@ -168,7 +168,6 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
             try {
                 binding.submit(listOf(ContentItem.InputText("start")))
                 entered.await()
-                agent.composer.state.first { it.running }
                 fixture.agentBusiness.submit(
                     view.agentId,
                     TurnControlRequests.Submit("earlier-steer", listOf(ContentItem.InputText("earlier"))),
@@ -176,13 +175,12 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 agent.pendingSteer.first { it.size == 1 }
                 agent.composer.update("next steer")
                 withTimeout(5.seconds) { preempted.await() }
-                agent.composer.state.first { it.pendingSteer.size == 1 }
                 runComposerHostMosaicTest {
                     val focus = FocusRequester()
                     val before = setContentAndSnapshot {
                         io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers { RepairHost(agent, focus) }
                     }
-                    assertContains(before, "Submit to steer") // Exact original UI hint.
+                    assertFalse("Submit to steer" in before, before)
                     assertEquals(1, Regex.escape("Pending steer (1)").toRegex().findAll(before).count(), before)
                     assertTrue(focus.requestFocus())
                     sendKeyEvent(KeyboardEvent(13))
@@ -273,7 +271,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 assertEquals(ComposerLifecycle.Open, agent.composer.state.value.lifecycle)
                 assertEquals("not replayed", agent.composer.state.value.text)
                 agent.rename("usable after reconnect")
-                agent.settings.first { it.name == "usable after reconnect" }
+                view.name.first { it == "usable after reconnect" }
                 assertEquals(1, submits)
             }
         }
@@ -301,9 +299,10 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 sendKeyEvent(KeyboardEvent(13))
                 awaitSnapshot()
                 entered.await()
-                snapshotContaining("Submitting…")
+                assertIs<ComposerSubmissionState.Submitting>(agent.composer.state.value.submission)
                 proceed.complete(Unit)
-                val snapshot = snapshotMatching { "Submitting…" !in it }
+                agent.composer.state.first { it.submission is ComposerSubmissionState.Editing }
+                val snapshot = awaitSnapshot()
                 assertFalse("Session operation failed." in snapshot, snapshot)
                 assertTrue(failures.value.isEmpty(), "Cancellation must not enter the error outlet.")
                 assertSame(agent, view.rootAgent.value)

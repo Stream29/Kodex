@@ -350,7 +350,6 @@ private data class ContextSnapshot(
     override val codexHome: Path,
     private val settings: BackendSettings,
 ) : AgentContextSettings {
-    override val shell get() = settings.shell
     override val sources get() = settings.contextSources
 }
 

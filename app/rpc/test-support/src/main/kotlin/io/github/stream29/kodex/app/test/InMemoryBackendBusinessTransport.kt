@@ -18,6 +18,7 @@ import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpResponse
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
 import io.github.stream29.kodex.rpc.contract.http.TurnControlRoute
@@ -112,6 +113,9 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     // Directories & Context Paths
     unary(G.validateDirectory) { _, body -> global.validateDirectory(body) }
     unary(G.listDirectories) { _, body -> global.listDirectories(body) }
+    unary(G.listWorkspaceEntries) { _, body -> global.listWorkspaceEntries(body) }
+    unary(G.readWorkspaceFile) { _, body -> global.readWorkspaceFile(body) }
+    unary(G.openWorkspaceFileLocally) { _, body -> global.openWorkspaceFileLocally(body) }
     unary(G.evaluateContextPaths) { _, body -> global.evaluateContextPaths(body) }
 
     // Settings
@@ -144,6 +148,9 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     }
     unary(G.deleteAcpClientConfig) { _, body -> global.deleteAcpClientConfig(body.id) }
     unary(G.probeAcpClientConfigOptions) { _, body -> global.probeAcpClientConfigOptions(body.id, body.cwd) }
+    unary(G.getAcpClientAccountUsage) { p, _ -> global.getAcpClientAccountUsage(p.clientId) }
+    stream(G.getAcpClientAccountUsageFlow) { p, _ -> global.getAcpClientAccountUsageFlow(p.clientId) }
+    unary(G.refreshAcpClientAccountUsage) { p, body -> global.refreshAcpClientAccountUsage(p.clientId, body.maxAgeSeconds) }
 
     // OAuth & Frontend Errors
     unary(G.startOAuthAttempt) { _, body -> global.startOAuthAttempt(body.target, oauth.sink) }
@@ -165,6 +172,11 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     stream(G.getEnvironmentsFlow) { _, _ -> global.getEnvironmentsFlow() }
     unary(G.revokeEnvironment) { _, body -> global.revokeEnvironment(body.environmentId) }
     unary(G.renameEnvironment) { _, body -> global.renameEnvironment(body.environmentId, body.displayName) }
+    unary(G.listEnvironmentShells) { p, _ -> global.listEnvironmentShells(p.environmentId) }
+    unary(G.upsertEnvironmentShell) { _, body -> global.upsertEnvironmentShell(body) }
+    unary(G.deleteEnvironmentShell) { _, body -> global.deleteEnvironmentShell(body) }
+    unary(G.setEnvironmentDefaultShell) { _, body -> global.setEnvironmentDefaultShell(body) }
+    unary(G.refreshEnvironmentShells) { p, _ -> global.refreshEnvironmentShells(p.environmentId) }
 
     // Session Catalog & Lifecycle
     stream(G.getSessionGroupsNonceFlow) { _, _ -> global.getSessionGroupsNonceFlow() }
@@ -175,8 +187,6 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     unary(G.listSubagents) { p, _ -> global.listSubagents(p.agentId) }
     unary(G.isRootAgent) { p, _ -> global.isRootAgent(p.agentId) }
     unary(G.spawnSession) { _, body -> global.spawnSession(body) }
-    unary(G.archiveSession) { p, _ -> global.archiveSession(p.rootAgentId) }
-    unary(G.unarchiveSession) { p, _ -> global.unarchiveSession(p.rootAgentId) }
     unary(G.forkAgentHistory) { p, body -> global.forkAgentHistory(p.agentId, body.untilExclusive, body.expectedCacheNonce) }
     unary(G.deleteSession) { p, _ -> global.deleteSession(p.rootAgentId) }
 
@@ -228,6 +238,7 @@ private fun InMemoryBusinessRouter.registerStatelessAgentRoutes(backend: Backend
 
     // Entity/lifecycle & stop
     unary(S.completeAgent) { p, body -> agent.completeAgent(p.agentId, body) }
+    unary(S.reopenAgent) { p, _ -> agent.reopenAgent(p.agentId) }
     unary(S.stop) { p, body -> agent.stop(p.agentId, body) }
 }
 
@@ -240,9 +251,9 @@ private fun InMemoryBusinessRouter.registerSharedAgentRoutes(backend: BackendSer
     unary(A.compareAndSetSettings) { p, body -> agent.compareAndSetSettings(p.agentId, body.expect, body.update) }
     unary(A.getWorkspace) { p, _ -> backend.sessionRepository.getAgentCwd(p.agentId) ?: throw AgentNotFound() }
     unary(A.renameSession) { p, body -> agent.renameSession(p.agentId, body.name) }
+    unary(A.getSessionName) { p, _ -> BusinessRequests.SessionName(agent.getSessionName(p.agentId)) }
     unary(A.getAcpConfigOptions) { p, _ -> agent.getAcpConfigOptions(p.agentId) }
     stream(A.getAcpConfigOptionsFlow) { p, _ -> agent.observeAcpConfigOptions(p.agentId) }
-    unary(A.setAcpConfigOption) { p, body -> agent.setAcpConfigOption(p.agentId, body.configId, body.value) }
 }
 
 private class InMemoryBusinessRouter {

@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
@@ -19,11 +20,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.callId
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
+import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
+import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.PendingClearPartiallyCommittedCode
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
@@ -57,6 +63,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 
 val turnToolDispatchTest by testSuite {
     test("a plan tool uses the ordinary completion path exactly once before follow-up sampling") {
@@ -270,9 +277,10 @@ val turnToolDispatchTest by testSuite {
                         }
                         assertEquals(StopResult.Requested, f.store.signalCancel(testAgent, live.leaseId))
                         assertFailsWith<CancellationException> { withTimeout(5_000) { worker.await() } }
-                        assertEquals(listOf(await), withTimeout(5_000) { pendingWhenIdle.await() })
+                        assertEquals(emptyList(), withTimeout(5_000) { pendingWhenIdle.await() })
                         val result = f.storage.getCommitsIn(0..f.storage.latestIndex(), setOf(AgentCommitType.PlanUpdate)).single()
                         assertIs<StablePlanUpdateResult.Failure>(assertIs<StablePlanUpdate>(result.commit).result)
+                        assertEquals(AgentState.Error, f.storage.getStateAt(f.storage.currentHead().revertClock, f.storage.latestIndex()))
                         assertEquals(1, requests, "Zero additional LLM requests after Stop")
                     }
                 }
@@ -365,18 +373,23 @@ val turnToolDispatchTest by testSuite {
                             TurnAgentSnapshot(current, WatchdogAgentPhase.ToolPending)
                         }
                         assertEquals(1, watchdog.reconcileExpired())
-                        val recovery = f.store.listControlsWithVersion(testAgent).commands.last()
+                        val queued = f.store.listControlsWithVersion(testAgent).commands
                         if (cancelling) {
-                            assertEquals(false, assertIs<TurnControl.ClearPending>(recovery).includeAwaits)
+                            assertEquals("Turn cancelled.", assertIs<TurnControl.FailTurn>(queued.first()).message)
                         } else {
-                            assertEquals(ResumeReason.RecoveryAfterDisconnect, assertIs<TurnControl.Resume>(recovery).reason)
+                            assertEquals(ResumeReason.RecoveryAfterDisconnect, assertIs<TurnControl.Resume>(queued.last()).reason)
                         }
                         f.runtime.drainControls()
                         assertEquals(if (cancelling) emptyList() else listOf(ResumeReason.RecoveryAfterDisconnect), sampled)
                         assertEquals(emptyList(), f.storage.getUnstableAtOrNull(f.storage.latestIndex()))
                         assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
-                        assertTrue(f.store.listControlsWithVersion(testAgent).commands.isEmpty())
-                        assertEquals(if (cancelling) listOf("STALE_EPOCH") else emptyList(), f.errors.map { it.code })
+                        if (cancelling) {
+                            assertEquals(AgentState.Error, f.storage.getStateAt(f.storage.currentHead().revertClock, f.storage.latestIndex()))
+                            assertEquals(listOf("CANCELLED"), f.errors.map { it.code })
+                        } else {
+                            assertTrue(f.store.listControlsWithVersion(testAgent).commands.isEmpty())
+                            assertEquals(emptyList(), f.errors.map { it.code })
+                        }
                     }
                 }
             }
@@ -422,7 +435,81 @@ val turnToolDispatchTest by testSuite {
             }
         }
     }
+
+    test("a failed terminal cleanup releases the lease and wakes an already queued ClearPending") {
+        coroutineScope {
+            val first = pendingPlan("first")
+            val second = pendingPlan("second")
+            val cleanupEntered = CompletableDeferred<Unit>()
+            val retryQueued = CompletableDeferred<Unit>()
+            val backing = InMemoryKodexAgentStorage(testSettings, testAgent)
+            var secondAttempts = 0
+            val storage = object : MutableKodexAgentStorage by backing {
+                override suspend fun settlePendingIfAt(
+                    revertClock: RevertClock, turnClock: TurnClock, pending: PendingRecord,
+                    completed: AgentCommit.CompletedTool?, timestamp: Instant, trailingCommits: List<AgentCommit>,
+                    patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+                ): Int {
+                    if (pending == second) when (++secondAttempts) {
+                        1 -> error("explicit clear failed")
+                        2 -> throw PendingSettlementFailure("worker")
+                        3 -> {
+                            cleanupEntered.complete(Unit)
+                            retryQueued.await()
+                            throw PendingSettlementFailure("terminal")
+                        }
+                    }
+                    return backing.settlePendingIfAt(revertClock, turnClock, pending, completed, timestamp, trailingCommits, patchSettings)
+                }
+            }
+            mockOpenAiClient {}.use { client ->
+                val provider = completingProvider(ResponsesLlmProvider(client)) { error("ClearPending must not sample") }
+                val wakeups = mutableListOf<AgentId>()
+                fixture(
+                    provider, storage = storage, nowMs = { testNow.toEpochMilliseconds() },
+                    clock = testClock(), onWakeup = { wakeups += it },
+                ) { f ->
+                    storage.append(UnstableSnapshot(listOf(first, second)))
+                    val epoch = storage.currentHead().revertClock
+                    val original = TurnControl.ClearPending("clear-partially", epoch)
+                    val retry = TurnControl.ClearPending("clear-remainder", epoch)
+                    assertEquals(ControlAdmission.Accepted, f.store.enqueueControl(testAgent, original))
+                    val worker = async { assertFailsWith<PendingSettlementFailure> { f.runtime.drainControls() } }
+                    try {
+                        withTimeout(5_000) { cleanupEntered.await() }
+                        val diagnostic = f.errors.single()
+                        assertEquals(original.commandId, diagnostic.commandId)
+                        assertEquals(PendingClearPartiallyCommittedCode, diagnostic.code)
+                        assertEquals(listOf(second), storage.getUnstableAtOrNull(storage.latestIndex()))
+                        assertIs<TurnState.Active>(f.store.getTurnState(testAgent))
+                        assertEquals(ControlAdmission.Accepted, f.store.enqueueControl(testAgent, retry))
+                        assertEquals(listOf(testAgent), wakeups, "Admission behind the live lease cannot wake the worker")
+                    } finally {
+                        retryQueued.complete(Unit)
+                    }
+                    val failure = withTimeout(5_000) { worker.await() }
+                    assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
+                    assertEquals(listOf(testAgent, testAgent), wakeups, "Release must wake the queued control")
+                    assertEquals(listOf(retry), f.store.listControlsWithVersion(testAgent).commands)
+                    assertEquals("worker", failure.stage)
+                    assertEquals("terminal", assertIs<PendingSettlementFailure>(failure.suppressedExceptions.single()).stage)
+
+                    f.runtime.drainControls()
+                    assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
+                    assertTrue(f.store.listControlsWithVersion(testAgent).commands.isEmpty())
+                    assertEquals(emptyList(), storage.getUnstableAtOrNull(storage.latestIndex()))
+                    val calls = storage.getCommitsIn(
+                        0..storage.latestIndex(), setOf(AgentCommitType.PlanUpdate),
+                    ).map { (it.commit as StablePlanUpdate).callId }
+                    assertEquals(listOf(first.callId, second.callId), calls)
+                    assertEquals(listOf(original.commandId), f.errors.map { it.commandId })
+                }
+            }
+        }
+    }
 }
+
+private class PendingSettlementFailure(val stage: String) : IllegalStateException("$stage cleanup failed")
 
 internal fun pendingPlan(id: String) = PendingPlanUpdate(
     id, arguments = UpdatePlanArgs(plan = listOf(PlanItemArg("Finish $id", StepStatus.InProgress))),

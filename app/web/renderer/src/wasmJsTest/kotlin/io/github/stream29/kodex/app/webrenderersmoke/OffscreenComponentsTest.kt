@@ -1,45 +1,66 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.TurnStream
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingKind
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingOutput
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingPart
 import io.github.stream29.kodex.app.sessiondelete.SessionDeleteContent
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteDependencies
 import io.github.stream29.kodex.app.sessiondelete.createSessionDeleteViewModel
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiColumn
 import io.github.stream29.kodex.app.ui.UiText
+import io.github.stream29.kodex.app.ui.compose.LocalAssistantMarkdownRaw
+import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryContentRenderer
 import io.github.stream29.kodex.cli.history.HistoryMessageContent
-import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.cli.history.HistoryStreamingContent
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.app.history.contract.HistoryStreamingKind
-import io.github.stream29.kodex.cli.history.HistoryStreamingTextContent
+import io.github.stream29.kodex.openai.MessagePhase
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.withTimeout
 import kotlin.test.*
 import kotlin.time.TimeSource
 
 val offscreenComponentsTest by testSuite {
     test("long streaming prose preserves every Unicode delta without one semantics node per line") { offscreenTest {
-        val events = MutableSharedFlow<AgentStreamEvent>(replay = 256)
+        val stream = TurnStream(RevertClock(0), TurnClock(1), "long-output", 0)
+        val noLegacy = MutableSharedFlow<AgentStreamEvent>()
         val chunk = "你好 — https://example.invalid/reference\n".repeat(12)
         val expected = chunk.repeat(128)
+        var text by mutableStateOf("")
         var visualUpdates = 0
         val started = TimeSource.Monotonic.markNow()
         val output = OffscreenScene.create {
-            HistoryStreamingTextContent(HistoryStreamingKind.Message, events, { visualUpdates++ })
+            CompositionLocalProvider(LocalAssistantMarkdownRaw provides true) {
+                HistoryStreamingContent(
+                    HistoryStreamingItem.Output(
+                        HistoryStreamingKind.Message,
+                        noLegacy,
+                        HistoryStreamingOutput(stream, listOf(HistoryStreamingPart.Message(0u, MessagePhase.FinalAnswer, text))),
+                    ),
+                    rememberComposeHistoryContentRenderer(),
+                    onContentChange = { visualUpdates++ },
+                )
+            }
         }
         try {
-            output.settle { output.hasText("Assistant responding") }
-            withTimeout(5_000) { events.subscriptionCount.first { it == 1 } }
-            repeat(128) { events.emit(AgentStreamEvent.TextDelta("0", chunk)) }
+            output.settle { output.hasText("Assistant") }
+            repeat(128) { text += chunk }
             output.settle("all long-output deltas") { output.hasText(expected) }
             assertTrue(visualUpdates > 0)
             assertTrue(output.nodes().size < 30, "Text lines must not become thousands of separate semantics nodes.")

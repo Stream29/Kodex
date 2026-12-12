@@ -27,6 +27,8 @@ import io.github.stream29.kodex.cli.components.TuiColorScheme
 import io.github.stream29.kodex.cli.components.TuiPressable
 import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.tuiInteractionTextStyle
+import io.github.stream29.kodex.cli.history.LocalMosaicEntryBinding
+import io.github.stream29.kodex.cli.history.toolHeaderColor
 import io.github.stream29.kodex.utils.applypatch.Patch
 import io.github.stream29.kodex.utils.terminaltext.takeFirstFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
@@ -83,17 +85,21 @@ private fun PatchToolEventView(
     headerTrailingText: String? = null,
 ) {
     val colorScheme = TuiTheme.colorScheme
+    val binding = LocalMosaicEntryBinding.current
     Column(modifier = Modifier.fillMaxWidth()) {
         TuiPressable(
             onClick = onToggleExpanded,
+            focusRequester = binding?.focusRequester,
+            onSecondaryClick = binding?.onSecondaryClick,
             modifier = Modifier.fillMaxWidth(),
-        ) { _, isHovered, isPressed ->
+        ) { isFocused, isHovered, isPressed ->
             val headerColor = when (presentation.status) {
-                PatchPresentationStatus.Running -> colorScheme.success
+                PatchPresentationStatus.Running -> toolHeaderColor("running")
                 PatchPresentationStatus.Completed -> colorScheme.onBackground
                 PatchPresentationStatus.Failed -> colorScheme.error
             }
             val headerStyle = tuiInteractionTextStyle(
+                selected = isFocused,
                 hovered = isHovered,
                 pressed = isPressed,
             )
@@ -148,7 +154,7 @@ private fun PatchShowMore(
             ) { _, isHovered, isPressed ->
                 WrappedPatchText(
                     value = "> Show next ${minOf(DefaultPatchLinePageSize, remainingLineCount)} lines" +
-                        " $remainingLineCount remaining",
+                        " ($remainingLineCount remaining)",
                     textStyle = tuiInteractionTextStyle(
                         enabled = remainingLineCount > 0,
                         hovered = isHovered,

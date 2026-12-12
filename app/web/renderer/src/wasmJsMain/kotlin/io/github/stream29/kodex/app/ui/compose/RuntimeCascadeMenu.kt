@@ -203,7 +203,8 @@ internal fun RuntimeCascadeMenu(
                 val entries = state.entries(level).filter { it.enabled }
                 val index = entries.indexOfFirst { it.key == focused?.key }
                 when (event.key) {
-                    Key.Escape, Key.DirectionLeft -> back()
+                    Key.Escape -> back()
+                    Key.DirectionLeft -> if (state.path.isNotEmpty()) back()
                     Key.DirectionDown, Key.DirectionUp, Key.Tab, Key.MoveHome, Key.MoveEnd -> {
                         val next = RuntimeCascadeGeometry.focusIndex(
                             entries.size,

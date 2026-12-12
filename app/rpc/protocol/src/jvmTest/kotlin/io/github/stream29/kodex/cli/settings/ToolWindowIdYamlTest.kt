@@ -8,6 +8,16 @@ import kotlin.test.assertNull
 
 class ToolWindowIdYamlTest {
     @Test
+    fun workspaceToolPreferencesRoundTripInYaml() {
+        val serializer = ToolWindowPreferenceSerializer
+        for ((id, name) in listOf(ToolWindowId.Files to "files", ToolWindowId.Preview to "preview")) {
+            val encoded = Yaml.default.encodeToString(serializer, id)
+            assertEquals("\"$name\"", encoded.trim())
+            assertEquals(id, Yaml.default.decodeFromString(serializer, encoded))
+        }
+    }
+
+    @Test
     fun subagentsAndUnknownPreferencesDecodeInYaml() {
         val serializer = ToolWindowPreferenceSerializer
         val encoded = Yaml.default.encodeToString(serializer, ToolWindowId.Subagents)

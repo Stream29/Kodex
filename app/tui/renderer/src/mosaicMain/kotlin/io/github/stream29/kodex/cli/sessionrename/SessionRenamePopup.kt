@@ -22,7 +22,7 @@ internal fun BoxScope.SessionRenamePopup(
     val width = if (presentation == SessionRenamePresentation.Labeled) {
         (LocalTerminalState.current.size.columns - 4).coerceIn(1, 72)
     } else 48
-    SessionRenameContent(viewModel, onSubmitted, presentation, onFailure, frame = { content ->
+    SessionRenameContent(viewModel, onSubmitted, presentation, onFailure, onDismissRequest = onDismissRequest, frame = { content ->
         TuiDialog(
             onDismissRequest = onDismissRequest,
             modifier = Modifier.width(width).background(TuiTheme.colorScheme.surfaceContainer),

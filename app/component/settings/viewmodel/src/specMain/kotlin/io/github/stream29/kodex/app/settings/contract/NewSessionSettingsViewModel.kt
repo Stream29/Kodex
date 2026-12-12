@@ -59,7 +59,6 @@ public interface NewSessionDefaultsDependencies {
     /** Borrowed per-provider isolated model catalogs; preserves ordering. */
     public val providerCatalogs: StateFlow<List<ProviderCatalogEntry>>
     /** Existing application-level failure authority, not a component-local error store. */
-    public val operationFailure: StateFlow<Boolean>
     public val environments: StateFlow<List<EnvironmentDescriptor>>? get() = null
     public val acpClients: StateFlow<List<AcpClientConfig>>? get() = null
 
@@ -68,28 +67,28 @@ public interface NewSessionDefaultsDependencies {
         expected: KodexNewSessionSettings,
         environmentId: String?,
         providerConfig: AgentProviderSelection,
-    ): Boolean = false
+    ) { error("Updating the execution defaults is unavailable.") }
 
     /**
      * Freezes the model field baseline and admits into the host queue.
      * @throws CancellationException if synchronous admission is cancelled.
      * @throws Exception if synchronous admission fails.
      */
-    public fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId): Boolean
+    public fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId)
 
     /**
      * Freezes the effort field baseline; fixed UI choices do not constrain programmatic stored values.
      * @throws CancellationException if synchronous admission is cancelled.
      * @throws Exception if synchronous admission fails.
      */
-    public fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort): Boolean
+    public fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort)
 
     /**
      * Freezes the tier field baseline.
      * @throws CancellationException if synchronous admission is cancelled.
      * @throws Exception if synchronous admission fails.
      */
-    public fun admitServiceTier(expected: ServiceTier, requested: ServiceTier): Boolean
+    public fun admitServiceTier(expected: ServiceTier, requested: ServiceTier)
 
     /**
      * Freezes the questions field baseline.
@@ -99,7 +98,7 @@ public interface NewSessionDefaultsDependencies {
     public fun admitRequestUserInputMode(
         expected: RequestUserInputMode,
         requested: RequestUserInputMode,
-    ): Boolean
+    )
 
     /** Records synchronous non-cancellation failure in shared authority; must not throw. */
     public fun reportFailure(failure: Throwable): Unit
@@ -115,7 +114,6 @@ public interface NewSessionDefaultsDependencies {
 public interface NewSessionSettingsViewModel : AutoCloseable {
     public val state: StateFlow<NewSessionSettingsState>
     /** Borrowed failure projection; host should render it once or disable this panel's banner. */
-    public val operationFailure: StateFlow<Boolean>
 
     public fun updateDefaultEnvironment(expectedRevision: Long, environmentId: String?): Unit = Unit
     public fun selectAcpClient(expectedRevision: Long, clientConfigId: String): Unit

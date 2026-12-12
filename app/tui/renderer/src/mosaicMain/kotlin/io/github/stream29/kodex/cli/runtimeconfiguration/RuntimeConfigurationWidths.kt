@@ -43,7 +43,15 @@ internal fun runtimeConfigurationButtonWidths(
             providerId = runner.providerConfig.providerId,
         ),
     )
-    is AgentRunnerSettings.Acp -> emptyList()
+    is AgentRunnerSettings.Acp -> runtimeConfigurationButtonWidths(
+        RuntimeConfigurationState(
+            runner = RuntimeRunnerConfiguration.Acp(
+                clientConfigId = runner.providerConfig.clientConfigId,
+                configOverrides = runner.providerConfig.configOverrides,
+                lastKnownConfigOptions = runner.lastKnownConfigOptions,
+            ),
+        ),
+    )
 }
 
 internal fun runtimeConfigurationButtonWidths(settings: NewSessionDraftSettings): List<Int> =

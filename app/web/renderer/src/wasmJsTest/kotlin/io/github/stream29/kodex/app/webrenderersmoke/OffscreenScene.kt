@@ -31,7 +31,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.jetbrains.skiko.wasm.onWasmReady
-import io.github.stream29.kodex.app.ui.WithUiTextInputRenderer
+import io.github.stream29.kodex.app.ui.WithUiRenderer
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -196,7 +196,7 @@ internal class OffscreenScene private constructor(
                         dispatcher.addInput(navigation)
                         onDispose { dispatcher.removeInput(navigation) }
                     }
-                    WithUiTextInputRenderer(RasterTextInput) {
+                    WithUiRenderer(RasterUiRenderer) {
                         MaterialTheme { Column(Modifier.fillMaxSize()) { content() } }
                     }
                 }

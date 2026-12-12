@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentstorage.contract
 
 import de.infix.testBalloon.framework.core.TestFixture
 import de.infix.testBalloon.framework.core.TestSuiteScope
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitTrack
@@ -26,29 +27,33 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuati
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.appendCompaction
+import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.StepStatus
+import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.testmodeldsl.stateMachineSuite
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -203,7 +208,7 @@ private sealed interface CommitBatchSpec {
         override fun materialize(currentRevertClock: Long): List<AgentCommit> =
             listOf(
                 StableRetry(attempt = 1, message = "retry-$tag"),
-                StableError(message = "err-$tag"),
+                StableMessageCommit(message = "note-$tag"),
                 LlmRequestMeta.Usage(totalTokens = 42L),
             )
     }
@@ -1386,6 +1391,32 @@ internal fun TestSuiteScope.registerAgentStorageContract(
         }
     }
 
+    test("a trailing subagent creation moves the head but not the frontier and remains visible in history and retention") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val writer = fixture.openHandle()
+            val (_, turn) = storage.beginTurn()
+            val user = contractUser("spawn")
+            val index = storage.commitIfAt(turn.revertClock, turn.turnClock, turn.mainTrackIndex, listOf(user), contractTs(1))
+            val frontier = turn.copy(mainTrackIndex = index)
+            val spawn = StableSubagentCreatedEvent(AgentId(91), "Reviewer")
+            val spawnIndex = writer.commitIfAt(turn.revertClock, turn.turnClock, null, listOf(spawn), contractTs(2))
+            val head = storage.currentHead()
+
+            assertEquals(index + 1, spawnIndex)
+            assertEquals(TimelineHead(turn.revertClock, spawnIndex), head)
+            assertEquals(frontier, storage.currentMainTrackFrontier())
+            assertEquals(spawn, storage.getCommitExact(spawnIndex, AgentCommitType.IndexTypes).single().commit)
+            assertEquals(listOf(user, spawn), storage.activeMessageWindowAt(head.headIndex, head.revertClock))
+            assertEquals(listOf(user, spawn), storage.buildCompactionRetainedItems(head.headIndex, head.revertClock))
+            val next = storage.commitIfAt(turn.revertClock, turn.turnClock, index, listOf(contractUser("next")), contractTs(3))
+            assertEquals(spawnIndex + 1, next)
+        } finally {
+            fixture.close()
+        }
+    }
+
     test("work interval summaries count work records and message commits separately") {
         val fixture = fixtureFactory().invoke()
         try {
@@ -1423,6 +1454,155 @@ internal fun TestSuiteScope.registerAgentStorageContract(
         }
     }
 
+    test("concurrent pending additions merge in commit order and reject stale clocks") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val other = fixture.openHandle()
+            val (_, turn) = storage.beginTurn()
+            val initial = contractPending("initial")
+            val first = contractPending("first")
+            val second = contractPending("second")
+            val initialIndex = storage.addPendingIfAt(turn.revertClock, turn.turnClock, initial, contractTs(1))
+            val (firstIndex, secondIndex) = coroutineScope {
+                val a = async(Dispatchers.Default) { storage.addPendingIfAt(turn.revertClock, turn.turnClock, first, contractTs(2)) }
+                val b = async(Dispatchers.Default) { other.addPendingIfAt(turn.revertClock, turn.turnClock, second, contractTs(3)) }
+                a.await() to b.await()
+            }
+            assertEquals(listOf(initial), storage.getUnstableAtOrNull(initialIndex))
+            val merged = listOf(initial) + listOf(firstIndex to first, secondIndex to second).sortedBy { it.first }.map { it.second }
+            val head = storage.currentHead()
+            assertEquals(listOf(initialIndex + 1, initialIndex + 2), listOf(firstIndex, secondIndex).sorted())
+            assertEquals(merged, storage.getUnstableAtOrNull(head.headIndex))
+            assertEquals(turn.copy(mainTrackIndex = head.headIndex), storage.currentMainTrackFrontier())
+
+            val (_, nextTurn) = other.beginTurn()
+            assertFailsWith<MainTrackFrontierMismatchException> {
+                storage.addPendingIfAt(turn.revertClock, turn.turnClock, first, contractTs(4))
+            }
+            val reverted = storage.revertTo(nextTurn.revertClock, nextTurn.turnClock, head.headIndex)
+            assertFailsWith<RevertClockMismatchException> {
+                other.addPendingIfAt(turn.revertClock, nextTurn.turnClock, second, contractTs(5))
+            }
+            assertEquals(reverted, storage.currentHead())
+            assertEquals(merged, storage.getUnstableAtOrNull(head.headIndex))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    test("settlement merges settings, pending records and trailing commits at one index") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val other = fixture.openHandle()
+            val (head, turn) = storage.beginTurn()
+            val settings = contractSettings()
+            storage.commitInitial(head.revertClock, listOf(settings), contractTs(0))
+            val target = contractPending("target")
+            val remaining = contractPending("remaining")
+            storage.addPendingIfAt(turn.revertClock, turn.turnClock, target, contractTs(1))
+            other.addPendingIfAt(turn.revertClock, turn.turnClock, remaining, contractTs(2))
+            val renamed = settings.copy(name = "Renamed")
+            val renameIndex = assertNotNull(
+                other.patchSettingsIfAt(turn.revertClock, timestamp = contractTs(3)) { it.copy(name = renamed.name) },
+            )
+            val plan = UpdatePlanArgs(plan = listOf(PlanItemArg("Check the result", StepStatus.InProgress)))
+            val completed = contractWork("completed")
+            val continuation = contractContinuation("settled", turn.revertClock.value)
+            val trailing = listOf(continuation, StableMessageCommit("Tool finished"))
+            val timestamp = contractTs(4)
+            val index = storage.settlePendingIfAt(
+                turn.revertClock, turn.turnClock, target, completed, timestamp, trailing, { it.copy(plan = plan) },
+            )
+            val expected = listOf(UnstableSnapshot(listOf(remaining)), completed, renamed.copy(plan = plan)) + trailing
+
+            assertEquals(renameIndex + 1, index)
+            assertEquals(expected.mapIndexed { ordinal, commit -> IndexedAgentCommit(index, commit, timestamp, ordinal) }, storage.getCommitExact(index))
+            assertEquals(renamed, storage.getSettingsAt(renameIndex))
+            assertEquals(continuation, storage.latestActiveContinuation(turn.revertClock.value, index))
+            assertFailsWith<PendingRecordMismatchException> {
+                other.settlePendingIfAt(turn.revertClock, turn.turnClock, target, completed, timestamp, trailing) {
+                    error("A rejected settlement must not invoke the patch")
+                }
+            }
+            assertFailsWith<IllegalArgumentException> {
+                other.settlePendingIfAt(turn.revertClock, turn.turnClock, remaining, null, timestamp) {
+                    it.copy(cwd = AgentCwd(ContractCwd.environmentId, "/different"))
+                }
+            }
+            assertEquals(index, storage.latestIndex())
+            assertEquals(listOf(remaining), storage.getUnstableAtOrNull(index))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    test("settings patches preserve independent fields, reject stale clocks and binding changes, and skip empty writes") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val other = fixture.openHandle()
+            val (head, turn) = storage.beginTurn()
+            val initial = contractSettings()
+            storage.commitInitial(head.revertClock, listOf(initial), contractTs(0))
+            val plan = UpdatePlanArgs(plan = listOf(PlanItemArg("Review", StepStatus.InProgress)))
+            val user = contractUser("with-plan")
+            val (renameIndex, planIndex) = coroutineScope {
+                val rename = async(Dispatchers.Default) {
+                    storage.patchSettingsIfAt(turn.revertClock, timestamp = contractTs(1)) { it.copy(name = "Renamed") }
+                }
+                val planPatch = async(Dispatchers.Default) {
+                    other.patchSettingsIfAt(turn.revertClock, turn.turnClock, listOf(user), contractTs(2)) { it.copy(plan = plan) }
+                }
+                assertNotNull(rename.await()) to assertNotNull(planPatch.await())
+            }
+            val after = storage.currentHead()
+            val patched = initial.copy(name = "Renamed", plan = plan)
+            assertEquals(listOf(1, 2), listOf(renameIndex, planIndex).sorted())
+            assertEquals(patched, storage.getSettingsAt(after.headIndex))
+            val planBatch = storage.getCommitExact(planIndex)
+            assertEquals(listOf(0, 1), planBatch.map { it.ordinal })
+            assertEquals(plan, (planBatch.first().commit as KodexAgentSettings).plan)
+            assertEquals(user, planBatch.last().commit)
+            assertNull(storage.patchSettingsIfAt(turn.revertClock, timestamp = contractTs(3)) { null })
+            assertNull(storage.patchSettingsIfAt(turn.revertClock, timestamp = contractTs(3)) { it.copy() })
+
+            assertFailsWith<IllegalArgumentException> {
+                storage.patchSettingsIfAt(turn.revertClock, timestamp = contractTs(3)) {
+                    it.copy(runner = contractSettings(model = "another-model").runner)
+                }
+            }
+            assertFailsWith<IllegalArgumentException> {
+                storage.patchSettingsIfAt(
+                    turn.revertClock, trailingCommits = listOf(initial), timestamp = contractTs(3),
+                ) { null }
+            }
+            val (_, nextTurn) = other.beginTurn()
+            assertFailsWith<MainTrackFrontierMismatchException> {
+                storage.patchSettingsIfAt(turn.revertClock, turn.turnClock, timestamp = contractTs(4)) {
+                    error("A stale turn must not invoke the patch")
+                }
+            }
+            assertEquals(after, storage.currentHead())
+            val reverted = storage.revertTo(nextTurn.revertClock, nextTurn.turnClock, after.headIndex)
+            assertFailsWith<RevertClockMismatchException> {
+                storage.patchSettingsIfAt(turn.revertClock, timestamp = contractTs(5)) {
+                    error("A stale revert clock must not invoke the patch")
+                }
+            }
+            val note = StableMessageCommit("Trailing only")
+            val noteIndex = assertNotNull(storage.patchSettingsIfAt(
+                reverted.revertClock, trailingCommits = listOf(note), timestamp = contractTs(6),
+            ) { it })
+            assertEquals(after.headIndex + 1, noteIndex)
+            assertEquals(note, storage.getCommitExact(noteIndex).single().commit)
+            assertEquals(patched, storage.getSettingsAt(noteIndex))
+        } finally {
+            fixture.close()
+        }
+    }
+
     test("replacePendingIfAt replaces a spawn at its original position and appends only the updated snapshot") {
         val fixture = fixtureFactory().invoke()
         try {
@@ -1430,7 +1610,7 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             val handle = fixture.openHandle()
             val (_, turn) = storage.beginTurn()
             val args = SpawnTerminalArguments("echo ready", "Run fixture", timeout = 5)
-            val spawn = PendingCommandExecution("spawn", action = PendingCommandExecutionAction.SpawnTerminal(args))
+            val spawn = PendingSpawnTerminal("spawn", arguments = args)
             val await = PendingSpawnTerminalAwait(
                 callId = spawn.callId,
                 arguments = args,

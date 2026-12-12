@@ -18,12 +18,14 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerBrowser
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependencies
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerEffect
+import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerFailure
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.components.TuiTheme
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.models.BackendChildDirectory
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
@@ -262,12 +264,13 @@ val directoryPickerPopupTest by testSuite {
         }
     }
 
-    test("backspace edits the filter and escape clears it before dismissing") {
+    test("punctuation filters, no-match Enter cannot select, and Escape clears before dismissing") {
         val root = Path("/fixture/escape")
         val viewModels = DirectoryPickerViewModels()
         try {
-            val viewModel = viewModels.create(root, setOf(root, Path(root, "alpha"), Path(root, "beta")))
+            val viewModel = viewModels.create(root, setOf(root, Path(root, "alpha"), Path(root, "beta-1.2")))
             var expanded by mutableStateOf(true)
+            var selected: String? = null
 
             runMosaicTest {
                 setContentAndSnapshot {
@@ -279,7 +282,7 @@ val directoryPickerPopupTest by testSuite {
                                         viewModel = viewModel,
                                         renderer = MosaicDirectoryPickerRenderer(this),
                                         onDismissRequest = { expanded = false },
-                                        onDirectorySelected = {},
+                                        onDirectorySelected = { selected = it },
                                     )
                                 }
                             }
@@ -287,12 +290,18 @@ val directoryPickerPopupTest by testSuite {
                     }
                 }
 
-                awaitSnapshotContaining("[beta/]")
+                awaitSnapshotContaining("[beta-1.2/]")
+                for (character in "-1.2") sendKeyEvent(KeyboardEvent(codepoint = character.code))
+                awaitSnapshotContaining("Filter: -1.2")
+                sendKeyEvent(KeyboardEvent(codepoint = 27))
+                awaitSnapshotContaining("[alpha/]")
                 sendKeyEvent(KeyboardEvent(codepoint = 'z'.code))
                 awaitSnapshotContaining("No matching directories")
+                sendKeyEvent(KeyboardEvent(codepoint = 13))
                 sendKeyEvent(KeyboardEvent(codepoint = 127))
                 val restored = awaitSnapshotContaining("[alpha/]")
                 assertTrue("Filter: type letters" in restored, restored)
+                assertEquals(null, selected)
 
                 sendKeyEvent(KeyboardEvent(codepoint = 'b'.code))
                 awaitSnapshotContaining("Filter: b")
@@ -311,7 +320,7 @@ val directoryPickerPopupTest by testSuite {
         }
     }
 
-    test("header displays target environment label when browsing local or remote machine") {
+    test("single-environment picker displays the public workspace path, not the internal ID") {
         val remoteDir = Path("/Users/stream/ACodeSpace")
         val viewModel = object : DirectoryPickerViewModel by ControlledDirectoryPickerViewModel(remoteDir) {
             override val environmentId: String = "macbook"
@@ -332,12 +341,13 @@ val directoryPickerPopupTest by testSuite {
                     }
                 }
             }
-            val snapshot = awaitSnapshotContaining("Select directory [MacBook Pro]")
-            assertTrue("/Users/stream/ACodeSpace" in snapshot, snapshot)
+            val snapshot = awaitSnapshotContaining("MacBook Pro:/Users/stream/ACodeSpace")
+            assertTrue("Select directory" in snapshot, snapshot)
+            assertFalse("macbook:" in snapshot, snapshot)
         }
     }
 
-    test("title badge opens a clickable environment menu above the modal") {
+    test("the first-row environment dropdown opens a clickable menu above the modal") {
         var environment by mutableStateOf("local")
         val choices = mutableListOf<String>()
         var confirmations = 0
@@ -350,14 +360,13 @@ val directoryPickerPopupTest by testSuite {
                             val local = environment == "local"
                             MosaicDirectoryPickerRenderer(this).Dialog(
                                 DirectoryPickerPresentation(
-                                    title = "Select directory",
-                                    directory = if (local) "~/workspace" else "D:\\Work",
+                                    title = "Select workspace",
+                                    directory = if (local) "Local:~/workspace" else "Remote:D:\\Work",
                                     listingIdentity = environment,
                                     filter = "",
                                     rows = emptyList(),
                                     selectLabel = "Select",
                                     cancelLabel = "Cancel",
-                                    environmentId = environment,
                                     environmentLabel = if (local) "Local" else "Remote",
                                     environmentChoices = listOf(
                                         DirectoryPickerEnvironmentOption("local", "Local", local, true),
@@ -375,25 +384,85 @@ val directoryPickerPopupTest by testSuite {
                 }
             }
             val initial = awaitSnapshotContaining("[Local ▾]")
-            assertTrue(initial.lines().any { "Select directory" in it && "[Local ▾]" in it }, initial)
-            assertEquals(
-                initial.lineSequence().first { "[Select]" in it }.indexOf("[Select]"),
-                initial.lineSequence().first { "[Cancel]" in it }.indexOf("[Cancel]"),
-                initial,
-            )
+            assertTrue(initial.indexOf("Select workspace") < initial.indexOf("Environment"), initial)
+            assertTrue(initial.lines().any { "Environment" in it && "[Local ▾]" in it }, initial)
+            assertTrue(initial.indexOf("[Local ▾]") < initial.indexOf("Directory"), initial)
+            assertTrue(initial.lines().any { "Local:~/workspace" in it && "[Select]" in it }, initial)
             clickPickerText(initial, "[Select]")
             clickPickerText(initial, "[Local ▾]")
             val open = awaitSnapshotContaining("[Remote]")
             assertEquals(0, confirmations)
             clickPickerText(open, "[Remote]")
             val switched = awaitSnapshotContaining("[Remote ▾]")
-            assertTrue("D:\\Work" in switched, switched)
+            assertTrue("Remote:D:\\Work" in switched, switched)
             assertEquals(listOf("remote"), choices)
             assertEquals(0, dismissals)
 
             clickPickerText(switched, "[Select]")
             awaitSnapshotUntil { confirmations != 0 }
             assertEquals(1, confirmations)
+        }
+    }
+
+    test("unavailable workspace replaces directory errors with directly selectable online environments") {
+        val old = object : DirectoryPickerViewModel by ControlledDirectoryPickerViewModel(Path("/offline")) {
+            override val environmentId = "env-internal-only"
+            override val state = MutableStateFlow(DirectoryPickerState(
+                loadState = DirectoryPickerLoadState.Failed(
+                    1, "/offline", DirectoryPickerFailure.FileSystem("Raw filesystem failure"),
+                ),
+            ))
+        }
+        val online = ControlledDirectoryPickerViewModel(Path("/home/build"))
+        var recovered by mutableStateOf(false)
+        val choices = mutableListOf<String>()
+        val selected = mutableListOf<String>()
+        runMosaicTest {
+            setContentAndSnapshot {
+                TuiPopupHost(Modifier.width(80).height(24)) {
+                    DirectoryPickerContent(
+                        if (recovered) online else old,
+                        MosaicDirectoryPickerRenderer(this),
+                        onDismissRequest = { error("Switching hosts must not dismiss") },
+                        onDirectorySelected = { selected += it },
+                        environmentLabel = if (recovered) "Build host" else null,
+                        workspace = DirectoryPickerWorkspacePresentation(
+                            choices = listOf(
+                                DirectoryPickerEnvironmentOption(
+                                    "env-build-host", "Build host", recovered, true, "Linux", EnvironmentStatus.Online,
+                                ),
+                                DirectoryPickerEnvironmentOption(
+                                    "env-revoked", "Spare", false, false, "macOS", EnvironmentStatus.Revoked,
+                                ),
+                            ),
+                            onChooseEnvironment = { choices += it; recovered = true },
+                            selectionEnabled = recovered,
+                            error = null,
+                            currentEnvironmentUnavailable = !recovered,
+                            currentEnvironmentStatusLabel = if (recovered) null else "Unavailable",
+                        ),
+                    )
+                }
+            }
+            val initial = awaitSnapshotContaining("[Build host (Linux)]")
+            assertTrue("Select workspace" in initial, initial)
+            assertTrue("/offline" in initial, initial)
+            assertFalse("Unknown:/offline" in initial, initial)
+            assertTrue("Unavailable" in initial, initial)
+            assertTrue("Online environments" in initial, initial)
+            for (hidden in listOf("env-internal-only", "Raw filesystem failure", "Unable to read directory", "Filter:", "Spare")) {
+                assertFalse(hidden in initial, initial)
+            }
+            clickPickerText(initial, "[Select]")
+            assertTrue(selected.isEmpty())
+            clickPickerText(initial, "[Build host (Linux)]")
+            val switched = awaitSnapshotContaining("/home/build")
+            assertFalse("Online environments" in switched, switched)
+            assertEquals(listOf("env-build-host"), choices)
+            assertTrue(selected.isEmpty())
+            clickPickerText(switched, "[Select]")
+            awaitSnapshotUntil { selected.isNotEmpty() }
+            assertEquals(listOf("/home/build"), selected)
         }
     }
 
@@ -411,7 +480,9 @@ val directoryPickerPopupTest by testSuite {
                             choices = listOf(
                                 DirectoryPickerEnvironmentOption("local", "Local", selected = true, enabled = true),
                                 DirectoryPickerEnvironmentOption("remote", "Remote", selected = false, enabled = true),
-                                DirectoryPickerEnvironmentOption("offline", "Spare (offline)", selected = false, enabled = false),
+                                DirectoryPickerEnvironmentOption(
+                                    "offline", "Spare", selected = false, enabled = false, status = EnvironmentStatus.Offline,
+                                ),
                             ),
                             onChooseEnvironment = { selected += it },
                             selectionEnabled = true,
@@ -422,17 +493,17 @@ val directoryPickerPopupTest by testSuite {
                 }
             }
             clickPickerText(awaitSnapshotContaining("[Local ▾]"), "[Local ▾]")
-            val menu = awaitSnapshotContaining("Spare (offline)")
-            clickPickerText(menu, "Spare (offline)")
+            val menu = awaitSnapshotContaining("Spare (Offline)")
+            clickPickerText(menu, "Spare (Offline)")
             withTimeoutOrNull(150) { awaitSnapshot() }
             assertTrue(selected.isEmpty())
             val current = draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
-            if ("Spare (offline)" !in current) {
+            if ("Spare (Offline)" !in current) {
                 clickPickerText(current, "[Local ▾]")
-                awaitSnapshotContaining("Spare (offline)")
+                awaitSnapshotContaining("Spare (Offline)")
             }
             sendKeyEvent(KeyboardEvent(codepoint = 27))
-            val reopened = awaitPickerSnapshot { "[Local ▾]" in it && "Spare (offline)" !in it }
+            val reopened = awaitPickerSnapshot { "[Local ▾]" in it && "Spare (Offline)" !in it }
             assertEquals(0, commits)
             clickPickerText(reopened, "[Local ▾]")
             val remote = awaitSnapshotContaining("Remote")

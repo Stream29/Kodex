@@ -42,7 +42,6 @@ internal fun SessionCatalogRow(
             maximumColumns = maximumLabelColumns,
             runningFrame = runningIndicatorFrame,
             showEnvironmentTag = showEnvironmentTag,
-            selected = selected,
         ),
         modifier = Modifier.fillMaxWidth()
             .background(if (selected) colors.secondaryContainer else colors.surfaceContainer)
@@ -73,6 +72,7 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
     createdAt: String? = null,
     updatedAt: String? = null,
     onRename: (() -> Unit)? = null,
+    onCompleteFailed: (() -> Unit)? = null,
 ) {
     TuiContextMenu(
         expanded = true,
@@ -84,7 +84,6 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
         TuiPopupMenuItem(key = "session-index-information", onClick = {}, enabled = false) {
             Column {
                 Text("Index: ${entry.displayId}")
-                entry.acpRunnerLabel?.let { Text("Runner: $it") }
                 entry.environmentDisplayLabel?.let { Text("Environment: $it") }
                 if (createdAt != null) Text("Created at: $createdAt")
                 if (updatedAt != null) Text("Updated at: $updatedAt")
@@ -97,18 +96,27 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
             key = if (entry.archived) "unarchive" else "archive",
             onClick = if (entry.archived) onUnarchive else onArchive,
             dismissOnClick = false,
-        ) { Text(if (entry.archived) "Unarchive" else "Archive") }
+        ) { Text(if (onCompleteFailed == null) {
+            if (entry.archived) "Unarchive" else "Archive"
+        } else if (entry.archived) "Reopen" else "Complete as successful") }
+        if (!entry.archived && onCompleteFailed != null) {
+            TuiPopupMenuItem(key = "complete-failed", onClick = onCompleteFailed, dismissOnClick = false) {
+                Text("Complete as failed", color = TuiTheme.colorScheme.error)
+            }
+        }
         // Exact menu admission clears its own request. Generic pre-action dismissal
         // would clear that identity before consume() and reject every valid command.
-        if (onDelete != null) TuiPopupMenuItem(key = "delete", onClick = onDelete, dismissOnClick = false) { Text("Delete") }
+        if (onDelete != null) TuiPopupMenuItem(key = "delete", onClick = onDelete, dismissOnClick = false) {
+            Text("Delete", color = TuiTheme.colorScheme.error)
+        }
     }
 }
 
 /** Progress helper; never implies a successful empty catalog. */
 @Composable
-internal fun SessionCatalogLoadingIndicator() {
+internal fun SessionCatalogLoadingIndicator(label: String = "Loading sessions…") {
     val frame by rememberRunningIndicatorFrame(active = true)
-    Text("$frame Loading sessions…", color = TuiTheme.colorScheme.onSurface)
+    Text("$frame $label", color = TuiTheme.colorScheme.onSurface)
 }
 
 internal class MosaicCatalogOrigin(

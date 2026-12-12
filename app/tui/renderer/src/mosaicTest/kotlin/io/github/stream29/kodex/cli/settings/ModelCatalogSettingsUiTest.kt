@@ -38,7 +38,7 @@ val modelCatalogSettingsUiTest by testSuite {
             }
             assertTrue("Built-in fallback (12 models)" in builtInFailure, builtInFailure)
             assertTrue("HTTP 403" in builtInFailure, builtInFailure)
-            assertTrue("using built-in fallback" in builtInFailure, builtInFailure)
+            assertTrue("using built-in fallback" in builtInFailure.replace("\n", ""), builtInFailure)
             assertTrue("Refresh model list" in builtInFailure, builtInFailure)
         }
 
@@ -64,7 +64,7 @@ val modelCatalogSettingsUiTest by testSuite {
             }
             assertTrue("Current account remote (12 models)" in remoteRetainedFailure, remoteRetainedFailure)
             assertTrue("timed out" in remoteRetainedFailure, remoteRetainedFailure)
-            assertTrue("using last successful catalog" in remoteRetainedFailure, remoteRetainedFailure)
+            assertTrue("using last successful catalog" in remoteRetainedFailure.replace("\n", ""), remoteRetainedFailure)
         }
 
         runMosaicTest {
@@ -80,7 +80,10 @@ val modelCatalogSettingsUiTest by testSuite {
                     )
                 }
             }
-            assertTrue("Refresh cooling down; retry after 2026-12-07T02:16:00Z." in cooldownText, cooldownText)
+            val retryAt = io.github.stream29.kodex.cli.components.formatPopupTimestamp(
+                Instant.parse("2026-12-07T02:16:00Z"), kotlinx.datetime.TimeZone.currentSystemDefault(),
+            )
+            assertTrue("Refresh cooling down; retry after $retryAt." in cooldownText, cooldownText)
         }
     }
 }

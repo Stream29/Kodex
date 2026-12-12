@@ -21,8 +21,7 @@ import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SettingsDropdownGroup
-import io.github.stream29.kodex.cli.settings.SettingsOperationFailureBanner
-import io.github.stream29.kodex.cli.settings.rememberFourChoiceDropdowns
+import io.github.stream29.kodex.cli.settings.rememberChoiceDropdowns
 import io.github.stream29.kodex.openai.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -160,44 +159,6 @@ val newSessionDefaultsComponentTest by testSuite {
             }
         }
     }
-    test("shared failure banner acknowledges once in enclosing host while content stays banner-free") {
-        val ports = DefaultsRenderPorts()
-        ports.operationFailure.value = true
-        withDefaults(ports) { vm ->
-            runMosaicTest {
-                val snapshot = setContentAndSnapshot {
-                    WithMosaicComponentRenderers {
-                        TuiPopupHost(Modifier.width(100).height(32)) {
-                            val failed by vm.operationFailure.collectAsState()
-                            val menus = rememberDefaultsDropdowns()
-                            Column {
-                                SettingsOperationFailureBanner(failed, vm::dismissOperationFailure)
-                                NewSessionDefaultsContent(vm, menus.renderer)
-                            }
-                            with(menus.renderer) { Menus() }
-                        }
-                    }
-                }
-                assertTrue("Could not confirm a Settings operation" in snapshot, snapshot)
-                clickDefaults(snapshot, "[Dismiss]")
-                val next = defaultsSnapshot("Model behavior")
-                assertFalse("Could not confirm a Settings operation" in next, next)
-                assertEquals(1, ports.dismissals)
-            }
-        }
-        ports.operationFailure.value = true
-        withDefaults(ports) { vm ->
-            runMosaicTest {
-                val snapshot = setContentAndSnapshot {
-                    WithMosaicComponentRenderers {
-                        TuiPopupHost(Modifier.width(100).height(32)) { RenderDefaults(vm) }
-                    }
-                }
-                assertFalse("Could not confirm a Settings operation" in snapshot, snapshot)
-                assertTrue(vm.operationFailure.value)
-            }
-        }
-    }
     test("hiding dismisses renderer menus only and preserves observation; close disables all fields") {
         val ports = DefaultsRenderPorts()
         withDefaults(ports) { vm ->
@@ -217,10 +178,11 @@ val newSessionDefaultsComponentTest by testSuite {
                 }
                 clickDefaults(snapshot, "Model [orphan]", "Model [".length)
                 defaultsSnapshot("[catalog-a")
-                assertTrue(menus.dropdowns[0].expanded)
+                val modelMenu = menus.dropdowns[DefaultsChoiceField.Model.ordinal]
+                assertTrue(modelMenu.expanded)
                 visible = false
                 defaultsSnapshot("")
-                assertFalse(menus.dropdowns[0].expanded)
+                assertFalse(modelMenu.expanded)
                 assertTrue(vm.state.value.active)
                 ports.defaults.value = ports.defaults.value.copy(providerConfig = (ports.defaults.value.providerConfig as AgentProviderSelection.Responses).copy(serviceTier = ServiceTier.Fast))
                 assertEquals(1L, vm.state.value.revision)
@@ -240,12 +202,8 @@ val newSessionDefaultsComponentTest by testSuite {
 }
 
 @Composable
-private fun rememberDefaultsDropdowns(): SettingsDropdownGroup = rememberFourChoiceDropdowns(
-    DefaultsChoiceField.Model.name,
-    DefaultsChoiceField.Reasoning.name,
-    DefaultsChoiceField.ServiceTier.name,
-    DefaultsChoiceField.Questions.name,
-)
+private fun rememberDefaultsDropdowns(): SettingsDropdownGroup =
+    rememberChoiceDropdowns(DefaultsChoiceField.entries.map { it.name })
 
 @Composable
 private fun BoxScope.RenderDefaults(vm: NewSessionSettingsViewModel) {
@@ -299,7 +257,7 @@ private class DefaultsRenderPorts : NewSessionDefaultsDependencies {
                     compactionStrategy = io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy.RemoteV2,
                     updatedAt = kotlin.time.Instant.fromEpochSeconds(0),
                 ),
-                models = models.value,
+                baseModels = models.value,
                 catalogStatus = io.github.stream29.kodex.openai.ModelCatalogStatus(
                     source = io.github.stream29.kodex.openai.ModelCatalogSource.BuiltIn,
                     modelCount = models.value.size,
@@ -307,31 +265,25 @@ private class DefaultsRenderPorts : NewSessionDefaultsDependencies {
             ),
         ),
     )
-    override val operationFailure = MutableStateFlow(false)
     val admissions = mutableListOf<String>()
-    var dismissals = 0
-    override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId): Boolean {
+    override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId) {
         assertEquals((defaults.value.providerConfig as AgentProviderSelection.Responses).model, expected)
         admissions += "model"; defaults.value = defaults.value.copy(providerConfig = (defaults.value.providerConfig as AgentProviderSelection.Responses).copy(model = requested))
-        return true
     }
-    override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort): Boolean {
+    override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort) {
         assertEquals((defaults.value.providerConfig as AgentProviderSelection.Responses).reasoningEffort, expected)
         admissions += "effort"; defaults.value = defaults.value.copy(providerConfig = (defaults.value.providerConfig as AgentProviderSelection.Responses).copy(reasoningEffort = requested))
-        return true
     }
-    override fun admitServiceTier(expected: ServiceTier, requested: ServiceTier): Boolean {
+    override fun admitServiceTier(expected: ServiceTier, requested: ServiceTier) {
         assertEquals((defaults.value.providerConfig as AgentProviderSelection.Responses).serviceTier, expected)
         admissions += "tier"; defaults.value = defaults.value.copy(providerConfig = (defaults.value.providerConfig as AgentProviderSelection.Responses).copy(serviceTier = requested))
-        return true
     }
     override fun admitRequestUserInputMode(
         expected: RequestUserInputMode, requested: RequestUserInputMode,
-    ): Boolean {
+    ) {
         assertEquals(defaults.value.requestUserInputMode, expected)
         admissions += "questions"; defaults.value = defaults.value.copy(requestUserInputMode = requested)
-        return true
     }
-    override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-    override fun dismissFailure() { dismissals++; operationFailure.value = false }
+    override fun reportFailure(failure: Throwable) { throw AssertionError("Unexpected command failure", failure) }
+    override fun dismissFailure() = Unit
 }

@@ -16,7 +16,7 @@ val agentHistoryActionTest by testSuite {
             val nonce = first.current().storage.cacheNonce()
             assertEquals(nonce, second.current().storage.cacheNonce())
             val fork = agent.forkHistory(first.current().latestIndex.value + 1, nonce)
-            assertEquals("[fork] first", views.open(fork).settings.value.name)
+            views.open(fork).name.first { it == "[fork] first" }
         }
     }
     test("revert changes cache identity and a stale fork is not retried") {

@@ -5,15 +5,20 @@ package io.github.stream29.kodex.app.webrenderersmoke
 import androidx.compose.runtime.*
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.style.TextOverflow
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
+import io.github.stream29.kodex.app.ui.compose.CompactTextButton
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSessionTabBarRenderer
 import kotlin.test.*
 
@@ -228,7 +233,14 @@ val offscreenSessionTabBarTest by testSuite {
 
 private class TabCommands(private val tag: String, private val commands: MutableList<String>) : SessionTabBarCallbacks {
     override fun select(identity: SessionTabIdentity) { commands += "$tag:select:${identity.value}" }
-    override val sessionsAction: () -> Unit = { commands += "$tag:sessions" }
+    override val leadingAction: @Composable () -> Unit = {
+        CompactTextButton(
+            { commands += "$tag:sessions" },
+            Modifier.semantics { contentDescription = "Sessions" },
+        ) {
+            Text("Sessions", maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+    }
 }
 
 private fun OffscreenScene.tabSelected(id: String) = nodes().any {

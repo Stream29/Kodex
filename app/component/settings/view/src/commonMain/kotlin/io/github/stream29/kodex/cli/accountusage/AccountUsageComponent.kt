@@ -1,10 +1,7 @@
 package io.github.stream29.kodex.cli.accountusage
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import io.github.stream29.kodex.app.accountusage.AccountUsageState
-import io.github.stream29.kodex.app.accountusage.AccountUsageViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.snapshotOrNull
 import io.github.stream29.kodex.app.ui.UiAction
@@ -18,18 +15,11 @@ import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageSection
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageSnapshot
 
 @Composable
-public actual fun AccountUsageComponent(viewModel: AccountUsageViewModel) {
-    val state by viewModel.state.collectAsState()
-    AccountUsageContent(state, viewModel::refresh, viewModel::requestReset)
-}
-
-@Composable
 public actual fun AccountUsageContent(
     state: AccountUsageState,
     onRefresh: () -> Unit,
     onUseReset: () -> Unit,
 ) {
-    if (state.closed) return
     val usage = state.usage
     val snapshot = usage.snapshotOrNull()
     UiColumn {
@@ -55,7 +45,7 @@ public actual fun AccountUsageContent(
         }
         if (state.actionsVisible) {
             UiActions {
-                UiAction("Refresh", enabled = state.refreshEnabled, autoFocus = true, onClick = onRefresh)
+                UiAction("Refresh", enabled = state.refreshEnabled, onClick = onRefresh)
                 UiAction("Use reset", enabled = state.resetEnabled, onClick = onUseReset)
             }
         }
@@ -103,7 +93,7 @@ private fun Long.limitDurationLabel(): String {
     }
 }
 
-private fun Long.resetDelayLabel(): String {
+internal fun Long.resetDelayLabel(): String {
     val seconds = coerceAtLeast(0L)
     return when {
         seconds == 0L -> "now"

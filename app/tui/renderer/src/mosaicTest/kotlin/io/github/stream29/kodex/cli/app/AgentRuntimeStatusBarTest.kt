@@ -34,8 +34,8 @@ import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -69,7 +69,7 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
                             )
                         }
                     }
-                    assertTrue("Backend busy; reconnecting…" in snapshot, snapshot)
+                    assertFalse("Backend busy; reconnecting…" in snapshot, snapshot)
                     assertFalse("123t" in snapshot, snapshot)
                     val row = snapshot.lines().indexOfFirst { "[Stop]" in it }
                     assertTrue(row >= 0, snapshot)
@@ -130,7 +130,7 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
                 Triple(pending, idle, listOf(resume, clear)),
                 Triple(await, idle, listOf(clear)),
                 Triple(AgentStateSnapshot.ToolCompleted, idle, listOf(resume, compact)),
-                Triple(AgentStateSnapshot.Compacted, idle, listOf(compact)),
+                Triple(AgentStateSnapshot.Compacted, idle, emptyList()),
                 Triple(AgentStateSnapshot.UserMessage, active, listOf("Stop" to "stop")),
             ).forEach { (state, turn, actions) ->
                 listOf(44, 60, 80, 120).forEach { columns ->
@@ -192,6 +192,7 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
             val agent = object : AgentViewModel by real {
                 override val state = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.AssistantCommentary)
                 override val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
+                override val providerCatalog = MutableStateFlow(emptyList<io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry>())
                 override val models = MutableStateFlow(listOf(
                     ModelInfo(runnerModel, "Test", contextWindow = 256_000, effectiveContextWindowPercent = 100),
                 ))
@@ -224,7 +225,6 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
                     val measured = agentRuntimeStatusBarRows(
                         columns, agent.state.value, agent.turnState.value, settings, metrics, agent.environmentId.value,
                         agent.environment.value, runtimeState = agent.runtimeConfiguration.state.value,
-                        workspaceSyncState = agent.workspaceSyncState.value,
                         executionUnavailable = agent.executionUnavailable.value,
                     )
                     val lines = snapshot.lines()
@@ -249,7 +249,7 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
             val settings = agent.settings.value
             for (status in listOf(EnvironmentStatus.Online, EnvironmentStatus.Offline, EnvironmentStatus.Revoked)) {
                 val descriptor = EnvironmentDescriptor(
-                    environmentId = EnvironmentId("macbook"),
+                    environmentId = EnvironmentId(settings.cwd.environmentId),
                     displayName = "MacBook Pro",
                     osPlatform = OsPlatform.Macos,
                     hostname = "mac.local",
@@ -269,7 +269,6 @@ val agentRuntimeStatusBarTest by testSuite(compartment = { TestCompartment.RealT
                                     renderer = MosaicAgentStatusRenderer(columns, RuntimeConfigurationDropdowns.remember(agent)),
                                     onBrowseWorkingDirectory = {},
                                     onOpenSettings = {},
-                                    environmentId = "macbook",
                                     environment = descriptor,
                                 )
                             }

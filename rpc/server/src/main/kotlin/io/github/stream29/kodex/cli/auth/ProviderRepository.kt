@@ -12,12 +12,15 @@ import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.app.settings.contract.maxCapabilities
-import io.github.stream29.kodex.openai.CustomModelSpec
 import io.github.stream29.kodex.openai.OpenAiAuthState
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
+import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.validateExtraModelIds
+import io.github.stream29.kodex.openai.validateModelOverrideRules
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlin.time.Instant
@@ -33,7 +36,8 @@ public data class StoredProvider(
     public val baseUrl: String?,
     public val apiKey: String?,
     public val imageModel: String?,
-    public val customModels: List<CustomModelSpec>,
+    public val extraModelIds: List<OpenAiModelId>,
+    public val modelOverrides: List<ProviderModelOverrideRule>,
     public val accountId: String?,
     public val email: String?,
     public val planType: OpenAiSubscriptionPlan?,
@@ -56,13 +60,15 @@ public data class StoredProvider(
         baseUrl = baseUrl,
         apiKeyMasked = apiKey?.let(::maskApiKey),
         imageModel = imageModel,
-        customModels = customModels,
+        extraModelIds = extraModelIds,
+        modelOverrides = modelOverrides,
         accountId = accountId,
         email = email,
         planType = planType,
         health = health,
         lastError = lastError,
         lastRefreshAt = lastRefreshAt,
+        generation = generation,
         updatedAt = updatedAt,
     )
 
@@ -154,6 +160,7 @@ public sealed interface ProviderMutationResult {
     public data class Success(public val record: StoredProvider) : ProviderMutationResult
     public data object NotFound : ProviderMutationResult
     public data object LabelConflict : ProviderMutationResult
+    public data object GenerationConflict : ProviderMutationResult
     public data class Invalid(public val message: String) : ProviderMutationResult
 }
 
@@ -254,7 +261,8 @@ public class InMemoryProviderRepository : ProviderRepository {
             baseUrl = null,
             apiKey = null,
             imageModel = null,
-            customModels = emptyList(),
+            extraModelIds = emptyList(),
+            modelOverrides = emptyList(),
             accountId = payload.accountId,
             email = payload.email,
             planType = payload.planType,
@@ -342,6 +350,9 @@ public class InMemoryProviderRepository : ProviderRepository {
         validateProviderCapabilities(ProviderProtocol.CodexApi, request.capabilities)?.let {
             return@withLock ProviderMutationResult.Invalid(it)
         }
+        validateProviderModelConfig(request.extraModelIds, request.modelOverrides)?.let {
+            return@withLock ProviderMutationResult.Invalid(it)
+        }
         val trimmedLabel = request.label.trim()
         val trimmedBaseUrl = request.baseUrl.trim()
         val existingId = request.id?.trim()?.takeIf(String::isNotBlank)
@@ -349,6 +360,11 @@ public class InMemoryProviderRepository : ProviderRepository {
             val existing = rows[existingId] ?: return@withLock ProviderMutationResult.NotFound
             if (existing.protocol != ProviderProtocol.CodexApi) {
                 return@withLock ProviderMutationResult.Invalid("Provider '$existingId' is not a CodexApi provider.")
+            }
+            val expectedGeneration = request.expectedGeneration
+                ?: return@withLock ProviderMutationResult.Invalid("Updating an existing provider requires expectedGeneration.")
+            if (existing.generation != expectedGeneration) {
+                return@withLock ProviderMutationResult.GenerationConflict
             }
             if (rows.values.any { it.id != existingId && it.label == trimmedLabel }) {
                 return@withLock ProviderMutationResult.LabelConflict
@@ -364,7 +380,8 @@ public class InMemoryProviderRepository : ProviderRepository {
                 baseUrl = trimmedBaseUrl,
                 apiKey = resolvedKey,
                 imageModel = request.imageModel?.trim()?.takeIf(String::isNotBlank),
-                customModels = request.customModels,
+                extraModelIds = request.extraModelIds,
+                modelOverrides = request.modelOverrides,
                 generation = existing.generation + 1L,
                 updatedAt = now,
             )
@@ -386,7 +403,8 @@ public class InMemoryProviderRepository : ProviderRepository {
                 baseUrl = trimmedBaseUrl,
                 apiKey = apiKey,
                 imageModel = request.imageModel?.trim()?.takeIf(String::isNotBlank),
-                customModels = request.customModels,
+                extraModelIds = request.extraModelIds,
+                modelOverrides = request.modelOverrides,
                 accountId = null,
                 email = null,
                 planType = null,
@@ -409,8 +427,16 @@ public class InMemoryProviderRepository : ProviderRepository {
         now: Instant,
     ): ProviderMutationResult = mutex.withLock {
         val existing = rows[request.id] ?: return@withLock ProviderMutationResult.NotFound
+        if (existing.generation != request.expectedGeneration) {
+            return@withLock ProviderMutationResult.GenerationConflict
+        }
         val nextCaps = request.capabilities ?: existing.capabilities
         validateProviderCapabilities(existing.protocol, nextCaps)?.let {
+            return@withLock ProviderMutationResult.Invalid(it)
+        }
+        val nextExtraModelIds = request.extraModelIds ?: existing.extraModelIds
+        val nextModelOverrides = request.modelOverrides ?: existing.modelOverrides
+        validateProviderModelConfig(nextExtraModelIds, nextModelOverrides)?.let {
             return@withLock ProviderMutationResult.Invalid(it)
         }
         val nextLabel = request.label?.trim() ?: existing.label
@@ -432,11 +458,9 @@ public class InMemoryProviderRepository : ProviderRepository {
             !requestedApiKey.isNullOrBlank() -> requestedApiKey.trim()
             else -> existing.apiKey
         }
-        val requestedImageModel = request.imageModel
-        val nextImageModel = when {
-            request.clearImageModel -> null
-            requestedImageModel != null -> requestedImageModel.trim().takeIf(String::isNotBlank)
-            else -> existing.imageModel
+        val nextImageModel = when (val patch = request.imageModel) {
+            null -> existing.imageModel
+            else -> patch.value?.trim()?.takeIf(String::isNotBlank)
         }
         val updated = existing.copy(
             label = nextLabel,
@@ -445,7 +469,8 @@ public class InMemoryProviderRepository : ProviderRepository {
             baseUrl = nextBaseUrl,
             apiKey = nextApiKey,
             imageModel = nextImageModel,
-            customModels = request.customModels ?: existing.customModels,
+            extraModelIds = nextExtraModelIds,
+            modelOverrides = nextModelOverrides,
             generation = existing.generation + 1L,
             updatedAt = now,
         )
@@ -457,3 +482,11 @@ public class InMemoryProviderRepository : ProviderRepository {
         rows.remove(id) != null
     }
 }
+
+public fun validateProviderModelConfig(
+    extraModelIds: List<OpenAiModelId>,
+    modelOverrides: List<ProviderModelOverrideRule>,
+): String? = runCatching {
+    validateExtraModelIds(extraModelIds)
+    validateModelOverrideRules(modelOverrides)
+}.exceptionOrNull()?.message

@@ -131,6 +131,18 @@ val runtimeCascadeMenuTest by testSuite {
         assertEquals(0, fixture.writes)
     } }
 
+    test("DirectionLeft at the root menu level keeps the root menu open while Escape closes it") { cascadeScene { fixture, scene ->
+        scene.settle { scene.focused("model") }
+        scene.key(Key.DirectionLeft)
+        repeat(4) { scene.settle { scene.has("model") } }
+        assertTrue(fixture.expanded)
+        assertEquals(0, fixture.dismissals)
+        assertTrue(scene.focused("model"))
+        scene.key(Key.Escape)
+        scene.settle { !fixture.expanded && !fixture.obscured }
+        assertEquals(1, fixture.dismissals)
+    } }
+
     test("anchor movement repositions measured surfaces and flips left") { cascadeScene { fixture, scene ->
         scene.settle { scene.focused("model") }
         scene.click("model")

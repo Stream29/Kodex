@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.tool.awaitevent
 
 import io.github.stream29.kodex.tool.intentname.isValidIntentName
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.KSerializer

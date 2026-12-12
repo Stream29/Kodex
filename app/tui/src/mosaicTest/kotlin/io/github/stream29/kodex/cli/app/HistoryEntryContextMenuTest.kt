@@ -31,8 +31,8 @@ import io.github.stream29.kodex.cli.components.rememberTuiPopupAnchor
 import io.github.stream29.kodex.cli.components.tuiPopupAnchor
 import io.github.stream29.kodex.cli.runtimeconfiguration.RuntimeConfigurationDropdowns
 import io.github.stream29.kodex.cli.settings.NewLineKey
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import de.infix.testBalloon.framework.core.testSuite
@@ -111,7 +111,8 @@ val historyEntryContextMenuTest by testSuite {
                     }
                 }
                 val screen = draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
-                assertTrue("\nOpen note\nStill working\n(0 actions)" in screen, screen)
+                assertTrue("\nOpen note\nStill working\n" in screen, screen)
+                assertFalse("(0 actions)" in screen, screen)
                 assertTrue("> Check output" in screen, screen)
                 var historyScreen = screen
                 for ((moveDown, action) in listOf("revert", "fork").withIndex()) {

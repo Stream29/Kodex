@@ -67,5 +67,30 @@ val tuiInteractionStyleTest by testSuite {
             TextStyle.Dim,
             tuiInteractionTextStyle(enabled = false, interactionStyle = style),
         )
+        assertEquals(
+            TextStyle.Bold,
+            tuiInteractionTextStyle(focused = true, interactionStyle = style),
+        )
+        assertEquals(
+            TextStyle.Italic + TextStyle.Bold,
+            tuiInteractionTextStyle(focused = true, idleTextStyle = TextStyle.Italic, interactionStyle = style),
+        )
+    }
+
+    test("keyboard focus highlights controls and distinguishes selected from focused-selected") {
+        assertEquals(TextStyle.Invert, tuiInteractionTextStyle(focused = true))
+        assertEquals(TextStyle.Invert, tuiInteractionTextStyle(focused = true, idleTextStyle = TextStyle.Dim))
+        assertEquals(
+            TextStyle.Invert + TextStyle.Bold,
+            tuiInteractionTextStyle(focused = true, hovered = true),
+        )
+        assertEquals(
+            TextStyle.Invert + TextStyle.Bold,
+            tuiInteractionTextStyle(selected = true, focused = true),
+        )
+        assertEquals(
+            TextStyle.Dim,
+            tuiInteractionTextStyle(enabled = false, focused = true),
+        )
     }
 }

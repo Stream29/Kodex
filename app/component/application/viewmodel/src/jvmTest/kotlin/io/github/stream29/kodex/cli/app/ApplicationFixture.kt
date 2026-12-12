@@ -34,7 +34,7 @@ internal suspend fun applicationFixture(
         SystemCoroutineFileSystem.createDirectories(home)
         UnifiedSettingsStore.open(home, defaultBackendSettings()).backendStore.update {
             it.copy(
-                sessionTitle = it.sessionTitle.copy(enabled = false),
+                sessionTitle = it.sessionTitle.copy(providerId = null),
                 newSession = it.newSession.copy(providerConfig = (it.newSession.providerConfig as AgentProviderSelection.Responses).copy(model = OpenAiModelId("test-model"))),
             )
         }

@@ -2,7 +2,9 @@ package io.github.stream29.kodex.agentsession.postgres
 
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.SessionCatalogNotifier
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.archiveRoot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.postgres.markAgentCompletedInTransaction
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.reopenAgent
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgent
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -24,6 +26,7 @@ import kotlinx.coroutines.withContext
 import org.jetbrains.exposed.v1.core.Op
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.jdbc.select
 
 internal class PostgresSessionProjections(
@@ -56,7 +59,7 @@ internal class PostgresSessionProjections(
         val rows = database.suspendTransaction(dispatcher) {
             requireOpen()
             SessionCatalogViewTable.select(SessionCatalogViewTable.columns)
-                .where { if (includeArchived) Op.TRUE else (SessionCatalogViewTable.archived eq false) }
+                .where { if (includeArchived) Op.TRUE else SessionCatalogViewTable.completionStatus.isNull() }
                 .orderBy(SessionCatalogViewTable.rootAgentId to SortOrder.ASC)
                 .map { it.toPostgresSessionCatalogRow() }
         }
@@ -114,7 +117,9 @@ internal class PostgresSessionProjections(
             requireOpen()
             lockAgent(rootAgentId)
             requireRoot(rootAgentId)
-            archiveRoot(rootAgentId, value)
+            if (value) {
+                markAgentCompletedInTransaction(rootAgentId, AgentCompletionOutcome.Success, null)?.transitioned == true
+            } else reopenAgent(rootAgentId)
         }
         if (changed) publish()
     }
@@ -122,7 +127,7 @@ internal class PostgresSessionProjections(
     private fun toEntry(row: PostgresSessionCatalogRow, runningAgents: Set<AgentId>): KodexSessionEntry =
         object : KodexSessionEntry {
             override val rootAgentId = row.rootAgentId
-            override val archived = row.archived
+            override val completionStatus = row.completionStatus
             override val name = row.name
             override val createdAt = row.createdAt
             override val lastActivityAt = row.updatedAt

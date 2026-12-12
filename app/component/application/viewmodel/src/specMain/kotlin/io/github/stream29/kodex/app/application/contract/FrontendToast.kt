@@ -20,6 +20,9 @@ public expect class FrontendToastHost(scope: CoroutineScope, clock: TimeSource =
     public val toasts: StateFlow<List<FrontendToast>>
     public fun dismissToast(id: Long)
 
+    /** Updates or silently removes one ongoing notice without throttling its status changes. */
+    public fun updatePersistent(key: String, message: String?, severity: FrontendToastSeverity)
+
     /** [key] is diagnostic identity, independent of display text and per-request identifiers. */
     public fun show(
         message: String,

@@ -20,10 +20,10 @@ import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.semantics.role
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -68,6 +68,7 @@ private class ComposeSettingsRoot(
     private val browserSession: State<BrowserSessionDisplay?>,
 ) : SettingsRootRenderer {
     override val frontendErrorHooksLabel: String = "Frontend errors"
+    private var openModals by mutableIntStateOf(0)
 
     @Composable
     override fun Frame(
@@ -75,9 +76,38 @@ private class ComposeSettingsRoot(
         onSelect: (SettingsPage) -> Unit, onDismiss: () -> Unit,
         banner: @Composable () -> Unit, content: @Composable () -> Unit,
     ) {
-        val pageScroll = remember(selectedPage) { ScrollState(0) }
-        var pageHeight by remember(selectedPage) { mutableIntStateOf(1) }
+        Frame(
+            selectedPage = selectedPage,
+            routeKey = Unit,
+            navigation = navigation,
+            onSelect = onSelect,
+            onDismiss = onDismiss,
+            onEscape = onDismiss,
+            banner = banner,
+            content = content,
+        )
+    }
+
+    @Composable
+    override fun Frame(
+        selectedPage: SettingsPage, routeKey: Any, navigation: List<SettingsNavigationEntry>,
+        onSelect: (SettingsPage) -> Unit, onDismiss: () -> Unit, onEscape: () -> Unit,
+        banner: @Composable () -> Unit, content: @Composable () -> Unit,
+    ) {
+        val routeScrolls = remember(selectedPage) { mutableMapOf<Any, ScrollState>() }
+        val pageScroll = routeScrolls.getOrPut(routeKey) { ScrollState(0) }
+        LaunchedEffect(selectedPage, routeKey) {
+            if (routeKey == Unit) routeScrolls.keys.retainAll(setOf(Unit))
+        }
+        var pageHeight by remember(selectedPage, routeKey) { mutableIntStateOf(1) }
         var navigationFocused by remember { mutableStateOf(false) }
+        val latestOnEscape by rememberUpdatedState(onEscape)
+        fun escapeKey(event: KeyEvent): Boolean {
+            if (event.type != KeyEventType.KeyDown || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed || event.isShiftPressed) return false
+            if (event.key != Key.Escape) return false
+            latestOnEscape()
+            return true
+        }
         fun pageKey(event: KeyEvent): Boolean {
             if (event.type != KeyEventType.KeyDown || event.isAltPressed || event.isCtrlPressed || event.isMetaPressed || event.isShiftPressed) return false
             val direction = when (event.key) {
@@ -87,22 +117,28 @@ private class ComposeSettingsRoot(
             }
             return pageScroll.dispatchRawDelta((direction * pageHeight).toFloat()) != 0f
         }
-        ComposeDialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        ComposeDialog(
+            onDismissRequest = onEscape,
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+            focusRestoreKey = routeKey to openModals,
+        ) {
             Surface(
                 Modifier.padding(12.dp).widthIn(max = 1040.dp).fillMaxWidth()
                     .heightIn(max = 780.dp).fillMaxHeight().semantics { paneTitle = "Settings" },
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(8.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerLow,
                 shadowElevation = 6.dp,
             ) {
                 Column(
-                    Modifier.fillMaxSize().onPreviewKeyEvent { navigationFocused && pageKey(it) }.onKeyEvent(::pageKey),
+                    Modifier.fillMaxSize()
+                        .onPreviewKeyEvent { escapeKey(it) || (navigationFocused && pageKey(it)) }
+                        .onKeyEvent(::pageKey),
                 ) {
                     Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 12.dp),
+                        Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("Settings", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
+                        Text("Settings", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
                         ToolWindowIconButton("Dismiss settings", ToolWindowIcon.Close, onDismiss)
                     }
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -124,12 +160,12 @@ private class ComposeSettingsRoot(
                                         TextButton(
                                             onClick = { onSelect(entry.page) },
                                             modifier = modifier.defaultMinSize(minWidth = 1.dp, minHeight = 36.dp),
-                                            shape = RoundedCornerShape(50),
+                                            shape = RoundedCornerShape(6.dp),
                                             colors = ButtonDefaults.textButtonColors(
                                                 containerColor = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
                                                 contentColor = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
                                             ),
-                                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                         ) {
                                             Text(
                                                 entry.label,
@@ -144,18 +180,24 @@ private class ComposeSettingsRoot(
                             }
                         }
                         @Composable fun Page(modifier: Modifier) {
-                            key(selectedPage) {
-                                Column(
-                                    modifier.fillMaxWidth().semantics { contentDescription = "Settings content ${selectedPage.name}" }
-                                        .onSizeChanged { pageHeight = it.height.coerceAtLeast(1) }
-                                        .verticalScroll(pageScroll).padding(12.dp),
-                                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                                ) {
-                                    banner()
-                                    if (selectedPage == SettingsPage.Access) {
-                                        browserSession.value?.let { BrowserSessionSection(it) }
+                            key(selectedPage, routeKey) {
+                                BoxWithConstraints(modifier.fillMaxWidth()) {
+                                    val bannerLimit = maxHeight * 0.4f
+                                    Column(Modifier.fillMaxSize()) {
+                                        Box(Modifier.fillMaxWidth().heightIn(max = bannerLimit)) { banner() }
+                                        Column(
+                                            Modifier.weight(1f).fillMaxWidth()
+                                                .semantics { contentDescription = "Settings content ${selectedPage.name}" }
+                                                .onSizeChanged { pageHeight = it.height.coerceAtLeast(1) }
+                                                .verticalScroll(pageScroll).padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                                        ) {
+                                            if (selectedPage == SettingsPage.Access) {
+                                                browserSession.value?.let { BrowserSessionSection(it) }
+                                            }
+                                            content()
+                                        }
                                     }
-                                    content()
                                 }
                             }
                         }
@@ -180,13 +222,6 @@ private class ComposeSettingsRoot(
                             }
                         }
                     }
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                    Box(
-                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
-                        contentAlignment = Alignment.CenterEnd,
-                    ) {
-                        UiActions { UiAction("Close", onClick = onDismiss) }
-                    }
                 }
             }
         }
@@ -198,9 +233,13 @@ private class ComposeSettingsRoot(
         failure: io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure,
         onDismiss: () -> Unit,
     ) {
-        Column {
-            UiText(failure.displayText(), UiTextRole.Error)
-            UiAction("Dismiss", onClick = onDismiss)
+        Surface(Modifier.fillMaxWidth(), color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+            Row(Modifier.padding(horizontal = 12.dp, vertical = 4.dp), verticalAlignment = Alignment.Top) {
+                Box(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(vertical = 4.dp)) {
+                    UiProse(failure.displayText(), UiTextRole.Error)
+                }
+                UiAction("Dismiss", onClick = onDismiss)
+            }
         }
     }
 
@@ -208,15 +247,31 @@ private class ComposeSettingsRoot(
     override fun Modal(
         kind: SettingsModalFrame, title: String, onDismiss: () -> Unit, content: @Composable () -> Unit,
     ) {
+        val latestOnDismiss by rememberUpdatedState(onDismiss)
+        DisposableEffect(Unit) {
+            openModals++
+            onDispose { openModals-- }
+        }
         ComposeDialog(onDismissRequest = onDismiss) {
             Surface(
                 modifier = Modifier.semantics { paneTitle = title },
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(8.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {
                 Column(
                     Modifier.widthIn(max = 760.dp).heightIn(max = 720.dp)
+                        .onPreviewKeyEvent { event ->
+                            if (event.type == KeyEventType.KeyDown &&
+                                !event.isAltPressed && !event.isCtrlPressed && !event.isMetaPressed && !event.isShiftPressed &&
+                                event.key == Key.Escape
+                            ) {
+                                latestOnDismiss()
+                                true
+                            } else {
+                                false
+                            }
+                        }
                         .semantics { contentDescription = "Settings modal content" }.verticalScroll(rememberScrollState()).padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
@@ -229,7 +284,7 @@ private class ComposeSettingsRoot(
 
     @Composable
     override fun Rename(viewModel: SessionRenameViewModel, onDismiss: () -> Unit) =
-        ComposeSessionRenamePopup(viewModel, onDismiss)
+        ComposeSessionRenamePopup(viewModel, onDismiss, onFailure = {})
 
     @Composable
     override fun Directory(viewModel: WorkingDirectoryViewModel, onDismiss: () -> Unit) {
@@ -244,7 +299,7 @@ private fun BrowserSessionSection(session: BrowserSessionDisplay) {
     if (label == null && action == null) return
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(10.dp),
+        shape = RoundedCornerShape(8.dp),
         color = MaterialTheme.colorScheme.surfaceContainer,
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -270,11 +325,11 @@ internal fun ComposeSessionRenamePopup(
     onDismiss: () -> Unit,
     onFailure: (Throwable) -> Unit = { throw it },
 ) {
-    SessionRenameContent(viewModel, onDismiss, SessionRenamePresentation.Labeled, onFailure, frame = { content ->
+    SessionRenameContent(viewModel, onDismiss, SessionRenamePresentation.Labeled, onFailure, onDismissRequest = onDismiss, frame = { content ->
         ComposeDialog(onDismissRequest = onDismiss) {
             Surface(
                 modifier = Modifier.semantics { paneTitle = "Rename session" },
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(8.dp),
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             ) {

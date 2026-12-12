@@ -89,7 +89,6 @@ val offscreenDefaultsTest by testSuite {
         } finally { scene.close() }
     } }
     test("closed defaults keep passive display but all controls are disabled") { defaultsScene { ports, child ->
-        ports.operationFailure.value = true
         val scene = OffscreenScene.create { NewSessionDefaultsContent(child, rememberComposeSettingsRenderer()) }
         try {
             scene.settle { scene.hasDescription("Model: orphan") }
@@ -98,8 +97,28 @@ val offscreenDefaultsTest by testSuite {
             scene.clickDescription("Model: orphan")
             assertFalse(scene.hasDescription("Model: catalog-b"))
             assertTrue(ports.admissions.isEmpty())
-            assertEquals(0, ports.dismissals)
             assertTrue(scene.hasText("Model behavior"))
+        } finally { scene.close() }
+    } }
+    test("a staged change away from ACP can select Automatic provider") { defaultsScene { ports, child ->
+        ports.defaults.value = KodexNewSessionSettings(
+            providerConfig = AgentProviderConfig.Acp("acp-start"),
+            defaultEnvironmentId = "acp-environment",
+        )
+        val scene = OffscreenScene.create { NewSessionDefaultsContent(child, rememberComposeSettingsRenderer()) }
+        try {
+            scene.settle { scene.hasDescription("Default environment: Unavailable (acp-environment)") }
+            scene.clickDescription("Default environment: Unavailable (acp-environment)")
+            scene.settle { scene.hasDescription("Default environment: Automatic") }
+            scene.clickDescription("Default environment: Automatic")
+            scene.settle { scene.hasDescription("Provider: Select provider") }
+            scene.clickDescription("Provider: Select provider")
+            scene.settle { scene.hasDescription("Provider: Automatic provider") }
+            scene.clickDescription("Provider: Automatic provider")
+            scene.settle { child.state.value.settings.providerConfig is AgentProviderSelection.Responses }
+            assertNull((ports.defaults.value.providerConfig as AgentProviderSelection.Responses).providerId)
+            assertNull(ports.defaults.value.defaultEnvironmentId)
+            assertNull(child.state.value.pendingEnvironment)
         } finally { scene.close() }
     } }
 }
@@ -128,25 +147,28 @@ internal class DefaultsPorts : NewSessionDefaultsDependencies {
                 compactionStrategy = ProviderCompactionStrategy.RemoteV2,
                 updatedAt = Instant.fromEpochMilliseconds(0),
             ),
-            models = listOf(ModelInfo(OpenAiModelId("catalog-a"), "A"), ModelInfo(OpenAiModelId("catalog-b"), "B")),
+            baseModels = listOf(ModelInfo(OpenAiModelId("catalog-a"), "A"), ModelInfo(OpenAiModelId("catalog-b"), "B")),
             catalogStatus = ModelCatalogStatus(ModelCatalogSource.BuiltIn, 2),
         ),
     ))
-    override val operationFailure = MutableStateFlow(false)
     val admissions = mutableListOf<Triple<String, String, String>>()
-    var dismissals = 0
-    override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId): Boolean =
+    override fun admitExecutionDefaults(
+        expected: KodexNewSessionSettings, environmentId: String?, providerConfig: AgentProviderSelection,
+    ) {
+        assertEquals(expected, defaults.value)
+        defaults.value = expected.copy(defaultEnvironmentId = environmentId, providerConfig = providerConfig)
+    }
+    override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId) =
         admit("model", expected.value, requested.value)
-    override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort): Boolean =
+    override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort) =
         admit("effort", expected.wireName, requested.wireName)
-    override fun admitServiceTier(expected: ServiceTier, requested: ServiceTier): Boolean =
+    override fun admitServiceTier(expected: ServiceTier, requested: ServiceTier) =
         admit("tier", expected.name, requested.name)
-    override fun admitRequestUserInputMode(expected: RequestUserInputMode, requested: RequestUserInputMode): Boolean =
+    override fun admitRequestUserInputMode(expected: RequestUserInputMode, requested: RequestUserInputMode) =
         admit("questions", expected.name, requested.name)
-    private fun admit(field: String, expected: String, requested: String): Boolean {
+    private fun admit(field: String, expected: String, requested: String) {
         admissions += Triple(field, expected, requested)
-        return true
     }
     override fun reportFailure(failure: Throwable) { throw AssertionError("Unexpected command failure", failure) }
-    override fun dismissFailure() { dismissals++; operationFailure.value = false }
+    override fun dismissFailure() = Unit
 }

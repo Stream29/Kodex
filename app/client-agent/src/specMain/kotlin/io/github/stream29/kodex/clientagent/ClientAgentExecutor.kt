@@ -3,13 +3,12 @@
 package io.github.stream29.kodex.clientagent
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.Flow
 import kotlinx.io.files.Path
 
 /**
@@ -32,33 +31,25 @@ public interface ClientAgentExecutor : AutoCloseable {
     ): EnvironmentOperationResult
 
     /**
-     * Notifies the executor that the [EnvironmentControlFrame.CallResult] frame for [callId]
-     * has been written (or failed to write) to the control WebSocket, releasing any deferred
-     * [EnvironmentControlFrame.TerminalExitedPush] so initial shell output is always ordered
-     * ahead of exit pushes.
-     */
-    public fun onCallResultSent(callId: ExecutionCallId) {}
-
-    /**
      * Requests immediate termination and handle cleanup for the in-flight call [callId].
      */
     public suspend fun cancelCall(callId: ExecutionCallId)
 
     /**
-     * Terminates non-persistent child processes and releases transient handles when the
-     * outbound WSS control connection drops or shuts down.
+     * Terminates child processes and releases active terminal handles when the daemon shuts down
+     * permanently (or when a custom executor disconnects).
      */
     public suspend fun cleanupDisconnected()
 
     /**
-     * Stream of incremental output chunks emitted by watched background PTY sessions.
+     * Attaches the daemon's HTTP transport for ordered remote terminal reporting
+     * (`POST /agent/v1/terminals/{ref}/report`).
      */
-    public val terminalOutputPushes: Flow<EnvironmentControlFrame.TerminalOutputPush>
-
-    /**
-     * Stream of watched background PTY exit notifications to forward to the Cloud Backend.
-     */
-    public val terminalExitPushes: Flow<EnvironmentControlFrame.TerminalExitedPush>
+    public fun attachTerminalReportHttpClient(
+        httpClient: HttpClient,
+        backendHttpBaseUrl: String,
+        token: String,
+    ) {}
 
     /**
      * Permanently releases all owned shells and background scopes.
@@ -67,9 +58,9 @@ public interface ClientAgentExecutor : AutoCloseable {
 }
 
 /**
- * Default device-side [ClientAgentExecutor] hosting PTY/Shell, `apply_patch`, `read_media`,
- * OS-accurate directory browsing, host/project `AGENTS.md`/`skills/` context scanning,
- * and environment business hooks.
+ * Default device-side [ClientAgentExecutor] hosting multi-shell PTY terminals, one-shot probes,
+ * `apply_patch`, `read_media`, OS-accurate directory browsing, host/project `AGENTS.md`/`skills/`
+ * context scanning, and environment business hooks.
  */
 public expect class DefaultClientAgentExecutor : ClientAgentExecutor {
     public override suspend fun execute(
@@ -79,15 +70,15 @@ public expect class DefaultClientAgentExecutor : ClientAgentExecutor {
         injectedEnv: Map<String, String>,
     ): EnvironmentOperationResult
 
-    public override fun onCallResultSent(callId: ExecutionCallId)
-
     public override suspend fun cancelCall(callId: ExecutionCallId)
 
     public override suspend fun cleanupDisconnected()
 
-    public override val terminalOutputPushes: Flow<EnvironmentControlFrame.TerminalOutputPush>
-
-    public override val terminalExitPushes: Flow<EnvironmentControlFrame.TerminalExitedPush>
+    public override fun attachTerminalReportHttpClient(
+        httpClient: HttpClient,
+        backendHttpBaseUrl: String,
+        token: String,
+    )
 
     public override fun close()
 }

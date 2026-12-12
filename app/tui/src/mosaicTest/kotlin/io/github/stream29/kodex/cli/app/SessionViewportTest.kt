@@ -22,6 +22,23 @@ import kotlin.test.assertTrue
 import kotlin.test.assertEquals
 
 val sessionViewportTest by testSuite {
+    test("failed persisted status wraps at the content edge and Retry is keyboard reachable") {
+        var retries = 0
+        runNewSessionMosaicTest {
+            val snapshot = setContentAndSnapshot {
+                PersistedStatus("HTTP 503request-id\nproxy body", { retries++ }, columns = 8, rows = 6)
+            }
+            assertTrue("[Retry]" in snapshot)
+            assertTrue(snapshot.lines().any { it.trim() == "HTTP 503" }, snapshot)
+            assertTrue(snapshot.lines().any { it.trim() == "request-" }, snapshot)
+            sendKeyEvent(KeyboardEvent(9))
+            withTimeoutOrNull(100) { awaitSnapshot() }
+            sendKeyEvent(KeyboardEvent(13))
+            withTimeoutOrNull(100) { awaitSnapshot() }
+            assertEquals(1, retries)
+        }
+    }
+
     test("short draft viewport traverses real status and opens the mode menu") {
         val fixture = SessionViewModelTestFixture.create(this)
         try {

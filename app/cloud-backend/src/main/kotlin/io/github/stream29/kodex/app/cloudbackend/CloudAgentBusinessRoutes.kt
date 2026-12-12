@@ -10,6 +10,7 @@ import io.github.stream29.kodex.openai.client.OpenAiAuthenticationUnavailable
 import io.github.stream29.kodex.rpc.contract.http.AgentBusinessRoutes as A
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
 import io.github.stream29.kodex.rpc.contract.http.BusinessRecovery
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests.SessionName
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as S
 import io.github.stream29.kodex.rpc.contract.http.TurnControlRoute
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
@@ -31,6 +32,7 @@ import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
+import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import io.github.stream29.kodex.utils.rpcexception.SubagentCompletionNoticeFailed
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -64,16 +66,17 @@ internal fun CloudBusinessRoutes.registerAgentDomains(
         val defaultInvocation = identity.host?.takeIf { it.agentId == p.agentId }?.invocationId
         agent.completeAgent(p.agentId, b.copy(expectedInvocationId = b.expectedInvocationId ?: defaultInvocation))
     }
+    agentUnary(S.reopenAgent) { p, _ -> agent.reopenAgent(p.agentId) }
 
     agentUnary(A.countCommitsIn) { p, b -> agent.countCommitsIn(p.agentId, b) }
     agentUnary(A.getFirstCommitsIn) { p, b -> agent.getFirstCommitsIn(p.agentId, b) }
     agentUnary(A.getLastCommitsIn) { p, b -> agent.getLastCommitsIn(p.agentId, b) }
     agentUnary(A.summarizeWorkIntervals) { p, b -> agent.summarizeWorkIntervals(p.agentId, b) }
     agentUnary(A.renameSession) { p, b -> agent.renameSession(p.agentId, b.name) }
+    agentUnary(A.getSessionName) { p, _ -> SessionName(agent.getSessionName(p.agentId)) }
     agentUnary(A.compareAndSetSettings) { p, b -> agent.compareAndSetSettings(p.agentId, b.expect, b.update) }
     agentUnary(A.getAcpConfigOptions) { p, _ -> agent.getAcpConfigOptions(p.agentId) }
     agentStream(A.getAcpConfigOptionsFlow) { p, _ -> agent.observeAcpConfigOptions(p.agentId) }
-    agentUnary(A.setAcpConfigOption) { p, b -> agent.setAcpConfigOption(p.agentId, b.configId, b.value) }
 
     agentUnary(A.getWorkspace) { p, _ ->
         services.sessionRepository.getAgentCwd(p.agentId) ?: throw io.github.stream29.kodex.utils.rpcexception.AgentNotFound()
@@ -130,6 +133,7 @@ private fun <P, B, R> CloudBusinessRoutes.agentStream(
 internal fun Throwable.toAgentBusinessFailure(allowed: Set<BusinessErrorCode>): Throwable {
     val (code, effect) = when (this) {
         is AgentNotFound, is AgentNotActive -> AGENT_NOT_FOUND to BusinessEffect.NotApplied
+        is SessionNotFound -> SESSION_NOT_FOUND to BusinessEffect.NotApplied
         is AgentOperationRejected -> this.code to BusinessEffect.NotApplied
         is AgentCompleted -> AGENT_COMPLETED to BusinessEffect.NotApplied
         is AgentAskDisabled -> ASK_DISABLED to BusinessEffect.NotApplied

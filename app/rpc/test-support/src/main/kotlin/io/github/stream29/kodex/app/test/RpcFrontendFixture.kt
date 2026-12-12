@@ -108,7 +108,7 @@ public class RpcFrontendFixture internal constructor(
         ) as SessionSpawnResult.Created
         val session = sessions.open(spawned.rootAgentId)
         session.rename(name)
-        session.settings.first { it.name == name }
+        session.name.first { it == name.trim() }
         return session
     }
 
@@ -171,7 +171,7 @@ public suspend fun startRpcFrontendFixture(
                 agentsHome = Path(resolvedRoot, "agents"),
                 defaults = defaultBackendSettings().let {
                     it.copy(
-                        sessionTitle = SessionTitleSettings(false),
+                        sessionTitle = SessionTitleSettings(),
                         newSession = it.newSession.copy(
                             providerConfig = (it.newSession.providerConfig as AgentProviderSelection.Responses)
                                 .copy(model = OpenAiModelId("test-model")),
@@ -298,12 +298,13 @@ public suspend fun seedTestHistory(
     name: String,
     events: Map<Int, IndexCommit>,
 ): AgentId {
-    val settings = testSettings(name, cwd)
+    val settings = testSettings("", cwd)
     val index = repository.create(settings.cwd, settings.runner.providerConfig)
     val storage = checkNotNull(repository.getAgentStorage(index) as? MutableKodexAgentStorage) {
         "Seeded agent $index storage is not mutable."
     }
     storage.initialize(settings)
+    if (name.isNotBlank()) repository.renameSession(index, name)
     events.entries.sortedBy { it.key }.forEach { (at, event) ->
         while (storage.latestIndex() + 1 < at) {
             val frontier = storage.currentMainTrackFrontier()

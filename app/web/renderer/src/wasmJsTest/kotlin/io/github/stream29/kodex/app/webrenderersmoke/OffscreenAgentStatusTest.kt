@@ -12,6 +12,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.Density
@@ -39,7 +40,7 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.math.abs
 
 val offscreenAgentStatusTest by testSuite {
-    test("measured status items wrap in order with settings on the first row") { runtimeScene { _, child, _ ->
+    test("draft-style status controls flow in render order on narrow widths") { runtimeScene { _, child, _ ->
         val agent = StatusTestAgent(child)
         var width by mutableStateOf(1200.dp)
         val scene = OffscreenScene.create(width = 1300) {
@@ -60,15 +61,15 @@ val offscreenAgentStatusTest by testSuite {
             val wideSettings = scene.text("Settings").boundsInWindow
             assertEquals(wideResume.top, wideSettings.top)
             assertTrue(wideSettings.left > wideResume.right)
-            width = 200.dp
-            scene.settle { scene.text("Compact").boundsInWindow.top > scene.text("Resume").boundsInWindow.top }
+            width = 170.dp
+            scene.settle { scene.text("Settings").boundsInWindow.top > scene.text("Resume").boundsInWindow.top }
             val resume = scene.text("Resume").boundsInWindow
             val compact = scene.text("Compact").boundsInWindow
             val model = scene.text("test-model max fast").boundsInWindow
             val settings = scene.text("Settings").boundsInWindow
-            assertTrue(settings.top <= resume.top)
-            assertTrue(resume.top < compact.top)
-            assertTrue(compact.top < model.top)
+            assertTrue(settings.top >= model.top)
+            assertTrue(resume.top <= compact.top)
+            assertTrue(compact.top <= model.top)
         } finally { scene.close() }
     } }
     test("shared toolbar branches and exact commands retain borrowed runtime child") { runtimeScene { ports, child, _ ->
@@ -90,16 +91,18 @@ val offscreenAgentStatusTest by testSuite {
             )
         }
         try {
-            scene.settle { scene.hasText("Resume") && scene.hasDescription("Provider / Model: test-model max fast") }
+            scene.settle { scene.hasText("Resume") && scene.hasDescription("Runtime: test-model max fast") }
             scene.click("Resume")
             scene.click("Compact")
             assertEquals(listOf("resume", "compact"), agent.commands)
-            scene.clickDescription("Working directory: /opaque/backend/cwd")
+            scene.clickDescription("Working directory: Unknown:/opaque/backend/cwd")
             scene.click("Settings")
             assertEquals(1, browse)
             assertEquals(1, settings)
             phase = AgentStateSnapshot.Empty
             scene.settle { !scene.hasText("Compact") && !scene.hasText("Resume") }
+            phase = AgentStateSnapshot.Error
+            scene.settle { scene.hasText("Compact") && scene.hasText("Resume") }
             phase = AgentStateSnapshot.ToolPending(listOf(PendingReadMedia(
                 "media", arguments = ReadMediaToolArguments("sample.png"),
             )))
@@ -198,6 +201,21 @@ val offscreenAgentStatusTest by testSuite {
             scene.frame()
         } finally { scene.close() }
     } }
+    test("ComposeHistorySeparator keeps long labels single-line on narrow viewports") { offscreenTest {
+        val longLabel = "Worked for 1234567890 seconds inside a narrow separator"
+        val scene = OffscreenScene.create(width = 140) {
+            ComposeHistorySeparator(longLabel, showScrollToLatest = true, "Scroll to latest", {})
+        }
+        try {
+            scene.settle { scene.hasText(longLabel) && scene.hasDescription("Scroll to latest") }
+            val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+            assertTrue(
+                assertNotNull(scene.text(longLabel).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)
+                    .invoke(layouts),
+            )
+            assertEquals(1, layouts.single().lineCount)
+        } finally { scene.close() }
+    } }
     for (width in listOf(120, 360)) for (scale in listOf(1f, 1.5f)) {
         test("latest action is centered and separates line width=$width scale=$scale") { offscreenTest {
             var duration by mutableStateOf<kotlin.time.Duration?>(null)
@@ -264,7 +282,6 @@ val offscreenAgentStatusTest by testSuite {
                         renderer = rememberComposeAgentStatusRenderer(),
                         onBrowseWorkingDirectory = {},
                         onOpenSettings = {},
-                        environmentId = "macbook",
                         environment = EnvironmentDescriptor(
                             environmentId = EnvironmentId("macbook"),
                             displayName = "MacBook Pro",
@@ -277,7 +294,7 @@ val offscreenAgentStatusTest by testSuite {
                 }
             }
             try {
-                val workspace = "MacBook Pro: /workspace/app"
+                val workspace = "MacBook Pro:/workspace/app"
                 suspend fun settleStatus(label: String) {
                     scene.settle {
                         scene.hasText(workspace) && scene.nodes().any { node ->

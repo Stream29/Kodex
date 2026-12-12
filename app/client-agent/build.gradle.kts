@@ -1,3 +1,7 @@
+@file:OptIn(org.jetbrains.kotlin.gradle.ExperimentalKotlinGradlePluginApi::class)
+
+import org.jetbrains.kotlin.gradle.plugin.KotlinHierarchyTemplate
+
 plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
@@ -8,6 +12,17 @@ plugins {
 }
 
 kotlin {
+    applyHierarchyTemplate(KotlinHierarchyTemplate.default) {
+        common {
+            group("native") {
+                group("posix") {
+                    withLinuxX64()
+                    withLinuxArm64()
+                    withMacosArm64()
+                }
+            }
+        }
+    }
     sourceSets {
         named("specMain").dependencies {
             api(project(":env-control-protocol"))
@@ -22,8 +37,8 @@ kotlin {
             implementation(project(":mcp-backend"))
             implementation(project(":tool-apply-patch"))
             implementation(project(":tool-read-media-contract"))
-            implementation(project(":tool-unified-exec"))
-            implementation(project(":tool-unified-exec-contract"))
+            implementation(project(":tool-spawn-terminal"))
+            implementation(project(":tool-spawn-terminal-contract"))
             implementation(project(":utils-coroutines"))
             implementation(project(":utils-images"))
             implementation(project(":utils-kotlinx-io-coroutines"))
@@ -42,6 +57,9 @@ kotlin {
         }
         jvmMain.dependencies {
             implementation(libs.ktor.client.cio)
+        }
+        nativeMain.dependencies {
+            implementation(project(":utils-external-url"))
         }
         commonTest.dependencies {
             implementation(libs.kotlinx.coroutines.test)

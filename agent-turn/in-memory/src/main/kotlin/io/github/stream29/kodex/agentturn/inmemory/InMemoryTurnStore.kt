@@ -286,7 +286,8 @@ public class InMemoryTurnStore(
         }
         // As in Redis, capture a serialized value rather than keeping references to caller data.
         val wire = TurnControlJson.encodeToString(TurnControl.serializer(), control)
-        slot.controls.add(TurnControlJson.decodeFromString(TurnControl.serializer(), wire))
+        val decoded = TurnControlJson.decodeFromString(TurnControl.serializer(), wire)
+        if (decoded is TurnControl.FailTurn) slot.controls.add(0, decoded) else slot.controls.add(decoded)
         val admitted = Admission(key, fingerprint, now + dedupTtlMs)
         admissions[key] = admitted
         expirations.add(admitted)
@@ -411,7 +412,7 @@ public class InMemoryTurnStore(
             val now = nowMs()
             val slot = claimedSlot(entry, now) ?: return false
             val stopped = entry.expiredTurn?.phase == TurnPhase.Cancelling
-            if (stopped && recovery !is TurnControl.ClearPending) return false
+            if (stopped && recovery !is TurnControl.FailTurn) return false
             val covered = when (recovery) {
                 null -> false
                 is TurnControl.Resume -> slot.controls.any {
@@ -420,6 +421,9 @@ public class InMemoryTurnStore(
                 is TurnControl.ClearPending -> slot.controls.any {
                     it is TurnControl.ClearPending && it.targetEpoch == recovery.targetEpoch &&
                             it.includeAwaits == recovery.includeAwaits
+                }
+                is TurnControl.FailTurn -> slot.controls.any {
+                    it is TurnControl.FailTurn && it.targetEpoch == recovery.targetEpoch
                 }
                 else -> return false
             }

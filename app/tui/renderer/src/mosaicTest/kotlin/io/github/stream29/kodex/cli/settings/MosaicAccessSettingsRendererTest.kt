@@ -19,7 +19,7 @@ val mosaicAccessSettingsRendererTest by testSuite {
             val renderer = MosaicAccessSettingsRenderer(MosaicSettingsRenderer())
             val snapshot = setContentAndSnapshot {
                 WithMosaicComponentRenderers {
-                    renderer.PasswordField("New password", "secret-lock🔒", {})
+                    renderer.PasswordField("New password", "secret-lock🔒", autoFocus = true) {}
                 }
             }
             assertContains(snapshot, "New password")

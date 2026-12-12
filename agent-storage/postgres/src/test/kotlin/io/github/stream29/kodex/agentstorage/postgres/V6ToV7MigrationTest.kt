@@ -59,6 +59,11 @@ val v6ToV7MigrationTest by testSuite {
 
             val (exit, output) = db.migrateV6ToV7()
             assertEquals(0, exit, output)
+            assertEquals(7L, db.scalar("SELECT version FROM schema_version"))
+            val (retry, diagnostic) = db.migrateV6ToV7()
+            assertNotEquals(0, retry, diagnostic)
+            assertTrue("Expected PostgreSQL schema_version = 6, found 7" in diagnostic, diagnostic)
+            db.migrate(v7ToV8Migration)
             requireKodexPostgresSchema(db)
             assertEquals(0L, db.scalar("SELECT count(*) FROM agents WHERE turn_clock <> 0"))
             assertEquals(21L, db.scalar("SELECT count(DISTINCT id) FROM agent_commits"))
@@ -162,9 +167,6 @@ val v6ToV7MigrationTest by testSuite {
             assertNull(sql.query("SELECT preview FROM agent_timeline_preview_view WHERE agent_id = 12").error)
             assertV7InternalReadsDenied(db)
 
-            val (retry, diagnostic) = db.migrateV6ToV7()
-            assertNotEquals(0, retry, diagnostic)
-            assertTrue("Expected PostgreSQL schema_version = 6, found 7" in diagnostic, diagnostic)
             assertEquals(21L, db.scalar("SELECT count(*) FROM agent_commits"))
         }
     }

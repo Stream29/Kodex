@@ -11,38 +11,41 @@ import kotlin.test.*
 
 val offscreenLoginTest by testSuite {
     val cases = listOf(
-        OpenAiLoginState.Ready to "Start sign-in",
+        OpenAiLoginState.Ready to "Preparing secure sign-in…",
         OpenAiLoginState.Preparing to "Preparing secure sign-in…",
         OpenAiLoginState.WaitingForAuthorization(7) to "Waiting for browser sign-in…",
         OpenAiLoginState.BrowserOpenFailed(7) to "Retry browser",
-        OpenAiLoginState.Completed to "Sign-in complete",
+        OpenAiLoginState.Completed to "Sign in to OpenAI",
         OpenAiLoginState.Failed("Safe failure") to "Safe failure",
     )
     for ((state, expected) in cases) {
-        test("shared login renders $state without launching or dismissing") { offscreenTest {
+        test("shared login handles $state and dismisses on completion") { offscreenTest {
             val child = LoginRenderChild(state)
             var dismissals = 0
+            val launched = mutableListOf<String>()
             val scene = OffscreenScene.create {
-                OpenAiLoginContent(child, { dismissals++ }, { error("No effect should be launched") }) { title, _, content ->
+                OpenAiLoginContent(child, { dismissals++ }, { launched += it; true }) { title, _, content ->
                     UiText(title)
                     content()
                 }
             }
             try {
                 scene.settle { scene.hasText(expected) }
-                assertEquals(0, dismissals)
+                assertEquals(if (state == OpenAiLoginState.Completed) 1 else 0, dismissals)
+                assertTrue(launched.isEmpty())
                 assertEquals(state != OpenAiLoginState.Completed, scene.hasText("Cancel"))
                 when (state) {
-                    OpenAiLoginState.Ready -> { scene.click("Start sign-in"); assertEquals(1, child.starts) }
+                    OpenAiLoginState.Ready -> assertEquals(1, child.starts)
                     is OpenAiLoginState.BrowserOpenFailed -> {
                         scene.click("Retry browser")
-                        assertEquals(listOf(7L), child.retries)
+                        assertEquals(listOf(child.manualAuthorizationUrl(7L)), launched)
+                        assertEquals(listOf(7L to true), child.reports)
                     }
                     is OpenAiLoginState.Failed -> { scene.click("Try again"); assertEquals(1, child.starts) }
                     else -> Unit
                 }
-                scene.click(if (state == OpenAiLoginState.Completed) "Close" else "Cancel")
-                assertEquals(1, child.cancellations)
+                if (state != OpenAiLoginState.Completed) scene.click("Cancel")
+                assertEquals(if (state == OpenAiLoginState.Completed) 0 else 1, child.cancellations)
                 assertEquals(1, dismissals)
                 scene.frame()
             } finally { scene.close() }

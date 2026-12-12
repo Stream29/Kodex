@@ -1,16 +1,29 @@
 package io.github.stream29.kodex.openai.client
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.openai.OpenAiFailureReason
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.ResponseItemId
+import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.openai.TokenUsage
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.mock.respond
 import io.ktor.client.plugins.sse.SSEClientException
+import io.ktor.client.request.url
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.headersOf
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.io.IOException
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 val openAiRemoteCompactionV2Test by testSuite {
@@ -192,6 +205,131 @@ val openAiRemoteCompactionV2Test by testSuite {
         }
 
         assertEquals(3, attempts)
+    }
+
+    test("code4ai raw SSE fixture with keep-alive, missing output_tokens, and trailing Outbound.EmptyResponse succeeds with zero retries") {
+        val rawSse = listOf(
+            """event: response.output_text.delta
+data: {"type":"response.output_text.delta","item_id":"SSE-Keep-Alive","output_index":0,"content_index":0,"delta":"","SSE-Keep-Alive":true}""",
+            """event: response.compaction.compacting
+data: {"type":"response.compaction.compacting","response_id":"resp_code4ai_compact_1"}""",
+            """event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"type":"compaction","id":"cmp_code4ai_1","encrypted_content":"gAAAAAB_code4ai_ciphertext"}}""",
+            """event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_code4ai_compact_1","status":"completed","output":[{"type":"compaction","id":"cmp_code4ai_1","encrypted_content":"gAAAAAB_code4ai_ciphertext"}],"usage":{"input_tokens":1234,"total_tokens":1234}}}""",
+            """event: error
+data: {"type":"error","code":"Outbound.EmptyResponse","message":"empty response output_text"}""",
+        ).joinToString(separator = "\n\n", postfix = "\n\n")
+
+        var attempts = 0
+        val attemptResults = mutableListOf<OpenAiAttemptResult>()
+        var callOutcome: OpenAiCallOutcome? = null
+        var callUsage: TokenUsage? = null
+        val observer = OpenAiTransportObserver {
+            object : OpenAiCallObservation {
+                override fun startAttempt(number: Int): OpenAiAttemptObservation = object : OpenAiAttemptObservation {
+                    override fun stage(stage: OpenAiAttemptStage) = Unit
+                    override fun finish(result: OpenAiAttemptResult) {
+                        attemptResults += result
+                    }
+                }
+
+                override fun finish(outcome: OpenAiCallOutcome, usage: TokenUsage?) {
+                    callOutcome = outcome
+                    callUsage = usage
+                }
+            }
+        }
+        val retry = OpenAiClientRetryConfig(maxRetries = 2, baseDelayMillis = 1, maxDelayMillis = 1, randomizationMillis = 0)
+        val request = ResponsesApiRequest(
+            model = OpenAiModelId("gpt-6.2-sol"),
+            input = listOf(ResponseItem.CompactionTrigger),
+        )
+        val target = ProviderTarget(baseUrl = "https://code4ai.top/v1", bearerToken = "sk-test-token")
+        val observed = observer.begin(request, target, OpenAiOperation.Compaction, hasTurnState = false)
+
+        HttpClient(SseMockEngine {
+            attempts += 1
+            respond(
+                content = rawSse,
+                status = HttpStatusCode.OK,
+                headers = headersOf(
+                    HttpHeaders.ContentType to listOf("text/event-stream"),
+                    "x-request-id" to listOf("req_code4ai_1"),
+                ),
+            )
+        }) {
+            configureOpenAiClient(OpenAiClientConfig(retry = retry))
+        }.use { client ->
+            var finalFailure: Throwable? = null
+            val response = try {
+                retryOpenAiStreamingTransportWithBudget(retry) { budget ->
+                    var attemptFailure: Throwable? = null
+                    try {
+                        client.streamRemoteCompactionEvents(
+                            budget = budget,
+                            socketTimeoutMillis = 10_000,
+                            observed = observed,
+                        ) {
+                            url("https://code4ai.top/v1/responses")
+                        }.collectRemoteCompactionV2Response()
+                    } catch (failure: Throwable) {
+                        attemptFailure = failure
+                        throw failure
+                    } finally {
+                        observed.endAttempt(attemptFailure, budget.text)
+                    }
+                }
+            } catch (failure: Throwable) {
+                finalFailure = failure
+                throw failure
+            } finally {
+                observed.finish(finalFailure)
+            }
+
+            assertEquals(ResponseItemId("cmp_code4ai_1"), response.compactionOutput.id)
+            assertEquals("gAAAAAB_code4ai_ciphertext", response.compactionOutput.encryptedContent)
+            assertEquals("resp_code4ai_compact_1", response.completedResponse?.id)
+            assertNull(response.completedResponse?.usage)
+        }
+
+        assertEquals(1, attempts)
+        assertEquals(OpenAiCallOutcome.Success, callOutcome)
+        assertNull(callUsage)
+        assertEquals(1, attemptResults.size)
+        assertEquals(OpenAiCallOutcome.Success, attemptResults.single().outcome)
+        assertEquals(200, attemptResults.single().status)
+    }
+
+    test("invalid_encrypted_content in compaction stream fails immediately without retrying") {
+        val rawSse = """data: {"type":"response.failed","response":{"id":"resp_bad_cipher","error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"The encrypted content could not be verified."}}}""" + "\n\n"
+        var attempts = 0
+        val retry = OpenAiClientRetryConfig(maxRetries = 3, baseDelayMillis = 1, maxDelayMillis = 1, randomizationMillis = 0)
+        HttpClient(SseMockEngine {
+            attempts += 1
+            respond(
+                content = rawSse,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType to listOf("text/event-stream")),
+            )
+        }) {
+            configureOpenAiClient(OpenAiClientConfig(retry = retry))
+        }.use { client ->
+            val failure = assertFailsWith<OpenAiRemoteCompactionV2StreamFailureException> {
+                retryOpenAiStreamingTransportWithBudget(retry) { budget ->
+                    client.streamRemoteCompactionEvents(
+                        budget = budget,
+                        socketTimeoutMillis = 10_000,
+                    ) {
+                        url("https://example.test/responses")
+                    }.collectRemoteCompactionV2Response()
+                }
+            }
+            assertEquals(0, failure.retries)
+            assertEquals(OpenAiFailureReason.InvalidEncryptedContent, failure.failureDiagnostic?.reason)
+            assertEquals("invalid_encrypted_content", failure.failureDiagnostic?.errorCode)
+        }
+        assertEquals(1, attempts)
     }
 
 }

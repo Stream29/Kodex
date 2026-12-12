@@ -18,6 +18,7 @@ public expect fun ComposerContent(
     newLineKey: NewLineKey,
     autoFocus: Boolean = true,
     enabled: Boolean = true,
+    readOnly: Boolean = false,
     maximumEditorLines: Int = 6,
     frame: @Composable (content: @Composable () -> Unit) -> Unit = { it() },
 ): Unit

@@ -59,7 +59,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
         withServices { services, _ ->
             val home = services.settings.contextSettings.value.kodexHome
             val old = services.global.getSettings()
-            val updated = old.copy(sessionTitle = SessionTitleSettings(enabled = !old.sessionTitle.enabled))
+            val updated = old.copy(sessionTitle = SessionTitleSettings(reasoningEffort = ReasoningEffort.High))
             assertTrue(services.global.compareAndSetSettings(old, old))
             assertTrue(services.global.compareAndSetSettings(old, updated))
             assertFalse(services.global.compareAndSetSettings(old, old))
@@ -135,16 +135,14 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
                 global.getSessionCatalog(true).associate { it.rootAgentId to it.name },
             )
             assertFalse(global.getSessionCatalog(true).any { it.isActive })
-            assertFailsWith<SessionNotFound> { global.archiveSession(AgentId(91)) }
-            assertFailsWith<SessionNotFound> { global.unarchiveSession(AgentId(91)) }
             assertFailsWith<SessionNotFound> { global.deleteSession(AgentId(91)) }
             agent.completeAgent(AgentId(90), BusinessRequests.CompleteAgent())
             assertEquals(listOf(AgentId(90)), global.getSessionCatalog(true).filter { it.archived }.map { it.rootAgentId })
             assertEquals(listOf(AgentId(12)), global.getSessionCatalog(false).map { it.rootAgentId })
-            global.unarchiveSession(AgentId(90))
-            global.archiveSession(AgentId(90))
+            agent.reopenAgent(AgentId(90))
+            agent.completeAgent(AgentId(90), BusinessRequests.CompleteAgent())
             assertEquals(listOf(AgentId(90)), global.getSessionCatalog(true).filter { it.archived }.map { it.rootAgentId })
-            global.unarchiveSession(AgentId(90))
+            agent.reopenAgent(AgentId(90))
             assertFalse(checkNotNull(persistenceRef).sessions.getAgentRecord(AgentId(90))!!.completed)
             val delivered = async(start = CoroutineStart.UNDISPATCHED) {
                 services.notifications.filterIsInstance<Notification.AskUserCreated>().first()
@@ -311,7 +309,8 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(defaults.providerConfig, currentRunner.providerConfig.toSelection())
             assertEquals(defaults.requestUserInputMode, current.requestUserInputMode)
             assertEquals(AgentCwd(FixtureDaemonId, cwd), current.cwd)
-            assertEquals("Session $second", current.name)
+            assertEquals("", current.name)
+            assertNull(services.agent.getSessionName(second))
             assertNotEquals(original.turnId, current.turnId)
             assertNotEquals(original.windowId, current.windowId)
             assertEquals(0, secondHead.headIndex)
@@ -349,10 +348,10 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             admitted = false
             assertTrue(coroutineContext[Job]!!.isActive)
             assertTrue(runCatching { global.spawnTestSession() }.isFailure)
-            assertTrue(runCatching { global.archiveSession(index) }.isFailure)
+            assertTrue(runCatching { services.agent.completeAgent(index, BusinessRequests.CompleteAgent()) }.isFailure)
             assertTrue(
                 runCatching {
-                    global.compareAndSetSettings(before, before.copy(sessionTitle = SessionTitleSettings(enabled = !before.sessionTitle.enabled)))
+                    global.compareAndSetSettings(before, before.copy(sessionTitle = SessionTitleSettings(reasoningEffort = ReasoningEffort.High)))
                 }.isFailure,
             )
             assertTrue(
@@ -376,7 +375,7 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val agent = services.agent
             val settings = global.getSettings()
             assertTrue(global.compareAndSetSettings(settings, settings))
-            assertTrue(global.compareAndSetSettings(settings, settings.copy(sessionTitle = SessionTitleSettings(true))))
+            assertTrue(global.compareAndSetSettings(settings, settings.copy(sessionTitle = SessionTitleSettings(reasoningEffort = ReasoningEffort.High))))
             assertFalse(global.compareAndSetSettings(settings, settings))
             assertEquals(emptyList(), global.getSessionCatalog(false))
             val agentId = global.spawnTestSession()
@@ -392,16 +391,16 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             )) {
                 agent.getFirstCommitsIn(agentId, BusinessRequests.HistoryPage(head.revertClock.value, 0, 1, types))
             }
-            global.archiveSession(agentId)
+            agent.completeAgent(agentId, BusinessRequests.CompleteAgent())
             assertTrue(global.getSessionCatalog(false).isEmpty())
             assertTrue(global.getSessionCatalog(true).single().archived)
-            global.unarchiveSession(agentId)
+            agent.reopenAgent(agentId)
             val copy = global.forkAgent(agentId)
             assertNotEquals(agentId, copy)
             assertTrue(global.deleteSession(copy))
             assertTrue(global.deleteSession(agentId))
             assertFalse(global.deleteSession(agentId))
-            assertFailsWith<SessionNotFound> { global.archiveSession(agentId) }
+            assertFailsWith<AgentNotFound> { agent.completeAgent(agentId, BusinessRequests.CompleteAgent()) }
             assertFailsWith<AgentNotFound> { agent.getHead(agentId) }
         }
     }
@@ -420,9 +419,9 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             val agentId = global.spawnTestSession()
             agent.submit(agentId, TurnControlRequests.Submit("cmd-1", listOf(ContentItem.InputText("Persistence mutation"))))
             assertNull(fs.metadataOrNull(Path(home, "sessions")))
-            global.archiveSession(agentId)
+            agent.completeAgent(agentId, BusinessRequests.CompleteAgent())
             assertTrue(global.getSessionCatalog(true).single { it.rootAgentId == agentId }.archived)
-            global.unarchiveSession(agentId)
+            agent.reopenAgent(agentId)
             assertFalse(global.getSessionCatalog(true).single { it.rootAgentId == agentId }.archived)
             val forkAgentId = global.forkAgent(agentId)
             assertEquals(2, global.getSessionCatalog(true).size)
@@ -664,7 +663,7 @@ internal suspend fun withServices(
             agentsHome = Path(root, "agents"),
             defaults = defaultBackendSettings().copy(
                 newSession = KodexNewSessionSettings(providerConfig = FixtureProvider.toSelection().copy(providerId = null)),
-                sessionTitle = SessionTitleSettings(titleGenerator != null),
+                sessionTitle = SessionTitleSettings(providerId = providerRepo.listAll().firstOrNull()?.id.takeIf { titleGenerator != null }),
             ),
             createLoginClient = { login },
             createClient = { client },

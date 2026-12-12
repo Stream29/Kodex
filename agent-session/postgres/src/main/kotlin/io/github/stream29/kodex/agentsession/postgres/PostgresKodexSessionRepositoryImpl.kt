@@ -6,7 +6,7 @@ import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
-import io.github.stream29.kodex.agentsession.contract.ChildCompletionResult
+import io.github.stream29.kodex.agentsession.contract.AgentCompletionResult
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
@@ -19,13 +19,16 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.creat
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.discardUninitializedChild
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.get
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.idsInSession
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.isRootManuallyRenamed
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgent
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.markChildCompleted
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.reopenChildIfCompleted
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.markRootManuallyRenamed
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.reopenAgent as reopenAgentRow
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readRootName
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.renameRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.setDefaultRootName
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.postgres.enqueueAgentTurnWakeup
+import io.github.stream29.kodex.agentstorage.postgres.markAgentCompletedInTransaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -229,23 +232,18 @@ public class PostgresKodexSessionRepository internal constructor(
         removed
     }
 
-    public override suspend fun markChildCompleted(agentId: AgentId): ChildCompletionResult =
-        dbTransaction { markChildCompleted(agentId) }
-            .also { if (it.transitioned || it.askUsersCancelled) publishCatalogChange() }
-
-    public override suspend fun reopenChildIfCompleted(agentId: AgentId): Boolean =
-        dbTransaction { reopenChildIfCompleted(agentId) }
+    public override suspend fun reopenAgent(agentId: AgentId): Boolean =
+        dbTransaction { reopenAgentRow(agentId) }
             .also { if (it) publishCatalogChange() }
 
-    public override suspend fun completeAgent(agentId: AgentId): StoredAgent {
-        val record = checkNotNull(getAgentRecord(agentId)) { "Agent $agentId does not exist." }
-        if (record.parentAgentId == null) {
-            getEntry(agentId).archive()
-            return record
+    public override suspend fun completeAgent(
+        agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?,
+    ): AgentCompletionResult = dbTransaction {
+        val result = checkNotNull(markAgentCompletedInTransaction(agentId, outcome, reason, dependencies.agent.clock.now())) {
+            "Agent $agentId does not exist."
         }
-        markChildCompleted(agentId)
-        return checkNotNull(getAgentRecord(agentId))
-    }
+        AgentCompletionResult(result.outcome, result.transitioned, result.askUsersCancelled)
+    }.also { if (it.transitioned || it.askUsersCancelled) publishCatalogChange() }
 
     public override suspend fun spawnSubagent(
         parentAgentId: AgentId,
@@ -277,7 +275,7 @@ public class PostgresKodexSessionRepository internal constructor(
             StableSubagentCreatedEvent(agent.agentId, settings.name.orEmpty()),
         )
         if (parent.parentAgentId == null) recomputeAgentExecution(parentAgentId, isRoot = true)
-        enqueueTurnWakeup(agent.agentId, TurnControl.Steer(
+        enqueueAgentTurnWakeup(agent.agentId, TurnControl.Steer(
             "agent:${agent.agentId.value}:initial",
             RevertClock(checkNotNull(PostgresAgentRecords.run { lockAgentCacheNonce(agent.agentId) })),
             listOf(initialMessage),
@@ -311,12 +309,25 @@ public class PostgresKodexSessionRepository internal constructor(
 
     public override suspend fun getAgentCwd(agentId: AgentId): AgentCwd? = dbTransaction { queryAgentCwd(agentId) }
 
-    public override suspend fun isManuallyRenamed(rootAgentId: AgentId): Boolean = dbTransaction {
-        isRootManuallyRenamed(rootAgentId)
+    public override suspend fun getSessionName(rootAgentId: AgentId): String? =
+        dbTransaction { readRootName(rootAgentId) }
+
+    public override suspend fun renameSession(rootAgentId: AgentId, name: String) {
+        val trimmed = name.trim()
+        require(trimmed.isNotEmpty()) { "Session name must not be blank." }
+        withContext(NonCancellable) {
+            dbTransaction { renameRoot(rootAgentId, trimmed) }
+            publishCatalogChange()
+        }
     }
 
-    public override suspend fun markManuallyRenamed(rootAgentId: AgentId) {
-        dbTransaction { markRootManuallyRenamed(rootAgentId) }
+    public override suspend fun compareAndSetDefaultSessionName(rootAgentId: AgentId, name: String): Boolean {
+        val trimmed = name.trim()
+        require(trimmed.isNotEmpty()) { "Session name must not be blank." }
+        return withContext(NonCancellable) {
+            dbTransaction { setDefaultRootName(rootAgentId, trimmed) }
+                .also { if (it) publishCatalogChange() }
+        }
     }
 
     public override suspend fun create(

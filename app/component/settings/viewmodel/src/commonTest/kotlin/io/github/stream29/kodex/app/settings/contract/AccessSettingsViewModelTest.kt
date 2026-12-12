@@ -24,7 +24,9 @@ val accessSettingsViewModelTest by testSuite {
             vm.showPage()
             assertEquals(1, source.tokenLists)
 
-            vm.createToken(request)
+            var resets = 0
+            vm.createToken(request) { resets++ }
+            assertEquals(1, resets)
             val reveal = assertNotNull(vm.tokenReveal.value)
             assertEquals(AccessSettingsSource.issuedSecret, reveal.token)
             assertEquals("kodex config login --backend-url='https://kodex.example' --token='one-time-test-value'", reveal.command)
@@ -110,22 +112,23 @@ val accessSettingsViewModelTest by testSuite {
                 vm.registerPasskey("Browser") { error("authenticator diagnostic with a sensitive value") }
                 assertEquals("Could not confirm passkey registration. Refresh before retrying.", vm.state.value.error)
 
+                val results = mutableListOf<String?>()
                 source.changePassword = { _, _ -> AccessPasswordChangeResult.WrongPassword }
-                vm.changePassword("old password", "replacement password")
-                assertEquals("The current password is incorrect.", vm.state.value.error)
+                vm.changePassword("old password", "replacement password", results::add)
+                assertEquals("The current password is incorrect.", results.single())
+                assertNull(vm.state.value.error)
                 source.changePassword = { _, replacement -> error(replacement) }
-                vm.changePassword("old password", "replacement password")
-                assertFalse(vm.state.value.error.orEmpty().contains("replacement password"))
+                vm.changePassword("old password", "replacement password", results::add)
+                assertFalse(assertNotNull(results.last()).contains("replacement password"))
                 source.changePassword = { old, replacement ->
                     assertEquals(" old password ", old)
                     assertEquals(" replacement password ", replacement)
                     AccessPasswordChangeResult.Changed
                 }
-                vm.changePassword(" old password ", " replacement password ")
-                assertEquals("Password changed. All browser sessions were signed out.", vm.state.value.notice)
+                vm.changePassword(" old password ", " replacement password ", results::add)
+                assertNull(results.last())
                 vm.logoutAllBrowsers()
                 assertEquals(1, source.logoutCalls)
-                assertEquals("All browser sessions were signed out.", vm.state.value.notice)
             } finally { vm.close() }
         }
     }

@@ -8,6 +8,7 @@ import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.osenvironment.processId
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.delay
 import kotlinx.io.files.Path
 import kotlin.system.exitProcess
 
@@ -55,13 +56,21 @@ private suspend fun runLeafCommand(
     ) {
         when (command) {
             is TuiCommand -> {
-                val config = resolveTuiCloudBackendConfig(command.backend.resolve(), home)
-                if (SystemCoroutineFileSystem.exists(home)) {
-                    initializeTuiLogging(resolveCliLoggingHome(home)) { it == processId() }
-                }
-                withCloudNativeBusinessClient(config.backendUrl, config.token, multiplexSubscriptions = true) { http ->
-                    withFrontendApplication(httpFrontendServices(http), backendUrl = config.backendUrl) { application ->
-                        runTuiApplication(application)
+                withStartupInterrupt { releaseInterrupt ->
+                    val config = resolveTuiCloudBackendConfig(command.backend.resolve(), home, preflight = { url, token ->
+                        retryTuiStartup { preflightCloudBackendSession(url, token) }
+                    })
+                    if (SystemCoroutineFileSystem.exists(home)) {
+                        initializeTuiLogging(resolveCliLoggingHome(home)) { it == processId() }
+                    }
+                    retryTuiStartup { started ->
+                        withCloudNativeBusinessClient(config.backendUrl, config.token, multiplexSubscriptions = true) { http ->
+                            withFrontendApplication(httpFrontendServices(http), backendUrl = config.backendUrl) { application ->
+                                started()
+                                releaseInterrupt()
+                                runTuiApplication(application)
+                            }
+                        }
                     }
                 }
             }
@@ -93,5 +102,27 @@ private suspend fun runLeafCommand(
             }
         }
         result
+    }
+}
+
+/** Retries only before the TUI takes ownership of the terminal, not after it has started. */
+internal suspend fun <T> retryTuiStartup(
+    output: (String) -> Unit = { printCliMessage(it, true) },
+    attempt: suspend (started: () -> Unit) -> T,
+): T {
+    var seconds = 1L
+    var started = false
+    while (true) {
+        try {
+            return attempt { started = true }
+        } catch (failure: Exception) {
+            if (started || failure is kotlinx.coroutines.CancellationException) throw failure
+            val temporary = generateSequence<Throwable>(failure) { it.cause?.takeUnless { cause -> cause === it } }
+                .any { it is TemporaryCloudPreflightFailure || it.isRetryableFrontendReadFailure() }
+            if (!temporary) throw failure
+            output("${failure.cliDiagnostic()}\nRetrying in ${seconds}s (Ctrl-C to cancel).")
+            delay(seconds * 1_000)
+            seconds = (seconds * 2).coerceAtMost(15)
+        }
     }
 }

@@ -20,8 +20,8 @@ public data class AccessSettingsState(
     public val tokens: List<AccessDeviceToken>? = null,
     public val passkeys: List<AccessPasskey>? = null,
     public val busy: Boolean = false,
+    public val refreshing: Boolean = false,
     public val error: String? = null,
-    public val notice: String? = null,
 )
 
 /** In-memory content of the one-time modal. Never persist, log, or publish as an application effect. */
@@ -44,7 +44,7 @@ public interface AccessSettingsViewModel : AutoCloseable {
     /** Clear any issued secret and suppress delivery from an outstanding create. */
     public fun dismissTokenReveal(): Unit
     public fun refresh(): Unit
-    public fun createToken(request: CreateAccessDeviceToken): Unit
+    public fun createToken(request: CreateAccessDeviceToken, onCreated: () -> Unit = {}): Unit
     public fun revokeToken(id: String): Unit
     public fun deletePasskey(id: String): Unit
 
@@ -54,7 +54,8 @@ public interface AccessSettingsViewModel : AutoCloseable {
      * the caller's stack to preserve user activation.
      */
     public fun registerPasskey(label: String, register: suspend (String) -> Unit): Unit
-    public fun changePassword(currentPassword: String, newPassword: String): Unit
+    /** Report success (null) or the dialog's error while the originating page is still active. */
+    public fun changePassword(currentPassword: String, newPassword: String, onResult: (String?) -> Unit): Unit
     public fun logoutAllBrowsers(): Unit
     override fun close(): Unit
 }

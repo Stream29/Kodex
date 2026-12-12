@@ -6,6 +6,7 @@ import io.github.stream29.kodex.app.application.contract.TerminalOutputItem
 import io.github.stream29.kodex.app.application.contract.TerminalOutputPhase
 import io.github.stream29.kodex.app.application.contract.TerminalOutputReader
 import io.github.stream29.kodex.app.application.contract.TerminalOutputState
+import io.github.stream29.kodex.app.application.contract.TerminalSessionsRetry
 import io.github.stream29.kodex.app.application.contract.describeFrontendFailure
 import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexSide
@@ -34,12 +35,16 @@ public actual fun SessionSidebarContent(
             when (content) {
                 SidebarContent.None -> Unit
                 SidebarContent.TerminalSessions -> {
-                    val loadState = selectedAgent?.let { agent ->
-                        key(agent) { agent.shellSessions.loadState.collectAsState().value }
+                    val observation = selectedAgent?.shellSessions?.loadState
+                    val loadState = observation?.let { source ->
+                        key(source) { source.collectAsState().value }
                     } ?: AgentShellSessionsLoadState.Ready
                     when (loadState) {
                         AgentShellSessionsLoadState.Loading -> renderer.ShellStatus("Loading terminal sessions…")
-                        is AgentShellSessionsLoadState.Failed -> renderer.ShellStatus(loadState.detail)
+                        is AgentShellSessionsLoadState.Failed -> renderer.ShellStatus(
+                            loadState.detail, failed = true,
+                            onRetry = (observation as? TerminalSessionsRetry)?.let { retry -> { retry.retry(loadState) } },
+                        )
                         AgentShellSessionsLoadState.Ready -> {
                             val sessions = ongoingShellSessions(selectedAgent)
                             renderer.Shells(sessions) { list ->
@@ -115,7 +120,7 @@ public actual fun SidebarShellHoverContent(
         val arguments = session.arguments
         SidebarShellPreview(
             session.terminalIntentTitle(), session.sessionId, arguments.workdir,
-            arguments.shell?.path?.toString(), arguments.command,
+            arguments.shell, arguments.cmd,
         )
     }
     renderer.ShellHover(current, preview, reader.state, onHoverChanged)
@@ -148,8 +153,9 @@ public actual fun terminalOutputItemLabel(item: TerminalOutputItem): String = wh
 }
 
 public actual fun terminalOutputStatus(phase: TerminalOutputPhase, hasOutput: Boolean): String = when (phase) {
-    TerminalOutputPhase.Reading -> if (hasOutput) "Reading output…" else "Waiting for output…"
+    TerminalOutputPhase.Reading -> if (hasOutput) "" else "Waiting for output…"
     is TerminalOutputPhase.Complete -> if (hasOutput) "Exit code ${phase.exitCode}" else "Exit code ${phase.exitCode} (no output)"
+    TerminalOutputPhase.Killed -> if (hasOutput) "Killed" else "Killed (no output)"
     TerminalOutputPhase.Removed -> "Terminal no longer registered. See History for the command result."
     TerminalOutputPhase.SessionInactive -> "Session is inactive. Showing only the last captured output."
     TerminalOutputPhase.ReadFailed -> "Could not read output. Reopen the inspector to try again."

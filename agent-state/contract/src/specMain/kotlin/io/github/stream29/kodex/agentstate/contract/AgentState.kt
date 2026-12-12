@@ -14,6 +14,7 @@ public sealed interface AgentState {
     public data object UserMessage : AgentState
     public data object AssistantCommentary : AgentState
     public data object AssistantFinal : AgentState
+    public data object Error : AgentState
 
     /** A mixed pending batch stays in this phase until the last ordinary record is settled. */
     public data class ToolPending(public val events: List<PendingRecord>) : AgentState {
@@ -34,7 +35,7 @@ public sealed interface AgentState {
 
 public val AgentState.canRequestLlm: Boolean
     get() = this == AgentState.UserMessage || this == AgentState.AssistantCommentary ||
-        this == AgentState.ToolCompleted || this == AgentState.Compacted
+        this == AgentState.ToolCompleted || this == AgentState.Compacted || this == AgentState.Error
 
 public val AgentState.canCompact: Boolean
     get() = this != AgentState.Empty && this !is AgentState.ToolPending && this !is AgentState.AwaitPending
@@ -55,13 +56,15 @@ public suspend fun KodexAgentStorage.getStateAt(revertClock: RevertClock, commit
     val pending = (getLastCommitsIn(
         range, AgentCommitType.UnstableTypes, limit = 1, expectedRevertClock = revertClock,
     ).lastOrNull()?.commit as? UnstableSnapshot)?.events.orEmpty()
+    val latest = getLastCommitsIn(
+        range, StateHistoryTypes, limit = 1, expectedRevertClock = revertClock,
+    ).lastOrNull()?.commit
+    if (latest?.commitType == AgentCommitType.Error) return AgentState.Error
     if (pending.isNotEmpty()) {
         val awaits = pending.filterIsInstance<PendingAwaitRecord>()
         return if (awaits.size == pending.size) AgentState.AwaitPending(awaits) else AgentState.ToolPending(pending)
     }
-    val latest = getLastCommitsIn(
-        range, StateHistoryTypes, limit = 1, expectedRevertClock = revertClock,
-    ).lastOrNull()?.commit ?: return AgentState.Empty
+    if (latest == null) return AgentState.Empty
     return when (latest.commitType) {
         AgentCommitType.UserMessage,
         AgentCommitType.AgentMessage,
@@ -75,7 +78,7 @@ public suspend fun KodexAgentStorage.getStateAt(revertClock: RevertClock, commit
         AgentCommitType.CompactionReplay, AgentCommitType.SummaryCompaction -> AgentState.Compacted
         AgentCommitType.PlanUpdate,
         AgentCommitType.AcpPlanUpdate,
-        AgentCommitType.ToolCommandExecution,
+        AgentCommitType.ToolSpawnTerminal,
         AgentCommitType.ToolAwaitEvent,
         AgentCommitType.ToolPatch,
         AgentCommitType.ToolReadMedia,

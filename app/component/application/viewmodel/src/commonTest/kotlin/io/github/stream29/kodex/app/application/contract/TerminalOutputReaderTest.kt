@@ -3,7 +3,7 @@ package io.github.stream29.kodex.app.application.contract
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
 import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
@@ -316,7 +316,7 @@ val terminalOutputReaderTest by testSuite {
 
 private class TestTerminal(private val read: suspend (ULong) -> StdoutSlice) : AgentShellSession {
     override val sessionId = 1
-    override val arguments = ExecCommandArguments("fixture", name = "Inspect fixture output", yieldTimeMillis = 10_000)
+    override val arguments = SpawnTerminalArguments("fixture", name = "Inspect fixture output", timeout = 0, notifyOnExit = false)
     override val exitCode = MutableStateFlow<Int?>(null)
     override val completed = MutableStateFlow(false)
     var reads = 0

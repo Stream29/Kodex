@@ -7,6 +7,13 @@ plugins {
     id("kodex.kmp-tests")
 }
 
+val releaseVersion = kodexReleaseVersion
+val generateMcpClientVersion = tasks.register<GenerateKodexVersion>("generateMcpClientVersion") {
+    applicationVersion.set(releaseVersion)
+    packageName.set("io.github.stream29.kodex.mcp.impl")
+    outputFile.set(layout.buildDirectory.file("generated/version/McpClientVersion.kt"))
+}
+
 kotlin {
     sourceSets {
         named("specMain").dependencies {
@@ -14,6 +21,7 @@ kotlin {
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.io.core)
         }
+        commonMain { kotlin.srcDir(generateMcpClientVersion.map { it.outputFile.get().asFile.parentFile }) }
         commonMain.dependencies {
             implementation(project(":utils-coroutines"))
             implementation(project(":utils-ktor-client-ext"))

@@ -26,8 +26,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessa
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingKind
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingOutput
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingPart
 import io.github.stream29.kodex.app.ui.UiTheme
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryContentRenderer
 import io.github.stream29.kodex.cli.history.HistoryContentRenderer
@@ -36,6 +41,7 @@ import io.github.stream29.kodex.cli.history.HistoryTextStyle
 import io.github.stream29.kodex.cli.history.HistoryStreamingContent
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.AgentMessageInputContent
+import io.github.stream29.kodex.openai.MessagePhase
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
@@ -153,65 +159,60 @@ val offscreenAssistantMarkdownTest by testSuite {
     } }
 
     test("streamed snapshots append and replace without duplicating Markdown") { offscreenTest {
-        val events = MutableSharedFlow<AgentStreamEvent>(replay = 16)
-        events.emit(AgentStreamEvent.MessageStarted("assistant"))
+        val stream = TurnStream(RevertClock(0), TurnClock(1), "markdown-stream", 0)
+        val noLegacy = MutableSharedFlow<AgentStreamEvent>()
+        var parts by mutableStateOf<List<HistoryStreamingPart>>(
+            listOf(HistoryStreamingPart.Message(0u, MessagePhase.FinalAnswer, "")),
+        )
         val scene = OffscreenScene.create(width = 500, height = 1000) {
-            HistoryStreamingContent(HistoryStreamingItem.Output(HistoryStreamingKind.Message, events),
-                rememberComposeHistoryContentRenderer())
+            HistoryStreamingContent(
+                HistoryStreamingItem.Output(HistoryStreamingKind.Message, noLegacy, HistoryStreamingOutput(stream, parts)),
+                rememberComposeHistoryContentRenderer(),
+            )
         }
         try {
-            scene.settle { scene.hasText("Assistant responding") }
-            withTimeout(5_000) { events.subscriptionCount.first { it == 1 } }
-            events.emit(AgentStreamEvent.TextDelta("0", "# Heading\n\nHello **"))
-            events.emit(AgentStreamEvent.TextDelta("0", "world**"))
+            scene.settle { scene.hasText("Assistant") }
+            parts = listOf(HistoryStreamingPart.Message(0u, MessagePhase.FinalAnswer, "# Heading\n\nHello **"))
+            parts = listOf(HistoryStreamingPart.Message(0u, MessagePhase.FinalAnswer, "# Heading\n\nHello **world**"))
             scene.settle("streamed Markdown") { scene.hasText("Heading") && scene.hasText("Hello world") }
-            events.emit(AgentStreamEvent.TextReplace("0", "# Replacement\n\n> quoted"))
-            events.emit(AgentStreamEvent.TextReplace("1", "[image]", isText = false))
-            events.emit(AgentStreamEvent.TextDelta("2", "**Second part**"))
+            parts = listOf(
+                HistoryStreamingPart.Message(0u, MessagePhase.FinalAnswer, "# Replacement\n\n> quoted"),
+                HistoryStreamingPart.Message(1u, MessagePhase.FinalAnswer, "**Second part**"),
+            )
             scene.settle("replacement Markdown") {
-                scene.hasText("Replacement") && scene.hasText("quoted") && scene.hasText("[image]") && scene.hasText("Second part")
+                scene.hasText("Replacement") && scene.hasText("quoted") && scene.hasText("Second part")
             }
             assertFalse(scene.hasText("Hello world"))
         } finally { scene.close() }
     } }
 
-    test("streamed inter-Agent message remains raw") { offscreenTest {
-        val events = MutableSharedFlow<AgentStreamEvent>(replay = 4)
-        events.emit(AgentStreamEvent.AgentMessageStarted(author = "A", recipient = "B"))
-        events.emit(AgentStreamEvent.TextDelta("0", "# Agent **raw**"))
-        val scene = OffscreenScene.create {
-            HistoryStreamingContent(HistoryStreamingItem.Output(HistoryStreamingKind.AgentMessage, events),
-                rememberComposeHistoryContentRenderer())
-        }
-        try {
-            scene.settle { scene.hasText("# Agent **raw**") }
-            assertFalse(scene.hasText("Agent raw"))
-        } finally { scene.close() }
-    } }
-
     test("long synthetic Markdown stream remains interactive and reaches the final snapshot") { offscreenTest {
-        val events = MutableSharedFlow<AgentStreamEvent>(replay = 256)
-        events.emit(AgentStreamEvent.MessageStarted("assistant"))
+        val stream = TurnStream(RevertClock(0), TurnClock(2), "long-markdown-stream", 0)
+        val noLegacy = MutableSharedFlow<AgentStreamEvent>()
+        var streamText by mutableStateOf("")
         val sent = MutableStateFlow(0)
         var clicked by mutableStateOf(false)
         val scene = OffscreenScene.create(width = 700, height = 1000) {
             Column {
                 Button(onClick = { clicked = true }) { Text("MARKDOWN_HEARTBEAT") }
-                HistoryStreamingContent(HistoryStreamingItem.Output(HistoryStreamingKind.Message, events),
-                    rememberComposeHistoryContentRenderer())
+                HistoryStreamingContent(
+                    HistoryStreamingItem.Output(
+                        HistoryStreamingKind.Message,
+                        noLegacy,
+                        HistoryStreamingOutput(stream, listOf(HistoryStreamingPart.Message(0u, MessagePhase.FinalAnswer, streamText))),
+                    ),
+                    rememberComposeHistoryContentRenderer(),
+                )
             }
         }
         try {
             scene.settle { scene.hasText("MARKDOWN_HEARTBEAT") }
-            withTimeout(5_000) { events.subscriptionCount.first { it == 1 } }
             coroutineScope {
                 val elapsed = TimeSource.Monotonic.markNow()
                 val producer = launch {
                     repeat(120) { index ->
-                        events.emit(AgentStreamEvent.TextDelta(
-                            "0", "\n\n**STREAM_PART_${index.toString().padStart(3, '0')}** " +
-                                "synthetic long text 中文 ".repeat(5),
-                        ))
+                        streamText += "\n\n**STREAM_PART_${index.toString().padStart(3, '0')}** " +
+                            "synthetic long text 中文 ".repeat(5)
                         sent.value = index + 1
                         delay(20)
                     }

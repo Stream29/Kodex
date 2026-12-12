@@ -18,12 +18,18 @@ import io.github.stream29.kodex.rpc.models.BackendChildDirectory
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.app.workingdirectory.createWorkingDirectoryViewModel
+import io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryDependencies
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTheme
 import io.github.stream29.kodex.app.ui.compose.rememberComposeDirectoryPickerRenderer
 import io.github.stream29.kodex.cli.pathpicker.*
 import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryContent
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -105,6 +111,10 @@ val offscreenDirectoryPickerTest by testSuite {
                 scene.settle { scene.hasText(branch.second) }
                 assertTrue(scene.hasText("/fixture"))
                 assertTrue(scene.hasText("Select"))
+                if (branch.first.loadState is DirectoryPickerLoadState.Failed) {
+                    scene.click("Retry")
+                    assertEquals(1, picker.retries)
+                }
                 scene.click("Cancel")
                 assertEquals(1, dismissals)
                 scene.frame()
@@ -212,7 +222,7 @@ val offscreenDirectoryPickerTest by testSuite {
                 DirectoryValidationResult.Directory(directory)
             override suspend fun load(directory: String): DirectoryListResult {
                 val names = when (directory) {
-                    "/fixture" -> listOf("app", "build", "checklist", "gradle", "kanban", "shared-context")
+                    "/fixture" -> listOf("app", "build", "checklist", "gradle", "kanban", "shared-context", "v1.2-beta")
                     "/fixture/checklist" -> listOf("architecture", "ui-compact")
                     else -> emptyList()
                 }
@@ -248,7 +258,13 @@ val offscreenDirectoryPickerTest by testSuite {
             assertTrue(selectBounds.bottom <= parentRowBounds.top, "Top bar should be above directory list")
             assertTrue(cancelBounds.top >= parentRowBounds.bottom, "Cancel button should be below directory list")
             assertTrue(cancelBounds.left > pathBounds.center.x, "Cancel should be right-aligned")
-            assertFalse(scene.hasText("Enter: open / confirm · Esc: clear / close"))
+            assertFalse(scene.nodes().any {
+                it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { text -> text.text.startsWith("Enter: open") }
+            })
+            for (key in listOf(Key.One, Key.Period, Key.Two, Key.Minus)) scene.key(key)
+            scene.settle { scene.hasText("Filter: 1.2-") && scene.hasText("v1.2-beta/") && !scene.hasText("app/") }
+            scene.escape()
+            scene.settle { scene.hasText("Filter: type letters") }
 
             // Type 'c', 'h' -> filters to checklist/ and moves focus to first matching directory
             scene.key(Key.C)
@@ -299,7 +315,7 @@ val offscreenDirectoryPickerTest by testSuite {
         }
     } }
 
-    test("directory picker displays target environment badge in modal header") { offscreenTest {
+    test("single-environment picker names the directory without an environment dropdown") { offscreenTest {
         val remoteDirectory = "/Users/stream/ACodeSpace"
         val picker = object : DirectoryPickerViewModel by ControlledPicker(
             DirectoryPickerState(loadState = fixtureReady(remoteDirectory, listOf("Kodex"))),
@@ -318,18 +334,15 @@ val offscreenDirectoryPickerTest by testSuite {
         try {
             scene.settle {
                 scene.hasText("Select directory") &&
-                    scene.hasText("MacBook Pro") &&
-                    scene.hasDescription("Target environment: MacBook Pro") &&
+                    scene.hasText("MacBook Pro:$remoteDirectory") &&
                     scene.hasText("Kodex/")
             }
-            val badge = scene.nodes().single {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Target environment: MacBook Pro") == true
-            }
-            assertNull(badge.config.getOrNull(SemanticsActions.OnClick))
+            assertFalse(scene.hasText("Environment"))
+            assertFalse(scene.hasText("macbook:$remoteDirectory"))
         } finally { scene.close() }
     } }
 
-    test("title badge switches the browsing environment without confirming or dismissing the picker") { offscreenTest {
+    test("first-row environment dropdown switches hosts without confirming or dismissing the picker") { offscreenTest {
         val environment = MutableStateFlow("local")
         val choices = mutableListOf<String>()
         var confirmations = 0
@@ -339,10 +352,10 @@ val offscreenDirectoryPickerTest by testSuite {
             val local = environment.collectAsState().value == "local"
             rememberComposeDirectoryPickerRenderer().Dialog(
                 DirectoryPickerPresentation(
-                    title = "Select directory", directory = if (local) "~/workspace" else "D:\\Work",
+                    title = "Select workspace", directory = if (local) "Local:~/workspace" else "Remote:D:\\Work",
                     listingIdentity = environment.value, filter = "", rows = emptyList(),
                     selectLabel = "Select", cancelLabel = "Cancel",
-                    environmentId = environment.value, environmentLabel = if (local) "Local" else "Remote",
+                    environmentLabel = if (local) "Local" else "Remote",
                     environmentChoices = listOf(
                         DirectoryPickerEnvironmentOption("local", "Local", local, true),
                         DirectoryPickerEnvironmentOption("remote", "Remote", !local, true),
@@ -356,7 +369,9 @@ val offscreenDirectoryPickerTest by testSuite {
             )
         }
         try {
-            scene.settle { scene.hasDescription("Target environment: Local") }
+            scene.settle { scene.hasDescription("Target environment: Local") && scene.hasText("Select workspace") }
+            assertTrue(scene.text("Select workspace").boundsInWindow.bottom < scene.text("Environment").boundsInWindow.top)
+            assertTrue(scene.text("Environment").boundsInWindow.bottom < scene.text("Directory").boundsInWindow.top)
             assertFalse(scene.hasText("Remote"))
             scene.click("Select")
             assertEquals(0, confirmations)
@@ -373,7 +388,7 @@ val offscreenDirectoryPickerTest by testSuite {
             scene.settle { scene.hasText("Remote") }
             scene.click("Remote")
             scene.settle {
-                scene.hasDescription("Target environment: Remote") && scene.hasText("D:\\Work") && !scene.hasText("Offline")
+                scene.hasDescription("Target environment: Remote") && scene.hasText("Remote:D:\\Work") && !scene.hasText("Offline")
             }
             assertEquals(listOf("remote"), choices)
             assertEquals(0, confirmations)
@@ -381,6 +396,57 @@ val offscreenDirectoryPickerTest by testSuite {
             scene.click("Select")
             assertEquals(1, confirmations)
         } finally { scene.close() }
+    } }
+
+    test("an offline workspace opens the online environment list and switches directly to the target host home") { offscreenTest {
+        val offlineId = "env-internal-offline"
+        val onlineId = "env-internal-online"
+        val offline = EnvironmentDescriptor(
+            EnvironmentId(offlineId), "Portable", OsPlatform.Macos, "", EnvironmentCapabilities(), EnvironmentStatus.Offline,
+        )
+        val online = EnvironmentDescriptor(
+            EnvironmentId(onlineId), "", OsPlatform.Linux, "Build host", EnvironmentCapabilities(), EnvironmentStatus.Online,
+        )
+        val inventory = MutableStateFlow(listOf(offline, online))
+        val opened = mutableListOf<Pair<String, String>>()
+        val selected = mutableListOf<Pair<String, String>>()
+        val failed = ControlledPicker(DirectoryPickerState(
+            loadState = DirectoryPickerLoadState.Failed(1, "/lost", DirectoryPickerFailure.FileSystem("raw daemon error: $offlineId")),
+        ))
+        val target = ControlledPicker(DirectoryPickerState(loadState = fixtureReady("/home/build", listOf("project"))))
+        val vm = createWorkspaceDirectoryViewModel(offlineId, "/lost", inventory, true, { path, id ->
+            opened += id to path
+            if (id == offlineId) failed else target
+        }) { id, path -> selected += id to path }
+        val scene = OffscreenScene.create(width = 480, height = 420) {
+            WorkingDirectoryContent(vm, rememberComposeDirectoryPickerRenderer(), {})
+        }
+        try {
+            scene.settle { scene.hasText("Online environments") && scene.hasText("Build host") }
+            assertTrue(scene.hasText("Select workspace"))
+            assertTrue(scene.hasText("/lost"))
+            assertFalse(scene.hasText("Portable:/lost"))
+            assertTrue(scene.hasText("Offline"))
+            assertTrue(scene.hasText("Linux"))
+            assertFalse(scene.hasText("Unable to read directory"))
+            assertFalse(scene.hasText("raw daemon error: $offlineId"))
+            assertFalse(scene.hasDescription("Directory filter"))
+            scene.click("Select")
+            assertTrue(selected.isEmpty())
+
+            inventory.value = listOf(online)
+            scene.settle { scene.hasText("/lost") && scene.hasText("Unavailable") }
+            assertFalse(scene.hasDescription("Target environment: $offlineId"))
+            scene.click("Build host")
+            scene.settle { scene.hasText("/home/build") && scene.hasText("project/") }
+            assertEquals(listOf(offlineId to "/lost", onlineId to "~"), opened)
+            assertEquals(1, failed.closeCalls)
+            assertFalse(scene.hasText("Online environments"))
+            assertTrue(selected.isEmpty())
+            scene.click("Select")
+            scene.settle { selected.isNotEmpty() }
+            assertEquals(listOf(onlineId to "/home/build"), selected)
+        } finally { scene.close(); vm.close() }
     } }
 }
 
@@ -400,6 +466,7 @@ private fun realPicker(browser: DirectoryBrowserFixture, owner: CoroutineScope):
 
 private class CountingPicker(private val delegate: DirectoryPickerViewModel) : DirectoryPickerViewModel by delegate {
     var closeCalls = 0
+    var retries = 0
     override fun close() { closeCalls++; delegate.close() }
 }
 
@@ -424,13 +491,14 @@ private fun fixtureReady(directory: String, names: List<String> = emptyList()): 
 }
 
 private class ControlledPicker(initial: DirectoryPickerState) : DirectoryPickerViewModel {
+    var retries = 0
     override val state = MutableStateFlow(initial)
     private val output = Channel<DirectoryPickerEffect>(Channel.BUFFERED)
     override val effects = output.receiveAsFlow()
     var closeCalls = 0
     override fun navigateTo(directory: String) = Unit
     override fun navigateUp() = Unit
-    override fun retry() = Unit
+    override fun retry() { retries++ }
     override fun updateFilter(query: String) { state.value = state.value.copy(filterQuery = query) }
     override fun clearFilter() { updateFilter("") }
     override fun confirm() { output.trySend(DirectoryPickerEffect.DirectorySelected(state.value.currentDirectory)) }

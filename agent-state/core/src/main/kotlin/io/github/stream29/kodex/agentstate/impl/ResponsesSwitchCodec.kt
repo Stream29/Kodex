@@ -17,7 +17,7 @@ import io.github.stream29.kodex.openai.ProviderTarget
 /** Target-side checks for replaying the current window through the normal Responses request. */
 internal class ResponsesSwitchCodec(
     private val providerResolver: (suspend (providerId: String) -> ProviderExecutionTarget?)?,
-    private val contextBudgetTokens: (AgentProviderConfig.Responses) -> Long?,
+    private val contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long?,
     private val estimateRequestInput: suspend (KodexAgentSettings, List<AgentCommit>) -> Long,
 ) : SwitchCodec {
     override suspend fun canReuseContinuation(
@@ -51,7 +51,7 @@ internal class ResponsesSwitchCodec(
                 "Provider '${config.providerId}' cannot replay this window's encrypted native checkpoint.",
             )
         }
-        val budget = contextBudgetTokens(config) ?: return null
+        val budget = contextBudgetTokens(config, targetSettings.autoCompactionTokenLimit) ?: return null
         val estimated = estimateRequestInput(targetSettings, window)
         if (estimated > budget) {
             return SwitchReplayRejection(

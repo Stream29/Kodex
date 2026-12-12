@@ -15,6 +15,7 @@ kotlin {
         }
         commonMain.dependencies {
             implementation(project(":utils-rpc-exception"))
+            implementation(project(":utils-coroutines"))
         }
         commonTest.dependencies {
             implementation(project(":utils-coroutines"))

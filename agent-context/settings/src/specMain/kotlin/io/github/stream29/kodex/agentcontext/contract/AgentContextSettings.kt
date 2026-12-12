@@ -1,8 +1,6 @@
 package io.github.stream29.kodex.agentcontext.contract
 
 import io.github.stream29.kodex.env.workspace.QualifiedCwd
-
-import io.github.stream29.kodex.utils.shellclient.ShellSettings
 import kotlinx.io.files.Path
 import kotlinx.serialization.Serializable
 
@@ -15,9 +13,8 @@ import kotlinx.serialization.Serializable
  * @property agentsHome Root directory used for Agents-level AGENTS and skills.
  * @property kodexHome Kodex-owned application data directory used for its
  * AGENTS and skills. This is distinct from the external Codex data source.
- * @property shell Shell advertised in the Agent environment context.
  */
-public interface AgentContextSettings : ShellSettings {
+public interface AgentContextSettings {
     public val agentsHome: Path
 
     public val kodexHome: Path
@@ -63,12 +60,18 @@ public data class RemoteContextDocument(
 
 /** Result of a fresh daemon context scan. Invalid paths and scan limits remain errors. */
 public sealed interface RemoteContextScan {
-    /** The label and path describe the exact workspace used for this scan. */
+    /** Registered environment name and configured path, if displayable. */
     public val qualifiedCwd: QualifiedCwd?
 
     public data class Available(
         public val documents: List<RemoteContextDocument>,
         override val qualifiedCwd: QualifiedCwd? = null,
+    ) : RemoteContextScan
+
+    /** The daemon is reachable, but the configured path is missing or is not a directory. */
+    public data class WorkingDirectoryMissing(
+        public val userDocuments: List<RemoteContextDocument>,
+        override val qualifiedCwd: QualifiedCwd?,
     ) : RemoteContextScan
 
     public data class Offline(

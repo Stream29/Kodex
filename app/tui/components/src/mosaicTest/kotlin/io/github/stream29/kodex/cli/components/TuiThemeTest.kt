@@ -7,6 +7,7 @@ import com.jakewharton.mosaic.terminal.Terminal
 import com.jakewharton.mosaic.testing.SnapshotStrategy
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Color
+import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
 import de.infix.testBalloon.framework.core.testSuite
@@ -79,16 +80,18 @@ val tuiThemeTest by testSuite {
         }
 
         runMosaicTest(snapshotStrategy = ansiSnapshots) {
-            assertEquals(
-                "\u001B[3m[theme]\u001B[0m",
-                setContentAndSnapshot {
-                    TuiTheme(
-                        typography = DefaultTuiTypography.copy(label = TextStyle.Italic),
-                    ) {
+            val rendered = setContentAndSnapshot {
+                TuiTheme(
+                    typography = DefaultTuiTypography.copy(label = TextStyle.Italic),
+                ) {
+                    Row {
+                        TuiButton(label = "anchor", onClick = {})
+                        Text(" ")
                         TuiButton(label = "theme", onClick = {})
                     }
-                },
-            )
+                }
+            }
+            assertTrue(rendered.endsWith(" \u001B[3m[theme]\u001B[0m"), rendered)
         }
     }
 

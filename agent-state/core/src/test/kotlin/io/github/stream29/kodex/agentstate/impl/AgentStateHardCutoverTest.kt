@@ -76,7 +76,8 @@ val agentStateHardCutoverTest by testSuite {
         val awaitingAt = storage.append(UnstableSnapshot(listOf(await)), StablePlanUpdate(tool.callId, arguments = plan))
         val completedAt = storage.append(UnstableSnapshot(emptyList()))
         val compactedAt = storage.append(StableSummaryCompaction("summary"))
-        val observedAt = storage.append(AskUserSnapshot(listOf(answer)), StableRetry(1, "retry"), StableError("error"))
+        val errorAt = storage.append(StableError("error"))
+        val observedAt = storage.append(AskUserSnapshot(listOf(answer)), StableRetry(1, "retry"))
 
         for ((index, state) in listOf(
             -1 to AgentState.Empty,
@@ -89,7 +90,8 @@ val agentStateHardCutoverTest by testSuite {
             awaitingAt to AgentState.AwaitPending(listOf(await)),
             completedAt to AgentState.ToolCompleted,
             compactedAt to AgentState.Compacted,
-            observedAt to AgentState.Compacted,
+            errorAt to AgentState.Error,
+            observedAt to AgentState.Error,
         )) {
             assertEquals(state, storage.getStateAt(clock, index), "at history index $index")
         }
@@ -231,13 +233,19 @@ private class TestStateHost(
     override fun observePreemptingControl() = emptyFlow<Unit>()
     override suspend fun hasValidPreemptingControl() = false
     override suspend fun <T> withStreamingOutput(
-        expected: MainTrackFrontier, block: suspend ProviderStreamSink.() -> T,
+        block: suspend ProviderStreamSink.() -> T,
     ): T = error("Unexpected output streaming")
     override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int {
         requireActiveTurn()
         return storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits)
     }
-    override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int =
+    override suspend fun append(commits: List<AgentCommit>, patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?): Int =
+        error("Unexpected append")
+    override suspend fun addPending(pending: PendingRecord): Int = error("Unexpected pending addition")
+    override suspend fun settlePending(
+        pending: PendingRecord, completed: AgentCommit.CompletedTool?, trailingCommits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+    ): Int =
         error("Unexpected pending settlement")
     override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int =
         error("Unexpected pending replacement")

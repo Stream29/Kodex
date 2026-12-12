@@ -27,7 +27,6 @@ val offscreenWheelRaceProbeTest by testSuite {
         var commands = 0
         val callbacks = object : SessionTabBarCallbacks {
             override fun select(identity: SessionTabIdentity) { commands++ }
-            override val sessionsAction: () -> Unit = { commands++ }
         }
         val scene = OffscreenScene.create(width = 320) {
             SessionTabBarContent(SessionTabBarState(tabs, null), callbacks, rememberComposeSessionTabBarRenderer(), {})
@@ -295,7 +294,6 @@ val offscreenWheelRaceProbeTest by testSuite {
         var state by mutableStateOf(SessionTabBarState(tabs, null))
         val callbacks = object : SessionTabBarCallbacks {
             override fun select(identity: SessionTabIdentity) {}
-            override val sessionsAction: () -> Unit = {}
         }
         val scene = OffscreenScene.create(width = 320) {
             SessionTabBarContent(state, callbacks, rememberComposeSessionTabBarRenderer(), {})
@@ -322,5 +320,4 @@ val offscreenWheelRaceProbeTest by testSuite {
 
 private fun noOpCallbacks(): SessionTabBarCallbacks = object : SessionTabBarCallbacks {
     override fun select(identity: SessionTabIdentity) {}
-    override val sessionsAction: () -> Unit = {}
 }

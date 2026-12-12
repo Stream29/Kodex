@@ -122,7 +122,7 @@ val sessionCatalogStateTruthTableTest by testSuite(compartment = { TestCompartme
             assertEquals(archivedRows, expanded.visibleEntries(archivedOnlyGroup.key))
         }
 
-        test("SessionCatalogRow projects title, environmentDisplayLabel, and acpRunnerLabel deterministically") {
+        test("SessionCatalogRow projects its title and environment display label") {
             val uuid = "12345678-1234-5678-9abc-1234567890ab"
             assertEquals("Session 7", row(AgentId(7), "/r", "e", name = null).title)
             assertEquals("Session 7", row(AgentId(7), "/r", "e", name = "   ").title)
@@ -132,11 +132,6 @@ val sessionCatalogStateTruthTableTest by testSuite(compartment = { TestCompartme
             assertEquals("12345678…", row(AgentId(1), "/r", uuid, envDisplayName = "  ").environmentDisplayLabel)
             assertEquals("workstation", row(AgentId(1), "/r", "workstation", envDisplayName = null).environmentDisplayLabel)
             assertNull(row(AgentId(1), "/r", "   ", envDisplayName = null).environmentDisplayLabel)
-
-            assertNull(row(AgentId(1), "/r", "e", runnerKind = SessionRunnerKind.Responses, clientName = "agy").acpRunnerLabel)
-            assertEquals("ACP", row(AgentId(1), "/r", "e", runnerKind = SessionRunnerKind.Acp, clientName = null).acpRunnerLabel)
-            assertEquals("ACP", row(AgentId(1), "/r", "e", runnerKind = SessionRunnerKind.Acp, clientName = "  ").acpRunnerLabel)
-            assertEquals("ACP (agy)", row(AgentId(1), "/r", "e", runnerKind = SessionRunnerKind.Acp, clientName = "agy").acpRunnerLabel)
         }
 
         test("TasksCatalogState displays exact status titles and defaults all TaskEnvironmentKeys to expanded") {
@@ -344,8 +339,6 @@ private fun row(
     env: String,
     name: String? = "Row ${id.value}",
     archived: Boolean = false,
-    runnerKind: SessionRunnerKind = SessionRunnerKind.Responses,
-    clientName: String? = null,
     envDisplayName: String? = null,
 ) = SessionCatalogRow(
     rootAgentId = id,
@@ -359,8 +352,6 @@ private fun row(
     offline = false,
     updatedAt = null,
     createdAt = null,
-    runnerKind = runnerKind,
-    clientName = clientName,
     environmentDisplayName = envDisplayName,
 )
 
@@ -392,7 +383,8 @@ private class GroupingReads(
     val entries: List<UnifiedSessionEntry>,
     val pageOverride: UnifiedSessionGroupPage? = null,
 ) : SessionGroupReads {
-    override val environments = defaultSessionCatalogEnvironmentsState()
+    override val environments = MutableStateFlow(summaries.map { it.environmentId }
+        .filter(String::isNotBlank).distinct().map(::onlineCatalogEnvironment))
     val signal = MutableStateFlow(1L)
     var customNonceFlow: Flow<Long>? = null
     val pageQueries = mutableListOf<UnifiedSessionGroupQuery>()

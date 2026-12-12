@@ -133,10 +133,10 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(root, g.listSubagents(child).parent?.agentId)
                             assertFalse(child in sessions.openSessions.value)
                             val storage = checkNotNull(sessions.openAgentStorage(child) {})
-                            storage.initialize(rootSettings.copy(name = "original"))
-                            refreshed { it.children.single().name == "original" }
-                            storage.seedCommits(rootSettings.copy(name = "renamed"))
-                            assertNotNull(refreshed { it.children.single().name == "renamed" }.children.single().updatedAt)
+                            storage.initialize(rootSettings.copy(name = "child settings name"))
+                            refreshed { it.children.single().name == "child settings name" }
+                            services.agent.renameSession(root, "renamed root")
+                            assertEquals("renamed root", g.listSubagents(child).parent?.name)
                             val acp = AgentProviderConfig.Acp("registered-profile")
                             val grandchild = sessions.createChild(child, AgentCwd(B.value, "/acp"), acp).agentId
                             assertEquals(listOf(child), g.listSubagents(root).children.map { it.agentId })
@@ -145,7 +145,7 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(grandchild, childView.children.single().agentId)
                             assertEquals(acp, childView.children.single().providerConfig)
                             assertFalse(childView.children.single().online)
-                            assertEquals("renamed", g.listSubagents(grandchild).parent?.name)
+                            assertEquals("child settings name", g.listSubagents(grandchild).parent?.name)
 
                             storage.seedCommits(UnstableSnapshot(listOf(PendingAwait(
                                 "wait", arguments = AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(9)), name = "permanent"),
@@ -216,8 +216,8 @@ val globalBusinessLiveTest by testSuite(
                             sessions.turnStore.startTurn(child, TurnLeaseId("catalog-child"))
                             val schedule = createDelaySchedule(scheduled, 3_600, "future")
                             createDelaySchedule(both, 3_600, "archived future")
-                            g.archiveSession(archived)
-                            g.archiveSession(both)
+                            services.agent.completeAgent(archived, CompleteAgent())
+                            services.agent.completeAgent(both, CompleteAgent())
                             productionCli("schedule", "create", "--agent", child.value.toString(), "--delay-seconds", "3600", "-d", "not allowed")
                                 .assertCliRejected()
                             productionCli("schedule", "list", "--agent", child.value.toString()).assertCliRejected()
@@ -350,13 +350,11 @@ val globalBusinessLiveTest by testSuite(
                             assertEquals(setOf(rootA, rootB), sessionCatalogIds().toSet())
                             val before = checkNotNull(services.sessionRepository.getAgentStorage(rootA)).currentHead()
                             assertFalse(rootA in services.sessionRepository.openSessions.value)
-                            g.archiveSession(rootA)
+                            services.agent.completeAgent(rootA, CompleteAgent())
                             assertEquals(listOf(rootB), sessionCatalogIds())
                             assertEquals(setOf(rootA, rootB), sessionCatalogIds(includeArchived = true).toSet())
-                            g.unarchiveSession(rootA)
+                            services.agent.reopenAgent(rootA)
                             assertFalse(rootA in services.sessionRepository.openSessions.value)
-                            reported(BusinessErrorCode.SESSION_NOT_FOUND) { g.archiveSession(missing) }
-                            reported(BusinessErrorCode.SESSION_NOT_FOUND) { g.unarchiveSession(missing) }
 
                             // The same value after EOF is still an invalidation; each frame rereads its own resource.
                             eofCatalogChanges.set(true)
@@ -531,7 +529,11 @@ val globalBusinessLiveTest by testSuite(
                             NotificationHook("invalid frontend type", setOf(NotificationHookType.AskUserCreated), "true", "env-1"),
                         )))
                     }
-                    val changedBackend = beforeBackend.copy(sessionTitle = beforeBackend.sessionTitle.copy(enabled = !beforeBackend.sessionTitle.enabled))
+                    val changedBackend = beforeBackend.copy(
+                        sessionTitle = beforeBackend.sessionTitle.copy(
+                            model = io.github.stream29.kodex.openai.OpenAiModelId("title-model-fixture"),
+                        ),
+                    )
                     assertTrue(g.compareAndSetSettings(beforeBackend, changedBackend))
                     assertTrue(g.compareAndSetSettings(changedBackend, changedBackend))
                     assertEquals(changedBackend, g.getSettingsFlow().first())
@@ -554,7 +556,7 @@ val globalBusinessLiveTest by testSuite(
                     assertEquals("Test Responses Provider", providers.single().label)
                     assertEquals(providers, g.getProvidersFlow().first())
                     reported(BusinessErrorCode.CREDENTIAL_NOT_FOUND) {
-                        g.updateProvider(UpdateProviderRequest(id = "missing-credential-id", label = "Updated"))
+                        g.updateProvider(UpdateProviderRequest(id = "missing-credential-id", expectedGeneration = 0L, label = "Updated"))
                     }
                     assertFalse(g.deleteProvider("missing-credential-id"))
                     assertEquals(providers, g.getProvidersFlow().first())
@@ -751,7 +753,7 @@ val globalBusinessLiveTest by testSuite(
 
                             // The native CLI hits the production listener and reads the exited terminal from Redis.
                             val terminal = g.spawnEnvironmentTerminal(
-                                EnvironmentTerminalSpawnRequest("host-a", "exit 7", "/work", yieldTimeMs = 5_000, tty = false, login = false),
+                                EnvironmentTerminalSpawnRequest("host-a", "exit 7", cwd = "/work", timeoutSeconds = 5L, tty = false, login = false),
                             )
                             val eventRequest = AwaitEventsRequest(
                                 listOf(CliAwaitEventInput.TerminalExited(terminal.ref), CliAwaitEventInput.Timeout(5_000)),

@@ -73,6 +73,44 @@ private class ComposeHistoryIndexRenderer(
         val list = rememberLazyListState()
         val scope = rememberCoroutineScope()
         var follows by remember(viewModel) { mutableStateOf(true) }
+        val prependTracker = remember(viewModel) { IndexPrependTracker() }
+        SideEffect {
+            val prev = prependTracker.indexes
+            if (!follows &&
+                prependTracker.generation == window.generation &&
+                prependTracker.revision == window.revision &&
+                prev.isNotEmpty() &&
+                window.indexes.size > prev.size &&
+                window.indexes.firstOrNull() != prev.firstOrNull()
+            ) {
+                val prepended = window.indexes.indexOf(prev.first())
+                if (prepended > 0) {
+                    val visible = list.layoutInfo.visibleItemsInfo
+                    val anchorItem = visible.firstOrNull { it.key is HistoryIndexRowKey }
+                    if (anchorItem != null) {
+                        val anchorIndex = (anchorItem.key as HistoryIndexRowKey).index
+                        val newPos = window.indexes.indexOf(anchorIndex)
+                        if (newPos >= 0) {
+                            val targetIdx = if (anchorItem.index == list.firstVisibleItemIndex) {
+                                list.firstVisibleItemIndex + prepended
+                            } else {
+                                val prefix = visible.count { it.index < anchorItem.index && it.key !is HistoryIndexRowKey }
+                                prefix + newPos
+                            }
+                            val targetOffset = if (anchorItem.index == list.firstVisibleItemIndex) {
+                                list.firstVisibleItemScrollOffset
+                            } else 0
+                            list.requestScrollToItem(targetIdx, targetOffset)
+                        }
+                    } else {
+                        list.requestScrollToItem(list.firstVisibleItemIndex + prepended, list.firstVisibleItemScrollOffset)
+                    }
+                }
+            }
+            prependTracker.generation = window.generation
+            prependTracker.revision = window.revision
+            prependTracker.indexes = window.indexes
+        }
         LaunchedEffect(viewModel, list) {
             snapshotFlow { list.canScrollForward }.collect { if (!it) follows = true }
         }
@@ -107,6 +145,20 @@ private class ComposeHistoryIndexRenderer(
         }
     }
 
+    @Composable override fun Failure(message: String, onRetry: () -> Unit) {
+        Column(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                message,
+                color = MaterialTheme.colorScheme.error,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            CompactTextButton(onClick = onRetry) { Text("Retry") }
+        }
+    }
+
     @Composable override fun rememberInteraction(target: HistoryIndexTarget, side: HistoryIndexSide): HistoryIndexRowInteraction {
         val fallback = LocalRowMenuFallback.current
         return remember(target, side, fallback) { ComposeIndexRowOrigin(target, side, fallback, hover, menu) }
@@ -126,12 +178,14 @@ private class ComposeHistoryIndexRenderer(
                     origin = origin,
                     summary = presentation.summary,
                     rowDescription = "History index ${origin.target.index}",
-                    rowStateDescription = "Read only",
+                    rowStateDescription = "",
                     menuActionDescription = "Open menu for history index ${origin.target.index}",
                     boldOnHover = true,
                     onFocused = LocalIndexRowFocused.current,
                     onHoverChanged = onHoverChanged,
                     onOpenMenu = onOpenMenu,
+                    onClick = { origin.target.checkOut() },
+                    onClickLabel = "Go to",
                 )
             }
             if (onEnterChild != null) {
@@ -211,9 +265,19 @@ private fun HistoryIndexDetailBody(detail: HistoryIndexDetailPresentation) {
     }
 }
 
+private class IndexPrependTracker {
+    var generation: Long = Long.MIN_VALUE
+    var revision: Long = Long.MIN_VALUE
+    var indexes: List<Int> = emptyList()
+}
+
 private class ComposeHistoryIndexListScope(private val original: androidx.compose.foundation.lazy.LazyListScope) : HistoryIndexListScope {
     override fun ParentRow(anchor: HistoryIndexParentAnchor, content: @Composable () -> Unit) {
         original.item(key = anchor.name) { content() }
+    }
+
+    override fun FailureRow(content: @Composable () -> Unit) {
+        original.item(key = "history-index-failure") { content() }
     }
 
     override fun Rows(window: HistoryIndexWindow, content: @Composable (Int) -> Unit) {

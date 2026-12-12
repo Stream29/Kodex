@@ -55,8 +55,8 @@ public interface UsageResetDependencies {
  *
  * Consume admission sets Consuming synchronously, suppressing double calls even
  * before the coroutine starts. A normal result is published unchanged without
- * an extra refresh. Ordinary failure is published before one refresh; commands
- * stay blocked until that refresh finishes. Cancellation of an active consume
+ * an extra refresh. Ordinary failure is published before one refresh; dismissing
+ * or retrying does not wait for that refresh. Cancellation of an active consume
  * wait performs no refresh and leaves the last published state; after the job
  * unwinds, show/dismiss can recover the local dialog without replaying consumption.
  *
@@ -73,7 +73,7 @@ public interface UsageResetViewModel : AutoCloseable {
      * Rebuild fresh choices from actual current snapshot credit details. Null
      * details, known empty details, unavailable usage and count-only usage yield
      * PreparationFailed. Blank IDs are excluded; duplicate IDs cannot be selected.
-     * No consume/refresh side effects; no-op while consumption/its refresh is active.
+     * No consume/refresh side effects; no-op while consumption is active.
      */
     public fun show(): Unit
 
@@ -108,8 +108,8 @@ public interface UsageResetViewModel : AutoCloseable {
     public fun refreshChoices(): Unit
 
     /**
-     * Hide without closing the reusable child; ignored throughout live consumption
-     * and its follow-up refresh. Invalidates pending choice-refresh rendering.
+     * Hide without closing the reusable child; ignored throughout live consumption.
+     * Invalidates pending refresh rendering.
      * Page/source-switch adapters use this rather than promise remote cancellation.
      */
     public fun dismiss(): Unit

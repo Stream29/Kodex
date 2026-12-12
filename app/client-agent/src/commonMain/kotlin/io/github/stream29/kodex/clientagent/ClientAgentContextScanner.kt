@@ -3,6 +3,7 @@ package io.github.stream29.kodex.clientagent
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentcontext.contract.AgentContextCustomSource
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.env.protocol.ContextWorkingDirectoryStatus
 import io.github.stream29.kodex.env.protocol.DiscoveredContextFile
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
@@ -31,11 +32,16 @@ internal class ClientAgentContextScanner(
         workingDirectory: String,
         sources: AgentContextSourceSettings = AgentContextSourceSettings(),
     ): EnvironmentOperationResult.EnvironmentContextScanned {
-        val resolvedWorkdir = pathResolver.resolveWorkingDirectory(workingDirectory)
-        val entries = discoverEntries(resolvedWorkdir.physical, sources)
+        val (workingDirectoryPhysical, logicalWorkdir) = try {
+            val resolvedWorkdir = pathResolver.resolveWorkingDirectory(workingDirectory)
+            resolvedWorkdir.physical to resolvedWorkdir.logical
+        } catch (missing: MissingWorkingDirectoryException) {
+            null to missing.logicalPath
+        }
+        val entries = discoverEntries(workingDirectoryPhysical, sources)
         if (entries.size > MaxContextFiles) {
             throw IllegalStateException(
-                "Context scan for '${resolvedWorkdir.logical}' exceeded the $MaxContextFiles-file limit " +
+                "Context scan for '$logicalWorkdir' exceeded the $MaxContextFiles-file limit " +
                     "(discovered ${entries.size} files).",
             )
         }
@@ -54,7 +60,7 @@ internal class ClientAgentContextScanner(
             accumulatedContentBytes += bytes.size.toLong()
             if (accumulatedContentBytes > MaxEncodedContextResponseBytes) {
                 throw IllegalStateException(
-                    "Context scan response for '${resolvedWorkdir.logical}' exceeds the 2 MiB limit.",
+                    "Context scan response for '$logicalWorkdir' exceeds the 2 MiB limit.",
                 )
             }
             files += DiscoveredContextFile(
@@ -65,8 +71,13 @@ internal class ClientAgentContextScanner(
             )
         }
         val result = EnvironmentOperationResult.EnvironmentContextScanned(
-            canonicalWorkingDirectory = resolvedWorkdir.logical,
+            canonicalWorkingDirectory = logicalWorkdir,
             files = files,
+            workingDirectoryStatus = if (workingDirectoryPhysical == null) {
+                ContextWorkingDirectoryStatus.MissingOrNotDirectory
+            } else {
+                ContextWorkingDirectoryStatus.Available
+            },
         )
         val encodedSize = EnvironmentControlJson.encodeToString(
             EnvironmentOperationResult.EnvironmentContextScanned.serializer(),
@@ -74,7 +85,7 @@ internal class ClientAgentContextScanner(
         ).encodeToByteArray().size.toLong()
         if (encodedSize > MaxEncodedContextResponseBytes) {
             throw IllegalStateException(
-                "Encoded context scan response for '${resolvedWorkdir.logical}' ($encodedSize bytes) " +
+                "Encoded context scan response for '$logicalWorkdir' ($encodedSize bytes) " +
                     "exceeds the 2 MiB ($MaxEncodedContextResponseBytes-byte) cap.",
             )
         }
@@ -82,11 +93,13 @@ internal class ClientAgentContextScanner(
     }
 
     private suspend fun discoverEntries(
-        workingDirectoryPhysical: Path,
+        workingDirectoryPhysical: Path?,
         sources: AgentContextSourceSettings,
     ): List<DiscoveredEntry> {
         val userRoots = resolveUserContextRoots(sources)
-        val projectRoots = resolveProjectRoots(workingDirectoryPhysical, sources)
+        val projectRoots = if (workingDirectoryPhysical == null) emptyList() else {
+            resolveProjectRoots(workingDirectoryPhysical, sources)
+        }
 
         // Deduplicate roots so project roots take precedence over global roots (matching local resolveSourcePlan).
         val selected = linkedMapOf<Path, Boolean>()
@@ -147,18 +160,17 @@ internal class ClientAgentContextScanner(
                 if (raw.isEmpty() || raw.startsWith("$")) {
                     null
                 } else {
-                    scanOrWarn("resolve configured context root '$raw'") { pathResolver.resolvePath(raw).physical }
+                    scanPath("resolve configured context root '$raw'") { pathResolver.resolvePath(raw).physical }
                 }
             }
         return (baseRoots + customRoots).mapNotNull { candidate ->
-            scanOrWarn("inspect context root '$candidate'") {
-                val found = fileSystem.metadataOrNull(candidate)
-                if (found != null && !found.isDirectory) error("not a directory")
-                if (found == null && (candidate in customRoots || explicit != null)) error("directory not found or unreadable")
-                found
-            } ?: return@mapNotNull null
-            val resolved = scanOrWarn("resolve context root '$candidate'") { fileSystem.resolve(candidate) }
-                ?: return@mapNotNull null
+            if (metadata(candidate)?.isDirectory != true) {
+                if (candidate in customRoots || explicit != null) {
+                    ContextScanLogger.warn { "Context root '$candidate' does not exist or is not a directory" }
+                }
+                return@mapNotNull null
+            }
+            val resolved = scanPath("resolve context root '$candidate'") { fileSystem.resolve(candidate) }
             if (isWithinVirtualBoundary(resolved)) resolved else null
         }
     }
@@ -167,18 +179,16 @@ internal class ClientAgentContextScanner(
         workingDirectoryPhysical: Path,
         sources: AgentContextSourceSettings,
     ): List<Path> {
-        val canonicalWorkdir = scanOrWarn("resolve working directory '$workingDirectoryPhysical'") {
-            fileSystem.resolve(workingDirectoryPhysical)
-        } ?: workingDirectoryPhysical
+        val canonicalWorkdir = workingDirectoryPhysical
         val stopBoundary = virtualRootDirectory?.let { root ->
-            scanOrWarn("resolve virtual context root '$root'") { fileSystem.resolve(root) } ?: root
+            scanPath("resolve virtual context root '$root'") { fileSystem.resolve(root) }
         }
         val roots = mutableListOf<Path>()
         if (sources.gitRootEnabled) {
             var cursor: Path? = canonicalWorkdir
             while (cursor != null) {
                 val gitMarker = Path(cursor, ".git")
-                if (scanOrWarn("inspect Git root marker '$gitMarker'") { fileSystem.metadataOrNull(gitMarker) } != null) {
+                if (metadata(gitMarker) != null) {
                     roots += cursor
                     break
                 }
@@ -206,9 +216,9 @@ internal class ClientAgentContextScanner(
         )
         for ((fileName, kind) in candidates) {
             val file = Path(root, fileName)
-            val metadata = scanOrWarn("inspect instruction file '$file'") { fileSystem.metadataOrNull(file) }
+            val metadata = metadata(file)
             if (metadata?.isRegularFile != true) continue
-            val resolved = scanOrWarn("resolve instruction file '$file'") { fileSystem.resolve(file) } ?: continue
+            val resolved = scanPath("resolve instruction file '$file'") { fileSystem.resolve(file) }
             if (!isWithinVirtualBoundary(resolved)) continue
             if (!seenPhysical.add(resolved)) continue
             output += DiscoveredEntry(
@@ -227,8 +237,8 @@ internal class ClientAgentContextScanner(
         seenPhysical: MutableSet<Path>,
         output: MutableList<DiscoveredEntry>,
     ) {
-        if (scanOrWarn("inspect skills root '$skillsRoot'") { fileSystem.metadataOrNull(skillsRoot) }?.isDirectory != true) return
-        val canonicalSkillsRoot = scanOrWarn("resolve skills root '$skillsRoot'") { fileSystem.resolve(skillsRoot) } ?: return
+        if (metadata(skillsRoot)?.isDirectory != true) return
+        val canonicalSkillsRoot = scanPath("resolve skills root '$skillsRoot'") { fileSystem.resolve(skillsRoot) }
         if (!isWithinVirtualBoundary(canonicalSkillsRoot)) return
 
         val visitedDirs = mutableSetOf<Path>()
@@ -237,23 +247,22 @@ internal class ClientAgentContextScanner(
         suspend fun walk(directory: Path, depth: Int) {
             currentCoroutineContext().ensureActive()
             if (depth > MaxSkillScanDepth || dirCount >= MaxSkillDirectoriesPerRoot) return
-            val resolvedDir = scanOrWarn("resolve skill directory '$directory'") { fileSystem.resolve(directory) } ?: return
+            val resolvedDir = scanPath("resolve skill directory '$directory'") { fileSystem.resolve(directory) }
             if (!isWithinVirtualBoundary(resolvedDir)) return
             if (!visitedDirs.add(resolvedDir)) return
             dirCount += 1
 
-            val children = scanOrWarn("list skill directory '$resolvedDir'") {
+            val children = scanPath("list skill directory '$resolvedDir'") {
                 fileSystem.list(resolvedDir).sortedBy(Path::toString)
-            } ?: return
+            }
 
             val skillFile = children.firstOrNull { child ->
                 child.name == SkillMdFileName &&
-                    scanOrWarn("inspect skill file '$child'") { fileSystem.metadataOrNull(child) }?.isRegularFile == true
+                    metadata(child)?.isRegularFile == true
             }
             if (skillFile != null) {
-                val resolvedSkill = scanOrWarn("resolve skill file '$skillFile'") { fileSystem.resolve(skillFile) }
-                if (resolvedSkill != null &&
-                    isWithinVirtualBoundary(resolvedSkill) &&
+                val resolvedSkill = scanPath("resolve skill file '$skillFile'") { fileSystem.resolve(skillFile) }
+                if (isWithinVirtualBoundary(resolvedSkill) &&
                     seenPhysical.add(resolvedSkill)
                 ) {
                     output += DiscoveredEntry(
@@ -269,7 +278,7 @@ internal class ClientAgentContextScanner(
             if (depth == MaxSkillScanDepth) return
             for (child in children) {
                 if (child.name.startsWith('.')) continue
-                if (scanOrWarn("inspect skill directory entry '$child'") { fileSystem.metadataOrNull(child) }?.isDirectory == true) {
+                if (metadata(child)?.isDirectory == true) {
                     walk(child, depth + 1)
                     if (output.size > MaxContextFiles) return
                 }
@@ -281,19 +290,21 @@ internal class ClientAgentContextScanner(
 
     private suspend fun isWithinVirtualBoundary(resolvedPath: Path): Boolean {
         val virtualRoot = virtualRootDirectory ?: return true
-        val canonicalRoot = scanOrWarn("resolve virtual context root '$virtualRoot'") {
+        val canonicalRoot = scanPath("resolve virtual context root '$virtualRoot'") {
             fileSystem.resolve(virtualRoot)
-        } ?: return false
+        }
         return isWithinBoundary(resolvedPath, canonicalRoot)
     }
 
-    private inline fun <T> scanOrWarn(action: String, block: () -> T): T? = try {
+    private suspend fun metadata(path: Path) =
+        scanPath("inspect '$path'") { pathResolver.contextMetadataOrNull(path) }
+
+    private inline fun <T> scanPath(action: String, block: () -> T): T = try {
         block()
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Exception) {
-        ContextScanLogger.warn(failure) { "Could not $action while scanning environment context" }
-        null
+        throw IllegalStateException("Could not $action while scanning environment context", failure)
     }
 
     private inline fun <T> readContextFile(entry: DiscoveredEntry, action: String, block: () -> T): T = try {

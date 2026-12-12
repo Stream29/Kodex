@@ -5,6 +5,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatalog
 import io.github.stream29.kodex.app.application.contract.FrontendToastHost
 import io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort
+import io.github.stream29.kodex.app.application.contract.WorkspaceFilesPort
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
@@ -41,6 +42,7 @@ public expect fun createApplicationViewModel(
     subagents: SubagentsCatalogPort? = null,
     turnErrors: (AgentTabViewModel) -> Flow<TurnError> = { emptyFlow() },
     toastHost: FrontendToastHost? = null,
+    workspaceFilesPort: WorkspaceFilesPort? = null,
 ): ApplicationViewModel
 
 /**
@@ -59,4 +61,5 @@ public expect fun createApplicationViewModel(
     subagents: SubagentsCatalogPort? = null,
     turnErrors: (AgentTabViewModel) -> Flow<TurnError> = { emptyFlow() },
     toastHost: FrontendToastHost? = null,
+    workspaceFilesPort: WorkspaceFilesPort? = null,
 ): ApplicationViewModel

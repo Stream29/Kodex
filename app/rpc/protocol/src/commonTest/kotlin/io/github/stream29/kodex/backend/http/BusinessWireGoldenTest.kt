@@ -22,7 +22,7 @@ import kotlin.test.assertTrue
 class BusinessWireGoldenTest {
     @Test
     fun businessV015HeaderAndClassifiedRejections() {
-        assertEquals("X-Kodex-Protocol" to "0.15.0", BusinessProtocolHeader to BackendBusinessProtocol)
+        assertEquals("X-Kodex-Protocol" to "0.16.0", BusinessProtocolHeader to BackendBusinessProtocol)
         assertEquals(202, BusinessControlAcceptedStatus)
         assertEquals(409, BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT.status)
         assertEquals(409, BusinessErrorCode.REVERT_CLOCK_MISMATCH.status)

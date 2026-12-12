@@ -26,7 +26,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -297,7 +297,9 @@ private class WakeupTestAgents(
     private val records = initialRecords.associateBy(StoredAgent::agentId).toMutableMap()
 
     fun completeChild(id: AgentId) {
-        records[id] = records.getValue(id).copy(completed = true)
+        records[id] = records.getValue(id).copy(
+            completionStatus = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Success,
+        )
     }
 
     override suspend fun getAgentRecord(agentId: AgentId): StoredAgent? = records[agentId]

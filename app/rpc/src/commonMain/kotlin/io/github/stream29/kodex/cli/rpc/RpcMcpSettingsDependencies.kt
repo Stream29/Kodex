@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.app.mcpsettings.*
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
-import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.mcp.contract.*
 import io.github.stream29.kodex.rpc.models.OAuthChallenge
@@ -15,10 +14,10 @@ internal class RpcMcpSettingsDependencies(
     private val global: RpcGlobalSettings,
     private val startAttempt: suspend (OAuthTarget, CoroutineScope) -> KodexAuthLoginAttempt,
     private val mcp: RpcMcpSettings,
-    private val accept: (suspend () -> Unit) -> Boolean,
+    private val write: suspend (suspend () -> Unit) -> Unit,
 ) : McpSettingsDependencies {
     override val servers: StateFlow<List<McpServerSettingsState>> = mcp.servers
-    override val operationFailure: StateFlow<Boolean> = global.hasOperationFailure
+    override val loginOwner: Any get() = global
 
     override fun captureEditor(serverName: String?): McpEditHandle? {
         val captured = if (serverName == null) emptyMap() else mcp.capture()
@@ -27,13 +26,12 @@ internal class RpcMcpSettingsDependencies(
             override val originalName: String? = serverName
             override val initialDraft: McpServerDraft? = initial
             private var released = false
-            override fun save(draft: McpServerDraft): SettingsWriteAdmission {
-                if (released) return SettingsWriteAdmission.Rejected("The MCP editor is no longer active.")
-                val admitted = accept {
+            override suspend fun save(draft: McpServerDraft) {
+                check(!released) { "The MCP editor is no longer active." }
+                write {
                     check(mcp.save(captured, serverName, draft)) { "The MCP configuration changed." }
                 }
-                if (admitted) released = true
-                return admission(admitted)
+                released = true
             }
             override fun release() { released = true }
         }
@@ -44,21 +42,19 @@ internal class RpcMcpSettingsDependencies(
         return object : McpServerHandle {
             override val serverName: String = serverName
             private var released = false
-            override fun delete(): SettingsWriteAdmission {
-                if (released) return SettingsWriteAdmission.Rejected("The MCP target is no longer active.")
-                val admitted = accept {
+            override suspend fun delete() {
+                check(!released) { "The MCP target is no longer active." }
+                write {
                     check(mcp.delete(serverName, captured)) { "The MCP configuration changed." }
                 }
-                if (admitted) released = true
-                return admission(admitted)
+                released = true
             }
-            override fun setEnabled(enabled: Boolean): SettingsWriteAdmission {
-                if (released) return SettingsWriteAdmission.Rejected("The MCP target is no longer active.")
-                val admitted = accept {
+            override suspend fun setEnabled(enabled: Boolean) {
+                check(!released) { "The MCP target is no longer active." }
+                write {
                     check(mcp.setEnabled(serverName, captured, enabled)) { "The MCP configuration changed." }
                 }
-                if (admitted) released = true
-                return admission(admitted)
+                released = true
             }
             override fun release() { released = true }
         }
@@ -82,12 +78,7 @@ internal class RpcMcpSettingsDependencies(
     override suspend fun reconnect(serverName: String) { mcp.reconnect(serverName) }
     override suspend fun logout(serverName: String) { mcp.logout(serverName) }
     override fun reportFailure(failure: Throwable) { global.reportOperationFailure("MCP settings operation failed", failure) }
-    override fun dismissFailure() { global.dismissOperationFailure() }
 }
-
-private fun admission(accepted: Boolean): SettingsWriteAdmission =
-    if (accepted) SettingsWriteAdmission.Accepted
-    else SettingsWriteAdmission.Rejected("Settings is no longer accepting edits.")
 
 private fun McpServerConfiguration.editorDraft(name: String): McpServerDraft = when (this) {
     is McpServerConfiguration.StreamableHttp -> McpServerDraft.StreamableHttp(

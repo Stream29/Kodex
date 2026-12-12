@@ -196,7 +196,7 @@ private suspend fun withRunningDaemon(
                     output = { message, _ -> messages += message },
                     env = env::get,
                 ) { config ->
-                    ClientAgentDaemon(this, config, null, null) { http ->
+                    ClientAgentDaemon(this, config, null, null, createAutoUpdater = { http ->
                         checkNotNull(ClientAgentAutoUpdater.create(
                             config.backendUrl, http, env::get,
                             pollDelayMillis = { pollDelayMillis },
@@ -211,7 +211,7 @@ private suspend fun withRunningDaemon(
                                 }
                             },
                         ))
-                    }.also { daemon.complete(it) }
+                    }).also { daemon.complete(it) }
                 }
             }
             UpdateDaemonFixture(server, probes, commands, launcherResult, launcherCancelled, daemon, exitCode, messages).test()

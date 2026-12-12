@@ -50,7 +50,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestionOption
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
@@ -153,7 +153,7 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                         }
                     }
                     val menu = awaitSnapshotContaining("View output")
-                    assertTrue("Terminal #7" in menu, menu)
+                    assertTrue("读取输出" in menu && "(#7)" in menu, menu)
                     assertTrue("Close session" in menu, menu)
                     assertFalse("long test command" in menu, menu)
                     assertEquals(0, session.readCount)
@@ -163,6 +163,13 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                     sendKeyEvent(KeyboardEvent(KeyboardEvent.PageUp))
                     val paused = awaitSnapshotContaining("[↓]")
                     assertTrue("读取输出" in paused)
+                    sendKeyEvent(KeyboardEvent(KeyboardEvent.PageDown))
+                    var resumed = awaitSnapshot()
+                    if ("[↓]" in resumed) {
+                        sendKeyEvent(KeyboardEvent(KeyboardEvent.PageDown))
+                        resumed = awaitSnapshot()
+                    }
+                    assertFalse("[↓]" in resumed, resumed)
                     sendKeyEvent(KeyboardEvent(27))
                     awaitSnapshotContaining("View output")
                     val stopped = session.readCount
@@ -434,7 +441,7 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
     test("terminal hover starts after its delay and shows metadata, full command and growing output") {
         val session = TestAgentShellSession(
             sessionId = 42, command = "echo first\necho second", name = "Live terminal",
-            workdir = "/tmp/example", shell = Shell(ShellType.Bash, Path("/bin/bash")),
+            workdir = "/tmp/example", shell = "/bin/bash",
         )
         val registry = object : AgentShellSessionRegistry {
             override val activeSessions = MutableStateFlow<Map<Int, AgentShellSession>>(mapOf(42 to session))
@@ -477,7 +484,7 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                 .forEach { assertTrue(it in snapshot, snapshot) }
             source = newest
             val updated = awaitSnapshotContaining("new line")
-            assertTrue("Reading output" in updated, updated)
+            assertTrue("Reading output" !in updated, updated)
             awaitSnapshotContaining("blocked=true")
             session.exitCode.value = 0
             session.completed.value = true
@@ -778,6 +785,7 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
             assertFalse(scheme.surfaceContainerHover.backgroundEscape() in idle, idle)
             assertFalse(scheme.surfaceContainerActive.backgroundEscape() in idle, idle)
             assertFalse("│" in idle || "|" in idle, idle)
+            awaitSnapshot() // settle initial focus frame on header collapse button
 
             sendMouseEvent(MouseEvent(7, 1, MouseEvent.Type.Motion))
             val hovered = awaitSnapshot()
@@ -993,7 +1001,7 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                 val anchor = rememberTuiPopupAnchor()
                 val request = remember(anchor) { ShellSessionMenuRequest(captured, anchor, null) }
                 TuiPopupHost(Modifier.width(28).height(5)) {
-                    Text("${selected.arguments.command} menu=$menuOpen", Modifier.tuiPopupAnchor(anchor))
+                    Text("${selected.arguments.cmd} menu=$menuOpen", Modifier.tuiPopupAnchor(anchor))
                     SidebarShellMenuContent(
                         opening = if (menuOpen) mosaicShellMenu(request) else null,
                         renderer = rememberMosaicSidebarOverlayRenderer(0, 0),
@@ -1049,10 +1057,10 @@ private class TestAgentShellSession(
     command: String = "sleep 1",
     name: String = "Run terminal fixture",
     workdir: String? = null,
-    shell: Shell? = null,
+    shell: String? = null,
 ) : AgentShellSession {
-    override val arguments: ExecCommandArguments =
-        ExecCommandArguments(command = command, name = name, workdir = workdir, shell = shell, yieldTimeMillis = 10_000)
+    override val arguments: SpawnTerminalArguments =
+        SpawnTerminalArguments(cmd = command, name = name, timeout = 0, notifyOnExit = false, workdir = workdir, shell = shell)
     override val completed = MutableStateFlow(false)
     override val exitCode = MutableStateFlow<Int?>(null)
     var read: suspend (ULong, UInt) -> StdoutSlice = { _, _ -> error("Unexpected shell read") }

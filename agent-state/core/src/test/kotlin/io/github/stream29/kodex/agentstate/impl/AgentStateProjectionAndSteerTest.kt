@@ -98,8 +98,10 @@ val agentStateProjectionAndSteerTest by testSuite {
         }
         assertEquals(AgentState.UserMessage, observed.testState())
         val compacted = source.appendTestCommits(StableContextCompaction(encryptedContent = "compact"))
-        source.appendTestCommits(StableError("observation"))
+        source.appendTestCommits(StableRetry(2, "observation"))
         assertEquals(AgentState.Compacted, observed.testState())
+        source.appendTestCommits(StableError("terminal failure"))
+        assertEquals(AgentState.Error, observed.testState())
         assertEquals(AgentState.UserMessage, observed.getStateAt(source.currentHead().revertClock, userAt))
         assertEquals(AgentState.Compacted, observed.getStateAt(source.currentHead().revertClock, compacted))
     }
@@ -109,12 +111,14 @@ val agentStateProjectionAndSteerTest by testSuite {
         val question = storage.appendTestCommits(testUserMessage("Question"))
         val tool = testCompletedTool(testFunctionCall("lookup", "call-1"), "done")
         val toolAt = storage.appendTestCommits(StableDeveloperMessage(listOf(ContentItem.InputText("Context"))), tool)
-        val compactAt = storage.appendTestCommits(StableContextCompaction(encryptedContent = "compact"), StableError("observation"))
+        val compactAt = storage.appendTestCommits(StableContextCompaction(encryptedContent = "compact"), StableRetry(1, "observation"))
+        val errorAt = storage.appendTestCommits(StableContextCompaction(encryptedContent = "compact2"), StableError("failure"))
         val clock = storage.currentHead().revertClock
 
         assertEquals(AgentState.UserMessage, storage.getStateAt(clock, question))
         assertEquals(AgentState.ToolCompleted, storage.getStateAt(clock, toolAt))
         assertEquals(AgentState.Compacted, storage.getStateAt(clock, compactAt))
+        assertEquals(AgentState.Error, storage.getStateAt(clock, errorAt))
     }
 
     test("imported fork history reconstructs final assistant state with sparse indexes") {

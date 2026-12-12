@@ -49,7 +49,7 @@ public interface GlobalSettingsViewModel : AutoCloseable {
      * or URLs. The host creates Login on intent and retains the Settings owner behind it.
      */
     public val effects: Flow<GlobalSettingsEffect>
-    /** Shared application failure authority; render once and retain across popup reopening. */
+    /** The current Settings page's single non-dialog operation failure. */
     public val operationFailure: StateFlow<SettingsOperationFailure?>
     /** Acknowledge the shared flag without rolling back commands or closing a child. */
     public fun dismissOperationFailure(): Unit

@@ -25,20 +25,51 @@ internal class MosaicHistoryContentRenderer : HistoryContentRenderer {
     @Composable override fun Heading(value: String, style: HistoryTextStyle) {
         HistoryItemHeader(value, textStyle = style.mosaicStyle())
     }
+    @Composable override fun Heading(value: String, style: HistoryTextStyle, role: HistoryHeadingRole) {
+        Heading(value, style)
+    }
     @Composable override fun Text(value: String, style: HistoryTextStyle) {
         WrappedHistoryText(value, style.mosaicStyle())
     }
+    @Composable override fun RecordedError(value: String, fallback: HistoryTextStyle) {
+        WrappedHistoryText(
+            value.terminalDiagnosticText(),
+            textStyle = fallback.mosaicStyle(),
+            color = TuiTheme.colorScheme.error,
+        )
+    }
     @Composable override fun Markdown(value: String) { MosaicHistoryMarkdown(value) }
+    @Composable override fun StreamingReasoningHeading(value: String) {
+        WrappedHistoryText(value, HistoryTextStyle.Dim.mosaicStyle())
+    }
+    @Composable override fun StreamingMessageHeading(value: String) {
+        WrappedHistoryText(value, HistoryTextStyle.Bold.mosaicStyle())
+    }
+    @Composable override fun ReasoningDetail(value: String) { Markdown(value) }
+    @Composable override fun RetryObservation(title: String, message: String) {
+        Column(Modifier.fillMaxWidth()) {
+            HistoryItemHeader(title, elapsed = null, color = toolHeaderColor("pending"), textStyle = TextStyle.Bold)
+            WrappedHistoryText(message, TextStyle.Dim)
+        }
+    }
     @Composable override fun Alert(title: String, content: @Composable () -> Unit) {
+        Alert(title, isError = false, content = content)
+    }
+    @Composable override fun Alert(title: String, isError: Boolean, content: @Composable () -> Unit) {
         Column(Modifier.fillMaxWidth().background(TuiTheme.colorScheme.surfaceContainerHigh).padding(horizontal = 1)) {
-            HistoryItemHeader("! $title", color = toolHeaderColor("pending"), textStyle = TextStyle.Bold)
+            HistoryItemHeader(
+                "! $title",
+                elapsed = null,
+                color = if (isError) TuiTheme.colorScheme.error else toolHeaderColor("pending"),
+                textStyle = TextStyle.Bold,
+            )
             content()
         }
     }
     @Composable override fun subagentNavigation(child: AgentId, creationIndex: Int?): (() -> Unit)? {
         val navigation = LocalHistoryIndexNavigation.current ?: return null
-        return rememberSubagentHistoryNavigation(navigation.owner, child, creationIndex) { index, generation, revision ->
-            navigation.enterChild(HistoryIndexTarget(navigation.owner, generation, index, revision), child)
+        return rememberSubagentHistoryRowNavigation(navigation.owner, child, creationIndex) { index, ordinal, generation, revision ->
+            navigation.enterChild(HistoryIndexTarget(navigation.owner, generation, index, revision, ordinal), child)
         }
     }
     @Composable override fun SubagentCard(

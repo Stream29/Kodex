@@ -5,7 +5,7 @@ import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
 
 /** Execution for one Agent. Distributed observation and admission are owned by TurnStore. */
 public interface AgentRuntime : KodexAgentState {
@@ -16,7 +16,7 @@ public interface AgentRuntime : KodexAgentState {
     public val invocationId: String
 
     /** Terminal client borrowed from the host; runtime exit does not retire its terminal handles. */
-    public val unifiedExecToolClient: UnifiedExecClient
+    public val spawnTerminalClient: SpawnTerminalClient
 
     /** Resolves and validates a direct switch at the caller's already owned safe point. */
     public suspend fun switchLlm(request: SwitchLlmRequest): SwitchLlmResult {

@@ -8,6 +8,7 @@ public enum class ProvidersChoiceField {
     WebSearchProvider,
     ImageProvider,
     CompactionStrategy,
+    SummaryModel,
     AcpEnvironment,
 }
 
@@ -17,10 +18,9 @@ public typealias ProvidersDialogFrameSlot =
     @Composable (title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) -> Unit
 
 /**
- * Shared `Settings > Providers` body rendering three sections:
- * 1. Cloud Providers (ChatGPT OAuth and Codex API Relay)
- * 2. ACP clients
- * 3. Tool routing (Web search and Image generation)
+ * Shared `Settings > Providers` body rendering either:
+ * - L1 Overview: three unified sections (`Providers`, `ACP clients`, `Tool routing`)
+ * - L2 ProviderDetail: in-place configuration (`Connection`, `Capabilities`, `Compaction`, `Models`, `Danger zone`)
  */
 @Composable
 public expect fun ProvidersSettingsPage(
@@ -30,13 +30,14 @@ public expect fun ProvidersSettingsPage(
 ): Unit
 
 /**
- * Shared modal host for `Settings > Providers` dialogs (Provider details/edit/delete,
- * ACP client details/edit/delete, and per-provider OAuth usage reset).
+ * Shared modal host for `Settings > Providers` dialogs (add/edit connection, image model,
+ * extra model ID, override rule with live preview, delete provider, unified ACP client editor/probe/delete,
+ * and per-provider OAuth usage reset).
  */
 @Composable
 public expect fun ProvidersSettingsDialogHost(
     viewModel: ProvidersSettingsViewModel,
-    renderer: SettingsRenderer,
+    renderer: PasswordSettingsRenderer,
     loginAvailable: Boolean = true,
     frame: ProvidersDialogFrameSlot,
     usageResetFrame: ProvidersDialogFrameSlot,

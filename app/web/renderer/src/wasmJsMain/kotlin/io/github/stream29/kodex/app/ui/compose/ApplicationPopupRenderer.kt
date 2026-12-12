@@ -52,7 +52,10 @@ private class ComposeApplicationPopups(
 ) : ApplicationPopupRenderer {
     @Composable
     override fun Settings(viewModel: SettingsViewModel, onClose: () -> Unit, onLogin: (OpenAiOAuthTarget) -> Unit) {
-        SettingsContent(viewModel, settings, onClose, onLogin, LocalGraphicalHostCapabilities.current)
+        SettingsContent(
+            viewModel, settings, onClose, onLogin,
+            LocalGraphicalHostCapabilities.current.copy(frontendErrorHooks = false, sidebarWidths = false),
+        )
     }
     @Composable
     override fun Rename(viewModel: SessionRenameViewModel, onClose: () -> Unit, onFailure: (Throwable) -> Unit) {
@@ -61,7 +64,7 @@ private class ComposeApplicationPopups(
     @Composable
     override fun Delete(viewModel: SessionDeleteViewModel, onFailure: (Throwable) -> Unit, onClose: () -> Unit) {
         SessionDeleteContent(viewModel, onClose, onResult = { if (it) onClose() }, onFailure = onFailure) { content ->
-            ApplicationDialog("Delete Session", onClose, content)
+            ApplicationDialog("Delete Session", onClose, showTitle = false, content = content)
         }
     }
     @Composable
@@ -77,10 +80,10 @@ private class ComposeApplicationPopups(
             viewModel = viewModel,
             onDismissRequest = onClose,
             openBrowser = { open.value(it) },
-            copyText = { value -> copyWebLoginText(value) },
-            openDeviceLink = { url -> openExternalUrl(url) == OpenExternalUrlResult.Started },
+            copyText = ::copyBrowserText,
+            openDeviceLink = ::openBrowserExternalUrl,
         ) { title, dismiss, content ->
-            ApplicationDialog(title, dismiss, content)
+            ApplicationDialog(title, dismiss, content = content)
         }
     }
     @Composable
@@ -89,7 +92,12 @@ private class ComposeApplicationPopups(
     }
 }
 
-private suspend fun copyWebLoginText(value: String): Boolean =
+public actual suspend fun openBrowserExternalUrl(url: String): Boolean = when (val result = openExternalUrl(url)) {
+    OpenExternalUrlResult.Started -> true
+    is OpenExternalUrlResult.Failed -> error(result.message)
+}
+
+internal suspend fun copyBrowserText(value: String): Boolean =
     suspendCancellableCoroutine { continuation ->
         copyWebClipboard(value) { ok -> if (continuation.isActive) continuation.resume(ok) }
     }
@@ -106,17 +114,17 @@ private suspend fun copyWebLoginText(value: String): Boolean =
 private external fun copyWebClipboard(value: String, done: (Boolean) -> Unit)
 
 @Composable
-internal fun ApplicationDialog(title: String, onClose: () -> Unit, content: @Composable () -> Unit) {
+internal fun ApplicationDialog(title: String, onClose: () -> Unit, showTitle: Boolean = true, content: @Composable () -> Unit) {
     Dialog(onDismissRequest = onClose) {
         Surface(
             modifier = Modifier.semantics { paneTitle = title },
-            shape = RoundedCornerShape(4.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh,
+            shape = RoundedCornerShape(8.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) {
             Column(
                 Modifier.widthIn(max = 760.dp).heightIn(max = 720.dp).verticalScroll(rememberScrollState()).padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                UiText(title, UiTextRole.Title)
+                if (showTitle) UiText(title, UiTextRole.Title)
                 content()
             }
         }

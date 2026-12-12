@@ -94,5 +94,19 @@ val historyIndexPresentationTest by testSuite {
             HistoryIndexEntryDetail(HistoryIndexEntryKind.TurnAborted, "Turn failed\n\nNetwork error"),
         )
         assertEquals(HistoryIndexDetailPresentation("Turn aborted", "Turn failed\n\nNetwork error", null), aborted)
+
+        val overridden = historyIndexDetailPresentation(
+            HistoryIndexEntryDetail(
+                HistoryIndexEntryKind.TurnAborted,
+                "Turn cancelled",
+                titleOverride = "Turn cancelled",
+            ),
+        )
+        assertEquals("Turn cancelled", overridden.title)
+
+        val scheduled = historyIndexDetailPresentation(
+            HistoryIndexEntryDetail(HistoryIndexEntryKind.ScheduleEvent, "Schedule #7\n\nCheck build"),
+        )
+        assertEquals(HistoryIndexDetailPresentation("Schedule", "Schedule #7\n\nCheck build", null), scheduled)
     }
 }

@@ -14,13 +14,12 @@ import io.ktor.client.HttpClient
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.time.Duration.Companion.seconds
 
-/** Real control transport with a virtual execution environment; no host directory or shell. */
+/** Real control transport; defaults to a virtual environment with no host directory or shell. */
 internal suspend fun <R> withTrackOneCloudTestDaemon(
     backendUrl: String,
     handle: CloudBackendHandle?,
@@ -29,9 +28,10 @@ internal suspend fun <R> withTrackOneCloudTestDaemon(
     acceptsDirectory: (String) -> Boolean = { it.startsWith("/") },
     httpClient: HttpClient? = null,
     handleOperation: suspend (EnvironmentOperation) -> EnvironmentOperationResult? = { null },
+    executorFactory: (CoroutineScope.() -> ClientAgentExecutor)? = null,
     block: suspend CoroutineScope.() -> R,
 ): R = coroutineScope {
-    val executor = object : ClientAgentExecutor {
+    val executor = executorFactory?.invoke(this) ?: object : ClientAgentExecutor {
         override suspend fun execute(
             callId: ExecutionCallId,
             agentId: AgentId?,
@@ -49,8 +49,6 @@ internal suspend fun <R> withTrackOneCloudTestDaemon(
             else -> error("Unexpected daemon operation: $operation")
         }
 
-        override val terminalOutputPushes = emptyFlow<io.github.stream29.kodex.env.protocol.EnvironmentControlFrame.TerminalOutputPush>()
-        override val terminalExitPushes = emptyFlow<io.github.stream29.kodex.env.protocol.EnvironmentControlFrame.TerminalExitedPush>()
         override suspend fun cancelCall(callId: ExecutionCallId): Unit = Unit
         override suspend fun cleanupDisconnected(): Unit = Unit
         override fun close(): Unit = Unit

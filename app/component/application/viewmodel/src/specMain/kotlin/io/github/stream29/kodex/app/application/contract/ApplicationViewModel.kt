@@ -12,7 +12,10 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogViewModel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+
+private val idleNewSessionSubmission: StateFlow<Boolean> = MutableStateFlow(false)
 
 /** An already selected Agent under its exact tab. Selection lifetime is supplied by the page host. */
 public class AgentPageActionTarget(
@@ -54,12 +57,17 @@ public interface ApplicationViewModel : AutoCloseable {
     public val navigation: StateFlow<ApplicationNavigationState>
     /** Stable reusable child, separate from persisted tabs; never recreated by navigation. */
     public val newSession: NewSessionViewModel
+    /** True from application admission until the New Session command completes, even if its caller unmounts. */
+    public val newSessionSubmitting: StateFlow<Boolean> get() = idleNewSessionSubmission
     /** Stable, lazy grouped catalog; independent of selected Agents and exclusive popups. */
     public val sessionCatalog: SessionGroupsViewModel? get() = null
     public val tasksCatalog: TasksCatalogViewModel? get() = null
     /** Lazily owned global schedules catalog when the host supplies a schedules port. */
     public val schedulesCatalog: SchedulesCatalogViewModel? get() = null
     public val subagentsSidebar: SubagentsSidebarViewModel? get() = null
+    /** Stable application children, available when the host supplies a workspace-files port. */
+    public val workspaceFiles: WorkspaceFilesViewModel? get() = null
+    public val workspacePreview: WorkspacePreviewViewModel? get() = null
     /** Live control rejection notices. The host may supply its existing notification host. */
     public val toastHost: FrontendToastHost? get() = null
     /** The exclusive overlay; children are borrowed by its renderer. */
@@ -82,8 +90,18 @@ public interface ApplicationViewModel : AutoCloseable {
         source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: AgentId,
     ): Unit
 
+    /** Validates the exact creation row (including optional ordinal) both before and after opening its child. */
+    public suspend fun enterChild(
+        source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: AgentId,
+        ordinal: Int?,
+    ): Unit = enterChild(source, index, generation, revision, childAgentId)
+
     /** Selects the direct parent without closing the child, then attempts the requested anchor. */
     public suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor): Unit
+
+    /** Selects the immediate parent without moving its history viewport. */
+    public suspend fun returnToParent(source: AgentPageActionTarget): Unit =
+        returnToParent(source, AgentParentAnchor.Creation)
 
     /**
      * Selects the captured [target] at its current position after acquiring admission.
@@ -171,6 +189,19 @@ public interface ApplicationViewModel : AutoCloseable {
 
     /** Opens a working-directory picker whose eventual selection still requires the captured Agent page. */
     public suspend fun openAgentWorkingDirectoryPopup(target: AgentPageActionTarget): ApplicationPopupState.WorkingDirectory? = null
+
+    /** Seeds an unset Files root from the selected Agent's confirmed cwd when Files is shown. */
+    public fun initializeWorkspaceFiles(): Unit = Unit
+
+    /**
+     * Opens the shared picker for Files. Confirmation changes only the Files root, and remains
+     * valid through tab changes while this exact popup stays open. Returns null without the port.
+     *
+     * @throws IllegalStateException if the application owner is closed.
+     * @throws Exception if picker creation fails; the prior popup is preserved.
+     * @throws kotlinx.coroutines.CancellationException if cancelled during admission.
+     */
+    public suspend fun openWorkspaceFilesDirectoryPopup(): ApplicationPopupState.WorkingDirectory? = null
 
     /**
      * Opens a Rename child for the exact currently-owned [target].

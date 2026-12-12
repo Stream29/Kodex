@@ -233,6 +233,12 @@ private data class UpstreamBehavior(
     val staticRequests: MutableStateFlow<Int> = MutableStateFlow(0),
 )
 
+private val workspaceRequests = mapOf(
+    "/api/workspace/entries/list" to """{"environmentId":"device-a","rootDirectory":"/repo","directory":"/repo"}""",
+    "/api/workspace/files/read" to """{"environmentId":"device-a","rootDirectory":"/repo","path":"/repo/index.html"}""",
+    "/api/workspace/files/open-local" to """{"environmentId":"device-a","rootDirectory":"/repo","path":"/repo/index.html"}""",
+)
+
 private suspend fun <R> withFakeUpstreamCloudBackend(
     behavior: UpstreamBehavior = UpstreamBehavior(),
     basePath: String = "",
@@ -280,6 +286,18 @@ private suspend fun <R> withFakeUpstreamCloudBackend(
                 behavior.lastBusinessCookieHeader.value = call.request.headers[HttpHeaders.Cookie]
                 behavior.lastBusinessOriginHeader.value = call.request.headers[HttpHeaders.Origin]
                 call.respondText("""{"model":"gpt-5"}""", ContentType.Application.Json)
+            }
+            for ((path, expectedBody) in workspaceRequests) {
+                postRoute("$basePath$path") {
+                    check(call.request.headers[HttpHeaders.Authorization] == "Bearer host-bearer-secret-token")
+                    check(call.request.headers[HttpHeaders.Cookie] == null)
+                    check(call.request.headers["X-Kodex-Protocol"] == BackendBusinessProtocol)
+                    if (path.endsWith("/open-local")) {
+                        check(call.request.headers[BusinessCommandNonceHeader] == "1700000000000.81ffeeb4-bbd5-44c5-a962-98d2f425f765")
+                    }
+                    check(call.receiveText() == expectedBody)
+                    call.respondText("""{"relayed":true}""", ContentType.Application.Json)
+                }
             }
             get("$basePath/api/settings/backend/changes") {
                 behavior.lastBusinessAuthHeader.value = call.request.headers[HttpHeaders.Authorization]
@@ -400,6 +418,11 @@ val cloudDesktopFrontendHostTest by testSuite {
                     val index = http.get("$origin/") { header(HttpHeaders.Cookie, cookie) }
                     assertEquals(HttpStatusCode.OK, index.status)
                     assertTrue("Kodex Desktop" in index.bodyAsText())
+                    val policy = assertNotNull(index.headers["Content-Security-Policy"]).split(';').map(String::trim)
+                    assertTrue("frame-src 'self' data: blob:" in policy)
+                    assertTrue("frame-ancestors 'none'" in policy)
+                    assertTrue("object-src 'none'" in policy)
+                    assertTrue("form-action 'none'" in policy)
                     assertEquals(HttpStatusCode.NotFound, http.get("$origin/../secret.txt").status)
 
                     // HTTP and SSE business relay via installDesktopBusinessRoutes.
@@ -424,6 +447,21 @@ val cloudDesktopFrontendHostTest by testSuite {
                     val sseBody = settingsSse.bodyAsText()
                     assertTrue("event: snapshot" in sseBody)
                     assertTrue(""""model":"gpt-5"""" in sseBody)
+
+                    for ((path, payload) in workspaceRequests) {
+                        val relayed = http.post(origin + path) {
+                            header(HttpHeaders.Cookie, cookie)
+                            header(HttpHeaders.Origin, origin)
+                            header("X-Kodex-Protocol", BackendBusinessProtocol)
+                            if (path.endsWith("/open-local")) {
+                                header(BusinessCommandNonceHeader, "1700000000000.81ffeeb4-bbd5-44c5-a962-98d2f425f765")
+                            }
+                            contentType(ContentType.Application.Json)
+                            setBody(payload)
+                        }
+                        assertEquals(HttpStatusCode.OK, relayed.status, path)
+                        assertEquals("""{"relayed":true}""", relayed.bodyAsText(), path)
+                    }
 
                     // Upstream transient 503 maps to 503 with hostManagedAuth=true.
                     behavior.sessionStatus.value = HttpStatusCode.ServiceUnavailable
@@ -650,6 +688,11 @@ private class ConnectBrowser(private val launchUrl: String, val http: HttpClient
         return parseJsonObject(raw)
     }
 
+    suspend fun cancel(attemptId: String): HttpResponse = post(
+        "cancel",
+        buildJsonObject { put("attemptId", attemptId) }.toString(),
+    )
+
     suspend fun followHandoff(path: String): HttpResponse {
         assertTrue(path.startsWith("$DesktopConnectRelayPath?ticket="))
         assertEquals(HttpStatusCode.Forbidden, http.get("$origin$path").status)
@@ -739,7 +782,7 @@ val cloudDesktopConnectHostTest by testSuite {
 
                         assertEquals(HttpStatusCode.Accepted, browser.post("start", input).status)
                         withTimeout(5.seconds) { saving.await() }
-                        assertEquals(setOf("phase"), browser.awaitStatus("working").keys)
+                        assertEquals(setOf("phase", "attemptId"), browser.awaitStatus("working").keys)
                         val conflict = browser.post("start", input)
                         assertEquals(HttpStatusCode.Conflict, conflict.status)
                         assertTrue("Sign-in is already in progress." in conflict.bodyAsText())
@@ -853,7 +896,9 @@ val cloudDesktopConnectHostTest by testSuite {
                     validAttempt.value = true
                     assertEquals(HttpStatusCode.Accepted, browser.post("start", input).status)
                     val approval = browser.awaitStatus("approval")
-                    assertEquals(setOf("phase", "userCode", "verificationUri"), approval.keys)
+                    assertEquals(setOf("phase", "attemptId", "userCode", "verificationUri", "cancellable"), approval.keys)
+                    assertEquals(true, approval["cancellable"]?.jsonPrimitive?.booleanOrNull)
+                    assertFalse(PollCodeFixture in approval.toString())
                     assertEquals(PublicCodeFixture, approval["userCode"]?.jsonPrimitive?.contentOrNull)
                     assertEquals(approvalUrl, approval["verificationUri"]?.jsonPrimitive?.contentOrNull)
                     assertEquals(approvalUrl, withTimeout(5.seconds) { opened.await() })
@@ -906,6 +951,57 @@ val cloudDesktopConnectHostTest by testSuite {
                         assertTrue(saved.isCompleted)
                         assertEquals(HttpStatusCode.Found, browser.followHandoff(handoff).status)
                     }
+                }
+            }
+        }
+    }
+
+    test("canceling an in-progress sign-in stops it and allows a fresh attempt") {
+        withContext(Dispatchers.Default) {
+            val firstStarted = CompletableDeferred<Unit>()
+            val firstCancelled = CompletableDeferred<Unit>()
+            val secondStarted = CompletableDeferred<Unit>()
+            val secondCancelled = CompletableDeferred<Unit>()
+            val attempts = MutableStateFlow(0)
+            withCloudDesktopConnectHost(
+                defaultBackendUrl = "https://kodex.example.com",
+                login = DesktopConnectLogin(
+                    withPassword = { _, _, _ ->
+                        val attempt = attempts.value + 1
+                        attempts.value = attempt
+                        if (attempt == 1) firstStarted.complete(Unit) else secondStarted.complete(Unit)
+                        try {
+                            CompletableDeferred<String>().await()
+                        } finally {
+                            if (attempt == 1) firstCancelled.complete(Unit) else secondCancelled.complete(Unit)
+                        }
+                    },
+                    requestApproval = { error("Unexpected approval") },
+                    save = { _, _ -> error("A canceled login must not save credentials") },
+                ),
+                newSecret = sequentialConnectSecrets(),
+            ) { launchUrl ->
+                HttpClient(ClientCIO) { followRedirects = false }.use { http ->
+                    val browser = ConnectBrowser(launchUrl, http)
+                    browser.launch()
+                    val input = connectInput("https://kodex.example.com", "password")
+                    assertEquals(HttpStatusCode.Accepted, browser.post("start", input).status)
+                    withTimeout(5.seconds) { firstStarted.await() }
+                    val pending = browser.status()
+                    assertEquals("working", pending["phase"]?.jsonPrimitive?.contentOrNull)
+                    assertEquals(true, pending["cancellable"]?.jsonPrimitive?.booleanOrNull)
+                    val firstAttemptId = assertNotNull(pending["attemptId"]?.jsonPrimitive?.contentOrNull)
+                    assertEquals(HttpStatusCode.Accepted, browser.cancel(firstAttemptId).status)
+                    assertEquals("cancelled", browser.awaitStatus("cancelled")["phase"]?.jsonPrimitive?.contentOrNull)
+                    withTimeout(5.seconds) { firstCancelled.await() }
+
+                    assertEquals(HttpStatusCode.Accepted, browser.post("start", input).status)
+                    withTimeout(5.seconds) { secondStarted.await() }
+                    val secondAttemptId = assertNotNull(browser.awaitStatus("working")["attemptId"]?.jsonPrimitive?.contentOrNull)
+                    assertEquals(HttpStatusCode.Accepted, browser.cancel(secondAttemptId).status)
+                    browser.awaitStatus("cancelled")
+                    withTimeout(5.seconds) { secondCancelled.await() }
+                    assertEquals(2, attempts.value)
                 }
             }
         }

@@ -2,12 +2,15 @@
 
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
+import io.github.stream29.kodex.app.settings.contract.ProviderImageModelPatch
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
@@ -30,9 +33,12 @@ import io.github.stream29.kodex.mcp.contract.ReservedMcpServerNames
 import io.github.stream29.kodex.mcp.contract.toConfiguration
 import io.github.stream29.kodex.mcp.contract.validatedName
 import io.github.stream29.kodex.openai.CallToolResult
-import io.github.stream29.kodex.openai.CustomModelSpec
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ProviderModelOverrideRule
+import io.github.stream29.kodex.openai.parseHumanTokenCount
+import io.github.stream29.kodex.openai.validateExtraModelIds
+import io.github.stream29.kodex.openai.validateModelOverrideRules
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
@@ -54,6 +60,7 @@ private val AcpCliJson = Json(CliJson) {
 
 internal fun registerCliCoreCommands(registry: CliCommandRegistry, backend: CliCoreBackend) {
     registry.registerCoreSessionAndAgentCommands(backend)
+    registry.registerShellCommands(backend)
     registry.registerAcpCommands(backend)
     registry.registerMcpCommands(backend)
     registry.registerProviderCommands(backend)
@@ -145,6 +152,37 @@ private fun CliCommandRegistry.registerAcpCommands(backend: CliCoreBackend) {
         }
         val probed = backend.probeAcpClientConfigOptions(id, cwd)
         CliResult.Text(AcpCliJson.encodeToString(AcpClientConfig.serializer(), probed) + "\n")
+    }
+
+    command(
+        "acp", "client", "usage",
+        summary = "Read an ACP client's account quota as JSON.",
+        usage = "<id> [--cached | --max-age <seconds>]",
+        options = listOf(
+            CliOption("--cached", description = "Read cached usage without starting a refresh."),
+            CliOption("--max-age", "SECONDS", "Refresh only if the cached usage is at least this old."),
+        ),
+    ) { args ->
+        requireOperator()
+        args.operands(1)
+        val id = args.positionals.single().takeIf(String::isNotBlank) ?: cliUsage("ACP client ID must not be blank.")
+        val cached = args.flag("--cached")
+        val maxAge = args.option("--max-age")?.let {
+            if (cached) cliUsage("--cached and --max-age are mutually exclusive.")
+            it.toLongOrNull()?.takeIf { seconds -> seconds >= 0 } ?: cliUsage("--max-age must be non-negative integer seconds.")
+        }
+        val state = try {
+            if (!cached) backend.refreshAcpClientAccountUsage(id, maxAge)
+            backend.getAcpClientAccountUsage(id)
+        } catch (failure: BusinessRejected) {
+            if (failure.code != BusinessErrorCode.ACP_CLIENT_NOT_FOUND) throw failure
+            val diagnostic = failure.cause?.message ?: failure.message ?: "ACP client profile '$id' was not found."
+            return@command cliBusinessFailure(failure.code).copy(
+                body = "${failure.code.name} (HTTP ${failure.code.status}): $diagnostic\n",
+            )
+        }
+        val ok = state is AcpAccountUsageState.Available || (cached && state == AcpAccountUsageState.Idle)
+        cliJson(AcpAccountUsageState.serializer(), state, exitCode = if (ok) 0 else 1)
     }
 
     command(
@@ -402,11 +440,20 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
             CliOption("--compaction", "MODE", "Compaction strategy: local_summary (default), remote_v2, or disabled."),
             CliOption("--summary-model", "MODEL", "Optional summary model slug for local_summary compaction."),
             CliOption("--image-model", "MODEL", "Optional image generation model slug for this provider."),
-            CliOption("--custom-model", "ID[:CTX[:PCT]]", "Repeatable custom model spec.", repeatable = true),
+            CliOption("--extra-model", "ID", "Repeatable extra catalog model ID (no '*' wildcards).", repeatable = true),
+            CliOption("--model-override", "PATTERN:SPEC", "Repeatable model override rule, e.g. 'gpt-6*:ctx=256k,pct=95,auto_compact=200k'.", repeatable = true),
+            CliOption("--model-override-json", "JSON", "JSON array of ProviderModelOverrideRule objects."),
+            CliOption("--custom-model", "SPEC", "Retired: use --extra-model and --model-override instead.", repeatable = true),
         ),
     ) { args ->
         requireOperator()
         args.operands(0)
+        if (args.values("--custom-model").isNotEmpty()) {
+            cliUsage(
+                "--custom-model has been retired. Use --extra-model <ID> to add catalog model IDs " +
+                    "and --model-override '<PATTERN>:ctx=...,pct=...,auto_compact=...' (or --model-override-json <JSON>) to override model limits.",
+            )
+        }
         val label = args.option("--label")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Missing or blank --label.")
         val baseUrl = args.option("--base-url")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Missing or blank --base-url.")
         val inlineKey = args.option("--api-key")
@@ -420,17 +467,29 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
         }?.let(::OpenAiModelId)
         val strategy = parseCompactionStrategy(args.option("--compaction"), summaryModel)
             ?: ProviderCompactionStrategy.LocalSummary()
-        val customModels = args.values("--custom-model").map(::parseCustomModelSpec)
+        val extraModelIds = parseExtraModelIdsOption(args.values("--extra-model"))
+        val overrideValues = args.values("--model-override")
+        val overrideJson = args.option("--model-override-json")
+        if (overrideValues.isNotEmpty() && overrideJson != null) {
+            cliUsage("Cannot combine --model-override with --model-override-json.")
+        }
+        val modelOverrides = when {
+            overrideJson != null -> parseModelOverridesJson(overrideJson)
+            overrideValues.isNotEmpty() -> parseModelOverridesOption(overrideValues)
+            else -> emptyList()
+        }
         val created = backend.upsertCodexApiProvider(
             UpsertCodexApiProviderRequest(
                 id = null,
+                expectedGeneration = null,
                 label = label,
                 baseUrl = baseUrl,
                 apiKey = secret,
                 capabilities = capabilities,
                 compactionStrategy = strategy,
                 imageModel = args.option("--image-model")?.trim()?.takeIf { it.isNotEmpty() },
-                customModels = customModels,
+                extraModelIds = extraModelIds,
+                modelOverrides = modelOverrides,
             ),
         )
         cliJson(ProviderSummary.serializer(), created)
@@ -438,7 +497,7 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
 
     command(
         "provider", "update",
-        summary = "Update an existing Provider's label, capabilities, compaction strategy, endpoint, API key, or custom models.",
+        summary = "Update an existing Provider's label, capabilities, compaction strategy, endpoint, API key, extra models, or model overrides.",
         usage = "<id>",
         options = listOf(
             CliOption("--label", "LABEL", "New unique label."),
@@ -450,12 +509,27 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
             CliOption("--summary-model", "MODEL", "Summary model slug when --compaction local_summary is specified."),
             CliOption("--image-model", "MODEL", "Set image generation model slug."),
             CliOption("--clear-image-model", description = "Clear custom image model override."),
-            CliOption("--custom-model", "ID[:CTX[:PCT]]", "Replace custom model specs (repeatable).", repeatable = true),
-            CliOption("--clear-custom-models", description = "Clear all custom model specs."),
+            CliOption("--extra-model", "ID", "Replace extra catalog model IDs (repeatable, no '*' wildcards).", repeatable = true),
+            CliOption("--clear-extra-models", description = "Clear all extra catalog model IDs."),
+            CliOption("--model-override", "PATTERN:SPEC", "Replace model override rules (repeatable, e.g. 'gpt-6*:ctx=256k,pct=95,auto_compact=200k').", repeatable = true),
+            CliOption("--model-override-json", "JSON", "Replace model override rules with a JSON array of ProviderModelOverrideRule objects."),
+            CliOption("--clear-model-overrides", description = "Clear all model override rules."),
+            CliOption("--expected-generation", "GEN", "Expected provider generation for CAS (defaults to current generation)."),
+            CliOption("--custom-model", "SPEC", "Retired: use --extra-model and --model-override instead.", repeatable = true),
+            CliOption("--clear-custom-models", description = "Retired: use --clear-extra-models and/or --clear-model-overrides instead."),
         ),
     ) { args ->
         requireOperator()
         args.operands(1)
+        if (args.values("--custom-model").isNotEmpty()) {
+            cliUsage(
+                "--custom-model has been retired. Use --extra-model <ID> to add catalog model IDs " +
+                    "and --model-override '<PATTERN>:ctx=...,pct=...,auto_compact=...' (or --model-override-json <JSON>) to override model limits.",
+            )
+        }
+        if (args.flag("--clear-custom-models")) {
+            cliUsage("--clear-custom-models has been retired. Use --clear-extra-models and/or --clear-model-overrides instead.")
+        }
         val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         val inlineKey = args.option("--api-key")
         val stdinKey = args.flag("--api-key-stdin")
@@ -463,10 +537,17 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
         val imageModel = args.option("--image-model")
         val clearImageModel = args.flag("--clear-image-model")
         if (imageModel != null && clearImageModel) cliUsage("Cannot combine --image-model with --clear-image-model.")
-        val customModelValues = args.values("--custom-model")
-        val clearCustomModels = args.flag("--clear-custom-models")
-        if (customModelValues.isNotEmpty() && clearCustomModels) {
-            cliUsage("Cannot combine --custom-model with --clear-custom-models.")
+        val extraModelValues = args.values("--extra-model")
+        val clearExtraModels = args.flag("--clear-extra-models")
+        if (extraModelValues.isNotEmpty() && clearExtraModels) {
+            cliUsage("Cannot combine --extra-model with --clear-extra-models.")
+        }
+        val overrideValues = args.values("--model-override")
+        val overrideJson = args.option("--model-override-json")
+        val clearModelOverrides = args.flag("--clear-model-overrides")
+        val overrideSources = listOf(overrideValues.isNotEmpty(), overrideJson != null, clearModelOverrides).count { it }
+        if (overrideSources > 1) {
+            cliUsage("Specify at most one of --model-override, --model-override-json, or --clear-model-overrides.")
         }
         val compactionRaw = args.option("--compaction")
         val summaryModel = args.option("--summary-model")?.trim()?.also {
@@ -486,22 +567,41 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
         val label = args.option("--label")?.trim()?.also { if (it.isEmpty()) cliUsage("Provider label must not be blank.") }
         val baseUrl = args.option("--base-url")?.trim()?.also { if (it.isEmpty()) cliUsage("Base URL must not be blank.") }
         val capabilities = args.values("--capability").takeIf { it.isNotEmpty() }?.map(::parseProviderCapability)?.toSet()
-        val customModels = when {
-            clearCustomModels -> emptyList()
-            customModelValues.isNotEmpty() -> customModelValues.map(::parseCustomModelSpec)
+        val imageModelPatch = when {
+            clearImageModel -> ProviderImageModelPatch(null)
+            imageModel != null -> ProviderImageModelPatch(
+                imageModel.trim().also { if (it.isEmpty()) cliUsage("Image model must not be blank.") },
+            )
             else -> null
         }
+        val extraModelIds = when {
+            clearExtraModels -> emptyList()
+            extraModelValues.isNotEmpty() -> parseExtraModelIdsOption(extraModelValues)
+            else -> null
+        }
+        val modelOverrides = when {
+            clearModelOverrides -> emptyList()
+            overrideJson != null -> parseModelOverridesJson(overrideJson)
+            overrideValues.isNotEmpty() -> parseModelOverridesOption(overrideValues)
+            else -> null
+        }
+        val expectedGeneration = args.option("--expected-generation")?.let { raw ->
+            raw.trim().toLongOrNull()?.takeIf { it >= 0L }
+                ?: cliUsage("Invalid --expected-generation '$raw': expected a non-negative integer.")
+        } ?: backend.listProviders().firstOrNull { it.id == providerId }?.generation
+            ?: rejectBusiness(BusinessErrorCode.CREDENTIAL_NOT_FOUND)
         val updated = backend.updateProvider(
             UpdateProviderRequest(
                 id = providerId,
+                expectedGeneration = expectedGeneration,
                 label = label,
                 baseUrl = baseUrl,
                 apiKey = secret,
                 capabilities = capabilities,
                 compactionStrategy = strategy,
-                imageModel = imageModel?.trim()?.takeIf { it.isNotEmpty() },
-                clearImageModel = clearImageModel,
-                customModels = customModels,
+                imageModel = imageModelPatch,
+                extraModelIds = extraModelIds,
+                modelOverrides = modelOverrides,
             ),
         )
         cliJson(ProviderSummary.serializer(), updated)
@@ -604,17 +704,103 @@ private fun parseCompactionStrategy(mode: String?, summaryModel: OpenAiModelId?)
     }
 }
 
-private fun parseCustomModelSpec(raw: String): CustomModelSpec {
-    val parts = raw.split(':')
-    val id = parts.firstOrNull()?.trim().orEmpty()
-    if (id.isEmpty()) cliUsage("Custom model spec '$raw' must start with a non-blank model ID.")
-    val ctx = parts.getOrNull(1)?.trim()?.takeIf { it.isNotEmpty() }?.let {
-        it.toLongOrNull()?.takeIf { v -> v > 0L } ?: cliUsage("Invalid context_window_tokens '$it'.")
+private fun parseExtraModelIdsOption(rawValues: List<String>): List<OpenAiModelId> {
+    val ids = rawValues.map { raw ->
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) cliUsage("Extra model ID must not be blank.")
+        OpenAiModelId(trimmed)
     }
-    val pct = parts.getOrNull(2)?.trim()?.takeIf { it.isNotEmpty() }?.let {
-        it.toLongOrNull()?.takeIf { v -> v in 1L..100L } ?: cliUsage("Invalid effective_context_window_percent '$it'.")
+    try {
+        validateExtraModelIds(ids)
+    } catch (invalid: IllegalArgumentException) {
+        cliUsage(invalid.message ?: "Invalid --extra-model list.")
     }
-    return CustomModelSpec(id = id, contextWindowTokens = ctx, effectiveContextWindowPercent = pct)
+    return ids
+}
+
+private fun parseModelOverridesOption(rawValues: List<String>): List<ProviderModelOverrideRule> {
+    val rules = rawValues.map(::parseModelOverrideRuleSpec)
+    try {
+        validateModelOverrideRules(rules)
+    } catch (invalid: IllegalArgumentException) {
+        cliUsage(invalid.message ?: "Invalid --model-override rules.")
+    }
+    return rules
+}
+
+private fun parseModelOverrideRuleSpec(raw: String): ProviderModelOverrideRule {
+    val colon = raw.lastIndexOf(':')
+    if (colon <= 0 || colon == raw.lastIndex) {
+        cliUsage("Invalid --model-override '$raw': expected '<PATTERN>:ctx=...,pct=...,auto_compact=...'.")
+    }
+    val pattern = raw.substring(0, colon).trim()
+    if (pattern.isEmpty()) {
+        cliUsage("Invalid --model-override '$raw': pattern must not be blank.")
+    }
+    val specPart = raw.substring(colon + 1).trim()
+    if (specPart.isEmpty()) {
+        cliUsage("Invalid --model-override '$raw': at least one field (ctx, pct, auto_compact) is required.")
+    }
+    var contextWindow: Long? = null
+    var effectivePercent: Long? = null
+    var autoCompactionLimit: Long? = null
+    for (entry in specPart.split(',')) {
+        val trimmedEntry = entry.trim()
+        if (trimmedEntry.isEmpty()) cliUsage("Invalid --model-override '$raw': empty field entry.")
+        val eq = trimmedEntry.indexOf('=')
+        if (eq <= 0 || eq == trimmedEntry.lastIndex) {
+            cliUsage("Invalid --model-override field '$trimmedEntry': expected key=value.")
+        }
+        val key = trimmedEntry.substring(0, eq).trim().lowercase()
+        val value = trimmedEntry.substring(eq + 1).trim()
+        when (key) {
+            "ctx", "context_window", "contextwindow" -> {
+                if (contextWindow != null) cliUsage("Duplicate ctx field in --model-override '$raw'.")
+                contextWindow = parseHumanTokenCount(value)
+                    ?: cliUsage("Invalid ctx token count '$value' in --model-override '$raw'.")
+            }
+            "pct", "effective_context_window_percent", "usable_pct" -> {
+                if (effectivePercent != null) cliUsage("Duplicate pct field in --model-override '$raw'.")
+                effectivePercent = value.removeSuffix("%").trim().toLongOrNull()?.takeIf { it in 1L..100L }
+                    ?: cliUsage("Invalid pct '$value' in --model-override '$raw': expected integer 1..100.")
+            }
+            "auto_compact", "auto-compact", "auto_compaction_token_limit", "autocompact" -> {
+                if (autoCompactionLimit != null) cliUsage("Duplicate auto_compact field in --model-override '$raw'.")
+                autoCompactionLimit = parseHumanTokenCount(value)
+                    ?: cliUsage("Invalid auto_compact token count '$value' in --model-override '$raw'.")
+            }
+            else -> cliUsage("Unknown --model-override field '$key' in '$raw'; expected ctx, pct, or auto_compact.")
+        }
+    }
+    return try {
+        ProviderModelOverrideRule(
+            pattern = pattern,
+            contextWindow = contextWindow,
+            effectiveContextWindowPercent = effectivePercent,
+            autoCompactionTokenLimit = autoCompactionLimit,
+        )
+    } catch (invalid: IllegalArgumentException) {
+        cliUsage(invalid.message ?: "Invalid --model-override '$raw'.")
+    }
+}
+
+private fun parseModelOverridesJson(rawJson: String): List<ProviderModelOverrideRule> {
+    val trimmed = rawJson.trim()
+    val rules = if (trimmed.startsWith('{')) {
+        listOf(decodeStrictJson(ProviderModelOverrideRule.serializer(), trimmed, "Invalid --model-override-json object."))
+    } else {
+        decodeStrictJson(
+            ListSerializer(ProviderModelOverrideRule.serializer()),
+            trimmed,
+            "Invalid --model-override-json array.",
+        )
+    }
+    try {
+        validateModelOverrideRules(rules)
+    } catch (invalid: IllegalArgumentException) {
+        cliUsage(invalid.message ?: "Invalid --model-override-json rules.")
+    }
+    return rules
 }
 
 // --- Settings (operator-only) ---

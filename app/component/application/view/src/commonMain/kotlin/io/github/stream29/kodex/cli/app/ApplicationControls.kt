@@ -7,6 +7,7 @@ import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewMode
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 
 @Composable
 @Suppress("UNUSED_PARAMETER")
@@ -21,8 +22,9 @@ public actual fun ApplicationDraftStatusContent(
         regular = {
             renderer.Configuration(runtimeConfiguration)
             val environment = environments.firstOrNull { it.environmentId.value == selectedEnvironmentId }
-            renderer.Workspace(environment?.displayName ?: selectedEnvironmentId.takeIf(String::isNotBlank),
-                settings.cwd?.path.orEmpty(), environment?.status, onBrowseWorkingDirectory)
+            val name = environment?.displayName?.takeIf(String::isNotBlank)
+                ?: UnknownEnvironmentLabel.takeIf { selectedEnvironmentId.isNotBlank() }
+            renderer.Workspace(name, settings.cwd?.path.orEmpty(), environment?.status, true, onBrowseWorkingDirectory)
         },
         settings = { renderer.Settings(onOpenSettings) },
     )

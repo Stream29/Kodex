@@ -2,17 +2,15 @@ package io.github.stream29.kodex.acp.backend
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -24,8 +22,8 @@ import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.WebSearchAction
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
 import io.github.stream29.kodex.utils.applypatch.AddFileHunk
 import io.github.stream29.kodex.utils.applypatch.ApplyPatchException
 import io.github.stream29.kodex.utils.applypatch.Patch
@@ -90,7 +88,7 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
     private val plan = if (name in setOf("update_steps", "update_plan")) input?.toUpdatePlanArgs() else null
 
     fun pending(status: String): PendingRecord = when {
-        command != null -> PendingCommandExecution(callId, action = PendingCommandExecutionAction.ExecCommand(command))
+        command != null -> PendingSpawnTerminal(callId, arguments = command)
         patch != null -> PendingPatch(callId, diff = patch)
         plan != null -> PendingPlanUpdate(callId, arguments = plan)
         else -> PendingAcpToolCall(callId, title, kind, status, projectedSummary, rawInput, rawOutput, content, locations)
@@ -99,7 +97,7 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
     fun completed(status: String): AgentCommit {
         val failed = status == "failed"
         if (command != null) commandResult(failed)?.let {
-            return StableCommandExecution(callId, action = StableCommandExecutionAction.ExecCommand(command), result = it)
+            return StableSpawnTerminal(callId, arguments = command, result = it)
         }
         if (patch != null) return StablePatch(
             callId, diff = patch,
@@ -120,22 +118,23 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
         return StableAcpToolCall(callId, title, kind, status, projectedSummary, rawInput, rawOutput, content, locations)
     }
 
-    private fun commandArgs(): ExecCommandArguments? {
+    private fun commandArgs(): SpawnTerminalArguments? {
         val cmd = (input?.stringField("CommandLine") ?: input?.stringField("command") ?: input?.stringField("cmd")
             ?: rawInput.textOrNull())?.takeIf { it.isNotBlank() } ?: return null
         val label = sequenceOf(summary, input?.stringField("toolSummary"), title, "Run command")
             .filterNotNull()
             .map { value -> value.replace(Regex("[\\x00-\\x1f\\x7f-\\x9f\\u2028\\u2029]+"), " ").trim() }
             .first { it.isNotBlank() }
-        return ExecCommandArguments(
-            command = cmd,
+        return SpawnTerminalArguments(
+            cmd = cmd,
             name = label,
+            timeout = 0L,
+            notifyOnExit = false,
             workdir = input?.stringField("Cwd") ?: input?.stringField("cwd") ?: input?.stringField("workdir"),
-            yieldTimeMillis = 0L,
         )
     }
 
-    private fun commandResult(failed: Boolean): StableCommandExecutionResult? {
+    private fun commandResult(failed: Boolean): StableSpawnTerminalResult? {
         val exitField = output?.get("exit_code") ?: output?.get("exitCode")
         val exit = (exitField as? JsonPrimitive)?.intOrNull
         val text = output?.stringField("output") ?: output?.stringField("stdout") ?: rawOutput.textOrNull() ?: textContent()
@@ -148,8 +147,8 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
         val combined = (listOfNotNull(text, stderr) + details)
             .filterNot(String::isBlank).distinct().joinToString("\n").let { redactMcpDiagnostic(it) }
         // Native Output renders non-zero as failed while retaining both streams and peer details.
-        if (exit != null && (exit != 0 || !failed)) return StableCommandExecutionResult.Output(
-            UnifiedExecOutput(
+        if (exit != null && (exit != 0 || !failed)) return StableSpawnTerminalResult.Output(
+            SpawnTerminalOutput(
                 chunkId = callId,
                 wallTimeSeconds = (output?.get("wall_time_seconds") as? JsonPrimitive)?.doubleOrNull
                     ?.takeIf { it.isFinite() && it >= 0 } ?: 0.0,
@@ -158,7 +157,7 @@ internal class AcpToolProjection(private val callId: String, call: JsonObject) {
                 output = combined.ifEmpty { text.orEmpty() },
             ),
         )
-        if (failed) return StableCommandExecutionResult.Failure(combined.ifBlank { failureMessage() })
+        if (failed) return StableSpawnTerminalResult.Failure(combined.ifBlank { failureMessage() })
         // An unknown exit code isn't a running native terminal or a successful exit.
         return null
     }
@@ -268,10 +267,9 @@ private fun StringBuilder.appendDiffLines(prefix: Char, text: String) {
 /** Native pending records here are remote observations, never queued for local tool dispatch. */
 internal fun PendingRecord.failAcpTool(message: String): AgentCommit? = when (this) {
     is PendingAcpToolCall -> toFailedStableToolCall(message)
-    is PendingCommandExecution -> (action as? PendingCommandExecutionAction.ExecCommand)?.let {
-        StableCommandExecution(callId, itemId, StableCommandExecutionAction.ExecCommand(it.arguments),
-            StableCommandExecutionResult.Failure(message))
-    }
+    is PendingSpawnTerminal -> StableSpawnTerminal(
+        callId, itemId, arguments, StableSpawnTerminalResult.Failure(message),
+    )
     is PendingPatch -> StablePatch(callId, itemId, diff, StablePatchToolExecutionResult.Failure(message))
     is PendingPlanUpdate -> StablePlanUpdate(callId, itemId, arguments, StablePlanUpdateResult.Failure(message))
     else -> null

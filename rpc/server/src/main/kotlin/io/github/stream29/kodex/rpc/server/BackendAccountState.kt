@@ -68,8 +68,13 @@ internal class BackendAccountState(
             else providerStore.getAccountUsageFlow(targetId)
         }.stateIn(owner, SharingStarted.Eagerly, SettingsAccountUsageState.Unavailable)
 
-    suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary =
-        providerStore.updateProvider(UpdateProviderRequest(id = id, label = label)).toLegacyCredentialSummary()
+    suspend fun renameOpenAiCredential(id: String, label: String): CloudOpenAiCredentialSummary {
+        val current = providerStore.getProviderRecord(id)
+            ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$id' does not exist.")
+        return providerStore.updateProvider(
+            UpdateProviderRequest(id = id, expectedGeneration = current.generation, label = label),
+        ).toLegacyCredentialSummary()
+    }
 
     suspend fun refreshAccountUsage() {
         val targetId = providerStore.defaultOAuthProviderIdOrNull() ?: return

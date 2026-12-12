@@ -9,11 +9,15 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
+import io.github.stream29.kodex.app.workingdirectory.contract.isEnvironmentUnavailable
 import io.github.stream29.kodex.cli.pathpicker.DirectoryPickerContent
 import io.github.stream29.kodex.cli.pathpicker.DirectoryPickerEnvironmentOption
 import io.github.stream29.kodex.cli.pathpicker.DirectoryPickerRenderer
 import io.github.stream29.kodex.cli.pathpicker.DirectoryPickerWorkspacePresentation
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 
@@ -38,27 +42,36 @@ public actual fun WorkingDirectoryContent(
         val environments by viewModel.environments.collectAsState()
         val picker = draft.picker
         val environment = environments.firstOrNull { it.environmentId.value == draft.environmentId }
-        val environmentName = environment?.directoryLabel()
+        val unavailable = viewModel.isEnvironmentUnavailable(draft.environmentId, environments)
         val options = if (!viewModel.canChangeEnvironment) emptyList() else environments.map { entry ->
-            val name = entry.directoryLabel()
-            val label = when (entry.status) {
-                EnvironmentStatus.Online -> name
-                EnvironmentStatus.Offline -> "$name (offline)"
-                EnvironmentStatus.Revoked -> "$name (revoked)"
-            }
             DirectoryPickerEnvironmentOption(
-                entry.environmentId.value, label, entry.environmentId.value == draft.environmentId,
-                !draft.submitting && entry.status == EnvironmentStatus.Online,
+                id = entry.environmentId.value,
+                label = entry.directoryLabel(),
+                selected = entry.environmentId.value == draft.environmentId,
+                enabled = !draft.submitting && entry.status == EnvironmentStatus.Online,
+                supportingLabel = when (entry.osPlatform) {
+                    OsPlatform.Linux -> "Linux"
+                    OsPlatform.Macos -> "macOS"
+                    OsPlatform.Windows -> "Windows"
+                },
+                status = entry.status,
             )
         }
         DirectoryPickerContent(
             viewModel = picker, renderer = renderer, onDismissRequest = onDismissRequest, closeOnDispose = false,
-            environmentLabel = environmentName,
+            environmentLabel = environment?.directoryLabel() ?: UnknownEnvironmentLabel,
             workspace = DirectoryPickerWorkspacePresentation(
                 choices = options,
                 onChooseEnvironment = if (viewModel.canChangeEnvironment) viewModel::chooseEnvironment else null,
-                selectionEnabled = !draft.submitting,
+                selectionEnabled = !draft.submitting && !unavailable,
                 error = draft.error,
+                currentEnvironmentUnavailable = unavailable,
+                currentEnvironmentStatusLabel = when (environment?.status) {
+                    EnvironmentStatus.Offline -> "Offline"
+                    EnvironmentStatus.Revoked -> "Revoked"
+                    null -> if (unavailable) "Unavailable" else null
+                    EnvironmentStatus.Online -> null
+                },
             ),
             onDirectorySelected = { directory ->
                 if (lifetime.present && viewModel.isActive) {
@@ -86,8 +99,8 @@ public actual fun WorkingDirectoryContent(
     )
 }
 
-private fun io.github.stream29.kodex.env.protocol.EnvironmentDescriptor.directoryLabel() =
-    displayName.ifBlank { hostname.ifBlank { environmentId.value } }
+private fun EnvironmentDescriptor.directoryLabel() =
+    displayName.ifBlank { hostname.ifBlank { UnknownEnvironmentLabel } }
 
 private class WorkingDirectoryRendererLifetime {
     var present: Boolean = true

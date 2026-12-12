@@ -209,6 +209,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                                 onDismiss = { context = null },
                                 onRename = { renamed += row.entry.rootAgentId; context = null },
                                 onToggleArchived = { context = null },
+                                onCompleteFailed = { context = null },
                                 onDelete = { context = null },
                             )
                         }
@@ -218,25 +219,25 @@ val mosaicSessionGroupsRendererTest by testSuite {
             }
             val lines = screen.lines()
             assertTrue(lines[2].startsWith("  [First]"), screen)
-            assertTrue(lines[3].startsWith("  [Second [ACP]]"), screen)
+            assertTrue(lines[3].startsWith("  [[Completed] Second]"), screen)
             assertTrue(lines[4].startsWith("  Show more (7)"), screen)
 
             click(9, 3, MouseEvent.Button.Right)
-            val menu = awaitText("Unarchive")
-            assertTrue("Index: 5" in menu && "Runner: ACP" in menu && "Rename" in menu && "Delete" in menu, menu)
+            val menu = awaitText("Reopen")
+            assertTrue("Index: 5" in menu && "Runner: ACP" !in menu && "Rename" in menu && "Delete" in menu, menu)
             assertEquals(secondRow, context?.first)
             assertEquals(IntOffset(7, 0), (context?.second as MosaicCatalogOrigin).clickPosition)
             assertTrue(opened.isEmpty())
 
             // Rename is first actionable item; its callback closes this exact opening.
             sendKeyEvent(KeyboardEvent(codepoint = 13))
-            awaitText("Show more (7)", absent = "Unarchive")
+            awaitText("Show more (7)", absent = "Reopen")
             assertEquals(listOf(secondRow.entry.rootAgentId), renamed)
 
             click(5, 2)
             sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.F10, modifiers = KeyboardEvent.ModifierShift))
             val keyboardMenu = awaitText("Index: 4")
-            assertFalse("Unarchive" in keyboardMenu, keyboardMenu)
+            assertFalse("Reopen" in keyboardMenu, keyboardMenu)
             assertEquals(listOf(firstRow.entry.rootAgentId), opened)
             assertEquals(firstRow, context?.first)
             assertNull((context?.second as MosaicCatalogOrigin).clickPosition)
@@ -354,11 +355,10 @@ val mosaicSessionGroupsRendererTest by testSuite {
                 }
             }
             val lines = screen.lines()
-            assertTrue("▾ ● local" in lines[1], screen)
             assertTrue(lines[2].startsWith(" ▾ app"), screen)
             assertTrue("  [Local session]" in lines[3], screen)
-            assertTrue(lines[1].startsWith("▾ ● local"), screen)
-            assertTrue(lines[4].startsWith("▾ ● macbook (offline)"), screen)
+            assertTrue(lines[1].startsWith("▾ local"), screen)
+            assertTrue(lines[4].startsWith("▾ macbook (offline)"), screen)
             assertTrue(lines[5].startsWith(" ▾ app"), screen)
             assertTrue("  [Mac session]" in lines[6], screen)
             assertTrue(lines.all { it.length <= 34 }, screen)
@@ -368,17 +368,11 @@ val mosaicSessionGroupsRendererTest by testSuite {
             click(lines[5].indexOf("[+]") + 1, 5)
             click(2, 4)
             click(2, 5)
-            awaitText("▾ ● macbook (offline)")
+            awaitText("▾ macbook (offline)")
         }
         assertEquals(listOf("local"), createdInEnvs)
         assertEquals(listOf("macbook"), toggledEnvs)
-        assertEquals(
-            listOf(
-                SessionGroupKey(environmentId = "local", cwd = sharedCwd),
-                SessionGroupKey(environmentId = "macbook", cwd = sharedCwd),
-            ),
-            createdInGroups,
-        )
+        assertEquals(listOf(SessionGroupKey(environmentId = "local", cwd = sharedCwd)), createdInGroups)
         assertEquals(listOf(SessionGroupKey(environmentId = "macbook", cwd = sharedCwd)), toggledGroups)
     }
 
@@ -451,13 +445,13 @@ val mosaicSessionGroupsRendererTest by testSuite {
                 }
             }
             val lines = screen.lines()
-            assertEquals("Running", lines[1].trim())
-            assertTrue(Regex("▸ ● [⠋-⠿]macbook \\(1\\)").containsMatchIn(lines[2]), screen)
+            assertEquals("Running (2)", lines[1].trim())
+            assertTrue(Regex("▸ [⠋-⠿]macbook \\(1\\)").containsMatchIn(lines[2]), screen)
             assertFalse("[+]" in lines[2], screen)
-            assertTrue(lines[3].startsWith("▾ ● thinkpad (offline)"), screen)
+            assertTrue(lines[3].startsWith("▾ thinkpad (offline) (1)"), screen)
             assertTrue(Regex("^ \\[[⠋-⠿]Linux task]").containsMatchIn(lines[4]), screen)
-            assertEquals("Idle", lines[5].trim())
-            assertTrue(lines[6].startsWith("▾ ● macbook"), screen)
+            assertEquals("Idle (1)", lines[5].trim())
+            assertTrue(lines[6].startsWith("▾ macbook (1)"), screen)
             assertTrue(lines[7].startsWith(" [Mac idle task]"), screen)
 
             click(2, 2)

@@ -46,8 +46,6 @@ import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellType
 import io.ktor.http.URLBuilder
 import io.ktor.http.Url
 import kotlinx.coroutines.CompletableDeferred
@@ -362,7 +360,6 @@ private suspend fun withOAuth(block: suspend CoroutineScope.(OAuthFixture) -> Un
             val unified = UnifiedSettingsStore.open(
                 root,
                 BackendSettings(
-                    shell = Shell(ShellType.Sh, Path("/bin/sh")),
                     contextSources = AgentContextSourceSettings(),
                     newSession = KodexNewSessionSettings(),
                     sessionTitle = SessionTitleSettings(),

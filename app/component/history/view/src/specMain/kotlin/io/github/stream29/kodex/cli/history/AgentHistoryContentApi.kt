@@ -34,6 +34,7 @@ public interface HistoryListRenderer : HistoryContentRenderer {
         content: @Composable () -> Unit,
     ) { content() }
     @Composable public fun Marker(value: String, failed: Boolean)
+    @Composable public fun Marker(value: String, failed: Boolean, onRetry: (() -> Unit)?) { Marker(value, failed) }
     public fun streamingContentChanged(model: AgentHistoryViewModel)
 }
 

@@ -7,12 +7,17 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -41,25 +46,53 @@ private class SchedulesCatalogViewModelImpl(
 
     init {
         commands.launch {
-            refreshRequests.collectLatest {
-                mutableState.update { it.copy(loading = true, loadError = null) }
-                var retryMillis = 1_000L
-                while (isActive) {
-                    try {
-                        port.getSchedulesFlow().collect { entries ->
-                            retryMillis = 1_000L
-                            publish(entries)
-                        }
-                        loadFailed("Schedule updates disconnected. Reconnecting…")
-                    } catch (failure: CancellationException) {
-                        throw failure
-                    } catch (failure: Exception) {
-                        loadFailed("Could not subscribe to schedule updates: ${failure.scheduleDiagnostic()}")
-                    }
-                    delay(retryMillis)
-                    retryMillis = (retryMillis * 2).coerceAtMost(8_000L)
-                }
+            // Both renderers collect state only while the sidebar is mounted.
+            mutableState.subscriptionCount.map { it > 0 }.distinctUntilChanged().collectLatest { visible ->
+                if (visible) refreshRequests.collectLatest { observeSchedules() }
             }
+        }
+    }
+
+    private suspend fun observeSchedules() = coroutineScope {
+        mutableState.update { it.copy(loading = true, loadError = null) }
+        var retryMillis = 1_000L
+        var loaded = false
+        var reportDisconnect: Job? = null
+        try {
+            while (isActive) {
+                val failure = try {
+                    port.getSchedulesFlow().collect { entries ->
+                        reportDisconnect?.cancel()
+                        reportDisconnect = null
+                        port.onSubscriptionRecovered()
+                        loaded = true
+                        retryMillis = 1_000L
+                        publish(entries)
+                    }
+                    IllegalStateException("Schedules subscription ended unexpectedly (EOF).")
+                } catch (failure: CancellationException) {
+                    throw failure
+                } catch (failure: Exception) {
+                    failure
+                }
+                ensureActive()
+                val retry = port.onSubscriptionInterrupted(failure)
+                val detail = "Could not subscribe to schedule updates: ${failure.scheduleDiagnostic()}"
+                if (!loaded || !retry) {
+                    loadFailed(detail)
+                } else if (reportDisconnect == null) {
+                    reportDisconnect = launch {
+                        delay(5_000L)
+                        loadFailed(detail)
+                    }
+                }
+                if (!retry) break
+                delay(retryMillis)
+                retryMillis = (retryMillis * 2).coerceAtMost(8_000L)
+            }
+        } finally {
+            reportDisconnect?.cancel()
+            port.onSubscriptionRecovered()
         }
     }
 
@@ -105,28 +138,46 @@ private class SchedulesCatalogViewModelImpl(
         row(rootAgentId)?.takeUnless { it.running }?.let { actions.requestDelete(it) }
     }
 
-    override fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) =
-        mutate("Could not update schedule #$scheduleId") { port.updateSchedule(scheduleId, trigger, description) }
+    override fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) {
+        mutate(null, scheduleId, ScheduleMutation.Edit(trigger, description))
+    }
 
-    override fun deleteSchedule(scheduleId: Long) =
-        mutate("Could not delete schedule #$scheduleId") { port.deleteSchedule(scheduleId) }
+    override fun deleteSchedule(scheduleId: Long) {
+        mutate(null, scheduleId, ScheduleMutation.Delete)
+    }
+
+    override fun clearActionError() {
+        mutableState.update { it.copy(actionError = null) }
+    }
+
+    override fun submitScheduleMutation(rootAgentId: AgentId, scheduleId: Long, mutation: ScheduleMutation): Deferred<String?> =
+        mutate(rootAgentId, scheduleId, mutation)
 
     override fun close() = owner.cancel()
 
-    private fun mutate(operation: String, block: suspend () -> Unit) {
-        commands.launch {
+    private fun mutate(rootAgentId: AgentId?, scheduleId: Long, mutation: ScheduleMutation): Deferred<String?> =
+        commands.async {
             actionMutex.withLock {
-                mutableState.update { it.copy(actionError = null) }
-                try {
-                    block()
+                clearActionError()
+                val verb = if (mutation is ScheduleMutation.Edit) "update" else "delete"
+                val diagnostic = try {
+                    if (rootAgentId != null && catalog[rootAgentId].orEmpty().none { it.record.scheduleId == scheduleId }) {
+                        error("Schedule #$scheduleId no longer exists under session #${rootAgentId.value}.")
+                    }
+                    when (mutation) {
+                        is ScheduleMutation.Edit -> port.updateSchedule(scheduleId, mutation.trigger, mutation.description)
+                        ScheduleMutation.Delete -> port.deleteSchedule(scheduleId)
+                    }
+                    null
                 } catch (failure: CancellationException) {
                     throw failure
                 } catch (failure: Exception) {
-                    mutableState.update { it.copy(actionError = "$operation: ${failure.scheduleDiagnostic()}") }
+                    "Could not $verb schedule #$scheduleId: ${failure.scheduleDiagnostic()}"
                 }
+                mutableState.update { it.copy(actionError = diagnostic) }
+                diagnostic
             }
         }
-    }
 
     private fun publish(entries: List<ManagedScheduleEntry>) {
         catalog = entries.sortedWith(compareBy({ it.record.triggerAt }, { it.record.scheduleId })).groupBy { it.rootAgentId }
@@ -166,13 +217,12 @@ private class SchedulesCatalogViewModelImpl(
 
 private fun Throwable.scheduleDiagnostic(): String = buildString {
     val seen = mutableListOf<Throwable>()
-    var next: Throwable? = this@scheduleDiagnostic
-    while (next != null) {
-        val current = next
-        if (seen.any { it === current }) break
-        if (seen.isNotEmpty()) append("; caused by ")
-        append(current.message?.takeIf(String::isNotBlank) ?: current.toString())
-        seen += current
-        next = current.cause
+    fun appendFailure(failure: Throwable, prefix: String) {
+        if (seen.any { it === failure }) return
+        seen += failure
+        append(prefix).append(failure.message?.takeIf(String::isNotBlank) ?: failure.toString())
+        failure.cause?.let { appendFailure(it, "; caused by ") }
+        failure.suppressedExceptions.forEach { appendFailure(it, "; suppressed: ") }
     }
+    appendFailure(this@scheduleDiagnostic, "")
 }

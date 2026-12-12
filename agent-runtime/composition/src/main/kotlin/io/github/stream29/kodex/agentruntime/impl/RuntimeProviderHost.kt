@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -135,11 +136,22 @@ internal class RuntimeProviderHost(
 
         override suspend fun currentFrontier(): MainTrackFrontier = writes.withLock { ownedFrontier(cleanup = true) }
 
-        override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int =
-            commitAt(expected, commits, cleanup = true)
+        override suspend fun append(
+            commits: List<AgentCommit>,
+            patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+        ): Int = writes.withLock {
+            check(patchSettings == null)
+            val current = ownedFrontier(cleanup = true)
+            mutableStorage.commitIfAt(current.revertClock, turnClock, current.mainTrackIndex, commits, clock.now())
+                .also { onCommit(commits) }
+        }
 
-        override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int =
-            settleAt(pending, completed, cleanup = true)
+        override suspend fun settlePending(
+            pending: PendingRecord,
+            completed: AgentCommit.CompletedTool?,
+            trailingCommits: List<AgentCommit>,
+            patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+        ): Int = settleAt(pending, completed, trailingCommits, patchSettings, cleanup = true)
     }
 
     override fun observeLeadingSteer() = observeControl { hasValidLeadingSteer() }
@@ -174,13 +186,11 @@ internal class RuntimeProviderHost(
     }
 
     override suspend fun <T> withStreamingOutput(
-        expected: MainTrackFrontier,
         block: suspend ProviderStreamSink.() -> T,
     ): T {
         val output = OutputScope()
         writes.withLock {
             val current = ownedFrontier()
-            if (expected != current) throw MainTrackFrontierMismatchException(expected.turnClock, expected.mainTrackIndex, current)
             check(activeOutput == null) { "A provider output scope is already open." }
             output.open(current)
             activeOutput = output
@@ -229,30 +239,62 @@ internal class RuntimeProviderHost(
         }
     }
 
-    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int =
-        commitAt(expected, commits, cleanup = false)
-
-    private suspend fun commitAt(expected: MainTrackFrontier, commits: List<AgentCommit>, cleanup: Boolean): Int = writes.withLock {
-        val actual = ownedFrontier(cleanup)
+    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int = writes.withLock {
+        val actual = ownedFrontier()
         if (expected.revertClock != actual.revertClock) throw RevertClockMismatchException(expected.revertClock, actual.revertClock)
         if (expected != actual) throw MainTrackFrontierMismatchException(expected.turnClock, expected.mainTrackIndex, actual)
         mutableStorage.commitIfAt(
             expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits, clock.now(),
-        ).also {
-            if (commits.any { commit -> commit.commitType.track.invalidatesDisplayStream }) activeOutput?.retire()
-            publishHead()
-        }
+        ).also { onCommit(commits) }
     }
 
-    override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int =
-        settleAt(pending, completed, cleanup = false)
+    override suspend fun append(
+        commits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+    ): Int = writes.withLock {
+        val current = ownedFrontier()
+        val timestamp = clock.now()
+        val index = when {
+            patchSettings != null -> mutableStorage.patchSettingsIfAt(
+                current.revertClock, turnClock, commits, timestamp, patchSettings,
+            )
+            commits.isEmpty() -> null
+            else -> mutableStorage.commitIfAt(current.revertClock, turnClock, null, commits, timestamp)
+        }
+        index?.also { onCommit(commits) } ?: current.mainTrackIndex
+    }
 
-    private suspend fun settleAt(pending: PendingRecord, completed: AgentCommit.CompletedTool?, cleanup: Boolean): Int =
+    override suspend fun addPending(pending: PendingRecord): Int = writes.withLock {
+        val current = ownedFrontier()
+        mutableStorage.addPendingIfAt(current.revertClock, turnClock, pending, clock.now())
+            .also { publishHead() }
+    }
+
+    override suspend fun settlePending(
+        pending: PendingRecord,
+        completed: AgentCommit.CompletedTool?,
+        trailingCommits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+    ): Int = settleAt(pending, completed, trailingCommits, patchSettings, cleanup = false)
+
+    private suspend fun settleAt(
+        pending: PendingRecord,
+        completed: AgentCommit.CompletedTool?,
+        trailingCommits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+        cleanup: Boolean,
+    ): Int =
         writes.withLock {
             val current = ownedFrontier(cleanup)
-            mutableStorage.settlePendingIfAt(current.revertClock, turnClock, pending, completed, clock.now())
-                .also { publishHead() }
+            mutableStorage.settlePendingIfAt(
+                current.revertClock, turnClock, pending, completed, clock.now(), trailingCommits, patchSettings,
+            ).also { onCommit(listOfNotNull(completed) + trailingCommits) }
         }
+
+    private suspend fun onCommit(commits: List<AgentCommit>) {
+        if (commits.any { it.commitType.track.invalidatesDisplayStream }) activeOutput?.retire()
+        publishHead()
+    }
 
     override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int =
         writes.withLock {

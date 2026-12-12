@@ -7,11 +7,16 @@ import io.github.stream29.kodex.app.history.contract.item.WorkGroupChildHistoryI
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+import io.github.stream29.kodex.utils.coroutines.observeReadRecovery
 
 /**
  * A collapsed group retains only its sparse range, count, and elapsed time. Work payloads and
@@ -24,6 +29,8 @@ internal class WorkGroupHistoryItemViewModelImpl(
     private val context: HistoryItemLoadContext,
     private val childFactory: suspend () -> List<Pair<HistoryRowKey, WorkGroupChildHistoryItemViewModel>>,
     override val messageCommitCount: Int = 0,
+    private val recoverySource: AgentHistorySource? = null,
+    private val recoveryScope: CoroutineScope? = null,
 ) : WorkGroupHistoryItemViewModel {
     init {
         require(!indexRange.isEmpty())
@@ -34,9 +41,17 @@ internal class WorkGroupHistoryItemViewModelImpl(
         MutableStateFlow(WorkGroupHistoryItemState.Collapsed(groupElapsed))
 
     override val state: StateFlow<WorkGroupHistoryItemState> = mutableState.asStateFlow()
+    private var recovery: Job? = null
 
-    override fun expand() {
-        val collapsed = mutableState.value as? WorkGroupHistoryItemState.Collapsed ?: return
+    override fun expand() = expand(mutableState.value)
+
+    private fun expand(previous: WorkGroupHistoryItemState) {
+        val elapsed = when (previous) {
+            is WorkGroupHistoryItemState.Collapsed -> previous.elapsed
+            is WorkGroupHistoryItemState.Failed -> previous.elapsed
+            else -> return
+        }
+        if (!context.isCurrent()) return
         lateinit var loading: WorkGroupHistoryItemState.Expanding
         val loadingJob = context.launch(start = CoroutineStart.LAZY) {
             var children: List<WorkGroupChildHistoryItemViewModel> = emptyList()
@@ -53,17 +68,20 @@ internal class WorkGroupHistoryItemViewModelImpl(
                 if (context.isCurrent()) {
                     val expanded = WorkGroupHistoryItemState.Expanded(
                         children = children,
-                        elapsed = collapsed.elapsed,
+                        elapsed = elapsed,
                         childKeys = keyed.map { it.first },
                     )
                     retainedByExpandedState = mutableState.compareAndSet(loading, expanded)
                 }
             } catch (failure: CancellationException) {
-                mutableState.compareAndSet(loading, collapsed)
+                mutableState.compareAndSet(loading, WorkGroupHistoryItemState.Collapsed(elapsed))
                 throw failure
             } catch (failure: Throwable) {
                 if (context.isCurrent()) {
-                    mutableState.compareAndSet(loading, WorkGroupHistoryItemState.Failed(HistoryReadFailure(failure)))
+                    mutableState.compareAndSet(
+                        loading,
+                        WorkGroupHistoryItemState.Failed(HistoryReadFailure(failure), elapsed),
+                    )
                 }
             } finally {
                 if (!retainedByExpandedState) {
@@ -71,16 +89,32 @@ internal class WorkGroupHistoryItemViewModelImpl(
                 }
             }
         }
-        loading = WorkGroupHistoryItemState.Expanding(collapsed.elapsed, loadingJob)
-        if (mutableState.compareAndSet(collapsed, loading)) loadingJob.start() else loadingJob.cancel()
+        loading = WorkGroupHistoryItemState.Expanding(elapsed, loadingJob)
+        if (!mutableState.compareAndSet(previous, loading)) {
+            loadingJob.cancel()
+            return
+        }
+        val source = recoverySource
+        if (recovery == null && source != null && recoveryScope != null) {
+            recovery = recoveryScope.launch {
+                observeReadRecovery(
+                    state.map { it as? WorkGroupHistoryItemState.Failed }, source.recoverySignal, source.coreReady,
+                    { source.isRetryableFailure(it.failure.cause) },
+                ) { expand(it) }
+            }
+        }
+        loadingJob.start()
     }
 
     override fun collapse() {
+        recovery?.cancel()
+        recovery = null
         val previous = mutableState.getAndUpdate { current ->
             when (current) {
                 is WorkGroupHistoryItemState.Expanding -> WorkGroupHistoryItemState.Collapsed(current.elapsed)
                 is WorkGroupHistoryItemState.Expanded -> WorkGroupHistoryItemState.Collapsed(current.elapsed)
-                else -> current
+                is WorkGroupHistoryItemState.Failed -> WorkGroupHistoryItemState.Collapsed(current.elapsed)
+                is WorkGroupHistoryItemState.Collapsed -> current
             }
         }
         when (previous) {

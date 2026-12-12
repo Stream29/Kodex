@@ -4,6 +4,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 
+import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpClientConfigStore
 import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
@@ -30,6 +31,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
+import io.github.stream29.kodex.rpc.server.BackendEnvironmentShells
 import io.github.stream29.kodex.rpc.server.BackendPersistence
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupPage
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupSummary
@@ -80,19 +82,22 @@ public suspend fun createPostgresBackendPersistence(
             (CloudTelemetry.active()?.turnObserver ?: kotlin.coroutines.EmptyCoroutineContext),
     )
     val acpEnvironments = HubAcpEnvironmentBridgeProvider(activeBridge)
-    val acpClientConfigService = AcpClientConfigService(persistenceScope, acpConfigStore, acpEnvironments)
-    val storageForAgent: suspend (AgentId) -> PostgresAgentStorage =
-        { agentId -> PostgresAgentStorage.open(database, agentId, dispatcher) }
+    val acpUsage = AcpAccountUsageStore(persistenceScope, acpConfigStore::getClientConfig, HubAcpEnvironmentUsagePort(activeBridge))
+    val acpClientConfigService = AcpClientConfigService(persistenceScope, acpConfigStore, acpEnvironments, acpUsage::deleteAndEvict)
+    val storageForAgent: suspend (AgentId) -> PostgresAgentStorage = { agentId ->
+        sessions.openAgentStorage(agentId) {} ?: throw NoSuchElementException("Agent $agentId does not exist.")
+    }
+    val loadAgentPath: suspend (AgentId) -> List<Int> = { agentId ->
+        val agent = checkNotNull(sessions.getAgentRecord(agentId)) { "Missing agent $agentId." }
+        sessions.getAgentAncestry(agent).map { it.value }
+    }
     val acpBridges = DefaultAcpBridgeRegistry(
         persistenceScope, acpClientConfigService, acpEnvironments, storageForAgent,
         injectKodexSystemPrompt = injectKodexSystemPromptForAcp,
-        loadAgentPath = { agentId ->
-            val agent = checkNotNull(sessions.getAgentRecord(agentId)) { "Missing ACP agent $agentId." }
-            sessions.getAgentAncestry(agent).map { it.value }
-        },
+        loadAgentPath = loadAgentPath,
     )
     val effectiveDependencies = activeBridge.wrapDependencies(
-        dependencies, acpBridges, storageForAgent,
+        dependencies, acpBridges, loadAgentPath = loadAgentPath,
     )
     lateinit var schedules: PostgresScheduleRepository
     sessions = try {
@@ -119,7 +124,6 @@ public suspend fun createPostgresBackendPersistence(
         withContext(NonCancellable) { persistenceScope.cancelAndJoin() }
         throw failure
     }
-    activeBridge.isSessionManuallyRenamed = { id -> sessions.isManuallyRenamed(id) }
     try {
         schedules = persistenceScope.PostgresScheduleRepository(
             database = database,
@@ -146,6 +150,7 @@ public suspend fun createPostgresBackendPersistence(
         dispatcher = dispatcher,
         environmentBridge = activeBridge,
         acpClientConfigService = acpClientConfigService,
+        acpAccountUsageStore = acpUsage,
         acpBridgeRegistry = acpBridges,
     )
 }
@@ -160,6 +165,7 @@ internal class PostgresBackendPersistence(
     private val dispatcher: CoroutineDispatcher,
     private val environmentBridge: CloudEnvironmentRuntimeBridge,
     override val acpClientConfigService: AcpClientConfigService,
+    override val acpAccountUsageStore: AcpAccountUsageStore,
     override val acpBridgeRegistry: DefaultAcpBridgeRegistry,
 ) : BackendPersistence {
     private val runnerMutex = Mutex()
@@ -290,6 +296,12 @@ internal class PostgresBackendPersistence(
         return environmentBridge.listEnvironmentDirectories(environmentId, query)
     }
 
+    override val workspaceFiles = CloudWorkspaceFiles(environmentBridge::currentHub)
+    override val environmentShells: BackendEnvironmentShells = CloudEnvironmentShells(
+        repository = EnvironmentShellRepository(database, dependencies.clock),
+        currentHub = environmentBridge::currentHub,
+    )
+
     override fun startScheduleRunner(eventBus: AgentEventBus) {
         scheduleRunnerJob = launchCloudScheduleRunner(
             scope = persistenceScope,
@@ -337,6 +349,7 @@ internal class PostgresBackendPersistence(
                 }
                 runStep { schedJob?.join() }
                 runStep { sessions.closeAndJoin() }
+                runStep { acpAccountUsageStore.close() }
                 runStep { persistenceScope.cancelAndJoin() }
                 firstError?.let { throw it }
                 Unit

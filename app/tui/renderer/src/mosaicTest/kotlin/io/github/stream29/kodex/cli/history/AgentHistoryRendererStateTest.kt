@@ -99,7 +99,8 @@ val agentHistoryRendererStateTest by testSuite {
                     }
                 }
                 val collapsed = settleRendererFrames() ?: initial
-                assertTrue("\nUnsealed tail\nMore to come\n(0 actions)" in collapsed, collapsed)
+                assertTrue("\nUnsealed tail\nMore to come\n" in collapsed, collapsed)
+                assertFalse("(0 actions)" in collapsed, collapsed)
                 assertTrue("\n> Tail action" in collapsed, collapsed)
                 assertFalse("Sealed note" in collapsed || "Folded action" in collapsed, collapsed)
 
@@ -109,7 +110,9 @@ val agentHistoryRendererStateTest by testSuite {
                 }.let { assertIs<WorkGroupHistoryItemState.Expanded>(it) }
                     .children.single().let { assertIs<MessageCommitHistoryItemViewModel>(it) }
                 val groupExpanded = settleRendererFrames() ?: awaitSnapshot()
-                assertTrue("│ > Sealed note\n│   Second line\n│   (1 action)" in groupExpanded, groupExpanded)
+                val noteHeading = groupExpanded.lines().single { it.startsWith("│ > Sealed note") }.trimEnd()
+                assertTrue(noteHeading.startsWith("│ > Sealed note Second line"), groupExpanded)
+                assertTrue(noteHeading.endsWith(" 1 action +1s"), groupExpanded)
                 assertFalse("Folded action" in groupExpanded, groupExpanded)
 
                 note.toggle()
@@ -118,7 +121,8 @@ val agentHistoryRendererStateTest by testSuite {
                 }
                 val expanded = settleRendererFrames() ?: awaitSnapshot()
                 assertTrue("│ │ > Folded action" in expanded, expanded)
-                assertTrue("\nUnsealed tail\nMore to come\n(0 actions)" in expanded, expanded)
+                assertTrue("\nUnsealed tail\nMore to come\n" in expanded, expanded)
+                assertFalse("(0 actions)" in expanded, expanded)
                 assertTrue("\n> Tail action" in expanded, expanded)
             }
         } finally {
@@ -362,7 +366,7 @@ val agentHistoryRendererStateTest by testSuite {
     }
 
     test("repeated targets resolve current transient prefix instead of a VM row index") {
-        val window = rendererWindow(hasNewer = true)
+        val window = rendererWindow(hasNewer = false)
         val model = RendererHistoryModel(window)
         val viewState = AgentHistoryViewState()
         model.streamingItem.value = HistoryStreamingItem.Started
@@ -384,7 +388,7 @@ val agentHistoryRendererStateTest by testSuite {
             assertSame(first, model.acknowledgedEffects.single())
             val target = (first.target as HistoryScrollTarget.Item).item
             var measured = viewState.listState.layoutInfo.visibleItemsInfo.single { it.key === target }
-            assertEquals(4 + 15, measured.index, "stream + two pending + newer marker")
+            assertEquals(3 + 15, measured.index, "stream + two pending")
 
             model.streamingItem.value = null
             model.pendingTools.value = emptyList()
@@ -396,7 +400,7 @@ val agentHistoryRendererStateTest by testSuite {
             assertTrue("row-15" in output)
             assertSame(second, model.acknowledgedEffects.last())
             measured = viewState.listState.layoutInfo.visibleItemsInfo.single { it.key === target }
-            assertEquals(1 + 15, measured.index, "Only the actual newer marker remains.")
+            assertEquals(15, measured.index, "No transient live-tail prefix remains.")
             assertNull(model.pendingScrollEffect.value)
         }
     }

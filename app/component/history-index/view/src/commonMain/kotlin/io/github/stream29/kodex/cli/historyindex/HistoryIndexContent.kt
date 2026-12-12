@@ -16,12 +16,20 @@ public actual fun HistoryIndexTarget.isCurrent(): Boolean =
     viewModel.window.value.revision == revision && viewModel.contains(generation, index) &&
         viewModel.window.value.entryAtOrNull(index, ordinal) != null
 
+public actual fun HistoryIndexTarget.checkOut(): Boolean {
+    if (!isCurrent()) return false
+    val rowOrdinal = ordinal
+    return if (rowOrdinal == null) viewModel.checkOut(generation, index)
+    else viewModel.checkOut(generation, index, rowOrdinal)
+}
+
 @Composable
 public actual fun HistoryIndexContent(
     viewModel: HistoryIndexViewModel, side: HistoryIndexSide, renderer: HistoryIndexRenderer,
     navigation: HistoryIndexNavigation?,
 ) {
     val window = viewModel.window.collectAsState().value
+    val loadFailure = viewModel.loadFailure.collectAsState().value
     val supplied = navigation ?: LocalHistoryIndexNavigation.current
     val currentNavigation = rememberUpdatedState(supplied)
     val owned = supplied?.takeIf { it.owner === viewModel }
@@ -46,6 +54,11 @@ public actual fun HistoryIndexContent(
             }
         }
         if (hasParent) addParentAction(HistoryIndexParentAnchor.Creation)
+        if (loadFailure != null && loadFailure.isOlderPage) {
+            list.FailureRow {
+                renderer.Failure("History index error: ${loadFailure.message}", viewModel::retry)
+            }
+        }
         // Existing hosts allocate one lazy slot per entry. Give them a single slot per group;
         // interactions still resolve against the full snapshot below.
         val groupWindow = if (window.entries.size == window.indexes.size) window else
@@ -78,6 +91,11 @@ public actual fun HistoryIndexContent(
                         } else null,
                     )
                 }
+            }
+        }
+        if (loadFailure != null && !loadFailure.isOlderPage) {
+            list.FailureRow {
+                renderer.Failure("History index error: ${loadFailure.message}", viewModel::retry)
             }
         }
         if (hasCompletion) addParentAction(HistoryIndexParentAnchor.Completion)
@@ -138,9 +156,7 @@ public actual fun HistoryIndexMenuContent(
             ) return@callback
             if (command == HistoryIndexCommand.GoTo) {
                 onDismiss()
-                val ordinal = target.ordinal
-                if (ordinal == null) target.viewModel.checkOut(target.generation, target.index)
-                else target.viewModel.checkOut(target.generation, target.index, ordinal)
+                target.checkOut()
             } else currentEdit(command, target, text)
         }
     val actions = buildList {
@@ -186,7 +202,7 @@ public actual fun historyIndexDetailPresentation(
         HistoryPlanModel(explanation, steps, pending = false, emptyLabel = if (explanation == null) "[empty]" else null)
     }
     return HistoryIndexDetailPresentation(
-        detail.kind.displayName, if (questions == null) detail.content else "", questions, plan,
+        detail.titleOverride ?: detail.kind.displayName, if (questions == null) detail.content else "", questions, plan,
     )
 }
 
@@ -201,6 +217,7 @@ private val HistoryIndexEntryKind.displayName: String
         HistoryIndexEntryKind.RequestUserInput -> "Request user input"
         HistoryIndexEntryKind.PlanUpdate -> "Plan update"
         HistoryIndexEntryKind.TurnAborted -> "Turn aborted"
+        HistoryIndexEntryKind.ScheduleEvent -> "Schedule"
     }
 
 internal fun historyIndexRowPosition(position: Int, size: Int): HistoryIndexRowPosition = when {

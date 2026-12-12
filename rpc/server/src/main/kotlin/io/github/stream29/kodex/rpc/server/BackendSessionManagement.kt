@@ -49,7 +49,7 @@ public class BackendSessionManagement internal constructor(
                 name = it.name,
                 createdAt = it.createdAt,
                 updatedAt = it.lastActivityAt,
-                archived = it.archived,
+                completionStatus = it.completionStatus,
                 running = it.running,
             )
         }.sortedWith(compareByDescending<SessionCatalogEntry> { it.updatedAt }.thenByDescending { it.rootAgentId })
@@ -78,7 +78,7 @@ public class BackendSessionManagement internal constructor(
             val root = repository.create(settings.cwd, settings.runner.providerConfig)
             try {
                 val storage = repository.getAgentStorage(root) as MutableKodexAgentStorage
-                storage.initialize(settings.copy(name = "Session $root"))
+                storage.initialize(settings.copy(name = ""))
                 // The wire retains this historical field. A newly created root has no live invocation.
                 SessionSpawnResult.Created(root, invocationId = "")
             } catch (failure: Throwable) {
@@ -91,16 +91,6 @@ public class BackendSessionManagement internal constructor(
     public suspend fun isRootAgent(agentId: AgentId): Boolean {
         checkAdmission()
         return repository.getAgentRecord(agentId)?.let { it.parentAgentId == null } == true
-    }
-
-    public suspend fun archiveSession(rootAgentId: AgentId) {
-        requireRoot(rootAgentId)
-        repository.getEntry(rootAgentId).archive()
-    }
-
-    public suspend fun unarchiveSession(rootAgentId: AgentId) {
-        requireRoot(rootAgentId)
-        repository.getEntry(rootAgentId).unarchive()
     }
 
     public suspend fun deleteSession(rootAgentId: AgentId): Boolean {
@@ -142,9 +132,7 @@ public class BackendSessionManagement internal constructor(
                 try {
                     val storage = repository.getAgentStorage(root) as MutableKodexAgentStorage
                     val frontier = storage.currentMainTrackFrontier()
-                    val forked = settings.copy(
-                        name = "[fork] ${settings.name.trim().ifEmpty { "Session $root" }}",
-                    ).withFreshHistoryIdentity()
+                    val forked = settings.copy(name = "").withFreshHistoryIdentity()
                     storage.commitIfAt(
                         frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(forked),
                     )

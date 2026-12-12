@@ -93,7 +93,7 @@ internal class T21bBackendFixture : AutoCloseable {
             ).ok()
             signal("start")
             ready()
-            assertEquals("7", sql("SELECT version FROM kodex.schema_version"))
+            assertEquals("8", sql("SELECT version FROM kodex.schema_version"))
             deviceToken = issueToken("frontend")
         } catch (failure: Throwable) {
             runCatching { close() }.exceptionOrNull()?.let(failure::addSuppressed)
@@ -116,7 +116,7 @@ internal class T21bBackendFixture : AutoCloseable {
     fun requestBuilder(path: String, token: String? = deviceToken, cookie: String? = null): HttpRequest.Builder {
         require(path.startsWith("/") && !path.startsWith("//"))
         return HttpRequest.newBuilder(URI.create(baseUrl + path)).timeout(Duration.ofSeconds(150))
-            .header("X-Kodex-Protocol", "0.15.0").apply {
+            .header("X-Kodex-Protocol", "0.16.0").apply {
                 if (token != null) header("Authorization", "Bearer $token")
                 if (cookie != null) header("Cookie", cookie)
             }

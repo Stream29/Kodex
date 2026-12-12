@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.app.faketest
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
+
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstate.contract.AgentState
@@ -118,10 +121,12 @@ internal class FakeAgent(
     val storage: InMemoryKodexAgentStorage,
     val createdAt: Instant,
     val environmentId: String,
+    var sessionName: String? = null,
 ) {
     val turnMutex = Mutex()
-    var archived = false
-    var completed = false
+    var completionStatus: AgentCompletionOutcome? = null
+    val completed get() = completionStatus != null
+    val archived get() = completed
     var updatedAt: Instant = createdAt
     val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
     val running = Running()
@@ -172,7 +177,7 @@ internal class FakeAgentBackend(
 
     internal suspend fun createRootLocked(settings: KodexAgentSettings, environmentId: String): FakeAgent {
         val id = AgentId(nextAgentId++)
-        val storage = InMemoryKodexAgentStorage(settings.copy(name = settings.name.ifBlank { "Session $id" }), id)
+        val storage = InMemoryKodexAgentStorage(settings.copy(name = ""), id)
         return FakeAgent(id, id, null, "inv-${id.value}", storage, Clock.System.now(), environmentId.trim()).also {
             agents[id] = it
             bumpGroupLocked(environmentId, settings.cwd.path)
@@ -198,15 +203,18 @@ internal class FakeAgentBackend(
         }
 
     internal suspend fun catalogEntry(agent: FakeAgent): SessionCatalogEntry {
-        val settings = agent.storage.getSettingsAtOrNull(Int.MAX_VALUE)
         val (cwd, provider) = agent.storage.getExecutionBinding()
         return SessionCatalogEntry(
-            rootAgentId = agent.rootAgentId, name = settings?.name?.takeIf(String::isNotBlank),
-            createdAt = agent.createdAt, updatedAt = agent.updatedAt, archived = agent.archived,
+            rootAgentId = agent.rootAgentId, name = displayNameLocked(agent),
+            createdAt = agent.createdAt, updatedAt = agent.updatedAt, completionStatus = agent.completionStatus,
             running = agent.running.value, isActive = true,
             cwd = cwd, providerConfig = provider,
         )
     }
+
+    internal suspend fun displayNameLocked(agent: FakeAgent): String? =
+        if (agent.parentAgentId == null) agent.sessionName
+        else agent.storage.getSettingsAtOrNull(Int.MAX_VALUE)?.name?.takeIf(String::isNotBlank)
 
     internal suspend fun seedHistory(cwd: Path, name: String, events: Map<Int, IndexCommit>, environmentId: String): AgentId =
         mutex.withLock {
@@ -214,12 +222,12 @@ internal class FakeAgentBackend(
             val now = Clock.System.now()
             val path = cwd.toString()
             val env = environmentId.trim()
-            val settings = fakeTestSettings(name, path).copy(cwd = AgentCwd(env, path))
+            val settings = fakeTestSettings(cwd = path).copy(cwd = AgentCwd(env, path))
             val initial = InMemoryKodexAgentStorage(settings, id)
             require(events.keys.all { it > 0 }) { "Seed history reserves index zero for initial settings." }
             val rows = initial.getFirstCommitsIn(0..0) + events.map { (at, event) -> IndexedAgentCommit(at, event, now) }
             val storage = InMemoryKodexAgentStorage.importCommits(id, rows)
-            agents[id] = FakeAgent(id, id, null, "inv-${id.value}", storage, now, env)
+            agents[id] = FakeAgent(id, id, null, "inv-${id.value}", storage, now, env, name.trim().ifEmpty { null })
             bumpGroupLocked(env, path)
             id
         }
@@ -266,7 +274,16 @@ internal class FakeAgentBackend(
         unary(S.revertTo) { p, b -> enqueue(p.agentId, TurnControl.Revert(b.commandId, b.targetEpoch, b.untilExclusive)) }
         unary(S.clearPending) { p, b -> enqueue(p.agentId, TurnControl.ClearPending(b.commandId, b.targetEpoch)) }
         unary(S.stop) { p, b -> stop(p.agentId, b.expectedLeaseId) }
-        unary(S.completeAgent) { p, b -> completeAgent(p.agentId, b.expectedInvocationId) }
+        unary(S.completeAgent) { p, b -> completeAgent(p.agentId, b.outcome, b.expectedInvocationId) }
+        unary(S.reopenAgent) { p, _ ->
+            val agent = requireAgent(p.agentId)
+            agent.turnMutex.withLock {
+                val reopened = agent.completed
+                agent.completionStatus = null
+                invalidateGroup(agent, agent.storage.getWorkspace())
+                AgentReopenReceipt(p.agentId, reopened)
+            }
+        }
         unary(A.countCommitsIn) { p, b -> history(p.agentId, b.cacheNonce) { storage, epoch ->
             storage.countCommitsIn(b.fromInclusive..b.toInclusive, b.types, epoch)
         } }
@@ -285,9 +302,13 @@ internal class FakeAgentBackend(
         unary(A.compareAndSetSettings) { p, b -> compareAndSetSettings(p.agentId, b.expect, b.update) }
         unary(A.getWorkspace) { p, _ -> requireAgent(p.agentId).storage.getWorkspace() }
         unary(A.renameSession) { p, b -> rename(p.agentId, b.name) }
+        unary(A.getSessionName) { p, _ ->
+            mutex.withLock {
+                BusinessRequests.SessionName(requireSessionNameOwnerLocked(p.agentId).sessionName)
+            }
+        }
         unary(A.getAcpConfigOptions) { p, _ -> requireAgent(p.agentId).acpConfigOptions.value }
         stream(A.getAcpConfigOptionsFlow) { p, _ -> observeAgent(p.agentId) { it.acpConfigOptions } }
-        unary(A.setAcpConfigOption) { p, b -> setAcpOption(p.agentId, b.configId, b.value) }
     }
 
     private suspend fun stateAt(position: AgentStatePosition): AgentStateSnapshot {
@@ -340,19 +361,17 @@ internal class FakeAgentBackend(
         rejectFakeRoute(CACHE_NONCE_MISMATCH)
     }
 
-    private suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String?): AgentCompletionReceipt {
+    private suspend fun completeAgent(
+        agentId: AgentId, outcome: AgentCompletionOutcome, expectedInvocationId: String?,
+    ): AgentCompletionReceipt {
         val agent = requireAgent(agentId)
-        agent.turnMutex.withLock {
+        return agent.turnMutex.withLock {
             if (expectedInvocationId != null && expectedInvocationId != agent.invocationId) rejectFakeRoute(AGENT_NOT_FOUND)
-            if (agent.parentAgentId == null) {
-                agent.archived = true
-                invalidateGroup(agent, agent.storage.getWorkspace())
-            } else {
-                agent.completed = true
-                groupsNonce.update { it + 1 }
-            }
+            val actual = agent.completionStatus ?: outcome
+            agent.completionStatus = actual
+            invalidateGroup(agent, agent.storage.getWorkspace())
+            AgentCompletionReceipt(agentId, actual)
         }
-        return AgentCompletionReceipt(agentId)
     }
 
     private suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult {
@@ -438,11 +457,18 @@ internal class FakeAgentBackend(
     private suspend fun rename(agentId: AgentId, name: String) {
         val trimmed = name.trim()
         if (trimmed.isEmpty()) rejectFakeRoute(INVALID_REQUEST)
-        val agent = requireAgent(agentId)
-        agent.turnMutex.withLock {
-            val current = requireSettings(agent)
-            writeSettings(agent, current, current.copy(name = trimmed))
+        mutex.withLock {
+            val agent = requireSessionNameOwnerLocked(agentId)
+            val cwd = agent.storage.getWorkspace()
+            agent.sessionName = trimmed
+            bumpGroupLocked(cwd.environmentId, cwd.path)
         }
+    }
+
+    private fun requireSessionNameOwnerLocked(agentId: AgentId): FakeAgent {
+        val agent = agents[agentId] ?: rejectFakeRoute(AGENT_NOT_FOUND)
+        if (agent.parentAgentId != null) rejectFakeRoute(SESSION_NOT_FOUND)
+        return agent
     }
 
     private suspend fun compareAndSetSettings(agentId: AgentId, expect: KodexAgentSettings, update: KodexAgentSettings): Boolean {
@@ -450,31 +476,17 @@ internal class FakeAgentBackend(
         return agent.turnMutex.withLock {
             val current = requireSettings(agent)
             if (current != expect) return@withLock false
-            if (expect.cwd != update.cwd || expect.runner != update.runner) rejectFakeRoute(INVALID_SETTINGS)
+            if (expect.cwd != update.cwd || expect.runner != update.runner ||
+                (agent.parentAgentId == null && expect.name != update.name)
+            ) rejectFakeRoute(INVALID_SETTINGS)
             writeSettings(agent, current, update)
             true
         }
     }
 
-    private suspend fun setAcpOption(agentId: AgentId, id: String, value: String): List<AcpConfigOption> {
-        val agent = requireAgent(agentId)
-        return agent.turnMutex.withLock {
-            val current = requireSettings(agent)
-            val runner = current.runner as? AgentRunnerSettings.Acp ?: rejectFakeRoute(UNAVAILABLE)
-            val config = runner.providerConfig
-            writeSettings(agent, current, current.copy(runner = runner.copy(
-                providerConfig = config.copy(configOverrides = config.configOverrides + (id to value)),
-            )))
-            agent.acpConfigOptions.update { options -> options.map { if (it.id == id) it.copy(currentValue = value) else it } }
-            agent.acpConfigOptions.value
-        }
-    }
-
     private suspend fun writeSettings(agent: FakeAgent, current: KodexAgentSettings, update: KodexAgentSettings) {
         if (current == update) return
-        // A main-track write retires a stream. Its producer may still finish a durable answer.
         agent.storage.append(listOf(update))
-        retireContentLocked(agent)
         agent.updatedAt = Clock.System.now()
         invalidateGroup(agent, current.cwd, update.cwd)
     }
@@ -626,6 +638,7 @@ internal class FakeAgentBackend(
                 }
             }
             is TurnControl.AwaitTimeout -> controlFailure("Unsupported", "The fixture does not schedule await timeouts.")
+            is TurnControl.FailTurn -> controlFailure("Unsupported", "Stop recovery is server-internal.")
             is TurnControl.Revert -> {
                 if (command.untilExclusive < 0 || command.untilExclusive.toLong() > index.toLong() + 1) {
                     controlFailure("INVALID_HISTORY_BOUNDARY", "Invalid exclusive history boundary: ${command.untilExclusive}.")
@@ -828,6 +841,7 @@ private fun AgentState.toSnapshot(): AgentStateSnapshot = when (this) {
     is AgentState.AwaitPending -> AgentStateSnapshot.AwaitPending(events)
     AgentState.ToolCompleted -> AgentStateSnapshot.ToolCompleted
     AgentState.Compacted -> AgentStateSnapshot.Compacted
+    AgentState.Error -> AgentStateSnapshot.Error
 }
 
 private fun TurnControl.kind(): String = when (this) {
@@ -836,6 +850,7 @@ private fun TurnControl.kind(): String = when (this) {
     is TurnControl.Compact -> "compact"
     is TurnControl.ClearPending -> "clear_pending"
     is TurnControl.AwaitTimeout -> "await_timeout"
+    is TurnControl.FailTurn -> "fail_turn"
     is TurnControl.ReconfigureExecution -> "reconfigure_execution"
     is TurnControl.Revert -> "revert"
 }

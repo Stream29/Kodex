@@ -21,6 +21,8 @@ import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
+import io.github.stream29.kodex.utils.shellclient.HostShellDiscovery
+import io.github.stream29.kodex.utils.shellclient.discoverHostShells
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.ResponseException
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
@@ -94,6 +96,7 @@ public actual class ClientAgentDaemon internal constructor(
     createAutoUpdater: (HttpClient) -> ClientAgentAutoUpdater? = {
         ClientAgentAutoUpdater.create(config.backendUrl, it, ::environmentVariable)
     },
+    private val probeHostShells: suspend () -> HostShellDiscovery = ::discoverHostShells,
 ) : CoroutineScope, AutoCloseable {
     private val daemonScope: CoroutineScope = parentScope.supervisorChildScope()
     public actual override val coroutineContext: CoroutineContext = daemonScope.coroutineContext
@@ -113,6 +116,17 @@ public actual class ClientAgentDaemon internal constructor(
     )
 
     private val autoUpdater = createAutoUpdater(httpClient)
+
+    init {
+        val httpBaseUrl = httpBaseUrlFromAgentBackendUrl(config.backendUrl)
+        if (httpBaseUrl != null) {
+            executor.attachTerminalReportHttpClient(
+                httpClient = httpClient,
+                backendHttpBaseUrl = httpBaseUrl,
+                token = config.token,
+            )
+        }
+    }
 
     private val mutableState: MutableStateFlow<ClientAgentSessionState> =
         MutableStateFlow(ClientAgentSessionState.Disconnected)
@@ -228,6 +242,21 @@ public actual class ClientAgentDaemon internal constructor(
 
     private suspend fun runSingleSession(): String {
         val defaultExecutor = executor as? DefaultClientAgentExecutor
+        val shellDiscovery = try {
+            withTimeoutOrNull(ShellDiscoveryTimeoutMillis) { probeHostShells() } ?: run {
+                DaemonLogger.warn {
+                    "Host shell discovery timed out after ${ShellDiscoveryTimeoutMillis}ms on ${config.environmentId}"
+                }
+                HostShellDiscovery(emptyList(), null)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            DaemonLogger.warn {
+                "Host shell discovery failed on ${config.environmentId}: ${failure.safeClientAgentCause(listOf(config.token))}"
+            }
+            HostShellDiscovery(emptyList(), null)
+        }
         val socket = withTimeout(ConnectTimeoutMillis) {
             httpClient.webSocketSession(wsUrl) {
                 header(HttpHeaders.Authorization, "Bearer ${config.token}")
@@ -284,6 +313,8 @@ public actual class ClientAgentDaemon internal constructor(
                     mcpStdio = defaultExecutor != null,
                     agyAcp = agyAvailable,
                 ),
+                discoveredShells = shellDiscovery.shells,
+                hostDefaultShell = shellDiscovery.hostDefaultShell,
             )
             sendFrame(hello)
 
@@ -365,18 +396,6 @@ public actual class ClientAgentDaemon internal constructor(
                 }
             }
 
-            callsScope.launch {
-                executor.terminalOutputPushes.collect { push ->
-                    sendPush(push.copy(generation = welcome.connectionGeneration))
-                }
-            }
-
-            callsScope.launch {
-                executor.terminalExitPushes.collect { push ->
-                    sendPush(push.copy(generation = welcome.connectionGeneration))
-                }
-            }
-
             for (rawFrame in socket.incoming) {
                 if (rawFrame !is Frame.Text) continue
                 lastPeerActivity = TimeSource.Monotonic.markNow()
@@ -425,8 +444,6 @@ public actual class ClientAgentDaemon internal constructor(
                     is EnvironmentControlFrame.AgentHello,
                     is EnvironmentControlFrame.BackendWelcome,
                     is EnvironmentControlFrame.CallResult,
-                    is EnvironmentControlFrame.TerminalOutputPush,
-                    is EnvironmentControlFrame.TerminalExitedPush,
                     is EnvironmentControlFrame.McpStdioStatePush,
                     is EnvironmentControlFrame.AcpBridgeStatePush,
                     -> Unit
@@ -484,7 +501,12 @@ public actual class ClientAgentDaemon internal constructor(
                     diagnoseCleanup("detach ACP session") { currentAcpHost?.detachSession(activeGeneration) }
                 }
                 connectionCalls?.clear()
-                diagnoseCleanup("clean up disconnected executor") { executor.cleanupDisconnected() }
+                if (defaultExecutor != null) {
+                    // Running remote terminals survive short WS disconnects and keep reporting via HTTP.
+                    diagnoseCleanup("cancel transient in-flight calls") { defaultExecutor.cancelInFlightCalls() }
+                } else {
+                    diagnoseCleanup("clean up disconnected executor") { executor.cleanupDisconnected() }
+                }
             }
         }
     }
@@ -587,7 +609,7 @@ public actual class ClientAgentDaemon internal constructor(
             try {
                 ensureActive()
                 val effectiveInjectedEnv = if (
-                    frame.operation is EnvironmentOperation.ExecCommand ||
+                    frame.operation is EnvironmentOperation.SpawnTerminal ||
                     frame.operation is EnvironmentOperation.InvokeEnvironmentHook
                 ) {
                     buildClientAgentShellEnvironment(
@@ -646,12 +668,12 @@ public actual class ClientAgentDaemon internal constructor(
                             message = failure.safeClientAgentCause(
                                 listOf(config.token) + frame.injectedEnv.filterKeys(::isClientAgentCredentialKey).values,
                             ),
+                            code = (failure as? ClientAgentToolException)?.code,
                         ),
                     ),
                 )
             } finally {
                 withContext(NonCancellable) {
-                    diagnoseCleanup("release result gate for call ${frame.callId}") { executor.onCallResultSent(frame.callId) }
                     registry.markCompleted(frame.callId, handle)
                 }
             }
@@ -752,8 +774,6 @@ private fun EnvironmentControlFrame.diagnosticContext(): String = when (this) {
     is EnvironmentControlFrame.CallResult -> "CallResult (callId=$callId, generation=$generation)"
     is EnvironmentControlFrame.DispatchCall -> "DispatchCall (callId=$callId, generation=$generation)"
     is EnvironmentControlFrame.CancelCall -> "CancelCall (callId=$callId, generation=$generation)"
-    is EnvironmentControlFrame.TerminalOutputPush -> "TerminalOutputPush (sessionId=$sessionId, offset=$offset)"
-    is EnvironmentControlFrame.TerminalExitedPush -> "TerminalExitedPush (sessionId=$sessionId, exitCode=$exitCode)"
     is EnvironmentControlFrame.McpStdioStatePush -> "McpStdioStatePush (generation=$generation, revision=$revision)"
     is EnvironmentControlFrame.McpStdioConfigSync -> "McpStdioConfigSync (generation=$generation, revision=$revision)"
     is EnvironmentControlFrame.Heartbeat -> "Heartbeat (generation=$generation)"
@@ -966,5 +986,6 @@ private val DaemonLogger = KotlinLogging.logger {}
 private const val AutoUpdateDrainReason = "auto-update"
 private const val ConnectTimeoutMillis: Long = 10_000L
 private const val HandshakeTimeoutMillis: Long = 15_000L
+private const val ShellDiscoveryTimeoutMillis: Long = 15_000L
 private const val SocketShutdownTimeoutMillis: Long = 1_000L
 private const val MaxRecentCompletedCallIds: Int = 4096

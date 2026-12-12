@@ -4,10 +4,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.jakewharton.mosaic.terminal.AnsiLevel
+import com.jakewharton.mosaic.terminal.KeyboardEvent
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.SnapshotStrategy
 import com.jakewharton.mosaic.testing.runMosaicTest
+import com.jakewharton.mosaic.ui.Column
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.cli.components.TuiButton
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
@@ -17,23 +20,40 @@ private val historySeparatorAnsiSnapshots = SnapshotStrategy { mosaic ->
 }
 
 val historyComposerSeparatorTest by testSuite {
-    test("scroll-to-latest button changes from supporting text to bold on hover") {
+    test("scroll-to-latest button changes from supporting text to bold on hover and highlights on keyboard focus") {
         runMosaicTest(snapshotStrategy = historySeparatorAnsiSnapshots) {
             val idle = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                    AgentHistorySeparatorContent(
-                        liveDuration = null,
-                        showScrollToLatest = true,
-                        onScrollToLatest = {},
-                        renderer = MosaicHistorySeparatorRenderer(columns = 12),
-                    )
+                    Column {
+                        TuiButton(label = "Anchor") {}
+                        AgentHistorySeparatorContent(
+                            liveDuration = null,
+                            showScrollToLatest = true,
+                            onScrollToLatest = {},
+                            renderer = MosaicHistorySeparatorRenderer(columns = 12),
+                        )
+                    }
                 }
             }
-            assertEquals("\u001B[2m-----[↓]----\u001B[0m", idle)
+            assertEquals("\u001B[2m-----[↓]----\u001B[0m", idle.lines()[1])
 
-            sendMouseEvent(MouseEvent(6, 0, MouseEvent.Type.Motion))
+            sendMouseEvent(MouseEvent(6, 1, MouseEvent.Type.Motion))
             val hovered = awaitSnapshot()
-            assertTrue(BoldScrollToLatestButton.containsMatchIn(hovered), hovered)
+            assertTrue(BoldScrollToLatestButton.containsMatchIn(hovered.lines()[1]), hovered)
+
+            sendMouseEvent(MouseEvent(20, 0, MouseEvent.Type.Motion))
+            awaitSnapshot()
+            sendKeyEvent(KeyboardEvent(codepoint = 9))
+            val focusRegex = Regex("\u001B\\[(?:[0-9]+;)*7(?:;[0-9]+)*m\\[↓]")
+            var focused = awaitSnapshot()
+            repeat(4) {
+                if (focusRegex.containsMatchIn(focused.lines().getOrElse(1) { "" })) return@repeat
+                focused = awaitSnapshot()
+            }
+            assertTrue(
+                focusRegex.containsMatchIn(focused.lines()[1]),
+                focused,
+            )
         }
     }
 

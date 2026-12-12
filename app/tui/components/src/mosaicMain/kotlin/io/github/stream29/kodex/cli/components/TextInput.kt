@@ -157,6 +157,7 @@ public actual fun TextInput(
     onKeyEvent: ((KeyEvent) -> Boolean)?,
     onValueChanged: ((TextInputValue) -> Unit)?,
     readOnly: Boolean,
+    multiline: Boolean,
 ) {
     val latestOnKeyEvent = rememberUpdatedState(onKeyEvent)
     val latestOnValueChanged = rememberUpdatedState(onValueChanged)
@@ -207,7 +208,9 @@ public actual fun TextInput(
             .focusCursor(layout.cursorColumn, cursorViewportRow)
             .scrollable(state = scrollableState)
             .onPasteEvent { event ->
-                applyEdit(TextInputEdit.Insert(event.text.normalizeLineEndings()))
+                val normalized = event.text.normalizeLineEndings()
+                val inserted = if (multiline) normalized else collapseSingleLineBreaks(normalized)
+                if (inserted.isNotEmpty()) applyEdit(TextInputEdit.Insert(inserted))
                 true
             }
             .onKeyEvent { event ->
@@ -290,7 +293,8 @@ public actual fun TextInput(
                     }
 
                     !event.ctrl && !event.alt && event.key.isSingleScalar() -> {
-                        applyEdit(TextInputEdit.Insert(event.key, mergeWithPrevious = true))
+                        val inserted = if (multiline) event.key else collapseSingleLineBreaks(event.key)
+                        if (inserted.isNotEmpty()) applyEdit(TextInputEdit.Insert(inserted, mergeWithPrevious = true))
                         true
                     }
 
@@ -557,6 +561,26 @@ private fun String.normalizeLineEndings(): String {
                 append(character)
             }
             index++
+        }
+    }
+}
+
+internal fun collapseSingleLineBreaks(text: String): String {
+    if ('\n' !in text && '\r' !in text) return text
+    val trimmed = text.trim { it == '\n' || it == '\r' }
+    if (trimmed.isEmpty()) return ""
+    return buildString(trimmed.length) {
+        var pendingBreak = false
+        for (character in trimmed) {
+            if (character == '\n' || character == '\r') {
+                pendingBreak = true
+            } else {
+                if (pendingBreak) {
+                    append(' ')
+                    pendingBreak = false
+                }
+                append(character)
+            }
         }
     }
 }

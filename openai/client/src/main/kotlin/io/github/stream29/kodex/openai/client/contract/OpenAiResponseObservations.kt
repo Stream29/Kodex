@@ -3,6 +3,7 @@ package io.github.stream29.kodex.openai.client.contract
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.serialization.SerialName
 import kotlin.time.Duration
 
 /** A protocol event paired with any observations made by the client that received it. */
@@ -16,7 +17,14 @@ public data class ObservedResponseCompletion(
     public val elapsed: Duration?,
     public val reportedOutputTokens: Long?,
     public val reportedTotalTokens: Long?,
-)
+    /** Time from sending the successful HTTP attempt to its first meaningful event. */
+    @SerialName("ttft_ns")
+    public val ttftNanoseconds: Long? = null,
+) {
+    init {
+        require(ttftNanoseconds == null || ttftNanoseconds > 0) { "ttftNanoseconds must be positive." }
+    }
+}
 
 /** The observed view of the same cold stream, not a separate request to collect alongside it. */
 public interface OpenAiResponseObservationSource {

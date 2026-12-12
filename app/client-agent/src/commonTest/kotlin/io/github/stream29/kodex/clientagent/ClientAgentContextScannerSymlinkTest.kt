@@ -85,15 +85,15 @@ class ClientAgentContextScannerSymlinkTest {
                 "ln -s '${Path(externalFiles, "linked-agents.md")}' '${Path(workspaceDir, "AGENTS.md")}'",
                 "ln -s '${Path(externalFiles, "linked-override.md")}' '${Path(workspaceDir, "AGENTS.override.md")}'",
             ).joinToString(" && ")
-            val setupOut = assertIs<EnvironmentOperationResult.ShellOutput>(
+            val setupOut = assertIs<EnvironmentOperationResult.OneShotCommandOutput>(
                 executor.execute(
                     callId = ExecutionCallId("setup-symlinks"),
                     agentId = AgentId(1),
-                    operation = EnvironmentOperation.ExecCommand(
-                        command = setupCmd,
+                    operation = EnvironmentOperation.RunOneShotCommand(
+                        executable = "/bin/sh",
+                        arguments = listOf("-c", setupCmd),
                         workingDirectory = tempDir.toString(),
-                        tty = false,
-                        yieldTimeMillis = 5_000L,
+                        timeoutMillis = 5_000L,
                     ),
                     injectedEnv = emptyMap(),
                 ),
@@ -119,11 +119,11 @@ class ClientAgentContextScannerSymlinkTest {
                 executor.execute(
                     callId = ExecutionCallId("cleanup-symlinks"),
                     agentId = AgentId(1),
-                    operation = EnvironmentOperation.ExecCommand(
-                        command = "rm -rf '$tempDir'",
+                    operation = EnvironmentOperation.RunOneShotCommand(
+                        executable = "/bin/sh",
+                        arguments = listOf("-c", "rm -rf '$tempDir'"),
                         workingDirectory = "/tmp",
-                        tty = false,
-                        yieldTimeMillis = 5_000L,
+                        timeoutMillis = 5_000L,
                     ),
                     injectedEnv = emptyMap(),
                 )

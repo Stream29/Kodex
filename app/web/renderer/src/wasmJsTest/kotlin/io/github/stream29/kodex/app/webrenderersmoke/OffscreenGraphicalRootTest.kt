@@ -20,7 +20,10 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -30,6 +33,8 @@ import io.github.stream29.kodex.cli.history.AgentHistorySource
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingKind
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingOutput
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingPart
 import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
 import io.github.stream29.kodex.app.session.contract.*
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
@@ -43,6 +48,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.serialization.json.Json
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessagePhase
 import kotlin.test.*
 
 val offscreenGraphicalRootTest by testSuite {
@@ -125,10 +131,16 @@ val offscreenGraphicalRootTest by testSuite {
             app.selectTab(first)
             scene.settle("first choice retained") { scene.hasText("# Alpha heading\n\n**Alpha result**") }
 
-            val events = MutableSharedFlow<AgentStreamEvent>(replay = 8)
-            events.emit(AgentStreamEvent.MessageStarted("assistant"))
-            events.emit(AgentStreamEvent.TextDelta("0", "# Streaming heading\n\n**Streaming result**"))
-            streaming.value = HistoryStreamingItem.Output(HistoryStreamingKind.Message, events)
+            val noLegacy = MutableSharedFlow<AgentStreamEvent>()
+            val assistantStream = TurnStream(RevertClock(0), TurnClock(1), "root-stream-assistant", 0)
+            streaming.value = HistoryStreamingItem.Output(
+                HistoryStreamingKind.Message,
+                noLegacy,
+                HistoryStreamingOutput(
+                    assistantStream,
+                    listOf(HistoryStreamingPart.Message(0u, MessagePhase.FinalAnswer, "# Streaming heading\n\n**Streaming result**")),
+                ),
+            )
             scene.settle("stream rendered") { scene.hasText("Streaming heading") && scene.hasText("Streaming result") }
             openStreamingMenu()
             scene.settle { scene.hasText("Show raw") }
@@ -141,12 +153,17 @@ val offscreenGraphicalRootTest by testSuite {
             scene.settle("stream choice survives remount") { scene.hasText("# Streaming heading\n\n**Streaming result**") }
             openStreamingMenu()
             scene.settle { scene.hasText("Show rendered") }
-            val nonAssistant = MutableSharedFlow<AgentStreamEvent>(replay = 4)
-            nonAssistant.emit(AgentStreamEvent.MessageStarted("user"))
-            nonAssistant.emit(AgentStreamEvent.TextDelta("0", "# User **raw**"))
-            streaming.value = HistoryStreamingItem.Output(HistoryStreamingKind.Message, nonAssistant)
-            scene.settle("non-assistant stream remains raw") {
-                scene.hasText("# User **raw**") && !scene.hasDescription("Streaming assistant message")
+            val reasoningStream = TurnStream(RevertClock(0), TurnClock(2), "root-stream-reasoning", 0)
+            streaming.value = HistoryStreamingItem.Output(
+                HistoryStreamingKind.Reasoning,
+                noLegacy,
+                HistoryStreamingOutput(
+                    reasoningStream,
+                    listOf(HistoryStreamingPart.Reasoning(0u, "Reasoning-only stream")),
+                ),
+            )
+            scene.settle("non-assistant stream has no assistant display menu") {
+                scene.hasText("Reasoning-only stream") && !scene.hasDescription("Streaming assistant message")
             }
             streaming.value = null
             firstStorage.commit(StableAssistantMessage(listOf(ContentItem.OutputText("# Fresh heading\n\n**Fresh result**"))))
@@ -246,9 +263,12 @@ val offscreenGraphicalRootTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("graphical root keeps captured tabs and converts physical sidebar drag into logical columns") { offscreenTest {
+    test("graphical root keeps captured tabs and converts physical sidebar drag into logical columns") { runtimeScene { _, runtime, owner ->
         val first = loadingSession(1, "first")
-        val second = loadingSession(2, "second")
+        val secondAgent = pageAgent("second", runtime, owner)
+        val second = object : NavigationSession(2, "second", secondAgent) {
+            override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
+        }
         val closed = mutableListOf<AgentTabViewModel>()
         val app = object : NavigationApplication(listOf(first, second)) {
             override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
@@ -266,7 +286,9 @@ val offscreenGraphicalRootTest by testSuite {
         val failures = mutableListOf<Throwable>()
         val newLineKey = MutableStateFlow(NewLineKey.ShiftEnter)
         val scene = OffscreenScene.create(width = 1400, height = 600) {
-            ComposeApplicationScreen(app, newLineKey, sidebars, failures::add, { false })
+            WithUiRenderer(RasterRootRenderer) {
+                ComposeApplicationScreen(app, newLineKey, sidebars, failures::add, { false })
+            }
         }
         try {
             scene.settle { scene.hasText("Loading Agent…") && sidebars.initialViewport != null }
@@ -274,8 +296,8 @@ val offscreenGraphicalRootTest by testSuite {
             scene.click("second")
             scene.settle { app.selected.singleOrNull() === second }
             scene.contextTabText("second")
-            scene.settle { scene.hasText("Session #2") && scene.hasText("Close Agent tab") }
-            scene.click("Close Agent tab")
+            scene.settle { scene.hasText("Session #2") && scene.hasText("Close tab") }
+            scene.click("Close tab")
             scene.settle { closed.singleOrNull() === second && !scene.hasText("Session #2") }
             assertSame(first, app.navigation.value.selectedSession)
             assertFalse(scene.hasText("Sessions"))
@@ -373,7 +395,6 @@ private object RasterRootRenderer : UiRenderer {
         onSubmit: (String, Int) -> Unit, label: String, enabled: Boolean, readOnly: Boolean,
         autoFocus: Boolean, multiline: Boolean, maximumLines: Int, submitKey: SubmitKey, revision: Long?,
     ) { Text(label) }
-    @Composable override fun TextInputFrame(label: String, content: @Composable () -> Unit) = content()
 }
 
 private fun loadingSession(index: Int, name: String): NavigationSession =

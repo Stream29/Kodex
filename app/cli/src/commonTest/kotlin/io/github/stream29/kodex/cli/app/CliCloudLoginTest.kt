@@ -14,10 +14,17 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSys
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
 import kotlin.random.Random
 import kotlin.test.assertContains
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -28,6 +35,43 @@ import kotlin.test.fail
 
 private const val BackendUrl = "https://kodex.example.com/base"
 private const val IssuedToken = "issued-secret-token"
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class TuiStartupRecoveryTest {
+    @kotlin.test.Test fun retriesTemporaryPreflightWithDiagnosticsOnlyUntilTheScreenStarts() = runTest {
+        var calls = 0
+        val output = mutableListOf<String>()
+        retryTuiStartup(output::add) { started ->
+            if (++calls == 1) {
+                checkCloudBackendSessionResponse(503, IssuedToken, "retry-id") { "gateway down" }
+            }
+            started()
+        }
+        assertEquals(2, calls)
+        assertContains(output.single(), "HTTP 503; requestId=retry-id")
+        assertContains(output.single(), "gateway down")
+        assertContains(output.single(), "Retrying in 1s")
+        assertFailsWith<CloudBackendAuthenticationRequiredException> {
+            retryTuiStartup({ error("Must not auto-retry authentication") }) {
+                checkCloudBackendSessionResponse(401, IssuedToken) { "sign-in required" }
+            }
+        }
+    }
+
+    @kotlin.test.Test fun cancellingBackoffDoesNotStartAnotherAttempt() = runTest {
+        var calls = 0
+        val startup = launch {
+            retryTuiStartup<Unit>({}) {
+                calls++
+                throw TemporaryCloudPreflightFailure("GET /api/v1/auth/session: timeout", null, null)
+            }
+        }
+        runCurrent()
+        startup.cancelAndJoin()
+        advanceTimeBy(60_000)
+        assertEquals(1, calls)
+    }
+}
 
 val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("config login prompts for a URL, defaults to browser, and reuses the saved URL for renewal") {
@@ -185,6 +229,45 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
         assertContains(diagnostic, "exited with status 5")
         assertContains(diagnostic, "127.0.0.1:47321")
         assertFalse(ticket in diagnostic)
+    }
+
+    test("app and web reject an explicit token without launching Connect or modifying auth.yml") {
+        withLoginSandbox { sandbox ->
+            val fs = SystemCoroutineFileSystem
+            val path = Path(sandbox, "auth.yml")
+            val explicitToken = "bad-explicit-token"
+            ClientConfigStore.save(path, "https://saved.example.test", "saved-token")
+            val before = fs.readBytes(path)
+            for (name in listOf("app", "web")) {
+                val errors = mutableListOf<String>()
+                val exit = parseLoginCommand(listOf(name, "--backend-url", BackendUrl, "--token", explicitToken)) { command ->
+                    val target = when (command) {
+                        is AppCommand -> command.backend.resolve()
+                        is WebCommand -> command.backend.resolve()
+                        else -> fail("Not a desktop frontend command")
+                    }
+                    runCliSafely({}, errors::add) {
+                        serveDesktopFrontendWithLogin(
+                            target, sandbox, env = { null },
+                            openConfigured = {
+                                assertEquals(CloudBackendConfig(BackendUrl, explicitToken), it)
+                                checkCloudBackendSessionResponse(401, it.token, "explicit-req") {
+                                    """{"message":"Token was revoked: $explicitToken","cause":"device revoked by operator"}"""
+                                }
+                                fail("Authenticated with a rejected token")
+                            },
+                            openConnect = { _, _ -> fail("A rejected explicit token must not open Connect") },
+                        )
+                    }
+                }
+                assertEquals(1, exit)
+                for (part in listOf("HTTP 401", "explicit-req", "Token was revoked", "device revoked by operator")) {
+                    assertContains(errors.single(), part)
+                }
+                assertFalse(explicitToken in errors.single())
+                assertContentEquals(before, fs.readBytes(path))
+            }
+        }
     }
 
     test("TUI only starts recovery for missing or rejected implicit credentials and saves only after preflight succeeds") {

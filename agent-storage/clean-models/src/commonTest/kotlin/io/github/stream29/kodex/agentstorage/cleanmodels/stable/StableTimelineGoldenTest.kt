@@ -50,8 +50,8 @@ val stableTimelineGoldenTest by testSuite {
             """{"type":"fallback_json_tool","call_id":"tool","name":"fixture","arguments":{},"result":"OK","success":true}""",
             """{"type":"acp_tool_call","tool_call_id":"acp_1","title":"Read file","kind":"read","status":"completed","summary":"Read README"}""",
             """{"type":"read_media_tool_event","call_id":"media","arguments":{"path":"/tmp/image.png","detail":"original"},"result":{"type":"success","output":{"image_url":"data:image/png;base64,aW1hZ2U=","detail":"original"}}}""",
-            """{"type":"command_execution_tool_event","call_id":"command","action":{"type":"exec_command","arguments":{"cmd":"echo synthetic","name":"Check synthetic output","yield_time_ms":10000,"max_output_tokens":10000}},"result":{"type":"failure","message":"Synthetic failure"}}""",
-            """{"type":"command_execution_tool_event","call_id":"command","action":{"type":"write_stdin","arguments":{"session_id":42,"chars":"","yield_time_ms":250,"max_output_tokens":10000}},"result":{"type":"output","value":{"chunk_id":"chunk","wall_time_seconds":0.5,"exit_code":0,"original_token_count":1,"output":"OK"}}}""",
+            """{"type":"spawn_terminal_tool_event","call_id":"command","arguments":{"cmd":"echo synthetic","name":"Check synthetic output","timeout":10,"notify_on_exit":true,"max_output_tokens":10000},"result":{"type":"failure","message":"Synthetic failure"}}""",
+            """{"type":"spawn_terminal_tool_event","call_id":"command","arguments":{"cmd":"echo ok","name":"Run synthetic command","timeout":0,"notify_on_exit":false,"max_output_tokens":10000},"result":{"type":"output","value":{"chunk_id":"chunk","wall_time_seconds":0.5,"exit_code":0,"original_token_count":1,"output":"OK"}}}""",
         )) {
             val event = OpenAiJsonCodec.decodeFromString(WorkCommit.serializer(), source)
             val canonical = OpenAiJsonCodec.encodeToJsonElement(WorkCommit.serializer(), event)

@@ -1,8 +1,6 @@
 package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
@@ -23,7 +21,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 
 val sessionTitleSettingsComponentTest by testSuite {
-    test("full renderer preserves section order injected default and custom reasoning display") {
+    test("full renderer preserves section order and displays the stored model and custom reasoning") {
         val deps = TitleRenderPorts()
         deps.settings.value = deps.settings.value.copy(reasoningEffort = ReasoningEffort.Custom("provider-effort"))
         withTitleRenderer(deps) { vm ->
@@ -34,20 +32,19 @@ val sessionTitleSettingsComponentTest by testSuite {
                     }
                 }
                 var previous = -1
-                for (label in listOf("Title generation", "[x] Automatic session title", "Title model", "Title reasoning")) {
+                for (label in listOf("Title generation", "Title provider", "Title model", "Title reasoning")) {
                     val next = snapshot.indexOf(label)
                     assertTrue(next > previous, snapshot)
                     previous = next
                 }
-                assertTrue("injected-render-default" in snapshot, snapshot)
+                assertTrue("gpt-6-luna" in snapshot, snapshot)
                 assertTrue("provider-effort" in snapshot, snapshot)
-                assertTrue("Reasoning effort used to generate automatic session titles." in snapshot, snapshot)
             }
         }
     }
-    test("checkbox routes enabled command and disabled triggers do not open or write") {
+    test("disabled model and reasoning do not open or write; provider remains selectable") {
         val deps = TitleRenderPorts()
-        deps.settings.value = deps.settings.value.copy(enabled = false)
+        deps.settings.value = deps.settings.value.copy(providerId = null)
         withTitleRenderer(deps) { vm ->
             runMosaicTest {
                 val snapshot = setContentAndSnapshot {
@@ -55,16 +52,17 @@ val sessionTitleSettingsComponentTest by testSuite {
                         TuiPopupHost(Modifier.width(100).height(30)) { RenderTitleSettings(vm) }
                     }
                 }
-                assertTrue("Available when automatic session titles are enabled." in snapshot, snapshot)
-                clickTitleText(snapshot, "injected-render-default")
+                assertTrue("Disabled" in snapshot, snapshot)
+                clickTitleText(snapshot, "gpt-6-luna")
                 clickTitleText(titleSnapshot("Title reasoning"), "[low]")
                 val disabled = titleSnapshot("Title model")
                 assertFalse("[first" in disabled, disabled)
                 assertFalse("[max" in disabled, disabled)
                 assertTrue(deps.modelWrites.isEmpty())
                 assertTrue(deps.reasoningWrites.isEmpty())
-                clickTitleText(disabled, "Automatic session title")
-                assertEquals(listOf(true), deps.enabledWrites)
+                clickTitleText(disabled, "[Disabled")
+                clickTitleText(titleSnapshot("[Default"), "[Default")
+                assertEquals(listOf<String?>("provider-1"), deps.providerWrites)
             }
         }
     }
@@ -87,7 +85,7 @@ val sessionTitleSettingsComponentTest by testSuite {
                 titleSnapshot("[second")
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
                 titleSnapshot("Title generation")
-                assertEquals<List<OpenAiModelId?>>(listOf(OpenAiModelId("second")), deps.modelWrites)
+                assertEquals(listOf(OpenAiModelId("second")), deps.modelWrites)
             }
         }
     }
@@ -119,41 +117,17 @@ val sessionTitleSettingsComponentTest by testSuite {
             }
         }
     }
-    test("application failure acknowledgement in host and closed rendering have no second authority") {
+    test("closed title settings unmount the controls") {
         val deps = TitleRenderPorts()
-        deps.operationFailure.value = true
         withTitleRenderer(deps) { vm ->
             runMosaicTest {
-                val snapshot = setContentAndSnapshot {
-                    WithMosaicComponentRenderers {
-                        TuiPopupHost(Modifier.width(100).height(30)) {
-                            val state by vm.state.collectAsState()
-                            val menus = rememberTwoChoiceDropdowns(TitleChoiceField.Model.name, TitleChoiceField.Reasoning.name)
-                            Column {
-                                SettingsOperationFailureBanner(state.operationFailure, vm::dismissFailure)
-                                SessionTitleSettingsContent(vm, menus.renderer)
-                            }
-                            with(menus.renderer) { Menus() }
-                        }
-                    }
-                }
-                assertTrue("Could not confirm a Settings operation" in snapshot, snapshot)
-                clickTitleText(snapshot, "[Dismiss]")
-                assertFalse("Could not confirm a Settings operation" in titleSnapshot("Title generation"))
-                vm.close()
-                assertFalse("Title generation" in titleSnapshot(""))
-            }
-        }
-        deps.operationFailure.value = true
-        withTitleRenderer(deps) { vm ->
-            runMosaicTest {
-                val snapshot = setContentAndSnapshot {
+                setContentAndSnapshot {
                     WithMosaicComponentRenderers {
                         TuiPopupHost(Modifier.width(100).height(30)) { RenderTitleSettings(vm) }
                     }
                 }
-                assertFalse("Could not confirm a Settings operation" in snapshot, snapshot)
-                assertTrue(vm.state.value.operationFailure)
+                vm.close()
+                assertFalse("Title generation" in titleSnapshot(""))
             }
         }
     }
@@ -161,7 +135,7 @@ val sessionTitleSettingsComponentTest by testSuite {
 
 @Composable
 private fun BoxScope.RenderTitleSettings(vm: SessionTitleSettingsViewModel) {
-    val menus = rememberTwoChoiceDropdowns(TitleChoiceField.Model.name, TitleChoiceField.Reasoning.name)
+    val menus = rememberChoiceDropdowns(TitleChoiceField.entries.map { it.name })
     Column { SessionTitleSettingsContent(vm, menus.renderer) }
     with(menus.renderer) { Menus() }
 }
@@ -196,8 +170,7 @@ private suspend fun TestMosaic<String>.clickTitleText(snapshot: String, text: St
 }
 
 private class TitleRenderPorts : SessionTitleSettingsDependencies {
-    override val settings = MutableStateFlow(SessionTitleSettings())
-    override val defaultModel = OpenAiModelId("injected-render-default")
+    override val settings = MutableStateFlow(SessionTitleSettings(providerId = "provider-1"))
     val models = MutableStateFlow(
         listOf(ModelInfo(OpenAiModelId("first"), "first"), ModelInfo(OpenAiModelId("second"), "second")),
     )
@@ -212,7 +185,7 @@ private class TitleRenderPorts : SessionTitleSettingsDependencies {
                     compactionStrategy = io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy.RemoteV2,
                     updatedAt = kotlin.time.Instant.fromEpochSeconds(0),
                 ),
-                models = models.value,
+                baseModels = models.value,
                 catalogStatus = io.github.stream29.kodex.openai.ModelCatalogStatus(
                     source = io.github.stream29.kodex.openai.ModelCatalogSource.BuiltIn,
                     modelCount = models.value.size,
@@ -220,27 +193,18 @@ private class TitleRenderPorts : SessionTitleSettingsDependencies {
             ),
         ),
     )
-    override val operationFailure = MutableStateFlow(false)
-    val enabledWrites = mutableListOf<Boolean>()
     val providerWrites = mutableListOf<String?>()
-    val modelWrites = mutableListOf<OpenAiModelId?>()
+    val modelWrites = mutableListOf<OpenAiModelId>()
     val reasoningWrites = mutableListOf<ReasoningEffort>()
-    override fun setEnabled(expected: Boolean, enabled: Boolean): Boolean {
-        enabledWrites += enabled
-        return true
-    }
-    override fun setProviderId(expected: String?, providerId: String?): Boolean {
+    override fun setProviderId(expected: String?, providerId: String?) {
         providerWrites += providerId
-        return true
     }
-    override fun setModel(expected: OpenAiModelId?, model: OpenAiModelId?): Boolean {
+    override fun setModel(expected: OpenAiModelId, model: OpenAiModelId) {
         modelWrites += model
-        return true
     }
-    override fun setReasoningEffort(expected: ReasoningEffort, reasoningEffort: ReasoningEffort): Boolean {
+    override fun setReasoningEffort(expected: ReasoningEffort, reasoningEffort: ReasoningEffort) {
         reasoningWrites += reasoningEffort
-        return true
     }
-    override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-    override fun dismissFailure() { operationFailure.value = false }
+    override fun reportFailure(failure: Throwable) { throw AssertionError("Unexpected title settings failure", failure) }
+    override fun dismissFailure() = Unit
 }

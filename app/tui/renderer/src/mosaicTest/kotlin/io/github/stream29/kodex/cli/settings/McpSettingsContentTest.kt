@@ -62,7 +62,8 @@ val mcpSettingsContentTest by testSuite {
             }
 
             assertTrue("MCP servers [Add]" in snapshot, snapshot)
-            assertTrue("[healthy] Healthy (2 tools)" in snapshot, snapshot)
+            assertTrue("[healthy]" in snapshot, snapshot)
+            assertFalse("Healthy (2 tools)" in snapshot, snapshot)
             assertTrue("Search docs" in snapshot, snapshot)
             assertFalse("A longer second line" in snapshot, snapshot)
             assertTrue("[lost] Failed: Connection lost" in snapshot, snapshot)

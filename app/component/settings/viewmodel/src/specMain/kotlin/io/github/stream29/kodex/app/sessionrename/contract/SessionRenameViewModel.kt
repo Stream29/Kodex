@@ -4,18 +4,13 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * Operation bound to the exact session and, where applicable, revision captured
- * when the editor opened. Implementations must not resolve the active tab anew.
- *
- * Application adapters await their session operation. Settings adapters hand
- * off to their revision-checked command: a normal return can mean a queued write
- * or a stale/closed no-op, not persistence or successful revision matching.
- * This component does not own the source, perform storage writes itself, or
- * reinterpret stale-revision outcomes.
+ * Await a rename bound to the exact session captured when the editor opened.
+ * Implementations must not resolve the active tab anew or return successfully
+ * for a rejected rename.
  */
 public fun interface SessionRenameDependencies {
     /**
-     * Dispatches/applies an already trimmed [name] to the captured target.
+     * Applies an already trimmed [name] to the captured target.
      *
      * @throws CancellationException if the caller or underlying operation is cancelled.
      * @throws Exception if the bound operation fails synchronously or while awaited.
@@ -30,14 +25,13 @@ public fun interface SessionRenameDependencies {
  *
  * Render [draftName] as the editable text, not as the current persisted title.
  * Maintain cursor/focus locally. Plain Enter submits only a nonblank draft;
- * modified Enter does not submit. Do not render Rename/Cancel action buttons.
+ * modified Enter does not submit. Save submits the same draft; Cancel dismisses.
  * Dismissal closes only this child and not its dependency/target.
  *
  * Calls are confined to the owner's interaction dispatcher. There is no queue
  * or duplicate-submission suppression: a host must serialize submissions if
  * needed. Failures and cancellation propagate, leaving the draft intact.
- * The host dismisses its exact open handle after successful return, which for
- * a Settings adapter is not a persistence acknowledgment. Completion from an
+ * The host dismisses its exact open handle after successful return. Completion from an
  * already closed child must not dismiss a replacement popup.
  */
 public interface SessionRenameViewModel : AutoCloseable {

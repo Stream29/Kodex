@@ -3,8 +3,10 @@ package io.github.stream29.kodex.cli.app
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.jakewharton.mosaic.terminal.AnsiLevel
 import com.jakewharton.mosaic.terminal.KeyboardEvent
 import com.jakewharton.mosaic.terminal.MouseEvent
+import com.jakewharton.mosaic.testing.SnapshotStrategy
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.ui.Text
@@ -59,6 +61,69 @@ val mosaicSubagentsSidebarTest by testSuite {
             withTimeoutOrNull(50) { awaitSnapshot() }
             sendKeyEvent(KeyboardEvent(codepoint = 27))
             awaitSubagentsSnapshot("Panel closed")
+        }
+    }
+
+    test("keyboard ArrowDown and ArrowUp move monotonically across rows without jumping backwards") {
+        val root = AgentId(1)
+        val rows = listOf(
+            SubagentSidebarRow(AgentId(2), "Work #2", "/repo", null, false, false),
+            SubagentSidebarRow(AgentId(3), "Work #3", "/repo", null, false, false),
+            SubagentSidebarRow(AgentId(4), "Work #4", "/repo", null, false, false),
+        )
+        val initial = SubagentsSidebarState.Ready(
+            root, null, listOf(SubagentSidebarGroup(SubagentGroupKind.Running, rows)),
+        )
+        var activated by mutableStateOf<List<AgentId>>(emptyList())
+        val vm = object : SubagentsSidebarViewModel {
+            override val state = MutableStateFlow<SubagentsSidebarState>(initial)
+            override fun setVisible(visible: Boolean) = Unit
+            override fun retry() = error("Unexpected retry")
+            override suspend fun activate(from: SubagentsSidebarState.Ready, target: AgentId): Boolean {
+                activated = activated + target
+                return false
+            }
+        }
+        val ansiSnapshots = SnapshotStrategy { mosaic ->
+            mosaic.draw().render(AnsiLevel.TRUECOLOR, supportsKittyUnderlines = false)
+        }
+        fun focusedRow(label: String) = Regex("\u001B\\[(?:[0-9]+;)*7(?:;[0-9]+)*m${Regex.escape(label)}")
+        runMosaicTest(snapshotStrategy = ansiSnapshots) {
+            val screen = setContentAndSnapshot {
+                com.jakewharton.mosaic.ui.Column {
+                    MosaicSubagentsSidebar(vm, 30, 12, {}, { throw it })
+                    Text("activated=${activated.map(AgentId::value).joinToString(",")}")
+                }
+            }
+            assertTrue("Work #2" in screen && "Work #3" in screen && "Work #4" in screen, screen)
+            suspend fun awaitScreen(stage: String, match: (String) -> Boolean): String = withTimeout(2_000) {
+                var current = draw().render(AnsiLevel.TRUECOLOR, false)
+                while (!match(current)) {
+                    current = try {
+                        awaitSnapshot()
+                    } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
+                        throw AssertionError("Timed out at $stage. Screen:\n$current", e)
+                    }
+                }
+                current
+            }
+            awaitScreen("initial [—]") { focusedRow("[—]").containsMatchIn(it) }
+            sendKeyEvent(KeyboardEvent(codepoint = 9))
+            awaitScreen("Tab 1 -> Work #2") { focusedRow("Work #2").containsMatchIn(it) }
+            sendKeyEvent(KeyboardEvent(codepoint = 9))
+            awaitScreen("Tab 2 -> Work #3") { focusedRow("Work #3").containsMatchIn(it) }
+            // Now focused on Work #3; ArrowDown must advance to Work #4 (never jump back to Work #2).
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.Down))
+            awaitScreen("Down -> Work #4") { focusedRow("Work #4").containsMatchIn(it) }
+            sendKeyEvent(KeyboardEvent(codepoint = 13))
+            awaitScreen("Enter on Work #4") { "activated=4" in it }
+            assertEquals(listOf(AgentId(4)), activated)
+
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.Up))
+            awaitScreen("Up -> Work #3") { focusedRow("Work #3").containsMatchIn(it) }
+            sendKeyEvent(KeyboardEvent(codepoint = 13))
+            awaitScreen("Enter on Work #3") { "activated=4,3" in it }
+            assertEquals(listOf(AgentId(4), AgentId(3)), activated)
         }
     }
 }

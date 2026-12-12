@@ -69,20 +69,17 @@ private class TurnWatchdogImpl(
         val cancelling = entry.expiredTurn?.phase == TurnPhase.Cancelling
         val removed = when {
             snapshot == null -> turnStore.discardWatchdogWorkIfClaimed(entry)
-            cancelling && snapshot.phase != WatchdogAgentPhase.ToolPending -> turnStore.removeWatchdogIfClaimed(entry)
+            snapshot.isError -> turnStore.removeWatchdogIfClaimed(entry)
             else -> {
-                val recovery = when (snapshot.phase) {
+                val recovery = if (cancelling) {
+                    TurnControl.FailTurn(
+                        commandId = "stop-recovery:${entry.expiredTurn?.leaseId?.value}",
+                        targetEpoch = snapshot.frontier.revertClock,
+                        message = "Turn cancelled.",
+                    )
+                } else when (snapshot.phase) {
                     WatchdogAgentPhase.Parked -> null
-                    WatchdogAgentPhase.ToolPending -> if (cancelling) {
-                        TurnControl.ClearPending(
-                            commandId = Uuid.generateV7().toString(),
-                            targetEpoch = snapshot.frontier.revertClock,
-                            includeAwaits = false,
-                        )
-                    } else {
-                        snapshot.recoveryResume()
-                    }
-                    WatchdogAgentPhase.NeedsResume -> snapshot.recoveryResume()
+                    WatchdogAgentPhase.ToolPending, WatchdogAgentPhase.NeedsResume -> snapshot.recoveryResume()
                 }
                 if (turnStore.wakeWatchdogWorkIfClaimed(entry, recovery)) {
                     watchdogLogger.info { "Watchdog woke work for agent=${entry.agentId.value}" }

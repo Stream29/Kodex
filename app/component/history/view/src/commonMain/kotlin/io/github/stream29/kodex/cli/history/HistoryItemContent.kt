@@ -27,33 +27,39 @@ private fun WorkGroupContent(
     group: WorkGroupHistoryItemViewModel, renderer: HistoryItemRenderer, shellSessions: AgentShellSessionRegistry?,
 ) {
     val state by group.state.collectAsState()
-    when (val current = state) {
-        is WorkGroupHistoryItemState.Failed -> renderer.Error("Could not load work group: ${current.failure.message}")
-        is WorkGroupHistoryItemState.Collapsed,
-        is WorkGroupHistoryItemState.Expanding,
-        is WorkGroupHistoryItemState.Expanded -> {
-            val elapsed = when (current) {
-                is WorkGroupHistoryItemState.Collapsed -> current.elapsed
-                is WorkGroupHistoryItemState.Expanding -> current.elapsed
-                is WorkGroupHistoryItemState.Expanded -> current.elapsed
-            }
-            renderer.Frame {
-                renderer.GroupHeading(
-                    group, workGroupTitle(group.itemCount, group.messageCommitCount),
-                    elapsed,
-                    when (current) {
-                        is WorkGroupHistoryItemState.Collapsed -> HistoryDisclosureState.Collapsed
-                        is WorkGroupHistoryItemState.Expanding -> HistoryDisclosureState.Loading
-                        is WorkGroupHistoryItemState.Expanded -> HistoryDisclosureState.Expanded
-                    },
-                    if (current is WorkGroupHistoryItemState.Collapsed) group::expand else group::collapse,
-                )
-                if (current is WorkGroupHistoryItemState.Expanded) renderer.NestedItems {
-                    for (index in current.children.indices.reversed()) key(current.childKeys[index]) {
-                        HistoryItemContent(current.children[index], renderer, shellSessions)
-                    }
+    val current = state
+    val elapsed = when (current) {
+        is WorkGroupHistoryItemState.Collapsed -> current.elapsed
+        is WorkGroupHistoryItemState.Expanding -> current.elapsed
+        is WorkGroupHistoryItemState.Expanded -> current.elapsed
+        is WorkGroupHistoryItemState.Failed -> current.elapsed
+    }
+    renderer.Frame {
+        renderer.GroupHeading(
+            group, workGroupTitle(group.itemCount, group.messageCommitCount),
+            elapsed,
+            when (current) {
+                is WorkGroupHistoryItemState.Collapsed -> HistoryDisclosureState.Collapsed
+                is WorkGroupHistoryItemState.Expanding -> HistoryDisclosureState.Loading
+                is WorkGroupHistoryItemState.Expanded,
+                is WorkGroupHistoryItemState.Failed,
+                    -> HistoryDisclosureState.Expanded
+            },
+            if (current is WorkGroupHistoryItemState.Collapsed) group::expand else group::collapse,
+        )
+        when (current) {
+            is WorkGroupHistoryItemState.Expanded -> renderer.NestedItems {
+                for (index in current.children.indices.reversed()) key(current.childKeys[index]) {
+                    HistoryItemContent(current.children[index], renderer, shellSessions)
                 }
             }
+            is WorkGroupHistoryItemState.Failed -> renderer.Error(
+                "Could not load work group: ${current.failure.message}",
+                onRetry = group::expand,
+            )
+            is WorkGroupHistoryItemState.Collapsed,
+            is WorkGroupHistoryItemState.Expanding,
+                -> Unit
         }
     }
 }
@@ -82,7 +88,7 @@ private fun MessageCommitContent(
                 item::toggle,
             )
             if (current is MessageCommitHistoryItemState.Failed) {
-                renderer.Error("Could not load commit actions: ${current.failure.message}")
+                renderer.Error("Could not load commit actions: ${current.failure.message}", onRetry = item::toggle)
             }
         }
         if (current is MessageCommitHistoryItemState.Expanded) renderer.NestedItems {
@@ -100,15 +106,15 @@ private fun StoredContent(
     when (item) {
         is ReasoningHistoryItemViewModel -> {
             if (item.summary.isBlank()) {
-                renderer.ItemHeading("Think", item.elapsed, HistoryTextStyle.Dim)
+                renderer.ItemHeading("Think", item.elapsed, HistoryTextStyle.Dim, HistoryHeadingRole.Reasoning)
             } else {
                 val expanded by item.expanded.collectAsState()
                 renderer.Frame {
                     val excerpt = item.summary.lineSequence().firstOrNull(String::isNotBlank)?.trim().orEmpty()
                     val title = if (expanded || excerpt.isEmpty()) "Think" else "Think: " +
                         if (excerpt.length > 120) excerpt.take(117) + "..." else excerpt
-                    renderer.ReasoningHeading(title, item.elapsed, expanded, item::toggleExpanded)
-                    if (expanded) renderer.Markdown(item.summary)
+                    renderer.ReasoningHeading(title, item.summary, item.elapsed, expanded, item::toggleExpanded)
+                    if (expanded) renderer.ReasoningDetail(item.summary)
                 }
             }
         }
@@ -119,10 +125,10 @@ private fun StoredContent(
             } else {
                 var expanded by remember(item) { mutableStateOf(false) }
                 renderer.Frame {
-                    renderer.Collapsed(
-                        summary = if (expanded) "Context compacted (collapse)" else "Context compacted",
-                        status = "",
+                    renderer.CompactionHeading(
+                        title = "Context compacted",
                         elapsed = item.elapsed,
+                        expanded = expanded,
                         onClick = { expanded = !expanded },
                     )
                     if (expanded) renderer.Text(summary, HistoryTextStyle.Dim)
@@ -133,7 +139,7 @@ private fun StoredContent(
             val title = item.event.historyTitle()
             val detail = item.event.historyDetail()
             if (item.event.isHistoryAlert()) {
-                renderer.Alert(title) { detail?.let { renderer.Text(it, HistoryTextStyle.Normal) } }
+                renderer.Alert(title, isError = false) { detail?.let { renderer.Text(it, HistoryTextStyle.Normal) } }
             } else if (detail == null) {
                 renderer.ItemHeading(title, item.elapsed, HistoryTextStyle.Dim)
             } else {
@@ -150,17 +156,14 @@ private fun StoredContent(
         is ObservationHistoryItemViewModel -> {
             val attempt = item.retryAttempt
             if (attempt == null) {
-                renderer.Alert("Execution error") { renderer.Text(item.message, HistoryTextStyle.Normal) }
+                renderer.Alert("Execution error", isError = true) { renderer.Text(item.message, HistoryTextStyle.Normal) }
             } else {
-                renderer.Frame {
-                    renderer.ItemHeading("Retry $attempt", kotlin.time.Duration.ZERO, HistoryTextStyle.Dim)
-                    renderer.Text(item.message, HistoryTextStyle.Dim)
-                }
+                renderer.RetryObservation("Retry $attempt", item.message)
             }
         }
         is MessageHistoryItemViewModel -> HistoryMessageRow(
             item,
-            heading = { text, elapsed -> renderer.ItemHeading(text, elapsed, HistoryTextStyle.Bold) },
+            heading = { text, elapsed, role -> renderer.ItemHeading(text, elapsed, HistoryTextStyle.Bold, role) },
             body = { text, supporting -> renderer.Text(text, if (supporting) HistoryTextStyle.Dim else HistoryTextStyle.Normal) },
             turnMarker = { renderer.TurnMarker(it) },
             assistantBody = { renderer.AssistantText(it) },
@@ -213,19 +216,13 @@ private fun ToolCollapsed(
         is ToolHistoryItemHeader.Summary -> renderer.Collapsed(
             header.acpTitle?.display(LocalHistoryCwd.current) ?: header.summary, header.status, header.elapsed, onClick,
         )
-        is ToolHistoryItemHeader.CommandExecution -> renderer.Collapsed(header.summary(), header.status(), header.elapsed, onClick)
+        is ToolHistoryItemHeader.SpawnTerminal -> renderer.Collapsed(header.intentName, header.status(), header.elapsed, onClick)
     }
 }
 
-private fun ToolHistoryItemHeader.CommandExecution.summary(): String = when (val action = action) {
-    is CommandExecutionHistoryAction.Run -> action.intentName
-    is CommandExecutionHistoryAction.Interact -> "Write to terminal"
-    is CommandExecutionHistoryAction.Wait -> "Poll terminal output"
-}
-
-private fun ToolHistoryItemHeader.CommandExecution.status(): String = when (val result = result) {
-    CommandExecutionHistoryResult.Failure -> "failed"
-    is CommandExecutionHistoryResult.Output -> when (result.exitCode) {
+private fun ToolHistoryItemHeader.SpawnTerminal.status(): String = when (val result = result) {
+    SpawnTerminalHistoryResult.Failure -> "failed"
+    is SpawnTerminalHistoryResult.Output -> when (result.exitCode) {
         0 -> "succeeded"
         null -> "completed"
         else -> "failed"

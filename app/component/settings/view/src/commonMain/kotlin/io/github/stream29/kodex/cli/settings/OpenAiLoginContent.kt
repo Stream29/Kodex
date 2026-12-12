@@ -4,6 +4,7 @@ import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginEffect
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginState
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModel
+import io.github.stream29.kodex.app.settings.contract.settingsDiagnostic
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiActions
@@ -13,6 +14,8 @@ import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @Composable
@@ -28,42 +31,64 @@ public actual fun OpenAiLoginContent(
     val currentOpenBrowser by rememberUpdatedState(openBrowser)
     val currentOpenDeviceLink by rememberUpdatedState(openDeviceLink)
     val currentCopyText by rememberUpdatedState(copyText)
+    val currentDismiss by rememberUpdatedState(onDismissRequest)
     val scope = rememberCoroutineScope()
     val deviceAttemptId = (state as? OpenAiLoginState.WaitingForDeviceCode)?.attemptId
     var actionFeedback by remember(viewModel, deviceAttemptId) { mutableStateOf<String?>(null) }
+    var feedbackJob by remember(viewModel, deviceAttemptId) { mutableStateOf<Job?>(null) }
+    var browserDiagnostic by remember(viewModel) { mutableStateOf<String?>(null) }
     val dismiss = { viewModel.cancel(); onDismissRequest() }
+    fun showFeedback(message: String?) {
+        feedbackJob?.cancel()
+        actionFeedback = message
+        feedbackJob = if (message == null) null else scope.launch {
+            delay(2_000)
+            actionFeedback = null
+        }
+    }
+    fun copyValue(attemptId: Long, value: String, success: String) {
+        val copier = currentCopyText ?: return
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            if (!viewModel.isActive(attemptId)) return@launch
+            val feedback = try {
+                if (copier(value)) success else "Clipboard unavailable."
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                failure.settingsDiagnostic("Copy").let { if (value.isNotEmpty()) it.replace(value, "[redacted]") else it }
+            }
+            if (viewModel.isActive(attemptId)) showFeedback(feedback)
+        }
+    }
+    suspend fun openAuthorization(attemptId: Long, url: String) {
+        if (!viewModel.isActive(attemptId)) return
+        val diagnostic = try {
+            if (currentOpenBrowser(url)) null else "The browser launcher did not accept the request."
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            failure.settingsDiagnostic("Open browser").replace(url, "[redacted]")
+        }
+        if (!viewModel.isActive(attemptId)) return
+        browserDiagnostic = diagnostic
+        if (diagnostic == null) viewModel.onBrowserOpened(attemptId) else viewModel.onBrowserOpenFailed(attemptId)
+    }
     DisposableEffect(viewModel) { onDispose(viewModel::close) }
     LaunchedEffect(viewModel) {
+        if (viewModel.state.value == OpenAiLoginState.Ready) viewModel.start()
         viewModel.effects.collect { effect ->
             when (effect) {
-                is OpenAiLoginEffect.OpenExternalUrl -> if (viewModel.isActive(effect.attemptId)) {
-                    val opened = try {
-                        currentOpenBrowser(effect.url)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        false
-                    }
-                    if (opened) {
-                        viewModel.onBrowserOpened(effect.attemptId)
-                    } else {
-                        viewModel.onBrowserOpenFailed(effect.attemptId)
-                    }
-                }
+                is OpenAiLoginEffect.OpenExternalUrl -> openAuthorization(effect.attemptId, effect.url)
             }
         }
+    }
+    LaunchedEffect(viewModel, state == OpenAiLoginState.Completed) {
+        if (state == OpenAiLoginState.Completed) currentDismiss()
     }
     frame("Sign in to OpenAI", dismiss) {
         UiColumn {
             when (val current = state) {
-                OpenAiLoginState.Ready -> {
-                    UiText("Sign in with your ChatGPT subscription using device code verification.")
-                    UiActions {
-                        UiAction("Cancel", onClick = dismiss)
-                        UiAction("Start sign-in", onClick = viewModel::start, role = UiActionRole.Primary)
-                    }
-                }
-                OpenAiLoginState.Preparing -> {
+                OpenAiLoginState.Ready, OpenAiLoginState.Preparing -> {
                     UiText("Preparing secure sign-in…")
                     UiActions { UiAction("Cancel", onClick = dismiss) }
                 }
@@ -80,32 +105,24 @@ public actual fun OpenAiLoginContent(
                             val verificationUrl = current.verificationUrl
                             if (!viewModel.isActive(attemptId)) return@UiAction
                             if (!isAbsoluteHttpsUrl(verificationUrl)) {
-                                actionFeedback = "Could not open verification link. Use Copy link below."
+                                showFeedback("Could not open verification link. Use Copy link below.")
                                 return@UiAction
                             }
                             val opener = currentOpenDeviceLink ?: currentOpenBrowser
                             scope.launch(start = CoroutineStart.UNDISPATCHED) {
                                 if (!viewModel.isActive(attemptId)) return@launch
-                                val opened = try {
-                                    opener(verificationUrl)
+                                val feedback = try {
+                                    if (opener(verificationUrl)) null else "Could not open verification link. Use Copy link below."
                                 } catch (cancelled: CancellationException) {
                                     throw cancelled
-                                } catch (_: Exception) {
-                                    false
+                                } catch (failure: Exception) {
+                                    failure.settingsDiagnostic("Open verification link").replace(verificationUrl, "[redacted]")
                                 }
-                                if (viewModel.isActive(attemptId)) {
-                                    actionFeedback = if (opened) null else "Could not open verification link. Use Copy link below."
-                                }
+                                if (viewModel.isActive(attemptId)) showFeedback(feedback)
                             }
                         })
                         if (currentCopyText != null) {
-                            UiAction("Copy link", onClick = {
-                                val copier = currentCopyText ?: return@UiAction
-                                scope.launch {
-                                    val ok = runCatching { copier(current.verificationUrl) }.getOrDefault(false)
-                                    actionFeedback = if (ok) "Link copied." else "Clipboard unavailable."
-                                }
-                            })
+                            UiAction("Copy link", onClick = { copyValue(current.attemptId, current.verificationUrl, "Link copied.") })
                         }
                     }
                     UiText("2. Enter this one-time user code (expires in 15 minutes):")
@@ -113,35 +130,33 @@ public actual fun OpenAiLoginContent(
                     if (currentCopyText != null) {
                         UiActions {
                             UiAction("Copy code", role = UiActionRole.Primary, onClick = {
-                                val copier = currentCopyText ?: return@UiAction
-                                scope.launch {
-                                    val ok = runCatching { copier(current.userCode) }.getOrDefault(false)
-                                    actionFeedback = if (ok) "Code copied." else "Clipboard unavailable."
-                                }
+                                copyValue(current.attemptId, current.userCode, "Code copied.")
                             })
                         }
                     }
                     actionFeedback?.let { feedback ->
-                        UiText(feedback, UiTextRole.Supporting)
+                        UiProse(feedback, UiTextRole.Supporting)
                     }
                     UiText("Waiting for authorization…", UiTextRole.Supporting)
                     UiActions { UiAction("Cancel", onClick = dismiss) }
                 }
                 is OpenAiLoginState.BrowserOpenFailed -> {
                     UiText("Kodex could not open a browser.")
-                    viewModel.manualAuthorizationUrl(current.attemptId)?.let {
+                    browserDiagnostic?.let { UiProse(it, UiTextRole.Error) }
+                    val url = viewModel.manualAuthorizationUrl(current.attemptId)
+                    if (url != null) {
                         UiText("Open this address in your browser:", UiTextRole.Supporting)
-                        UiProse(it, UiTextRole.Supporting)
+                        UiProse(url, UiTextRole.Supporting)
                     }
                     UiActions {
                         UiAction("Cancel", onClick = dismiss)
-                        UiAction("Retry browser", onClick = { viewModel.retryBrowser(current.attemptId) }, role = UiActionRole.Primary)
+                        UiAction("Retry browser", onClick = {
+                            if (url == null) viewModel.retryBrowser(current.attemptId)
+                            else scope.launch(start = CoroutineStart.UNDISPATCHED) { openAuthorization(current.attemptId, url) }
+                        }, role = UiActionRole.Primary)
                     }
                 }
-                OpenAiLoginState.Completed -> {
-                    UiText("Sign-in complete")
-                    UiActions { UiAction("Close", onClick = dismiss, role = UiActionRole.Primary) }
-                }
+                OpenAiLoginState.Completed -> Unit
                 is OpenAiLoginState.Failed -> {
                     UiText(current.message, UiTextRole.Error)
                     UiActions {

@@ -25,25 +25,29 @@ val providerTargetSerializationTest by testSuite {
         }
     }
 
-    test("CustomModelSpec round-trips JSON and validates fields") {
-        val full = CustomModelSpec(
-            id = "custom/gpt-6.2-sol",
-            contextWindowTokens = 1_000_000L,
+    test("ProviderModelOverrideRule round-trips JSON and validates fields") {
+        val full = ProviderModelOverrideRule(
+            pattern = "custom/*",
+            contextWindow = 1_000_000L,
             effectiveContextWindowPercent = 90L,
+            autoCompactionTokenLimit = 800_000L,
         )
-        val encoded = OpenAiJsonCodec.encodeToString(CustomModelSpec.serializer(), full)
-        val decoded = OpenAiJsonCodec.decodeFromString(CustomModelSpec.serializer(), encoded)
+        val encoded = OpenAiJsonCodec.encodeToString(ProviderModelOverrideRule.serializer(), full)
+        val decoded = OpenAiJsonCodec.decodeFromString(ProviderModelOverrideRule.serializer(), encoded)
         assertEquals(full, decoded)
 
         val minimal = OpenAiJsonCodec.decodeFromString(
-            CustomModelSpec.serializer(),
-            """{"id":"my-model"}""",
+            ProviderModelOverrideRule.serializer(),
+            """{"pattern":"my-model","contextWindow":256000}""",
         )
-        assertEquals(CustomModelSpec(id = "my-model"), minimal)
+        assertEquals(ProviderModelOverrideRule(pattern = "my-model", contextWindow = 256_000L), minimal)
 
-        assertFailsWith<IllegalArgumentException> { CustomModelSpec(id = " ") }
-        assertFailsWith<IllegalArgumentException> { CustomModelSpec(id = "m", contextWindowTokens = 0L) }
-        assertFailsWith<IllegalArgumentException> { CustomModelSpec(id = "m", effectiveContextWindowPercent = 0L) }
-        assertFailsWith<IllegalArgumentException> { CustomModelSpec(id = "m", effectiveContextWindowPercent = 101L) }
+        assertFailsWith<IllegalArgumentException> { ProviderModelOverrideRule(pattern = " ", contextWindow = 100L) }
+        assertFailsWith<IllegalArgumentException> { ProviderModelOverrideRule(pattern = " m ", contextWindow = 100L) }
+        assertFailsWith<IllegalArgumentException> { ProviderModelOverrideRule(pattern = "m") }
+        assertFailsWith<IllegalArgumentException> { ProviderModelOverrideRule(pattern = "m", contextWindow = 0L) }
+        assertFailsWith<IllegalArgumentException> { ProviderModelOverrideRule(pattern = "m", effectiveContextWindowPercent = 0L) }
+        assertFailsWith<IllegalArgumentException> { ProviderModelOverrideRule(pattern = "m", effectiveContextWindowPercent = 101L) }
+        assertFailsWith<IllegalArgumentException> { ProviderModelOverrideRule(pattern = "m", autoCompactionTokenLimit = 0L) }
     }
 }

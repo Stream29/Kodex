@@ -12,8 +12,8 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
@@ -80,7 +80,8 @@ import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecTools
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalTools
+import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.plugins.websocket.WebSockets
@@ -120,7 +121,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 /** Linux Native covers real PTYs; this JVM transport fixture uses pipes on the daemon side. */
-private class PipeShellFixtureExecutor(
+internal class PipeShellFixtureExecutor(
     private val implementation: ClientAgentExecutor,
 ) : ClientAgentExecutor by implementation {
     override suspend fun execute(
@@ -131,7 +132,7 @@ private class PipeShellFixtureExecutor(
     ): EnvironmentOperationResult = implementation.execute(
         callId,
         agentId,
-        if (operation is EnvironmentOperation.ExecCommand) operation.copy(tty = false) else operation,
+        if (operation is EnvironmentOperation.SpawnTerminal) operation.copy(tty = false) else operation,
         injectedEnv,
     )
 }
@@ -282,7 +283,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             ResponseItem.FunctionCall(
                                                 id = ResponseItemId("fc-1"),
                                                 callId = "call-env-check",
-                                                name = UnifiedExecTools.SpawnTerminalName,
+                                                name = SpawnTerminalTools.Name,
                                                 arguments = args,
                                             ),
                                         ),
@@ -302,7 +303,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             ResponseItem.FunctionCall(
                                                 id = ResponseItemId("fc-2"),
                                                 callId = "call-interactive-start",
-                                                name = UnifiedExecTools.SpawnTerminalName,
+                                                name = SpawnTerminalTools.Name,
                                                 arguments = interactiveArgs,
                                             ),
                                         ),
@@ -394,7 +395,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             ResponseItem.FunctionCall(
                                                 id = ResponseItemId("fc-4a"),
                                                 callId = "call-offline-exec",
-                                                name = UnifiedExecTools.SpawnTerminalName,
+                                                name = SpawnTerminalTools.Name,
                                                 arguments = offlineExecArgs,
                                             ),
                                         ),
@@ -447,7 +448,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     assertFalse(serializedInput.contains("REMOTE_AGENTS_SENTINEL_991"))
                                     assertTrue("Recovery Node:${recoveryWorkspace.canonicalPath}" in serializedInput)
                                     assertTrue(request.degradedNotice().isEmpty())
-                                    scriptedToolCall(6, "call-recovery-exec", UnifiedExecTools.SpawnTerminalName, buildJsonObject {
+                                    scriptedToolCall(6, "call-recovery-exec", SpawnTerminalTools.Name, buildJsonObject {
                                         put("cmd", "pwd")
                                         put("name", "Confirm recovery directory")
                                         put("timeout", 5)
@@ -463,7 +464,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                         put("name", "Mid-flight disconnect command")
                                         put("timeout", 10)
                                     }.toString()
-                                    scriptedToolCall(7, "call-midflight-drop", UnifiedExecTools.SpawnTerminalName, slowArgs, responseId = "")
+                                    scriptedToolCall(7, "call-midflight-drop", SpawnTerminalTools.Name, slowArgs, responseId = "")
                                 }
 
                                 8 -> {
@@ -502,7 +503,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                         codexHome = Path(File(tempRoot, "codex").absolutePath),
                         agentsHome = Path(File(tempRoot, "agents").absolutePath),
                         defaults = defaultBackendSettings().copy(
-                            sessionTitle = SessionTitleSettings(enabled = false),
+                            sessionTitle = SessionTitleSettings(),
                             newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
                         ),
                         providerRepository = cloudTestProviderRepository(),
@@ -786,6 +787,9 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             while (ProcessHandle.of(droppedPid).map { it.isAlive }.orElse(false)) {
                                                 delay(50L)
                                             }
+                                            globalRpc.getEnvironmentsFlow().first { list ->
+                                                list.any { it.environmentId == recoveryEnvId && it.status == EnvironmentStatus.Offline }
+                                            }
                                         }
                                     }
                                     val command = TurnControlRequests.Submit(UUID.randomUUID().toString(), listOf(ContentItem.InputText(authorizedRequest)))
@@ -834,13 +838,13 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                         .getFirstCommitsIn(0..latestIdx, AgentCommitType.WorkTypes, 200)
                                         .map { it.commit }
 
-                                    val cmdCommits = commits.filterIsInstance<StableCommandExecution>()
+                                    val cmdCommits = commits.filterIsInstance<StableSpawnTerminal>()
                                         .associateBy { it.callId }
-                                    val recoveryOutput = assertIs<StableCommandExecutionResult.Output>(
+                                    val recoveryOutput = assertIs<StableSpawnTerminalResult.Output>(
                                         cmdCommits.getValue("call-recovery-exec").result,
                                     ).value.output
                                     assertEquals(recoveryWorkspace.canonicalPath, recoveryOutput.trim())
-                                    val envOut = assertIs<StableCommandExecutionResult.Output>(
+                                    val envOut = assertIs<StableSpawnTerminalResult.Output>(
                                         cmdCommits.getValue("call-env-check").result,
                                     ).value.output
                                     val shellEnv = envOut.trim().split('|')
@@ -853,16 +857,18 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                         interactiveStdoutCaptured.await().contains("STDIN_ECHO:remote-ping"),
                                     )
 
-                                    val offlineExecFailure = assertIs<StableCommandExecutionResult.Failure>(
+                                    val offlineExecFailure = assertIs<StableSpawnTerminalResult.Failure>(
                                         cmdCommits.getValue("call-offline-exec").result,
                                     )
                                     assertTrue(offlineExecFailure.message.contains("FAILED_NOT_DISPATCHED"))
                                     assertTrue(offlineExecFailure.message.contains("no side effects occurred"))
 
-                                    val midflight = assertIs<StableCommandExecutionResult.Output>(
+                                    val midflight = assertIs<StableSpawnTerminalResult.Output>(
                                         cmdCommits.getValue("call-midflight-drop").result,
                                     ).value
-                                    assertEquals(io.github.stream29.kodex.tool.unifiedexec.TerminalExecutionStatus.Disconnected, midflight.status)
+                                    // WS disconnects do not mark tracked terminals Disconnected; await settles on timeout as Running.
+                                    assertEquals(TerminalExecutionStatus.Running, midflight.status)
+                                    assertTrue(midflight.timedOut)
 
                                     val patchCommits = commits.filterIsInstance<StablePatch>()
                                         .associateBy { it.callId }

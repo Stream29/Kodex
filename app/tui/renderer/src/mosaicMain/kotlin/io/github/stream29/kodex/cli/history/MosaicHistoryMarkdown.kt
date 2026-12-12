@@ -54,21 +54,30 @@ internal fun MosaicHistoryMarkdown(value: String) {
     }
 }
 
-private data class MarkdownSpan(val start: Int, val end: Int, val code: Boolean)
-private data class MarkdownLine(val text: String, val spans: List<MarkdownSpan> = emptyList())
-private val InlineMarkdown = Regex("""(`+)(.+?)\1|\*\*(.+?)\*\*|__(.+?)__""")
+internal data class MarkdownSpan(val start: Int, val end: Int, val code: Boolean)
+internal data class MarkdownLine(val text: String, val spans: List<MarkdownSpan> = emptyList())
+private val InlineMarkdown = Regex(
+    """(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)|\*\*(.+?)\*\*|(?<![\p{L}\p{N}_])__(?![\s_])(.+?)(?<![\s_])__(?![\p{L}\p{N}_])""",
+)
 private val MarkdownHeading = Regex("""^ {0,3}#{1,6}[ \t]+""")
 
-private fun markdownLines(value: String): List<MarkdownLine> {
+internal fun markdownLines(value: String): List<MarkdownLine> {
     var fence: String? = null
     return value.lines().mapNotNull { line ->
-        val trim = line.trimStart()
-        val delimiter = trim.takeWhile { it == '`' }.takeIf { it.length >= 3 }
-            ?: trim.takeWhile { it == '~' }.takeIf { it.length >= 3 }
+        val leadingSpaces = line.takeWhile { it == ' ' }.length
+        val rest = if (leadingSpaces <= 3) line.substring(leadingSpaces) else null
+        val delimiter = rest?.let {
+            it.takeWhile { ch -> ch == '`' }.takeIf { seq -> seq.length >= 3 }
+                ?: it.takeWhile { ch -> ch == '~' }.takeIf { seq -> seq.length >= 3 }
+        }
+        val remainder = if (rest != null && delimiter != null) rest.substring(delimiter.length) else null
+        val opensFence = fence == null && delimiter != null && remainder != null &&
+            (delimiter.first() == '~' || '`' !in remainder)
+        val closesFence = fence != null && delimiter != null && remainder != null &&
+            delimiter.first() == fence.first() && delimiter.length >= fence.length && remainder.isBlank()
         when {
-            fence == null && delimiter != null -> { fence = delimiter; null }
-            fence != null && delimiter != null && delimiter.first() == fence.first() && delimiter.length >= fence.length &&
-                trim.drop(delimiter.length).isBlank() -> { fence = null; null }
+            opensFence -> { fence = delimiter; null }
+            closesFence -> { fence = null; null }
             fence != null -> MarkdownLine(line, listOf(MarkdownSpan(0, line.length, true)))
             else -> {
                 val heading = MarkdownHeading.find(line)

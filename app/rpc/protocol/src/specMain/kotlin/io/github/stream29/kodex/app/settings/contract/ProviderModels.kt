@@ -2,11 +2,15 @@
 
 package io.github.stream29.kodex.app.settings.contract
 
-import io.github.stream29.kodex.openai.CustomModelSpec
 import io.github.stream29.kodex.openai.ModelCatalogStatus
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
+import io.github.stream29.kodex.openai.ProviderModelOverrideRule
+import io.github.stream29.kodex.openai.applyModelOverrides
+import io.github.stream29.kodex.openai.resolveModelInfo
+import io.github.stream29.kodex.openai.validateExtraModelIds
+import io.github.stream29.kodex.openai.validateModelOverrideRules
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
@@ -76,13 +80,15 @@ public data class ProviderSummary(
     public val baseUrl: String? = null,
     public val apiKeyMasked: String? = null,
     public val imageModel: String? = null,
-    public val customModels: List<CustomModelSpec> = emptyList(),
+    public val extraModelIds: List<OpenAiModelId> = emptyList(),
+    public val modelOverrides: List<ProviderModelOverrideRule> = emptyList(),
     public val accountId: String? = null,
     public val email: String? = null,
     public val planType: OpenAiSubscriptionPlan? = null,
     public val health: ProviderHealth = ProviderHealth.Active,
     public val lastError: String? = null,
     public val lastRefreshAt: Instant? = null,
+    public val generation: Long = 0L,
     public val updatedAt: Instant,
 ) {
     init {
@@ -96,16 +102,30 @@ public data class ProviderSummary(
         require(imageModel == null || imageModel.isNotBlank()) { "Provider imageModel must be null or non-blank." }
         require(accountId == null || accountId.isNotBlank()) { "Provider accountId must be null or non-blank." }
         require(email == null || email.isNotBlank()) { "Provider email must be null or non-blank." }
+        require(generation >= 0L) { "Provider generation must be non-negative." }
+        validateExtraModelIds(extraModelIds)
+        validateModelOverrideRules(modelOverrides)
     }
 }
 
-/** Per-provider isolated model catalog snapshot. */
+/**
+ * Per-provider isolated model catalog snapshot carrying base models on the wire.
+ * Effective published models are derived via [ProviderCatalogEntry.models].
+ */
 @Serializable
 public data class ProviderCatalogEntry(
     public val provider: ProviderSummary,
-    public val models: List<ModelInfo>,
+    public val baseModels: List<ModelInfo>,
     public val catalogStatus: ModelCatalogStatus,
 )
+
+/** Effective published models derived by applying [ProviderSummary.modelOverrides] to [ProviderCatalogEntry.baseModels]. */
+public val ProviderCatalogEntry.models: List<ModelInfo>
+    get() = baseModels.map { applyModelOverrides(provider.modelOverrides, it) }
+
+/** Resolves [model] against [ProviderCatalogEntry.baseModels] and applies [ProviderSummary.modelOverrides] to the requested slug. */
+public fun ProviderCatalogEntry.resolveModel(model: OpenAiModelId): ModelInfo =
+    resolveModelInfo(baseModels, model, provider.modelOverrides)
 
 /** Global cloud tool routing configuration (`null` means disabled). */
 @Serializable
@@ -123,10 +143,22 @@ public data class ToolRoutingSettings(
     }
 }
 
+/** Explicit whole-value replacement for a provider's optional image model (`value = null` clears it). */
+@Serializable
+public data class ProviderImageModelPatch(
+    public val value: String? = null,
+) {
+    init {
+        require(value == null || value.isNotBlank()) { "Provider imageModel must be null or non-blank." }
+    }
+}
+
 /** Request to create or update a `CodexApi` relay provider. */
 @Serializable
 public data class UpsertCodexApiProviderRequest(
     public val id: String? = null,
+    /** Required when updating an existing provider (`id != null`) for optimistic CAS concurrency. */
+    public val expectedGeneration: Long? = null,
     public val label: String,
     public val baseUrl: String,
     /** Required when creating; optional (null/omitted) when updating to keep existing API key. */
@@ -134,37 +166,50 @@ public data class UpsertCodexApiProviderRequest(
     public val capabilities: Set<ProviderCapability> = setOf(ProviderCapability.Llm),
     public val compactionStrategy: ProviderCompactionStrategy = ProviderCompactionStrategy.LocalSummary(),
     public val imageModel: String? = null,
-    public val customModels: List<CustomModelSpec> = emptyList(),
+    public val extraModelIds: List<OpenAiModelId> = emptyList(),
+    public val modelOverrides: List<ProviderModelOverrideRule> = emptyList(),
 ) {
     init {
         require(id == null || id.isNotBlank()) { "Provider id must be null or non-blank." }
+        require(expectedGeneration == null || expectedGeneration >= 0L) {
+            "Provider expectedGeneration must be non-negative."
+        }
+        require(id == null || expectedGeneration != null) {
+            "Updating an existing CodexApi provider requires expectedGeneration."
+        }
         require(label.isNotBlank()) { "Provider label must not be blank." }
         require(baseUrl.isNotBlank()) { "Provider baseUrl must not be blank." }
         require(capabilities.isNotEmpty()) { "Provider must enable at least one capability." }
         require(capabilities.all { it in ProviderProtocol.CodexApi.maxCapabilities() }) {
             "CodexApi provider capabilities must be a subset of ${ProviderProtocol.CodexApi.maxCapabilities()}."
         }
+        validateExtraModelIds(extraModelIds)
+        validateModelOverrideRules(modelOverrides)
     }
 }
 
-/** Request to update mutable configuration of an existing provider (OAuth or CodexApi). */
+/** Request to update mutable configuration of an existing provider (OAuth or CodexApi) with CAS. */
 @Serializable
 public data class UpdateProviderRequest(
     public val id: String,
+    public val expectedGeneration: Long,
     public val label: String? = null,
     public val baseUrl: String? = null,
     public val apiKey: String? = null,
     public val capabilities: Set<ProviderCapability>? = null,
     public val compactionStrategy: ProviderCompactionStrategy? = null,
-    public val imageModel: String? = null,
-    public val clearImageModel: Boolean = false,
-    public val customModels: List<CustomModelSpec>? = null,
+    public val imageModel: ProviderImageModelPatch? = null,
+    public val extraModelIds: List<OpenAiModelId>? = null,
+    public val modelOverrides: List<ProviderModelOverrideRule>? = null,
 ) {
     init {
         require(id.isNotBlank()) { "Provider id must not be blank." }
+        require(expectedGeneration >= 0L) { "Provider expectedGeneration must be non-negative." }
         require(label == null || label.isNotBlank()) { "Provider label must be null or non-blank." }
         require(baseUrl == null || baseUrl.isNotBlank()) { "Provider baseUrl must be null or non-blank." }
         require(capabilities == null || capabilities.isNotEmpty()) { "Provider capabilities must not be empty." }
+        extraModelIds?.let(::validateExtraModelIds)
+        modelOverrides?.let(::validateModelOverrideRules)
     }
 }
 

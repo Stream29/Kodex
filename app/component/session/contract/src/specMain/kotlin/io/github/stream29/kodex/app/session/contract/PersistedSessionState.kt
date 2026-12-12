@@ -21,6 +21,8 @@ public sealed interface PersistedSessionLifecycleState {
      */
     public data class Failed(
         public val detail: String,
+        /** Whether the user can explicitly start a new open attempt. */
+        public val retryable: Boolean = false,
     ) : PersistedSessionLifecycleState {
         init {
             require(detail.isNotBlank()) {

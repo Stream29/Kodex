@@ -13,7 +13,7 @@ val offscreenAccessSettingsTest by testSuite {
     test("the password input exposes password semantics and no plaintext rendered text") { offscreenTest {
         val secret = "sensitive-test-password"
         val scene = OffscreenScene.create {
-            rememberComposeAccessSettingsRenderer().PasswordField("Current password", secret, {})
+            rememberComposeAccessSettingsRenderer().PasswordField("Current password", secret, autoFocus = true) {}
         }
         try {
             scene.settle { scene.hasText("Current password") }

@@ -86,7 +86,7 @@ public sealed interface UsageResetState {
     /**
      * Render an unknown-result warning: the reset may have been used. Close starts
      * focused; Try again returns to fresh selection, never resends consumption.
-     * The single refresh may still be active, during which commands are ignored.
+     * The follow-up refresh can still be active; Close and Try again remain available.
      * @property option The submitted row, not an attempt/replay token.
      */
     public data class ConsumeFailed(

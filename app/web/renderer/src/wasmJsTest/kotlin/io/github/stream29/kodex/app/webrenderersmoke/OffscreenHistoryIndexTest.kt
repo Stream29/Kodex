@@ -284,9 +284,9 @@ val offscreenHistoryIndexTest by testSuite {
             fun rowState(index: Int) = scene.nodes().single {
                 it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("History index $index") == true
             }.config.getOrNull(SemanticsProperties.StateDescription)
-            assertEquals("Read only", rowState(1))
-            assertEquals("Read only", rowState(2))
-            assertEquals("Read only", rowState(3))
+            assertNull(rowState(1))
+            assertNull(rowState(2))
+            assertNull(rowState(3))
             assertTrue(scene.nodes().none {
                 it.config.getOrNull(SemanticsProperties.ContentDescription)?.any { name -> name.contains("┌●") } == true
             })
@@ -313,7 +313,7 @@ val offscreenHistoryIndexTest by testSuite {
         try {
             scene.settle { scene.hasDescription("Open menu for history index 1") }
             scene.scene.sendPointerEvent(PointerEventType.Move, scene.indexPosition(1))
-            scene.settle { scene.hasText(content) }
+            scene.settle("hover content visible") { scene.hasText(content) }
             assertTrue(scene.hasText("Agent message"))
             val scrollNode = scene.nodes().single {
                 it.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange)?.maxValue()?.let { max -> max > 0f } == true
@@ -323,14 +323,14 @@ val offscreenHistoryIndexTest by testSuite {
             scene.scene.sendPointerEvent(
                 PointerEventType.Scroll, scrollNode.boundsInWindow.center, scrollDelta = Offset(0f, 200f),
             )
-            scene.settle { scroll.value() > 0f }
+            scene.settle("hover scroll moves") { scroll.value() > 0f }
             hovering = null
-            scene.settle { !scene.hasText(content) }
+            scene.settle("hover dismissed") { !scene.hasText(content) }
             assertFalse(scene.hasDescription("Actions for history index 1"))
             val row = scene.nodes().single {
                 it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("History index 1") == true
             }
-            assertNull(row.config.getOrNull(SemanticsActions.OnClick))
+            assertEquals("Go to", row.config.getOrNull(SemanticsActions.OnClick)?.label)
             assertTrue(row.boundsInRoot.height <= 32f)
             val unfocused = scene.frame()
             assertTrue(assertNotNull(row.config.getOrNull(SemanticsActions.RequestFocus)?.action).invoke())
@@ -350,6 +350,8 @@ val offscreenHistoryIndexTest by testSuite {
                         it.config.getOrNull(SemanticsProperties.Focused) == true
                 } }
             assertTrue(model.scrolled.isEmpty())
+            scene.clickDescription("History index 1")
+            scene.settle("index row click scrolls to target") { model.scrolled == listOf(7L to 1) }
             scene.frame()
         } finally { scene.close(); model.close() }
     } }

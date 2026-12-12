@@ -39,6 +39,9 @@ private class SettingsViewModelImpl(
         if (this.page.value == SettingsPage.ContextSources) global.contextSourceSettings.hidePage()
         if (this.page.value == SettingsPage.Providers) global.providersSettings.hidePage()
         if (this.page.value == SettingsPage.Access) access?.hidePage()
+        if (this.page.value == SettingsPage.Environments) global.environmentSettings.hidePage()
+        if (this.page.value == SettingsPage.NewSession) newSession.hidePage()
+        global.dismissOperationFailure()
         this.page.value = page
         if (page == SettingsPage.Providers) global.providersSettings.showPage()
         if (page == SettingsPage.Access) access?.showPage()
@@ -47,6 +50,7 @@ private class SettingsViewModelImpl(
     override fun close() {
         if (closed) return
         closed = true
+        global.dismissOperationFailure()
         try { access?.close() } finally {
             try { global.close() } finally {
                 try { session.close() } finally { newSession.close() }

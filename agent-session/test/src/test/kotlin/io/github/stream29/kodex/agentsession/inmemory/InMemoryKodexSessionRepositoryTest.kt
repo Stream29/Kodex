@@ -377,7 +377,8 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertEquals(TurnState.NotActive, repository.turnStore.getTurnState(child.agentId))
 
             val completed = repository.completeAgent(child.agentId)
-            assertEquals(child.copy(completed = true), completed)
+            assertEquals(child, completed.copy(completionStatus = null))
+            assertTrue(completed.completed)
             assertEquals(completed, repository.getAgentRecord(child.agentId))
             assertEquals(completed, repository.completeAgent(child.agentId))
             val notice = assertIs<TurnControl.Steer>(repository.turnStore.listControlsWithVersion(root).commands.single())
@@ -392,7 +393,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertTrue(repository.markChildCompleted(child.agentId).transitioned)
             assertEquals(2, repository.turnStore.listControlsWithVersion(root).commands.map { it.commandId }.distinct().size)
             assertFalse(repository.getEntry(root).archived)
-            assertFalse(repository.completeAgent(root).completed)
+            assertTrue(repository.completeAgent(root).completed)
             assertTrue(repository.getEntry(root).archived)
         }
 
@@ -469,7 +470,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             val first = repository.newRuntime(id)
             assertEquals(id, first.agentId)
             assertEquals(id, first.storage.agentId)
-            assertTrue(first.unifiedExecToolClient.activeSessions.value.isEmpty())
+            assertTrue(first.spawnTerminalClient.activeSessions.value.isEmpty())
             first.drainControls()
 
             val next = repository.newRuntime(id)

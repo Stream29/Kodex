@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
@@ -23,7 +24,7 @@ public data class UnifiedSessionEntry(
     public val name: String?,
     public val cwd: String?,
     public val environmentId: String,
-    public val archived: Boolean,
+    public val completionStatus: AgentCompletionOutcome?,
     public val hasSchedule: Boolean,
     public val running: Boolean,
     public val hasPendingAsk: Boolean,
@@ -35,7 +36,19 @@ public data class UnifiedSessionEntry(
     public val createdAt: Instant?,
     public val updatedAt: Instant?,
     public val clientConfigId: String? = null,
-)
+) {
+    public val archived: Boolean get() = completionStatus != null
+
+    public constructor(
+        rootAgentId: AgentId, runnerKind: SessionRunnerKind = SessionRunnerKind.Responses, name: String?,
+        cwd: String?, environmentId: String, archived: Boolean, hasSchedule: Boolean, running: Boolean,
+        hasPendingAsk: Boolean, awaitingEvent: Boolean, taskStatus: TaskSessionStatus, environmentOnline: Boolean,
+        createdAt: Instant?, updatedAt: Instant?, clientConfigId: String? = null,
+    ) : this(
+        rootAgentId, runnerKind, name, cwd, environmentId, AgentCompletionOutcome.Success.takeIf { archived },
+        hasSchedule, running, hasPendingAsk, awaitingEvent, taskStatus, environmentOnline, createdAt, updatedAt, clientConfigId,
+    )
+}
 
 /** The last four flags describe exact archive/schedule combinations, not overlapping counts. */
 @Serializable

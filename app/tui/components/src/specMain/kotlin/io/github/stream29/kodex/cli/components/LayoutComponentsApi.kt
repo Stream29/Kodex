@@ -159,14 +159,6 @@ public expect fun runningIndicatorLabel(
 @Composable
 public expect fun SettingsStatusButton(onOpenSettings: () -> Unit): Unit
 
-@Composable
-public expect fun WorkingDirectoryStatusButton(
-    columns: Int,
-    workingDirectory: String,
-    enabled: Boolean,
-    onBrowse: () -> Unit,
-): Unit
-
 public expect fun workingDirectoryStatusLabel(
     workingDirectory: String,
     columns: Int,

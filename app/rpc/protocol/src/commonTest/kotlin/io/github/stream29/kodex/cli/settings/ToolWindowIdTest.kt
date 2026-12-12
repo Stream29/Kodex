@@ -17,6 +17,8 @@ class ToolWindowIdTest {
             ToolWindowId.Schedules to "schedules",
             ToolWindowId.SessionConfig to "session_config",
             ToolWindowId.Subagents to "subagents",
+            ToolWindowId.Files to "files",
+            ToolWindowId.Preview to "preview",
         )
         for ((id, name) in names) {
             val encoded = "\"$name\""
@@ -24,7 +26,7 @@ class ToolWindowIdTest {
             assertEquals(id, Json.decodeFromString<ToolWindowId>(encoded))
         }
         assertEquals(ToolWindowId.Sessions, Json.decodeFromString<ToolWindowId>("\"acp_sessions\""))
-        for (id in listOf(ToolWindowId.Tasks, ToolWindowId.Schedules)) {
+        for (id in listOf(ToolWindowId.Tasks, ToolWindowId.Schedules, ToolWindowId.Files)) {
             assertEquals(ToolWindowSide.Left, id.side)
             assertEquals(id, id.toggle(ToolWindowId.Sessions))
             assertEquals(ToolWindowId.Sessions, ToolWindowId.Sessions.toggle(id))
@@ -39,5 +41,8 @@ class ToolWindowIdTest {
         assertFailsWith<IllegalArgumentException> { ToolWindowId.SessionConfig.toggle(ToolWindowId.Sessions) }
         assertEquals(ToolWindowSide.Right, ToolWindowId.Subagents.side)
         assertEquals(ToolWindowId.Subagents, ToolWindowId.Subagents.toggle(ToolWindowId.HistoryIndex))
+        assertEquals(ToolWindowSide.Right, ToolWindowId.Preview.side)
+        assertEquals(ToolWindowId.Preview, ToolWindowId.Preview.toggle(ToolWindowId.HistoryIndex))
+        assertNull(ToolWindowId.Preview.toggle(ToolWindowId.Preview))
     }
 }

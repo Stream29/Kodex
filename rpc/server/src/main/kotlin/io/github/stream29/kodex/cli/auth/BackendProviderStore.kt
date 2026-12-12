@@ -11,6 +11,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.ProviderSummary
@@ -20,6 +21,7 @@ import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.BackendSettingsStore
+import io.github.stream29.kodex.openai.BuiltInModelCatalog
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.ModelCatalogSource
@@ -30,6 +32,9 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.applyModelOverrides
+import io.github.stream29.kodex.openai.enrichModelCatalog
+import io.github.stream29.kodex.openai.resolveModelInfo
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageState
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageStore
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
@@ -41,7 +46,6 @@ import io.github.stream29.kodex.openai.modelcatalog.MultiProviderModelCatalogMan
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ProviderCatalogConfig
 import io.github.stream29.kodex.openai.modelcatalog.ownedMultiProviderModelCatalogManager
-import io.github.stream29.kodex.openai.modelcatalog.resolveModelInfo
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.server.globalRejection
 import io.github.stream29.kodex.rpc.server.credentialFailure
@@ -97,6 +101,7 @@ public class BackendProviderStore(
 ) : AutoCloseable {
     private val childScope = owner.supervisorChildScope()
     private val writes = Mutex()
+    private val providerMutations = Mutex()
     private val usageResetMutex = Mutex()
     private val loadedRecords = linkedMapOf<String, StoredProvider>()
 
@@ -133,7 +138,7 @@ public class BackendProviderStore(
                     val snap = snapshots[summary.id]
                     ProviderCatalogEntry(
                         provider = summary,
-                        models = snap?.models.orEmpty(),
+                        baseModels = snap?.models.orEmpty(),
                         catalogStatus = snap?.status ?: ModelCatalogStatus(
                             source = ModelCatalogSource.BuiltIn,
                             modelCount = 0,
@@ -207,12 +212,9 @@ public class BackendProviderStore(
     }
 
     public suspend fun resolveSessionTitleTarget(): ProviderTarget? = writes.withLock {
-        val explicitId = settingsStore.settings.value.sessionTitle.providerId
-        val record = if (explicitId != null) {
-            loadedRecords[explicitId]?.takeIf { ProviderCapability.Llm in it.capabilities }
-        } else {
-            loadedRecords.values.firstOrNull { ProviderCapability.Llm in it.capabilities && it.health == ProviderHealth.Active }
-        } ?: return@withLock null
+        val explicitId = settingsStore.settings.value.sessionTitle.providerId ?: return@withLock null
+        val record = loadedRecords[explicitId]?.takeIf { ProviderCapability.Llm in it.capabilities }
+            ?: return@withLock null
         record.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
     }
 
@@ -249,17 +251,27 @@ public class BackendProviderStore(
     }
 
     public fun modelsForProvider(providerId: String?): List<ModelInfo> {
-        val targetId = providerId ?: defaultCatalogProviderId()
-        return targetId?.let { catalogManager.snapshots.value[it]?.models }.orEmpty()
+        val targetId = providerId ?: defaultCatalogProviderId() ?: return emptyList()
+        val summary = mutableProviders.value.firstOrNull { it.id == targetId }
+        val base = catalogManager.snapshots.value[targetId]?.models.orEmpty()
+        val rules = summary?.modelOverrides.orEmpty()
+        return base.map { applyModelOverrides(rules, it) }
     }
 
     public fun resolveModelInfo(providerId: String?, model: OpenAiModelId): ModelInfo {
         val targetId = providerId ?: defaultCatalogProviderId()
-        return if (targetId != null) {
-            catalogManager.resolve(targetId, model)
-        } else {
-            resolveModelInfo(mutableDefaultModels.value, model)
+        if (targetId != null) {
+            val summary = mutableProviders.value.firstOrNull { it.id == targetId }
+            val rules = summary?.modelOverrides.orEmpty()
+            val baseModels = catalogManager.snapshots.value[targetId]?.models
+                ?: if (summary != null) {
+                    enrichModelCatalog(BuiltInModelCatalog, summary.extraModelIds, enrichWithBuiltIn = true)
+                } else {
+                    BuiltInModelCatalog
+                }
+            return resolveModelInfo(baseModels, model, rules)
         }
+        return resolveModelInfo(BuiltInModelCatalog, model)
     }
 
     private fun defaultCatalogProviderId(): String? {
@@ -316,9 +328,10 @@ public class BackendProviderStore(
     public suspend fun commitOAuthLogin(
         target: OpenAiOAuthTarget,
         tokens: OpenAiSubscriptionTokens,
-    ): StoredProvider {
+    ): StoredProvider = providerMutations.withLock {
         childScope.ensureActive()
         currentCoroutineContext().ensureActive()
+        val hadAnyLlmBefore = repository.hasLlmProvider()
         val now = clock.now()
         val payload = CredentialWritePayload.fromTokens(tokens, now)
         val committed = when (target) {
@@ -327,40 +340,47 @@ public class BackendProviderStore(
                 ?: throw IllegalStateException("The target OAuth provider no longer exists.")
         }
         syncFromRepository()
-        // If this is the first OAuth provider and toolRouting/newSession/sessionTitle were unset, bind defaults cleanly.
         bindEmptyDefaultsIfNeeded(committed)
-        return committed
+        if (target is OpenAiOAuthTarget.CreateNew) bindFirstTitleProvider(committed, hadAnyLlmBefore)
+        committed
     }
 
     // --- CRUD & Connection Testing ---
 
-    public suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary {
+    public suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary = providerMutations.withLock {
         childScope.ensureActive()
+        val hadAnyLlmBefore = repository.hasLlmProvider()
         val result = repository.upsertCodexApi(request, clock.now())
         val record = unwrapMutation(result, request.id ?: request.label)
         syncFromRepository()
         reconcileSettingsReferences()
         bindEmptyDefaultsIfNeeded(record)
-        return record.toSummary()
+        bindFirstTitleProvider(record, hadAnyLlmBefore)
+        record.toSummary()
     }
 
-    public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary {
+    public suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary = providerMutations.withLock {
         childScope.ensureActive()
+        val hadAnyLlmBefore = repository.hasLlmProvider()
         val result = repository.updateProvider(request, clock.now())
         val record = unwrapMutation(result, request.id)
         syncFromRepository()
         reconcileSettingsReferences()
-        return record.toSummary()
+        bindFirstTitleProvider(record, hadAnyLlmBefore)
+        record.toSummary()
     }
 
-    public suspend fun deleteProvider(providerId: String): Boolean {
+    public suspend fun deleteProvider(providerId: String): Boolean = providerMutations.withLock {
         childScope.ensureActive()
         if (providerId.isBlank()) return false
         val deleted = repository.delete(providerId)
         syncFromRepository()
         reconcileSettingsReferences()
-        return deleted
+        deleted
     }
+
+    private suspend fun ProviderRepository.hasLlmProvider(): Boolean =
+        listAll().any { ProviderCapability.Llm in it.capabilities }
 
     public suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult {
         childScope.ensureActive()
@@ -427,8 +447,13 @@ public class BackendProviderStore(
 
     public suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult {
         childScope.ensureActive()
-        if (writes.withLock { providerId !in loadedRecords }) {
-            throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
+        val record = writes.withLock { loadedRecords[providerId] }
+            ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
+        if (ProviderCapability.Llm !in record.capabilities) {
+            return ModelCatalogRefreshResult(
+                outcome = ModelCatalogRefreshOutcome.Unavailable,
+                status = ModelCatalogStatus(source = ModelCatalogSource.BuiltIn, modelCount = 0),
+            )
         }
         return catalogManager.refresh(providerId)
             ?: throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$providerId' does not exist.")
@@ -492,12 +517,14 @@ public class BackendProviderStore(
 
             for (record in rows) {
                 val target = record.toProviderTarget(defaultChatGptBaseUrl, defaultChatGptAccountBaseUrl)
-                catalogConfigs += ProviderCatalogConfig(
-                    providerId = record.id,
-                    target = target,
-                    customModels = record.customModels,
-                    enrichWithBuiltIn = true,
-                )
+                if (ProviderCapability.Llm in record.capabilities) {
+                    catalogConfigs += ProviderCatalogConfig(
+                        providerId = record.id,
+                        target = target,
+                        extraModelIds = record.extraModelIds,
+                        enrichWithBuiltIn = true,
+                    )
+                }
                 if (record.protocol == ProviderProtocol.ChatGptOAuth) {
                     val existing = usageStores[record.id]
                     if (existing != null) {
@@ -523,7 +550,8 @@ public class BackendProviderStore(
     /**
      * Enforces Section 2.1 reference closure atomically:
      * - `toolRouting.webSearchProviderId` / `imageProviderId` -> `null` when provider deleted or capability disabled
-     * - Responses new-session and title provider IDs -> first remaining LLM provider (or `null`)
+     * - Title provider ID -> `null` when deleted or LLM capability disabled
+     * - Responses new-session provider ID -> first remaining LLM provider (or `null`)
      */
     private suspend fun reconcileSettingsReferences() {
         val snapshot = writes.withLock { loadedRecords.toMap() }
@@ -544,7 +572,7 @@ public class BackendProviderStore(
             } else currentProvider
             val validSessionTitle = current.sessionTitle.providerId?.takeIf { id ->
                 snapshot[id]?.let { ProviderCapability.Llm in it.capabilities } == true
-            } ?: firstLlmId
+            }
 
             val next = current.copy(
                 toolRouting = current.toolRouting.copy(
@@ -568,16 +596,21 @@ public class BackendProviderStore(
             val nextNewSession = if (currentProvider is AgentProviderSelection.Responses && currentProvider.providerId == null &&
                 ProviderCapability.Llm in record.capabilities
             ) currentProvider.copy(providerId = record.id) else currentProvider
-            val nextTitle = current.sessionTitle.providerId
-                ?: record.id.takeIf { ProviderCapability.Llm in record.capabilities }
             current.copy(
                 toolRouting = current.toolRouting.copy(
                     webSearchProviderId = nextWebSearch,
                     imageProviderId = nextImage,
                 ),
                 newSession = current.newSession.copy(providerConfig = nextNewSession),
-                sessionTitle = current.sessionTitle.copy(providerId = nextTitle),
             )
+        }
+    }
+
+    private suspend fun bindFirstTitleProvider(record: StoredProvider, hadAnyLlmBefore: Boolean) {
+        if (hadAnyLlmBefore || ProviderCapability.Llm !in record.capabilities) return
+        settingsStore.update { current ->
+            if (current.sessionTitle.providerId != null) current
+            else current.copy(sessionTitle = current.sessionTitle.copy(providerId = record.id))
         }
     }
 
@@ -641,6 +674,8 @@ public class BackendProviderStore(
                 is ProviderMutationResult.Success -> result.record
                 ProviderMutationResult.LabelConflict ->
                     throw IllegalStateException("A provider named '$explicitLabel' already exists.")
+                ProviderMutationResult.GenerationConflict ->
+                    throw IllegalStateException("Concurrent conflict creating provider '$explicitLabel'.")
                 is ProviderMutationResult.Invalid -> throw IllegalArgumentException(result.message)
                 ProviderMutationResult.NotFound -> throw IllegalStateException("Provider creation failed.")
             }
@@ -658,6 +693,7 @@ public class BackendProviderStore(
             when (val result = repository.createOAuth(id, candidate, payload, now)) {
                 is ProviderMutationResult.Success -> return result.record
                 ProviderMutationResult.LabelConflict -> continue
+                ProviderMutationResult.GenerationConflict -> continue
                 is ProviderMutationResult.Invalid -> throw IllegalArgumentException(result.message)
                 ProviderMutationResult.NotFound -> continue
             }
@@ -671,6 +707,11 @@ public class BackendProviderStore(
             throw globalRejection(BusinessErrorCode.CREDENTIAL_NOT_FOUND, "Provider '$identifier' does not exist.")
         ProviderMutationResult.LabelConflict ->
             throw globalRejection(BusinessErrorCode.CREDENTIAL_LABEL_CONFLICT, "A provider with that label already exists.")
+        ProviderMutationResult.GenerationConflict ->
+            throw globalRejection(
+                BusinessErrorCode.PROVIDER_GENERATION_CONFLICT,
+                "Provider '$identifier' was modified concurrently; reload and retry.",
+            )
         is ProviderMutationResult.Invalid ->
             throw globalRejection(BusinessErrorCode.INVALID_REQUEST, result.message)
     }

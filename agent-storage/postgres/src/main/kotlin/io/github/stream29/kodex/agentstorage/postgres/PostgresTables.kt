@@ -61,7 +61,7 @@ public object AgentsTable : Table("agents") {
     public val rootAgentId: Column<Int> = integer("root_agent_id")
     public val parentAgentId: Column<Int?> =
         integer("parent_agent_id").references(agentId, onDelete = ReferenceOption.CASCADE).nullable()
-    public val completed: Column<Boolean> = bool("completed").default(false)
+    public val completionStatus: Column<String?> = text("completion_status").nullable()
     public val cacheNonce: Column<Long> = long("cache_nonce").default(1L)
     public val turnClock: Column<Long> = long("turn_clock").default(0L)
     public val cwdEnvironment: Column<String> = text("cwd_environment")
@@ -92,18 +92,17 @@ public object SessionCatalogViewTable : Table("session_catalog_view") {
     public val cwdPath: Column<String> = text("cwd_path")
     public val providerConfig: Column<AgentProviderConfig> = registerColumn("provider_config", AgentProviderConfigColumnType())
     public val name: Column<String?> = text("name").nullable()
-    public val archived: Column<Boolean> = bool("archived")
+    public val completionStatus: Column<String?> = text("completion_status").nullable()
     public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()
     public val updatedAt: Column<Instant?> = instantWithTimeZone("updated_at").nullable()
 }
 
-/** Pure derived catalog table for all top-level root sessions (`responses` and `acp`). */
+/** Root session metadata (including the independent title) and derived catalog fields. */
 public object SessionsTable : Table("sessions") {
     public val rootAgentId: Column<Int> = integer("root_agent_id")
     public val cwdEnvironment: Column<String> = text("cwd_environment")
     public val cwdPath: Column<String> = text("cwd_path")
     public val name: Column<String?> = text("name").nullable()
-    public val archived: Column<Boolean> = bool("archived").default(false)
     public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()
     public val updatedAt: Column<Instant?> = instantWithTimeZone("updated_at").nullable()
     public val manuallyRenamed: Column<Boolean> = bool("manually_renamed").default(false)

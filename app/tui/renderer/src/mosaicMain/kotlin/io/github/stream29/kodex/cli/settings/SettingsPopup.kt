@@ -5,6 +5,8 @@ import com.jakewharton.mosaic.LocalTerminalState
 import com.jakewharton.mosaic.layout.*
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.*
+import io.github.stream29.kodex.app.environmentsettings.EnvironmentShellDraft
+import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialog
 import io.github.stream29.kodex.app.hooksettings.HookEditorDraft
 import io.github.stream29.kodex.app.hooksettings.HookSettingsDialog
 import io.github.stream29.kodex.app.mcpsettings.McpEditorDraft
@@ -30,10 +32,7 @@ internal fun BoxScope.SettingsPopup(
 ) {
     val session = rememberChoiceDropdowns(SessionChoiceField.entries.map { it.name })
     val defaults = rememberChoiceDropdowns(DefaultsChoiceField.entries.map { it.name })
-    val preferences = rememberTwoChoiceDropdowns(
-        PreferencesChoiceField.NewLineKey.name,
-        PreferencesChoiceField.SubmitKey.name,
-    )
+    val preferences = rememberChoiceDropdowns(listOf(PreferencesChoiceField.InputKeys.name))
     val title = rememberChoiceDropdowns(TitleChoiceField.entries.map { it.name })
     val providers = rememberChoiceDropdowns(ProvidersChoiceField.entries.map { it.name })
     val tokenRole = rememberTuiDropdownState()
@@ -65,11 +64,6 @@ internal fun rememberChoiceDropdowns(keys: List<String>): SettingsDropdownGroup 
 @Composable
 internal fun rememberTwoChoiceDropdowns(firstKey: String, secondKey: String): SettingsDropdownGroup =
     rememberChoiceDropdowns(listOf(firstKey, secondKey))
-
-@Composable
-internal fun rememberFourChoiceDropdowns(
-    firstKey: String, secondKey: String, thirdKey: String, fourthKey: String,
-): SettingsDropdownGroup = rememberChoiceDropdowns(listOf(firstKey, secondKey, thirdKey, fourthKey))
 
 private class MosaicSettingsRoot(
     private val box: BoxScope,
@@ -112,15 +106,39 @@ private class MosaicSettingsRoot(
         selectedPage: SettingsPage, navigation: List<SettingsNavigationEntry>,
         onSelect: (SettingsPage) -> Unit, onDismiss: () -> Unit,
         banner: @Composable () -> Unit, content: @Composable () -> Unit,
+    ) {
+        Frame(
+            selectedPage = selectedPage,
+            routeKey = Unit,
+            navigation = navigation,
+            onSelect = onSelect,
+            onDismiss = onDismiss,
+            onEscape = onDismiss,
+            banner = banner,
+            content = content,
+        )
+    }
+
+    @Composable
+    override fun Frame(
+        selectedPage: SettingsPage, routeKey: Any, navigation: List<SettingsNavigationEntry>,
+        onSelect: (SettingsPage) -> Unit, onDismiss: () -> Unit, onEscape: () -> Unit,
+        banner: @Composable () -> Unit, content: @Composable () -> Unit,
     ) = with(box) {
         val terminalSize = LocalTerminalState.current.size
         val width = (terminalSize.columns - 4).coerceIn(1, SettingsMaximumWidth)
         val height = (terminalSize.rows - 4).coerceAtLeast(1)
-        val scroll = remember(selectedPage) { ScrollState() }
+        val routeScrolls = remember(selectedPage) { mutableMapOf<Any, ScrollState>() }
+        val scroll = routeScrolls.getOrPut(routeKey) { ScrollState() }
+        LaunchedEffect(selectedPage, routeKey) {
+            if (routeKey == Unit) routeScrolls.keys.retainAll(setOf(Unit))
+            providers.dismissAll()
+        }
         val navigationWidth = SettingsNavigationWidth.coerceAtMost((width - 1).coerceAtLeast(1))
         val contentWidth = (width - navigationWidth).coerceAtLeast(1)
         TuiDialog(
             onDismissRequest = onDismiss,
+            onEscapeRequest = onEscape,
             modifier = Modifier.width(width).height(height).background(SettingsDialogBackground),
         ) {
             Column(Modifier.fillMaxWidth()) {
@@ -138,8 +156,10 @@ private class MosaicSettingsRoot(
                             )
                         }
                     }
-                    SettingsPageViewport(contentWidth, scroll) {
-                        content()
+                    key(selectedPage, routeKey) {
+                        SettingsPageViewport(contentWidth, scroll) {
+                            content()
+                        }
                     }
                 }
                 TuiDialogActionRow(Modifier.fillMaxWidth().background(SettingsActionBackground)) {
@@ -180,7 +200,7 @@ private class MosaicSettingsRoot(
 
     @Composable
     override fun Rename(viewModel: SessionRenameViewModel, onDismiss: () -> Unit) = with(box) {
-        SessionRenamePopup(viewModel, onDismiss, onDismiss, SessionRenamePresentation.Labeled)
+        SessionRenamePopup(viewModel, onDismiss, onDismiss, SessionRenamePresentation.Labeled, onFailure = {})
     }
 
     @Composable
@@ -196,13 +216,15 @@ internal class MosaicHookDialogs(private val box: BoxScope) : HookDialogRenderer
         onDraftChange: ((HookEditorDraft) -> HookEditorDraft) -> Unit, onDismiss: () -> Unit, onSave: () -> Unit,
     ) { with(box) { HookEditorDialog(editor, supportedTypes, environments, onDraftChange, onDismiss, onSave) } }
     @Composable override fun Details(
-        hook: NotificationHook, environments: List<EnvironmentDescriptor>,
+        hook: NotificationHook, environments: List<EnvironmentDescriptor>, operationError: String?,
         onDismiss: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit,
     ) {
-        with(box) { HookDetailsDialog(hook, environments, onDismiss, onEdit, onDelete) }
+        with(box) { HookDetailsDialog(hook, environments, onDismiss, onEdit, onDelete, operationError) }
     }
-    @Composable override fun Deleting(hook: NotificationHook, error: String?, onDismiss: () -> Unit, onConfirm: () -> Unit) {
-        with(box) { HookDeleteConfirmationDialog(hook, onDismiss, onConfirm, error) }
+    @Composable override fun Deleting(
+        hook: NotificationHook, error: String?, deleting: Boolean, onDismiss: () -> Unit, onConfirm: () -> Unit,
+    ) {
+        with(box) { HookDeleteConfirmationDialog(hook, onDismiss, onConfirm, error, deleting) }
     }
 }
 
@@ -232,43 +254,61 @@ internal fun BoxScope.HookDetailsDialog(
     onDismiss: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
+    operationError: String? = null,
 ) {
-    HookDetailsContent(hook, environments, onDismiss, onEdit, onDelete) { title, dismiss, content ->
+    HookDetailsContent(hook, environments, operationError, onDismiss, onEdit, onDelete) { title, dismiss, content ->
         SettingsModalDialogFrame(title, 72, dismiss, content)
     }
 }
 
 @Composable
 internal fun BoxScope.HookDeleteConfirmationDialog(
-    hook: NotificationHook, onDismiss: () -> Unit, onConfirm: () -> Unit, error: String? = null,
+    hook: NotificationHook, onDismiss: () -> Unit, onConfirm: () -> Unit, error: String? = null, deleting: Boolean = false,
 ) {
-    HookDeleteContent(hook, error, onDismiss, onConfirm) { title, dismiss, content ->
+    HookDeleteContent(hook, error, deleting, onDismiss, onConfirm) { title, dismiss, content ->
         SettingsModalDialogFrame(title, 56, dismiss, content)
     }
 }
 
 internal class MosaicEnvironmentDialogs(private val box: BoxScope) : EnvironmentDialogRenderer {
     @Composable override fun Details(
-        environment: EnvironmentDescriptor,
+        details: EnvironmentSettingsDialog.Details,
         onDismiss: () -> Unit,
         onEdit: () -> Unit,
         onDelete: () -> Unit,
+        onRefreshShells: () -> Unit,
+        onSetDefaultShell: (String?) -> Unit,
+        onAddShell: () -> Unit,
+        onEditShell: (String) -> Unit,
+        onDeleteShell: (String) -> Unit,
     ) {
         with(box) {
-            EnvironmentDetailsContent(environment, onDismiss, onEdit, onDelete) { title, dismiss, content ->
-                SettingsModalDialogFrame(title, 64, dismiss, content)
+            val renderer = remember { MosaicSettingsRenderer(emptyMap()) }
+            EnvironmentDetailsContent(
+                details = details,
+                renderer = renderer,
+                onDismiss = onDismiss,
+                onEdit = onEdit,
+                onDelete = onDelete,
+                onRefreshShells = onRefreshShells,
+                onSetDefaultShell = onSetDefaultShell,
+                onAddShell = onAddShell,
+                onEditShell = onEditShell,
+                onDeleteShell = onDeleteShell,
+            ) { title, dismiss, content ->
+                SettingsModalDialogFrame(title, 76, dismiss, content)
             }
         }
     }
 
     @Composable override fun Editor(
-        editor: io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialog.Editing,
+        editor: EnvironmentSettingsDialog.Editing,
         onDisplayNameChange: (String) -> Unit,
         onDismiss: () -> Unit,
         onSave: () -> Unit,
     ) {
         with(box) {
-            val renderer = MosaicSettingsRenderer(emptyMap())
+            val renderer = remember { MosaicSettingsRenderer(emptyMap()) }
             EnvironmentEditorContent(editor, renderer, onDisplayNameChange, onDismiss, onSave) { title, dismiss, content ->
                 SettingsModalDialogFrame(title, 64, dismiss, content)
             }
@@ -290,14 +330,14 @@ internal class MosaicEnvironmentDialogs(private val box: BoxScope) : Environment
     }
 
     @Composable override fun Connecting(
-        connecting: io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialog.Connecting,
+        connecting: EnvironmentSettingsDialog.Connecting,
         onDisplayNameChange: (String) -> Unit,
         onForegroundChange: (Boolean) -> Unit,
         onDismiss: () -> Unit,
         onGenerate: () -> Unit,
     ) {
         with(box) {
-            val renderer = MosaicSettingsRenderer(emptyMap())
+            val renderer = remember { MosaicSettingsRenderer(emptyMap()) }
             EnvironmentConnectContent(
                 connecting = connecting,
                 renderer = renderer,
@@ -312,8 +352,31 @@ internal class MosaicEnvironmentDialogs(private val box: BoxScope) : Environment
         }
     }
 
-    @Composable override fun CopyableText(value: String, copyLabel: String) {
-        MosaicCopyableText(MosaicSettingsRenderer(emptyMap()), value, copyLabel)
+    @Composable override fun ShellEditor(
+        editor: EnvironmentSettingsDialog.EditingShell,
+        onDraftChange: ((EnvironmentShellDraft) -> EnvironmentShellDraft) -> Unit,
+        onDismiss: () -> Unit,
+        onSave: () -> Unit,
+    ) {
+        with(box) {
+            val renderer = rememberChoiceDropdowns(EnvironmentShellChoiceField.entries.map { it.name }).renderer
+            EnvironmentShellEditorContent(editor, renderer, onDraftChange, onDismiss, onSave) { title, dismiss, content ->
+                SettingsModalDialogFrame(title, 80, dismiss, content)
+            }
+            with(renderer) { Menus() }
+        }
+    }
+
+    @Composable override fun DeletingShell(
+        deleting: EnvironmentSettingsDialog.DeletingShell,
+        onDismiss: () -> Unit,
+        onConfirm: () -> Unit,
+    ) {
+        with(box) {
+            EnvironmentShellDeleteContent(deleting, onDismiss, onConfirm) { title, dismiss, content ->
+                SettingsModalDialogFrame(title, 60, dismiss, content)
+            }
+        }
     }
 }
 
@@ -324,19 +387,22 @@ internal class MosaicMcpDialogs(private val box: BoxScope) : McpDialogRenderer {
         onDismiss: () -> Unit, onSave: () -> Unit,
     ) { with(box) { McpServerEditorDialog(editor, environments, onDraftChange, onDismiss, onSave) } }
     @Composable override fun Details(
-        server: McpServerSettingsState, onDismiss: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit,
+        server: McpServerSettingsState, environments: List<EnvironmentDescriptor>, operationError: String?, settingEnabled: Boolean,
+        onDismiss: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit,
         onSetEnabled: () -> Unit, onLogin: () -> Unit, onCancelLogin: () -> Unit, onLogout: () -> Unit, onReconnect: () -> Unit,
         manualAuthorization: McpManualAuthorization?,
     ) {
         with(box) {
             McpServerDetailsDialog(
                 server, onDismiss, onEdit, onDelete, onSetEnabled,
-                onLogin, onCancelLogin, onLogout, onReconnect, manualAuthorization,
+                onLogin, onCancelLogin, onLogout, onReconnect, manualAuthorization, environments, operationError, settingEnabled,
             )
         }
     }
-    @Composable override fun Deleting(server: McpServerSettingsState, error: String?, onDismiss: () -> Unit, onConfirm: () -> Unit) {
-        with(box) { McpDeleteConfirmationDialog(server, onDismiss, onConfirm, error) }
+    @Composable override fun Deleting(
+        server: McpServerSettingsState, error: String?, deleting: Boolean, onDismiss: () -> Unit, onConfirm: () -> Unit,
+    ) {
+        with(box) { McpDeleteConfirmationDialog(server, onDismiss, onConfirm, error, deleting) }
     }
 }
 
@@ -358,9 +424,13 @@ internal fun BoxScope.McpServerDetailsDialog(
     server: McpServerSettingsState, onDismiss: () -> Unit, onEdit: () -> Unit, onDelete: () -> Unit,
     onSetEnabled: () -> Unit, onLogin: () -> Unit, onCancelLogin: () -> Unit, onLogout: () -> Unit, onReconnect: () -> Unit,
     manualAuthorization: McpManualAuthorization? = null,
+    environments: List<EnvironmentDescriptor> = emptyList(),
+    operationError: String? = null,
+    settingEnabled: Boolean = false,
 ) {
     McpDetailsContent(
-        server, onDismiss, onEdit, onDelete, onSetEnabled, onLogin, onCancelLogin, onLogout, onReconnect,
+        server, environments, operationError, settingEnabled,
+        onDismiss, onEdit, onDelete, onSetEnabled, onLogin, onCancelLogin, onLogout, onReconnect,
         manualAuthorization = manualAuthorization,
     ) { title, dismiss, content ->
         SettingsModalDialogFrame(title, 84, dismiss, content)
@@ -369,9 +439,9 @@ internal fun BoxScope.McpServerDetailsDialog(
 
 @Composable
 internal fun BoxScope.McpDeleteConfirmationDialog(
-    server: McpServerSettingsState, onDismiss: () -> Unit, onConfirm: () -> Unit, error: String? = null,
+    server: McpServerSettingsState, onDismiss: () -> Unit, onConfirm: () -> Unit, error: String? = null, deleting: Boolean = false,
 ) {
-    McpDeleteContent(server, error, onDismiss, onConfirm) { title, dismiss, content ->
+    McpDeleteContent(server, error, deleting, onDismiss, onConfirm) { title, dismiss, content ->
         SettingsModalDialogFrame(title, 56, dismiss, content)
     }
 }
@@ -379,7 +449,7 @@ internal fun BoxScope.McpDeleteConfirmationDialog(
 @Composable
 internal fun BoxScope.SettingsModalDialogFrame(
     title: String, maximumWidth: Int, onDismiss: () -> Unit, content: @Composable () -> Unit,
-    scrollContent: Boolean = false,
+    scrollContent: Boolean = true,
 ) {
     val size = LocalTerminalState.current.size
     val width = (size.columns - 4).coerceIn(1, maximumWidth)

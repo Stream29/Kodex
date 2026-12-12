@@ -14,6 +14,7 @@ import io.github.stream29.kodex.utils.processclient.ProcessClient
 import io.github.stream29.kodex.utils.processclient.adoptNativeProcessStream
 import io.github.stream29.kodex.utils.processclient.watchNativeProcessExit
 import io.github.stream29.kodex.utils.shellclient.cinterop.kodex_open_shell_pty
+import io.github.stream29.kodex.utils.shellclient.cinterop.kodex_disable_pty_echo
 import io.github.stream29.kodex.utils.shellclient.cinterop.kodex_spawn_pty_shell
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CPointer
@@ -21,6 +22,7 @@ import kotlinx.cinterop.CPointerVar
 import kotlinx.cinterop.IntVar
 import kotlinx.cinterop.alloc
 import kotlinx.cinterop.allocArray
+import kotlinx.cinterop.cstr
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
 import kotlinx.cinterop.set
@@ -44,34 +46,28 @@ import kotlinx.io.Buffer
 import kotlinx.io.IOException
 import kotlinx.io.readByteArray
 import platform.posix.close
+import platform.posix.EACCES
+import platform.posix.ENOENT
+import platform.posix.ENOTDIR
+import platform.posix.strerror
+import kotlinx.cinterop.toKString
 
 internal actual class PlatformShellClient actual constructor(
     scope: CoroutineScope,
-) :
-    CoroutineScope by scope,
-    ShellClient {
+) : CoroutineScope by scope, AutoCloseable {
     private val processClient = scope.ProcessClient()
 
-    actual override suspend fun start(command: ShellProcessCommand): ProcessSession =
+    actual suspend fun start(command: RawProcessCommand, markers: ShellMarkers?): ProcessSession =
         this@PlatformShellClient.acquireShellSession(Dispatchers.IO) {
             this@PlatformShellClient.requireOpen()
-            if (command.command.isBlank()) throw ProcessException("Process command must not be blank.")
             if (command.tty) {
                 startPosixPtyProcess(
-                    invocation = command.shell.invocation(
-                        command = command.command,
-                        workingDirectory = command.workingDirectory,
-                        login = command.login,
-                    ),
-                    environment = command.environment,
+                    command = command,
                     parentScope = this@PlatformShellClient,
+                    markers = markers,
                 )
             } else {
-                this@PlatformShellClient.startPipeProcess(
-                    client = processClient,
-                    invocation = command.shell.invocation(command.command, command.login),
-                    command = command,
-                )
+                startPipeProcess(processClient, command, markers)
             }
         }
 
@@ -81,9 +77,9 @@ internal actual class PlatformShellClient actual constructor(
 }
 
 private suspend fun startPosixPtyProcess(
-    invocation: ShellInvocation,
-    environment: Map<String, String>,
+    command: RawProcessCommand,
     parentScope: CoroutineScope,
+    markers: ShellMarkers?,
 ): ProcessSession {
     val (master, slave) = memScoped {
         val masterFd = alloc<IntVar>()
@@ -96,26 +92,41 @@ private suspend fun startPosixPtyProcess(
     var exit: NativeProcessExit? = null
     var slaveOpen = true
     try {
+        if (markers != null) {
+            val result = kodex_disable_pty_echo(slave)
+            if (result != 0) throw ProcessException("Failed to disable PTY echo: errno $result.")
+        }
         // Adopt before fork so failed reactor setup cannot leave a child to reap.
         val terminal = adoptNativeProcessStream(master.toLong(), terminal = true)
         endpoint = terminal
         val readyTerminal = terminal as NativeReadyProcessStream
-        val child = environment.withPosixEnvironmentOverrides { environmentOverrides, environmentOverrideCount ->
+        val child = command.environment.withPosixEnvironmentOverrides { environmentOverrides, environmentOverrideCount ->
             memScoped {
                 val pid = alloc<IntVar>()
+                val args = listOf(command.executable) + command.argv
+                val argv = allocArray<CPointerVar<ByteVar>>(args.size + 1)
+                args.forEachIndexed { index, arg -> argv[index] = arg.cstr.getPointer(this) }
+                argv[args.size] = null
                 val result = kodex_spawn_pty_shell(
                     pid = pid.ptr,
                     master_fd = master,
                     slave_fd = slave,
                     environment_overrides = environmentOverrides,
                     environment_override_count = environmentOverrideCount,
-                    shell = invocation.executable,
-                    first_argument = invocation.argumentsBeforeCommand.getOrNull(0),
-                    second_argument = invocation.argumentsBeforeCommand.getOrNull(1),
-                    command = invocation.command,
+                    working_directory = command.workingDirectory.toString(),
+                    argv = argv,
                 )
                 if (result != 0) {
-                    throw ProcessException("Failed to start PTY with ${invocation.executable}: error $result.")
+                    val name = when (result) {
+                        ENOENT -> "ENOENT"
+                        EACCES -> "EACCES"
+                        ENOTDIR -> "ENOTDIR"
+                        else -> "errno"
+                    }
+                    throw ProcessException(
+                        "Failed to start ${command.executable} in ${command.workingDirectory}: " +
+                            "$name ($result): ${strerror(result)?.toKString()}",
+                    )
                 }
                 val root = pid.value.toLong()
                 watchNativeProcessExit(root, root)
@@ -124,7 +135,7 @@ private suspend fun startPosixPtyProcess(
         exit = child
         close(slave)
         slaveOpen = false
-        return PosixPtySession(readyTerminal, child, parentScope)
+        return PosixPtySession(readyTerminal, child, parentScope, markers)
     } catch (failure: Throwable) {
         if (slaveOpen) close(slave)
         if (endpoint == null) close(master)
@@ -158,6 +169,7 @@ private class PosixPtySession(
     private val terminal: NativeReadyProcessStream,
     private val child: NativeProcessExit,
     parentScope: CoroutineScope,
+    private val markers: ShellMarkers?,
 ) : ProcessSession {
     private val sessionJob = SupervisorJob(parentScope.coroutineContext[Job])
     override val scope: CoroutineScope = CoroutineScope(parentScope.coroutineContext + sessionJob)
@@ -193,6 +205,7 @@ private class PosixPtySession(
                 stdin.close()
                 stdinWriter.cancel()
                 outputReader.join()
+                markers?.finish()
                 stdout.flush()
                 standardOutput.flush()
                 standardError.flush()
@@ -258,8 +271,10 @@ private class PosixPtySession(
                 val count = terminal.readAtMostTo(output, 8_192L)
                 if (count < 0L) return
                 val chunk = output.readByteArray(count.toInt())
-                stdout.send(chunk)
-                standardOutput.send(chunk)
+                if (markers == null) {
+                    stdout.send(chunk)
+                    standardOutput.send(chunk)
+                } else markers.emit(chunk, stdout, standardOutput)
             }
         } catch (failure: CancellationException) {
             throw failure

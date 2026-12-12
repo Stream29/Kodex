@@ -9,6 +9,7 @@ import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Spacer
 import com.jakewharton.mosaic.ui.Text
+import com.jakewharton.mosaic.ui.UnderlineStyle
 import io.github.stream29.kodex.cli.components.TuiInteractionStyle
 import io.github.stream29.kodex.cli.components.TuiPressable
 import io.github.stream29.kodex.cli.components.TuiTheme
@@ -54,7 +55,7 @@ private fun ToolWindowBarButton(
         modifier = Modifier.background(if (selected) colors.secondaryContainer else colors.surfaceContainer),
         onClick = { onToggle(button.id) },
         focusRequester = focus,
-    ) { _, hovered, pressed ->
+    ) { isFocused, hovered, pressed ->
         Text(
             value = button.label,
             color = if (selected) colors.onSecondaryContainer else colors.onSurface,
@@ -64,7 +65,9 @@ private fun ToolWindowBarButton(
                 selected = selected,
                 idleTextStyle = TuiTheme.typography.label,
                 interactionStyle = TuiInteractionStyle.PreserveColors,
+                focused = isFocused,
             ),
+            underlineStyle = if (isFocused) UnderlineStyle.Straight else UnderlineStyle.Unspecified,
         )
     }
 }

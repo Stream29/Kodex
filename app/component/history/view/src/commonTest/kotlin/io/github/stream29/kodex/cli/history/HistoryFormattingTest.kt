@@ -1,8 +1,7 @@
 package io.github.stream29.kodex.cli.history
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlin.test.assertEquals
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.microseconds
@@ -16,11 +15,17 @@ val historyFormattingTest by testSuite {
         assertEquals(" +Infinity", Duration.INFINITE.historyElapsedSuffix())
     }
     test("recorded command context omits known defaults but preserves explicit zero and whitespace") {
-        assertEquals("exec_command; yield_time_ms=10000", ExecCommandArguments("pwd", name = "Check cwd", yieldTimeMillis = 10_000).expandedCommandContext())
-        assertEquals("write_stdin; yield_time_ms=250", WriteStdinArguments(7, yieldTimeMillis = 250).expandedCommandContext())
+        assertEquals("spawn_terminal; timeout=10 seconds", SpawnTerminalArguments("pwd", name = "Check cwd", timeout = 10).expandedCommandContext())
         assertEquals(
-            "exec_command; cwd= ; yield_time_ms=0; max_output_tokens=0",
-            ExecCommandArguments("pwd", name = "Check cwd", workdir = " ", yieldTimeMillis = 0, maxOutputTokens = 0).expandedCommandContext(),
+            "spawn_terminal; cwd= ; timeout=0 seconds; notify_on_exit=false; max_output_tokens=42",
+            SpawnTerminalArguments(
+                cmd = "pwd",
+                name = "Check cwd",
+                timeout = 0,
+                notifyOnExit = false,
+                workdir = " ",
+                maxOutputTokens = 42,
+            ).expandedCommandContext(),
         )
         assertEquals("tool; zero=0; false=false; empty=", compactToolLine("tool", "zero" to 0, "false" to false, "empty" to "", "absent" to null))
     }

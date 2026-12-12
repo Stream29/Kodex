@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -14,7 +15,12 @@ public data class TurnControlAccepted(public val commandId: String)
 
 /** Synchronous success: the addressed agent's completion has been committed. */
 @Serializable
-public data class AgentCompletionReceipt(public val agentId: AgentId)
+public data class AgentCompletionReceipt(public val agentId: AgentId, public val outcome: AgentCompletionOutcome) {
+    public constructor(agentId: AgentId) : this(agentId, AgentCompletionOutcome.Success)
+}
+
+@Serializable
+public data class AgentReopenReceipt(public val agentId: AgentId, public val reopened: Boolean)
 
 /**
  * The caller supplies one stable command ID per intent from admission through reconciliation.

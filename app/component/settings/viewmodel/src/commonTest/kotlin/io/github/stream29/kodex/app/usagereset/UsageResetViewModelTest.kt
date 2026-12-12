@@ -275,8 +275,8 @@ val usageResetViewModelTest by testSuite {
                     assertEquals(listOf("consume", "refresh"), order)
                     val failure = assertIs<UsageResetState.ConsumeFailed>(vm.state.value)
                     assertEquals(option(), failure.option)
-                    assertEquals("IllegalStateException: reply lost", failure.diagnostic)
-                    assertEquals(if (refreshFails) "IllegalStateException: refresh lost" else null, failure.refreshDiagnostic)
+                    assertEquals("Use reset: reply lost", failure.diagnostic)
+                    assertEquals(if (refreshFails) "Refresh usage: refresh lost" else null, failure.refreshDiagnostic)
                     assertEquals(1, deps.refreshes)
                     vm.confirm(confirming)
                     assertEquals(listOf("credit"), deps.consumed)
@@ -291,7 +291,7 @@ val usageResetViewModelTest by testSuite {
         }
     }
 
-    test("all commands including source/page dismissal ineffective during consume and refresh") {
+    test("dismiss and retry are available after consume fails even if usage refresh is pending") {
         runTest {
             val finishConsume = CompletableDeferred<Unit>()
             val finishRefresh = CompletableDeferred<Unit>()
@@ -315,14 +315,16 @@ val usageResetViewModelTest by testSuite {
                 assertIs<UsageResetState.Consuming>(vm.state.value)
                 finishConsume.complete(Unit)
                 runCurrent()
-                val failed = assertIs<UsageResetState.ConsumeFailed>(vm.state.value)
-                ignoredCommands()
-                assertSame(failed, vm.state.value)
+                assertIs<UsageResetState.ConsumeFailed>(vm.state.value)
+                deps.usage.value = usage(listOf(credit))
+                vm.retry()
+                assertIs<UsageResetState.Choosing>(vm.state.value)
+                vm.dismiss()
+                assertEquals(UsageResetState.Hidden, vm.state.value)
                 assertEquals(listOf("credit"), deps.consumed)
                 assertEquals(1, deps.refreshes)
                 finishRefresh.complete(Unit)
                 runCurrent()
-                vm.dismiss()
                 assertEquals(UsageResetState.Hidden, vm.state.value)
             } finally { vm.close() }
         }
@@ -366,7 +368,7 @@ val usageResetViewModelTest by testSuite {
                 vm.refreshChoices()
                 runCurrent()
                 assertEquals(
-                    UsageResetState.PreparationFailedWithDiagnostic("Could not refresh usage: IllegalStateException: refresh failed"),
+                    UsageResetState.PreparationFailedWithDiagnostic("Refresh usage: refresh failed"),
                     vm.state.value,
                 )
                 assertEquals(2, deps.refreshes)
@@ -433,7 +435,7 @@ val usageResetViewModelTest by testSuite {
                 vm.confirm(vm.choose())
                 runCurrent()
                 val failure = assertIs<UsageResetState.ConsumeFailed>(vm.state.value)
-                assertEquals("IllegalStateException: reply lost", failure.diagnostic)
+                assertEquals("Use reset: reply lost", failure.diagnostic)
                 assertNull(failure.refreshDiagnostic)
                 assertEquals(listOf("credit"), deps.consumed)
                 assertEquals(1, deps.refreshes)

@@ -133,6 +133,11 @@ internal fun BoxScope.MosaicTerminalOutput(
     fun scroll(delta: Int): Boolean {
         val current = start ?: return false
         val next = layout.scroll(current, delta, bodyHeight)
+        if (delta > 0 && next == layout.start(null, bodyHeight)) {
+            if (pausedAt == null && next == current) return false
+            pausedAt = null
+            return true
+        }
         if (next == current) return false
         pausedAt = layout.anchor(next)
         return true

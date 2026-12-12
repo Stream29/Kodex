@@ -30,7 +30,7 @@ val offscreenUnifiedCatalogsTest by testSuite {
     val builtIn = AgentId(31)
     val acp = AgentId(30)
     for (tasks in listOf(false, true)) {
-        test("${if (tasks) "Tasks" else "Sessions"} has orthogonal filters and routes unified sessions with ACP badge") { offscreenTest {
+        test("${if (tasks) "Tasks" else "Sessions"} has orthogonal filters and routes unified sessions without a runner badge") { offscreenTest {
             val entries = listOf(
                 unifiedFixtureEntry(acp, "Review pending", TaskSessionStatus.AwaitingReply, running = true, online = false, runnerKind = SessionRunnerKind.Acp),
                 unifiedFixtureEntry(builtIn, "Run build", TaskSessionStatus.Running, updatedMinutesAgo = 5),
@@ -42,6 +42,14 @@ val offscreenUnifiedCatalogsTest by testSuite {
                     archived = true, scheduled = true, runnerKind = SessionRunnerKind.Acp),
             )
             val fixture = UnifiedCatalogFixture(entries)
+            if (!tasks) fixture.environments.value = listOf(EnvironmentDescriptor(
+                environmentId = EnvironmentId("fixture-host"),
+                displayName = "fixture-host",
+                osPlatform = OsPlatform.Linux,
+                hostname = "fixture-host",
+                capabilities = EnvironmentCapabilities(),
+                status = EnvironmentStatus.Online,
+            ))
             val scope = CoroutineScope(currentCoroutineContext())
             val groups = createSessionGroupsViewModel(scope, fixture, fixture)
             val taskCatalog = createTasksCatalogViewModel(scope, fixture, fixture)
@@ -53,7 +61,7 @@ val offscreenUnifiedCatalogsTest by testSuite {
             try {
                 scene.settle { scene.hasText("Review pending") && scene.hasText("Run build") && scene.hasText("Read notes") }
                 assertFalse(scene.hasText("Retired build") || scene.hasText("Daily build") || scene.hasText("Retired reminder"))
-                assertTrue(scene.hasText("ACP"))
+                assertFalse(scene.hasText("ACP"))
                 assertFalse(scene.hasText("ACP: Review pending"))
                 val review = scene.text("Review pending").boundsInWindow
                 val runRowAllTexts = scene.nodes()
@@ -81,12 +89,12 @@ val offscreenUnifiedCatalogsTest by testSuite {
                     assertFalse("fixture-host" in runRowTexts, "Task row must not repeat environment name: $runRowTexts")
                 } else {
                     scene.clickDescription("New session in fixture-host")
-                    scene.clickDescription("New session in /work/project (fixture-host)")
+                    scene.clickDescription("New session in /work/project")
                     scene.settle { fixture.newSessions.size == 2 }
                     assertEquals(listOf<Pair<String?, String?>>("fixture-host" to null, "fixture-host" to "/work/project"), fixture.newSessions)
-                    scene.clickDescription("/work/project (fixture-host)")
+                    scene.clickDescription("/work/project")
                     scene.settle { !scene.hasText("Review pending") }
-                    scene.clickDescription("/work/project (fixture-host)")
+                    scene.clickDescription("/work/project")
                     scene.settle { scene.hasText("Review pending") }
                 }
                 scene.click("Review pending")
@@ -101,8 +109,8 @@ val offscreenUnifiedCatalogsTest by testSuite {
                 scene.click("Rename")
                 scene.settle { fixture.renamed == listOf(acp) && !scene.hasText("Rename") }
                 scene.contextText("Run build")
-                scene.settle { scene.hasText("Archive") }
-                scene.click("Archive")
+                scene.settle { scene.hasText("Complete as successful") && scene.hasText("Complete as failed") }
+                scene.click("Complete as successful")
                 scene.settle { fixture.archived == listOf(builtIn to true) }
 
                 val panel = if (tasks) "Tasks" else "Sessions"
@@ -289,7 +297,7 @@ val offscreenUnifiedCatalogsTest by testSuite {
                     }
                     assertTrue("8m" in rowTexts(runningBuiltIn), "${rowTexts(runningBuiltIn)}")
                     assertFalse("6m" in rowTexts(awaitingAcp), "${rowTexts(awaitingAcp)}")
-                    assertTrue("ACP" in rowTexts(awaitingAcp), "${rowTexts(awaitingAcp)}")
+                    assertFalse("ACP" in rowTexts(awaitingAcp), "${rowTexts(awaitingAcp)}")
                     assertTrue(rowTexts(noTimestamp).none { it.endsWith("m") || it == "Now" }, "${rowTexts(noTimestamp)}")
 
                     // Running session's context menu still exposes both Created at and Updated at.
@@ -305,6 +313,14 @@ val offscreenUnifiedCatalogsTest by testSuite {
                             it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { t -> t.text.startsWith("Updated at: ") }
                         },
                     )
+                    assertFalse(scene.hasText("Delete"))
+                    fixture.entries = fixture.entries.map {
+                        if (it.rootAgentId == awaitingAcp) it.copy(running = false, updatedAt = Clock.System.now() - 4.minutes)
+                        else it
+                    }
+                    fixture.bumpNonce()
+                    scene.settle(waitForIdle = false) { scene.hasText("Delete") }
+                    assertTrue(scene.hasText("Rename"), "Refreshing the same row must not close its menu")
                     scene.click("Rename")
                     scene.settle(waitForIdle = false) { !scene.hasText("Rename") }
 

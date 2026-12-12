@@ -2,7 +2,7 @@ package io.github.stream29.kodex.cli.pathpicker
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.app.pathpicker.contract.*
-import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
+import io.github.stream29.kodex.cli.workingdirectory.workspaceDirectoryButtonLabel
 
 @Composable
 public actual fun DirectoryPickerContent(
@@ -25,10 +25,12 @@ public actual fun DirectoryPickerContent(
     // Switching daemons replaces the browser but leaves the same modal mounted.
     key(if (workspace == null) viewModel else Unit) {
         val children = state.visibleChildren
-        val query = state.filterQuery
-        val canNavigate = workspace?.selectionEnabled != false
+        val unavailable = workspace?.currentEnvironmentUnavailable == true
+        val query = if (unavailable) "" else state.filterQuery
+        val canNavigate = !unavailable && workspace?.selectionEnabled != false
         val rows = buildList {
             workspace?.error?.let { add(DirectoryPickerRow("workspace-failure", it, DirectoryPickerRowRole.Error)) }
+            if (unavailable) return@buildList
             if (state.canNavigateUp) add(DirectoryPickerRow(
                 "parent", "..", DirectoryPickerRowRole.Parent, if (canNavigate) viewModel::navigateUp else null,
             ))
@@ -38,6 +40,9 @@ public actual fun DirectoryPickerContent(
                 is DirectoryPickerLoadState.Failed -> {
                     add(DirectoryPickerRow("failure-heading", "Unable to read directory", DirectoryPickerRowRole.Error))
                     add(DirectoryPickerRow("failure", load.failure.message(), DirectoryPickerRowRole.Error))
+                    add(DirectoryPickerRow(
+                        "retry", "Retry", DirectoryPickerRowRole.Action, if (canNavigate) viewModel::retry else null,
+                    ))
                 }
                 is DirectoryPickerLoadState.Ready -> if (children.isEmpty()) {
                     add(DirectoryPickerRow(
@@ -52,22 +57,37 @@ public actual fun DirectoryPickerContent(
                 }
             }
         }
-        val envId = if (workspace == null) viewModel.environmentId.trim() else ""
         val resolvedEnvLabel = environmentLabel?.takeIf(String::isNotBlank)
-        val title = (resolvedEnvLabel ?: envId).takeIf(String::isNotBlank)
-            ?.let { "Select directory ($it)" } ?: "Select directory"
+        val choices = workspace?.choices.orEmpty()
+        val showEnvironmentField = choices.isNotEmpty() || unavailable
         val loadedDirectory = (state.loadState as? DirectoryPickerLoadState.Ready)?.directory
         val listingIdentity = if (workspace == null) loadedDirectory else
             loadedDirectory?.let { "${viewModel.environmentId}\u0000$it" }
         renderer.Dialog(
             DirectoryPickerPresentation(
-                title, if (workspace == null) state.currentDirectory else formatWorkspaceDirectory(resolvedEnvLabel, state.currentDirectory),
-                listingIdentity,
-                query, rows, "Select", "Cancel", envId, resolvedEnvLabel,
-                workspace?.choices.orEmpty(), workspace?.onChooseEnvironment, workspace?.selectionEnabled ?: true,
+                title = if (choices.isEmpty()) "Select directory" else "Select workspace",
+                directory = when {
+                    showEnvironmentField -> state.currentDirectory
+                    workspace != null || resolvedEnvLabel != null || viewModel.environmentId.isNotBlank() ->
+                        workspaceDirectoryButtonLabel(resolvedEnvLabel, state.currentDirectory)
+                    else -> state.currentDirectory
+                },
+                listingIdentity = listingIdentity,
+                filter = query,
+                rows = rows,
+                selectLabel = "Select",
+                cancelLabel = "Cancel",
+                environmentLabel = resolvedEnvLabel,
+                environmentChoices = choices,
+                onChooseEnvironment = workspace?.onChooseEnvironment,
+                selectionEnabled = canNavigate,
+                currentEnvironmentUnavailable = unavailable,
+                currentEnvironmentStatusLabel = workspace?.currentEnvironmentStatusLabel,
             ),
             onDismiss = onDismissRequest,
-            onEscape = { if (viewModel.state.value.filterQuery.isEmpty()) onDismissRequest() else viewModel.clearFilter() },
+            onEscape = {
+                if (unavailable || viewModel.state.value.filterQuery.isEmpty()) onDismissRequest() else viewModel.clearFilter()
+            },
             onConfirm = { if (canNavigate) viewModel.confirm() },
             onNavigateUp = { if (canNavigate) viewModel.navigateUp() },
             onFilter = { if (canNavigate) viewModel.updateFilter(it) },

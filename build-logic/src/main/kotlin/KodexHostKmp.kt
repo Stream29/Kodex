@@ -8,7 +8,8 @@ import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeTest
 
 internal fun Project.configureCoordinates() {
     group = "io.github.stream29"
-    version = "0.13.4"
+    // Keep Gradle's default, stable version for internal project dependencies.
+    // Release metadata is supplied separately by kodexReleaseVersion.
 }
 
 internal fun KotlinMultiplatformExtension.configureCompiler() {

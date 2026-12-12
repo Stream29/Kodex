@@ -34,10 +34,10 @@ import io.github.stream29.kodex.app.ui.compose.EditorPopup as Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.navigationevent.NavigationEventInfo
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
-import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
@@ -57,10 +57,12 @@ internal fun CatalogContextMenu(
     onDelete: (() -> Unit)?,
     onRename: (() -> Unit)? = null,
     mayRestore: () -> Boolean = { true },
+    onCompleteFailed: (() -> Unit)? = null,
 ) {
     val graphical = origin as ComposeCatalogOrigin
-    val valid = graphical.isPlaced && graphical.item == entry
-    restoration.Track(origin, graphical.fallback, mayRestore) { graphical.isPlaced && graphical.item == entry }
+    fun isCurrent() = graphical.isPlaced && graphical.identity == entry.rootAgentId
+    val valid = isCurrent()
+    restoration.Track(origin, graphical.fallback, mayRestore, ::isCurrent)
     LaunchedEffect(origin, valid) { if (!valid) onDismiss() }
     if (!valid) return
     val bounds = graphical.bounds ?: return
@@ -68,21 +70,20 @@ internal fun CatalogContextMenu(
         var available by remember { mutableStateOf(true) }
         DisposableEffect(Unit) { onDispose { available = false } }
         fun run(command: () -> Unit) {
-            if (!available || !graphical.isPlaced || graphical.item != entry) return
+            if (!available || !isCurrent()) return
             available = false
             command()
         }
         CatalogMenuPopup(origin, bounds, graphical.point, onDismiss = { run(onDismiss) }) { first ->
             UiText(entry.title, UiTextRole.Title)
             UiText("Index: ${entry.displayId}", UiTextRole.Supporting)
-            entry.acpRunnerLabel?.let { UiText("Runner: $it", UiTextRole.Supporting) }
             entry.environmentDisplayLabel?.let { UiText("Environment: $it", UiTextRole.Supporting) }
             val zone = TimeZone.currentSystemDefault()
             entry.createdAt?.let { UiText("Created at: ${formatPopupTimestamp(it, zone)}", UiTextRole.Supporting) }
             entry.updatedAt?.let { UiText("Updated at: ${formatPopupTimestamp(it, zone)}", UiTextRole.Supporting) }
             HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
             SessionMenuActions(entry.archived, first, onRename?.let { { run(it) } },
-                { run(onToggleArchived) }, onDelete?.let { { run(it) } })
+                { run(onToggleArchived) }, onDelete?.let { { run(it) } }, onCompleteFailed?.let { { run(it) } })
         }
     }
 }
@@ -94,9 +95,16 @@ internal fun SessionMenuActions(
     onRename: (() -> Unit)?,
     onToggleArchived: () -> Unit,
     onDelete: (() -> Unit)?,
+    onCompleteFailed: (() -> Unit)? = null,
 ) {
     if (onRename != null) SidebarMenuAction("Rename", onRename, first)
-    SidebarMenuAction(if (archived) "Unarchive" else "Archive", onToggleArchived, first.takeIf { onRename == null })
+    val label = if (onCompleteFailed == null) {
+        if (archived) "Unarchive" else "Archive"
+    } else if (archived) "Reopen" else "Complete as successful"
+    SidebarMenuAction(label, onToggleArchived, first.takeIf { onRename == null })
+    if (!archived && onCompleteFailed != null) {
+        SidebarMenuAction("Complete as failed", onCompleteFailed, destructive = true)
+    }
     if (onDelete != null) {
         HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
         SidebarMenuAction("Delete", onDelete, destructive = true)
@@ -162,25 +170,27 @@ internal fun CatalogRow(
 ) {
     val time = entry.visibleUpdatedAt?.let { sidebarRelativeTime(it, Clock.System.now()) }
     val awaitingEvent = taskStatus == TaskSessionStatus.AwaitingEvent
-    val isAcp = entry.runnerKind == SessionRunnerKind.Acp
     SidebarMenuRow(
-        title = entry.title, identity = entry.rootAgentId, item = entry, fallback = fallback, onOpen = onOpen,
+        title = entry.title, identity = entry.rootAgentId, fallback = fallback, onOpen = onOpen,
         selected = selected, onMenu = onMenu,
         semantics = {
             testTag = "session-catalog-row-${entry.rootAgentId}"
             stateDescription = buildList {
-                if (isAcp) add("ACP")
                 if (entry.running) add("Running")
                 if (entry.hasPendingAsk) add("Awaiting reply")
                 if (awaitingEvent) add("Awaiting event")
                 if (entry.offline) add("Offline")
-                if (entry.archived) add("Archived")
+                entry.completionLabel?.let(::add)
                 if (entry.hasSchedule) add("Scheduled")
             }.joinToString("; ")
         },
     ) {
-        SidebarSessionTitle(entry.title, entry.running, time, isAcp = isAcp, selected = selected)
-        SidebarSessionStatus(taskStatus == null && entry.hasPendingAsk, entry.archived, entry.hasSchedule,
+        SidebarSessionTitle(entry.title, entry.running, time)
+        entry.completionLabel?.let { label ->
+            val failure = entry.completionStatus == AgentCompletionOutcome.Failure
+            Text(label, color = if (failure) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        SidebarSessionStatus(taskStatus == null && entry.hasPendingAsk, false, entry.hasSchedule,
             offline = taskStatus != null && entry.offline, awaitingEvent = awaitingEvent)
         if (taskStatus != null) TaskDirectoryContext(entry.cwd)
     }
@@ -190,7 +200,6 @@ internal fun CatalogRow(
 internal fun SidebarMenuRow(
     title: String,
     identity: Any,
-    item: Any,
     fallback: FocusRequester,
     onOpen: () -> Unit,
     onMenu: (ComposeCatalogOrigin) -> Unit,
@@ -199,8 +208,7 @@ internal fun SidebarMenuRow(
     leading: @Composable () -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val anchor = remember(identity, fallback) { CatalogRowAnchor(item, fallback) }
-    SideEffect { anchor.item = item }
+    val anchor = remember(identity, fallback) { CatalogRowAnchor(identity, fallback) }
     val focus = remember(anchor) { FocusRequester() }
     var hovered by remember(anchor) { mutableStateOf(false) }
     var focused by remember(anchor) { mutableStateOf(false) }
@@ -211,7 +219,7 @@ internal fun SidebarMenuRow(
     fun showMenu(point: Offset? = null) {
         val bounds = anchor.bounds ?: return
         val relativePoint = point?.let { anchor.windowOrigin + it - bounds.topLeft }
-        onMenu(ComposeCatalogOrigin(anchor, item, relativePoint))
+        onMenu(ComposeCatalogOrigin(anchor, relativePoint))
     }
     val colors = MaterialTheme.colorScheme
     Row(
@@ -250,14 +258,12 @@ internal fun SidebarMenuRow(
         ) {
             Column(Modifier.fillMaxWidth(), content = content)
         }
-        Box(Modifier.width(26.dp), contentAlignment = Alignment.Center) {
-            val label = "Open menu for $title"
-            if (hovered || focused) {
-                ToolWindowIconButton(label, ToolWindowIcon.Options, { focusRow(); showMenu() }, size = 26.dp)
-            } else {
-                SemanticRowMenuAction(label) {
-                    if (!focusRow()) false else { showMenu(); true }
-                }
+        val label = "Open menu for $title"
+        if (hovered || focused) {
+            ToolWindowIconButton(label, ToolWindowIcon.Options, { focusRow(); showMenu() }, size = 26.dp)
+        } else {
+            SemanticRowMenuAction(label) {
+                if (!focusRow()) false else { showMenu(); true }
             }
         }
     }
@@ -265,7 +271,7 @@ internal fun SidebarMenuRow(
 
 @Composable
 internal fun SidebarSessionTitle(
-    title: String, running: Boolean, trailing: String?, isAcp: Boolean = false, selected: Boolean = false,
+    title: String, running: Boolean, trailing: String?,
 ) {
     val colors = MaterialTheme.colorScheme
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -275,21 +281,6 @@ internal fun SidebarSessionTitle(
         }
         Text(title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
             style = MaterialTheme.typography.labelLarge)
-        if (isAcp) {
-            Spacer(Modifier.width(4.dp))
-            Surface(
-                shape = RoundedCornerShape(4.dp),
-                color = if (selected) colors.onSecondaryContainer else colors.secondaryContainer,
-                contentColor = if (selected) colors.secondaryContainer else colors.onSecondaryContainer,
-            ) {
-                Text(
-                    "ACP",
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-                    style = MaterialTheme.typography.labelSmall,
-                    maxLines = 1,
-                )
-            }
-        }
         if (trailing != null) Text(
             trailing, Modifier.padding(start = 6.dp), maxLines = 1,
             style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
@@ -317,21 +308,20 @@ internal fun SidebarSessionStatus(
     }
 }
 
-internal class CatalogRowAnchor(item: Any, val fallback: FocusRequester) {
-    var item by mutableStateOf(item)
+internal class CatalogRowAnchor(val identity: Any, val fallback: FocusRequester) {
     var bounds by mutableStateOf<Rect?>(null)
     var windowOrigin = Offset.Zero
 }
 
 internal class ComposeCatalogOrigin(
     private val anchor: CatalogRowAnchor,
-    val item: Any,
     val point: Offset?,
 ) : SessionCatalogMenuOrigin {
+    val identity: Any get() = anchor.identity
     val fallback: FocusRequester get() = anchor.fallback
     val bounds: Rect? get() = anchor.bounds
     override val isPlaced: Boolean
-        get() = anchor.item == item && bounds?.let { it.width > 0 && it.height > 0 } == true
+        get() = bounds?.let { it.width > 0 && it.height > 0 } == true
 }
 
 internal fun sidebarRelativeTime(timestamp: Instant, now: Instant): String {

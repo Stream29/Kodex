@@ -11,6 +11,7 @@ import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreference
 import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceDialogToken
 import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsState
 import io.github.stream29.kodex.app.contextsourcesettings.ContextSourceSettingsViewModel
+import io.github.stream29.kodex.app.environmentsettings.EnvironmentShellDraft
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsState
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsViewModel
 import io.github.stream29.kodex.app.hooksettings.HookDialogToken
@@ -24,9 +25,12 @@ import io.github.stream29.kodex.app.mcpsettings.McpSettingsEffect
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsState
 import io.github.stream29.kodex.app.mcpsettings.McpSettingsViewModel
 import io.github.stream29.kodex.app.providerssettings.AcpClientEditorDraft
-import io.github.stream29.kodex.app.providerssettings.ProviderEditorDraft
+import io.github.stream29.kodex.app.providerssettings.AddCodexApiDraft
+import io.github.stream29.kodex.app.providerssettings.CompactionStrategyKind
+import io.github.stream29.kodex.app.providerssettings.ConnectionDraft
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsState
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
+import io.github.stream29.kodex.app.providerssettings.RuleDraft
 import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsState
 import io.github.stream29.kodex.app.sessiontitlesettings.SessionTitleSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.*
@@ -140,15 +144,13 @@ private class StubGlobalSettingsViewModel(
     override val sessionTitleSettings = object : SessionTitleSettingsViewModel {
         override val state = MutableStateFlow(
             SessionTitleSettingsState(
-                enabled = true,
                 effectiveModel = OpenAiModelId("gpt-6-luna"),
                 modelOptions = listOf(OpenAiModelId("gpt-6-luna")),
                 reasoningEffort = ReasoningEffort.Low,
             ),
         )
-        override fun setEnabled(enabled: Boolean) = Unit
         override fun setProviderId(providerId: String?) = Unit
-        override fun setModel(model: OpenAiModelId?) = Unit
+        override fun setModel(model: OpenAiModelId) = Unit
         override fun setReasoningEffort(reasoningEffort: ReasoningEffort) = Unit
         override fun dismissFailure() = Unit
         override fun close() = Unit
@@ -167,27 +169,49 @@ private class StubGlobalSettingsViewModel(
         override val usageReset: StateFlow<UsageResetViewModel?> = MutableStateFlow(null)
         override fun showPage() { events += "providers:show" }
         override fun hidePage() { events += "providers:hide" }
+        override fun openProviderDetail(providerId: String) = Unit
+        override fun openAcpClientDetail(clientId: String) = Unit
+        override fun refreshAcpClientUsage(clientId: String) = Unit
+        override fun navigateToOverview() = Unit
+        override fun handleEscape(): Boolean = false
         override fun dismissDialog(token: Long) = Unit
-        override fun dismissFailure() = Unit
+        override fun reloadDialog(token: Long) = Unit
+        override fun dismissDetailError() = Unit
+        override fun setShowAllEffectiveModels(showAll: Boolean) = Unit
         override fun requestAddChatGptOAuth(label: String?) = Unit
         override fun requestReloginProvider(providerId: String) = Unit
         override fun openAddCodexApi() = Unit
-        override fun openProviderDetails(providerId: String) = Unit
-        override fun openEditProvider(providerId: String) = Unit
-        override fun updateProviderDraft(token: Long, transform: (ProviderEditorDraft) -> ProviderEditorDraft) = Unit
-        override fun saveProviderDraft(token: Long) = Unit
+        override fun updateAddCodexApiDraft(token: Long, transform: (AddCodexApiDraft) -> AddCodexApiDraft) = Unit
+        override fun saveAddCodexApi(token: Long) = Unit
+        override fun openEditConnection(providerId: String) = Unit
+        override fun updateConnectionDraft(token: Long, transform: (ConnectionDraft) -> ConnectionDraft) = Unit
+        override fun saveConnectionDraft(token: Long) = Unit
+        override fun openEditImageModel(providerId: String) = Unit
+        override fun updateImageModelDraft(token: Long, imageModel: String) = Unit
+        override fun saveImageModel(token: Long) = Unit
         override fun toggleProviderCapability(providerId: String, capability: ProviderCapability, enabled: Boolean) = Unit
+        override fun setProviderCompactionKind(providerId: String, kind: CompactionStrategyKind) = Unit
+        override fun setProviderSummaryModel(providerId: String, model: OpenAiModelId?) = Unit
         override fun setProviderCompactionStrategy(providerId: String, strategy: ProviderCompactionStrategy) = Unit
         override fun testProviderConnection(providerId: String) = Unit
         override fun refreshProviderModels(providerId: String) = Unit
         override fun refreshProviderUsage(providerId: String) = Unit
         override fun requestProviderUsageReset(providerId: String) = Unit
         override fun dismissUsageReset() = Unit
+        override fun openAddExtraModel(providerId: String) = Unit
+        override fun updateAddExtraModelDraft(token: Long, modelId: String) = Unit
+        override fun saveAddExtraModel(token: Long) = Unit
+        override fun removeExtraModelId(providerId: String, modelId: OpenAiModelId) = Unit
+        override fun openAddRule(providerId: String) = Unit
+        override fun openEditRule(providerId: String, ruleIndex: Int) = Unit
+        override fun updateRuleDraft(token: Long, transform: (RuleDraft) -> RuleDraft) = Unit
+        override fun saveRuleDraft(token: Long) = Unit
+        override fun moveRuleInDialog(token: Long, delta: Int) = Unit
+        override fun removeRuleInDialog(token: Long) = Unit
         override fun requestDeleteProvider(providerId: String) = Unit
         override fun confirmDeleteProvider(token: Long) = Unit
         override fun refreshAcpClients() = Unit
         override fun openAddAcpClient(defaultEnvironmentId: String?) = Unit
-        override fun openAcpClientDetails(clientId: String) = Unit
         override fun openEditAcpClient(clientId: String) = Unit
         override fun updateAcpClientDraft(token: Long, transform: (AcpClientEditorDraft) -> AcpClientEditorDraft) = Unit
         override fun saveAcpClientDraft(token: Long) = Unit
@@ -216,7 +240,6 @@ private class StubGlobalSettingsViewModel(
         override fun cancelLogin(token: McpDialogToken) = Unit
         override fun dismiss(token: McpDialogToken) = Unit
         override fun hidePage() { events += "mcp:hide" }
-        override fun dismissFailure() = Unit
         override fun close() = Unit
     }
     override val hookSettings = stubHook("hooks:hide")
@@ -224,7 +247,6 @@ private class StubGlobalSettingsViewModel(
     override val environmentSettings = object : EnvironmentSettingsViewModel {
         override val state = MutableStateFlow(EnvironmentSettingsState(emptyList()))
         override val environments: StateFlow<List<EnvironmentDescriptor>> = MutableStateFlow(emptyList())
-        override val revokingEnvironmentIds: StateFlow<Set<EnvironmentId>> = MutableStateFlow(emptySet())
         override fun details(environmentId: EnvironmentId) = Unit
         override fun edit(token: String) = Unit
         override fun updateDisplayName(token: String, displayName: String) = Unit
@@ -235,8 +257,16 @@ private class StubGlobalSettingsViewModel(
         override fun updateConnectDisplayName(token: String, displayName: String) = Unit
         override fun setConnectForeground(token: String, foreground: Boolean) = Unit
         override fun generateConnectCommand(token: String) = Unit
+        override fun refreshShells(token: String) = Unit
+        override fun setDefaultShell(token: String, shellName: String?) = Unit
+        override fun addShell(token: String) = Unit
+        override fun editShell(token: String, shellName: String) = Unit
+        override fun updateShellDraft(token: String, transform: (EnvironmentShellDraft) -> EnvironmentShellDraft) = Unit
+        override fun saveShell(token: String) = Unit
+        override fun requestDeleteShell(token: String, shellName: String) = Unit
+        override fun confirmDeleteShell(token: String) = Unit
         override fun dismiss(token: String) = Unit
-        override fun revokeEnvironment(environmentId: EnvironmentId) = Unit
+        override fun hidePage() = Unit
         override fun close() = Unit
     }
     override val effects: Flow<GlobalSettingsEffect> = emptyFlow()
@@ -258,7 +288,6 @@ private class StubGlobalSettingsViewModel(
         override fun confirmDelete(token: HookDialogToken) = Unit
         override fun dismiss(token: HookDialogToken) = Unit
         override fun hidePage() { events += hideEvent }
-        override fun dismissFailure() = Unit
         override fun close() = Unit
     }
 }
@@ -267,27 +296,11 @@ private class StubSessionSettingsViewModel(
     private val events: MutableList<String>,
     private val closeFailure: Throwable? = null,
 ) : SessionSettingsViewModel {
-    override val state = MutableStateFlow<SessionSettingsState>(SessionSettingsState.Unavailable)
-    override val directoryPicker = MutableStateFlow<SessionWorkingDirectoryPicker?>(null)
+    override val state = MutableStateFlow<SessionSettingsDataState>(SessionSettingsDataState.Unavailable)
     override val rename = MutableStateFlow<SessionSettingsRename?>(null)
-    override fun updateProvider(expectedRevision: Long, providerId: String?) = Unit
-    override fun updateModel(expectedRevision: Long, model: OpenAiModelId) = Unit
-    override fun updateReasoningEffort(expectedRevision: Long, reasoningEffort: ReasoningEffort) = Unit
-    override fun updateServiceTier(expectedRevision: Long, serviceTier: ServiceTier) = Unit
     override fun updateAutoCompactionTokenLimit(expectedRevision: Long, limit: Long?) = Unit
-    override fun updateRequestUserInputMode(expectedRevision: Long, mode: RequestUserInputMode) = Unit
-    override fun selectAcpClient(expectedRevision: Long, clientConfigId: String) = Unit
-    override fun updateAcpConfigOption(expectedRevision: Long, optionId: String, value: String) = Unit
-    override fun reconfigureExecution(
-        expectedRevision: Long,
-        targetCwd: AgentCwd,
-        targetProviderConfig: AgentProviderConfig,
-    ) = Unit
-    override fun requestWorkingDirectory(expectedRevision: Long) = Unit
-    override fun dismissWorkingDirectoryPicker(expected: SessionWorkingDirectoryPicker) = false
     override fun requestRename(expectedRevision: Long) = Unit
     override fun dismissRename(expected: SessionSettingsRename) = false
-    override fun dismissReconfigureError() = Unit
     override fun hidePage() { events += "session:hide" }
     override fun close() {
         events += "session:close"
@@ -303,7 +316,6 @@ private class StubNewSessionSettingsViewModel(
     override val state = MutableStateFlow(
         NewSessionSettingsState(revision = 0, settings = defaults, modelOptions = listOf((defaults.providerConfig as AgentProviderSelection.Responses).model)),
     )
-    override val operationFailure = MutableStateFlow(false)
     override fun selectAcpClient(expectedRevision: Long, clientConfigId: String) = Unit
     override fun hidePage() = Unit
     override fun updateProvider(expectedRevision: Long, providerId: String?) = Unit

@@ -24,6 +24,8 @@ internal fun desktopConnectPage(backendUrl: String, csrf: String): String = """
         button { cursor: pointer; }
         .actions { display: flex; flex-wrap: wrap; gap: .5rem; }
         #code { font: bold 1.25rem monospace; }
+        #error:empty, #status:empty { display: none; }
+        #error { color: #b3261e; white-space: pre-wrap; overflow-wrap: anywhere; }
       </style>
       <script defer src="$DesktopConnectPath/script.js"></script>
     </head>
@@ -41,6 +43,7 @@ internal fun desktopConnectPage(backendUrl: String, csrf: String): String = """
           <div class="actions">
             <button type="submit" value="password">Sign in with password</button>
             <button type="submit" value="approval">Approve in browser</button>
+            <button id="cancel" type="button" hidden>Cancel sign-in</button>
           </div>
         </form>
         <noscript><p>JavaScript is required for local sign-in.</p></noscript>
@@ -68,17 +71,28 @@ internal val DesktopConnectScript = """
     const verification = document.getElementById('verification');
     const status = document.getElementById('status');
     const error = document.getElementById('error');
+    const cancel = document.getElementById('cancel');
     const csrf = document.querySelector('meta[name="kodex-connect-csrf"]').content;
     let submitting = false;
     let working = false;
     let closed = false;
+    let canceling = false;
+    let attemptId = null;
 
     function setMessage(element, message) {
       if (element.textContent !== message) element.textContent = message;
     }
 
+    function clearMessages() {
+      setMessage(error, '');
+      setMessage(status, '');
+    }
+
     function updateControls() {
-      for (const control of form.elements) control.disabled = working || submitting || closed;
+      for (const control of form.elements) {
+        if (control !== cancel) control.disabled = working || submitting || closed;
+      }
+      cancel.disabled = submitting || closed || !working;
     }
 
     function request(path, data) {
@@ -123,7 +137,8 @@ internal val DesktopConnectScript = """
         try {
           response = await request('status');
         } catch (failure) {
-          if (!submitting) setMessage(status, 'Could not reach the local sign-in host: ' + describe(failure) + '. Retrying…');
+          if (!submitting) setMessage(status, error.textContent ? '' :
+            'Could not reach the local sign-in host: ' + describe(failure) + '. Retrying…');
           return;
         }
         if (!response.ok) {
@@ -132,7 +147,7 @@ internal val DesktopConnectScript = """
             setMessage(status, 'This sign-in page is no longer active. Reopen Kodex if needed. ' + detail);
             closed = true;
             updateControls();
-          } else if (!submitting) {
+          } else if (!submitting && !error.textContent) {
             setMessage(status, 'Sign-in status request failed: ' + detail + '. Retrying…');
           }
           return;
@@ -140,8 +155,11 @@ internal val DesktopConnectScript = """
         let state;
         try {
           state = await response.json();
-          if (!state || !['idle', 'working', 'approval', 'failed', 'ready', 'finished'].includes(state.phase)) {
+          if (!state || !['idle', 'working', 'approval', 'cancelling', 'failed', 'ready', 'finished', 'cancelled'].includes(state.phase)) {
             throw new TypeError('Expected a sign-in state object with a known phase.');
+          }
+          if (['working', 'approval', 'cancelling'].includes(state.phase) && typeof state.attemptId !== 'string') {
+            throw new TypeError('Expected an active sign-in attempt ID.');
           }
         } catch (failure) {
           // A JSON parser can include a snippet of the raw response in its message.
@@ -149,23 +167,39 @@ internal val DesktopConnectScript = """
             /(?:at position \d+|line \d+ column \d+)(?=\s*(?:\(|${'$'}))/i.exec(failure.message)?.[0];
           const reason = failure instanceof SyntaxError ?
             ('SyntaxError: Invalid JSON' + (offset ? ' (' + offset + ')' : '') + '.') : describe(failure);
-          if (!submitting) setMessage(status, 'Could not decode sign-in status (HTTP ' + response.status + '): ' + reason + ' Retrying…');
+          if (!submitting) setMessage(status, error.textContent ? '' :
+            'Could not decode sign-in status (HTTP ' + response.status + '): ' + reason + ' Retrying…');
           return;
         }
         if (submitting) return; // The status may predate the current form submission.
+        if (canceling) return;
         if (state.phase === 'ready' && /^\/_kodex\/connect\/relay\?ticket=[0-9a-f]{64}${'$'}/.test(state.launchPath)) {
           closed = true;
           location.replace(state.launchPath);
           return;
         }
-        working = state.phase === 'working' || state.phase === 'approval';
+        attemptId = state.attemptId || null;
+        working = state.phase === 'working' || state.phase === 'approval' || state.phase === 'cancelling';
+        const canCancel = working && state.cancellable === true;
+        cancel.hidden = !canCancel;
         updateControls();
+        if (state.phase === 'cancelled') {
+          attemptId = null;
+          clearMessages();
+          approval.hidden = true;
+          setMessage(code, '');
+          if (verification.value) verification.value = '';
+          setMessage(status, 'Sign-in canceled. You can change the backend or try again.');
+          return;
+        }
         approval.hidden = state.phase !== 'approval';
         setMessage(code, approval.hidden ? '' : state.userCode);
         const verificationUri = approval.hidden ? '' : state.verificationUri;
         if (verification.value !== verificationUri) verification.value = verificationUri;
-        setMessage(status, state.phase === 'failed' ? state.message :
+        if (state.phase === 'failed') setMessage(error, state.message);
+        setMessage(status, state.phase === 'failed' || error.textContent ? '' :
           state.phase === 'working' ? 'Signing in and verifying the backend…' :
+          state.phase === 'cancelling' ? 'Finishing cancellation…' :
           state.phase === 'approval' ? 'Waiting for browser approval…' + (state.message ? ' ' + state.message : '') : '');
       } finally {
         if (!closed) setTimeout(refresh, 800);
@@ -176,13 +210,14 @@ internal val DesktopConnectScript = """
       event.preventDefault();
       if (submitting || working || closed) return;
       const method = event.submitter?.value || 'password';
+      clearMessages();
+      cancel.hidden = true;
       const data = {backendUrl: backend.value, method};
       if (method === 'password') {
         data.username = username.value;
         data.password = password.value;
       }
       password.value = '';
-      setMessage(error, '');
       submitting = true;
       updateControls();
       try {
@@ -190,7 +225,13 @@ internal val DesktopConnectScript = """
         if (!response.ok) {
           setMessage(error, 'Could not start sign-in: ' + await responseDiagnostic(response));
         } else {
+          const accepted = await response.json();
+          if (!accepted || typeof accepted.attemptId !== 'string') {
+            throw new TypeError('Sign-in host accepted the request without an attempt ID.');
+          }
+          attemptId = accepted.attemptId;
           working = true;
+          cancel.hidden = false;
           setMessage(status, 'Signing in…');
         }
       } catch (failure) {
@@ -198,6 +239,62 @@ internal val DesktopConnectScript = """
       } finally {
         submitting = false;
         updateControls();
+      }
+    });
+
+    cancel.addEventListener('click', async () => {
+      if (canceling || closed) return;
+      canceling = true;
+      submitting = true;
+      cancel.hidden = true;
+      clearMessages();
+      setMessage(status, 'Canceling sign-in…');
+      updateControls();
+      try {
+        if (!attemptId) throw new Error('No active sign-in attempt ID is available.');
+        const response = await request('cancel', {attemptId});
+        let cancelled = false;
+        if (response.ok) setMessage(status, 'Finishing cancellation…');
+        if (response.status === 409) {
+          const state = await request('status');
+          if (state.ok) {
+            const current = await state.json();
+            if (current.phase === 'ready' || current.phase === 'finished') {
+              closed = true;
+              if (current.phase === 'ready' && /^\/_kodex\/connect\/relay\?ticket=[0-9a-f]{64}${'$'}/.test(current.launchPath)) {
+                location.replace(current.launchPath);
+              }
+              return;
+            }
+            cancelled = current.phase === 'cancelled';
+          }
+        }
+        if (cancelled) {
+          working = false;
+          attemptId = null;
+        } else if (response.ok) {
+          working = true;
+        } else if (response.status !== 409) {
+          throw new Error(await responseDiagnostic(response));
+        } else if (response.status === 409) {
+          throw new Error(await responseDiagnostic(response));
+        }
+      } catch (failure) {
+        setMessage(error, 'Could not cancel sign-in: ' + describe(failure));
+        setMessage(status, '');
+        canceling = false;
+        submitting = false;
+        working = true;
+        cancel.hidden = false;
+        updateControls();
+        return;
+      } finally {
+        if (!closed) {
+          canceling = false;
+          submitting = false;
+          updateControls();
+          refresh();
+        }
       }
     });
 

@@ -88,8 +88,8 @@ public enum class AgentCommitType(
     @SerialName("event_subagent_completed")
     EventSubagentCompleted("event_subagent_completed", AgentCommitFamily.Index),
 
-    @SerialName("tool_command_execution")
-    ToolCommandExecution("tool_command_execution", AgentCommitFamily.Work),
+    @SerialName("tool_spawn_terminal")
+    ToolSpawnTerminal("tool_spawn_terminal", AgentCommitFamily.Work),
 
     @SerialName("tool_await_event")
     ToolAwaitEvent("tool_await_event", AgentCommitFamily.Work),
@@ -167,7 +167,7 @@ public enum class AgentCommitType(
     Retry("retry", AgentCommitFamily.Observation),
 
     @SerialName("error")
-    Error("error", AgentCommitFamily.Observation),
+    Error("error", AgentCommitFamily.Index),
 
     @SerialName("message_commit")
     MessageCommit("message_commit", AgentCommitFamily.Observation);
@@ -197,6 +197,7 @@ public enum class AgentCommitType(
         public val TurnTerminalTypes: Set<AgentCommitType> = setOf(
             AssistantMessageFinal,
             TurnAborted,
+            Error,
         )
 
         public val TurnStartBoundaryTypes: Set<AgentCommitType> = setOf(
@@ -208,6 +209,7 @@ public enum class AgentCommitType(
             AssistantMessageCommentary,
             AssistantMessageFinal,
             TurnAborted,
+            Error,
         )
 
         public val CompactionRetainedTypes: Set<AgentCommitType> = setOf(
@@ -231,7 +233,7 @@ public enum class AgentCommitType(
         public val SettingsTypes: Set<AgentCommitType> = setOf(SettingsSnapshot)
         public val UnstableTypes: Set<AgentCommitType> = setOf(UnstableSnapshot)
         public val AskUserTypes: Set<AgentCommitType> = setOf(AskUserSnapshot)
-        public val NonMainTrackTypes: Set<AgentCommitType> = AskUserTypes + MessageCommitTypes
+        public val NonMainTrackTypes: Set<AgentCommitType> = AskUserTypes + MessageCommitTypes + EventSubagentCreated
         public val MainTrackTypes: Set<AgentCommitType> = All - NonMainTrackTypes
         public val ContinuationTypes: Set<AgentCommitType> = setOf(Continuation, ContinuationInvalid)
 
@@ -292,7 +294,7 @@ public sealed interface AgentCommit {
             is StableSummaryCompaction -> AgentCommitType.SummaryCompaction
             is StableTurnAborted -> AgentCommitType.TurnAborted
             is StableReasoning -> AgentCommitType.Reasoning
-            is StableCommandExecution -> AgentCommitType.ToolCommandExecution
+            is StableSpawnTerminal -> AgentCommitType.ToolSpawnTerminal
             is StableAwait -> AgentCommitType.ToolAwaitEvent
             is StablePatch -> AgentCommitType.ToolPatch
             is StableReadMedia -> AgentCommitType.ToolReadMedia
@@ -368,6 +370,7 @@ private val AskUserEntryListSerializer: KSerializer<List<AskUserEntry>> =
  */
 public fun AgentCommit.encodePayloadJson(json: Json = OpenAiJsonCodec): String =
     when (this) {
+        is StableError -> json.encodeToString(StableError.serializer(), this)
         is IndexCommit -> json.encodeToString(IndexCommit.serializer(), this)
         is WorkCommit -> json.encodeToString(WorkCommit.serializer(), this)
         is KodexAgentSettings -> json.encodeToString(KodexAgentSettings.serializer(), this)
@@ -376,7 +379,6 @@ public fun AgentCommit.encodePayloadJson(json: Json = OpenAiJsonCodec): String =
         is AskUserSnapshot -> json.encodeToString(AskUserEntryListSerializer, entries)
         is ContinuationCommit -> json.encodeToString(ContinuationCommit.serializer(), this)
         is StableRetry -> json.encodeToString(StableRetry.serializer(), this)
-        is StableError -> json.encodeToString(StableError.serializer(), this)
         is StableMessageCommit -> json.encodeToString(StableMessageCommit.serializer(), this)
     }
 
@@ -388,6 +390,7 @@ public fun AgentCommitType.decodePayloadJson(
     json: Json = OpenAiJsonCodec,
 ): AgentCommit {
     val decoded: AgentCommit = when (this) {
+        AgentCommitType.Error -> json.decodeFromString(StableError.serializer(), payloadJson)
         in AgentCommitType.IndexTypes -> json.decodeFromString(IndexCommit.serializer(), payloadJson)
         in AgentCommitType.WorkTypes -> json.decodeFromString(WorkCommit.serializer(), payloadJson)
         AgentCommitType.SettingsSnapshot -> json.decodeFromString(KodexAgentSettings.serializer(), payloadJson)
@@ -404,7 +407,6 @@ public fun AgentCommitType.decodePayloadJson(
         AgentCommitType.Continuation -> json.decodeFromString(StableContinuation.serializer(), payloadJson)
         AgentCommitType.ContinuationInvalid -> json.decodeFromString(StableContinuationInvalid.serializer(), payloadJson)
         AgentCommitType.Retry -> json.decodeFromString(StableRetry.serializer(), payloadJson)
-        AgentCommitType.Error -> json.decodeFromString(StableError.serializer(), payloadJson)
         AgentCommitType.MessageCommit -> json.decodeFromString(StableMessageCommit.serializer(), payloadJson)
         else -> error("Unhandled AgentCommitType: $this")
     }

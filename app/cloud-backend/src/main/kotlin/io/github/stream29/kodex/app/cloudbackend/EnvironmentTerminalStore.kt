@@ -8,31 +8,27 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalEx
 import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.rpc.models.ActiveTextMaxChunkBytes
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalActiveLease
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalMaxRetainedBytes
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRetention
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecMaximumOutputByteCount
 import io.github.stream29.kodex.tool.intentname.isValidIntentName
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
 import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.github.stream29.kodex.utils.redis.evalLuaScript
-import io.github.stream29.kodex.utils.shellclient.StdoutBufferDefaultQuotaByteCount
 import io.github.stream29.kodex.utils.shellclient.StdoutBufferHeadTailRetentionPercent
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
+import io.lettuce.core.Range
 import io.lettuce.core.ScanArgs
 import io.lettuce.core.ScanCursor
-import io.lettuce.core.Range
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.CancellationException
@@ -42,9 +38,8 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.Serializable
-import java.util.concurrent.ConcurrentHashMap
+import kotlinx.serialization.json.Json
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -53,51 +48,7 @@ import kotlin.time.Instant
 
 private val terminalStoreLogger = KotlinLogging.logger {}
 private val TerminalKeepalive: Duration = 20.seconds
-
-internal data class InitialTerminalOutput(
-    val head: ByteArray = byteArrayOf(),
-    val tail: ByteArray = byteArrayOf(),
-) {
-    val retainedByteCount: ULong get() = head.size.toULong() + tail.size.toULong()
-}
-
-internal data class EnvironmentTerminalRegistration(
-    val environmentId: EnvironmentId,
-    val environmentName: String,
-    val generation: ConnectionGeneration,
-    val agentId: AgentId? = null,
-    val sessionId: Int,
-    val registrationNonce: String,
-    val name: String = "",
-    val command: String,
-    val cwd: String,
-    val shell: String? = null,
-    val initialBytes: InitialTerminalOutput = InitialTerminalOutput(),
-    val initialTotalByteCount: ULong = initialBytes.retainedByteCount,
-    val ttlSeconds: Long? = null,
-    val notifyOnExit: Boolean = true,
-    val alreadyExited: Boolean = false,
-    val exitCode: Int? = null,
-) {
-    constructor(
-        environmentId: EnvironmentId,
-        environmentName: String,
-        generation: ConnectionGeneration,
-        agentId: AgentId? = null,
-        sessionId: Int,
-        registrationNonce: String,
-        name: String = "",
-        command: String,
-        cwd: String,
-        shell: String? = null,
-        initialBytes: ByteArray,
-        initialTotalByteCount: ULong = initialBytes.size.toULong(),
-        ttlSeconds: Long? = null,
-    ) : this(
-        environmentId, environmentName, generation, agentId, sessionId, registrationNonce, name, command, cwd, shell,
-        InitialTerminalOutput(tail = initialBytes), initialTotalByteCount, ttlSeconds,
-    )
-}
+private const val IndexZsetExpiryPaddingMillis: Long = 60_000L
 
 internal sealed interface ReadTerminalResult {
     data object NotFound : ReadTerminalResult
@@ -106,16 +57,11 @@ internal sealed interface ReadTerminalResult {
     data class Chunk(val slice: StdoutSlice) : ReadTerminalResult
 }
 
-internal data class SessionLookupKey(
-    val environmentId: EnvironmentId,
-    val generation: ConnectionGeneration,
-    val sessionId: Int,
-    val registrationNonce: String,
-)
-
-private class EarlyTerminalFrames {
-    val output = mutableListOf<Pair<ULong, ByteArray>>()
-    var exitCode: Int? = null
+internal sealed interface TerminalHttpReportResult {
+    data class Accepted(val acceptedOffset: ULong, val leaseSeconds: Long) : TerminalHttpReportResult
+    data class Conflict(val expectedOffset: ULong) : TerminalHttpReportResult
+    data object Forbidden : TerminalHttpReportResult
+    data object Gone : TerminalHttpReportResult
 }
 
 @Serializable
@@ -128,140 +74,43 @@ private data class TerminalOutboxEvent(
     val exitCode: Int?,
 )
 
-// Use a lookahead so marker-like source text cannot consume the start of the actual marker.
-private val InitialTokenOmission = Regex("""(?=(\.\.\.([1-9][0-9]*) tokens truncated\.\.\.))""")
-private const val DaemonSegmentBudget = StdoutBufferDefaultQuotaByteCount * StdoutBufferHeadTailRetentionPercent / 100
-private const val Replacement = "\uFFFD"
-private const val ReplacementByteCount = 3
-
-private fun ByteArray.matchesOverlap(offset: Int, expected: ByteArray): Boolean =
-    (maxOf(0, offset) until minOf(size, offset + expected.size)).all { this[it] == expected[it - offset] }
-
-/** Recovers the UTF-8 prefix and suffix still present in the daemon's rendered initial reply. */
-internal fun EnvironmentOperationResult.ShellOutput.initialTerminalSourceBytes(): InitialTerminalOutput {
-    val bytes = output.encodeToByteArray()
-    val tokens = originalTokenCount
-    if (totalBytes == 0uL && tokens == null) {
-        return InitialTerminalOutput(tail = bytes)
-    }
-    val daemonRetained = (2 * DaemonSegmentBudget).toULong()
-    val byteMarker = if (totalBytes > daemonRetained) "\n... ${totalBytes - daemonRetained} bytes omitted ...\n" else ""
-    // A running snapshot may also end mid-code-point. The store's suffix must end
-    // at totalBytes, so retain no suffix when that anchor cannot be established.
-    val endLosses = if (output.endsWith(Replacement)) 0..3 else 0..0
-
-    fun recover(prefix: ByteArray, suffix: ByteArray, minRenderedSize: Int?): InitialTerminalOutput? {
-        fun fits(renderedSize: Int) =
-            (tokens == null || (renderedSize + 3L) / 4L == tokens) &&
-                (if (minRenderedSize == null) renderedSize == bytes.size else renderedSize >= minRenderedSize)
-
-        if (byteMarker.isEmpty()) {
-            val rawSize = totalBytes.toInt()
-            val losses = endLosses.filter { loss ->
-                loss <= rawSize && fits(rawSize + if (loss == 0) 0 else ReplacementByteCount - loss)
-            }
-            if (losses.isEmpty()) return null
-            if (losses.any { it > 0 }) {
-                val headSize = minOf(prefix.size, rawSize - losses.max(), bytes.size - ReplacementByteCount)
-                return InitialTerminalOutput(head = prefix.copyOf(headSize))
-            }
-            return if (minRenderedSize == null) InitialTerminalOutput(tail = bytes)
-            else InitialTerminalOutput(prefix, suffix)
-        }
-
-        var headSize = Int.MAX_VALUE
-        var tailSize = Int.MAX_VALUE
-        for (headLoss in 0..3) for (tailLoss in 0..3) {
-            // The raw inner cuts can leave one unfinished code point on the head
-            // and up to three leading continuation bytes on the tail.
-            val middle = ((if (headLoss == 0) "" else Replacement) + byteMarker + Replacement.repeat(tailLoss))
-                .encodeToByteArray()
-            val headSourceSize = DaemonSegmentBudget - headLoss
-            val tailSourceSize = DaemonSegmentBudget - tailLoss
-            if (!prefix.matchesOverlap(headSourceSize, middle)) continue
-            for (endLoss in endLosses) {
-                val endingSize = if (endLoss == 0) 0 else ReplacementByteCount
-                val renderedTailSize = tailSourceSize - endLoss + endingSize
-                if (!fits(headSourceSize + middle.size + renderedTailSize) ||
-                    !suffix.matchesOverlap(suffix.size - renderedTailSize - middle.size, middle)
-                ) continue
-                // If multiple layouts fit, keep only the source common to all of them.
-                headSize = minOf(headSize, prefix.size, headSourceSize)
-                tailSize = if (endLoss == 0) minOf(tailSize, suffix.size, tailSourceSize) else 0
-            }
-        }
-        if (headSize == Int.MAX_VALUE) return null
-        return InitialTerminalOutput(prefix.copyOf(headSize), suffix.copyOfRange(suffix.size - tailSize, suffix.size))
-    }
-
-    if (byteMarker.isNotEmpty()) recover(bytes, bytes, minRenderedSize = null)?.let { return it }
-    val tokenRanges = if (tokens == null) emptyList() else {
-        // Match the ASCII marker in a one-char-per-byte view so offsets stay in UTF-8 bytes.
-        InitialTokenOmission.findAll(bytes.toString(Charsets.ISO_8859_1)).mapNotNull { marker ->
-            val omitted = marker.groupValues[2].toLongOrNull() ?: return@mapNotNull null
-            if (omitted > tokens) return@mapNotNull null
-            val kept = tokens - omitted
-            if (kept > UnifiedExecMaximumOutputByteCount / 4L) return@mapNotNull null
-            val sideBudget = 2 * kept.toInt()
-            val headEnd = marker.range.first
-            val tailStart = headEnd + marker.groupValues[1].length
-            if (headEnd !in sideBudget - 3..sideBudget || bytes.size - tailStart !in sideBudget - 3..sideBudget) {
-                return@mapNotNull null
-            }
-            recover(bytes.copyOf(headEnd), bytes.copyOfRange(tailStart, bytes.size), minRenderedSize = 2 * sideBudget + 1)
-        }.take(2).toList()
-    }
-    return when {
-        tokenRanges.size == 1 -> tokenRanges.single()
-        tokenRanges.isEmpty() && bytes.size.toULong() == totalBytes -> InitialTerminalOutput(tail = bytes)
-        tokenRanges.isEmpty() && byteMarker.isEmpty() -> recover(bytes, bytes, minRenderedSize = null)
-            ?: InitialTerminalOutput()
-        else -> InitialTerminalOutput()
-    }
-}
-
 /**
- * Single Redis-backed store for environment terminal lifecycles, bounded 1 MiB output buffers,
- * and Pub/Sub change/output wakeups (isomorphic to [RedisActiveTextStore]).
+ * Redis-backed store for environment terminal lifecycles, bounded 256 KiB UTF-8-safe head/tail
+ * output buffers, 60s rolling leases, 1m post-exit/kill retention, O(n) ZSET indexes, and
+ * Pub/Sub change/output wakeups.
  */
 internal class EnvironmentTerminalStore(
     private val sharedClient: SharedRedisClient,
     private val keyPrefix: String = "kodex:env-terminal:v1",
+    private val activeLease: Duration = EnvironmentTerminalActiveLease,
     private val postTerminalRetention: Duration = EnvironmentTerminalRetention,
     private val maxRetainedBytes: Int = EnvironmentTerminalMaxRetainedBytes,
     private val clock: Clock = Clock.System,
     headTailRetentionPercent: Int = StdoutBufferHeadTailRetentionPercent,
 ) : AutoCloseable {
     init {
+        require(activeLease.isPositive())
+        require(postTerminalRetention.isPositive())
         require(maxRetainedBytes >= 0)
         require(headTailRetentionPercent in 0..50)
     }
+
     private val segmentBudget = (maxRetainedBytes.toLong() * headTailRetentionPercent / 100).toInt()
     private val pubSub = RedisPubSubBus(sharedClient)
     private val closed = AtomicBoolean(false)
     private val connMutex = Mutex()
     @Volatile
     private var bytesConn: StatefulRedisConnection<ByteArray, ByteArray>? = null
-    // Connection generations are assigned by this backend process. Do not persist a
-    // generation watermark across a process restart, where generation numbering can reset.
-    private val ingressLocks = Array(64) { Mutex() }
-    private data class DisconnectedGeneration(val generation: Long, val diagnostic: String)
-    private val disconnectedThrough = ConcurrentHashMap<EnvironmentId, DisconnectedGeneration>()
-    private val staged = ConcurrentHashMap<SessionLookupKey, EarlyTerminalFrames>()
     private val deliveryLock = Mutex()
-
-    private fun ingressLock(env: EnvironmentId) = ingressLocks[(env.hashCode() and Int.MAX_VALUE) % ingressLocks.size]
-    private fun isDisconnected(env: EnvironmentId, gen: ConnectionGeneration) =
-        gen.value <= (disconnectedThrough[env]?.generation ?: 0L)
 
     private fun prefix(): String = keyPrefix.trimEnd(':')
     private fun metaKey(ref: EnvironmentTerminalRef) = "${prefix()}:meta:${ref.value}".encodeToByteArray()
     private fun bufKey(ref: EnvironmentTerminalRef) = "${prefix()}:buf:${ref.value}".encodeToByteArray()
-    private fun sessKey(k: SessionLookupKey) =
-        "${prefix()}:idx:${k.environmentId.value}:${k.generation.value}:${k.sessionId}:${k.registrationNonce}".encodeToByteArray()
-    private fun refsKey() = "${prefix()}:refs".encodeToByteArray()
-    private fun envGenKey(envId: EnvironmentId, gen: ConnectionGeneration) =
-        "${prefix()}:envgen:${envId.value}:${gen.value}".encodeToByteArray()
+    private fun allZsetKey() = "${prefix()}:all:terminals".encodeToByteArray()
+    private fun envZsetKey(envId: EnvironmentId) = "${prefix()}:env:${envId.value}:terminals".encodeToByteArray()
+    private fun sessionZsetKey(agentId: AgentId) = "${prefix()}:session:${agentId.value}:terminals".encodeToByteArray()
+    private fun envZsetPrefix() = "${prefix()}:env:"
+    private fun sessionZsetPrefix() = "${prefix()}:session:"
     private fun leasesKey() = "${prefix()}:leases".encodeToByteArray()
     private fun pendingEventsKey() = "${prefix()}:terminal-event-outbox".encodeToByteArray()
     private fun channel(ref: EnvironmentTerminalRef) = "${prefix()}:ch:${ref.value}"
@@ -269,6 +118,9 @@ internal class EnvironmentTerminalStore(
 
     @Volatile
     internal var triggerTerminalEventDrain: () -> Unit = {}
+
+    @Volatile
+    internal var onTerminalTerminated: (EnvironmentTerminalRef) -> Unit = {}
 
     private suspend fun conn(): StatefulRedisConnection<ByteArray, ByteArray> {
         if (closed.get()) throw BusinessRejected(BusinessErrorCode.UNAVAILABLE)
@@ -280,212 +132,250 @@ internal class EnvironmentTerminalStore(
         }
     }
 
-    suspend fun register(reg: EnvironmentTerminalRegistration): EnvironmentTerminalSummary =
-        ingressLock(reg.environmentId).withLock { registerOnIngress(reg) }
-
-    private suspend fun registerOnIngress(reg: EnvironmentTerminalRegistration): EnvironmentTerminalSummary {
+    /**
+     * Pre-registers a terminal in `running` state with a 60s rolling lease BEFORE dispatching
+     * `SpawnTerminal` over WSS so immediate HTTP output reports never race with registration.
+     */
+    suspend fun createPendingRunning(
+        ref: EnvironmentTerminalRef = EnvironmentTerminalRef.random(),
+        environmentId: EnvironmentId,
+        environmentName: String,
+        agentId: AgentId? = null,
+        name: String = "",
+        command: String,
+        cwd: String,
+        shell: String? = null,
+        ttlSeconds: Long? = null,
+        notifyOnExit: Boolean = true,
+    ): EnvironmentTerminalSummary {
         val now = clock.now()
-        val ref = EnvironmentTerminalRef.random()
-        val total = maxOf(reg.initialTotalByteCount, reg.initialBytes.retainedByteCount)
-        val tailStart = total - reg.initialBytes.tail.size.toULong()
-        val leaseDeadline = reg.ttlSeconds?.let { now + it.seconds }
-        val resolvedName = reg.name.takeIf(String::isValidIntentName)
-            ?: reg.command.takeIf(String::isValidIntentName) ?: "Terminal command"
-        val key = SessionLookupKey(reg.environmentId, reg.generation, reg.sessionId, reg.registrationNonce)
-        val hasDaemonSession = reg.sessionId > 0 && reg.registrationNonce.isNotEmpty()
-        val sk = if (hasDaemonSession) sessKey(key) else byteArrayOf()
+        val nowMs = now.toEpochMilliseconds()
+        val activeLeaseMs = activeLease.inWholeMilliseconds.coerceAtLeast(1L)
+        val hardDeadline = ttlSeconds?.let { now + it.seconds }
+        val leaseExpireAt = now + activeLease
+        val visibleExpireAt = hardDeadline?.let { minOf(it, leaseExpireAt) } ?: leaseExpireAt
+        val resolvedName = name.takeIf(String::isValidIntentName)
+            ?: command.takeIf(String::isValidIntentName) ?: "Terminal command"
+        val sessionKey = agentId?.let(::sessionZsetKey) ?: byteArrayOf()
+
         conn().evalLuaScript<ByteArray, ByteArray, Long>(
-            LUA_REGISTER,
+            LUA_CREATE_PENDING,
             ScriptOutputType.INTEGER,
-            arrayOf(metaKey(ref), bufKey(ref), sk, refsKey(), envGenKey(reg.environmentId, reg.generation), leasesKey()),
+            arrayOf(
+                metaKey(ref),
+                allZsetKey(),
+                envZsetKey(environmentId),
+                sessionKey,
+                leasesKey(),
+            ),
             arrayOf(
                 ref.value.encodeToByteArray(),
-                reg.environmentId.value.encodeToByteArray(),
-                reg.environmentName.encodeToByteArray(),
-                reg.generation.value.toString().encodeToByteArray(),
-                (reg.agentId?.value?.toString() ?: "").encodeToByteArray(),
-                reg.sessionId.toString().encodeToByteArray(),
-                reg.registrationNonce.encodeToByteArray(),
-                reg.command.encodeToByteArray(),
-                reg.cwd.encodeToByteArray(),
-                now.toEpochMilliseconds().toString().encodeToByteArray(),
-                (leaseDeadline?.toEpochMilliseconds()?.toString() ?: "").encodeToByteArray(),
+                environmentId.value.encodeToByteArray(),
+                environmentName.encodeToByteArray(),
+                (agentId?.value?.toString() ?: "").encodeToByteArray(),
                 resolvedName.encodeToByteArray(),
-                (reg.shell ?: "").encodeToByteArray(),
+                command.encodeToByteArray(),
+                cwd.encodeToByteArray(),
+                (shell ?: "").encodeToByteArray(),
+                nowMs.toString().encodeToByteArray(),
+                activeLeaseMs.toString().encodeToByteArray(),
+                (hardDeadline?.toEpochMilliseconds()?.toString() ?: "").encodeToByteArray(),
+                (if (notifyOnExit) "1" else "0").encodeToByteArray(),
                 changesChannel().encodeToByteArray(),
-                maxRetainedBytes.toString().encodeToByteArray(),
-                segmentBudget.toString().encodeToByteArray(),
-                reg.initialBytes.head,
-                tailStart.toString().encodeToByteArray(),
-                reg.initialBytes.tail,
-                (if (reg.notifyOnExit && !reg.alreadyExited) "1" else "0").encodeToByteArray(),
-                (if (reg.alreadyExited) "0" else "1").encodeToByteArray(),
+                IndexZsetExpiryPaddingMillis.toString().encodeToByteArray(),
             ),
         )
-        val early = staged.remove(key)
-        for ((offset, bytes) in early?.output.orEmpty()) {
-            appendOutput(ref, offset, bytes, now.toEpochMilliseconds())
-        }
-        if (reg.alreadyExited) {
-            markTerminal(ref, EnvironmentTerminalStatus.Exited, reg.exitCode, enqueueOutbox = false)
-        } else if (hasDaemonSession && isDisconnected(reg.environmentId, reg.generation)) {
-            val diagnostic = disconnectedThrough[reg.environmentId]
-                ?.takeIf { it.generation == reg.generation.value }?.diagnostic
-            markTerminal(ref, EnvironmentTerminalStatus.Disconnected, null, diagnostic, enqueueOutbox = false)
-        } else {
-            early?.exitCode?.let { markTerminal(ref, EnvironmentTerminalStatus.Exited, it, enqueueOutbox = false) }
-        }
-        return checkNotNull(get(ref)) { "Terminal registration expired before it could be read." }
+
+        return EnvironmentTerminalSummary(
+            ref = ref,
+            environmentId = environmentId.value,
+            environmentName = environmentName,
+            agentId = agentId,
+            name = resolvedName,
+            command = command,
+            cwd = cwd,
+            shell = shell?.takeIf(String::isNotEmpty),
+            status = EnvironmentTerminalStatus.Running,
+            exitCode = null,
+            totalByteCount = 0uL,
+            retainedStartOffset = 0uL,
+            createdAt = now,
+            updatedAt = now,
+            expiresAt = visibleExpireAt,
+        )
     }
 
-    suspend fun recordOutputPush(
+    /**
+     * Rolls back a pre-registered pending terminal when `SpawnTerminal` fails cleanly before
+     * starting (e.g. offline, bad cwd, tool error). Emits no exit outbox event and revokes any
+     * issued terminal CLI credential.
+     */
+    suspend fun rollbackSpawn(
+        ref: EnvironmentTerminalRef,
         environmentId: EnvironmentId,
-        generation: ConnectionGeneration,
-        sessionId: Int,
-        registrationNonce: String,
+        agentId: AgentId? = null,
+    ) {
+        val sessionKey = agentId?.let(::sessionZsetKey) ?: byteArrayOf()
+        conn().evalLuaScript<ByteArray, ByteArray, Long>(
+            LUA_ROLLBACK,
+            ScriptOutputType.INTEGER,
+            arrayOf(
+                metaKey(ref),
+                bufKey(ref),
+                allZsetKey(),
+                envZsetKey(environmentId),
+                sessionKey,
+                leasesKey(),
+            ),
+            arrayOf(
+                ref.value.encodeToByteArray(),
+                changesChannel().encodeToByteArray(),
+            ),
+        )
+        onTerminalTerminated(ref)
+    }
+
+    /**
+     * Processes one ordered HTTP terminal report from an Environment Agent (`POST /agent/v1/terminals/{ref}/report`).
+     *
+     * Verifies environment ownership, checks `killed` / `exited` tombstones and `--ttl` hard deadlines,
+     * enforces monotonic `offset`, applies idempotent overlap-safe 256 KiB UTF-8-safe head/tail buffering,
+     * refreshes the 60s rolling lease (or seals `exited` with 1m retention), and enqueues exit outbox events.
+     */
+    suspend fun acceptHttpReport(
+        ref: EnvironmentTerminalRef,
+        callerEnvironmentId: EnvironmentId,
         offset: ULong,
-        bytes: ByteArray,
-    ) {
-        if (bytes.isEmpty() || closed.get()) return
-        val key = SessionLookupKey(environmentId, generation, sessionId, registrationNonce)
-        ingressLock(environmentId).withLock {
-            if (isDisconnected(environmentId, generation)) return
-            val ref = findRefBySession(key)
-            if (ref == null) {
-                val early = staged.computeIfAbsent(key) { EarlyTerminalFrames() }
-                if (early.exitCode == null && early.output.size < 256) early.output.add(offset to bytes.copyOf())
-            } else {
-                appendOutput(ref, offset, bytes, clock.now().toEpochMilliseconds())
-            }
+        deltaBytes: ByteArray,
+        exitCode: Int?,
+    ): TerminalHttpReportResult {
+        val nowMs = clock.now().toEpochMilliseconds()
+        val activeLeaseMs = activeLease.inWholeMilliseconds.coerceAtLeast(1L)
+        val retentionMs = postTerminalRetention.inWholeMilliseconds.coerceAtLeast(1L)
+        val raw = conn().evalLuaScript<ByteArray, ByteArray, List<Any?>>(
+            LUA_REPORT,
+            ScriptOutputType.MULTI,
+            arrayOf(
+                metaKey(ref),
+                bufKey(ref),
+                allZsetKey(),
+                envZsetKey(callerEnvironmentId),
+                leasesKey(),
+                pendingEventsKey(),
+            ),
+            arrayOf(
+                ref.value.encodeToByteArray(),
+                callerEnvironmentId.value.encodeToByteArray(),
+                offset.toString().encodeToByteArray(),
+                deltaBytes,
+                (exitCode?.toString() ?: "").encodeToByteArray(),
+                nowMs.toString().encodeToByteArray(),
+                activeLeaseMs.toString().encodeToByteArray(),
+                retentionMs.toString().encodeToByteArray(),
+                maxRetainedBytes.toString().encodeToByteArray(),
+                segmentBudget.toString().encodeToByteArray(),
+                channel(ref).encodeToByteArray(),
+                changesChannel().encodeToByteArray(),
+                sessionZsetPrefix().encodeToByteArray(),
+                IndexZsetExpiryPaddingMillis.toString().encodeToByteArray(),
+            ),
+        ) ?: return TerminalHttpReportResult.Gone
+
+        val statusCode = (raw.getOrNull(0) as? Number)?.toLong() ?: 410L
+        val totalBytes = ((raw.getOrNull(1) as? Number)?.toLong() ?: 0L).toULong()
+        val terminalSignal = (raw.getOrNull(2) as? Number)?.toLong() ?: 0L
+
+        if (terminalSignal >= 1L) {
+            onTerminalTerminated(ref)
         }
-    }
+        if (terminalSignal == 2L) {
+            triggerTerminalEventDrain()
+        }
 
-    private suspend fun findRefBySession(key: SessionLookupKey): EnvironmentTerminalRef? =
-        conn().async().get(sessKey(key)).awaitRedisCancellable()?.decodeToString()
-            ?.let { runCatching { EnvironmentTerminalRef(it) }.getOrNull() }
-
-    private suspend fun appendOutput(ref: EnvironmentTerminalRef, offset: ULong, bytes: ByteArray, nowMs: Long) {
-        if ((bytes.isEmpty() && offset == 0uL) || closed.get()) return
-        runCatching {
-            conn().evalLuaScript<ByteArray, ByteArray, Long>(
-                LUA_APPEND,
-                ScriptOutputType.INTEGER,
-                arrayOf(metaKey(ref), bufKey(ref)),
-                arrayOf(
-                    offset.toString().encodeToByteArray(),
-                    maxRetainedBytes.toString().encodeToByteArray(),
-                    nowMs.toString().encodeToByteArray(),
-                    channel(ref).encodeToByteArray(),
-                    bytes,
-                    segmentBudget.toString().encodeToByteArray(),
-                ),
+        return when (statusCode) {
+            200L -> TerminalHttpReportResult.Accepted(
+                acceptedOffset = totalBytes,
+                leaseSeconds = activeLease.inWholeSeconds.coerceAtLeast(1L),
             )
-        }.onFailure { err ->
-            if (err is CancellationException) throw err
-            terminalStoreLogger.warn(err) { "Redis appendOutput failed for ${ref.value}" }
+            409L -> TerminalHttpReportResult.Conflict(expectedOffset = totalBytes)
+            403L -> TerminalHttpReportResult.Forbidden
+            else -> TerminalHttpReportResult.Gone
         }
     }
 
-    suspend fun markExited(
-        environmentId: EnvironmentId,
-        generation: ConnectionGeneration,
-        sessionId: Int,
-        registrationNonce: String,
-        exitCode: Int,
-    ) {
-        ingressLock(environmentId).withLock {
-            if (isDisconnected(environmentId, generation)) return
-            val key = SessionLookupKey(environmentId, generation, sessionId, registrationNonce)
-            val ref = findRefBySession(key)
-            if (ref == null) {
-                val early = staged.computeIfAbsent(key) { EarlyTerminalFrames() }
-                if (early.exitCode == null) early.exitCode = exitCode
-            } else {
-                markExitedByRef(ref, exitCode)
-            }
+    /**
+     * Authoritatively transitions a `running` terminal to `killed` with 1m retention tombstone
+     * so subsequent HTTP reports immediately receive `410 Gone` and kill the remote process tree.
+     */
+    suspend fun markKilled(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary? {
+        val nowMs = clock.now().toEpochMilliseconds()
+        val retentionMs = postTerminalRetention.inWholeMilliseconds.coerceAtLeast(1L)
+        val outcome = conn().evalLuaScript<ByteArray, ByteArray, Long>(
+            LUA_KILL,
+            ScriptOutputType.INTEGER,
+            arrayOf(
+                metaKey(ref),
+                bufKey(ref),
+                allZsetKey(),
+                leasesKey(),
+                pendingEventsKey(),
+            ),
+            arrayOf(
+                ref.value.encodeToByteArray(),
+                nowMs.toString().encodeToByteArray(),
+                retentionMs.toString().encodeToByteArray(),
+                channel(ref).encodeToByteArray(),
+                changesChannel().encodeToByteArray(),
+                envZsetPrefix().encodeToByteArray(),
+                sessionZsetPrefix().encodeToByteArray(),
+                IndexZsetExpiryPaddingMillis.toString().encodeToByteArray(),
+            ),
+        ) ?: 0L
+        if (outcome >= 1L) {
+            onTerminalTerminated(ref)
         }
-    }
-
-    suspend fun markExitedByRef(ref: EnvironmentTerminalRef, exitCode: Int): EnvironmentTerminalSummary? {
-        markTerminal(ref, EnvironmentTerminalStatus.Exited, exitCode)
+        if (outcome == 2L) {
+            triggerTerminalEventDrain()
+        }
         return get(ref)
     }
 
-    suspend fun markDisconnectedByRef(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary? {
-        markTerminal(ref, EnvironmentTerminalStatus.Disconnected, null)
-        return get(ref)
+    /**
+     * Disables future background exit/kill outbox notifications for a running terminal.
+     * Used when a `spawn_terminal` wait settles while still running and `notify_on_exit` is `false`.
+     */
+    suspend fun disableExitNotification(ref: EnvironmentTerminalRef) {
+        conn().evalLuaScript<ByteArray, ByteArray, Long>(
+            LUA_DISABLE_NOTIFY,
+            ScriptOutputType.INTEGER,
+            arrayOf(metaKey(ref)),
+            emptyArray(),
+        )
     }
 
     suspend fun markStdinClosed(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary? {
         conn().evalLuaScript<ByteArray, ByteArray, Long>(
-            LUA_TOUCH_RUNNING, ScriptOutputType.INTEGER, arrayOf(metaKey(ref)),
+            LUA_TOUCH_RUNNING,
+            ScriptOutputType.INTEGER,
+            arrayOf(metaKey(ref)),
             arrayOf(clock.now().toEpochMilliseconds().toString().encodeToByteArray()),
         )
         return get(ref)
     }
 
-    suspend fun onConnectionDisconnected(
-        environmentId: EnvironmentId,
-        generation: ConnectionGeneration,
-        reason: DisconnectReason,
-        details: String? = null,
-    ) {
-        val diagnostic = EnvironmentDisconnect(reason, details).describe(environmentId, generation)
-        ingressLock(environmentId).withLock {
-            val watermark = disconnectedThrough.merge(
-                environmentId, DisconnectedGeneration(generation.value, diagnostic),
-            ) { previous, next -> if (previous.generation >= next.generation) previous else next }!!.generation
-            staged.keys.removeIf { it.environmentId == environmentId && it.generation.value <= watermark }
-            for (raw in conn().async().smembers(envGenKey(environmentId, generation)).awaitRedisCancellable().orEmpty()) {
-                val ref = raw.decodeToString().takeIf(EnvironmentTerminalRef::isValid)?.let(::EnvironmentTerminalRef)
-                    ?: continue
-                markTerminal(ref, EnvironmentTerminalStatus.Disconnected, null, diagnostic)
-            }
-        }
-    }
-
-    private suspend fun markTerminal(
+    /**
+     * Fast Redis liveness check for terminal-bound `AgentCli` credentials.
+     */
+    suspend fun isTerminalRunning(
         ref: EnvironmentTerminalRef,
-        status: EnvironmentTerminalStatus,
-        exitCode: Int?,
-        diagnostic: String? = null,
-        enqueueOutbox: Boolean = true,
-    ) {
-        val now = clock.now()
+        environmentId: EnvironmentId,
+        agentId: AgentId? = null,
+    ): Boolean {
         val fields = readMeta(ref)
-        val envId = fields["environmentId"]?.let(::EnvironmentId) ?: return
-        val gen = fields["generation"]?.toLongOrNull()?.let(::ConnectionGeneration) ?: return
-        val sk = fields.binding()?.let(::sessKey) ?: byteArrayOf()
-        val outcome = conn().evalLuaScript<ByteArray, ByteArray, Long>(
-            LUA_MARK_TERMINAL,
-            ScriptOutputType.INTEGER,
-            arrayOf(metaKey(ref), bufKey(ref), sk, envGenKey(envId, gen), leasesKey(), pendingEventsKey()),
-            arrayOf(
-                ref.value.encodeToByteArray(),
-                when (status) {
-                    EnvironmentTerminalStatus.Running -> "running"
-                    EnvironmentTerminalStatus.Exited -> "exited"
-                    EnvironmentTerminalStatus.Disconnected -> "disconnected"
-                }.encodeToByteArray(),
-                (exitCode?.toString() ?: "").encodeToByteArray(),
-                now.toEpochMilliseconds().toString().encodeToByteArray(),
-                (now + postTerminalRetention).toEpochMilliseconds().toString().encodeToByteArray(),
-                postTerminalRetention.inWholeMilliseconds.coerceAtLeast(1L).toString().encodeToByteArray(),
-                channel(ref).encodeToByteArray(),
-                changesChannel().encodeToByteArray(),
-                diagnostic.orEmpty().encodeToByteArray(),
-                (if (enqueueOutbox) "1" else "0").encodeToByteArray(),
-            ),
-        )
-        if (outcome == 2L) triggerTerminalEventDrain()
-    }
-
-    internal suspend fun disconnectDiagnostic(ref: EnvironmentTerminalRef): String? {
-        val fields = readMeta(ref)
-        fields["disconnectDiagnostic"]?.takeIf(String::isNotBlank)?.let { return it }
-        val binding = fields.binding() ?: return null
-        return disconnectedThrough[binding.environmentId]
-            ?.takeIf { it.generation == binding.generation.value }?.diagnostic
+        if (fields["status"] != "running") return false
+        if (fields["environmentId"] != environmentId.value) return false
+        if (agentId != null && fields["agentId"] != agentId.value.toString()) return false
+        return true
     }
 
     /**
@@ -507,8 +397,11 @@ internal class EnvironmentTerminalStore(
                             AgentId(event.agentId),
                             "terminal-exit:${event.terminalId.value}",
                             StableTerminalExitedEvent(
-                                terminalId = event.terminalId, name = event.name, command = event.command,
-                                status = event.status, exitCode = event.exitCode,
+                                terminalId = event.terminalId,
+                                name = event.name,
+                                command = event.command,
+                                status = event.status,
+                                exitCode = event.exitCode,
                             ),
                         )
                         check(admission == null || admission == ControlAdmission.Accepted) {
@@ -528,36 +421,6 @@ internal class EnvironmentTerminalStore(
             delivered
         }
 
-    /** Checks the Redis live set, not an Agent's in-memory session registry. */
-    suspend fun hasLiveTerminalForHost(agentId: AgentId, envId: EnvironmentId, generation: ConnectionGeneration): Boolean {
-        if (isDisconnected(envId, generation)) return false
-        val async = conn().async()
-        for (raw in async.smembers(envGenKey(envId, generation)).awaitRedisCancellable().orEmpty()) {
-            val ref = raw.decodeToString().takeIf(EnvironmentTerminalRef::isValid)?.let(::EnvironmentTerminalRef) ?: continue
-            val fields = readMeta(ref)
-            if (fields["agentId"] == agentId.value.toString() && fields["status"] == "running" &&
-                fields["generation"] == generation.value.toString() && fields.binding() != null
-            ) return !isDisconnected(envId, generation)
-        }
-        return false
-    }
-
-    /** Numeric daemon identity never needs to pass through a public route result. */
-    suspend fun runningBinding(ref: EnvironmentTerminalRef): SessionLookupKey? {
-        val fields = readMeta(ref)
-        if (fields["status"] != "running") return null
-        return fields.binding()?.takeUnless { isDisconnected(it.environmentId, it.generation) }
-    }
-
-    private fun Map<String, String>.binding(): SessionLookupKey? {
-        return SessionLookupKey(
-            environmentId = this["environmentId"]?.let(::EnvironmentId) ?: return null,
-            generation = this["generation"]?.toLongOrNull()?.let(::ConnectionGeneration) ?: return null,
-            sessionId = this["sessionId"]?.toIntOrNull()?.takeIf { it > 0 } ?: return null,
-            registrationNonce = this["registrationNonce"]?.takeIf { it.isNotEmpty() } ?: return null,
-        )
-    }
-
     private suspend fun readMeta(ref: EnvironmentTerminalRef): Map<String, String> =
         conn().async().hgetall(metaKey(ref)).awaitRedisCancellable().orEmpty()
             .entries.associate { it.key.decodeToString() to it.value.decodeToString() }
@@ -565,9 +428,22 @@ internal class EnvironmentTerminalStore(
     suspend fun get(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary? =
         parseMeta(readMeta(ref))
 
+    /**
+     * O(n) listing over the narrowest ZSET index (`session`, `env`, or `all`), lazily pruning
+     * expired entries before reading metadata.
+     */
     suspend fun list(environmentId: EnvironmentId? = null, agentId: AgentId? = null): List<EnvironmentTerminalSummary> {
         val async = conn().async()
-        val rawRefs = async.smembers(refsKey()).awaitRedisCancellable().orEmpty()
+        val indexKey = when {
+            agentId != null -> sessionZsetKey(agentId)
+            environmentId != null -> envZsetKey(environmentId)
+            else -> allZsetKey()
+        }
+        val pruneBefore = (clock.now().toEpochMilliseconds() - 1L).toDouble()
+        runCatching {
+            async.zremrangebyscore(indexKey, Range.create(Double.NEGATIVE_INFINITY, pruneBefore)).awaitRedisCancellable()
+        }
+        val rawRefs = async.zrange(indexKey, 0L, -1L).awaitRedisCancellable().orEmpty()
         val out = ArrayList<EnvironmentTerminalSummary>(rawRefs.size)
         val stale = mutableListOf<ByteArray>()
         for (raw in rawRefs) {
@@ -581,7 +457,9 @@ internal class EnvironmentTerminalStore(
                 out += summary
             }
         }
-        if (stale.isNotEmpty()) runCatching { async.srem(refsKey(), *stale.toTypedArray()).awaitRedisCancellable() }
+        if (stale.isNotEmpty()) {
+            runCatching { async.zrem(indexKey, *stale.toTypedArray()).awaitRedisCancellable() }
+        }
         return out.sortedByDescending { it.createdAt }
     }
 
@@ -726,10 +604,6 @@ internal class EnvironmentTerminalStore(
             environmentId = envId,
             environmentName = m["environmentName"] ?: envId,
             agentId = m["agentId"]?.takeIf { it.isNotEmpty() }?.toIntOrNull()?.let(::AgentId),
-            // T09/T16a remove these required fields from the RPC DTO itself.
-            // Never project daemon binding values across that boundary.
-            sessionId = 0,
-            registrationNonce = "",
             name = m["name"]?.takeIf { it.isNotEmpty() } ?: command,
             command = command,
             cwd = m["cwd"] ?: "~",
@@ -737,7 +611,7 @@ internal class EnvironmentTerminalStore(
             status = when (m["status"]) {
                 "running" -> EnvironmentTerminalStatus.Running
                 "exited" -> EnvironmentTerminalStatus.Exited
-                else -> EnvironmentTerminalStatus.Disconnected
+                else -> EnvironmentTerminalStatus.Killed
             },
             exitCode = m["exitCode"]?.takeIf { it.isNotEmpty() }?.toIntOrNull(),
             totalByteCount = m["totalByteCount"]?.toULongOrNull() ?: 0uL,
@@ -778,6 +652,7 @@ internal class EnvironmentTerminalStore(
                 return bytes
             end
         """.trimIndent()
+
         private val LUA_STORE_OUTPUT = """
             local function storeOutput(meta, bufKey, offset, delta, quota, budget, now)
                 local total, headEnd, tailStart = layout(meta)
@@ -815,39 +690,197 @@ internal class EnvironmentTerminalStore(
                 return true
             end
         """.trimIndent()
-        private val LUA_REGISTER = RedisLuaScript(
-            LUA_BUFFER_LAYOUT + "\n" + LUA_STORE_OUTPUT + "\n" + """
-            local leaseMs = ARGV[11]
+
+        private val LUA_CREATE_PENDING = RedisLuaScript(
+            """
+            local nowMs = tonumber(ARGV[9])
+            local activeLeaseMs = math.floor(tonumber(ARGV[10]))
+            local leaseExpireAt = nowMs + activeLeaseMs
+            local hardDeadline = tonumber(ARGV[11])
+            local visibleExpireAt = hardDeadline and math.min(hardDeadline, leaseExpireAt) or leaseExpireAt
+            local paddingMs = math.floor(tonumber(ARGV[14]))
+            local keyTtl = activeLeaseMs + paddingMs
             redis.call('HSET', KEYS[1],
                 'ref', ARGV[1], 'environmentId', ARGV[2], 'environmentName', ARGV[3],
-                'generation', ARGV[4], 'agentId', ARGV[5], 'sessionId', ARGV[6],
-                'registrationNonce', ARGV[7], 'command', ARGV[8], 'cwd', ARGV[9],
-                'status', 'running', 'exitCode', '', 'totalByteCount', 0,
-                'headEnd', 0, 'tailStart', 0, 'retainedStartOffset', 0,
-                'createdAtMs', ARGV[10], 'updatedAtMs', ARGV[10],
-                'expiresAtMs', leaseMs, 'leaseDeadlineMs', leaseMs,
-                'name', ARGV[12], 'shell', ARGV[13], 'notifyOnExit', ARGV[20])
-            local quota, budget = tonumber(ARGV[15]), tonumber(ARGV[16])
-            storeOutput(KEYS[1], KEYS[2], 0, ARGV[17], quota, budget, ARGV[10])
-            storeOutput(KEYS[1], KEYS[2], tonumber(ARGV[18]), ARGV[19], quota, budget, ARGV[10])
-            if KEYS[3] ~= '' then redis.call('SET', KEYS[3], ARGV[1]) end
-            redis.call('SADD', KEYS[4], ARGV[1])
-            redis.call('SADD', KEYS[5], ARGV[1])
-            if leaseMs ~= '' then redis.call('ZADD', KEYS[6], tonumber(leaseMs), ARGV[1]) end
-            if ARGV[21] == '1' then redis.call('PUBLISH', ARGV[14], '1') end
+                'agentId', ARGV[4], 'name', ARGV[5], 'command', ARGV[6],
+                'cwd', ARGV[7], 'shell', ARGV[8],
+                'status', 'running', 'exitCode', '',
+                'totalByteCount', 0, 'headEnd', 0, 'tailStart', 0, 'retainedStartOffset', 0,
+                'createdAtMs', ARGV[9], 'updatedAtMs', ARGV[9],
+                'expiresAtMs', tostring(visibleExpireAt), 'hardDeadlineMs', ARGV[11],
+                'notifyOnExit', ARGV[12])
+            redis.call('PEXPIRE', KEYS[1], activeLeaseMs)
+            local function touchZset(zkey)
+                if zkey ~= '' then
+                    redis.call('ZADD', zkey, leaseExpireAt, ARGV[1])
+                    if redis.call('PTTL', zkey) < keyTtl then redis.call('PEXPIRE', zkey, keyTtl) end
+                end
+            end
+            touchZset(KEYS[2])
+            touchZset(KEYS[3])
+            touchZset(KEYS[4])
+            if hardDeadline then redis.call('ZADD', KEYS[5], hardDeadline, ARGV[1]) end
+            redis.call('PUBLISH', ARGV[13], '1')
             return 1
             """.trimIndent(),
         )
-        private val LUA_APPEND = RedisLuaScript(
-            LUA_BUFFER_LAYOUT + "\n" + LUA_STORE_OUTPUT + "\n" + """
-            if redis.call('HGET', KEYS[1], 'status') ~= 'running' then return 0 end
-            if storeOutput(KEYS[1], KEYS[2], tonumber(ARGV[1]), ARGV[5], tonumber(ARGV[2]), tonumber(ARGV[6]), ARGV[3]) then
-                redis.call('PUBLISH', ARGV[4], 'o')
-                return 1
-            end
-            return 2
+
+        private val LUA_ROLLBACK = RedisLuaScript(
+            """
+            redis.call('DEL', KEYS[1], KEYS[2])
+            redis.call('ZREM', KEYS[3], ARGV[1])
+            redis.call('ZREM', KEYS[4], ARGV[1])
+            if KEYS[5] ~= '' then redis.call('ZREM', KEYS[5], ARGV[1]) end
+            redis.call('ZREM', KEYS[6], ARGV[1])
+            redis.call('PUBLISH', ARGV[2], '1')
+            return 1
             """.trimIndent(),
         )
+
+        private val LUA_REPORT = RedisLuaScript(
+            LUA_BUFFER_LAYOUT + "\n" + LUA_STORE_OUTPUT + "\n" + """
+            local status = redis.call('HGET', KEYS[1], 'status')
+            if not status then return {410, 0, 0} end
+            local envId = redis.call('HGET', KEYS[1], 'environmentId')
+            if envId ~= ARGV[2] then return {403, 0, 0} end
+            local total = tonumber(redis.call('HGET', KEYS[1], 'totalByteCount')) or 0
+            if status == 'killed' then return {410, total, 0} end
+            if status == 'exited' then
+                if ARGV[5] ~= '' then return {200, total, 0} else return {410, total, 0} end
+            end
+            local nowMs = tonumber(ARGV[6])
+            local activeLeaseMs = math.floor(tonumber(ARGV[7]))
+            local retentionMs = math.floor(tonumber(ARGV[8]))
+            local paddingMs = math.floor(tonumber(ARGV[14]))
+            local agentId = redis.call('HGET', KEYS[1], 'agentId') or ''
+            local sessionKey = (agentId ~= '') and (ARGV[13] .. agentId .. ':terminals') or ''
+            local function touchZsets(expireAtMs, ttlMs)
+                local keyTtl = ttlMs + paddingMs
+                redis.call('ZADD', KEYS[3], expireAtMs, ARGV[1])
+                if redis.call('PTTL', KEYS[3]) < keyTtl then redis.call('PEXPIRE', KEYS[3], keyTtl) end
+                redis.call('ZADD', KEYS[4], expireAtMs, ARGV[1])
+                if redis.call('PTTL', KEYS[4]) < keyTtl then redis.call('PEXPIRE', KEYS[4], keyTtl) end
+                if sessionKey ~= '' then
+                    redis.call('ZADD', sessionKey, expireAtMs, ARGV[1])
+                    if redis.call('PTTL', sessionKey) < keyTtl then redis.call('PEXPIRE', sessionKey, keyTtl) end
+                end
+            end
+            local function enqueueOutboxIfNeeded(finalStatus, finalExitCode)
+                if agentId ~= '' and redis.call('HGET', KEYS[1], 'notifyOnExit') == '1' then
+                    local payload = cjson.encode({
+                        agentId = tonumber(agentId),
+                        terminalId = ARGV[1],
+                        name = redis.call('HGET', KEYS[1], 'name') or '',
+                        command = redis.call('HGET', KEYS[1], 'command') or '',
+                        status = finalStatus,
+                        exitCode = finalExitCode or cjson.null
+                    })
+                    redis.call('HSET', KEYS[6], ARGV[1], payload)
+                    return 1
+                end
+                return 0
+            end
+            local hardDeadline = tonumber(redis.call('HGET', KEYS[1], 'hardDeadlineMs'))
+            if hardDeadline and nowMs >= hardDeadline then
+                local expireAt = nowMs + retentionMs
+                local enqueued = enqueueOutboxIfNeeded('killed', nil)
+                redis.call('HSET', KEYS[1], 'status', 'killed', 'exitCode', '',
+                    'updatedAtMs', ARGV[6], 'expiresAtMs', tostring(expireAt), 'hardDeadlineMs', '')
+                redis.call('PEXPIRE', KEYS[1], retentionMs)
+                if redis.call('EXISTS', KEYS[2]) == 1 then redis.call('PEXPIRE', KEYS[2], retentionMs) end
+                touchZsets(expireAt, retentionMs)
+                redis.call('ZREM', KEYS[5], ARGV[1])
+                redis.call('PUBLISH', ARGV[11], 'killed')
+                redis.call('PUBLISH', ARGV[12], '1')
+                return {410, total, enqueued == 1 and 2 or 1}
+            end
+            local offset = tonumber(ARGV[3])
+            if offset > total then return {409, total, 0} end
+            local appended = false
+            local delta = ARGV[4]
+            if #delta > 0 and (offset + #delta) > total then
+                appended = storeOutput(KEYS[1], KEYS[2], offset, delta, tonumber(ARGV[9]), tonumber(ARGV[10]), ARGV[6])
+                total = tonumber(redis.call('HGET', KEYS[1], 'totalByteCount')) or total
+            end
+            if ARGV[5] ~= '' then
+                local exitCodeNum = tonumber(ARGV[5])
+                local expireAt = nowMs + retentionMs
+                local enqueued = enqueueOutboxIfNeeded('exited', exitCodeNum)
+                redis.call('HSET', KEYS[1], 'status', 'exited', 'exitCode', ARGV[5],
+                    'updatedAtMs', ARGV[6], 'expiresAtMs', tostring(expireAt), 'hardDeadlineMs', '')
+                redis.call('PEXPIRE', KEYS[1], retentionMs)
+                if redis.call('EXISTS', KEYS[2]) == 1 then redis.call('PEXPIRE', KEYS[2], retentionMs) end
+                touchZsets(expireAt, retentionMs)
+                redis.call('ZREM', KEYS[5], ARGV[1])
+                redis.call('PUBLISH', ARGV[11], 'exited')
+                redis.call('PUBLISH', ARGV[12], '1')
+                return {200, total, enqueued == 1 and 2 or 1}
+            else
+                local leaseExpireAt = nowMs + activeLeaseMs
+                local visibleExpireAt = hardDeadline and math.min(hardDeadline, leaseExpireAt) or leaseExpireAt
+                redis.call('HSET', KEYS[1], 'updatedAtMs', ARGV[6], 'expiresAtMs', tostring(visibleExpireAt))
+                redis.call('PEXPIRE', KEYS[1], activeLeaseMs)
+                if redis.call('EXISTS', KEYS[2]) == 1 then redis.call('PEXPIRE', KEYS[2], activeLeaseMs) end
+                touchZsets(leaseExpireAt, activeLeaseMs)
+                if appended then redis.call('PUBLISH', ARGV[11], 'o') end
+                return {200, total, 0}
+            end
+            """.trimIndent(),
+        )
+
+        private val LUA_KILL = RedisLuaScript(
+            """
+            if redis.call('HGET', KEYS[1], 'status') ~= 'running' then return 0 end
+            local nowMs = tonumber(ARGV[2])
+            local retentionMs = math.floor(tonumber(ARGV[3]))
+            local expireAt = nowMs + retentionMs
+            local paddingMs = math.floor(tonumber(ARGV[8]))
+            local keyTtl = retentionMs + paddingMs
+            local envId = redis.call('HGET', KEYS[1], 'environmentId') or ''
+            local agentId = redis.call('HGET', KEYS[1], 'agentId') or ''
+            local enqueue = agentId ~= '' and redis.call('HGET', KEYS[1], 'notifyOnExit') == '1'
+            if enqueue then
+                local payload = cjson.encode({
+                    agentId = tonumber(agentId),
+                    terminalId = ARGV[1],
+                    name = redis.call('HGET', KEYS[1], 'name') or '',
+                    command = redis.call('HGET', KEYS[1], 'command') or '',
+                    status = 'killed',
+                    exitCode = cjson.null
+                })
+                redis.call('HSET', KEYS[5], ARGV[1], payload)
+            end
+            redis.call('HSET', KEYS[1], 'status', 'killed', 'exitCode', '',
+                'updatedAtMs', ARGV[2], 'expiresAtMs', tostring(expireAt), 'hardDeadlineMs', '')
+            redis.call('PEXPIRE', KEYS[1], retentionMs)
+            if redis.call('EXISTS', KEYS[2]) == 1 then redis.call('PEXPIRE', KEYS[2], retentionMs) end
+            redis.call('ZADD', KEYS[3], expireAt, ARGV[1])
+            if redis.call('PTTL', KEYS[3]) < keyTtl then redis.call('PEXPIRE', KEYS[3], keyTtl) end
+            if envId ~= '' then
+                local envKey = ARGV[6] .. envId .. ':terminals'
+                redis.call('ZADD', envKey, expireAt, ARGV[1])
+                if redis.call('PTTL', envKey) < keyTtl then redis.call('PEXPIRE', envKey, keyTtl) end
+            end
+            if agentId ~= '' then
+                local sessionKey = ARGV[7] .. agentId .. ':terminals'
+                redis.call('ZADD', sessionKey, expireAt, ARGV[1])
+                if redis.call('PTTL', sessionKey) < keyTtl then redis.call('PEXPIRE', sessionKey, keyTtl) end
+            end
+            redis.call('ZREM', KEYS[4], ARGV[1])
+            redis.call('PUBLISH', ARGV[4], 'killed')
+            redis.call('PUBLISH', ARGV[5], '1')
+            return enqueue and 2 or 1
+            """.trimIndent(),
+        )
+
+        private val LUA_DISABLE_NOTIFY = RedisLuaScript(
+            """
+            if redis.call('HGET', KEYS[1], 'status') ~= 'running' then return 0 end
+            redis.call('HSET', KEYS[1], 'notifyOnExit', '0')
+            return 1
+            """.trimIndent(),
+        )
+
         private val LUA_TOUCH_RUNNING = RedisLuaScript(
             """
             if redis.call('HGET', KEYS[1], 'status') ~= 'running' then return 0 end
@@ -855,34 +888,7 @@ internal class EnvironmentTerminalStore(
             return 1
             """.trimIndent(),
         )
-        private val LUA_MARK_TERMINAL = RedisLuaScript(
-            """
-            if redis.call('HGET', KEYS[1], 'status') ~= 'running' then return 0 end
-            local ttl = math.floor(tonumber(ARGV[6]))
-            local agentId = redis.call('HGET', KEYS[1], 'agentId')
-            local enqueue = ARGV[10] == '1' and agentId and agentId ~= ''
-                and redis.call('HGET', KEYS[1], 'notifyOnExit') == '1'
-            if enqueue then
-                local payload = cjson.encode({
-                    agentId = tonumber(agentId), terminalId = ARGV[1],
-                    name = redis.call('HGET', KEYS[1], 'name'),
-                    command = redis.call('HGET', KEYS[1], 'command'),
-                    status = ARGV[2], exitCode = tonumber(ARGV[3]) or cjson.null
-                })
-                redis.call('HSET', KEYS[6], ARGV[1], payload)
-            end
-            redis.call('HSET', KEYS[1], 'status', ARGV[2], 'exitCode', ARGV[3], 'updatedAtMs', ARGV[4], 'expiresAtMs', ARGV[5], 'leaseDeadlineMs', '')
-            if ARGV[9] ~= '' then redis.call('HSET', KEYS[1], 'disconnectDiagnostic', ARGV[9]) end
-            redis.call('PEXPIRE', KEYS[1], ttl)
-            redis.call('PEXPIRE', KEYS[2], ttl)
-            if KEYS[3] ~= '' and redis.call('GET', KEYS[3]) == ARGV[1] then redis.call('PEXPIRE', KEYS[3], ttl) end
-            redis.call('SREM', KEYS[4], ARGV[1])
-            redis.call('ZREM', KEYS[5], ARGV[1])
-            redis.call('PUBLISH', ARGV[7], ARGV[2])
-            redis.call('PUBLISH', ARGV[8], '1')
-            return enqueue and 2 or 1
-            """.trimIndent(),
-        )
+
         private val LUA_READ = RedisLuaScript(
             LUA_BUFFER_LAYOUT + "\n" + """
             local status = redis.call('HGET', KEYS[1], 'status')

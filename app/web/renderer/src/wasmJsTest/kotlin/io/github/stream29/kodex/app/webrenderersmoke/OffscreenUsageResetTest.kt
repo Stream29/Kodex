@@ -12,10 +12,13 @@ import io.github.stream29.kodex.app.settings.contract.UsageResetOption
 import io.github.stream29.kodex.app.settings.contract.UsageResetRequest
 import io.github.stream29.kodex.app.settings.contract.UsageResetState
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSettingsRootRenderer
+import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.settings.SettingsModalFrame
 import io.github.stream29.kodex.cli.usagereset.UsageResetContent
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
+import kotlinx.datetime.TimeZone
 import kotlin.test.*
+import kotlin.time.Instant
 
 val offscreenUsageResetTest by testSuite {
     val option = UsageResetOption("credit-995", "Specific credit", "Captured credit details.", null)
@@ -75,11 +78,13 @@ val offscreenUsageResetTest by testSuite {
         } finally { scene.close() }
     } }
     test("confirmation submits the rendered object by identity without selecting or refreshing") { offscreenTest {
-        val expected = UsageResetState.Confirming(option)
+        val expiry = Instant.parse("2026-11-01T01:02:03Z")
+        val expected = UsageResetState.Confirming(option.copy(expiresAt = expiry))
         val calls = ResetCalls()
         val scene = OffscreenScene.create { ResetContent(expected, calls) }
         try {
             scene.settle { scene.hasText("Use this reset?") }
+            assertTrue(scene.hasText("Expires ${formatPopupTimestamp(expiry, TimeZone.currentSystemDefault())}"))
             scene.click("Use reset")
             assertSame(expected, calls.confirmed.single())
             assertTrue(calls.selected.isEmpty())
@@ -123,6 +128,10 @@ val offscreenUsageResetTest by testSuite {
                 assertEquals(if (action == "Try again") 1 else 0, calls.retries)
                 assertEquals(if (action == "Refresh") 1 else 0, calls.refreshes)
                 assertTrue(calls.confirmed.isEmpty())
+                if (state is UsageResetState.ConsumeFailed) {
+                    scene.escape()
+                    assertEquals(1, calls.dismissals)
+                }
             } finally { scene.close() }
         }
     } }

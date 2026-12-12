@@ -40,7 +40,6 @@ import io.ktor.websocket.close
 import io.ktor.websocket.readText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -111,7 +110,7 @@ val environmentAcpBurstTest by testSuite(compartment = { TestCompartment.RealTim
 val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val auth = testFixture { openCloudAuthTestDatabase() } closeWith { close() }
 
-    test("a stalled bridge does not block another bridge, terminal events or heartbeats") {
+    test("a stalled bridge does not block another bridge, remote calls or heartbeats") {
         withBridgePeer(auth().database) {
             val stalled = openBridge()
             val progressing = openBridge()
@@ -123,21 +122,28 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
             expectCloseFrame(progressing)
 
             coroutineScope {
-                val operation = EnvironmentOperation.ExecCommand("echo fixture", workingDirectory = "/fixture")
+                val operation = EnvironmentOperation.RunOneShotCommand("echo", listOf("fixture"), workingDirectory = "/fixture")
                 val call = async { hub.dispatchCall(FixtureEnv, operation) }
                 val dispatch = receive<EnvironmentControlFrame.DispatchCall>()
                 assertEquals(operation, dispatch.operation)
-                val output = EnvironmentOperationResult.ShellOutput(null, null, "fixture", 0, running = false)
+                val output = EnvironmentOperationResult.OneShotCommandOutput(
+                    exitCode = 0,
+                    output = "fixture",
+                    timedOut = false,
+                    outputTruncated = false,
+                )
                 send(EnvironmentControlFrame.CallResult(dispatch.callId, generation, EnvironmentCallOutcome.Succeeded(output)))
                 assertEquals(RemoteCallState.Succeeded(output), call.await())
             }
             val now = clock.millis.addAndGet(1_000)
             send(EnvironmentControlFrame.Heartbeat(generation, now))
-            val terminal = barrier()
-            assertEquals("terminal output delivered", terminal.tailOutput)
-            assertEquals(17, terminal.exitCode)
+            hub.environments.first { (it.singleOrNull()?.lastHeartbeatEpochMillis ?: 0L) >= now }
             assertEquals(now, hub.listEnvironments().single().lastHeartbeatEpochMillis)
-            assertEquals(now, receive<EnvironmentControlFrame.Heartbeat>().timestampEpochMillis)
+            var echoed = receive<EnvironmentControlFrame.Heartbeat>()
+            while (echoed.timestampEpochMillis < now) {
+                echoed = receive<EnvironmentControlFrame.Heartbeat>()
+            }
+            assertEquals(now, echoed.timestampEpochMillis)
             assertTrue(stalled.isOpen)
 
             stalled.close()
@@ -358,7 +364,6 @@ private class BridgePeer(
     val clock: FixtureClock,
 ) {
     val provider = HubAcpEnvironmentBridgeProvider(CloudEnvironmentRuntimeBridge(initialHub = hub))
-    private var nextMarker = 0
 
     suspend fun send(frame: EnvironmentControlFrame) {
         socket.send(Frame.Text(EnvironmentControlJson.encodeToString(frame)))
@@ -389,14 +394,10 @@ private class BridgePeer(
     }
 
     /** Receipt from the actual hub for a frame sent after the batch on the same FIFO socket. */
-    suspend fun barrier(): EnvironmentTerminalExitedEvent = coroutineScope {
-        val id = ++nextMarker
-        val result = async(start = CoroutineStart.UNDISPATCHED) { hub.terminalExitedEvents.first { it.sessionId == id } }
-        send(EnvironmentControlFrame.TerminalExitedPush(
-            generation, sessionId = id, registrationNonce = "marker-$id", commandName = "fixture",
-            tailOutput = "terminal output delivered", exitCode = 17,
-        ))
-        result.await()
+    suspend fun barrier() {
+        val marker = clock.millis.addAndGet(1L)
+        send(EnvironmentControlFrame.Heartbeat(generation, marker))
+        hub.environments.first { (it.singleOrNull()?.lastHeartbeatEpochMillis ?: 0L) >= marker }
     }
 }
 

@@ -12,9 +12,8 @@ import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Box
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
@@ -43,10 +42,9 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestionOption
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
-import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
 import io.github.stream29.kodex.utils.applypatch.Patch
 import io.github.stream29.kodex.utils.applypatch.UpdateFileChunk
 import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
@@ -250,12 +248,13 @@ val cleanEventViewTest by testSuite {
             assertTrue("Tool: demo" in expanded)
             assertTrue("> Arguments" in expanded)
             assertTrue("> Result" in expanded)
-            assertFalse("Arguments: {}" in expanded)
-            assertFalse("Result: done" in expanded)
+            assertFalse("{}" in expanded)
+            assertFalse("done" in expanded)
 
             val arguments = clickRow(2)
             assertTrue("v Arguments" in arguments)
-            assertTrue("Arguments: {}" in arguments)
+            assertTrue("{}" in arguments)
+            assertFalse("Arguments: {}" in arguments)
         }
     }
 
@@ -295,13 +294,11 @@ val cleanEventViewTest by testSuite {
     }
 
     test("command disclosure shows intent and keeps the raw command in details") {
-        val event = StableCommandExecution(
+        val event = StableSpawnTerminal(
             callId = "command",
-            action = StableCommandExecutionAction.ExecCommand(
-                ExecCommandArguments(command = "pwd", name = "确认工作目录 🧪", yieldTimeMillis = 10_000),
-            ),
-            result = StableCommandExecutionResult.Output(
-                UnifiedExecOutput(
+            arguments = SpawnTerminalArguments(cmd = "pwd", name = "确认工作目录 🧪", timeout = 10),
+            result = StableSpawnTerminalResult.Output(
+                SpawnTerminalOutput(
                     chunkId = "chunk",
                     wallTimeSeconds = 0.1,
                     exitCode = 0,
@@ -318,11 +315,11 @@ val cleanEventViewTest by testSuite {
             }
             }
             assertEquals("> 确认工作目录 🧪", collapsed)
-            assertFalse("exec_command" in collapsed)
+            assertFalse("spawn_terminal" in collapsed)
             assertFalse("pwd" in collapsed)
 
             val expanded = clickFirstRow()
-            assertTrue("\nexec_command; yield_time_ms=10000\n" in expanded)
+            assertTrue("\nspawn_terminal; timeout=10 seconds\n" in expanded)
             assertFalse("> Arguments" in expanded)
             assertTrue("\ncmd:\npwd\n" in expanded)
             assertTrue("output(exit_code=0; wall_time=0.1s;" in expanded)
@@ -331,13 +328,11 @@ val cleanEventViewTest by testSuite {
     }
 
     test("commandToolSummaryEllipsizesToAvailableHistoryWidth") {
-        val event = StableCommandExecution(
+        val event = StableSpawnTerminal(
             callId = "command",
-            action = StableCommandExecutionAction.ExecCommand(
-                ExecCommandArguments(command = "pwd", name = "A你B".repeat(30), yieldTimeMillis = 10_000),
-            ),
-            result = StableCommandExecutionResult.Output(
-                UnifiedExecOutput(
+            arguments = SpawnTerminalArguments(cmd = "pwd", name = "A你B".repeat(30), timeout = 10),
+            result = StableSpawnTerminalResult.Output(
+                SpawnTerminalOutput(
                     chunkId = "chunk",
                     wallTimeSeconds = 0.1,
                     exitCode = 0,
@@ -365,15 +360,15 @@ val cleanEventViewTest by testSuite {
 
     test("recordedCommandDoesNotObserveLiveProcessCompletionOrRegistryRemoval") {
         val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
-        val session = TestUnifiedExecProcessSession(
+        val session = TestSpawnTerminalProcessSession(
             sessionId = 7,
-            arguments = ExecCommandArguments(command = "sleep 5", name = "Check background exit", yieldTimeMillis = 10_000),
+            arguments = SpawnTerminalArguments(cmd = "sleep 5", name = "Check background exit", timeout = 10),
         )
-        val event = StableCommandExecution(
+        val event = StableSpawnTerminal(
             callId = "command",
-            action = StableCommandExecutionAction.ExecCommand(session.arguments),
-            result = StableCommandExecutionResult.Output(
-                UnifiedExecOutput(
+            arguments = session.arguments,
+            result = StableSpawnTerminalResult.Output(
+                SpawnTerminalOutput(
                     chunkId = "chunk",
                     wallTimeSeconds = 0.1,
                     terminalId = terminal,
@@ -412,13 +407,11 @@ val cleanEventViewTest by testSuite {
     }
 
     test("commandWithoutAnObservableSessionDoesNotClaimToBeRunning") {
-        val event = StableCommandExecution(
+        val event = StableSpawnTerminal(
             callId = "command",
-            action = StableCommandExecutionAction.ExecCommand(
-                ExecCommandArguments(command = "sleep 5", name = "Check background exit", yieldTimeMillis = 10_000),
-            ),
-            result = StableCommandExecutionResult.Output(
-                UnifiedExecOutput(
+            arguments = SpawnTerminalArguments(cmd = "sleep 5", name = "Check background exit", timeout = 10),
+            result = StableSpawnTerminalResult.Output(
+                SpawnTerminalOutput(
                     chunkId = "chunk",
                     wallTimeSeconds = 0.1,
                     terminalId = EnvironmentTerminalRef.random(),
@@ -440,25 +433,13 @@ val cleanEventViewTest by testSuite {
         }
     }
 
-    test("writeStdinUsesOnlyItsOwnRecordedPoll") {
-        val session = TestUnifiedExecProcessSession(
-            sessionId = 7,
-            arguments = ExecCommandArguments(command = "tail -f build.log", name = "Follow build log", yieldTimeMillis = 10_000),
-        )
-        val event = StableCommandExecution(
+    test("archivedWriteStdinFallbackRemainsReadable") {
+        val event = StableFallbackJsonTool(
             callId = "write",
-            action = StableCommandExecutionAction.WriteStdin(
-                WriteStdinArguments(sessionId = session.sessionId, yieldTimeMillis = 250),
-            ),
-            result = StableCommandExecutionResult.Output(
-                UnifiedExecOutput(
-                    chunkId = "chunk",
-                    wallTimeSeconds = 0.1,
-                    terminalId = EnvironmentTerminalRef.random(),
-                    originalTokenCount = 0,
-                    output = "",
-                ),
-            ),
+            name = "write_stdin",
+            arguments = JsonObject(mapOf("session_id" to JsonPrimitive(7), "yield_time_ms" to JsonPrimitive(250))),
+            result = JsonObject(mapOf("type" to JsonPrimitive("output"), "output" to JsonPrimitive("ok"))),
+            success = true,
         )
 
         runMosaicTest {
@@ -467,14 +448,13 @@ val cleanEventViewTest by testSuite {
                 Box(Modifier.width(60)) { event.render() }
             }
             }
-            assertEquals("> Poll terminal output", collapsed)
+            assertEquals("> Interact with a terminal session", collapsed)
             assertFalse("write_stdin" in collapsed)
 
             val expanded = clickFirstRow()
-            assertTrue("\nwrite_stdin; yield_time_ms=250\n" in expanded)
-            assertFalse("> Arguments" in expanded)
-            assertFalse("tail -f build.log" in expanded)
-            assertFalse("session" in expanded)
+            assertTrue("Tool: write_stdin" in expanded)
+            assertTrue("> Arguments" in expanded)
+            assertTrue("> Result" in expanded)
         }
     }
 
@@ -739,9 +719,9 @@ val cleanEventViewTest by testSuite {
 
 }
 
-private class TestUnifiedExecProcessSession(
+private class TestSpawnTerminalProcessSession(
     override val sessionId: Int,
-    override val arguments: ExecCommandArguments,
+    override val arguments: SpawnTerminalArguments,
 ) : AgentShellSession {
     override val completed: MutableStateFlow<Boolean> = MutableStateFlow(false)
     override val exitCode = MutableStateFlow<Int?>(null)

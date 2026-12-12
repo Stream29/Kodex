@@ -49,13 +49,14 @@ kotlin {
     }
 }
 
+val releaseVersion = kodexReleaseVersion
 val webVersion = tasks.register("webVersion") {
     val directory = layout.buildDirectory.dir("generated/web-version")
-    inputs.property("applicationVersion", project.version.toString())
+    val applicationVersion = releaseVersion
+    inputs.property("applicationVersion", applicationVersion)
     outputs.dir(directory)
-    val applicationVersion = project.version.toString()
     doLast {
-        directory.get().asFile.apply { mkdirs() }.resolve("version.txt").writeText("$applicationVersion\n")
+        directory.get().asFile.apply { mkdirs() }.resolve("version.txt").writeText("${applicationVersion.get()}\n")
     }
 }
 kotlin.sourceSets.named("wasmJsMain") { resources.srcDir(webVersion) }
@@ -115,8 +116,40 @@ val webKauriNotices = tasks.register<Sync>("webKauriNotices") {
 }
 kotlin.sourceSets.named("wasmJsMain") { resources.srcDir(webKauriNotices) }
 
+// The renderer's latex-fonts-katex Wasm dependency contributes the actual fonts via
+// Compose's dependency-resource collection, at the same paths used by the font loader.
+val webLatexNotices = tasks.register<Sync>("webLatexNotices") {
+    into(layout.buildDirectory.dir("generated/web-latex-notices"))
+    into("third-party/latex") {
+        from(layout.projectDirectory.dir("licenses/latex"))
+    }
+}
+kotlin.sourceSets.named("wasmJsMain") { resources.srcDir(webLatexNotices) }
+
 val webDistribution = (kotlin.targets.getByName("wasmJs") as KotlinWasmTargetDsl)
     .binaries.single { it.name == "productionExecutable" }.distribution.outputDirectory
+val verifyWebMathAssets = tasks.register("verifyWebMathAssets") {
+    val distribution = webDistribution
+    val noticeSource = layout.projectDirectory.dir("licenses/latex")
+    inputs.dir(distribution)
+    inputs.dir(noticeSource)
+    doLast {
+        val root = distribution.get()
+        val fonts = root.dir("composeResources/com.hrm.latex.fonts.katex.resources/font").asFile
+        val bundled = fonts.listFiles { file -> file.isFile && file.name.endsWith(".ttf") }.orEmpty()
+        check(bundled.size == 20 && bundled.all { file -> file.length() > 0L }) {
+            "Expected all 20 KaTeX fonts from latex-fonts-katex in the web distribution"
+        }
+        for (name in listOf("LICENSE", "THIRD_PARTY_NOTICES.md")) {
+            check(root.file("third-party/latex/$name").asFile.readBytes()
+                .contentEquals(noticeSource.file(name).asFile.readBytes())) {
+                "Incorrect LaTeX notice in the web distribution: $name"
+            }
+        }
+    }
+}
+tasks.named("wasmJsBrowserDistribution") { finalizedBy(verifyWebMathAssets) }
+
 configurations.create("webDistributionElements") {
     isCanBeConsumed = true
     isCanBeResolved = false
@@ -145,7 +178,7 @@ val webChecksums = tasks.register("webChecksums") {
 val webArchive = tasks.register<Zip>("webArchive") {
     dependsOn(webChecksums)
     archiveBaseName.set("kodex-web")
-    archiveVersion.set(project.version.toString())
+    archiveVersion.set(releaseVersion)
     destinationDirectory.set(layout.buildDirectory.dir("distributions"))
     isPreserveFileTimestamps = false
     isReproducibleFileOrder = true

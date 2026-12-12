@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentcontext.prefix.agentsmd.contract.AgentsMdIn
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentContextPrefix
 import io.github.stream29.kodex.agentcontext.prefix.contract.AgentSessionMeta
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
+import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstructions
 import io.github.stream29.kodex.agentcontext.promptdsl.PromptXmlBuilder
 import io.github.stream29.kodex.agentcontext.promptdsl.promptXml
 import io.github.stream29.kodex.env.workspace.qualifiedCwdOrNull
@@ -12,8 +13,6 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlin.time.Clock
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
@@ -22,7 +21,9 @@ public actual fun AgentContextPrefix.render(): List<ResponseItem.HistoryItem> {
     val namedCwd = qualifiedCwd?.let { qualifiedCwdOrNull(it.environmentName, it.path) }
     val developerSections = listOfNotNull(
         offlineContext?.render(),
+        if (workingDirectoryMissing) renderMissingWorkingDirectory() else null,
         renderToolCliInstructions(requestUserInputMode),
+        if (agentPath.size >= 2) subagentHierarchyInstructions(agentPath) else null,
         availableSkills.takeIf { it.isNotEmpty() }?.render(),
     )
     val contextualUserSections = buildList {
@@ -66,6 +67,17 @@ private fun RemoteContextScan.Offline.render(): String = promptXml {
     }
 }
 
+private fun renderMissingWorkingDirectory(): String = promptXml {
+    tag("degraded_context") {
+        text(
+            "Project context was not loaded because the configured working directory does not exist or is not a directory. " +
+                "Restoring the original directory restores project context on the next scan. " +
+                "Change the Agent's persistent working directory only with explicit user authorization. " +
+                "If authorized, use `kodex agent config set --cwd <env_name>:<path>` with an existing directory.",
+        )
+    }
+}
+
 internal fun List<AvailableSkill>.render(): String {
     val skills = this
     return promptXml(indented = false) {
@@ -91,13 +103,17 @@ internal fun renderToolCliInstructions(mode: RequestUserInputMode): String =
 
 internal fun renderBuiltInSessionRuntimeInstructions(mode: RequestUserInputMode): String = buildString {
     appendLine("<built_in_session_runtime_instructions>")
-    appendLine("Use the direct model tools advertised in this request.")
+    appendLine(
+        "Use the direct model tools advertised in this request. " +
+            "Match the user's conversation language in all user-visible text, even after English notices or tool outputs.",
+    )
     appendLine(
         "- Use `spawn_terminal(cmd, name, timeout, notify_on_exit?, workdir?, shell?, max_output_tokens?)` to run shell commands. " +
             "The `timeout` is the initial wait in non-negative integer seconds; `0` starts the command without waiting. " +
             "If the wait times out, the process keeps running. With the default `notify_on_exit = true`, " +
             "a background terminal's exit is delivered automatically to your mailbox. " +
-            "For daemons or long-running servers, use `timeout = 0, notify_on_exit = false`.",
+            "For daemons or long-running servers, use `timeout = 0, notify_on_exit = false`. " +
+            "Pass `shell` with a shell name from the target environment's catalog (inspect via `kodex shell list`) or omit it for the environment's default shell.",
     )
     appendLine(
         "  Use `workdir` or explicit paths to work in another directory without changing the Agent's persistent cwd. " +
@@ -164,23 +180,17 @@ private fun AgentsMdInstructions.isNotEmpty(): Boolean =
 
 private fun AgentContextPrefix.renderEnvironmentContext(namedCwd: String?): String = promptXml {
     tag("environment_context") {
-        if (namedCwd != null) tag("cwd") { text(namedCwd) }
-        else text("Current cwd is unavailable: its registered environment name or directory is unavailable.")
-        render(shell)
+        when {
+            workingDirectoryMissing -> {
+                text("Current cwd is unavailable.")
+                if (namedCwd != null) tag("configured_cwd") { text(namedCwd) }
+            }
+            namedCwd != null -> tag("cwd") { text(namedCwd) }
+            else -> text("Current cwd is unavailable: its registered environment name or directory is unavailable.")
+        }
         render(TimeZone.currentSystemDefault())
         render(sessionMeta)
     }
-}
-
-private fun PromptXmlBuilder.render(shell: Shell) {
-    val name = when (shell.type) {
-        ShellType.Sh -> "sh"
-        ShellType.Bash -> "bash"
-        ShellType.Zsh -> "zsh"
-        ShellType.PowerShell -> "powershell"
-        ShellType.Cmd -> "cmd"
-    }
-    tag("shell") { text(name) }
 }
 
 private fun PromptXmlBuilder.render(timeZone: TimeZone) {

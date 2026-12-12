@@ -12,26 +12,20 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 
 val offscreenPreferencesTest by testSuite {
-    test("shared General controls resize captured widths and both menus write one canonical key") {
-        preferencesScene { ports, _, scene ->
-            assertTrue(scene.text("Sidebars").boundsInRoot.top < scene.text("Input").boundsInRoot.top)
+    test("graphical General hides terminal columns and the sole key menu writes the canonical pair") {
+        preferencesScene(showSidebarWidths = false) { ports, _, scene ->
+            assertFalse(scene.hasText("Sidebars"))
+            assertFalse(scene.hasText("28 columns"))
             assertTrue(ports.resizes.isEmpty() && ports.keys.isEmpty())
-            scene.click("-")
-            scene.settle { scene.hasText("27 columns") }
-            assertEquals(27 to 24, ports.resizes.single())
-            scene.click("+", occurrence = 1)
-            scene.settle { scene.hasText("25 columns") }
-            assertEquals(27 to 25, ports.resizes.last())
-
-            scene.clickDescription("New line key: Shift+Enter")
-            scene.settle { scene.hasDescription("New line key: Enter") }
-            scene.clickDescription("New line key: Enter")
-            scene.settle { scene.hasDescription("Submit key: Ctrl+Enter") }
+            scene.clickDescription(defaultKeys)
+            scene.settle { scene.hasDescription(alternateKeys) }
+            scene.clickDescription(alternateKeys)
+            scene.settle { !scene.hasDescription(defaultKeys) }
             assertEquals(listOf(NewLineKey.Enter), ports.keys)
-            scene.clickDescription("Submit key: Ctrl+Enter")
-            scene.settle { scene.hasDescription("Submit key: Enter") }
-            scene.clickDescription("Submit key: Enter")
-            scene.settle { scene.hasDescription("New line key: Shift+Enter") }
+            scene.clickDescription(alternateKeys)
+            scene.settle { scene.hasDescription(defaultKeys) }
+            scene.clickDescription(defaultKeys)
+            scene.settle { !scene.hasDescription(alternateKeys) }
             assertEquals(listOf(NewLineKey.Enter, NewLineKey.ShiftEnter), ports.keys)
             scene.frame()
         }
@@ -50,10 +44,10 @@ val offscreenPreferencesTest by testSuite {
     }
     test("Escape dismisses a graphical menu and failure acknowledgment neither writes nor closes its child") {
         preferencesScene { ports, child, scene ->
-            scene.clickDescription("New line key: Shift+Enter")
-            scene.settle { scene.hasDescription("New line key: Enter") }
+            scene.clickDescription(defaultKeys)
+            scene.settle { scene.hasDescription(alternateKeys) }
             scene.escape()
-            scene.settle { !scene.hasDescription("New line key: Enter") }
+            scene.settle { !scene.hasDescription(alternateKeys) }
             assertTrue(ports.keys.isEmpty())
             assertTrue(ports.resizes.isEmpty() && ports.keys.isEmpty())
             assertFalse(child.state.value.closed)
@@ -61,8 +55,12 @@ val offscreenPreferencesTest by testSuite {
     }
 }
 
+private const val defaultKeys = "Send and new line: Enter sends; Shift+Enter adds a new line"
+private const val alternateKeys = "Send and new line: Ctrl+Enter sends; Enter adds a new line"
+
 private suspend fun preferencesScene(
     widths: Pair<Int, Int> = 28 to 24,
+    showSidebarWidths: Boolean = true,
     block: suspend (PreferencePorts, ApplicationPreferencesViewModel, OffscreenScene) -> Unit,
 ) = offscreenTest {
     val ports = PreferencePorts(widths)
@@ -71,9 +69,9 @@ private suspend fun preferencesScene(
     var scene: OffscreenScene? = null
     try {
         val rendered = OffscreenScene.create {
-            ApplicationPreferencesContent(child, rememberComposeSettingsRenderer())
+            ApplicationPreferencesContent(child, rememberComposeSettingsRenderer(), showSidebarWidths)
         }.also { scene = it }
-        rendered.settle { rendered.hasDescription("New line key: Shift+Enter") }
+        rendered.settle { rendered.hasDescription(defaultKeys) }
         block(ports, child, rendered)
         rendered.close()
         scene = null
@@ -88,7 +86,6 @@ private suspend fun preferencesScene(
 internal class PreferencePorts(widths: Pair<Int, Int>) : ApplicationPreferencesDependencies {
     override val widths = MutableStateFlow(widths)
     override val newLineKey = MutableStateFlow(NewLineKey.ShiftEnter)
-    override val operationFailure = MutableStateFlow(false)
     val resizes = mutableListOf<Pair<Int, Int>>()
     val keys = mutableListOf<NewLineKey>()
     var dismissals = 0
@@ -100,11 +97,10 @@ internal class PreferencePorts(widths: Pair<Int, Int>) : ApplicationPreferencesD
         widths.value = widths.value.first to columns
         resizes += widths.value
     }
-    override fun setNewLineKey(newLineKey: NewLineKey): Boolean {
+    override fun setNewLineKey(newLineKey: NewLineKey) {
         keys += newLineKey
         this.newLineKey.value = newLineKey
-        return true
     }
-    override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-    override fun dismissFailure() { dismissals++; operationFailure.value = false }
+    override fun reportFailure(failure: Throwable) { throw AssertionError("Unexpected preferences failure", failure) }
+    override fun dismissFailure() { dismissals++ }
 }

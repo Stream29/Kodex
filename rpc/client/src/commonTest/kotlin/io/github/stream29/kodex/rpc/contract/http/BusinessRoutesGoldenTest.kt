@@ -1,5 +1,11 @@
 package io.github.stream29.kodex.rpc.contract.http
 
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageSnapshot
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageUnavailableReason
+import io.github.stream29.kodex.acp.contract.AcpQuotaBucket
+import io.github.stream29.kodex.acp.contract.AcpQuotaGroup
+import io.github.stream29.kodex.acp.contract.AcpQuotaRemaining
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -10,15 +16,28 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQ
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.client.http.isConflatableStream
 import io.github.stream29.kodex.rpc.client.http.isMultiplexableStream
 import io.github.stream29.kodex.rpc.models.AgentSqlDiagnostic
 import io.github.stream29.kodex.rpc.models.AgentSqlError
 import io.github.stream29.kodex.rpc.models.AgentSqlQueryResult
+import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
+import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
+import io.github.stream29.kodex.rpc.models.EnvironmentShellDescriptor
+import io.github.stream29.kodex.rpc.models.EnvironmentShellSource
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
+import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
+import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
+import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
+import io.github.stream29.kodex.rpc.models.WorkspaceFileQuery
+import io.github.stream29.kodex.utils.shellclient.ShellKind
+import io.github.stream29.kodex.utils.shellclient.ShellLaunchSpec
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.serialization.SerializationException
 import kotlin.test.Test
@@ -35,9 +54,9 @@ class BusinessRoutesGoldenTest {
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
         val expectedIds = ((1..16) + (25..27) + (29..33) + (35..37) + listOf(39, 43, 45, 46, 47, 50) +
-            (53..54) + (56..57) + (61..68) + (70..74) + (82..100) + (102..106)).map {
+            (56..57) + (61..68) + (70..74) + (82..100) + (102..117)).map {
             "G" + it.toString().padStart(2, '0')
-        } + ((8..11) + listOf(16, 34, 35, 37) + (40..43)).map {
+        } + ((8..11) + listOf(16, 34, 35, 37, 40, 41, 43, 44)).map {
             "A" + it.toString().padStart(2, '0')
         } + listOf("OA-GET", "OA-SSE", "OA-REL")
         assertEquals(expectedIds.toSet(), routes.map { it.id }.toSet())
@@ -63,13 +82,18 @@ class BusinessRoutesGoldenTest {
         }
         for (row in routes) {
             assertTrue(row.pathTemplate.startsWith("/api/"), row.id)
-            assertEquals("0.15.0", row.businessProtocol, row.id)
+            assertEquals("0.16.0", row.businessProtocol, row.id)
             val holes = Regex("\\{([a-zA-Z]+)}").findAll(row.pathTemplate).map { it.groupValues[1] }.toList()
             assertEquals(holes, row.url.path.map { it.name }, row.id)
             if (row.method == BusinessHttpMethod.GET) assertNull(row.requestSerializer, row.id)
             if (row.requestSerializer == null) assertEquals(0, row.requestBytes, row.id)
             if (row.response.event != null) assertNotNull(row.budget.streamIdleTimeout, row.id)
         }
+        assertEquals("A64", StatelessAgentRoutes.completeAgent.id)
+        assertEquals("A66", StatelessAgentRoutes.reopenAgent.id)
+        assertEquals(BusinessHttpMethod.POST, StatelessAgentRoutes.reopenAgent.method)
+        assertEquals("/api/agents/{agentId}/reopen", StatelessAgentRoutes.reopenAgent.pathTemplate)
+        assertTrue(routes.none { it.id == "G53" || it.id == "G54" })
         for (unregistered in listOf(
             "/api/invoke", "/api/events", "/rpc/v1", "/api/business/v1/models", "/agent/v1/connect",
             "/api/acp/configs", "/api/acp/sessions/{acpSessionId}/prompts",
@@ -106,6 +130,129 @@ class BusinessRoutesGoldenTest {
     }
 
     @Test
+    fun acpUsageRoutesAndStrictWireModel() = with(GlobalBusinessRoutes) {
+        val routes = listOf(getAcpClientAccountUsage, getAcpClientAccountUsageFlow, refreshAcpClientAccountUsage)
+        val prefix = "/api/acp/clients/{clientId}/usage"
+        assertEquals(listOf("G115", "G116", "G117"), routes.map { it.id })
+        assertEquals(listOf(prefix, "$prefix/changes", "$prefix/refresh"), routes.map { it.pathTemplate })
+        assertEquals(listOf(BusinessHttpMethod.GET, BusinessHttpMethod.GET, BusinessHttpMethod.POST), routes.map { it.method })
+        assertEquals(listOf(BusinessBudget.Q, BusinessBudget.S, BusinessBudget.W), routes.map { it.budget })
+        assertEquals(listOf(BusinessRecovery.RetrySameQuery, BusinessRecovery.RefreshSnapshot, BusinessRecovery.NeverReplay), routes.map { it.recovery })
+        assertEquals(listOf(BusinessHttpResponse.Json, BusinessHttpResponse.Snapshot, BusinessHttpResponse.NoContent), routes.map { it.response })
+        assertTrue(routes.all { it.scope == BusinessScope.AcpConfig && BusinessErrorCode.ACP_CLIENT_NOT_FOUND in it.domainErrors })
+        assertEquals(setOf(BusinessErrorCode.INVALID_REQUEST, BusinessErrorCode.ACP_CLIENT_NOT_FOUND), routes.last().domainErrors)
+        assertTrue(getAcpClientAccountUsageFlow.isMultiplexableStream())
+        val balances = listOf(AcpQuotaRemaining.Fraction(0.0), AcpQuotaRemaining.Count(42, 0.6), AcpQuotaRemaining.Unavailable)
+        val snapshot = AcpAccountUsageSnapshot(
+            Instant.fromEpochMilliseconds(0), groups = listOf(AcpQuotaGroup("Model family",
+                buckets = balances.mapIndexed { i, balance -> AcpQuotaBucket("$i", "Window $i", remaining = balance) })),
+        )
+        val states = listOf(
+            AcpAccountUsageState.Idle, AcpAccountUsageState.Loading(snapshot), AcpAccountUsageState.Available(snapshot),
+            AcpAccountUsageState.Failed("Process exited", snapshot),
+            AcpAccountUsageState.Unavailable(AcpAccountUsageUnavailableReason.EnvironmentOffline, previous = snapshot),
+        ) + AcpAccountUsageUnavailableReason.entries.map { AcpAccountUsageState.Unavailable(it) }
+        val serializer = AcpAccountUsageState.serializer()
+        states.forEach { assertEquals(it, BusinessJson.decode(serializer, BusinessJson.encode(serializer, it))) }
+    }
+
+    @Test
+    fun workspaceFilesUseExactTargetQueriesAndNonReplayableOpen() = with(GlobalBusinessRoutes) {
+        val routes = listOf(listWorkspaceEntries, readWorkspaceFile, openWorkspaceFileLocally)
+        assertEquals(listOf("G107", "G108", "G109"), routes.map { it.id })
+        assertEquals(
+            listOf("/workspace/entries/list", "/workspace/files/read", "/workspace/files/open-local"),
+            routes.map { it.relativePath },
+        )
+        assertEquals(listOf(BusinessBudget.QD, BusinessBudget.QD, BusinessBudget.W), routes.map { it.budget })
+        for (route in routes) {
+            assertEquals(BusinessHttpMethod.POST, route.method)
+            assertEquals(BusinessScope.Directory, route.scope)
+            assertNull(route.legacyMethod)
+        }
+        assertEquals(
+            WorkspaceEntriesQuery("env", "/repo", "/repo/docs"),
+            BusinessJson.decode(
+                assertNotNull(listWorkspaceEntries.requestSerializer),
+                """{"environmentId":"env","rootDirectory":"/repo","directory":"/repo/docs"}""",
+            ),
+        )
+        val file = WorkspaceFileQuery("env", "/repo", "/repo/docs/index.html")
+        val body = """{"environmentId":"env","rootDirectory":"/repo","path":"/repo/docs/index.html"}"""
+        assertEquals(file, BusinessJson.decode(assertNotNull(readWorkspaceFile.requestSerializer), body))
+        assertEquals(file, BusinessJson.decode(assertNotNull(openWorkspaceFileLocally.requestSerializer), body))
+        assertEquals(BusinessRecovery.NeverReplay, openWorkspaceFileLocally.recovery)
+    }
+
+    @Test
+    fun environmentShellCatalogRoutesUseLockedG110ToG114IdsAndWireShapes() = with(GlobalBusinessRoutes) {
+        val routes = listOf(
+            listEnvironmentShells,
+            upsertEnvironmentShell,
+            deleteEnvironmentShell,
+            setEnvironmentDefaultShell,
+            refreshEnvironmentShells,
+        )
+        assertEquals(listOf("G110", "G111", "G112", "G113", "G114"), routes.map { it.id })
+        assertEquals(
+            listOf(
+                "GET" to "/environments/{environmentId}/shells",
+                "POST" to "/environments/shells",
+                "POST" to "/environments/shells/delete",
+                "POST" to "/environments/shells/set-default",
+                "POST" to "/environments/{environmentId}/shells/refresh",
+            ),
+            routes.map { it.method.name to it.relativePath },
+        )
+        assertEquals(listOf(BusinessBudget.Q, BusinessBudget.W, BusinessBudget.W, BusinessBudget.W, BusinessBudget.W), routes.map { it.budget })
+        for (route in routes) {
+            assertEquals(BusinessScope.Environment, route.scope, route.id)
+            assertNull(route.legacyMethod, route.id)
+        }
+        val envId = EnvironmentId("env-workstation")
+        assertEquals(
+            BusinessParameters.Environment(envId),
+            listEnvironmentShells.url.decode(mapOf("environmentId" to listOf("env-workstation")), emptyMap()),
+        )
+        val upsertReq = UpsertEnvironmentShellRequest(
+            environmentId = envId,
+            name = "ml-py",
+            kind = ShellKind.Python,
+            spec = ShellLaunchSpec.Derived(base = "bash", script = "source /venv/bin/activate && exec python -u -i"),
+            description = "ML Python environment",
+            mode = UpsertEnvironmentShellMode.CreateOnly,
+        )
+        val upsertSer = assertNotNull(upsertEnvironmentShell.requestSerializer)
+        assertEquals(upsertReq, BusinessJson.decode(upsertSer, BusinessJson.encode(upsertSer, upsertReq)))
+        val deleteReq = DeleteEnvironmentShellRequest(environmentId = envId, name = "ml-py")
+        val deleteSer = assertNotNull(deleteEnvironmentShell.requestSerializer)
+        assertEquals(deleteReq, BusinessJson.decode(deleteSer, BusinessJson.encode(deleteSer, deleteReq)))
+        val setDefaultReq = SetEnvironmentDefaultShellRequest(environmentId = envId, name = null)
+        val setDefaultSer = assertNotNull(setEnvironmentDefaultShell.requestSerializer)
+        assertEquals(setDefaultReq, BusinessJson.decode(setDefaultSer, BusinessJson.encode(setDefaultSer, setDefaultReq)))
+
+        val catalog = EnvironmentShellCatalog(
+            environmentId = envId,
+            osPlatform = OsPlatform.Linux,
+            defaultShell = "bash",
+            hostDefaultShell = "bash",
+            defaultShellOverride = null,
+            shells = listOf(
+                EnvironmentShellDescriptor(
+                    name = "bash",
+                    kind = ShellKind.Bash,
+                    source = EnvironmentShellSource.AutoDetected,
+                    spec = ShellLaunchSpec.Direct(executable = "/bin/bash"),
+                    version = "5.2.26",
+                    isDefault = true,
+                ),
+            ),
+        )
+        val encodedCatalog = listEnvironmentShells.encodeValue(catalog)
+        assertEquals(catalog, listEnvironmentShells.decodeValue(encodedCatalog.encodeToByteArray()))
+    }
+
+    @Test
     fun onlyAgentSqlRoutesRetainBearerTransportRequirement() {
         assertEquals(setOf("G46", "G47"), BusinessRoutes.all.filter { it.requiresBearer }.map { it.id }.toSet())
     }
@@ -127,6 +274,15 @@ class BusinessRoutesGoldenTest {
         assertEquals("""{"environmentId":"env-remote","path":"/repo"}""", getWorkspace.encodeValue(cwd))
         assertEquals("A43", renameSession.id)
         assertEquals("/agents/{agentId}/rename", renameSession.relativePath)
+        assertTrue(BusinessErrorCode.SESSION_NOT_FOUND in renameSession.domainErrors)
+        assertEquals("A44", getSessionName.id)
+        assertEquals(BusinessHttpMethod.GET, getSessionName.method)
+        assertEquals("/agents/{agentId}/session-name", getSessionName.relativePath)
+        assertEquals(BusinessScope.PersistentAgent, getSessionName.scope)
+        assertNull(getSessionName.requestSerializer)
+        assertEquals(setOf(BusinessErrorCode.AGENT_NOT_FOUND, BusinessErrorCode.SESSION_NOT_FOUND), getSessionName.domainErrors)
+        assertEquals("""{"name":null}""", getSessionName.encodeValue(BusinessRequests.SessionName(null)))
+        assertEquals("""{"name":"Named"}""", getSessionName.encodeValue(BusinessRequests.SessionName("Named")))
     }
 
     @Test

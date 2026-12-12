@@ -19,6 +19,7 @@ import io.github.stream29.kodex.cli.components.LazyListState
 import io.github.stream29.kodex.cli.components.MutableScrollInteractionSource
 import io.github.stream29.kodex.cli.components.TuiPressable
 import io.github.stream29.kodex.cli.components.items
+import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.ReasoningHistoryItemViewModel
 import kotlin.time.Duration
@@ -43,14 +44,16 @@ val agentHistoryPagingTest by testSuite {
             totalItemsCount = 4,
         )
 
-        assertEquals(firstComplete, layoutInfo.historyPageFocusItem(towardTop = true))
-        assertEquals(lastComplete, layoutInfo.historyPageFocusItem(towardTop = false))
+        val window = fakeWindow(listOf(topPartial, firstComplete, lastComplete, bottomPartial))
+        assertEquals(firstComplete, layoutInfo.historyPageFocusItem(window, firstCommittedIndex = 0, towardTop = true))
+        assertEquals(lastComplete, layoutInfo.historyPageFocusItem(window, firstCommittedIndex = 0, towardTop = false))
     }
 
     test("paging moves half a viewport and refocuses its visual edge") {
         val listState = LazyListState()
         val interactionSource = MutableScrollInteractionSource()
         val historyItems = List(12) { index -> storedKey(index) }
+        val window = fakeWindow(historyItems)
         val focusRequesters = mutableMapOf<HistoryItemViewModel, FocusRequester>()
 
         runMosaicTest {
@@ -60,8 +63,10 @@ val agentHistoryPagingTest by testSuite {
                     HistoryPagingFocusEffect(
                         listState = listState,
                         interactionSource = interactionSource,
-                        entryFocusRequesters = focusRequesters,
-                    )
+                    ) { layout, towardTop ->
+                        layout.historyPageFocusItem(window, firstCommittedIndex = 0, towardTop = towardTop)
+                            ?.let(focusRequesters::get)
+                    }
                     LazyColumn(
                         modifier = Modifier.width(8).height(6),
                         state = listState,
@@ -131,3 +136,12 @@ val agentHistoryPagingTest by testSuite {
 
 private fun storedKey(index: Int): HistoryItemViewModel =
     ReasoningHistoryItemViewModel(index = index, elapsed = Duration.ZERO)
+
+private fun fakeWindow(items: List<HistoryItemViewModel>): HistoryItemWindow = object : HistoryItemWindow {
+    override val generation: Long = 0L
+    override val size: Int = items.size
+    override val hasOlder: Boolean = false
+    override val hasNewer: Boolean = false
+    override fun peek(index: Int): HistoryItemViewModel = items[index]
+    override fun get(index: Int): HistoryItemViewModel = items[index]
+}

@@ -13,6 +13,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -34,7 +35,10 @@ import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActions
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.compose.ComposeHistoryViewState
+import io.github.stream29.kodex.app.ui.compose.rememberComposeApplicationMenuRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryListRenderer
+import io.github.stream29.kodex.cli.app.ApplicationHistoryMenuPlacement
+import io.github.stream29.kodex.cli.app.applicationHistoryMenuEntries
 import io.github.stream29.kodex.cli.history.AgentHistoryContent
 import io.github.stream29.kodex.cli.history.AgentHistorySource
 import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
@@ -48,7 +52,7 @@ import kotlin.test.*
 import kotlin.time.Instant
 
 val offscreenHistoryTest by testSuite {
-    test("real history renders three levels, full commit notes, and exact context menu targets") { offscreenTest {
+    test("real history folds three levels without losing commit notes or context menu targets") { offscreenTest {
         val stored = initializedTestStorage()
         val message = "Prepare the renderer release\nKeep the complete multiline note, including naturally wrapped text and Unicode 漢字."
         val tail = "Unsealed progress note"
@@ -71,6 +75,8 @@ val offscreenHistoryTest by testSuite {
             AgentHistorySource(stored, MutableStateFlow(stored.latestIndex())), owner, MutableStateFlow(false),
         )
         val menuTargets = mutableListOf<Pair<Int, HistoryItemViewModel>>()
+        val menuActions = mutableListOf<Pair<String, Int>>()
+        var menu by mutableStateOf<Pair<Int, ApplicationHistoryMenuPlacement>?>(null)
         var scene: OffscreenScene? = null
         try {
             withTimeout(5_000) { model.loadState.first { it == AgentHistoryLoadState.Ready } }
@@ -79,53 +85,101 @@ val offscreenHistoryTest by testSuite {
                     model,
                     rememberComposeHistoryListRenderer(
                         remember { ComposeHistoryViewState() },
-                        onOpenContextMenu = { _, index, item, _ -> menuTargets += index to item },
+                        onOpenContextMenu = { _, index, item, placement ->
+                            menuTargets += index to item
+                            menu = index to placement
+                        },
                     ),
                 )
+                val renderer = rememberComposeApplicationMenuRenderer()
+                menu?.let { (index, placement) ->
+                    renderer.History(
+                        placement,
+                        applicationHistoryMenuEntries(
+                            index, null,
+                            onRevert = { menuActions += "revert" to index; menu = null },
+                            onFork = { menuActions += "fork" to index; menu = null },
+                            onRevertAndEdit = null,
+                        ),
+                        onDismiss = { menu = null },
+                    )
+                }
             }.also { scene = it }
             val group = "History group: Take 2 actions"
-            val disclosure = "Commit actions"
+            val disclosure = "History commit: $message"
             val firstWork = "First nested action"
             fun guideCount(tag: String) = rendered.nodes().count { it.config.getOrNull(SemanticsProperties.TestTag) == tag }
+            fun heading() = rendered.nodes().single {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(disclosure) == true
+            }
+            fun layout(value: String) = mutableListOf<TextLayoutResult>().also { result ->
+                assertTrue(assertNotNull(rendered.text(value).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(result))
+            }.single()
             rendered.settle { rendered.hasDescription(group) && rendered.hasText(tail) && rendered.hasText("Flat tail action") }
-            assertFalse(rendered.hasDescription(disclosure), "The unsealed tail note must not have a chevron.")
+            assertFalse(rendered.hasDescription("History commit: $tail"), "The unsealed tail note must not have a chevron.")
             assertFalse(rendered.hasText(message))
             assertEquals(0, guideCount("history-workgroup-guide"))
             rendered.contextText(tail)
             rendered.settle { menuTargets.size == 1 }
             assertEquals(unsealed.index, menuTargets.single().first)
             assertEquals(MessageCommitHistoryItemState.Leaf, assertIs<MessageCommitHistoryItemViewModel>(menuTargets.single().second).state.value)
+            rendered.escape()
+            rendered.settle { menu == null }
 
             rendered.clickDescription(group)
-            rendered.settle { rendered.hasText(message) && rendered.hasDescription(disclosure) }
+            rendered.settle { rendered.hasDescription(disclosure) }
             assertEquals(1, guideCount("history-workgroup-guide"))
             assertEquals(0, guideCount("history-message-commit-guide"))
-            assertEquals(16f, rendered.text(message).boundsInRoot.left - rendered.text(tail).boundsInRoot.left, 1f)
-            val layouts = mutableListOf<TextLayoutResult>()
-            assertTrue(assertNotNull(rendered.text(message).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
-            val layout = layouts.single()
-            assertEquals(message, layout.layoutInput.text.text)
-            assertTrue(layout.lineCount > 2, "The explicit second line should also soft-wrap at this width.")
-            assertFalse(layout.hasVisualOverflow)
-            assertTrue(rendered.nodes().any {
-                it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text.startsWith("(2 actions) +") } == true
-            })
+            val rootLeft = rendered.nodes().single {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("History entry ${unsealed.index}") == true
+            }.boundsInRoot.left
+            assertEquals(16f, heading().boundsInRoot.left - rootLeft, 1f)
+            fun indicatorBounds() = rendered.nodes().single {
+                it.config.getOrNull(SemanticsProperties.TestTag) == "history-message-commit-disclosure"
+            }.boundsInRoot
+            val indicator = indicatorBounds()
+            assertEquals(12f, indicator.width, 1f)
+            assertEquals(29.5f + .5f, indicator.center.x - rootLeft, 1f)
+            val groupHeading = rendered.nodes().single {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(group) == true
+            }
+            assertEquals(13.5f + .5f, groupHeading.boundsInRoot.left + 8f + 6f - rootLeft, 1f)
+            val foldedMessage = message.replace('\n', ' ')
+            val collapsed = layout(foldedMessage)
+            assertEquals(1, collapsed.lineCount)
+            assertEquals(1, collapsed.layoutInput.maxLines)
+            assertEquals(TextOverflow.Ellipsis, collapsed.layoutInput.overflow)
+            assertTrue(collapsed.hasVisualOverflow)
+            assertTrue(collapsed.getLineEnd(0, visibleEnd = true) < foldedMessage.length)
+            val metadata = "2 actions +2s"
+            assertEquals(8f, heading().boundsInRoot.right - rendered.text(metadata).boundsInRoot.right, 2f)
             assertFalse(rendered.hasText(firstWork))
             rendered.clickDescription(disclosure)
             rendered.settle { rendered.hasText(firstWork) && rendered.hasText("Second nested action") }
             assertEquals(2, guideCount("history-message-commit-guide"))
+            val expanded = layout(message)
+            assertEquals(message, expanded.layoutInput.text.text)
+            assertTrue(expanded.lineCount > 2, "The explicit second line should also soft-wrap at this width.")
+            assertFalse(expanded.hasVisualOverflow)
+            assertEquals(indicatorBounds().center.y, rendered.text(metadata).boundsInRoot.center.y, 1f)
             assertEquals(32f, rendered.text(firstWork).boundsInRoot.left - rendered.text("Flat tail action").boundsInRoot.left, 1f)
             assertTrue(rendered.text(message).boundsInRoot.bottom <= rendered.text(firstWork).boundsInRoot.top)
 
             // The heading and each child keep separate anchors, even after disclosure.
             rendered.contextText(message)
+            rendered.settle { rendered.hasText("Revert to here") && rendered.hasText("Fork from here") }
+            rendered.click("Revert to here")
+            rendered.settle { menu == null }
             rendered.contextText(firstWork)
-            rendered.settle { menuTargets.size == 3 }
+            rendered.settle { rendered.hasText("Fork from here") }
+            rendered.click("Fork from here")
+            rendered.settle { menu == null }
             val (index, item) = menuTargets[1]
             assertEquals(note.index, index)
             val commit = assertIs<MessageCommitHistoryItemViewModel>(item)
             assertEquals(note.index, commit.commitIndex)
             assertEquals(note.index + 1, menuTargets.last().first)
+            assertEquals(listOf("revert" to note.index, "fork" to note.index + 1), menuActions)
             rendered.clickDescription(disclosure)
             rendered.settle { !rendered.hasText(firstWork) }
             assertEquals(MessageCommitHistoryItemState.Collapsed, commit.state.value)

@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.settings
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.NotificationHook
@@ -10,8 +11,6 @@ import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSink
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -48,9 +47,9 @@ val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTi
             SystemCoroutineFileSystem.writeString(store.path, "backend:\n  new_session: {default_environment_id: test-env}\n  daemon_ttl_seconds: 9\nfrontend: {}\n")
             assertEquals(null, store.current.backend.newSession.defaultEnvironmentId)
             assertEquals("test-env", store.readCandidate().backend.newSession.defaultEnvironmentId)
-            store.backendStore.update { it.copy(sessionTitle = SessionTitleSettings(enabled = !it.sessionTitle.enabled)) }
+            store.backendStore.update { it.copy(sessionTitle = SessionTitleSettings(reasoningEffort = ReasoningEffort.High)) }
             assertEquals(null, store.readCandidate().backend.newSession.defaultEnvironmentId)
-            assertFalse(store.readCandidate().backend.sessionTitle.enabled)
+            assertEquals(ReasoningEffort.High, store.readCandidate().backend.sessionTitle.reasoningEffort)
         }
     }
     test("reload validation and concurrent runtime changes cannot partially publish") {
@@ -64,7 +63,7 @@ val unifiedSettingsStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 store.acceptReload(expected, candidate) { _, _ -> throw IllegalArgumentException("rejected") }
             }
             assertEquals(expected, store.current)
-            store.backendStore.update { it.copy(sessionTitle = SessionTitleSettings(enabled = !it.sessionTitle.enabled)) }
+            store.backendStore.update { it.copy(sessionTitle = SessionTitleSettings(reasoningEffort = ReasoningEffort.High)) }
             assertFalse(store.acceptReload(expected, candidate) { _, _ -> })
             val latest = store.current
             assertTrue(store.acceptReload(latest, candidate) { _, _ -> })
@@ -140,7 +139,6 @@ internal class FaultingSettingsFileSystem : CoroutineFileSystem by SystemCorouti
 }
 
 internal fun backendDefaults(): BackendSettings = BackendSettings(
-    shell = Shell(ShellType.Sh, Path("/bin/sh")),
     contextSources = AgentContextSourceSettings(),
     newSession = KodexNewSessionSettings(),
     sessionTitle = SessionTitleSettings(),

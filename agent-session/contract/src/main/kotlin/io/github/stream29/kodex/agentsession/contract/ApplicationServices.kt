@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentsession.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
@@ -30,12 +31,27 @@ public data class ChildCompletionResult(
     public val askUsersCancelled: Boolean,
 )
 
+public data class AgentCompletionResult(
+    public val outcome: AgentCompletionOutcome,
+    public val transitioned: Boolean,
+    public val askUsersCancelled: Boolean,
+)
+
 /** Entity operations return durable results, not Turn queue admission. */
 public interface SessionApplicationService : AgentReadService {
     public suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry
     public suspend fun listEntries(includeArchived: Boolean = true): List<KodexSessionEntry>
     public suspend fun create(cwd: AgentCwd, providerConfig: AgentProviderConfig): AgentId
     public suspend fun delete(rootAgentId: AgentId)
+
+    /** Returns the persisted root title, or `null` if it is absent or blank. */
+    public suspend fun getSessionName(rootAgentId: AgentId): String?
+
+    /** Sets the title of an existing root Session and publishes a catalog change. */
+    public suspend fun renameSession(rootAgentId: AgentId, name: String)
+
+    /** Names a root only if still unnamed, returning `false` when absent or already named. */
+    public suspend fun compareAndSetDefaultSessionName(rootAgentId: AgentId, name: String): Boolean
 
     /** Persists the child identity, parent anchor and initial wakeup obligation before returning. */
     public suspend fun spawnSubagent(
@@ -45,17 +61,29 @@ public interface SessionApplicationService : AgentReadService {
     ): StoredAgent
 
     /** Completes a child (including its parent notification obligation) or archives a root. */
-    public suspend fun completeAgent(agentId: AgentId): StoredAgent
+    public suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?): AgentCompletionResult
+
+    public suspend fun reopenAgent(agentId: AgentId): Boolean
+
+    public suspend fun completeAgent(agentId: AgentId): StoredAgent {
+        completeAgent(agentId, AgentCompletionOutcome.Success, null)
+        return checkNotNull(getAgentRecord(agentId))
+    }
 
     /**
      * Marks a child completed, atomically settles its pending AskUsers and timeout obligations,
      * and notifies an incomplete direct parent only on transition. Missing Agents and roots are no-ops.
      * Publish a changed AskUser head only after this returns.
      */
-    public suspend fun markChildCompleted(agentId: AgentId): ChildCompletionResult
+    public suspend fun markChildCompleted(agentId: AgentId): ChildCompletionResult {
+        if (getAgentRecord(agentId)?.parentAgentId == null) return ChildCompletionResult(false, false)
+        val result = completeAgent(agentId, AgentCompletionOutcome.Success, null)
+        return ChildCompletionResult(result.transitioned, result.askUsersCancelled)
+    }
 
     /** Clears the completion marker only on a completed child and reports whether it changed. */
-    public suspend fun reopenChildIfCompleted(agentId: AgentId): Boolean
+    public suspend fun reopenChildIfCompleted(agentId: AgentId): Boolean =
+        getAgentRecord(agentId)?.parentAgentId != null && reopenAgent(agentId)
 
     /**
      * Copies the exact source as an independent root. A null boundary uses the current head,

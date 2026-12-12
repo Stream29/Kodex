@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.ui
 
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.window.ComposeViewport
 import kotlinx.coroutines.CompletableDeferred
@@ -15,6 +16,8 @@ import androidx.compose.ui.focus.FocusDirection
 import org.w3c.dom.HTMLElement
 import org.w3c.dom.events.KeyboardEvent
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.app.ui.compose.ComposeComposerCard
+import io.github.stream29.kodex.app.ui.compose.ComposerCardVariant
 import io.github.stream29.kodex.cli.settings.SubmitKey
 import kotlinx.browser.document
 import kotlinx.browser.window
@@ -186,6 +189,80 @@ val browserEditorTest by testSuite {
                 mounted = false
                 delay(100)
                 host.remove()
+            }
+        }
+    }
+
+    test("composer keeps its textarea and does not reclaim native focus after blur or an overlay") {
+        withContext(Dispatchers.Default) {
+            val ready = CompletableDeferred<Unit>()
+            onWasmReady { ready.complete(Unit) }
+            withTimeout(10_000) { ready.await() }
+            val host = document.createElement("div") as HTMLElement
+            val outside = document.createElement("button") as HTMLElement
+            host.style.cssText = "position:fixed;left:0;top:0;width:600px;height:200px;z-index:10000"
+            document.body!!.appendChild(host)
+            document.body!!.appendChild(outside)
+            var mounted by mutableStateOf(true)
+            var syncReady by mutableStateOf(true)
+            var covered by mutableStateOf(false)
+            val label = "Composer focus regression"
+            try {
+                ComposeViewport(host) {
+                    MaterialTheme {
+                        if (mounted) WithUiEditorSurface {
+                            ComposeComposerCard(
+                                variant = ComposerCardVariant.Docked,
+                                editor = {
+                                    BrowserUiEditor(
+                                        text = "Retained draft", cursorOffset = 2,
+                                        onChange = { _, _ -> null }, onSubmit = { _, _ -> }, label = label,
+                                        enabled = true, readOnly = !syncReady, autoFocus = true,
+                                        multiline = true, maximumLines = 2, submitKey = SubmitKey.Enter,
+                                        revision = 1,
+                                    )
+                                },
+                                trailingAction = if (syncReady) { { Text("Send") } } else null,
+                            )
+                            if (covered) UiEditorOverlay { Text("Modal") }
+                        }
+                    }
+                }
+                suspend fun waitFor(condition: () -> Boolean) = withTimeout(10_000) {
+                    while (!condition()) delay(20)
+                }
+                waitFor { editorInHost(host, label)?.let(::editorHasFocus) == true }
+                val input = assertNotNull(editorInHost(host, label))
+                input.setSelectionRange(2, 6)
+                syncReady = false
+                waitFor { editorInHost(host, label)?.readOnly == true }
+                assertTrue(editorInHost(host, label) === input)
+                assertTrue(editorHasFocus(input))
+                assertEquals("Retained draft", input.value)
+                assertEquals(2, input.selectionStart)
+                assertEquals(6, input.selectionEnd)
+
+                outside.focus()
+                syncReady = true
+                waitFor { !input.readOnly }
+                assertTrue(document.activeElement === outside, "An editor update must not undo native blur.")
+
+                input.focus()
+                covered = true
+                waitFor { input.disabled }
+                outside.focus()
+                covered = false
+                waitFor { !input.disabled }
+                repeat(2) {
+                    suspendCoroutine<Unit> { nextFrame -> window.requestAnimationFrame { nextFrame.resume(Unit) } }
+                }
+                assertTrue(editorInHost(host, label) === input)
+                assertTrue(document.activeElement === outside, "Uncovering a mounted editor must not autofocus it again.")
+            } finally {
+                mounted = false
+                delay(100)
+                host.remove()
+                outside.remove()
             }
         }
     }
@@ -384,14 +461,20 @@ private fun unidentifiedImeKey(): KeyboardEvent = js("""new KeyboardEvent("keydo
     key: "Unidentified", code: "", bubbles: true, cancelable: true, isComposing: false, keyCode: 229
 })""")
 
-private fun mountEditorFocused(host: HTMLElement): Boolean = js("""(() => {
+private fun mountEditorFocused(host: HTMLElement): Boolean =
+    editorInHost(host, "Mount focus regression")?.let(::editorHasFocus) == true
+
+private fun editorHasFocus(input: HTMLTextAreaElement): Boolean =
+    js("input.getRootNode().activeElement === input")
+
+private fun editorInHost(host: HTMLElement, label: String): HTMLTextAreaElement? = js("""(() => {
     function find(root) {
         for (const e of root.querySelectorAll('*')) {
-            if (e.tagName === 'TEXTAREA' && e.getAttribute('aria-label') === 'Mount focus regression')
-                return e.getRootNode().activeElement === e;
-            if (e.shadowRoot && find(e.shadowRoot)) return true;
+            if (e.tagName === 'TEXTAREA' && e.getAttribute('aria-label') === label) return e;
+            const nested = e.shadowRoot && find(e.shadowRoot);
+            if (nested) return nested;
         }
-        return false;
+        return null;
     }
     return find(host);
 })()""")

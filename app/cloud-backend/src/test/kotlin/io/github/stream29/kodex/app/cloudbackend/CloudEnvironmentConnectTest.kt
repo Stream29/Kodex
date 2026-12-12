@@ -327,7 +327,7 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                             codexHome = Path(File(tempRoot, "codex").absolutePath),
                             agentsHome = Path(File(tempRoot, "agents").absolutePath),
                             defaults = defaultBackendSettings().copy(
-                                sessionTitle = SessionTitleSettings(enabled = false),
+                                sessionTitle = SessionTitleSettings(),
                                 newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
                             ),
                             providerRepository = cloudTestProviderRepository(),

@@ -176,11 +176,25 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
     ): Int
 
     /**
-     * Checks both clocks, reads the latest pending snapshot under the write lock, and removes
-     * exactly the matching [pending] record. The updated snapshot precedes [completed] at the
-     * same new index (`actual.headIndex + 1`). Other pending records remain untouched even if
-     * the main track advanced. An absent or replaced record is rejected without a write.
-     * Null [completed] is for an orphan record without a replayable tool result.
+     * Checks both clocks and appends [pending] to the latest unstable snapshot under the write
+     * lock at `actual.headIndex + 1`. A timed await's wakeup is enqueued atomically where supported.
+     *
+     * @throws RevertClockMismatchException if the timeline generation changed.
+     * @throws MainTrackFrontierMismatchException if the turn changed.
+     */
+    public suspend fun addPendingIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        pending: PendingRecord,
+        timestamp: Instant,
+    ): Int
+
+    /**
+     * Checks both clocks and removes exactly [pending] from the latest unstable snapshot under
+     * the write lock. At `actual.headIndex + 1`, appends the updated snapshot, [completed] if
+     * supplied, any settings change produced by [patchSettings], then [trailingCommits] in order.
+     * Null [completed] is for an orphan record without a replayable tool result. The settings
+     * patch follows the same rules as [patchSettingsIfAt].
      *
      * @throws PendingRecordMismatchException if the record no longer matches the snapshot.
      */
@@ -190,6 +204,8 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         pending: PendingRecord,
         completed: AgentCommit.CompletedTool?,
         timestamp: Instant = Clock.System.now(),
+        trailingCommits: List<AgentCommit> = emptyList(),
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)? = null,
     ): Int
 
     /**
@@ -208,6 +224,30 @@ public interface MutableKodexAgentStorage : KodexAgentStorage {
         newPending: PendingRecord,
         timestamp: Instant,
     ): Int
+
+    /**
+     * Checks [expectedRevertClock] and, if supplied, [expectedTurnClock], then applies [transform]
+     * to the latest settings under the write lock. The transform must not reenter storage or
+     * change the execution binding (`cwd` and `runner.providerConfig`). Settings changes go
+     * through [transform], not [trailingCommits].
+     *
+     * Appends the changed settings, if any, followed by [trailingCommits] at one new index.
+     * Returns `null` without writing if the transform returns `null` or unchanged settings and
+     * there are no trailing commits.
+     *
+     * @throws IllegalStateException if there is no settings snapshot to patch.
+     * @throws IllegalArgumentException if the transform changes the execution binding or a trailing
+     * commit is a settings snapshot.
+     * @throws RevertClockMismatchException if the timeline generation changed.
+     * @throws MainTrackFrontierMismatchException if the expected turn changed.
+     */
+    public suspend fun patchSettingsIfAt(
+        expectedRevertClock: RevertClock,
+        expectedTurnClock: TurnClock? = null,
+        trailingCommits: List<AgentCommit> = emptyList(),
+        timestamp: Instant,
+        transform: (KodexAgentSettings) -> KodexAgentSettings?,
+    ): Int?
 
     /**
      * Retains records through [commitIndex] (inclusive; `-1` leaves an empty timeline).

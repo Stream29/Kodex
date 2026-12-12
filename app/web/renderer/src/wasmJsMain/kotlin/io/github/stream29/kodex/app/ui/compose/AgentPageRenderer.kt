@@ -1,9 +1,12 @@
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
@@ -13,6 +16,7 @@ import androidx.compose.ui.layout.Placeable
 import androidx.compose.ui.layout.layoutId
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -21,15 +25,14 @@ import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
-import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
+import io.github.stream29.kodex.app.ui.LocalBrowserEditorSendHint
 import io.github.stream29.kodex.app.ui.UiEditorFocusHandle
 import io.github.stream29.kodex.cli.agent.*
 import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.history.AgentHistoryContent
 import io.github.stream29.kodex.cli.settings.NewLineKey
-import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 
@@ -39,67 +42,52 @@ internal fun rememberComposeAgentPageRenderer(
     onOpenHistoryContextMenu: ((generation: Long, storageIndex: Int, item: HistoryItemViewModel, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
     composerFocus: UiEditorFocusHandle? = null,
     onOpenStreamingHistoryContextMenu: ((generation: Long, item: HistoryStreamingItem.Output, placement: ApplicationHistoryMenuPlacement) -> Unit)? = null,
-    workspaceSyncState: AgentWorkspaceSyncState = AgentWorkspaceSyncState.Synced,
-    onRetryWorkspaceSync: () -> Unit = {},
     sessionTitle: String? = null,
     onCancel: (() -> Unit)? = null,
     acpConfigOptions: List<AcpConfigOption> = emptyList(),
     executionUnavailable: ExecutionUnavailableReason? = null,
     runtimeConfiguration: RuntimeConfigurationState? = null,
+    agent: AgentViewModel? = null,
+    sessionConfigExpanded: Boolean = false,
 ): AgentPageRenderer {
-    val currentSyncState = rememberUpdatedState(workspaceSyncState)
     val currentTitle = rememberUpdatedState(sessionTitle)
     val currentCancel = rememberUpdatedState(onCancel)
     val currentAcpOptions = rememberUpdatedState(acpConfigOptions)
     val currentUnavailable = rememberUpdatedState(executionUnavailable)
     val currentRuntimeConfiguration = rememberUpdatedState(runtimeConfiguration)
+    val currentConfigExpanded = rememberUpdatedState(sessionConfigExpanded)
     val separator = rememberComposeAgentHistorySeparatorRenderer()
-    return remember(historyState, onOpenHistoryContextMenu, onOpenStreamingHistoryContextMenu, separator, composerFocus) {
+    return remember(historyState, onOpenHistoryContextMenu, onOpenStreamingHistoryContextMenu, separator, composerFocus, agent) {
         ComposeAgentPageRenderer(
             historyState = historyState,
             onOpenHistoryContextMenu = onOpenHistoryContextMenu,
-            status = PurifiedAgentPageStatusRenderer,
             separator = separator,
             composerFocus = composerFocus,
             onOpenStreamingHistoryContextMenu = onOpenStreamingHistoryContextMenu,
-            workspaceSyncState = currentSyncState,
             sessionTitle = currentTitle,
             onCancel = currentCancel,
             acpConfigOptions = currentAcpOptions,
             executionUnavailable = currentUnavailable,
             runtimeConfiguration = currentRuntimeConfiguration,
+            agent = agent,
+            sessionConfigExpanded = currentConfigExpanded,
         )
     }
-}
-
-private object PurifiedAgentPageStatusRenderer : AgentStatusRenderer {
-    @Composable override fun Frame(regular: @Composable () -> Unit, settings: @Composable () -> Unit) = Unit
-    @Composable override fun Text(value: String) = Unit
-    @Composable override fun Action(label: String, enabled: Boolean, onClick: () -> Unit) = Unit
-    @Composable override fun Configuration(viewModel: RuntimeConfigurationViewModel) = Unit
-    @Composable override fun Environment(environment: AgentEnvironmentStatus) = Unit
-    @Composable override fun EnvironmentSelector(
-        selectedEnvironmentId: String,
-        environments: List<EnvironmentDescriptor>,
-        onSelectEnvironment: (String) -> Unit,
-    ) = Unit
-    @Composable override fun Directory(directory: String, onBrowse: () -> Unit) = Unit
-    @Composable override fun Settings(onOpen: () -> Unit) = Unit
 }
 
 private class ComposeAgentPageRenderer(
     private val historyState: ComposeHistoryViewState,
     private val onOpenHistoryContextMenu: ((Long, Int, HistoryItemViewModel, ApplicationHistoryMenuPlacement) -> Unit)?,
-    override val status: AgentStatusRenderer,
     override val separator: AgentHistorySeparatorRenderer,
     private val composerFocus: UiEditorFocusHandle?,
     private val onOpenStreamingHistoryContextMenu: ((Long, HistoryStreamingItem.Output, ApplicationHistoryMenuPlacement) -> Unit)?,
-    private val workspaceSyncState: State<AgentWorkspaceSyncState>,
     private val sessionTitle: State<String?>,
     private val onCancel: State<(() -> Unit)?>,
     private val acpConfigOptions: State<List<AcpConfigOption>>,
     private val executionUnavailable: State<ExecutionUnavailableReason?>,
     private val runtimeConfiguration: State<RuntimeConfigurationState?>,
+    private val agent: AgentViewModel?,
+    private val sessionConfigExpanded: State<Boolean>,
 ) : AgentPageRenderer {
     @Composable
     override fun Frame(inputs: AgentPageMeasureInputs, content: @Composable (AgentPageRenderScope) -> Unit) {
@@ -109,21 +97,23 @@ private class ComposeAgentPageRenderer(
                 ComposeBuiltInSessionHeader(
                     sessionTitle = sessionTitle.value,
                     inputs = inputs,
-                    workspaceSyncState = workspaceSyncState.value,
                     acpConfigOptions = acpConfigOptions.value,
                     executionUnavailable = executionUnavailable.value,
                     runtimeConfiguration = runtimeConfiguration.value,
+                    agent = agent,
+                    onCancel = onCancel.value,
+                    sessionConfigExpanded = sessionConfigExpanded.value,
                 )
             },
         ) {
             content(
                 ComposeAgentPageScope(
                     inputs = inputs,
+                    agent = agent,
                     historyState = historyState,
                     onOpenHistoryContextMenu = onOpenHistoryContextMenu,
                     composerFocus = composerFocus,
                     onOpenStreamingHistoryContextMenu = onOpenStreamingHistoryContextMenu,
-                    onCancel = onCancel.value,
                 ),
             )
         }
@@ -178,11 +168,11 @@ internal fun ComposeSessionPageLayout(
 
 private class ComposeAgentPageScope(
     private val inputs: AgentPageMeasureInputs,
+    private val agent: AgentViewModel?,
     private val historyState: ComposeHistoryViewState,
     private val onOpenHistoryContextMenu: ((Long, Int, HistoryItemViewModel, ApplicationHistoryMenuPlacement) -> Unit)?,
     private val composerFocus: UiEditorFocusHandle?,
     private val onOpenStreamingHistoryContextMenu: ((Long, HistoryStreamingItem.Output, ApplicationHistoryMenuPlacement) -> Unit)?,
-    private val onCancel: (() -> Unit)?,
 ) : AgentPageRenderScope {
     @Composable
     override fun History(viewModel: AgentHistoryViewModel, shellSessions: AgentShellSessionRegistry, canEdit: Boolean) {
@@ -203,9 +193,36 @@ private class ComposeAgentPageScope(
 
     @Composable
     override fun PendingSteer() {
-        Column(Modifier.fillMaxWidth()) {
-            pendingSteerPreviewContent(inputs.pendingSteer, maximumRows = 6).forEach { line ->
-                Text(line, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
+        val lines = pendingSteerPreviewContent(inputs.pendingSteer, maximumRows = 6)
+        if (lines.isEmpty()) return
+        val colors = MaterialTheme.colorScheme
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(8.dp),
+            color = colors.surfaceContainerLow,
+            border = BorderStroke(1.dp, colors.outlineVariant.copy(alpha = 0.6f)),
+        ) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                Text(
+                    lines.first(),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.onSurfaceVariant,
+                )
+                lines.drop(1).forEach { line ->
+                    Text(
+                        line,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colors.onSurface,
+                    )
+                }
             }
         }
     }
@@ -215,48 +232,40 @@ private class ComposeAgentPageScope(
         val composerState by viewModel.state.collectAsState()
         val scope = rememberCoroutineScope()
         val coreReady = inputs.coreSync == AgentCoreSyncState.Ready
+        val providerReady = !inputs.providerSelectionRequired
         ComposeComposerCard(
             variant = ComposerCardVariant.Docked,
             focusHandle = composerFocus,
             editor = {
                 Column {
-                    ComposerContent(viewModel, newLineKey, autoFocus = autoFocus)
+                    CompositionLocalProvider(LocalBrowserEditorSendHint provides true) {
+                        ComposerContent(viewModel, newLineKey, autoFocus = autoFocus, readOnly = !coreReady)
+                    }
                     if (inputs.providerSelectionRequired) {
                         Text(io.github.stream29.kodex.app.session.contract.SelectProviderToSend, style = MaterialTheme.typography.bodySmall)
                     }
                 }
             },
-            trailingAction = if (coreReady) {
-                {
-                    if (AgentRuntimeControl.Stop in inputs.runtimeControls) {
-                        ComposerPrimaryActionButton(
-                            label = "Stop",
-                            enabled = true,
-                            stopStyle = true,
-                            onClick = { onCancel?.invoke() },
-                        )
-                    } else {
-                        val canSend = !inputs.providerSelectionRequired && composerState.submitEnabled &&
-                            composerState.text.isNotEmpty() &&
-                            composerState.submission !is ComposerSubmissionState.Submitting
-                        ComposerPrimaryActionButton(
-                            label = "Send",
-                            enabled = canSend,
-                            stopStyle = false,
-                            onClick = {
-                                val current = viewModel.state.value
-                                if (current.submitEnabled && current.text.isNotEmpty()) {
-                                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                                        viewModel.submit(current.revision)
-                                    }
-                                }
-                            },
-                        )
-                    }
-                }
-            } else null,
+            trailingAction = {
+                ComposerPrimaryActionButton(
+                    label = "Send",
+                    enabled = coreReady && providerReady && composerState.canSend(),
+                    onClick = {
+                        val current = viewModel.state.value
+                        val currentCoreReady = agent?.coreSync?.value?.let { it == AgentCoreSyncState.Ready } ?: coreReady
+                        val currentProviderReady = if (agent != null) agent.pendingWorkspace.value == null else providerReady
+                        if (currentCoreReady && currentProviderReady && current.canSend()) {
+                            scope.launch(start = CoroutineStart.UNDISPATCHED) { viewModel.submit(current.revision) }
+                        }
+                    },
+                )
+            },
         )
     }
 }
+
+private fun ComposerState.canSend(): Boolean =
+    lifecycle == ComposerLifecycle.Open && submitEnabled && text.isNotBlank() &&
+        submission !is ComposerSubmissionState.Submitting
 
 internal const val SessionHistoryRegion = "Agent page history"

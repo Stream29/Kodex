@@ -39,7 +39,6 @@ public fun interface ContextSourcePathPolicy {
 public interface ContextSourceSettingsDependencies {
     public val sources: StateFlow<AgentContextSourceSettings>
     public val pathPolicy: ContextSourcePathPolicy
-    public val operationFailure: StateFlow<Boolean>
     /** @throws Exception Unexpected queue admission failure. */
     public fun setBuiltInEnabled(
         source: BuiltInContextSource, expected: Boolean, enabled: Boolean,
@@ -47,9 +46,9 @@ public interface ContextSourceSettingsDependencies {
     /** Add appends or enables the first normalized duplicate in place, using this frozen list.
      * @throws Exception Unexpected queue admission failure.
      */
-    public fun replaceCustomSources(
+    public suspend fun replaceCustomSources(
         expected: List<AgentContextCustomSource>, updated: List<AgentContextCustomSource>,
-    ): SettingsWriteAdmission
+    )
     /** Match the exact stored path and original value, preserving order and unrelated entries.
      * @throws Exception Unexpected queue admission failure.
      */
@@ -77,6 +76,7 @@ public sealed interface ContextSourceSettingsDialog {
         public val token: ContextSourceDialogToken,
         public val draft: String = "",
         public val error: String? = null,
+        public val submitting: Boolean = false,
     ) : ContextSourceSettingsDialog
 }
 
@@ -89,7 +89,6 @@ public sealed interface ContextSourceSettingsDialog {
 public data class ContextSourceSettingsState(
     public val sources: AgentContextSourceSettings,
     public val dialog: ContextSourceSettingsDialog = ContextSourceSettingsDialog.Hidden,
-    public val operationFailure: Boolean = false,
     public val closed: Boolean = false,
 )
 

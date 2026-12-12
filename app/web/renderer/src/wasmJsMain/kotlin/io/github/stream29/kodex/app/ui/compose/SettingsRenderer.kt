@@ -4,6 +4,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import io.github.stream29.kodex.app.ui.compose.EditorDropdownMenu as DropdownMenu
 import androidx.compose.runtime.*
@@ -13,26 +14,28 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.ui.LocalInlineUiActions
-import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiChoiceOption
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.app.ui.UiTextInput
+import io.github.stream29.kodex.cli.settings.PasswordSettingsRenderer
 
 @Composable
-internal fun rememberComposeSettingsRenderer(): SettingsRenderer = remember { ComposeSettingsRenderer() }
+internal fun rememberComposeSettingsRenderer(): PasswordSettingsRenderer = remember { ComposeSettingsRenderer() }
 
-private class ComposeSettingsRenderer : SettingsRenderer {
+private class ComposeSettingsRenderer : PasswordSettingsRenderer {
     @Composable
     override fun Section(title: String, content: @Composable () -> Unit) {
         Surface(
             Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
+            shape = RoundedCornerShape(8.dp),
             color = MaterialTheme.colorScheme.surface,
         ) {
             Column(Modifier.padding(horizontal = 8.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -74,11 +77,31 @@ private class ComposeSettingsRenderer : SettingsRenderer {
         enabled: Boolean,
         onClick: () -> Unit,
     ) {
+        Entry(
+            label = label,
+            supportingText = supportingText,
+            trailingText = trailingText,
+            enabled = enabled,
+            autoFocus = false,
+            onClick = onClick,
+        )
+    }
+
+    @Composable
+    override fun Entry(
+        label: String,
+        supportingText: String?,
+        trailingText: String?,
+        enabled: Boolean,
+        autoFocus: Boolean,
+        onClick: () -> Unit,
+    ) {
         val admitted by rememberUpdatedState(enabled)
         val invoke by rememberUpdatedState(onClick)
+        val focusModifier = rememberInitialFocusModifier(autoFocus, enabled)
         Surface(
             onClick = { if (admitted) invoke() },
-            modifier = Modifier.fillMaxWidth().semantics { role = Role.Button },
+            modifier = focusModifier.fillMaxWidth().semantics { role = Role.Button },
             enabled = enabled,
             shape = RoundedCornerShape(6.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
@@ -103,7 +126,7 @@ private class ComposeSettingsRenderer : SettingsRenderer {
                     )
                     trailingText?.let { status ->
                         Surface(
-                            shape = RoundedCornerShape(4.dp),
+                            shape = RoundedCornerShape(6.dp),
                             color = MaterialTheme.colorScheme.surfaceContainerHigh,
                         ) {
                             Text(
@@ -226,10 +249,46 @@ private class ComposeSettingsRenderer : SettingsRenderer {
     }
 
     @Composable
-    override fun TextField(token: Any, label: String, value: String, autoFocus: Boolean, onChange: (String) -> Unit) {
+    override fun TextField(
+        token: Any,
+        label: String,
+        value: String,
+        autoFocus: Boolean,
+        onChange: (String) -> Unit,
+    ) {
+        TextField(token, label, value, autoFocus, enabled = true, onSubmit = {}, onChange = onChange)
+    }
+
+    @Composable
+    override fun TextField(
+        token: Any,
+        label: String,
+        value: String,
+        autoFocus: Boolean,
+        enabled: Boolean,
+        onSubmit: () -> Unit,
+        onChange: (String) -> Unit,
+    ) {
         key(token) {
-            UiTextInput(text = value, onChange = onChange, label = label, autoFocus = autoFocus)
+            UiTextInput(
+                text = value,
+                onChange = onChange,
+                label = label,
+                enabled = enabled,
+                autoFocus = autoFocus,
+                onSubmit = onSubmit,
+            )
         }
+    }
+
+    @Composable
+    override fun PasswordField(token: Any, label: String, value: String, onChange: (String) -> Unit) {
+        PasswordField(token, label, value, autoFocus = false, onChange = onChange)
+    }
+
+    @Composable
+    override fun PasswordField(token: Any, label: String, value: String, autoFocus: Boolean, onChange: (String) -> Unit) {
+        key(token, label) { BrowserPasswordField(label, value, autoFocus = autoFocus, readOnly = false, onChange = onChange) }
     }
 
     @Composable

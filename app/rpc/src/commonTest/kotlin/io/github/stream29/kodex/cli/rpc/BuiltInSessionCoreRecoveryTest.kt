@@ -67,6 +67,32 @@ import kotlin.time.Instant
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class BuiltInSessionCoreRecoveryTest {
+    @Test fun proxyFailuresOnCoreStreamsAndDerivedReadsRecoverWithoutInvalidation() = runTest {
+        for (path in listOf("history/head/changes", "turn/state/changes", "controls/changes", "history/state", "history/last")) {
+            val http = CoreTransport()
+            val owner = Job(backgroundScope.coroutineContext[Job])
+            val page = http.bind(CoroutineScope(backgroundScope.coroutineContext + owner), 1)
+            val composer = createRpcComposerViewModel(page, CoroutineScope(backgroundScope.coroutineContext + owner)) { _, failure ->
+                error(failure.message)
+            }
+            composer.update("keep this draft", 15)
+            http.proxyPath = path
+            if (path == "history/state" || path == "history/last") http.nonces[1] = 101L
+            http.disconnect(1, if (path.endsWith("/changes")) path else "history/head/changes")
+            advanceTimeBy(45_000)
+            runCurrent()
+            assertEquals(AgentCoreSyncState.Reconnecting, page.coreSync.value, "path=$path")
+            assertEquals(0L, page.recoveryEpoch.value)
+            http.proxyPath = null
+            advanceTimeBy(45_000)
+            runCurrent()
+            assertEquals(AgentCoreSyncState.Ready, page.coreSync.value)
+            assertEquals(1L, page.recoveryEpoch.value)
+            assertEquals("keep this draft", composer.state.value.text)
+            owner.cancelAndJoin()
+        }
+    }
+
     @Test fun httpResumeReportsTurnErrorAndTransportFailuresWithoutClosingTheAgent() = runTest {
         val http = CoreTransport()
         val binding = http.bind(backgroundScope, 3)
@@ -113,7 +139,7 @@ class BuiltInSessionCoreRecoveryTest {
         composer.submit(revision)
         val offlineEdit = composer.update("edited offline", 14)
         assertFailsWith<IllegalStateException> { left.submit(listOf(ContentItem.InputText("do not send"))) }
-        assertFailsWith<IllegalStateException> { left.revertHistory(1, 100) }
+        assertFailsWith<IllegalStateException> { left.timelineControls.revert(1, RevertClock(100)) }
         assertEquals(0, http.count(1, "messages"))
 
         advanceTimeBy(80_000)
@@ -190,6 +216,7 @@ private class CoreTransport : BusinessHttpTransport {
     var busy = false
     var malformed = false
     var denial: BusinessErrorCode? = null
+    var proxyPath: String? = null
     val turnErrors = MutableSharedFlow<TurnError>(extraBufferCapacity = 16)
     var onResume: (TurnControlRequests.AtEpoch) -> TurnControlAccepted = { TurnControlAccepted(it.commandId) }
     private val streams = mutableMapOf<String, CompletableDeferred<Unit>>()
@@ -208,8 +235,8 @@ private class CoreTransport : BusinessHttpTransport {
 
     fun count(id: Int, path: String) = seen.count { it.target == "/api/agents/$id/$path" }
     fun active(id: Int) = streams.keys.count { it.startsWith("/api/agents/$id/") }
-    fun disconnect(id: Int) {
-        streams.getValue("/api/agents/$id/history/head/changes").complete(Unit)
+    fun disconnect(id: Int, path: String = "history/head/changes") {
+        streams.getValue("/api/agents/$id/$path").complete(Unit)
     }
 
     override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
@@ -234,7 +261,9 @@ private class CoreTransport : BusinessHttpTransport {
                 else BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, value)
             return raw(frame, BusinessSseContentType, waitAtEnd = { end.await() }, close = { streams.remove(path) })
         }
-        return when (path.substringAfter("/agents/$id/")) {
+        val operation = path.substringAfter("/agents/$id/")
+        if (operation == proxyPath) return raw("Gateway temporarily unavailable", "text/html", 503)
+        return when (operation) {
             "history/head/changes" -> stream(S.headChanges, TimelineHead(RevertClock(nonce), 0))
             "turn/state/changes" -> stream(S.turnState, TurnState.NotActive)
             "controls/changes" -> stream(S.controlsSnapshot, ControlsSnapshot(0L, emptyList()))
@@ -260,6 +289,7 @@ private class CoreTransport : BusinessHttpTransport {
                 value(A.getLastCommitsIn, listOf(IndexedAgentCommit(0, settings, Instant.DISTANT_PAST)))
             }
             "workspace" -> value(A.getWorkspace, AgentCwd("local", "/fixture"))
+            "session-name" -> value(A.getSessionName, BusinessRequests.SessionName(null))
             "/api/environments/terminals/list" -> value(G.listEnvironmentTerminals, emptyList())
             "/api/environments/terminals/list/changes" -> error(BusinessErrorCode.BUSY)
             else -> error("Unexpected fixture path: ${request.target}")

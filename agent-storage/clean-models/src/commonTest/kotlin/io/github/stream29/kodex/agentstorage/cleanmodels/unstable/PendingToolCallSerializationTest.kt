@@ -1,11 +1,10 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.unstable
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ResponseItemId
@@ -14,10 +13,8 @@ import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
-import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.applypatch.parsePatch
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.decodeFromString
@@ -73,7 +70,7 @@ val pendingToolEventSerializationTest by testSuite {
         val args = SpawnTerminalArguments(cmd = "echo ready", name = "Run fixture", timeout = 5)
         val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
         val itemId = ResponseItemId("item_spawn")
-        val oldPending = PendingCommandExecution("spawn", itemId, PendingCommandExecutionAction.SpawnTerminal(args))
+        val oldPending = PendingSpawnTerminal("spawn", itemId, args)
         val newPending = PendingSpawnTerminalAwait(
             "spawn", itemId, args, terminal, Instant.fromEpochSeconds(10), Instant.fromEpochSeconds(15),
         )
@@ -85,15 +82,15 @@ val pendingToolEventSerializationTest by testSuite {
         for ((pending, expectedMessage) in cases) {
             assertEquals("spawn_terminal", pending.toolName)
             assertNull(pending.toolNamespace)
-            val failed = assertIs<StableCommandExecution>(pending.toFailedToolEvent("interrupted"))
+            val failed = assertIs<StableSpawnTerminal>(pending.toFailedToolEvent("interrupted"))
             assertEquals("spawn", failed.callId)
             assertEquals(itemId, failed.itemId)
-            assertEquals(StableCommandExecutionAction.SpawnTerminal(args), failed.action)
-            assertEquals(StableCommandExecutionResult.Failure(expectedMessage), failed.result)
+            assertEquals(args, failed.arguments)
+            assertEquals(StableSpawnTerminalResult.Failure(expectedMessage), failed.result)
         }
     }
 
-    test("preserves specialized tool identity and rejects malformed command payloads") {
+    test("preserves specialized tool identity and rejects malformed spawn payloads") {
         val cases: List<Pair<PendingToolCall, Pair<String, String?>>> = listOf(
             PendingReadMedia(
                 callId = "call_read_media",
@@ -103,18 +100,10 @@ val pendingToolEventSerializationTest by testSuite {
                 callId = "call_await",
                 arguments = AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(7)), name = "Wait for terminal exit"),
             ) to ("await_event" to null),
-            PendingCommandExecution(
-                callId = "call_exec",
-                action = PendingCommandExecutionAction.ExecCommand(
-                    ExecCommandArguments("pwd", name = "Inspect working directory", yieldTimeMillis = 10_000),
-                ),
-            ) to ("exec_command" to null),
-            PendingCommandExecution(
-                callId = "call_write",
-                action = PendingCommandExecutionAction.WriteStdin(
-                    WriteStdinArguments(7, yieldTimeMillis = 250),
-                ),
-            ) to ("write_stdin" to null),
+            PendingSpawnTerminal(
+                callId = "call_spawn",
+                arguments = SpawnTerminalArguments(cmd = "pwd", name = "Inspect working directory", timeout = 10),
+            ) to ("spawn_terminal" to null),
             PendingPlanUpdate(
                 callId = "call_update_plan",
                 arguments = UpdatePlanArgs(
@@ -131,12 +120,12 @@ val pendingToolEventSerializationTest by testSuite {
 
         assertFailsWith<SerializationException> {
             pendingEventJson.decodeFromString<PendingToolCall>(
-                """{"type":"command_execution","call_id":"call_exec","action":{"type":"exec_command","arguments":{"cmd":"pwd","name":"Inspect working directory"}}}""",
+                """{"type":"spawn_terminal","call_id":"call_spawn","arguments":{"cmd":"pwd","name":"Inspect working directory"}}""",
             )
         }
         assertFailsWith<SerializationException> {
             pendingEventJson.decodeFromString<PendingToolCall>(
-                """{"type":"command_execution","call_id":"call_write","action":{"type":"write_stdin","arguments":{"session_id":7}}}""",
+                """{"type":"command_execution","call_id":"call_legacy","action":{"type":"exec_command","arguments":{"cmd":"pwd","name":"Inspect working directory","yield_time_ms":1000}}}""",
             )
         }
     }

@@ -1,8 +1,6 @@
 package io.github.stream29.kodex.cli.settings
 
 import androidx.compose.runtime.*
-import com.jakewharton.mosaic.LocalTerminalState
-import com.jakewharton.mosaic.focus.FocusRequester
 import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.modifier.Modifier
@@ -10,19 +8,13 @@ import com.jakewharton.mosaic.ui.Arrangement
 import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
-import com.jakewharton.mosaic.ui.SubcomposeLayout
 import com.jakewharton.mosaic.ui.Text
-import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiChoiceOption
-import io.github.stream29.kodex.cli.components.TextInput
-import io.github.stream29.kodex.cli.components.TextInputLayout
-import io.github.stream29.kodex.cli.components.TextInputState
-import io.github.stream29.kodex.cli.components.TextInputValue
+import io.github.stream29.kodex.app.ui.UiTextInput
 import io.github.stream29.kodex.cli.components.TuiCheckbox
 import io.github.stream29.kodex.cli.components.TuiDropdownMenu
 import io.github.stream29.kodex.cli.components.TuiDropdownState
-import io.github.stream29.kodex.cli.components.TuiDropdownTrigger
 import io.github.stream29.kodex.cli.components.TuiInteractionStyle
 import io.github.stream29.kodex.cli.components.TuiPopupMenuItem
 import io.github.stream29.kodex.cli.components.TuiTheme
@@ -31,8 +23,7 @@ import io.github.stream29.kodex.cli.components.rememberTuiDropdownState
 /** Retains only field presentation and existing Native anchors; menus remain in the caller's BoxScope. */
 internal class MosaicSettingsRenderer(
     private val choices: Map<String, TuiDropdownState> = emptyMap(),
-    private val inlineTriggerKeys: Set<String> = emptySet(),
-) : SettingsRenderer {
+) : PasswordSettingsRenderer {
     private val menus = mutableStateMapOf<String, ChoiceBinding>()
 
     fun dismissAll() {
@@ -74,12 +65,31 @@ internal class MosaicSettingsRenderer(
         enabled: Boolean,
         onClick: () -> Unit,
     ) {
+        Entry(
+            label = label,
+            supportingText = supportingText,
+            trailingText = trailingText,
+            enabled = enabled,
+            autoFocus = false,
+            onClick = onClick,
+        )
+    }
+
+    @Composable
+    override fun Entry(
+        label: String,
+        supportingText: String?,
+        trailingText: String?,
+        enabled: Boolean,
+        autoFocus: Boolean,
+        onClick: () -> Unit,
+    ) {
         Column(modifier = Modifier.fillMaxWidth().background(SettingsFieldBackground)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(1),
             ) {
-                SettingsContentButton(label = label, enabled = enabled, onClick = onClick)
+                SettingsContentButton(label = label, enabled = enabled, autoFocus = autoFocus, onClick = onClick)
                 trailingText?.let { status ->
                     Text(
                         value = status,
@@ -160,39 +170,50 @@ internal class MosaicSettingsRenderer(
         autoFocus: Boolean,
         onChange: (String) -> Unit,
     ) {
+        TextField(token, label, value, autoFocus, enabled = true, onSubmit = {}, onChange = onChange)
+    }
+
+    @Composable
+    override fun TextField(
+        token: Any,
+        label: String,
+        value: String,
+        autoFocus: Boolean,
+        enabled: Boolean,
+        onSubmit: () -> Unit,
+        onChange: (String) -> Unit,
+    ) {
         key(token, label) {
-            val input = remember { TextInputState(TextInputValue(value)) }
-            val focus = remember { FocusRequester() }
-            val columns = LocalTerminalState.current.size.columns.coerceAtLeast(1)
-            LaunchedEffect(value) {
-                if (input.value.text != value) {
-                    input.reset(TextInputValue(value, input.value.cursorOffset.coerceAtMost(value.length)))
-                }
-            }
-            Text(label, color = SettingsForeground)
-            SubcomposeLayout(Modifier.fillMaxWidth()) { constraints ->
-                val width = minOf(constraints.maxWidth, columns).coerceAtLeast(1)
-                val nodes = subcompose(label) {
-                    TextInput(
-                        input,
-                        TextInputLayout.create(input.value, width),
-                        Modifier.fillMaxWidth(),
-                        focusRequester = focus,
-                        autoFocus = autoFocus,
-                        onValueChanged = { onChange(it.text) },
-                    )
-                    LaunchedEffect(autoFocus, focus) {
-                        if (autoFocus) {
-                            withFrameNanos { }
-                            focus.requestFocus()
-                        }
-                    }
-                }.map { it.measure(constraints) }
-                layout(nodes.maxOfOrNull { it.width } ?: 0, nodes.maxOfOrNull { it.height } ?: 0) {
-                    nodes.forEach { it.place(0, 0) }
-                }
-            }
+            UiTextInput(
+                text = value,
+                onChange = onChange,
+                label = label,
+                enabled = enabled,
+                autoFocus = autoFocus,
+                onSubmit = onSubmit,
+            )
         }
+    }
+
+    @Composable
+    override fun PasswordField(
+        token: Any,
+        label: String,
+        value: String,
+        onChange: (String) -> Unit,
+    ) {
+        PasswordField(token, label, value, autoFocus = false, onChange = onChange)
+    }
+
+    @Composable
+    override fun PasswordField(
+        token: Any,
+        label: String,
+        value: String,
+        autoFocus: Boolean,
+        onChange: (String) -> Unit,
+    ) {
+        key(token, label) { MosaicPasswordField(label, value, autoFocus = autoFocus, readOnly = false, onChange = onChange) }
     }
 
     @Composable
@@ -218,10 +239,7 @@ internal class MosaicSettingsRenderer(
             }
             LaunchedEffect(enabled, options.isEmpty()) { if (!enabled || options.isEmpty()) dropdown.dismiss() }
             val selectedLabel = options.firstOrNull { it.key == selectedKey }?.label ?: selectedKey
-            if (fieldKey in inlineTriggerKeys) Row {
-                Text("$label: ")
-                TuiDropdownTrigger(dropdown, selectedLabel, enabled = enabled && options.isNotEmpty(), autoFocus = true)
-            } else SettingsDropdownField(
+            SettingsDropdownField(
                 label = label,
                 selectedLabel = selectedLabel,
                 dropdownState = dropdown,

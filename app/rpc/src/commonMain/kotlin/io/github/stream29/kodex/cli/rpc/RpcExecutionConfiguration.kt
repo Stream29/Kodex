@@ -116,7 +116,7 @@ internal suspend fun BuiltInSessionCore.switchExecution(
         }
         ReconfigureAgentExecutionResult.Rejected(
             reason,
-            rejection.error.message.takeIf(String::isNotBlank),
+            "${rejection.error.configurationRejectionMessage()} (Command ${rejection.error.commandId})",
         )
     }
 }
@@ -159,7 +159,8 @@ private suspend fun KodexAgentSettings.matchesExecution(
         return (result as? DirectoryValidationResult.Directory)?.path == cwd.path
     }
     return when (intent) {
-        is ExecutionConfigurationIntent.Target -> cwd == intent.cwd && matchesRunner(intent.runner)
+        is ExecutionConfigurationIntent.Target -> matchesRunner(intent.runner) &&
+            (cwd == intent.cwd || previousCwd()?.let { matchesDirectory(intent.cwd, it) } == true)
         is Patch.WorkingDirectory -> {
             val base = previousCwd() ?: return false
             matchesDirectory(base.copy(path = intent.value), base)

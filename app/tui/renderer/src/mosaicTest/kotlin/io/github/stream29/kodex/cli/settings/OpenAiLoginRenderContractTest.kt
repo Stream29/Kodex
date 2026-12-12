@@ -23,11 +23,10 @@ import kotlin.test.assertTrue
 
 val openAiLoginRenderContractTest by testSuite {
     val renderCases = listOf(
-        RenderCase("ready", OpenAiLoginState.Ready, "Start sign-in", "[Cancel]"),
+        RenderCase("ready", OpenAiLoginState.Ready, "Preparing secure sign-in", "[Cancel]"),
         RenderCase("preparing", OpenAiLoginState.Preparing, "Preparing secure sign-in", "[Cancel]"),
         RenderCase("waiting", OpenAiLoginState.WaitingForAuthorization(7), "Waiting for browser sign-in", "[Cancel]"),
         RenderCase("browser failure", OpenAiLoginState.BrowserOpenFailed(7), "Retry browser", "[Cancel]"),
-        RenderCase("completed", OpenAiLoginState.Completed, "Sign-in complete", "[Close]"),
         RenderCase("failed", OpenAiLoginState.Failed("Safe failure"), "Safe failure", "[Try again]"),
     )
     for (case in renderCases) {
@@ -51,11 +50,7 @@ val openAiLoginRenderContractTest by testSuite {
                     assertTrue(case.message in snapshot, snapshot)
                     assertTrue(case.action in snapshot, snapshot)
                     assertFalse("transient-secret" in snapshot, snapshot)
-                    if (case.state == OpenAiLoginState.Completed) {
-                        assertFalse("[Cancel]" in snapshot, snapshot)
-                        assertFalse("private credentials" in snapshot, snapshot)
-                        assertFalse("now using" in snapshot, snapshot)
-                    }
+                    assertEquals(if (case.state == OpenAiLoginState.Ready) 1 else 0, vm.starts)
                     // Assert actual composition removal, not test-harness shutdown timing.
                     visible = false
                     awaitSnapshot()
@@ -64,6 +59,30 @@ val openAiLoginRenderContractTest by testSuite {
             } finally {
                 vm.close()
             }
+        }
+    }
+
+    test("completion dismisses and disposes the popup without another action") {
+        val vm = RenderLoginViewModel(OpenAiLoginState.WaitingForAuthorization(7))
+        val dismissed = CompletableDeferred<Unit>()
+        var visible by mutableStateOf(true)
+        try {
+            runMosaicTest {
+                setContentAndSnapshot {
+                    io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                        TuiPopupHost(modifier = Modifier.width(80).height(24)) {
+                            if (visible) OpenAiLoginPopup(vm, { visible = false; dismissed.complete(Unit) })
+                        }
+                    }
+                }
+                vm.state.value = OpenAiLoginState.Completed
+                withTimeout(1_000) { dismissed.await() }
+                val snapshot = awaitSnapshot()
+                assertFalse("Sign in to OpenAI" in snapshot, snapshot)
+                assertTrue(vm.closed)
+            }
+        } finally {
+            vm.close()
         }
     }
 
@@ -116,8 +135,9 @@ private class RenderLoginViewModel(initial: OpenAiLoginState) : OpenAiLoginViewM
     var closed = false
     val reported = CompletableDeferred<Long>()
     var reportedFailure = false
+    var starts = 0
 
-    override fun start() = Unit
+    override fun start() { starts++ }
     override fun retryBrowser(attemptId: Long) = Unit
     override fun cancel() = Unit
     override fun onBrowserOpened(attemptId: Long) {

@@ -2,15 +2,11 @@ package io.github.stream29.kodex.cli.accountusage
 
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
-import com.jakewharton.mosaic.terminal.AnsiLevel
 import com.jakewharton.mosaic.terminal.KeyboardEvent
-import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Column
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.app.accountusage.AccountUsageDependencies
 import io.github.stream29.kodex.app.accountusage.AccountUsageState
-import io.github.stream29.kodex.app.accountusage.createAccountUsageViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.openai.accountusage.CodexAccountRateLimit
@@ -20,12 +16,6 @@ import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageSection
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageSnapshot
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetCredit
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetCredits
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 import kotlin.time.Instant
 
@@ -213,104 +203,6 @@ val accountUsageComponentTest by testSuite {
             }
         }
     }
-    test("real child renderer refreshes once per click and reset only sends an intent") {
-        val deps = RenderUsagePorts(SettingsAccountUsageState.Available(usage))
-        val owner = Job()
-        val vm = createAccountUsageViewModel(deps, CoroutineScope(Dispatchers.Unconfined + owner))
-        try {
-            runMosaicTest {
-                setContentAndSnapshot {
-                    WithMosaicComponentRenderers {
-                        Column(Modifier.width(140)) { AccountUsageComponent(vm) }
-                    }
-                }
-                assertEquals(0, deps.refreshes) // Not a composition/constructor side effect.
-                sendKeyEvent(KeyboardEvent(codepoint = 13))
-                flushUsageInput()
-                sendKeyEvent(KeyboardEvent(codepoint = 13))
-                flushUsageInput()
-                assertEquals(2, deps.refreshes)
-                sendKeyEvent(KeyboardEvent(codepoint = 9))
-                flushUsageInput()
-                sendKeyEvent(KeyboardEvent(codepoint = 13))
-                flushUsageInput()
-                assertEquals(1, deps.resets)
-                assertEquals(2, deps.refreshes)
-            }
-        } finally { vm.close(); owner.cancel() }
-    }
-    test("known zero reset credits disable reset but count-only availability sends selection intent") {
-        for (count in listOf(0L, 2L)) {
-            val deps = RenderUsagePorts(
-                SettingsAccountUsageState.Available(renderSnapshot(count = count, credits = null)),
-            )
-            val owner = Job()
-            val vm = createAccountUsageViewModel(deps, CoroutineScope(Dispatchers.Unconfined + owner))
-            try {
-                runMosaicTest {
-                    setContentAndSnapshot {
-                        WithMosaicComponentRenderers {
-                            Column(Modifier.width(140)) { AccountUsageComponent(vm) }
-                        }
-                    }
-                    sendKeyEvent(KeyboardEvent(codepoint = 9))
-                    flushUsageInput()
-                    sendKeyEvent(KeyboardEvent(codepoint = 13))
-                    flushUsageInput()
-                    assertEquals(if (count == 0L) 0 else 1, deps.resets)
-                    assertEquals(if (count == 0L) 1 else 0, deps.refreshes)
-                    assertTrue(vm.state.value.usage is SettingsAccountUsageState.Available)
-                }
-            } finally { vm.close(); owner.cancel() }
-        }
-    }
-    test("failed command reports to shared authority without exposing raw diagnostic or duplicate inline banner") {
-        val deps = RenderUsagePorts(SettingsAccountUsageState.Failed("Safe source failure", usage))
-        deps.refreshError = IllegalStateException("raw-secret-diagnostic")
-        val owner = Job()
-        val vm = createAccountUsageViewModel(deps, CoroutineScope(Dispatchers.Unconfined + owner))
-        try {
-            runMosaicTest {
-                setContentAndSnapshot {
-                    WithMosaicComponentRenderers {
-                        Column(Modifier.width(140)) { AccountUsageComponent(vm) }
-                    }
-                }
-                sendKeyEvent(KeyboardEvent(codepoint = 13))
-                val failure = flushUsageInput()
-                assertTrue(deps.operationFailure.value)
-                assertTrue("Safe source failure" in failure, failure)
-                assertFalse("raw-secret-diagnostic" in failure, failure)
-                assertFalse("A settings operation failed." in failure, failure)
-                vm.dismissFailure()
-                assertFalse(deps.operationFailure.value)
-                assertEquals(1, deps.dismissals)
-                assertEquals(1, deps.refreshes)
-            }
-        } finally { vm.close(); owner.cancel() }
-    }
-    test("closed renders nothing and shared failure is owned by the host") {
-        for (closed in listOf(false, true)) {
-            runMosaicTest {
-                val snapshot = setContentAndSnapshot {
-                    WithMosaicComponentRenderers {
-                        Column(Modifier.width(140)) {
-                            AccountUsageContent(
-                                AccountUsageState(
-                                    SettingsAccountUsageState.Available(usage),
-                                    operationFailure = true,
-                                    closed = closed,
-                                ),
-                                {}, {},
-                            )
-                        }
-                    }
-                }
-                assertEquals(!closed, "Codex usage" in snapshot)
-                assertFalse("A settings operation failed." in snapshot, snapshot)
-            }
-        }
-    }
 }
 
 private data class RenderUsageCase(
@@ -340,22 +232,3 @@ private fun renderSnapshot(
     unavailableSections = unavailable,
     fetchedAt = Instant.parse("2026-10-02T01:00:00Z"),
 )
-
-private suspend fun TestMosaic<String>.flushUsageInput(): String =
-    try { awaitSnapshot() } catch (_: TimeoutCancellationException) {
-        draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
-    }
-
-private class RenderUsagePorts(initial: SettingsAccountUsageState) : AccountUsageDependencies {
-    override val usage = MutableStateFlow(initial)
-    override val operationFailure = MutableStateFlow(false)
-    var refreshes = 0
-    var resets = 0
-    var dismissals = 0
-    var refreshError: Throwable? = null
-    val resetIntent = CompletableDeferred<Unit>()
-    override suspend fun refresh() { refreshes++; refreshError?.let { throw it } }
-    override fun requestReset() { resets++; resetIntent.complete(Unit) }
-    override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-    override fun dismissFailure() { dismissals++; operationFailure.value = false }
-}

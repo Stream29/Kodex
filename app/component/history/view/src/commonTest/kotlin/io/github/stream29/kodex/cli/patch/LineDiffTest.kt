@@ -25,27 +25,6 @@ val lineDiffTest by testSuite {
         )
     }
 
-    test("compacts unchanged ranges around applied changes") {
-        val lines = diffPatchLines(
-            oldLines = (0..10).map(Int::toString),
-            newLines = (0..10).map { line ->
-                if (line == 5) "changed" else line.toString()
-            },
-        ).compactPatchContext(contextLineCount = 1)
-
-        assertEquals(
-            listOf(
-                "  …",
-                "  4",
-                "- 5",
-                "+ changed",
-                "  6",
-                "  …",
-            ),
-            lines.map(PatchPresentationLine::text),
-        )
-    }
-
     test("falls back without allocating an unbounded dynamic matrix") {
         val lines = diffPatchLines(
             oldLines = List(1_100) { index -> "old $index" },

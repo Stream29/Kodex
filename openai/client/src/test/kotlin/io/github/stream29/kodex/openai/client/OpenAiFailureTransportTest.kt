@@ -25,14 +25,17 @@ import io.ktor.http.headers
 import io.ktor.utils.io.ByteChannel
 import io.ktor.utils.io.cancel
 import io.ktor.utils.io.writeFully
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.InternalAPI
+import kotlin.coroutines.ContinuationInterceptor
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -512,9 +515,21 @@ val openAiFailureTransportTest by testSuite {
 }
 
 @OptIn(InternalAPI::class)
-internal class SseMockEngine(private val handler: MockRequestHandler) : HttpClientEngineFactory<MockEngineConfig> {
+internal class SseMockEngine private constructor(
+    private val dispatcher: CoroutineDispatcher?,
+    private val handler: MockRequestHandler,
+) : HttpClientEngineFactory<MockEngineConfig> {
+    companion object {
+        // Keep mock I/O and its timeout on the same dispatcher (including TestBalloon virtual time).
+        suspend operator fun invoke(handler: MockRequestHandler): SseMockEngine =
+            SseMockEngine(currentCoroutineContext()[ContinuationInterceptor] as? CoroutineDispatcher, handler)
+    }
+
     override fun create(block: MockEngineConfig.() -> Unit): HttpClientEngine =
-        object : MockEngine(MockEngineConfig().apply(block).apply { addHandler(handler) }) {
+        object : MockEngine(MockEngineConfig().apply(block).apply {
+            if (this.dispatcher == null) this.dispatcher = this@SseMockEngine.dispatcher
+            addHandler(handler)
+        }) {
             override val supportedCapabilities = super.supportedCapabilities + SSECapability
 
             override suspend fun execute(data: HttpRequestData): HttpResponseData {

@@ -119,7 +119,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                     agentsHome = Path(resolvedHome, "agents"),
                     defaults = defaultBackendSettings().let {
                         it.copy(
-                            sessionTitle = SessionTitleSettings(false),
+                            sessionTitle = SessionTitleSettings(),
                             newSession = it.newSession.copy(
                                 providerConfig = (it.newSession.providerConfig as AgentProviderSelection.Responses)
                                     .copy(model = OpenAiModelId("test-model")),
@@ -239,7 +239,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                     agentsHome = Path(resolvedHome, "agents"),
                     defaults = defaultBackendSettings().let {
                         it.copy(
-                            sessionTitle = SessionTitleSettings(false),
+                            sessionTitle = SessionTitleSettings(),
                             newSession = it.newSession.copy(
                                 providerConfig = (it.newSession.providerConfig as AgentProviderSelection.Responses)
                                     .copy(model = OpenAiModelId("test-model")),

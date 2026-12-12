@@ -49,6 +49,7 @@ val postgresSessionGroupReadsTest by testSuite {
                     this[AgentsTable.rootAgentId] = seed.rootId
                     this[AgentsTable.cwdEnvironment] = seed.env
                     this[AgentsTable.cwdPath] = seed.cwd
+                    this[AgentsTable.completionStatus] = "success".takeIf { archived.getValue(seed.rootId) }
                     this[AgentsTable.providerConfig] = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test"))
                 }
                 SessionsTable.batchInsert(catalogSeed, shouldReturnGeneratedValues = false) { seed ->
@@ -56,7 +57,6 @@ val postgresSessionGroupReadsTest by testSuite {
                     this[SessionsTable.cwdEnvironment] = seed.env
                     this[SessionsTable.name] = seed.name
                     this[SessionsTable.cwdPath] = seed.cwd
-                    this[SessionsTable.archived] = archived.getValue(seed.rootId)
                     this[SessionsTable.createdAt] = null
                     this[SessionsTable.updatedAt] = seed.updatedAt
                 }
@@ -81,9 +81,9 @@ val postgresSessionGroupReadsTest by testSuite {
                     ),
                     readSessionGroupHeads().associate { it.cwd to it.hasUnarchived },
                 )
-                SessionsTable.update({ SessionsTable.rootAgentId eq 15 }) { it[archived] = true }
+                AgentsTable.update({ AgentsTable.agentId eq 15 }) { it[completionStatus] = "success" }
                 assertEquals(false, readSessionGroupHeads().single { it.cwd.path == "~" }.hasUnarchived)
-                SessionsTable.update({ SessionsTable.rootAgentId eq 15 }) { it[archived] = false }
+                AgentsTable.update({ AgentsTable.agentId eq 15 }) { it[completionStatus] = null }
 
                 val limited = readSessionGroupPage(AgentCwd(TestDaemonId, "/a"), false, 2)
                 assertEquals(listOf(11, 10), limited.entries.map { it.rootAgentId.value })

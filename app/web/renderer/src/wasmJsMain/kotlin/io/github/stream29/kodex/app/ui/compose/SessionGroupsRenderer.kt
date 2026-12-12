@@ -31,6 +31,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
@@ -41,9 +42,11 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
+import io.github.stream29.kodex.app.sessioncatalog.contract.canStartSessionIn
 import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsRenderer
@@ -178,10 +181,11 @@ private class ComposeSessionGroupsRenderer(
         onDismiss: () -> Unit,
         onRename: () -> Unit,
         onToggleArchived: () -> Unit,
+        onCompleteFailed: () -> Unit,
         onDelete: (() -> Unit)?,
     ) = CatalogContextMenu(
         row.entry, origin, restoration, onDismiss, onToggleArchived, onDelete,
-        onRename = onRename, mayRestore = LocalSidebarFocusRestoreAllowed.current,
+        onRename = onRename, mayRestore = LocalSidebarFocusRestoreAllowed.current, onCompleteFailed = onCompleteFailed,
     )
 
 }
@@ -239,8 +243,6 @@ private fun SessionEnvironmentHeader(
                 tint = colors.onSurfaceVariant,
             )
             Spacer(Modifier.width(4.dp))
-            EnvironmentStatusDot(environmentStatusDotColor(header.status, colors))
-            Spacer(Modifier.width(6.dp))
             // Fill the remaining width so the button cannot center short titles and shift the leading icons.
             Text(
                 header.title,
@@ -275,11 +277,11 @@ private fun SessionEnvironmentHeader(
             }
         }
         if (header.environmentId.isNotBlank()) {
-            ToolWindowIconButton(
+            CatalogNewSessionButton(
                 "New session in ${header.title}",
-                ToolWindowIcon.New,
+                header.environmentId,
+                header.status,
                 { onNewInEnvironment(header.environmentId) },
-                size = 28.dp,
             )
         }
     }
@@ -296,13 +298,7 @@ private fun SessionGroupHeader(
 ) {
     val colors = MaterialTheme.colorScheme
     val headerCwd = header.cwd
-    val envTag = header.environmentLabel?.takeIf(String::isNotBlank) ?: header.environmentId.takeIf(String::isNotBlank)
-    val baseTarget = headerCwd ?: header.title
-    val fullPath = if (envTag != null) {
-        "$baseTarget ($envTag)"
-    } else {
-        baseTarget
-    }
+    val fullPath = headerCwd ?: header.title
     val resolvedStatus = header.environmentStatus
     val subtitleText = header.subtitle?.takeIf(String::isNotBlank)
     val hoverOwner = remember { Any() }
@@ -383,9 +379,34 @@ private fun SessionGroupHeader(
                 }
             }
         }
-        ToolWindowIconButton("New session in $fullPath", ToolWindowIcon.New, { onNewInGroup(header.key) }, size = 28.dp)
+        CatalogNewSessionButton(
+            "New session in $fullPath", header.environmentId, header.environmentStatus, { onNewInGroup(header.key) },
+        )
     }
     if (showPath && bounds != null) SessionGroupPathPopup(fullPath, bounds)
+}
+
+@Composable
+private fun CatalogNewSessionButton(
+    label: String,
+    environmentId: String,
+    status: EnvironmentStatus?,
+    onClick: () -> Unit,
+) {
+    if (canStartSessionIn(environmentId, status)) {
+        ToolWindowIconButton(label, ToolWindowIcon.New, onClick, size = 28.dp)
+    } else {
+        Box(
+            Modifier.size(28.dp).semantics {
+                role = Role.Button
+                contentDescription = "$label (environment ${status?.name?.lowercase() ?: "unavailable"})"
+                disabled()
+            },
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(ToolWindowIcon.New.vector, null, tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f))
+        }
+    }
 }
 
 @Composable
@@ -398,7 +419,7 @@ private fun SessionGroupPathPopup(path: String, bounds: Rect) {
     val available = placement.maximumWidth(windowWidth)
     if (available == 0) return
     val maxWidth = with(density) { available.toDp() }.coerceAtMost(480.dp)
-    EditorPopup(popupPositionProvider = placement, properties = PopupProperties(focusable = false)) {
+    Popup(popupPositionProvider = placement, properties = PopupProperties(focusable = false)) {
         Surface(
             modifier = Modifier.widthIn(max = maxWidth),
             shape = RoundedCornerShape(6.dp),
@@ -498,7 +519,7 @@ private fun SessionGroupRow.lazyKey(): String {
         is SessionGroupRow.Header -> "header:${groupKey(key)}"
         is SessionGroupRow.LoadingEntries -> "loadingEntries:${groupKey(key)}"
         is SessionGroupRow.Limit -> "limit:${groupKey(key)}"
-        is SessionGroupRow.Entry -> "entry:${entry.rootAgentId}:${groupKey(key)}"
+        is SessionGroupRow.Entry -> "entry:${entry.rootAgentId}"
         is SessionGroupRow.TaskHeader -> "task:${status.name}"
     }
 }

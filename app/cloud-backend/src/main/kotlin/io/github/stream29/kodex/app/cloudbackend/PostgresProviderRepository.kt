@@ -15,9 +15,11 @@ import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.cli.auth.ProviderRepository
 import io.github.stream29.kodex.cli.auth.StoredProvider
 import io.github.stream29.kodex.cli.auth.validateProviderCapabilities
-import io.github.stream29.kodex.openai.CustomModelSpec
+import io.github.stream29.kodex.cli.auth.validateProviderModelConfig
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
+import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.SetSerializer
@@ -40,7 +42,8 @@ private val ProviderJson = Json {
 }
 
 private val CapabilitySetSerializer = SetSerializer(ProviderCapability.serializer())
-private val CustomModelListSerializer = ListSerializer(CustomModelSpec.serializer())
+private val ExtraModelIdListSerializer = ListSerializer(OpenAiModelId.serializer())
+private val ModelOverrideRuleListSerializer = ListSerializer(ProviderModelOverrideRule.serializer())
 
 /**
  * PostgreSQL-backed [ProviderRepository] over `cloud_providers`.
@@ -102,7 +105,8 @@ internal class PostgresProviderRepository(
                     it[baseUrl] = null
                     it[apiKey] = null
                     it[imageModel] = null
-                    it[customModelsJson] = "[]"
+                    it[extraModelsJson] = "[]"
+                    it[modelOverridesJson] = "[]"
                     it[accountId] = payload.accountId
                     it[email] = payload.email
                     it[subscriptionPlan] = payload.planType?.rawValue
@@ -210,6 +214,9 @@ internal class PostgresProviderRepository(
         validateProviderCapabilities(ProviderProtocol.CodexApi, request.capabilities)?.let {
             return@providerIo ProviderMutationResult.Invalid(it)
         }
+        validateProviderModelConfig(request.extraModelIds, request.modelOverrides)?.let {
+            return@providerIo ProviderMutationResult.Invalid(it)
+        }
         val trimmedLabel = request.label.trim()
         val trimmedBaseUrl = request.baseUrl.trim()
         val existingId = request.id?.trim()?.takeIf(String::isNotBlank)
@@ -220,11 +227,18 @@ internal class PostgresProviderRepository(
                     if (existing.protocol != ProviderProtocol.CodexApi) {
                         return@transaction ProviderMutationResult.Invalid("Provider '$existingId' is not a CodexApi provider.")
                     }
+                    val expectedGeneration = request.expectedGeneration
+                        ?: return@transaction ProviderMutationResult.Invalid("Updating an existing provider requires expectedGeneration.")
+                    if (existing.generation != expectedGeneration) {
+                        return@transaction ProviderMutationResult.GenerationConflict
+                    }
                     val resolvedKey = request.apiKey?.trim()?.takeIf(String::isNotBlank) ?: existing.apiKey
                     if (resolvedKey.isNullOrBlank()) {
                         return@transaction ProviderMutationResult.Invalid("API key must not be blank.")
                     }
-                    CloudProvidersTable.update({ CloudProvidersTable.id eq existingId }) {
+                    val updatedRows = CloudProvidersTable.update({
+                        (CloudProvidersTable.id eq existingId) and (CloudProvidersTable.generation eq expectedGeneration)
+                    }) {
                         it[label] = trimmedLabel
                         it[capabilitiesJson] = ProviderJson.encodeToString(CapabilitySetSerializer, request.capabilities)
                         it[compactionStrategyJson] = ProviderJson.encodeToString(
@@ -234,11 +248,13 @@ internal class PostgresProviderRepository(
                         it[baseUrl] = trimmedBaseUrl
                         it[apiKey] = resolvedKey
                         it[imageModel] = request.imageModel?.trim()?.takeIf(String::isNotBlank)
-                        it[customModelsJson] = ProviderJson.encodeToString(CustomModelListSerializer, request.customModels)
-                        it[generation] = existing.generation + 1L
+                        it[extraModelsJson] = ProviderJson.encodeToString(ExtraModelIdListSerializer, request.extraModelIds)
+                        it[modelOverridesJson] = ProviderJson.encodeToString(ModelOverrideRuleListSerializer, request.modelOverrides)
+                        it[generation] = expectedGeneration + 1L
                         it[updatedAt] = now
                     }
-                    ProviderMutationResult.Success(checkNotNull(findByIdLocked(existingId)))
+                    if (updatedRows == 0) ProviderMutationResult.GenerationConflict
+                    else ProviderMutationResult.Success(checkNotNull(findByIdLocked(existingId)))
                 } else {
                     val apiKey = request.apiKey?.trim()?.takeIf(String::isNotBlank)
                         ?: return@transaction ProviderMutationResult.Invalid("API key is required when creating a CodexApi provider.")
@@ -255,7 +271,8 @@ internal class PostgresProviderRepository(
                         it[baseUrl] = trimmedBaseUrl
                         it[CloudProvidersTable.apiKey] = apiKey
                         it[imageModel] = request.imageModel?.trim()?.takeIf(String::isNotBlank)
-                        it[customModelsJson] = ProviderJson.encodeToString(CustomModelListSerializer, request.customModels)
+                        it[extraModelsJson] = ProviderJson.encodeToString(ExtraModelIdListSerializer, request.extraModelIds)
+                        it[modelOverridesJson] = ProviderJson.encodeToString(ModelOverrideRuleListSerializer, request.modelOverrides)
                         it[health] = ProviderHealth.Active.dbValue
                         it[generation] = 0L
                         it[createdAt] = now
@@ -276,8 +293,16 @@ internal class PostgresProviderRepository(
         try {
             database.transaction {
                 val existing = findByIdLocked(request.id) ?: return@transaction ProviderMutationResult.NotFound
+                if (existing.generation != request.expectedGeneration) {
+                    return@transaction ProviderMutationResult.GenerationConflict
+                }
                 val nextCaps = request.capabilities ?: existing.capabilities
                 validateProviderCapabilities(existing.protocol, nextCaps)?.let {
+                    return@transaction ProviderMutationResult.Invalid(it)
+                }
+                val nextExtraModelIds = request.extraModelIds ?: existing.extraModelIds
+                val nextModelOverrides = request.modelOverrides ?: existing.modelOverrides
+                validateProviderModelConfig(nextExtraModelIds, nextModelOverrides)?.let {
                     return@transaction ProviderMutationResult.Invalid(it)
                 }
                 val nextLabel = request.label?.trim() ?: existing.label
@@ -296,13 +321,13 @@ internal class PostgresProviderRepository(
                     !reqApiKey.isNullOrBlank() -> reqApiKey.trim()
                     else -> existing.apiKey
                 }
-                val reqImageModel = request.imageModel
-                val nextImageModel = when {
-                    request.clearImageModel -> null
-                    reqImageModel != null -> reqImageModel.trim().takeIf(String::isNotBlank)
-                    else -> existing.imageModel
+                val nextImageModel = when (val patch = request.imageModel) {
+                    null -> existing.imageModel
+                    else -> patch.value?.trim()?.takeIf(String::isNotBlank)
                 }
-                CloudProvidersTable.update({ CloudProvidersTable.id eq existing.id }) {
+                val updatedRows = CloudProvidersTable.update({
+                    (CloudProvidersTable.id eq existing.id) and (CloudProvidersTable.generation eq request.expectedGeneration)
+                }) {
                     it[label] = nextLabel
                     it[capabilitiesJson] = ProviderJson.encodeToString(CapabilitySetSerializer, nextCaps)
                     it[compactionStrategyJson] = ProviderJson.encodeToString(
@@ -312,14 +337,13 @@ internal class PostgresProviderRepository(
                     it[baseUrl] = nextBaseUrl
                     it[apiKey] = nextApiKey
                     it[imageModel] = nextImageModel
-                    it[customModelsJson] = ProviderJson.encodeToString(
-                        CustomModelListSerializer,
-                        request.customModels ?: existing.customModels,
-                    )
-                    it[generation] = existing.generation + 1L
+                    it[extraModelsJson] = ProviderJson.encodeToString(ExtraModelIdListSerializer, nextExtraModelIds)
+                    it[modelOverridesJson] = ProviderJson.encodeToString(ModelOverrideRuleListSerializer, nextModelOverrides)
+                    it[generation] = request.expectedGeneration + 1L
                     it[updatedAt] = now
                 }
-                ProviderMutationResult.Success(checkNotNull(findByIdLocked(existing.id)))
+                if (updatedRows == 0) ProviderMutationResult.GenerationConflict
+                else ProviderMutationResult.Success(checkNotNull(findByIdLocked(existing.id)))
             }
         } catch (failure: Throwable) {
             if (failure.isPgUniqueViolation()) ProviderMutationResult.LabelConflict else throw failure
@@ -375,7 +399,8 @@ private fun ResultRow.toStoredProvider(): StoredProvider {
         baseUrl = this[CloudProvidersTable.baseUrl],
         apiKey = this[CloudProvidersTable.apiKey],
         imageModel = this[CloudProvidersTable.imageModel],
-        customModels = ProviderJson.decodeFromString(CustomModelListSerializer, this[CloudProvidersTable.customModelsJson]),
+        extraModelIds = ProviderJson.decodeFromString(ExtraModelIdListSerializer, this[CloudProvidersTable.extraModelsJson]),
+        modelOverrides = ProviderJson.decodeFromString(ModelOverrideRuleListSerializer, this[CloudProvidersTable.modelOverridesJson]),
         accountId = this[CloudProvidersTable.accountId],
         email = this[CloudProvidersTable.email],
         planType = this[CloudProvidersTable.subscriptionPlan]?.let(OpenAiSubscriptionPlan::fromRawValue),

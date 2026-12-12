@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
+import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.openai.ModelInfo
 import kotlin.math.roundToLong
 
@@ -13,6 +14,7 @@ public expect fun agentPageStatusMetrics(
     models: List<ModelInfo>,
     sample: ResponseTpsSample?,
     llmRequestMeta: LlmRequestMeta? = null,
+    providerCatalog: List<ProviderCatalogEntry> = emptyList(),
 ): AgentStatusMetrics?
 
 public class AgentStatusMetrics(
@@ -22,6 +24,13 @@ public class AgentStatusMetrics(
 ) {
     public val effectiveContextWindow: Long? = effectiveContextWindow?.takeIf { it > 0L }
     public val usedTokens: Long? = usedTokens?.takeUnless { it == 0L && this.effectiveContextWindow == null }
+
+    override fun equals(other: Any?): Boolean = other is AgentStatusMetrics &&
+        usedTokens == other.usedTokens && effectiveContextWindow == other.effectiveContextWindow &&
+        latestResponseTpsSample == other.latestResponseTpsSample
+
+    override fun hashCode(): Int =
+        31 * (31 * usedTokens.hashCode() + effectiveContextWindow.hashCode()) + latestResponseTpsSample.hashCode()
 
     public val contextUsagePercentLabel: String? = this.effectiveContextWindow?.let { window ->
         usedTokens?.let { "${(it * 100.0 / window).roundToLong()}%" }
@@ -62,7 +71,7 @@ public class AgentStatusMetrics(
         },
         outputSpeedLabel?.let {
             if (isPromptTurn) {
-                "Average output speed of the latest completed ACP turn: $it " +
+                "Average output speed of the latest completed turn: $it " +
                     "(reported output tokens divided by the time from sending the prompt request to receiving its reply)."
             } else {
                 "Estimated output speed of the latest completed response: $it " +

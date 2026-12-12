@@ -27,7 +27,7 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import kotlinx.coroutines.withContext
 
 private const val LocalCompactionInstructions: String =
-    "You are compacting an ongoing engineering session into a self-contained plaintext handoff summary. " +
+    "You are compacting an ongoing engineering session into a self-contained plaintext handoff summary in the conversation's language. " +
         "Preserve confirmed requirements, constraints, key file paths, design decisions, completed changes, " +
         "verification outcomes, and exact remaining next steps. Output only the structured summary."
 

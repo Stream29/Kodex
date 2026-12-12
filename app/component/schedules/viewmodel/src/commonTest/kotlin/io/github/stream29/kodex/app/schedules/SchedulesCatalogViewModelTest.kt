@@ -11,6 +11,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -30,6 +31,9 @@ class SchedulesCatalogViewModelTest {
         val actions = RecordingSessionActions()
         val vm = createSchedulesCatalogViewModel(backgroundScope, port, actions)
         assertTrue(vm.state.value.loading)
+        runCurrent()
+        assertEquals(0, port.subscriptions)
+        val viewer = backgroundScope.launch { vm.state.collect {} }
         runCurrent()
         assertFalse(vm.state.value.loading)
         val root = entry(id = 9, root = 1).copy(environmentId = "dev", cwd = "/repo", sessionRunning = true, sessionHasPendingAsk = true)
@@ -63,9 +67,10 @@ class SchedulesCatalogViewModelTest {
         vm.requestDelete(other.rootAgentId)
         assertEquals(listOf("open" to root.rootAgentId, "open" to other.rootAgentId, "rename" to other.rootAgentId,
             "archive" to root.rootAgentId, "delete" to other.rootAgentId), actions.calls)
-        vm.close()
+        viewer.cancel()
         runCurrent()
         assertEquals(0, port.snapshots.subscriptionCount.value)
+        vm.close()
     }
 
     @Test
@@ -76,8 +81,9 @@ class SchedulesCatalogViewModelTest {
             disconnectAfterNextSnapshot = true
         }
         val vm = createSchedulesCatalogViewModel(backgroundScope, port, RecordingSessionActions())
+        backgroundScope.launch { vm.state.collect {} }
         runCurrent()
-        assertEquals("Could not subscribe to schedule updates: stream failed", vm.state.value.loadError)
+        assertNull(vm.state.value.loadError, "A brief interruption after a complete snapshot is quiet.")
         assertEquals(4L, vm.state.value.groups.single().directories.single().sessions.single().items.single().scheduleId)
 
         vm.deleteSchedule(4)
@@ -99,6 +105,7 @@ class SchedulesCatalogViewModelTest {
     fun refreshWaitsForTheNewSubscriptionAndEmptySnapshotRemovesStaleRows() = runTest {
         val port = RecordingPort().apply { snapshots.value = listOf(entry(7)) }
         val vm = createSchedulesCatalogViewModel(backgroundScope, port, RecordingSessionActions())
+        backgroundScope.launch { vm.state.collect {} }
         runCurrent()
         val staleGroups = vm.state.value.groups
         assertTrue(staleGroups.isNotEmpty())
@@ -129,6 +136,7 @@ class SchedulesCatalogViewModelTest {
         val initial = entry(4)
         val port = RecordingPort().apply { snapshots.value = listOf(initial) }
         val vm = createSchedulesCatalogViewModel(backgroundScope, port, RecordingSessionActions())
+        backgroundScope.launch { vm.state.collect {} }
         runCurrent()
         vm.updateSchedule(4, null, "Edited")
         runCurrent()

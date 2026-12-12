@@ -5,9 +5,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvoc
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableImageGenerationCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
@@ -17,16 +16,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
-import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryAction
-import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryResult
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemHeader
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemStatus
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemTarget
+import io.github.stream29.kodex.app.history.contract.item.SpawnTerminalHistoryResult
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemHeader
 import io.github.stream29.kodex.openai.SearchCommands
 import io.github.stream29.kodex.openai.WebSearchAction
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
-import io.github.stream29.kodex.tool.unifiedexec.TerminalExecutionStatus
+import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -50,30 +48,19 @@ internal fun StablePatch.toHistoryHeader(elapsed: Duration): PatchHistoryItemHea
 internal fun ExpandableToolCommit.toHistoryHeader(
     elapsed: Duration,
 ): ToolHistoryItemHeader = when (this) {
-    is StableCommandExecution -> ToolHistoryItemHeader.CommandExecution(
-        action = when (val action = action) {
-            is StableCommandExecutionAction.ExecCommand ->
-                CommandExecutionHistoryAction.Run(action.arguments.name)
-
-            is StableCommandExecutionAction.SpawnTerminal ->
-                CommandExecutionHistoryAction.Run(action.arguments.name)
-
-            is StableCommandExecutionAction.WriteStdin ->
-                if (action.arguments.chars.isEmpty()) {
-                    CommandExecutionHistoryAction.Wait(action.arguments.sessionId)
-                } else {
-                    CommandExecutionHistoryAction.Interact(action.arguments.sessionId)
-                }
-        },
+    is StableSpawnTerminal -> ToolHistoryItemHeader.SpawnTerminal(
+        intentName = arguments.name,
         result = when (val result = result) {
-            is StableCommandExecutionResult.Output -> if (result.value.status == TerminalExecutionStatus.Disconnected) {
-                CommandExecutionHistoryResult.Failure
-            } else CommandExecutionHistoryResult.Output(
+            is StableSpawnTerminalResult.Output -> if (
+                result.value.status == TerminalExecutionStatus.Disconnected ||
+                result.value.status == TerminalExecutionStatus.Killed
+            ) {
+                SpawnTerminalHistoryResult.Failure
+            } else SpawnTerminalHistoryResult.Output(
                 exitCode = result.value.exitCode,
-                sessionId = null,
             )
 
-            is StableCommandExecutionResult.Failure -> CommandExecutionHistoryResult.Failure
+            is StableSpawnTerminalResult.Failure -> SpawnTerminalHistoryResult.Failure
         },
         elapsed = elapsed,
     )
@@ -111,18 +98,17 @@ private fun ExpandableToolCommit.historyToolSummary(
         is InvalidToolInvocation.Custom -> "Model emitted an invalid tool call"
     }
     is StableServerToolSearch -> functionToolSummary("server_tool_search", null, failed)
-    is StableWebSearchCall ->
-        item.action?.historySummary(failed) ?: if (failed) "Failed to search the web" else "Search the web"
+    is StableWebSearchCall -> item.action.historySummary()
 
     is StableImageGenerationCall -> "Generate image"
 
-    is StableCommandExecution ->
-        error("Command execution uses a specialized history header.")
+    is StableSpawnTerminal ->
+        error("Spawn terminal uses a specialized history header.")
 
     is StablePatch -> "Apply patch"
     is StableFallbackJsonTool -> functionToolSummary(name, namespace, failed)
     is StableAcpToolCall -> error("ACP uses a specialized summary.")
-    is StableReadMedia -> arguments.historySummary(failed)
+    is StableReadMedia -> arguments.historySummary()
 }
 
 private fun ExpandableToolCommit.historyToolStatus(): String = when (this) {
@@ -134,8 +120,8 @@ private fun ExpandableToolCommit.historyToolStatus(): String = when (this) {
     is StableServerToolSearch -> output.status.ifBlank { "completed" }
     is StableWebSearchCall -> item.status ?: "completed"
     is StableImageGenerationCall -> item.status
-    is StableCommandExecution ->
-        error("Command execution uses a specialized history header.")
+    is StableSpawnTerminal ->
+        error("Spawn terminal uses a specialized history header.")
 
     is StablePatch -> when (result) {
         is StablePatchToolExecutionResult.Success -> "completed"
@@ -259,10 +245,10 @@ public actual fun customToolSummary(
     return commands?.historySummary(failed) ?: if (failed) "Failed to search the web" else "Search the web"
 }
 
-private fun ReadMediaToolArguments.historySummary(failed: Boolean): String =
+private fun ReadMediaToolArguments.historySummary(): String =
     path.historyPreview().takeIf(String::isNotBlank)
-        ?.let { path -> if (failed) "Failed to read media: $path" else "Read media: $path" }
-        ?: if (failed) "Failed to read media" else "Read media"
+        ?.let { path -> "Read media: $path" }
+        ?: "Read media"
 
 private fun SearchCommands.historySummary(failed: Boolean): String = when {
     !searchQuery.isNullOrEmpty() -> searchQuery.orEmpty().first().q.historyPreview()
@@ -286,21 +272,29 @@ private fun SearchCommands.historySummary(failed: Boolean): String = when {
     else -> if (failed) "Failed to use web search" else "Use web search"
 }
 
-private fun WebSearchAction.historySummary(failed: Boolean): String = when (this) {
-    is WebSearchAction.Search -> (query ?: queries?.firstOrNull())
+private fun WebSearchAction?.historySummary(): String = when (this) {
+    is WebSearchAction.Search -> (query?.takeIf(String::isNotBlank) ?: queries.orEmpty().firstOrNull(String::isNotBlank))
         ?.historyPreview()
         ?.takeIf(String::isNotBlank)
-        ?.let { query -> if (failed) "Failed to search the web: $query" else "Search the web: $query" }
-        ?: if (failed) "Failed to search the web" else "Search the web"
+        ?.let { query -> "Search $query" }
+        ?: "Search the web"
 
-    is WebSearchAction.OpenPage -> if (failed) "Failed to open a web page" else "Open a web page"
-    is WebSearchAction.FindInPage -> if (failed) {
-        "Failed to search a web page for text"
-    } else {
-        "Search a web page for text"
+    is WebSearchAction.OpenPage -> url?.historyPreview()?.takeIf(String::isNotBlank)
+        ?.let { "Open $it" }
+        ?: "Search the web"
+
+    is WebSearchAction.FindInPage -> {
+        val cleanPattern = pattern?.historyPreview()?.takeIf(String::isNotBlank)
+        val cleanUrl = url?.historyPreview()?.takeIf(String::isNotBlank)
+        when {
+            cleanPattern != null && cleanUrl != null -> "Find \"$cleanPattern\" in $cleanUrl"
+            cleanPattern != null -> "Find \"$cleanPattern\""
+            cleanUrl != null -> "Find in $cleanUrl"
+            else -> "Search the web"
+        }
     }
 
-    WebSearchAction.Other -> if (failed) "Failed to use web search" else "Use web search"
+    WebSearchAction.Other, null -> "Search the web"
 }
 
 private fun String.stableToolSummary(failed: Boolean): String =

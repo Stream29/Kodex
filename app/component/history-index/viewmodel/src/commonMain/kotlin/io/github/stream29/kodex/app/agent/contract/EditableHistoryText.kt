@@ -9,8 +9,14 @@ import kotlinx.coroutines.flow.asStateFlow
 private val DefaultHistoryIndexCanRevertAndForkFlow: StateFlow<Boolean> =
     MutableStateFlow(true).asStateFlow()
 
+private val DefaultHistoryIndexLoadFailureFlow: StateFlow<HistoryIndexLoadFailure?> =
+    MutableStateFlow<HistoryIndexLoadFailure?>(null).asStateFlow()
+
 public actual fun defaultHistoryIndexCanRevertAndForkState(): StateFlow<Boolean> =
     DefaultHistoryIndexCanRevertAndForkFlow
+
+public actual fun defaultHistoryIndexLoadFailureState(): StateFlow<HistoryIndexLoadFailure?> =
+    DefaultHistoryIndexLoadFailureFlow
 
 public actual fun StableUserMessage.editableHistoryText(): String? = buildString {
     for (segment in content) when (segment) {

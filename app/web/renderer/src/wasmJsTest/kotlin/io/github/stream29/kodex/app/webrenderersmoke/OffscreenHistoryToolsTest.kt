@@ -14,7 +14,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpd
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryContentRenderer
 import io.github.stream29.kodex.cli.history.*
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.tool.unifiedexec.*
+import io.github.stream29.kodex.tool.spawnterminal.*
 import kotlin.test.*
 import kotlin.time.Duration.Companion.microseconds
 
@@ -101,101 +101,48 @@ val offscreenHistoryToolsTest by testSuite {
 
     for (width in listOf(160, 360)) for (scale in listOf(1f, 1.5f)) {
         for (exitCode in listOf<Int?>(0, 7, null)) {
-            test("recorded exec and poll outputs wrap as monospace width=$width scale=$scale exit=$exitCode") { offscreenTest {
+            test("recorded spawn_terminal output wraps as monospace width=$width scale=$scale exit=$exitCode") { offscreenTest {
                 val output = "  EXEC_路径\t" + "long output ".repeat(18) + "\n[output truncated]\n"
-                val pollOutput = "POLL_UNCHANGED_" + "long output ".repeat(18)
-                val run = StableCommandExecution(
-                    "recorded-exec", action = StableCommandExecutionAction.ExecCommand(ExecCommandArguments(
-                        "fixture-command", name = "Read recorded output", yieldTimeMillis = 1000,
-                    )), result = StableCommandExecutionResult.Output(UnifiedExecOutput(
-                        "private-exec-chunk", 0.5, exitCode = exitCode, originalTokenCount = 7, output = output,
-                    )),
-                )
-                val poll = StableCommandExecution(
-                    "recorded-poll", action = StableCommandExecutionAction.WriteStdin(WriteStdinArguments(
-                        98765, chars = "", yieldTimeMillis = 0, maxOutputTokens = 0,
-                    )), result = StableCommandExecutionResult.Output(UnifiedExecOutput(
-                        "private-poll-chunk", 0.1, exitCode = null, originalTokenCount = 9, output = pollOutput,
+                val run = StableSpawnTerminal(
+                    "recorded-spawn",
+                    arguments = SpawnTerminalArguments("fixture-command", name = "Read recorded output", timeout = 1),
+                    result = StableSpawnTerminalResult.Output(SpawnTerminalOutput(
+                        "private-spawn-chunk", 0.5, exitCode = exitCode, originalTokenCount = 7, output = output,
                     )),
                 )
                 val scene = OffscreenScene.create(width = width, height = 3000) {
                     CompositionLocalProvider(LocalDensity provides Density(1f, scale)) {
                         val renderer = rememberComposeHistoryContentRenderer()
-                        HistoryCommandContent(run, renderer)
-                        HistoryCommandContent(poll, renderer)
+                        HistorySpawnTerminalContent(run, renderer)
                     }
                 }
                 try {
-                    scene.settle { scene.hasDescription("History tool: Read recorded output") &&
-                        scene.hasDescription("History tool: Poll terminal output") }
+                    scene.settle { scene.hasDescription("History tool: Read recorded output") }
                     scene.clickDescription("History tool: Read recorded output")
-                    scene.clickDescription("History tool: Poll terminal output")
-                    scene.settle { scene.hasText(output) && scene.hasText(pollOutput) }
-                    fun layout(value: String): TextLayoutResult {
-                        val results = mutableListOf<TextLayoutResult>()
-                        assertTrue(assertNotNull(scene.text(value).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(results))
-                        return results.single()
-                    }
-                    val runLayout = layout(output)
+                    scene.settle { scene.hasText(output) }
+                    val results = mutableListOf<TextLayoutResult>()
+                    assertTrue(assertNotNull(scene.text(output).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(results))
+                    val runLayout = results.single()
                     assertEquals(FontFamily.Monospace, runLayout.layoutInput.style.fontFamily)
                     assertTrue(runLayout.lineCount > 2)
                     assertFalse(runLayout.hasVisualOverflow)
                     assertEquals(output, runLayout.layoutInput.text.text)
-                    assertEquals(FontFamily.Monospace, layout(pollOutput).layoutInput.style.fontFamily)
-                    assertFalse(scene.hasText("private-exec-chunk"))
-                    assertFalse(scene.hasText("private-poll-chunk"))
-                    assertFalse(scene.hasText("98765"))
+                    assertFalse(scene.hasText("private-spawn-chunk"))
                 } finally { scene.close() }
             } }
         }
     }
-    for (width in listOf(160, 360)) for (scale in listOf(1f, 1.5f)) {
-        for ((chars, exitCode) in listOf("" to null, "hello\n" to 0, " \n" to 7)) {
-            test("recorded stdin output preserves input and wraps width=$width scale=$scale chars=${chars.length} exit=$exitCode") { offscreenTest {
-                val output = "  POLL_路径\t" + "long terminal output ".repeat(12) + "\n[output truncated]\n"
-                val event = StableCommandExecution(
-                    "recorded-stdin",
-                    action = StableCommandExecutionAction.WriteStdin(WriteStdinArguments(
-                        98765, chars = chars, yieldTimeMillis = 0, maxOutputTokens = 0,
-                    )),
-                    result = StableCommandExecutionResult.Output(UnifiedExecOutput(
-                        "private-stdin-chunk", 0.5, exitCode = exitCode, originalTokenCount = 7, output = output,
-                    )),
-                )
-                val summary = if (chars.isEmpty()) "Poll terminal output" else "Write to terminal"
-                val scene = OffscreenScene.create(width = width, height = 3000) {
-                    CompositionLocalProvider(LocalDensity provides Density(1f, scale)) {
-                        HistoryCommandContent(event, rememberComposeHistoryContentRenderer())
-                    }
-                }
-                try {
-                    scene.settle { scene.hasDescription("History tool: $summary") }
-                    scene.clickDescription("History tool: $summary")
-                    scene.settle { scene.hasText(output) }
-                    if (chars.isEmpty()) assertFalse(scene.hasText("chars: "))
-                    else assertTrue(scene.hasText("chars: $chars"))
-                    val layouts = mutableListOf<TextLayoutResult>()
-                    assertTrue(assertNotNull(scene.text(output).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
-                    assertEquals(FontFamily.Monospace, layouts.single().layoutInput.style.fontFamily)
-                    assertTrue(layouts.single().lineCount > 2)
-                    assertFalse(layouts.single().hasVisualOverflow)
-                    assertEquals(output, layouts.single().layoutInput.text.text)
-                    assertFalse(scene.hasText("private-stdin-chunk"))
-                    assertFalse(scene.hasText("98765"))
-                } finally { scene.close() }
-            } }
-        }
-    }
-    test("command disclosure preserves multiline input and output and omits private chunk/session identifiers") { offscreenTest {
+    test("command disclosure preserves multiline input and output and omits private chunk identifiers") { offscreenTest {
         val command = "printf first\n  " + "x".repeat(180) + "\nlast"
         val output = "  output\n[output truncated]\n"
-        val event = StableCommandExecution(
-            "recorded", action = StableCommandExecutionAction.ExecCommand(ExecCommandArguments(
-                command, name = "Read multiline input", workdir = "/repo", yieldTimeMillis = 10_000, maxOutputTokens = 42,
-            )),
-            result = StableCommandExecutionResult.Output(UnifiedExecOutput("private-chunk", 0.0, exitCode = 0, originalTokenCount = 0, output = output)),
+        val event = StableSpawnTerminal(
+            "recorded",
+            arguments = SpawnTerminalArguments(
+                command, name = "Read multiline input", timeout = 10, workdir = "/repo", maxOutputTokens = 42,
+            ),
+            result = StableSpawnTerminalResult.Output(SpawnTerminalOutput("private-chunk", 0.0, exitCode = 0, originalTokenCount = 0, output = output)),
         )
-        val scene = OffscreenScene.create { HistoryCommandContent(event, rememberComposeHistoryContentRenderer()) }
+        val scene = OffscreenScene.create { HistorySpawnTerminalContent(event, rememberComposeHistoryContentRenderer()) }
         try {
             scene.settle { scene.hasDescription("History tool: Read multiline input") }
             assertFalse(scene.hasText(command))
@@ -204,7 +151,7 @@ val offscreenHistoryToolsTest by testSuite {
             scene.clickDescription("History tool: Read multiline input")
             scene.settle { scene.hasText(output) }
             assertTrue(scene.hasText(command))
-            assertTrue(scene.hasText("exec_command; cwd=/repo; yield_time_ms=10000; max_output_tokens=42"))
+            assertTrue(scene.hasText("spawn_terminal; cwd=/repo; timeout=10 seconds; max_output_tokens=42"))
             assertTrue(scene.hasText("output(exit_code=0; wall_time=0.0s; original_token_count=0):"))
             assertFalse(scene.hasText("private-chunk"))
             assertFalse(before.contentEquals(scene.frame()))
@@ -214,16 +161,17 @@ val offscreenHistoryToolsTest by testSuite {
     } }
 
     val outcomes = listOf(
-        StableCommandExecutionResult.Failure("No receipt") to "error: No receipt",
-        StableCommandExecutionResult.Output(UnifiedExecOutput("private", 0.0, exitCode = 42, originalTokenCount = 7, output = "failed output")) to
+        StableSpawnTerminalResult.Failure("No receipt") to "error: No receipt",
+        StableSpawnTerminalResult.Output(SpawnTerminalOutput("private", 0.0, exitCode = 42, originalTokenCount = 7, output = "failed output")) to
             "output(exit_code=42; wall_time=0.0s; original_token_count=7):",
-        StableCommandExecutionResult.Output(UnifiedExecOutput("private", 0.0, originalTokenCount = 0, output = "poll output")) to
+        StableSpawnTerminalResult.Output(SpawnTerminalOutput("private", 0.0, originalTokenCount = 0, output = "running output")) to
             "output(wall_time=0.0s; original_token_count=0):",
     )
     for ((index, entry) in outcomes.withIndex()) {
         test("recorded result status remains distinct and never invents an exit code branch=$index") { offscreenTest {
-            val event = StableCommandExecution(
-                "outcome-$index", action = StableCommandExecutionAction.WriteStdin(WriteStdinArguments(98765, yieldTimeMillis = 0)),
+            val event = StableSpawnTerminal(
+                "outcome-$index",
+                arguments = SpawnTerminalArguments("tail -f build.log", name = "Follow build log", timeout = 0),
                 result = entry.first,
             )
             var observedStatus: String? = null
@@ -239,25 +187,25 @@ val offscreenHistoryToolsTest by testSuite {
                         graphical.Tool(summary, rawName, status, expansionKey, detailStyle, expandedSummary, content)
                     }
                 }
-                HistoryCommandContent(event, renderer)
+                HistorySpawnTerminalContent(event, renderer)
             }
             try {
-                scene.settle { scene.hasDescription("History tool: Poll terminal output") }
-                scene.clickDescription("History tool: Poll terminal output")
+                scene.settle { scene.hasDescription("History tool: Follow build log") }
+                scene.clickDescription("History tool: Follow build log")
                 scene.settle { scene.hasText(entry.second) }
                 assertEquals(if (index < 2) "failed" else "completed", observedStatus)
-                assertTrue(scene.hasText("write_stdin; yield_time_ms=0"))
-                assertFalse(scene.hasText("98765"))
+                assertTrue(scene.hasText("spawn_terminal; timeout=0 seconds"))
                 if (index == 2) assertFalse(scene.hasText("output(exit_code=0; wall_time=0.0s; original_token_count=0):"))
                 scene.frame()
             } finally { scene.close() }
         } }
     }
 
-    test("whitespace stdin and empty output are still rendered while polling metadata remains private") { offscreenTest {
-        val event = StableCommandExecution(
-            "whitespace", action = StableCommandExecutionAction.WriteStdin(WriteStdinArguments(87654, chars = " \n", yieldTimeMillis = 0, maxOutputTokens = 0)),
-            result = StableCommandExecutionResult.Output(UnifiedExecOutput("private-chunk", 0.0, originalTokenCount = 0, output = "")),
+    test("empty output is still rendered while chunk metadata remains private") { offscreenTest {
+        val event = StableSpawnTerminal(
+            "empty-output",
+            arguments = SpawnTerminalArguments("sleep 5", name = "Wait quietly", timeout = 0, notifyOnExit = false, maxOutputTokens = 42),
+            result = StableSpawnTerminalResult.Output(SpawnTerminalOutput("private-chunk", 0.0, originalTokenCount = 0, output = "")),
         )
         val values = mutableListOf<String>()
         val scene = OffscreenScene.create {
@@ -282,15 +230,14 @@ val offscreenHistoryToolsTest by testSuite {
                     }
                 }
             }
-            HistoryCommandContent(event, renderer)
+            HistorySpawnTerminalContent(event, renderer)
         }
         try {
-            scene.settle { scene.hasDescription("History tool: Write to terminal") }
-            scene.clickDescription("History tool: Write to terminal")
-            scene.settle { scene.hasText("chars:  \n") }
+            scene.settle { scene.hasDescription("History tool: Wait quietly") }
+            scene.clickDescription("History tool: Wait quietly")
+            scene.settle { scene.hasText("spawn_terminal; timeout=0 seconds; notify_on_exit=false; max_output_tokens=42") }
             assertTrue("" in values)
-            assertTrue(scene.hasText("write_stdin; yield_time_ms=0; max_output_tokens=0"))
-            assertFalse(scene.hasText("87654"))
+            assertFalse(scene.hasText("private-chunk"))
             scene.frame()
         } finally { scene.close() }
     } }

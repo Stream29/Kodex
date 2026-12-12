@@ -129,28 +129,26 @@ private class KodexAgentStateImpl(
     }
 
     override suspend fun recordSubagentCreation(event: StableSubagentCreatedEvent) {
-        val frontier = mutableStorage.currentMainTrackFrontier()
-        mutableStorage.commitIfAt(frontier.revertClock, frontier.turnClock, null, listOf(event), clock.now())
+        mutableStorage.patchSettingsIfAt(
+            storage.currentHead().revertClock, trailingCommits = listOf(event), timestamp = clock.now(),
+        ) { null }
     }
 
     override suspend fun compareAndSetSettings(expect: KodexAgentSettings, update: KodexAgentSettings): Boolean {
         try {
-            val frontier = mutableStorage.currentMainTrackFrontier()
-            val current = storage.settingsAtOrNull(frontier)
-            if (current != expect) return false
-            if (current == update) return true
-            require(expect.cwd == update.cwd && expect.runner == update.runner) {
-                "Use switchLlm to change cwd or runner."
+            var matched = false
+            mutableStorage.patchSettingsIfAt(storage.currentHead().revertClock, timestamp = clock.now()) { current ->
+                if (current != expect) return@patchSettingsIfAt null
+                require(expect.cwd == update.cwd && expect.runner == update.runner) {
+                    "Use switchLlm to change cwd or runner."
+                }
+                matched = true
+                update
             }
-            mutableStorage.commitIfAt(
-                frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(update), clock.now(),
-            )
+            return matched
         } catch (_: RevertClockMismatchException) {
             return false
-        } catch (_: MainTrackFrontierMismatchException) {
-            return false
         }
-        return true
     }
 
     override suspend fun switchLlm(request: SwitchLlmRequest, targetCodec: SwitchCodec): SwitchLlmResult {
@@ -206,7 +204,9 @@ private class KodexAgentStateImpl(
         // A new ACP binding onboards history on its first turn. The Responses target preflights
         // the same active window it will replay. A refusal never changes settings or compacts.
         if (!reuse && request.providerConfig is AgentProviderConfig.Responses) {
-            val window = storage.activeMessageWindowAt(index, revertClock)
+            val head = storage.currentHead()
+            if (head.revertClock != revertClock) throw RevertClockMismatchException(revertClock, head.revertClock)
+            val window = storage.activeMessageWindowAt(head.headIndex, revertClock)
             val checkpointProviderId = if (window.any { it is StableContextCompaction }) {
                 storage.getLastCommitsIn(0..index, AgentCommitType.CompactionCheckpointTypes, 1, revertClock)
                     .lastOrNull()?.index

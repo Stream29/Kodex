@@ -84,7 +84,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
             val binding = view.current()
             val agent = requireNotNull(view.rootAgent.value)
             try {
-                agent.submit(listOf(ContentItem.InputText("test response")))
+                agent.composer.submit(agent.composer.update("test response"))
                 started.await()
                 finish.complete(Unit)
                 binding.state.first { it == AgentStateValue.AssistantMessage }
@@ -136,7 +136,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
             val binding = view.current()
             val agent = requireNotNull(view.rootAgent.value)
             try {
-                agent.submit(listOf(ContentItem.InputText("test")))
+                agent.composer.submit(agent.composer.update("test"))
                 started.await()
                 agent.clearPending()
                 assertEquals("fixture operation failed", failures.first { it.size == 1 }.single().message)
@@ -163,7 +163,7 @@ val ultrafastRpcIntegrationTest by testSuite(compartment = { TestCompartment.Rea
                 val view = views.open(services.global.spawnFixtureSession(home.toString()))
                 val binding = view.current()
                 val agent = requireNotNull(view.rootAgent.value)
-                agent.submit(listOf(ContentItem.InputText("test response")))
+                agent.composer.submit(agent.composer.update("test response"))
                 binding.state.first { it == AgentStateValue.AssistantMessage }
                 binding.running.first { !it }
                 val snapshot = binding.tokenCount.first { it is LlmRequestMeta.Response } as LlmRequestMeta.Response

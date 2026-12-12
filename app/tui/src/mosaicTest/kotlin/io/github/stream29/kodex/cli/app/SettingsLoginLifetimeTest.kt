@@ -99,6 +99,30 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
         }
     }
 
+    for (unsupportedRight in listOf(ToolWindowId.Preview, ToolWindowId.SessionConfig)) {
+        test("saved Files and $unsupportedRight leave no blank gutters and stay in settings") {
+            withSettingsApplication { app ->
+                app.sidebarSettings.select(ToolWindowId.Files)
+                app.sidebarSettings.select(unsupportedRight)
+                val saved = withTimeout(5_000) {
+                    app.sidebarSettings.state.first {
+                        it.activeLeft == ToolWindowId.Files && it.activeRight == unsupportedRight
+                    }
+                }
+                runSettingsRootTest {
+                    val width = 120
+                    state.size.value = Terminal.Size(width, 40)
+                    setContentAndSnapshot { SessionTreeCliScreen(app.viewModel, app.newLineKey, app.sidebarSettings) }
+
+                    // Both sides must leave the full viewport available to the centered 80-column draft.
+                    val groupLeft = (width - 80) / 2
+                    awaitRootGeometry(width, groupLeft, groupLeft + 80 - 1 - "[Settings]".length)
+                    assertEquals(saved, app.sidebarSettings.state.value)
+                }
+            }
+        }
+    }
+
     test("tool windows switch independently and keep the New Session draft") {
         withSettingsApplication { app ->
             val root = object : ApplicationViewModel by app.viewModel {
@@ -184,7 +208,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                 )
                 assertNull(popup.target)
                 assertEquals(SettingsPage.NewSession, popup.viewModel.selectedPage.value)
-                assertEquals(SessionSettingsState.Unavailable, popup.viewModel.session.state.value)
+                assertEquals(SessionSettingsDataState.Unavailable, popup.viewModel.session.state.value)
                 assertTrue(app.viewModel.closeTab(background))
                 assertSame(popup, app.viewModel.popup.value)
                 assertEquals(ApplicationTabSelection.NewSession, app.viewModel.navigation.value.selection)
@@ -232,10 +256,10 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                     app.viewModel.popup.first { it is ApplicationPopupState.WorkingDirectory },
                 )
                 assertTrue(picker.viewModel.isActive)
-                awaitRootText("Select directory")
+                awaitRootText("Select workspace")
                 app.viewModel.dismissPopup(picker)
                 assertTrue(app.viewModel.selectTab(session))
-                clickText(awaitRootText("persisted settings target", absent = "Select directory"), "[Settings]")
+                clickText(awaitRootText("persisted settings target", absent = "Select workspace"), "[Settings]")
                 val settings = assertIs<ApplicationPopupState.Settings>(
                     app.viewModel.popup.first { it is ApplicationPopupState.Settings },
                 )
@@ -504,7 +528,7 @@ val settingsLoginLifetimeTest by testSuite(compartment = { TestCompartment.RealT
                     assertEquals(1, ports.logins.first().releases)
                     assertEquals(0, ports.logins.first().cancellations)
                     assertEquals(0, ports.logins.last().cancellations)
-                    assertFalse(mcp.state.value.operationFailure)
+                    assertFalse(ports.operationFailure.value)
                 }
             }
         }
@@ -653,7 +677,7 @@ private class RootMcpPorts : McpSettingsDependencies {
         "server", McpTransportKind.StreamableHttp, true, McpAuthenticationState.LoginRequired,
         McpServerSettingsStatus.AuthenticationBlocked(McpAuthenticationState.LoginRequired),
     )))
-    override val operationFailure = MutableStateFlow(false)
+    val operationFailure = MutableStateFlow(false)
     val preparing = CompletableDeferred<Unit>()
     val secondPrepared = CompletableDeferred<Unit>()
     var prepareGate: CompletableDeferred<Unit>? = null
@@ -682,7 +706,6 @@ private class RootMcpPorts : McpSettingsDependencies {
     override suspend fun reconnect(serverName: String) = error("No reconnect expected")
     override suspend fun logout(serverName: String) = error("No logout expected")
     override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-    override fun dismissFailure() { operationFailure.value = false }
 }
 
 internal suspend fun TestMosaic<String>.clickText(snapshot: String, label: String, onLineWith: String = label) {

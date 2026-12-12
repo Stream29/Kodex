@@ -24,7 +24,6 @@ private class DefaultNewSessionSettingsViewModel(
     private val active get() = !closed && owner.isActive
     private val mutableState = MutableStateFlow(project(0, dependencies.defaults.value))
     override val state = mutableState.asStateFlow()
-    override val operationFailure: StateFlow<Boolean> = dependencies.operationFailure
 
     init {
         scope.launch {
@@ -98,9 +97,8 @@ private class DefaultNewSessionSettingsViewModel(
     private fun saveProvider(snapshot: NewSessionSettingsState, provider: AgentProviderSelection) {
         val current = snapshot.settings
         if (snapshot.pendingEnvironment == null && current.providerConfig == provider) return
-        if (dependencies.admitExecutionDefaults(current, snapshot.effectiveEnvironmentId, provider)) {
-            setPending(snapshot, null)
-        }
+        setPending(snapshot, null)
+        dependencies.admitExecutionDefaults(current, snapshot.effectiveEnvironmentId, provider)
     }
 
     private fun setPending(snapshot: NewSessionSettingsState, pending: PendingDefaultEnvironment?) {
@@ -139,7 +137,8 @@ private class DefaultNewSessionSettingsViewModel(
         edit(expectedRevision) { snapshot ->
             val current = snapshot.settings.providerConfig as? AgentProviderSelection.Responses
             if (providerId == null) {
-                if (current != null) saveProvider(snapshot, current.copy(providerId = null))
+                val responses = current ?: KodexNewSessionSettings().providerConfig as AgentProviderSelection.Responses
+                saveProvider(snapshot, responses.copy(providerId = null))
                 return@edit
             }
             val id = providerId.trim().takeIf(String::isNotEmpty) ?: return@edit

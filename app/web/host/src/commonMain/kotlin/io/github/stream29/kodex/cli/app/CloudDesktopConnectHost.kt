@@ -20,6 +20,8 @@ import io.ktor.server.routing.post
 import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -34,6 +36,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import kotlin.uuid.Uuid
 
 internal const val DesktopConnectPath = "/_kodex/connect"
 internal const val DesktopConnectRelayPath = "$DesktopConnectPath/relay"
@@ -45,12 +48,16 @@ internal class DesktopConnectOptions(val defaultBackendUrl: String?, val login: 
 
 private sealed interface ConnectState {
     data object Idle : ConnectState
-    data object SigningIn : ConnectState
-    class Approval(val code: String, val uri: String, val browserFailure: String? = null) : ConnectState
+    class Pending(val id: String, val job: Job, val approval: ConnectApproval? = null) : ConnectState
+    class Activating(val id: String) : ConnectState
+    class Cancelling(val id: String) : ConnectState
     class Failed(val message: String) : ConnectState
     data object Ready : ConnectState
     data object Finished : ConnectState
+    class Cancelled(val id: String) : ConnectState
 }
+
+private class ConnectApproval(val code: String, val uri: String, val browserFailure: String? = null)
 
 internal class DesktopConnect(
     private val options: DesktopConnectOptions,
@@ -99,14 +106,27 @@ internal class DesktopConnect(
         post("$DesktopConnectPath/status") {
             if (!call.authorize(call.port(), post = true)) return@post
             val status = buildJsonObject {
-                when (val current = state.value) {
+                val current = state.value
+                when (current) {
                     ConnectState.Idle -> put("phase", "idle")
-                    ConnectState.SigningIn -> put("phase", "working")
-                    is ConnectState.Approval -> {
-                        put("phase", "approval")
-                        put("userCode", current.code)
-                        put("verificationUri", current.uri)
-                        current.browserFailure?.let { put("message", it) }
+                    is ConnectState.Activating -> {
+                        put("phase", "working")
+                        put("attemptId", current.id)
+                    }
+                    is ConnectState.Cancelling -> {
+                        put("phase", "cancelling")
+                        put("attemptId", current.id)
+                    }
+                    is ConnectState.Pending -> {
+                        val approval = current.approval
+                        put("phase", if (approval == null) "working" else "approval")
+                        put("attemptId", current.id)
+                        if (approval != null) {
+                            put("userCode", approval.code)
+                            put("verificationUri", approval.uri)
+                            approval.browserFailure?.let { put("message", it) }
+                        }
+                        put("cancellable", true)
                     }
                     is ConnectState.Failed -> {
                         put("phase", "failed")
@@ -117,6 +137,7 @@ internal class DesktopConnect(
                         put("launchPath", relayLaunchPath)
                     }
                     ConnectState.Finished -> put("phase", "finished")
+                    is ConnectState.Cancelled -> put("phase", "cancelled")
                 }
             }
             call.respondText(status.toString(), ContentType.Application.Json)
@@ -148,58 +169,114 @@ internal class DesktopConnect(
                 return@post
             }
             val current = state.value
-            if ((current != ConnectState.Idle && current !is ConnectState.Failed) ||
-                !state.compareAndSet(current, ConnectState.SigningIn)
-            ) {
+            if (current != ConnectState.Idle && current !is ConnectState.Failed && current !is ConnectState.Cancelled) {
                 call.respondText("Sign-in is already in progress.", status = HttpStatusCode.Conflict)
                 return@post
             }
-            scope.launch { signIn(url, username, password) }
-            call.respondText("Signing in.", status = HttpStatusCode.Accepted)
+            val id = Uuid.random().toString()
+            val job = scope.launch(start = CoroutineStart.LAZY) { signIn(id, url, username, password) }
+            if (!state.compareAndSet(current, ConnectState.Pending(id, job))) {
+                job.cancel()
+                call.respondText("Sign-in state changed before a new attempt could start.", status = HttpStatusCode.Conflict)
+                return@post
+            }
+            job.start()
+            call.respondText(
+                buildJsonObject { put("attemptId", id) }.toString(),
+                ContentType.Application.Json,
+                HttpStatusCode.Accepted,
+            )
+        }
+        post("$DesktopConnectPath/cancel") {
+            if (!call.authorize(call.port(), post = true)) return@post
+            val id = try {
+                requireNotNull(call.readConnectInput().string("attemptId")) { "Missing sign-in attempt ID." }
+            } catch (failure: Exception) {
+                currentCoroutineContext().ensureActive()
+                call.respondText(
+                    "Could not read cancellation request. ${failure.desktopDiagnostic()}",
+                    status = HttpStatusCode.BadRequest,
+                )
+                return@post
+            }
+            val cancelling = ConnectState.Cancelling(id)
+            val current = state.value
+            if (current is ConnectState.Cancelling && current.id == id) {
+                call.respondText("Canceling sign-in.", status = HttpStatusCode.Accepted)
+                return@post
+            }
+            if (current is ConnectState.Cancelled && current.id == id) {
+                call.respondText("Sign-in was already canceled.", status = HttpStatusCode.OK)
+                return@post
+            }
+            val pending = updatePending(id) { cancelling }
+            if (pending == null) {
+                call.respondText("Sign-in state changed before cancellation.", status = HttpStatusCode.Conflict)
+                return@post
+            }
+            pending.job.cancel()
+            // Finish cleanup even if the browser loses the cancellation receipt.
+            scope.launch {
+                pending.job.join()
+                state.compareAndSet(cancelling, ConnectState.Cancelled(id))
+            }
+            call.respondText("Canceling sign-in.", status = HttpStatusCode.Accepted)
         }
     }
 
-    private suspend fun signIn(url: String, username: String?, password: String?) {
+    private fun updatePending(id: String, next: (ConnectState.Pending) -> ConnectState): ConnectState.Pending? {
+        while (true) {
+            val current = state.value as? ConnectState.Pending ?: return null
+            if (current.id != id) return null
+            if (state.compareAndSet(current, next(current))) return current
+        }
+    }
+
+    private suspend fun signIn(id: String, url: String, username: String?, password: String?) {
         val token = try {
             withTimeoutOrNull(6.minutes) {
                 if (username != null && password != null) {
                     options.login.withPassword(url, username, password)
                 } else {
-                    awaitApproval(url)
+                    awaitApproval(id, url)
                 }
             } ?: error("Sign-in timed out.")
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
             if (failure is CancellationException && failure !is TimeoutCancellationException) throw failure
-            state.value = ConnectState.Failed(
-                "${if (username != null) "Password sign-in" else "Browser approval"} failed at $url. " +
-                    failure.desktopDiagnostic(listOfNotNull(password, cookieSecret, csrfSecret)),
-            )
+            val message = "${if (username != null) "Password sign-in" else "Browser approval"} failed at $url. " +
+                failure.desktopDiagnostic(listOfNotNull(password, cookieSecret, csrfSecret))
+            updatePending(id) { ConnectState.Failed(message) }
             return
         }
-        state.value = ConnectState.SigningIn
+        // Activation can persist credentials. Once admitted, only the host lifetime can cancel it.
+        val activating = ConnectState.Activating(id)
+        if (updatePending(id) { activating } == null) return
         try {
             currentCoroutineContext().ensureActive()
             activateRelay(url, token)
-            state.value = ConnectState.Ready
+            currentCoroutineContext().ensureActive()
+            state.compareAndSet(activating, ConnectState.Ready)
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
             if (failure is CancellationException && failure !is TimeoutCancellationException) throw failure
-            state.value = ConnectState.Failed(
+            state.compareAndSet(activating, ConnectState.Failed(
                 "Could not verify the backend session or save the credentials at $url. " +
                     failure.desktopDiagnostic(listOfNotNull(token, password, cookieSecret, csrfSecret)),
-            )
+            ))
         }
     }
 
-    private suspend fun awaitApproval(backendUrl: String): String {
+    private suspend fun awaitApproval(id: String, backendUrl: String): String {
         val approval = options.login.requestApproval(backendUrl)
         require(PublicUserCode.matches(approval.userCode)) { "Invalid device approval code." }
         // Never render or open a URL supplied by the backend without binding its origin, path and
         // only query value to the explicit target. The poll capability lives only in awaitToken.
         val uri = "$backendUrl/auth/device?user_code=${approval.userCode}"
         require(approval.verificationUri == uri) { "Invalid device approval destination." }
-        state.value = ConnectState.Approval(approval.userCode, uri)
+        if (updatePending(id) { ConnectState.Pending(it.id, it.job, ConnectApproval(approval.userCode, uri)) } == null) {
+            throw CancellationException("Sign-in attempt was cancelled.")
+        }
         // A failed system launcher does not end the attempt: the operator can copy the public URL.
         try {
             withTimeout(8.seconds) {
@@ -211,10 +288,11 @@ internal class DesktopConnect(
             }
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
-            state.value = ConnectState.Approval(
+            val warning = ConnectApproval(
                 approval.userCode, uri,
                 "Could not open the approval browser. ${failure.desktopDiagnostic(listOf(cookieSecret, csrfSecret))}",
             )
+            updatePending(id) { ConnectState.Pending(it.id, it.job, warning) }
         }
         return approval.awaitToken()
     }

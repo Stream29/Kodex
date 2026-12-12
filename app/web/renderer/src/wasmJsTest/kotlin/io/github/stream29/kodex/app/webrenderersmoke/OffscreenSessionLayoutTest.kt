@@ -30,8 +30,6 @@ import io.github.stream29.kodex.app.ui.UiRenderer
 import io.github.stream29.kodex.app.ui.WithBrowserComponentRenderers
 import io.github.stream29.kodex.app.ui.WithUiRenderer
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
-import io.github.stream29.kodex.app.ui.compose.StatusItemPosition
-import io.github.stream29.kodex.app.ui.compose.statusItemPositions
 import io.github.stream29.kodex.cli.settings.*
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -48,12 +46,111 @@ import kotlin.math.roundToInt
 import kotlin.test.*
 
 val offscreenSessionLayoutTest by testSuite {
-    test("Composer keeps Model and Questions together when only Model fits beside the actions") {
-        assertEquals(
-            listOf(StatusItemPosition(0, 0), StatusItemPosition(0, 1), StatusItemPosition(92, 1)),
-            statusItemPositions(listOf(120, 84, 80), canvasWidth = 304, settingsWidth = 80, gap = 8, runtimePairStart = 1),
-        )
-    }
+    test("workspace draws Files and Preview independently of tabs and raises Preview on a narrow screen") { runtimeScene { _, runtime, owner ->
+        val firstAgent = pageAgent("workspace-a", runtime, owner)
+        val secondAgent = pageAgent("workspace-b", runtime, owner)
+        val first = NavigationAgentTab(11, "First workspace session", firstAgent)
+        val second = NavigationAgentTab(12, "Second workspace session", secondAgent)
+        val root = "/project"
+        val path = "$root/readme.md"
+        val entry = WorkspaceEntry("readme.md", path, WorkspaceEntryKind.File, 22, false, true)
+        val fileModel = object : WorkspaceFilesViewModel {
+            override val state = MutableStateFlow(WorkspaceFilesState(
+                WorkspaceFilesLocation("workstation", "Workstation", root),
+                emptySet(),
+                mapOf(root to WorkspaceDirectoryState.Loaded(WorkspaceDirectoryPage(root, root, listOf(entry), false, 1))),
+            ))
+            override fun toggleDirectory(path: String) = error("Unexpected directory expansion")
+            override fun refreshDirectory(path: String) = error("Unexpected directory refresh")
+        }
+        val preview = object : WorkspacePreviewViewModel {
+            override val state = MutableStateFlow<WorkspacePreviewState>(WorkspacePreviewState.Empty)
+            override val activationRequests = MutableStateFlow(0L)
+            override fun openFile(environmentId: String, environmentName: String?, rootDirectory: String, path: String) {
+                state.value = WorkspacePreviewState.File(
+                    WorkspaceFileTarget(environmentId, environmentName, rootDirectory, path),
+                    loadState = WorkspaceFileLoadState.Loaded(WorkspaceFilePayload(
+                        path, "text/markdown", WorkspaceFileKind.Markdown, 22, textContent = "# Workspace heading \$w^2\$",
+                    )),
+                )
+                activationRequests.value++
+            }
+            override fun openReview(sourceAgentId: AgentId, sourceTitle: String, environmentName: String?, turnLabel: String,
+                patches: List<WorkspaceReviewPatch>) {
+                state.value = WorkspacePreviewState.Review(sourceAgentId, sourceTitle, environmentName, turnLabel, patches, 0)
+                activationRequests.value++
+            }
+            override fun selectReviewPatch(index: Int) {
+                state.value = (state.value as WorkspacePreviewState.Review).copy(selectedIndex = index)
+            }
+            override fun setMode(mode: DocumentPreviewMode) {
+                state.value = (state.value as WorkspacePreviewState.File).copy(documentMode = mode)
+            }
+            override fun toggleExpanded() = error("Unexpected HTML expansion")
+            override fun openHtmlLocally() = error("Unexpected open-local")
+            override fun retryFile() = error("Unexpected retry")
+        }
+        val draft = object : NewSessionViewModel, io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor by firstAgent {
+            override val settings = MutableStateFlow(NewSessionDraftSettings(firstAgent.settings.value.cwd, DraftProviderSelection.Unselected))
+            override val composer = firstAgent.composer
+            override val runtimeConfiguration = runtime
+            override val environments = MutableStateFlow<List<EnvironmentDescriptor>>(emptyList())
+            override val environmentId = MutableStateFlow("")
+            override val submissionBlock = MutableStateFlow<String?>(null)
+            override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? = error("Unexpected submission")
+            override fun close() = Unit
+        }
+        val app = object : NavigationApplication(listOf(first, second)) {
+            override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
+            override val newSession = draft
+            override val workspaceFiles = fileModel
+            override val workspacePreview = preview
+        }
+        app.selectTab(first)
+        val preferences = TestSidebarPreferences(SidebarSettings(activeLeft = ToolWindowId.Files, activeRight = null))
+        val newLineKey = MutableStateFlow(NewLineKey.ShiftEnter)
+        val failures = mutableListOf<Throwable>()
+        try {
+            OffscreenScene.create(width = 600, height = 650) {
+                WithUiRenderer(LayoutRasterRenderer) {
+                    ComposeApplicationScreen(app, newLineKey, preferences, failures::add, { false })
+                }
+            }.use { scene ->
+                scene.settle("initial Files drawer") { scene.hasText("readme.md") && scene.hasDescription("Left sidebar") }
+                scene.click("readme.md")
+                scene.settle("file opens the right drawer") {
+                    scene.mathPlaceholders("Workspace heading") == 1 &&
+                        scene.hasDescription("Right sidebar") && !scene.hasDescription("Left sidebar")
+                }
+                scene.click("Raw")
+                scene.settle("raw Markdown source") { scene.hasText("# Workspace heading \$w^2\$") }
+                app.selectTab(second)
+                scene.settle("tab switch preserves Markdown mode") {
+                    scene.hasText("Second workspace session") && scene.hasText("# Workspace heading \$w^2\$")
+                }
+                scene.clickDescription("Files")
+                scene.settle("Files drawer still has the same tree") { scene.hasText("readme.md") && scene.hasDescription("Left sidebar") }
+                val patch = io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch(
+                    "recorded",
+                    diff = io.github.stream29.kodex.utils.applypatch.Patch(
+                        "", listOf(io.github.stream29.kodex.utils.applypatch.AddFileHunk("src.txt", "recorded line")),
+                    ),
+                    result = io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult.Failure("Recorded error"),
+                )
+                preview.openReview(first.agentId, "First workspace session", "Workstation", "Recorded turn",
+                    listOf(WorkspaceReviewPatch("src.txt", listOf(patch))))
+                scene.settle("Review replaces the file on the right") {
+                    scene.hasText("Review") && scene.hasText("+ recorded line") && !scene.hasDescription("Left sidebar")
+                }
+                assertEquals(ToolWindowId.Files, preferences.state.value.activeLeft)
+                assertEquals(ToolWindowId.Preview, preferences.state.value.activeRight)
+                assertTrue(failures.isEmpty(), failures.toString())
+            }
+        } finally {
+            firstAgent.closeFixture()
+            secondAgent.closeFixture()
+        }
+    } }
 
     test("600dp drawers, 900dp Composer rows and 1440dp docked splitters keep content readable") { runtimeScene { _, runtime, owner ->
         val agent = pageAgent("project", runtime, owner)
@@ -89,7 +186,7 @@ val offscreenSessionLayoutTest by testSuite {
             assertFalse(scene.hasDescription("Dismiss sidebar"))
         }
         try {
-            scene.settle { scene.hasText("project") && scene.hasDescription("Dismiss sidebar") }
+            scene.settle { scene.hasText("Unknown:project") && scene.hasDescription("Dismiss sidebar") }
             val narrowBody = scene.layoutDescription("Session surface").boundsInWindow
             val leftDrawer = scene.layoutDescription("Left sidebar").boundsInWindow
             assertEquals(520f, narrowBody.width)
@@ -99,7 +196,7 @@ val offscreenSessionLayoutTest by testSuite {
             assertFalse(scene.hasDescription("Resize left sidebar"))
             assertFalse(scene.hasDescription("Right sidebar"))
             scene.assertReadable("Sessions")
-            scene.assertReadable("project")
+            scene.assertReadable("Unknown:project")
 
             scene.clickDescription("History Index")
             scene.settle { !scene.hasDescription("Left sidebar") && scene.hasDescription("Right sidebar") }
@@ -138,25 +235,25 @@ val offscreenSessionLayoutTest by testSuite {
             assertTrue(tokens.left >= body.left && tokens.right <= body.right)
             assertTrue(headerModel.left >= body.left && headerModel.right <= body.right)
             assertFalse(scene.hasDescription("Session settings"))
-            assertFalse(scene.hasDescription("Provider / Model: test-model max fast"))
+            assertFalse(scene.hasDescription("Runtime: test-model max fast"))
 
             scene.clickDescription("Session Config")
             scene.settle("Session Config right panel opens from the rail") {
                 scene.hasDescription("Session config panel") &&
-                    scene.hasDescription("Provider / Model: test-model max fast") &&
+                    scene.hasDescription("Runtime: test-model max fast") &&
                     scene.hasDescription("Questions: ask user") &&
-                    scene.hasDescription("Working directory: /opaque/project") &&
+                    scene.hasDescription("Working directory: Unknown:/opaque/project") &&
                     scene.hasDescription("Session settings")
             }
             val rightPane = scene.layoutDescription("Right sidebar").boundsInWindow
-            val model = scene.layoutDescription("Provider / Model: test-model max fast").boundsInWindow
+            val model = scene.layoutDescription("Runtime: test-model max fast").boundsInWindow
             val questions = scene.layoutDescription("Questions: ask user").boundsInWindow
-            val directory = scene.layoutDescription("Working directory: /opaque/project").boundsInWindow
+            val directory = scene.layoutDescription("Working directory: Unknown:/opaque/project").boundsInWindow
             val settings = scene.layoutDescription("Session settings").boundsInWindow
             assertTrue(listOf(model, questions, directory, settings).all {
                 it.width > 0f && it.height > 0f && it.left >= rightPane.left && it.right <= rightPane.right
             })
-            assertTrue(model.bottom <= questions.top)
+            assertTrue(directory.bottom <= model.top && model.bottom <= questions.top)
             scene.clickDescription("History Index")
             scene.settle("Return right sidebar to History Index") { !scene.hasDescription("Session config panel") }
 

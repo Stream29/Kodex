@@ -38,9 +38,16 @@ internal fun ComposerView(
     )
 }
 
-internal fun boundedComposerRows(availableRows: Int, desiredRows: Int): Int {
+internal const val ActiveComposerMaximumRows: Int = 6
+
+internal fun boundedComposerRows(
+    availableRows: Int,
+    desiredRows: Int,
+    maximumRows: Int = ActiveComposerMaximumRows,
+): Int {
     require(desiredRows > 0) { "Composer content must contain at least one row." }
-    return minOf(desiredRows, availableRows.coerceAtLeast(1))
+    require(maximumRows > 0) { "Maximum composer rows must be positive." }
+    return minOf(desiredRows, availableRows.coerceAtLeast(1), maximumRows)
 }
 
 internal fun pendingSteerPreviewLines(

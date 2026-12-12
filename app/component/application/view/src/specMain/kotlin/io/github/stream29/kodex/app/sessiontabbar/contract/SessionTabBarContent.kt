@@ -15,10 +15,9 @@ public class SessionTabMenuRequest(
 public interface SessionTabBarRenderer {
     @Composable public fun Frame(
         state: SessionTabBarState,
-        sessions: (@Composable () -> Unit)?,
+        leadingAction: (@Composable () -> Unit)?,
         tab: @Composable (SessionTabPresentation, index: Int) -> Unit,
     )
-    @Composable public fun Sessions(onClick: () -> Unit)
     @Composable public fun Tab(
         tab: SessionTabPresentation, selected: Boolean, first: Boolean,
         onSelect: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,

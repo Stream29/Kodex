@@ -3,9 +3,8 @@ package io.github.stream29.kodex.rpc.contract
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
@@ -18,7 +17,7 @@ import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlin.test.assertEquals
@@ -46,12 +45,10 @@ val completedToolValuesTest by testSuite {
             ),
         ),
     )
-    val work = StableCommandExecution(
+    val work = StableSpawnTerminal(
         callId = "work-1",
-        action = StableCommandExecutionAction.SpawnTerminal(
-            SpawnTerminalArguments(cmd = "echo ready", name = "Print readiness", timeout = 5),
-        ),
-        result = StableCommandExecutionResult.Failure(message = "user interrupt"),
+        arguments = SpawnTerminalArguments(cmd = "echo ready", name = "Print readiness", timeout = 5),
+        result = StableSpawnTerminalResult.Failure(message = "user interrupt"),
     )
 
     test("completion union round trips index and work tool events") {

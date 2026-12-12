@@ -14,10 +14,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEv
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.app.agent.contract.ComposerMode
+import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
-import io.github.stream29.kodex.app.agent.contract.ComposerQueueStatus
-import io.github.stream29.kodex.app.agent.contract.ComposerRequestInputPresentation
 import io.github.stream29.kodex.app.agent.contract.ComposerState
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
@@ -37,12 +35,13 @@ public actual fun ComposerContent(
     newLineKey: NewLineKey,
     autoFocus: Boolean,
     enabled: Boolean,
+    readOnly: Boolean,
     maximumEditorLines: Int,
     frame: @Composable (content: @Composable () -> Unit) -> Unit,
 ) {
     require(maximumEditorLines > 0)
     val state by viewModel.state.collectAsState()
-    if (state.mode == ComposerMode.Closed) return
+    if (state.lifecycle == ComposerLifecycle.Closed) return
 
     val statusLine = composerStatusLine(state)
     val scope = rememberCoroutineScope()
@@ -50,8 +49,7 @@ public actual fun ComposerContent(
     frame {
         UiColumn {
             statusLine?.let {
-                val role = if (state.mode == ComposerMode.Error) UiTextRole.Error else UiTextRole.Supporting
-                UiText(it, role, maximumLines = 1)
+                UiText(it, UiTextRole.Error, maximumLines = 1)
             }
             key(viewModel, state.ownerId) {
                 UiEditor(
@@ -60,12 +58,14 @@ public actual fun ComposerContent(
                     revision = state.revision,
                     maximumLines = maximumEditorLines,
                     submitKey = newLineKey.submitKey,
-                    autoFocus = autoFocus && state.mode != ComposerMode.RequestInput,
+                    autoFocus = autoFocus,
                     enabled = enabled,
-                    readOnly = state.submission is ComposerSubmissionState.Submitting,
+                    readOnly = readOnly || state.submission is ComposerSubmissionState.Submitting,
                     onSubmit = { text, cursor ->
-                        composerSubmissionRevision(state.ownerId, text, cursor, viewModel.state.value)?.let { revision ->
-                            scope.launch(start = CoroutineStart.UNDISPATCHED) { viewModel.submit(revision) }
+                        if (enabled && !readOnly) {
+                            composerSubmissionRevision(state.ownerId, text, cursor, viewModel.state.value)?.let { revision ->
+                                scope.launch(start = CoroutineStart.UNDISPATCHED) { viewModel.submit(revision) }
+                            }
                         }
                     },
                     onChange = { text, cursor -> viewModel.update(text, cursor) },
@@ -78,28 +78,14 @@ public actual fun ComposerContent(
 internal fun composerSubmissionRevision(
     renderedOwner: ComposerOwnerId, text: String, cursor: Int, current: ComposerState,
 ): Long? = current.revision.takeIf {
-    current.submitEnabled && current.ownerId == renderedOwner && current.text == text && current.cursorOffset == cursor
+    current.lifecycle == ComposerLifecycle.Open && current.submitEnabled && text.isNotBlank() &&
+        current.submission !is ComposerSubmissionState.Submitting &&
+        current.ownerId == renderedOwner && current.text == text && current.cursorOffset == cursor
 }
 
-public actual fun composerStatusLine(state: ComposerState): String? {
-    if (state.mode == ComposerMode.Closed) return null
-    val request = state.requestInput
-    return when (val status = state.submission) {
-        is ComposerSubmissionState.Failed -> status.failure.message.singleLine()
-        is ComposerSubmissionState.Submitting -> "Submitting…"
-        is ComposerSubmissionState.Accepted, ComposerSubmissionState.Editing -> when {
-            request is ComposerRequestInputPresentation.Pending ->
-                "Input requested: ${request.title} (${request.questionCount})"
-            state.submitEnabled && state.running && state.text.isNotBlank() -> "Submit to steer"
-            status is ComposerSubmissionState.Accepted -> when (status.queue) {
-                ComposerQueueStatus.Unobserved -> "Input accepted for processing"
-                ComposerQueueStatus.Queued -> "Input queued"
-                ComposerQueueStatus.OutcomeUnknown -> "Input no longer queued; result unknown"
-            }
-            else -> null
-        }
-    }
-}
+public actual fun composerStatusLine(state: ComposerState): String? =
+    (state.submission as? ComposerSubmissionState.Failed)?.failure?.message
+        ?.takeIf { state.lifecycle == ComposerLifecycle.Open }
 
 public actual fun pendingSteerPreviewContent(
     pending: List<AgentCommit.Steerable>,
@@ -135,6 +121,7 @@ private fun AgentCommit.Steerable.previewText(): String = when (this) {
         val outcome = when (status) {
             StableTerminalExitedEvent.Status.Exited -> exitCode?.let { "exited with code $it" }
                 ?: "exited (exit code unknown)"
+            StableTerminalExitedEvent.Status.Killed -> "was killed"
             StableTerminalExitedEvent.Status.Disconnected -> "disconnected (exit code unknown)"
         }
         "Terminal $id ($name) $outcome: ${command.singleLine()}"

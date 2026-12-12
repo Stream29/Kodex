@@ -67,9 +67,9 @@ public data class RuntimeConfigurationMenu(
 }
 
 /**
- * Commands and their feedback belong to this mount and exact [viewModel].
- * [isCurrent] lets the host also check selection and binding before the next composition.
- * Cancellation propagates without invoking [onOperationFailure].
+ * A displayed selection is admitted only for the exact current [viewModel].
+ * Once admitted, the owner completes the command and reports failures even if this mount closes.
+ * [onOperationFailure] is retained for compatibility with hosts; the owner reports failures.
  */
 @Composable
 public expect fun RuntimeConfigurationMenuContent(

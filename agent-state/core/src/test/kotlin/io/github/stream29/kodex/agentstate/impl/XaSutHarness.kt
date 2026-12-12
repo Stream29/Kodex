@@ -89,7 +89,7 @@ internal class XaSut(
             frontier = frontier,
             phaseAtMain = storage.getStateAt(head.revertClock, mainIndex),
             phaseAtHead = storage.getStateAt(head.revertClock, head.headIndex),
-            activeWindowSize = if (mainIndex >= 0) storage.activeMessageWindowAt(mainIndex, head.revertClock).size else 0,
+            activeWindowSize = if (head.headIndex >= 0) storage.activeMessageWindowAt(head.headIndex, head.revertClock).size else 0,
             activeSettings = if (mainIndex >= 0) storage.getSettingsAtOrNull(mainIndex) else null,
             activeContinuation = if (mainIndex >= 0) storage.latestActiveContinuation(head.revertClock.value, mainIndex)?.cursor else null,
             askUsers = if (head.headIndex >= 0) storage.getAskUsersAt(head.headIndex) else emptyList(),
@@ -278,7 +278,7 @@ internal class XaSut(
         if (delta != null && request.providerConfig is AgentProviderConfig.Responses && frontier.mainTrackIndex >= 0) {
             val source = storage.getSettingsAtOrNull(frontier.mainTrackIndex)
             if (source != null) {
-                val window = storage.activeMessageWindowAt(frontier.mainTrackIndex, frontier.revertClock)
+                val window = storage.activeMessageWindowAt(storage.currentHead().headIndex, frontier.revertClock)
                 val estimated = estimateResponsesInputTokens(
                     ModelHistoryProjection().project(window),
                     source.instructions,
@@ -444,7 +444,7 @@ internal class XaSut(
                         else -> null
                     }
                 },
-                contextBudgetTokens = { budgetBox.budget },
+                contextBudgetTokens = { _, _ -> budgetBox.budget },
                 clock = OracleClock,
             )
             val answerFn: suspend (AskId, RequestUserInputResponse) -> AskUserEntry = { id, response ->
@@ -498,11 +498,9 @@ internal class OracleProviderHost(
     override suspend fun hasValidPreemptingControl() = false
 
     override suspend fun <T> withStreamingOutput(
-        expected: MainTrackFrontier,
         block: suspend ProviderStreamSink.() -> T,
     ): T {
         requireActiveTurn()
-        check(currentFrontier() == expected)
         return ProviderStreamSink {}.block()
     }
 
@@ -511,10 +509,27 @@ internal class OracleProviderHost(
         return storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits, OracleTimestamp)
     }
 
-    override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int {
+    override suspend fun append(commits: List<AgentCommit>, patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?): Int {
         requireActiveTurn()
         val bound = checkNotNull(owner)
-        return storage.settlePendingIfAt(bound.revertClock, bound.turnClock, pending, completed, OracleTimestamp)
+        return if (patchSettings == null) storage.commitIfAt(bound.revertClock, bound.turnClock, null, commits, OracleTimestamp)
+        else storage.patchSettingsIfAt(bound.revertClock, bound.turnClock, commits, OracleTimestamp, patchSettings)
+            ?: currentFrontier().mainTrackIndex
+    }
+
+    override suspend fun addPending(pending: PendingRecord): Int {
+        requireActiveTurn()
+        val bound = checkNotNull(owner)
+        return storage.addPendingIfAt(bound.revertClock, bound.turnClock, pending, OracleTimestamp)
+    }
+
+    override suspend fun settlePending(
+        pending: PendingRecord, completed: AgentCommit.CompletedTool?, trailingCommits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+    ): Int {
+        requireActiveTurn()
+        val bound = checkNotNull(owner)
+        return storage.settlePendingIfAt(bound.revertClock, bound.turnClock, pending, completed, OracleTimestamp, trailingCommits, patchSettings)
     }
 
     override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int {

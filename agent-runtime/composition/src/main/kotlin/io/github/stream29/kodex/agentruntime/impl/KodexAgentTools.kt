@@ -3,11 +3,11 @@ package io.github.stream29.kodex.agentruntime.impl
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.tool.contract.Tool
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
 
 internal data class KodexAgentFixedTools(
     val tools: List<Tool>,
-    val unifiedExecToolClient: UnifiedExecClient,
+    val spawnTerminalClient: SpawnTerminalClient,
 )
 
 internal fun KodexAgentState.fixedTools(

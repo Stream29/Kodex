@@ -1,12 +1,14 @@
 package io.github.stream29.kodex.app.hooksettings
 
-import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
+import io.github.stream29.kodex.app.settings.contract.settingsDiagnostic
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -25,7 +27,6 @@ private class DefaultHookSettingsViewModel(
     private val scope = CoroutineScope(ownerScope.coroutineContext + owner)
     private val mutable = MutableStateFlow(HookSettingsState(
         hooks = dependencies.hooks.value,
-        operationFailure = dependencies.operationFailure.value,
         supportedTypes = dependencies.supportedTypes,
         environments = dependencies.environments.value,
     ))
@@ -49,9 +50,6 @@ private class DefaultHookSettingsViewModel(
                 mutable.value = mutable.value.copy(environments = environments)
             }
         }
-        scope.launch {
-            dependencies.operationFailure.collect { mutable.value = mutable.value.copy(operationFailure = it) }
-        }
         owner.invokeOnCompletion { close() }
         if (!owner.isActive) close()
     }
@@ -66,10 +64,24 @@ private class DefaultHookSettingsViewModel(
     }
     override fun edit(token: HookDialogToken) {
         val current = mutable.value.dialog as? HookSettingsDialog.Details ?: return
-        if (active && current.token === token) openEditor(current.hook.name)
+        if (active && current.token === token) openEditor(current.hook.name, token)
     }
-    private fun openEditor(name: String?) {
-        val handle = safely { dependencies.captureEditor(name) } ?: return
+    private fun openEditor(name: String?, token: HookDialogToken? = null) {
+        val handle = try {
+            checkNotNull(dependencies.captureEditor(name)) { "Hook '$name' is no longer available." }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Throwable) {
+            if (!active) return
+            if (token == null) dependencies.reportFailure(failure)
+            else {
+                val current = mutable.value.dialog as? HookSettingsDialog.Details
+                if (current?.token === token) {
+                    mutable.value = mutable.value.copy(dialog = current.copy(error = failure.settingsDiagnostic("Edit Hook")))
+                }
+            }
+            return
+        }
         if (!active) { handle.release(); return }
         clearDialog()
         editor = handle
@@ -91,19 +103,23 @@ private class DefaultHookSettingsViewModel(
     }
     override fun updateDraft(token: HookDialogToken, update: (HookEditorDraft) -> HookEditorDraft) {
         val current = mutable.value.dialog as? HookSettingsDialog.Editing ?: return
-        if (active && current.token === token) {
+        if (active && current.token === token && !current.saving) {
             mutable.value = mutable.value.copy(dialog = current.copy(draft = update(current.draft), error = null))
         }
     }
     override fun save(token: HookDialogToken) {
         val current = mutable.value.dialog as? HookSettingsDialog.Editing ?: return
-        if (!active || current.token !== token) return
+        if (!active || current.token !== token || current.saving) return
+        val handle = editor ?: return
         val draft = current.draft
         val updated = try {
             val name = draft.name.trim()
             val environmentId = draft.environmentId.trim()
-            val original = editor?.original
+            val original = handle.original
             require(name.isNotEmpty()) { "Hook name is required." }
+            require(name == original?.name || dependencies.hooks.value.none { it.name == name }) {
+                "A Hook named '$name' already exists."
+            }
             require(environmentId.isNotEmpty()) { "Target environment is required." }
             if (original == null || environmentId != original.environmentId) {
                 val available = mutable.value.environments.any {
@@ -118,44 +134,51 @@ private class DefaultHookSettingsViewModel(
             mutable.value = mutable.value.copy(dialog = current.copy(error = failure.message))
             return
         }
-        val admission = safely { editor?.save(updated) }
-            ?: SettingsWriteAdmission.Rejected("The Hook configuration could not be queued.")
-        if (!active || mutable.value.dialog.tokenOrNull() !== token) return
-        when (admission) {
-            SettingsWriteAdmission.Accepted -> clearDialog()
-            is SettingsWriteAdmission.Rejected ->
-                mutable.value = mutable.value.copy(dialog = current.copy(error = admission.message))
+        mutable.value = mutable.value.copy(dialog = current.copy(saving = true, error = null))
+        write(token, "Save Hook", { error -> current.copy(error = error) }) {
+            handle.save(updated)
         }
     }
     override fun confirmDelete(token: HookDialogToken) {
         val current = mutable.value.dialog as? HookSettingsDialog.Deleting ?: return
-        if (!active || current.token !== token) return
-        val admission = safely { dependencies.delete(current.original) }
-            ?: SettingsWriteAdmission.Rejected("The Hook deletion could not be queued.")
-        if (!active || mutable.value.dialog.tokenOrNull() !== token) return
-        when (admission) {
-            SettingsWriteAdmission.Accepted -> clearDialog()
-            is SettingsWriteAdmission.Rejected ->
-                mutable.value = mutable.value.copy(dialog = current.copy(error = admission.message))
+        if (!active || current.token !== token || current.deleting) return
+        mutable.value = mutable.value.copy(dialog = current.copy(deleting = true, error = null))
+        write(token, "Delete Hook", { error -> current.copy(error = error) }) {
+            dependencies.delete(current.original)
+        }
+    }
+    private fun write(
+        token: HookDialogToken,
+        operation: String,
+        restore: (String?) -> HookSettingsDialog,
+        action: suspend () -> Unit,
+    ) {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var error: String? = null
+            try {
+                action()
+                ensureActive()
+                if (active && mutable.value.dialog.tokenOrNull() === token) clearDialog()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                ensureActive()
+                error = failure.settingsDiagnostic(operation)
+            } finally {
+                if (active && mutable.value.dialog.tokenOrNull() === token) {
+                    mutable.value = mutable.value.copy(dialog = restore(error))
+                }
+            }
         }
     }
     override fun dismiss(token: HookDialogToken) {
         if (active && token === mutable.value.dialog.tokenOrNull()) clearDialog()
     }
     override fun hidePage() { if (active) clearDialog() }
-    override fun dismissFailure() { if (active) dependencies.dismissFailure() }
     private fun clearDialog() {
         editor?.release()
         editor = null
         mutable.value = mutable.value.copy(dialog = HookSettingsDialog.Hidden)
-    }
-    private inline fun <T> safely(action: () -> T): T? = try {
-        action()
-    } catch (cancelled: CancellationException) {
-        throw cancelled
-    } catch (failure: Throwable) {
-        dependencies.reportFailure(failure)
-        null
     }
     override fun close() {
         if (mutable.value.closed) return

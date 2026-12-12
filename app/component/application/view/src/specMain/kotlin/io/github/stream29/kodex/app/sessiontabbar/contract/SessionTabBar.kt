@@ -64,8 +64,6 @@ public interface SessionTabBarCallbacks {
     /** Selects the captured tab identity; stale identities must be ignored. */
     public fun select(identity: SessionTabIdentity): Unit
 
-    /** Opens the Application-owned session catalog popup. */
-    public val sessionsAction: (() -> Unit)? get() = null
     /** Renderer control placed before the tabs, such as the singleton New Session action. */
     public val leadingAction: (@Composable () -> Unit)? get() = null
 }

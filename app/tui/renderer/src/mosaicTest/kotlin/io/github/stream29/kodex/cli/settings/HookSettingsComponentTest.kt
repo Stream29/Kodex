@@ -16,7 +16,6 @@ import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.Column
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.hooksettings.*
-import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.rpc.models.NotificationHook
@@ -70,32 +69,23 @@ val hookSettingsComponentTest by testSuite {
             }
         }
     }
-    test("full renderer consumes VM empty list and application failure acknowledgement") {
+    test("full renderer consumes the empty Hook list without creating an error banner") {
         val deps = HookRenderPorts()
         deps.hooks.value = emptyList()
-        deps.operationFailure.value = true
         withHookVm(deps) { vm ->
             runMosaicTest {
                 val snapshot = setContentAndSnapshot {
                     WithMosaicComponentRenderers {
                         TuiPopupHost(Modifier.width(100).height(30)) {
-                            val state by vm.state.collectAsState()
                             val renderer = remember { MosaicSettingsRenderer() }
-                            Column {
-                                SettingsOperationFailureBanner(state.operationFailure, vm::dismissFailure)
-                                HookSettingsPage(vm, renderer)
-                            }
+                            HookSettingsPage(vm, renderer)
                             HookSettingsDialogHost(vm, MosaicHookDialogs(this))
                         }
                     }
                 }
                 assertTrue("None configured" in snapshot, snapshot)
-                assertTrue("Could not confirm a Settings operation" in snapshot, snapshot)
-                assertTrue("[Dismiss]" in snapshot, snapshot)
-                assertTrue("Hooks [Add]" in snapshot, snapshot)
-                vm.dismissFailure()
-                val acknowledged = awaitHookSnapshot("Hooks [Add]")
-                assertFalse("Could not confirm a Settings operation" in acknowledged, acknowledged)
+                assertTrue("[Add]" in snapshot, snapshot)
+                assertFalse("[Dismiss]" in snapshot, snapshot)
             }
         }
     }
@@ -141,7 +131,7 @@ val hookSettingsComponentTest by testSuite {
                 assertEquals("C", (vm.state.value.dialog as HookSettingsDialog.Editing).draft.command)
                 repeat(2) { sendKeyEvent(KeyboardEvent(codepoint = 9)) }
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
-                awaitHookSnapshot("Hooks [Add]")
+                awaitHookSnapshot("[Add]")
                 assertEquals("N", deps.saved.single().name)
                 assertEquals("C", deps.saved.single().command)
                 assertEquals(HookSettingsDialog.Hidden, vm.state.value.dialog)
@@ -164,7 +154,7 @@ val hookSettingsComponentTest by testSuite {
                 val confirmation = awaitHookSnapshot("Delete 'notify'?")
                 assertTrue("[Cancel] [Delete]" in confirmation, confirmation)
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
-                awaitHookSnapshot("Hooks [Add]")
+                awaitHookSnapshot("[Add]")
                 assertTrue(deps.deleted.isEmpty())
                 assertEquals(HookSettingsDialog.Hidden, vm.state.value.dialog)
             }
@@ -183,7 +173,7 @@ val hookSettingsComponentTest by testSuite {
                 }
                 sendKeyEvent(KeyboardEvent(codepoint = 9))
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
-                awaitHookSnapshot("Hooks [Add]")
+                awaitHookSnapshot("[Add]")
                 assertEquals("notify", deps.deleted.single().name)
             }
         }
@@ -207,7 +197,7 @@ val hookSettingsComponentTest by testSuite {
                 vm.dismiss(old)
                 assertSame(next, (vm.state.value.dialog as HookSettingsDialog.Editing).token)
                 sendKeyEvent(KeyboardEvent(codepoint = 27))
-                awaitHookSnapshot("Hooks [Add]")
+                awaitHookSnapshot("[Add]")
                 assertTrue(deps.saved.isEmpty())
                 assertEquals(HookSettingsDialog.Hidden, vm.state.value.dialog)
             }
@@ -256,21 +246,17 @@ private class HookRenderPorts : HookSettingsDependencies {
             ),
         ),
     )
-    override val operationFailure = MutableStateFlow(false)
     val saved = mutableListOf<NotificationHook>()
     val deleted = mutableListOf<NotificationHook>()
     override fun captureEditor(name: String?): HookEditHandle = object : HookEditHandle {
         override val original = hooks.value.find { it.name == name }
-        override fun save(updated: NotificationHook): SettingsWriteAdmission {
+        override suspend fun save(updated: NotificationHook) {
             saved += updated
-            return SettingsWriteAdmission.Accepted
         }
         override fun release() = Unit
     }
-    override fun delete(original: NotificationHook): SettingsWriteAdmission {
+    override suspend fun delete(original: NotificationHook) {
         deleted += original
-        return SettingsWriteAdmission.Accepted
     }
-    override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-    override fun dismissFailure() { operationFailure.value = false }
+    override fun reportFailure(failure: Throwable) { throw AssertionError("Unexpected global Hook failure", failure) }
 }

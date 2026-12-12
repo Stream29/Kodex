@@ -28,6 +28,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 internal const val v6ToV7Migration = "v6-to-v7"
+internal const val v7ToV8Migration = "v7-to-v8"
 
 internal fun JdbcTransaction.createV6Layout() {
     exec(checkNotNull(PostgresDatabase::class.java.getResource("/postgres-v6-schema.sql")).readText())
@@ -102,10 +103,11 @@ val continuationMigrationTest by testSuite {
             assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
 
             db.migrate(v6ToV7Migration)
-            requireKodexPostgresSchema(db)
-            grantReadOnlySqlRole(db, readPgTestEnv().roCredentials.username, enforceReadOnlyRole = false)
             val (retryCode, retryOutput) = db.psqlMigration(v6ToV7Migration)
             assertTrue(retryCode != 0 && "Expected PostgreSQL schema_version = 6, found 7" in retryOutput, retryOutput)
+            db.migrate(v7ToV8Migration)
+            requireKodexPostgresSchema(db)
+            grantReadOnlySqlRole(db, readPgTestEnv().roCredentials.username, enforceReadOnlyRole = false)
 
             val expected = mapOf(
                 1 to (6 to StableContinuation(ContinuationCursor.Responses("provider", OpenAiModelId("model"), AgentCwd("env", "/responses"), "turn", "response"), 1)),

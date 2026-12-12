@@ -5,7 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 
@@ -31,20 +31,18 @@ val modelHistoryProjectionTest by testSuite {
         assertEquals(checkpoint.toResponseHistoryItems() + user.toResponseHistoryItems(), projected)
     }
 
-    test("replays persisted exec_command records without projecting them as new tool calls") {
-        val historical = StableCommandExecution(
-            callId = "legacy-exec",
-            action = StableCommandExecutionAction.ExecCommand(
-                ExecCommandArguments(command = "pwd", name = "Inspect cwd", yieldTimeMillis = 1000),
-            ),
-            result = StableCommandExecutionResult.Failure("interrupted"),
+    test("replays persisted spawn_terminal records cleanly") {
+        val historical = StableSpawnTerminal(
+            callId = "spawn-call",
+            arguments = SpawnTerminalArguments(cmd = "pwd", name = "Inspect cwd", timeout = 1),
+            result = StableSpawnTerminalResult.Failure("interrupted"),
         )
-        val decoded = assertIs<StableCommandExecution>(
+        val decoded = assertIs<StableSpawnTerminal>(
             historical.commitType.decodePayloadJson(historical.encodePayloadJson()),
         )
         assertEquals(historical, decoded)
         val projected = ModelHistoryProjection().project(listOf(decoded))
-        assertEquals("exec_command", assertIs<ResponseItem.FunctionCall>(projected[0]).name)
+        assertEquals("spawn_terminal", assertIs<ResponseItem.FunctionCall>(projected[0]).name)
         assertEquals(historical.callId, assertIs<ResponseItem.FunctionCallOutput>(projected[1]).callId)
     }
 }

@@ -3,7 +3,6 @@
 package io.github.stream29.kodex.app.mcpsettings
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsStatus
 import io.github.stream29.kodex.app.settings.contract.asMcpServerSettingsState
@@ -148,10 +147,9 @@ val mcpSettingsViewModelTest by testSuite {
             vm.close()
         }
     }
-    test("rejected stale or duplicate editor admission retains text and baseline") {
+    test("a duplicate name is rejected before writing and retains text and baseline") {
         runTest {
             val deps = McpPorts()
-            deps.admission = SettingsWriteAdmission.Rejected("The selected name is no longer available.")
             val vm = createMcpSettingsViewModel(deps, backgroundScope)
             vm.add()
             val editor = vm.editor()
@@ -159,7 +157,7 @@ val mcpSettingsViewModelTest by testSuite {
             vm.save(editor.token)
             assertSame(editor.token, vm.editor().token)
             assertEquals("existing", vm.editor().draft.name)
-            assertEquals("The selected name is no longer available.", vm.editor().error)
+            assertEquals("An MCP server named 'existing' already exists.", vm.editor().error)
             assertTrue(deps.saved.isEmpty())
             assertTrue(deps.failures.isEmpty())
             assertEquals(0, deps.editors.single().releases)
@@ -372,6 +370,32 @@ val mcpSettingsViewModelTest by testSuite {
             vm.close()
         }
     }
+    test("a second settings instance cancels the exact application-owned OAuth attempt") {
+        runTest {
+            val deps = McpPorts()
+            val first = createMcpSettingsViewModel(deps, backgroundScope)
+            val second = createMcpSettingsViewModel(object : McpSettingsDependencies by deps {}, backgroundScope)
+            val unrelated = createMcpSettingsViewModel(McpPorts(), backgroundScope)
+            backgroundScope.launch { first.effects.collect {} }
+            try {
+                first.details("existing")
+                second.details("existing")
+                unrelated.details("existing")
+                first.login(first.detailsToken())
+                runCurrent()
+                unrelated.cancelLogin(unrelated.detailsToken())
+                assertEquals(0, deps.logins.single().cancellations)
+                second.cancelLogin(second.detailsToken())
+                runCurrent()
+                assertEquals(1, deps.logins.single().cancellations)
+                assertEquals(1, deps.logins.single().releases)
+            } finally {
+                first.close()
+                second.close()
+                unrelated.close()
+            }
+        }
+    }
     test("explicit OAuth cancel during preparation cancels the exact late handle not just pending release") {
         runTest {
             val deps = McpPorts()
@@ -393,7 +417,7 @@ val mcpSettingsViewModelTest by testSuite {
             vm.close()
         }
     }
-    test("OAuth preparation failure reports generically while cancellation does not") {
+    test("OAuth preparation failure stays in the originating Details popup; cancellation is not a failure") {
         runTest {
             val deps = McpPorts()
             val vm = createMcpSettingsViewModel(deps, backgroundScope)
@@ -401,11 +425,13 @@ val mcpSettingsViewModelTest by testSuite {
             deps.loginFailure = IllegalStateException("private authorization details")
             vm.login(vm.detailsToken())
             runCurrent()
-            assertEquals(1, deps.failures.size)
+            assertEquals("Log in to MCP server: private authorization details",
+                assertIs<McpSettingsDialog.Details>(vm.state.value.dialog).error)
             deps.loginFailure = CancellationException("cancel")
             vm.login(vm.detailsToken())
             runCurrent()
-            assertEquals(1, deps.failures.size)
+            assertNull(assertIs<McpSettingsDialog.Details>(vm.state.value.dialog).error)
+            assertTrue(deps.failures.isEmpty())
             vm.close()
         }
     }
@@ -417,36 +443,38 @@ val mcpSettingsViewModelTest by testSuite {
             val token = vm.editor().token
             vm.updateDraft(token) { McpEditorDraft(name = "valid", httpUrl = "https://valid/mcp") }
             deps.onWrite = { vm.close() }
-            deps.admission = SettingsWriteAdmission.Rejected("No longer accepting.")
+            deps.writeFailure = IllegalStateException("No longer accepting.")
             vm.save(token)
             assertTrue(vm.state.value.closed)
             assertEquals(McpSettingsDialog.Hidden, vm.state.value.dialog)
             assertEquals(1, deps.editors.single().releases)
         }
     }
-    test("unknown admission failure reports once generically cancellation is unchanged") {
+    test("pending save reports actual failure locally and cancellation restores the draft") {
         runTest {
             val deps = McpPorts()
             val vm = createMcpSettingsViewModel(deps, backgroundScope)
             vm.add()
             val token = vm.editor().token
             vm.updateDraft(token) { McpEditorDraft(name = "valid", httpUrl = "https://valid/mcp") }
-            deps.writeFailure = IllegalStateException("private configuration")
+            val reply = CompletableDeferred<Unit>()
+            deps.onWrite = { reply.await() }
             vm.save(token)
+            assertTrue(vm.editor().saving)
+            vm.save(token)
+            reply.completeExceptionally(IllegalStateException("private configuration"))
             runCurrent()
-            assertEquals(1, deps.failures.size)
-            assertEquals("The MCP configuration could not be queued.", vm.editor().error)
+            assertTrue(deps.failures.isEmpty())
+            assertFalse(vm.editor().saving)
+            assertTrue(vm.editor().error.orEmpty().startsWith("Save MCP server: private configuration"))
+            assertEquals("valid", vm.editor().draft.name)
             val cancellation = CancellationException("cancel")
+            deps.onWrite = null
             deps.writeFailure = cancellation
-            assertSame(cancellation, assertFailsWith<CancellationException> { vm.save(token) })
-            assertEquals(1, deps.failures.size)
+            vm.save(token)
+            assertFalse(vm.editor().saving)
+            assertNull(vm.editor().error)
             vm.close()
-            val reopened = createMcpSettingsViewModel(deps, backgroundScope)
-            assertTrue(reopened.state.value.operationFailure)
-            reopened.dismissFailure()
-            runCurrent()
-            assertFalse(reopened.state.value.operationFailure)
-            reopened.close()
         }
     }
     test("owner termination cleans observation and captured unaccepted resources") {
@@ -473,16 +501,14 @@ private class McpPorts : McpSettingsDependencies {
         "existing", McpTransportKind.StreamableHttp, true, McpAuthenticationState.LoginRequired,
         McpServerSettingsStatus.Connecting, streamableHttpUrl = "https://existing/mcp",
     )))
-    override val operationFailure = MutableStateFlow(false)
     var baseline = "opening baseline"
     var initial: McpServerDraft = McpServerDraft.StreamableHttp(
         "existing", configuration = McpStreamableHttpDraft("https://existing/mcp"),
     )
-    var admission: SettingsWriteAdmission = SettingsWriteAdmission.Accepted
     var writeFailure: Throwable? = null
     var loginGate: CompletableDeferred<Unit>? = null
     var loginFailure: Throwable? = null
-    var onWrite: (() -> Unit)? = null
+    var onWrite: (suspend () -> Unit)? = null
     val editors = mutableListOf<Editor>()
     val targets = mutableListOf<Target>()
     val logins = mutableListOf<Login>()
@@ -501,11 +527,10 @@ private class McpPorts : McpSettingsDependencies {
         override val initialDraft: McpServerDraft?,
     ) : McpEditHandle {
         var releases = 0
-        override fun save(draft: McpServerDraft): SettingsWriteAdmission {
+        override suspend fun save(draft: McpServerDraft) {
             onWrite?.invoke()
             writeFailure?.let { throw it }
-            if (admission == SettingsWriteAdmission.Accepted) saved += baseline to draft
-            return admission
+            saved += baseline to draft
         }
         override fun release() { releases++ }
     }
@@ -514,15 +539,13 @@ private class McpPorts : McpSettingsDependencies {
         else Target(serverName, baseline).also(targets::add)
     inner class Target(override val serverName: String, val baseline: String) : McpServerHandle {
         var releases = 0
-        override fun delete(): SettingsWriteAdmission {
+        override suspend fun delete() {
             writeFailure?.let { throw it }
-            if (admission == SettingsWriteAdmission.Accepted) deleted += baseline
-            return admission
+            deleted += baseline
         }
-        override fun setEnabled(enabled: Boolean): SettingsWriteAdmission {
+        override suspend fun setEnabled(enabled: Boolean) {
             writeFailure?.let { throw it }
-            if (admission == SettingsWriteAdmission.Accepted) this@McpPorts.enabled += baseline to enabled
-            return admission
+            this@McpPorts.enabled += baseline to enabled
         }
         override fun release() { releases++ }
     }
@@ -543,8 +566,7 @@ private class McpPorts : McpSettingsDependencies {
     }
     override suspend fun reconnect(serverName: String) { reconnections += serverName }
     override suspend fun logout(serverName: String) { logouts += serverName }
-    override fun reportFailure(failure: Throwable) { failures += failure; operationFailure.value = true }
-    override fun dismissFailure() { operationFailure.value = false }
+    override fun reportFailure(failure: Throwable) { failures += failure }
 }
 
 val mcpEditorParserTest by testSuite {

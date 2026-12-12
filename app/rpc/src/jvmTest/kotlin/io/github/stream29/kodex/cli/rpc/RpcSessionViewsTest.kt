@@ -54,7 +54,6 @@ import io.github.stream29.kodex.app.test.withInMemoryBackendServices
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
@@ -139,8 +138,8 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val secondView = views.open(second)
             assertEquals(first, firstView.current().storage.agentId)
             assertEquals(second, secondView.current().storage.agentId)
-            assertEquals("Session $first", firstView.current().settings.value.name)
-            assertEquals("Session $second", secondView.current().settings.value.name)
+            assertEquals("Session $first", firstView.name.value)
+            assertEquals("Session $second", secondView.name.value)
         }
     }
 
@@ -306,7 +305,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             binding.settings.first { it.instructions == "edited" }
             assertFalse(binding.settings.compareAndSet(initial, initial.copy(name = "stale")))
             assertEquals(
-                "Session ${view.rootAgentId}",
+                "",
                 checkNotNull(binding.storage.getSettingsAt(binding.latestIndex.value)).name,
             )
         }
@@ -334,13 +333,13 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val latestBeforeCheckout = binding.latestIndex.value
             assertTrue(agent.historyIndex.checkOut(old.generation, committed))
             assertEquals(latestBeforeCheckout, binding.latestIndex.value) // Check out did not revert history.
-            binding.revertHistory(committed, old.generation)
+            agent.revertHistory(committed, old.generation)
             val changed = agent.historyIndex.window.first { it.generation != old.generation }
             assertEquals(binding.storage.cacheNonce.value, changed.generation)
             assertFalse(agent.historyIndex.contains(old.generation, committed))
             assertFalse(agent.historyIndex.checkOut(old.generation, committed))
             assertFailsWith<CacheNonceMismatch> { binding.forkHistory(committed, old.generation) }
-            binding.settings.first { it.name == "Session ${view.rootAgentId}" }
+            assertEquals("Session ${view.rootAgentId}", view.name.value)
         }
     }
 
@@ -350,10 +349,10 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val entry = services.global.getSessionCatalog(false).single()
             assertNotNull(entry.createdAt)
             assertNotNull(entry.updatedAt)
-            services.global.archiveSession(index)
+            services.agent.completeAgent(index, io.github.stream29.kodex.rpc.contract.http.BusinessRequests.CompleteAgent())
             assertTrue(services.global.getSessionCatalog(false).isEmpty())
             assertTrue(services.global.getSessionCatalog(true).single().archived)
-            services.global.unarchiveSession(index)
+            services.agent.reopenAgent(index)
             assertFalse(services.global.getSessionCatalog(false).single().archived)
             val otherIndex = services.global.spawnFixtureSession(home.toString())
             assertTrue(services.global.deleteSession(otherIndex))
@@ -365,11 +364,11 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
         frontend {
             val view = views.open(services.global.spawnFixtureSession(home.toString()))
             val initial = view.current().settings
-            initial.update { it.copy(name = "fixed", instructions = "keep") }
-            initial.first { it.name == "fixed" && it.instructions == "keep" }
+            initial.update { it.copy(instructions = "keep") }
+            initial.first { it.instructions == "keep" }
             val other = views.open(services.global.spawnFixtureSession(home.toString()))
-            other.current().settings.update { it.copy(name = "other") }
-            other.current().settings.first { it.name == "other" }
+            other.rename("other")
+            other.name.first { it == "other" }
             val agent = requireNotNull(view.rootAgent.value)
             try {
                 val child = agent.runtimeConfiguration
@@ -419,9 +418,9 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("cancelled caller of bound Composer submit restores editing without Stop or Agent failure") {
+    test("cancelled caller of bound Composer submit stops waiting without cancelling admission") {
         val entered = CompletableDeferred<Unit>()
-        val cancelled = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
         var submits = 0
         var stops = 0
         frontend(decorate = { delegate ->
@@ -431,7 +430,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                         "submit" -> {
                             submits++
                             entered.complete(Unit)
-                            try { awaitCancellation() } finally { cancelled.complete(Unit) }
+                            release.await()
                         }
                         "cancelRunningTurn" -> stops++
                     }
@@ -446,12 +445,14 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val waiting = async { agent.composer.submit(revision) }
             entered.await()
             waiting.cancelAndJoin()
-            cancelled.await()
             assertFailsWith<CancellationException> { waiting.await() }
             assertEquals("  retained cancellation draft  ", agent.composer.state.value.text)
             assertEquals(4, agent.composer.state.value.cursorOffset)
             assertEquals(revision, agent.composer.state.value.revision)
-            assertIs<ComposerSubmissionState.Editing>(agent.composer.state.value.submission)
+            assertIs<ComposerSubmissionState.Submitting>(agent.composer.state.value.submission)
+            release.complete(Unit)
+            agent.composer.state.first { it.submission is ComposerSubmissionState.Editing }
+            assertEquals("", agent.composer.state.value.text)
             assertEquals(SessionViewStatus.Ready, view.status.value)
             assertSame(binding, view.current())
             assertEquals(1, submits)
@@ -544,7 +545,6 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             entered.await()
             binding.running.first { it }
             val agent = requireNotNull(view.rootAgent.value)
-            agent.composer.state.first { it.running }
             val revision = agent.composer.update("steer")
             agent.composer.submit(revision)
             assertEquals("", agent.composer.state.value.text)
@@ -691,7 +691,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val index = 1
             val clock = binding.head.value.revertClock
             val request = agent.requestHistoryRevert(index, clock.value)
-            binding.revertHistory(index, clock.value)
+            agent.revertHistory(index, clock.value)
             binding.head.first { it.revertClock != clock }
             binding.snapshot.first { it == AgentStateSnapshot.Empty }
             agent.confirmHistoryRevert(request)
@@ -710,8 +710,8 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
         val firstRef = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
         val initial = EnvironmentTerminalSummary(
             ref = firstRef, environmentId = "env-1", environmentName = "local", agentId = AgentId(1),
-            sessionId = 9, agentSessionId = 9, registrationNonce = "first",
             name = "Inspect terminal fixture", command = "not executed", cwd = "/work",
+            shell = "conda-ml",
             status = EnvironmentTerminalStatus.Running, createdAt = ts, updatedAt = ts,
         )
         val snapshot = MutableStateFlow(listOf(initial))
@@ -728,14 +728,17 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             try {
                 val view = views.open(AgentId(1))
                 val registry = requireNotNull(view.rootAgent.value).shellSessions
-                val shell = registry.activeSessions.value.getValue(9)
+                val shell = registry.activeSessions.value.values.single()
+                assertEquals("conda-ml", shell.arguments.shell)
                 shell.close()
                 closed.await()
                 assertFalse(shell.completed.value)
                 snapshot.value = listOf(initial.copy(status = EnvironmentTerminalStatus.Exited, exitCode = 7))
                 shell.completed.first { it }
                 assertEquals(7, shell.exitCode.value)
-                assertSame(shell, registry.activeSessions.value[9])
+                assertSame(shell, registry.activeSessions.value[shell.sessionId])
+                snapshot.value = listOf(initial.copy(status = EnvironmentTerminalStatus.Killed, exitCode = null))
+                assertTrue(shell.completed.value)
                 snapshot.value = emptyList()
                 registry.activeSessions.first { it.isEmpty() }
                 views.release(view)
@@ -751,7 +754,6 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
         val secondRef = EnvironmentTerminalRef("AQAAAAAAAAAAAAAAAAAAAA")
         val firstSummary = EnvironmentTerminalSummary(
             ref = firstRef, environmentId = "env-1", environmentName = "local", agentId = AgentId(1),
-            sessionId = 9, agentSessionId = 9, registrationNonce = "first",
             name = "Inspect identical registrations", command = "identical command", cwd = "/work",
             status = EnvironmentTerminalStatus.Running, createdAt = ts, updatedAt = ts,
         )
@@ -781,14 +783,14 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             try {
                 val view = views.open(AgentId(1))
                 val registry = requireNotNull(view.rootAgent.value).shellSessions
-                val old = registry.activeSessions.value.getValue(9)
+                val old = registry.activeSessions.value.values.single()
                 coroutineScope {
                     val read = async {
                         assertFailsWith<ShellSessionNotRegistered> { old.readOutput(0uL, 8u) }
                     }
                     started.await()
-                    snapshot.value = listOf(firstSummary.copy(ref = secondRef, registrationNonce = "second"))
-                    val replacement = registry.activeSessions.first { it[9] !== old }.getValue(9)
+                    snapshot.value = listOf(firstSummary.copy(ref = secondRef))
+                    val replacement = registry.activeSessions.first { it.values.singleOrNull() !== old }.values.single()
                     assertFalse(replacement.completed.value)
                     old.close()
                     resume.complete(Unit)
@@ -890,7 +892,6 @@ internal class FrontendFixture(
         val session = views.open(services.global.spawnFixtureSession(home.toString()))
         session.rename(name)
         session.name.first { it == name }
-        session.settings.first { it.name == name }
         return session
     }
 }
@@ -924,7 +925,7 @@ internal suspend fun frontend(
             root, Path(root, "codex"), Path(root, "agents"),
             defaults = defaultBackendSettings().let {
                 it.copy(
-                    sessionTitle = SessionTitleSettings(false),
+                    sessionTitle = SessionTitleSettings(),
                     newSession = it.newSession.copy(providerConfig = (it.newSession.providerConfig as AgentProviderSelection.Responses).copy(model = OpenAiModelId("test-model"))),
                 )
             },
@@ -1004,7 +1005,9 @@ private fun openHttpTerminalTestViews(
         override suspend fun <P, B, R> unary(
             route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
         ): R = when (route) {
-            G.unarchiveSession -> Unit
+            Kernel.reopenAgent -> io.github.stream29.kodex.rpc.models.AgentReopenReceipt(
+                (parameters as io.github.stream29.kodex.rpc.contract.http.BusinessParameters.Agent).agentId, true,
+            )
             Kernel.head -> head.value
             Kernel.stateAt -> state.value
             A.countCommitsIn -> {
@@ -1020,6 +1023,7 @@ private fun openHttpTerminalTestViews(
                 }
             }
             A.getWorkspace -> io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd("env-1", "/work")
+            A.getSessionName -> io.github.stream29.kodex.rpc.contract.http.BusinessRequests.SessionName(null)
             G.isRootAgent -> true
             G.listEnvironmentTerminals -> terminals.value
             G.readEnvironmentTerminalOutput -> onRead((parameters as BusinessParameters.Terminal).ref)

@@ -420,15 +420,19 @@ private fun RoutingCall.businessResponseEncoding(): String =
         else -> "identity"
     }
 
-internal suspend fun ByteWriteChannel.writeBusinessBytes(bytes: ByteArray, beforeChunk: suspend () -> Unit = {}) {
+internal suspend fun ByteWriteChannel.writeBusinessBytes(
+    bytes: ByteArray,
+    writeChunk: suspend (suspend () -> Unit) -> Unit = { write -> write() },
+) {
     // Do not enqueue a complete multi-MiB frame in the engine channel in one writeFully:
     // Ktor can move that entire write buffer into its reader before the socket drains.
     var offset = 0
     while (offset < bytes.size) {
-        beforeChunk()
         val end = minOf(bytes.size, offset + 8 * 1024)
-        writeFully(bytes, offset, end)
-        flush()
+        writeChunk {
+            writeFully(bytes, offset, end)
+            flush()
+        }
         offset = end
     }
 }

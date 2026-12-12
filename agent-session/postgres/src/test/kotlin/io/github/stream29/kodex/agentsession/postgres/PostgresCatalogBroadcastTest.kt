@@ -23,13 +23,12 @@ import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
-import kotlin.time.Instant
 
 val postgresCatalogBroadcastTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val uri = System.getenv("KODEX_TEST_REDIS_URI")?.takeIf(String::isNotBlank) ?: return@testSuite
     val config = RedisConnectionConfig(uri, password = System.getenv("KODEX_TEST_REDIS_PASSWORD"))
 
-    test("a second repository sees create, rename, cwd, and archive changes without a resident session") {
+    test("a second repository sees create, default title, rename, cwd, and archive changes without residency") {
         withIsolatedSessionPostgres { db ->
             SharedRedisClient.open(config).use { redisA ->
                 SharedRedisClient.open(config).use { redisB ->
@@ -49,14 +48,12 @@ val postgresCatalogBroadcastTest by testSuite(compartment = { TestCompartment.Re
                                         val id = a.create(cwd, provider)
                                         assertEquals(id, next { it.singleOrNull()?.rootAgentId == id }.single().rootAgentId)
                                         val storage = assertIs<PostgresAgentStorage>(a.getAgentStorage(id))
-                                        val settings = KodexAgentSettings(cwd, "original", AgentRunnerSettings.fresh(provider))
+                                        val settings = KodexAgentSettings(cwd, "", AgentRunnerSettings.fresh(provider))
                                         storage.initialize(settings)
+                                        assertTrue(a.compareAndSetDefaultSessionName(id, "original"))
                                         next { it.singleOrNull()?.name == "original" }
                                         val frontier = storage.currentMainTrackFrontier()
-                                        storage.commitIfAt(
-                                            frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
-                                            listOf(settings.copy(name = "renamed")), Instant.fromEpochSeconds(10),
-                                        )
+                                        a.renameSession(id, "renamed")
                                         next { it.singleOrNull()?.name == "renamed" }
                                         val target = AgentCwd("daemon", "/moved")
                                         a.turnStore.enqueueControl(id, TurnControl.ReconfigureExecution(

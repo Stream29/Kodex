@@ -10,7 +10,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.tool.unifiedexec.KodexInvocationIdEnvironmentVariable
+import io.github.stream29.kodex.tool.spawnterminal.KodexInvocationIdEnvironmentVariable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope

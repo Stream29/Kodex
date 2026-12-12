@@ -19,14 +19,13 @@ import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.CliSidebarSettings
 import io.github.stream29.kodex.rpc.models.NotificationHook
-import io.github.stream29.kodex.utils.shellclient.Shell
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /*
  * Read only known keys, resolving missing nested fields over the owner's defaults.
  * An explicit YAML null is still decoded and checked, rather than confused with
- * absence. Only nullable domain fields (such as session_title.model) accept null.
+ * absence. The legacy nullable session_title.model uses the owner's default.
  * File codecs retain snake_case names; RPC serializers are not changed.
  */
 internal fun decodeBackendSettingsFile(root: YamlMap, defaults: BackendSettings): BackendSettings {
@@ -38,7 +37,6 @@ internal fun decodeBackendSettingsFile(root: YamlMap, defaults: BackendSettings)
                 imageProviderId = routing.value("image_provider_id", base.imageProviderId),
             )
         } ?: defaults.toolRouting,
-        shell = root.value("shell", defaults.shell),
         contextSources = root.get<YamlMap>("context_sources")?.let { sources ->
             val base = defaults.contextSources
             AgentContextSourceSettings(
@@ -61,9 +59,8 @@ internal fun decodeBackendSettingsFile(root: YamlMap, defaults: BackendSettings)
         sessionTitle = root.get<YamlMap>("session_title")?.let { title ->
             val base = defaults.sessionTitle
             SessionTitleSettings(
-                enabled = title.value("enabled", base.enabled),
-                providerId = title.value("provider_id", base.providerId),
-                model = title.value("model", base.model?.value)?.let(::OpenAiModelId),
+                providerId = if (title.value("enabled", true)) title.value("provider_id", base.providerId) else null,
+                model = title.value<String?>("model", null)?.let(::OpenAiModelId) ?: base.model,
                 reasoningEffort = title.reasoningEffort(base.reasoningEffort),
             )
         } ?: defaults.sessionTitle,
@@ -93,7 +90,6 @@ internal fun encodeBackendSettingsFile(value: BackendSettings): String =
                 webSearchProviderId = value.toolRouting.webSearchProviderId,
                 imageProviderId = value.toolRouting.imageProviderId,
             ),
-            shell = value.shell,
             contextSources = ContextSourcesFile(
                 agentsHome = value.contextSources.agentsHomeEnabled,
                 kodexHome = value.contextSources.kodexHomeEnabled,
@@ -108,9 +104,8 @@ internal fun encodeBackendSettingsFile(value: BackendSettings): String =
                 requestUserInputMode = value.newSession.requestUserInputMode,
             ),
             sessionTitle = TitleDefaultsFile(
-                enabled = value.sessionTitle.enabled,
                 providerId = value.sessionTitle.providerId,
-                model = value.sessionTitle.model?.value,
+                model = value.sessionTitle.model.value,
                 reasoningEffort = value.sessionTitle.reasoningEffort,
             ),
             mcpServers = value.mcpServers,
@@ -181,7 +176,6 @@ private fun decodeServiceTier(value: String): ServiceTier = when (value) {
 @Serializable
 private data class BackendFile(
     @SerialName("tool_routing") val toolRouting: ToolRoutingFile = ToolRoutingFile(),
-    val shell: Shell,
     @SerialName("context_sources") val contextSources: ContextSourcesFile,
     @SerialName("new_session") val newSession: NewSessionDefaultsFile,
     @SerialName("session_title") val sessionTitle: TitleDefaultsFile,
@@ -212,12 +206,10 @@ private data class NewSessionDefaultsFile(
     @SerialName("request_user_input_mode") val requestUserInputMode: RequestUserInputMode,
 )
 
-/** Null model selects the built-in title generator model, even with non-null owner defaults. */
 @Serializable
 private data class TitleDefaultsFile(
-    val enabled: Boolean,
     @SerialName("provider_id") val providerId: String? = null,
-    val model: String?,
+    val model: String,
     @SerialName("reasoning_effort") val reasoningEffort: ReasoningEffort,
 )
 

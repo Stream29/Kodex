@@ -2,6 +2,10 @@ package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -21,6 +25,7 @@ import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
+import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
@@ -34,6 +39,7 @@ import io.github.stream29.kodex.cli.components.LazyListState
 import io.github.stream29.kodex.cli.components.MutableScrollInteractionSource
 import io.github.stream29.kodex.cli.components.ScrollInputSource
 import io.github.stream29.kodex.cli.components.ScrollOrientation
+import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.components.TuiPressable
 import io.github.stream29.kodex.cli.components.TuiTheme
@@ -70,6 +76,10 @@ internal class MosaicHistoryListRenderer(
 
         val displayedWindow = rememberUpdatedState(historyItems)
         val displayedPrefix = rememberUpdatedState(transientPrefix)
+        var pendingLatestReturn by remember(model, viewState, historyItems.generation) { mutableStateOf(false) }
+        SideEffect {
+            if (pendingScrollEffect != null) pendingLatestReturn = false
+        }
         HistoryPagingFocusEffect(listState, interactionSource) { layout, towardTop ->
             layout.historyPageFocusItem(displayedWindow.value, displayedPrefix.value, towardTop)
                 ?.let(entryFocusRequesters::get)
@@ -84,9 +94,14 @@ internal class MosaicHistoryListRenderer(
                     (interaction.source == ScrollInputSource.Pointer || interaction.source == ScrollInputSource.Keyboard)
                 ) {
                     if (interaction.consumedDelta < 0) {
+                        pendingLatestReturn = false
                         model.setFollowsLatest(current, false)
-                    } else if (!listState.canScrollForward && !current.hasNewer) {
-                        model.setFollowsLatest(current, true)
+                    } else {
+                        pendingLatestReturn = current.hasNewer && model.pendingScrollEffect.value == null
+                        if (!listState.canScrollForward && !current.hasNewer) {
+                            pendingLatestReturn = false
+                            model.setFollowsLatest(current, true)
+                        }
                     }
                 }
             }
@@ -96,8 +111,16 @@ internal class MosaicHistoryListRenderer(
             }
         }
         LaunchedEffect(model, viewState, historyItems, transientPrefix) {
-            snapshotFlow { listState.layoutInfo }.collect { layout ->
+            snapshotFlow { Triple(listState.layoutInfo, pendingLatestReturn, model.loadState.value) }.collect { (layout, returning, load) ->
                 model.reportViewport(historyItems, layout.visibleHistoryItems(historyItems, transientPrefix))
+                if (returning && !historyItems.hasNewer && load == AgentHistoryLoadState.Ready &&
+                    model.historyItems.value === historyItems &&
+                    model.pendingScrollEffect.value == null &&
+                    layout.totalItemsCount > 0
+                ) {
+                    pendingLatestReturn = false
+                    if (!listState.canScrollForward) model.setFollowsLatest(historyItems, true)
+                }
             }
         }
         LaunchedEffect(model, viewState, followsLatest, pendingScrollEffect) {
@@ -170,6 +193,16 @@ internal class MosaicHistoryListRenderer(
             color = if (failed) TuiTheme.colorScheme.error else Color.Unspecified,
         )
     }
+    @Composable override fun Marker(value: String, failed: Boolean, onRetry: (() -> Unit)?) {
+        if (onRetry == null) {
+            Marker(value, failed)
+            return
+        }
+        Column(Modifier.fillMaxWidth()) {
+            Marker(value, failed)
+            TuiButton("Retry", onClick = onRetry)
+        }
+    }
     override fun streamingContentChanged(model: AgentHistoryViewModel) {
         if (model.followsLatest.value && model.pendingScrollEffect.value == null) viewState.listState.requestScrollToStart()
     }
@@ -232,17 +265,6 @@ internal fun HistoryTurnTimeMarkerRow(duration: Duration) {
 internal fun HistoryPagingFocusEffect(
     listState: LazyListState,
     interactionSource: MutableScrollInteractionSource,
-    entryFocusRequesters: Map<HistoryItemViewModel, FocusRequester>,
-) {
-    HistoryPagingFocusEffect(listState, interactionSource) { layout, towardTop ->
-        layout.historyPageFocusItem(towardTop)?.let(entryFocusRequesters::get)
-    }
-}
-
-@Composable
-internal fun HistoryPagingFocusEffect(
-    listState: LazyListState,
-    interactionSource: MutableScrollInteractionSource,
     focusTarget: (LazyListLayoutInfo, towardTop: Boolean) -> FocusRequester?,
 ) {
     val currentTarget = rememberUpdatedState(focusTarget)
@@ -282,7 +304,7 @@ private fun LazyListLayoutInfo.matchesAnchor(
         firstVisibleItem.offset == viewportStartOffset - scrollOffset
 }
 
-private fun LazyListLayoutInfo.historyPageFocusItem(
+internal fun LazyListLayoutInfo.historyPageFocusItem(
     window: HistoryItemWindow,
     firstCommittedIndex: Int,
     towardTop: Boolean,
@@ -301,23 +323,6 @@ private fun LazyListLayoutInfo.historyPageFocusItem(
     return target?.second
 }
 
-internal fun LazyListLayoutInfo.historyPageFocusItem(
-    towardTop: Boolean,
-): HistoryItemViewModel? {
-    val candidates = visibleItemsInfo.filter { item ->
-        item.key is HistoryItemViewModel &&
-            item.key !is WorkGroupHistoryItemViewModel &&
-            item.offset >= viewportStartOffset &&
-            item.offset + item.size <= viewportEndOffset
-    }
-    val target = if (towardTop) {
-        candidates.minByOrNull { item -> item.offset }
-    } else {
-        candidates.maxByOrNull { item -> item.offset + item.size }
-    }
-    return target?.key as? HistoryItemViewModel
-}
-
 @Composable
 internal fun CollapsedToolHistoryRow(
     summary: String,
@@ -325,16 +330,20 @@ internal fun CollapsedToolHistoryRow(
     elapsed: Duration,
     onClick: () -> Unit,
 ) {
+    val binding = LocalMosaicEntryBinding.current
     TuiPressable(
         onClick = onClick,
+        focusRequester = binding?.focusRequester,
+        onSecondaryClick = binding?.onSecondaryClick,
         modifier = Modifier.fillMaxWidth(),
-    ) { _, isHovered, isPressed ->
+    ) { isFocused, isHovered, isPressed ->
         HistoryItemHeader(
             value = "> $summary",
             elapsed = elapsed,
             modifier = Modifier.fillMaxWidth(),
             color = toolHeaderColor(status),
             textStyle = tuiInteractionTextStyle(
+                selected = isFocused,
                 hovered = isHovered,
                 pressed = isPressed,
             ),

@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.codexRequestWindowId
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
@@ -126,6 +127,7 @@ val compactionSettingsConsistencyTest by testSuite {
                         assertIs<MainTrackFrontierMismatchException>(running.await().exceptionOrNull())
                         assertCompactionRequest(initial, content, requests.single())
                         assertEquals(acceptedIndex, storage.latestIndex())
+                        assertEquals(emptyList(), storage.recordsOf(AgentCommitType.Error))
                         assertEquals(AgentState.UserMessage, storage.testState())
 
                         val checkpoint = agent.compact(trigger, reason, phase)
@@ -216,7 +218,7 @@ val compactionSettingsConsistencyTest by testSuite {
                             release.complete(Unit)
                             assertSame(failure, running.await())
                         }
-                        assertEquals(accepted, storage.currentHead())
+                        assertEquals(accepted.headIndex, storage.latestIndex())
                         assertEquals(latest, storage.getSettingsAt(accepted.headIndex))
                         assertEquals(0, storage.countCommitsIn(0..accepted.headIndex, AgentCommitType.CompactionCheckpointTypes))
                         assertEquals(AgentState.UserMessage, storage.testState())

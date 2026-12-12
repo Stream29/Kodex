@@ -95,25 +95,23 @@ val applicationPreferencesViewModelTest by testSuite {
         runTest {
             val deps = PreferencesPorts()
             val vm = createApplicationPreferencesViewModel(deps, backgroundScope)
-            deps.admission = false
+            val rejected = IllegalStateException("Application settings writer is closed.")
+            deps.failure = rejected
             vm.setNewLineKey(NewLineKey.Enter)
-            assertEquals(1, deps.failures.size)
-            deps.failure = IllegalStateException("private detail")
+            assertSame(rejected, deps.failures.single())
+            val resizeFailure = IllegalStateException("Could not resize terminal window.")
+            deps.failure = resizeFailure
             vm.setLeftWidth(20)
-            assertEquals(2, deps.failures.size)
+            assertSame(resizeFailure, deps.failures.last())
             val cancelled = CancellationException("cancel")
             deps.failure = cancelled
             assertSame(cancelled, assertFailsWith<CancellationException> { vm.setRightWidth(21) })
             assertSame(cancelled, assertFailsWith<CancellationException> { vm.setSubmitKey(SubmitKey.Enter) })
             assertEquals(2, deps.failures.size)
-            runCurrent()
-            assertTrue(vm.state.value.operationFailure)
             vm.close()
             val next = createApplicationPreferencesViewModel(deps, backgroundScope)
-            assertTrue(next.state.value.operationFailure)
             next.dismissFailure()
-            runCurrent()
-            assertFalse(next.state.value.operationFailure)
+            assertEquals(1, deps.dismissals)
             next.close()
         }
     }
@@ -149,11 +147,10 @@ val applicationPreferencesViewModelTest by testSuite {
 private class PreferencesPorts : ApplicationPreferencesDependencies {
     override val widths = MutableStateFlow(28 to 24)
     override val newLineKey = MutableStateFlow(NewLineKey.ShiftEnter)
-    override val operationFailure = MutableStateFlow(false)
     val resizes = mutableListOf<Pair<Int, Int>>()
     val keys = mutableListOf<NewLineKey>()
     val failures = mutableListOf<Throwable>()
-    var admission = true
+    var dismissals = 0
     var failure: Throwable? = null
     override fun setLeftWidth(columns: Int) {
         failure?.let { throw it }
@@ -165,12 +162,11 @@ private class PreferencesPorts : ApplicationPreferencesDependencies {
         widths.value = widths.value.first to columns
         resizes += widths.value
     }
-    override fun setNewLineKey(newLineKey: NewLineKey): Boolean {
+    override fun setNewLineKey(newLineKey: NewLineKey) {
         failure?.let { throw it }
-        if (admission) keys += newLineKey
-        return admission
+        keys += newLineKey
     }
-    override fun reportFailure(failure: Throwable) { failures += failure; operationFailure.value = true }
-    override fun dismissFailure() { operationFailure.value = false }
+    override fun reportFailure(failure: Throwable) { failures += failure }
+    override fun dismissFailure() { dismissals++ }
     fun drain() { keys.forEach { newLineKey.value = it } }
 }

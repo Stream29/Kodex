@@ -6,9 +6,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvoc
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
@@ -16,29 +15,28 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolE
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
-import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryAction
-import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryResult
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemStatus
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemTarget
+import io.github.stream29.kodex.app.history.contract.item.SpawnTerminalHistoryResult
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemHeader
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
 import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.WebSearchAction
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
-import io.github.stream29.kodex.tool.unifiedexec.TerminalExecutionStatus
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
-import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
+import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import io.github.stream29.kodex.utils.applypatch.Patch
 import io.github.stream29.kodex.utils.applypatch.UpdateFileHunk
 import kotlinx.coroutines.coroutineScope
@@ -54,28 +52,33 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Instant
 
 val historyItemHeaderFactoryTest by testSuite {
-    test("spawn terminal and legacy stdin calls retain their specialized read-only headings") {
-        val output = UnifiedExecOutput("chunk", 0.1, originalTokenCount = 0, output = "")
-        val spawn = StableCommandExecution(
+    test("spawn terminal calls retain their specialized read-only headings and legacy archived names remain readable") {
+        val output = SpawnTerminalOutput("chunk", 0.1, originalTokenCount = 0, output = "")
+        val spawn = StableSpawnTerminal(
             "spawn",
-            action = StableCommandExecutionAction.SpawnTerminal(SpawnTerminalArguments("printf ok", "Check output", 7)),
-            result = StableCommandExecutionResult.Output(output),
+            arguments = SpawnTerminalArguments("printf ok", "Check output", 7),
+            result = StableSpawnTerminalResult.Output(output),
         )
-        val header = assertIs<ToolHistoryItemHeader.CommandExecution>(spawn.toHistoryHeader(8.milliseconds))
-        assertEquals(CommandExecutionHistoryAction.Run("Check output"), header.action)
-        assertEquals(CommandExecutionHistoryResult.Output(null, null), header.result)
+        val header = assertIs<ToolHistoryItemHeader.SpawnTerminal>(spawn.toHistoryHeader(8.milliseconds))
+        assertEquals("Check output", header.intentName)
+        assertEquals(SpawnTerminalHistoryResult.Output(null), header.result)
         assertEquals(
-            CommandExecutionHistoryResult.Failure,
-            assertIs<ToolHistoryItemHeader.CommandExecution>(spawn.copy(
-                result = StableCommandExecutionResult.Output(output.copy(status = TerminalExecutionStatus.Disconnected)),
+            SpawnTerminalHistoryResult.Failure,
+            assertIs<ToolHistoryItemHeader.SpawnTerminal>(spawn.copy(
+                result = StableSpawnTerminalResult.Output(output.copy(status = TerminalExecutionStatus.Disconnected)),
             ).toHistoryHeader(8.milliseconds)).result,
         )
-        for ((chars, action) in listOf("" to CommandExecutionHistoryAction.Wait(7), "q" to CommandExecutionHistoryAction.Interact(7))) {
-            val stdin = spawn.copy(action = StableCommandExecutionAction.WriteStdin(
-                WriteStdinArguments(sessionId = 7, chars = chars, yieldTimeMillis = 100),
-            ))
-            assertEquals(action, assertIs<ToolHistoryItemHeader.CommandExecution>(stdin.toHistoryHeader(8.milliseconds)).action)
-        }
+        val legacyWriteStdin = StableFallbackJsonTool(
+            callId = "legacy-stdin",
+            name = "write_stdin",
+            arguments = JsonObject(emptyMap()),
+            result = JsonObject(emptyMap()),
+            success = true,
+        )
+        assertEquals(
+            ToolHistoryItemHeader.Summary("Interact with a terminal session", "completed", 8.milliseconds),
+            legacyWriteStdin.toHistoryHeader(8.milliseconds),
+        )
     }
 
     test("mailbox await headings use the display message") {
@@ -123,8 +126,33 @@ val historyItemHeaderFactoryTest by testSuite {
                 result = StableReadMediaResult.Failure("image file does not exist"),
             ).toHistoryHeader(1.milliseconds),
         )
-        assertEquals("Failed to read media: /tmp/missing.png", failure.summary)
+        assertEquals("Read media: /tmp/missing.png", failure.summary)
         assertEquals("failed", failure.status)
+
+        val blankPath = assertIs<ToolHistoryItemHeader.Summary>(
+            StableReadMedia(
+                callId = "media-3",
+                arguments = ReadMediaToolArguments("   "),
+                result = StableReadMediaResult.Failure("blank path"),
+            ).toHistoryHeader(1.milliseconds),
+        )
+        assertEquals("Read media", blankPath.summary)
+        assertEquals("failed", blankPath.status)
+    }
+
+    test("webSearchHeaderMatchesExpandedOperationTitleForSuccessAndFailure") {
+        fun header(action: WebSearchAction?, status: String = "completed") = assertIs<ToolHistoryItemHeader.Summary>(
+            StableWebSearchCall(
+                ResponseItem.WebSearchCall(status = status, action = action),
+            ).toHistoryHeader(2.milliseconds),
+        )
+        assertEquals("Search kotlin", header(WebSearchAction.Search(query = "kotlin")).summary)
+        assertEquals("Search kotlin", header(WebSearchAction.Search(query = "kotlin"), status = "failed").summary)
+        assertEquals("failed", header(WebSearchAction.Search(query = "kotlin"), status = "failed").status)
+        assertEquals("Open https://example.test", header(WebSearchAction.OpenPage("https://example.test")).summary)
+        assertEquals("Find \"needle\" in https://example.test", header(WebSearchAction.FindInPage("https://example.test", "needle")).summary)
+        assertEquals("Search the web", header(WebSearchAction.Other).summary)
+        assertEquals("Search the web", header(null).summary)
     }
 
     test("migratedFunctionHeaderMapsSuccessAndFailureSummary") {
@@ -171,17 +199,15 @@ val historyItemHeaderFactoryTest by testSuite {
     }
 
     test("command header retains only its own intent name and outcome discriminators") {
-        val event = StableCommandExecution(
+        val event = StableSpawnTerminal(
             callId = "command",
-            action = StableCommandExecutionAction.ExecCommand(
-                ExecCommandArguments(
-                    command = "printf first\n" + "x".repeat(300),
-                    name = "读取 测试日志 🧪",
-                    yieldTimeMillis = 10_000,
-                ),
+            arguments = SpawnTerminalArguments(
+                cmd = "printf first\n" + "x".repeat(300),
+                name = "读取 测试日志 🧪",
+                timeout = 10,
             ),
-            result = StableCommandExecutionResult.Output(
-                UnifiedExecOutput(
+            result = StableSpawnTerminalResult.Output(
+                SpawnTerminalOutput(
                     chunkId = "chunk",
                     wallTimeSeconds = 1.0,
                     exitCode = 0,
@@ -191,15 +217,14 @@ val historyItemHeaderFactoryTest by testSuite {
             ),
         )
 
-        val header = assertIs<ToolHistoryItemHeader.CommandExecution>(
+        val header = assertIs<ToolHistoryItemHeader.SpawnTerminal>(
             event.toHistoryHeader(12.milliseconds),
         )
-        val action = assertIs<CommandExecutionHistoryAction.Run>(header.action)
-        assertEquals("读取 测试日志 🧪", action.intentName)
+        assertEquals("读取 测试日志 🧪", header.intentName)
         assertFalse("printf" in header.toString())
         assertFalse("large output" in header.toString())
         assertEquals(
-            CommandExecutionHistoryResult.Output(exitCode = 0, sessionId = null),
+            SpawnTerminalHistoryResult.Output(exitCode = 0),
             header.result,
         )
         assertEquals(12.milliseconds, header.elapsed)
@@ -215,7 +240,7 @@ val historyItemHeaderFactoryTest by testSuite {
             val event = StableAwait("await", arguments = arguments, result = result)
             assertEquals(ToolHistoryItemHeader.Summary(arguments.name, status, elapsed), event.toHistoryHeader(elapsed))
         }
-        for ((tool, title) in listOf("await_event" to "Wait for events", "exec_command" to "Run a command")) {
+        for ((tool, title) in listOf("await_event" to "Wait for events", "spawn_terminal" to "Run a command", "exec_command" to "Run a command")) {
             val event = StableInvalidToolCall(
                 "invalid",
                 invocation = InvalidToolInvocation.Function(tool, arguments = "{BROKEN"),
@@ -249,12 +274,10 @@ val historyItemHeaderFactoryTest by testSuite {
                 isGenerationCurrent = { true },
             )
             for (name in listOf("Run a command", "Inspect fixture output")) {
-                val event = StableCommandExecution(
+                val event = StableSpawnTerminal(
                     callId = "command",
-                    action = StableCommandExecutionAction.ExecCommand(
-                        ExecCommandArguments(command = "printf first\nprintf last", name = name, yieldTimeMillis = 100),
-                    ),
-                    result = StableCommandExecutionResult.Failure("fixture failure"),
+                    arguments = SpawnTerminalArguments(cmd = "printf first\nprintf last", name = name, timeout = 1),
+                    result = StableSpawnTerminalResult.Failure("fixture failure"),
                 )
                 val item = ToolHistoryItemViewModelImpl(
                     6,
@@ -263,8 +286,8 @@ val historyItemHeaderFactoryTest by testSuite {
                 )
                 val collapsed = assertIs<ToolHistoryItemState.Collapsed>(item.state.value)
                 assertEquals(
-                    CommandExecutionHistoryAction.Run(name),
-                    assertIs<ToolHistoryItemHeader.CommandExecution>(collapsed.header).action,
+                    name,
+                    assertIs<ToolHistoryItemHeader.SpawnTerminal>(collapsed.header).intentName,
                 )
                 item.expand()
                 val expanded = assertIs<ToolHistoryItemState.Expanded>(item.state.value)

@@ -2,7 +2,11 @@
 
 package io.github.stream29.kodex.app.faketest
 
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageUnavailableReason
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpUsageEligibility
+import io.github.stream29.kodex.acp.contract.classifyAcpUsageEligibility
 import io.github.stream29.kodex.agentcontext.contract.ContextPathComparison
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
@@ -62,17 +66,31 @@ import io.github.stream29.kodex.rpc.models.AgentSqlSchemaResult
 import io.github.stream29.kodex.rpc.models.BackendChildDirectory
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
+import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
+import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
+import io.github.stream29.kodex.rpc.models.EnvironmentShellDescriptor
+import io.github.stream29.kodex.rpc.models.EnvironmentShellSource
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
+import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
 import io.github.stream29.kodex.rpc.models.SubagentSummary
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
+import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
+import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
+import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
+import io.github.stream29.kodex.rpc.models.WorkspaceFileKind
+import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
+import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
+import io.github.stream29.kodex.utils.shellclient.ShellKind
+import io.github.stream29.kodex.utils.shellclient.ShellLaunchSpec
+import io.github.stream29.kodex.utils.shellclient.ShellName
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -83,6 +101,7 @@ import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.updateAndGet
+import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -126,12 +145,200 @@ internal class FakeGlobalBackend(
     private val mcpServers = MutableStateFlow<List<McpManagedServerState>>(emptyList())
     private val providerUsage = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Unavailable)
     private val terminals = MutableStateFlow<List<EnvironmentTerminalSummary>>(emptyList())
+    private val workspaceEntries = MutableStateFlow<Map<Triple<String, String, String>, WorkspaceEntriesResult>>(emptyMap())
+    private val workspaceFiles = MutableStateFlow<Map<Triple<String, String, String>, WorkspaceFileReadResult>>(emptyMap())
+    private val shellCatalogs = MutableStateFlow<Map<EnvironmentId, EnvironmentShellCatalog>>(emptyMap())
     private val registryMutex = Mutex()
     private var nextProviderSeq = 1
     private var nextAcpClientSeq = 1
 
     fun upsertEnvironment(descriptor: EnvironmentDescriptor) {
         environmentsFlow.update { current -> current.filterNot { it.environmentId == descriptor.environmentId } + descriptor }
+    }
+
+    fun seedWorkspaceEntries(environmentId: String, result: WorkspaceEntriesResult) {
+        workspaceEntries.update { it + (Triple(environmentId, result.rootDirectory, result.directory) to result) }
+    }
+
+    fun seedWorkspaceFile(environmentId: String, rootDirectory: String, result: WorkspaceFileReadResult) {
+        workspaceFiles.update { it + (Triple(environmentId, rootDirectory, result.canonicalPath) to result) }
+    }
+
+    private fun requireWorkspaceEnvironment(environmentId: String) {
+        if (environmentsFlow.value.none { it.environmentId.value == environmentId && it.status == EnvironmentStatus.Online }) {
+            rejectFakeRoute(BusinessErrorCode.UNAVAILABLE)
+        }
+    }
+
+    private fun activeEnvironmentOrReject(environmentId: EnvironmentId): EnvironmentDescriptor =
+        environmentsFlow.value.firstOrNull { it.environmentId == environmentId && it.status != EnvironmentStatus.Revoked }
+            ?: rejectFakeRoute(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
+
+    private fun defaultFakeCatalog(env: EnvironmentDescriptor): EnvironmentShellCatalog {
+        val builtIn = when (env.osPlatform) {
+            OsPlatform.Windows -> listOf(
+                EnvironmentShellDescriptor(
+                    name = "pwsh",
+                    kind = ShellKind.PowerShell,
+                    source = EnvironmentShellSource.AutoDetected,
+                    spec = ShellLaunchSpec.Direct(executable = "pwsh.exe"),
+                    version = "7.4.0",
+                    isDefault = true,
+                ),
+                EnvironmentShellDescriptor(
+                    name = "cmd",
+                    kind = ShellKind.Cmd,
+                    source = EnvironmentShellSource.AutoDetected,
+                    spec = ShellLaunchSpec.Direct(executable = "cmd.exe"),
+                    version = "10.0",
+                ),
+            )
+            OsPlatform.Macos -> listOf(
+                EnvironmentShellDescriptor(
+                    name = "zsh",
+                    kind = ShellKind.Zsh,
+                    source = EnvironmentShellSource.AutoDetected,
+                    spec = ShellLaunchSpec.Direct(executable = "/bin/zsh"),
+                    version = "5.9",
+                    isDefault = true,
+                ),
+                EnvironmentShellDescriptor(
+                    name = "bash",
+                    kind = ShellKind.Bash,
+                    source = EnvironmentShellSource.AutoDetected,
+                    spec = ShellLaunchSpec.Direct(executable = "/bin/bash"),
+                    version = "3.2",
+                ),
+            )
+            OsPlatform.Linux -> listOf(
+                EnvironmentShellDescriptor(
+                    name = "bash",
+                    kind = ShellKind.Bash,
+                    source = EnvironmentShellSource.AutoDetected,
+                    spec = ShellLaunchSpec.Direct(executable = "/bin/bash"),
+                    version = "5.2",
+                    isDefault = true,
+                ),
+                EnvironmentShellDescriptor(
+                    name = "sh",
+                    kind = ShellKind.Sh,
+                    source = EnvironmentShellSource.AutoDetected,
+                    spec = ShellLaunchSpec.Direct(executable = "/bin/sh"),
+                    version = "ok",
+                ),
+            )
+        }
+        val hostDefault = builtIn.firstOrNull()?.name
+        return EnvironmentShellCatalog(
+            environmentId = env.environmentId,
+            osPlatform = env.osPlatform,
+            defaultShell = hostDefault,
+            hostDefaultShell = hostDefault,
+            defaultShellOverride = null,
+            shells = builtIn,
+        )
+    }
+
+    private fun projectFakeCatalog(catalog: EnvironmentShellCatalog): EnvironmentShellCatalog {
+        val effectiveDefault = catalog.defaultShellOverride
+            ?: catalog.hostDefaultShell?.takeIf { host -> catalog.shells.any { it.name == host && it.available } }
+            ?: catalog.shells.firstOrNull { it.source == EnvironmentShellSource.AutoDetected && it.available }?.name
+        val auto = catalog.shells.filter { it.source == EnvironmentShellSource.AutoDetected }
+        val registered = catalog.shells.filter { it.source == EnvironmentShellSource.Registered }.sortedBy { it.name }
+        return catalog.copy(
+            defaultShell = effectiveDefault,
+            shells = (auto + registered).map { it.copy(isDefault = it.name == effectiveDefault) },
+        )
+    }
+
+    private suspend fun listEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog = registryMutex.withLock {
+        val env = activeEnvironmentOrReject(environmentId)
+        val existing = shellCatalogs.value[environmentId] ?: defaultFakeCatalog(env).also { created ->
+            shellCatalogs.update { it + (environmentId to created) }
+        }
+        projectFakeCatalog(existing)
+    }
+
+    private suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog = registryMutex.withLock {
+        val env = activeEnvironmentOrReject(request.environmentId)
+        val current = shellCatalogs.value[request.environmentId] ?: defaultFakeCatalog(env)
+        try { ShellName(request.name) } catch (_: IllegalArgumentException) {
+            rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+        }
+        val existing = current.shells.firstOrNull { it.name == request.name }
+        if (existing?.source == EnvironmentShellSource.AutoDetected) {
+            rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+        }
+        when (request.mode) {
+            UpsertEnvironmentShellMode.CreateOnly -> if (existing != null) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+            UpsertEnvironmentShellMode.UpdateOnly -> if (existing == null) rejectFakeRoute(BusinessErrorCode.SHELL_NOT_REGISTERED)
+        }
+        when (val spec = request.spec) {
+            is ShellLaunchSpec.Direct -> if (spec.executable.isBlank()) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+            is ShellLaunchSpec.Derived -> {
+                if (spec.script.isBlank()) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+                val base = current.shells.firstOrNull { it.name == spec.base }
+                    ?: rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+                if (base.kind == ShellKind.Python && request.kind != ShellKind.Python) {
+                    rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+                }
+            }
+        }
+        val descriptor = EnvironmentShellDescriptor(
+            name = request.name,
+            kind = request.kind,
+            source = EnvironmentShellSource.Registered,
+            spec = request.spec,
+            description = request.description,
+        )
+        val updated = projectFakeCatalog(
+            current.copy(shells = current.shells.filterNot { it.name == request.name } + descriptor),
+        )
+        shellCatalogs.update { it + (request.environmentId to updated) }
+        updated
+    }
+
+    private suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog = registryMutex.withLock {
+        val env = activeEnvironmentOrReject(request.environmentId)
+        val current = shellCatalogs.value[request.environmentId] ?: defaultFakeCatalog(env)
+        val target = current.shells.firstOrNull { it.name == request.name }
+            ?: rejectFakeRoute(BusinessErrorCode.SHELL_NOT_REGISTERED)
+        if (target.source == EnvironmentShellSource.AutoDetected) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+        if (current.shells.any { (it.spec as? ShellLaunchSpec.Derived)?.base == request.name }) {
+            rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+        }
+        val nextOverride = if (current.defaultShellOverride == request.name) null else current.defaultShellOverride
+        val updated = projectFakeCatalog(
+            current.copy(
+                defaultShellOverride = nextOverride,
+                shells = current.shells.filterNot { it.name == request.name },
+            ),
+        )
+        shellCatalogs.update { it + (request.environmentId to updated) }
+        updated
+    }
+
+    private suspend fun setEnvironmentDefaultShell(request: SetEnvironmentDefaultShellRequest): EnvironmentShellCatalog = registryMutex.withLock {
+        val env = activeEnvironmentOrReject(request.environmentId)
+        val current = shellCatalogs.value[request.environmentId] ?: defaultFakeCatalog(env)
+        val targetName = request.name
+        if (targetName != null) {
+            val target = current.shells.firstOrNull { it.name == targetName }
+                ?: rejectFakeRoute(BusinessErrorCode.SHELL_NOT_REGISTERED)
+            if (!target.available) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+        }
+        val updated = projectFakeCatalog(current.copy(defaultShellOverride = targetName))
+        shellCatalogs.update { it + (request.environmentId to updated) }
+        updated
+    }
+
+    private suspend fun refreshEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog = registryMutex.withLock {
+        val env = activeEnvironmentOrReject(environmentId)
+        if (env.status != EnvironmentStatus.Online) rejectFakeRoute(BusinessErrorCode.UNAVAILABLE)
+        val existing = shellCatalogs.value[environmentId] ?: defaultFakeCatalog(env)
+        val updated = projectFakeCatalog(existing)
+        shellCatalogs.update { it + (environmentId to updated) }
+        updated
     }
 
     fun registerGlobalRoutes(routes: FakeBusinessRoutes, kernel: FakeAgentBackend) = with(routes) {
@@ -150,6 +357,30 @@ internal class FakeGlobalBackend(
 
         unary(G.validateDirectory) { _, query -> validateDirectory(query) }
         unary(G.listDirectories) { _, query -> listDirectories(query) }
+        unary(G.listWorkspaceEntries) { _, query ->
+            requireWorkspaceEnvironment(query.environmentId)
+            val result = workspaceEntries.value[Triple(query.environmentId, query.rootDirectory, query.directory)]
+                ?: rejectFakeRoute(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
+            val cap = query.maxEntries.coerceIn(1, 2000)
+            result.copy(entries = result.entries.take(cap), truncated = result.truncated || result.entries.size > cap)
+        }
+        unary(G.readWorkspaceFile) { _, query ->
+            requireWorkspaceEnvironment(query.environmentId)
+            val result = workspaceFiles.value[Triple(query.environmentId, query.rootDirectory, query.path)]
+                ?: rejectFakeRoute(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
+            if (query.maxBytes <= 0) rejectFakeRoute(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
+            if (result.sizeBytes <= query.maxBytes) result else result.copy(
+                kind = WorkspaceFileKind.TooLarge, textContent = null, dataBase64 = null,
+                imageWidth = null, imageHeight = null, reason = "Fixture preview exceeds the requested byte limit.",
+            )
+        }
+        unary(G.openWorkspaceFileLocally) { _, query ->
+            requireWorkspaceEnvironment(query.environmentId)
+            if (Triple(query.environmentId, query.rootDirectory, query.path) !in workspaceFiles.value) {
+                rejectFakeRoute(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
+            }
+            WorkspaceFileOpenLocalResult(started = false, message = "The test fixture does not launch a desktop application.")
+        }
         unary(G.evaluateContextPaths) { _, query ->
             ContextPathEvaluation.Evaluated(
                 candidate = contextPathComparison(query.candidate),
@@ -193,12 +424,30 @@ internal class FakeGlobalBackend(
         unary(G.probeAcpClientConfigOptions) { _, b ->
             acpClientsFlow.value.firstOrNull { it.id == b.id } ?: rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
         }
+        unary(G.getAcpClientAccountUsage) { p, _ -> fakeUsage(requireAcpClient(p.clientId)) }
+        stream(G.getAcpClientAccountUsageFlow) { p, _ ->
+            requireAcpClient(p.clientId)
+            acpClientsFlow.transformWhile { clients ->
+                val client = clients.firstOrNull { it.id == p.clientId }
+                if (client != null) emit(fakeUsage(client))
+                client != null
+            }.distinctUntilChanged()
+        }
+        unary(G.refreshAcpClientAccountUsage) { p, b ->
+            if (b.maxAgeSeconds?.let { it < 0 } == true) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+            requireAcpClient(p.clientId)
+        }
 
         unary(G.getEnvironments) { _, _ -> environmentsFlow.value }
         stream(G.getEnvironmentsFlow) { _, _ -> environmentsFlow }
         unary(G.revokeEnvironment) { _, b -> revokeEnvironment(b.environmentId) }
         unary(G.renameEnvironment) { _, b -> renameEnvironment(b.environmentId, b.displayName) }
         unary(G.createEnvironmentConnectCommand) { _, _ -> rejectFakeRoute(BusinessErrorCode.UNAVAILABLE) }
+        unary(G.listEnvironmentShells) { p, _ -> listEnvironmentShells(p.environmentId) }
+        unary(G.upsertEnvironmentShell) { _, b -> upsertEnvironmentShell(b) }
+        unary(G.deleteEnvironmentShell) { _, b -> deleteEnvironmentShell(b) }
+        unary(G.setEnvironmentDefaultShell) { _, b -> setEnvironmentDefaultShell(b) }
+        unary(G.refreshEnvironmentShells) { p, _ -> refreshEnvironmentShells(p.environmentId) }
         // The frontend binds these alongside the session even though the fixture runs no terminals.
         unary(G.listEnvironmentTerminals) { _, _ -> terminals.value }
         stream(G.listEnvironmentTerminalsFlow) { _, _ -> terminals }
@@ -226,6 +475,16 @@ internal class FakeGlobalBackend(
 
         Sessions(kernel).register(routes)
     }
+
+    private fun requireAcpClient(id: String): AcpClientConfig =
+        acpClientsFlow.value.firstOrNull { it.id == id } ?: rejectFakeRoute(BusinessErrorCode.ACP_CLIENT_NOT_FOUND)
+
+    private fun fakeUsage(client: AcpClientConfig): AcpAccountUsageState =
+        when (val eligibility = classifyAcpUsageEligibility(client.command, client.args)) {
+            is AcpUsageEligibility.Unsupported -> AcpAccountUsageState.Unavailable(eligibility.reason)
+            AcpUsageEligibility.SupportedAgyCli -> if (client.online) AcpAccountUsageState.Idle
+            else AcpAccountUsageState.Unavailable(AcpAccountUsageUnavailableReason.EnvironmentOffline)
+        }
 
     private fun contextPathComparison(path: String) = ContextPathComparison(path.trim().takeIf(String::isNotEmpty), false)
 
@@ -286,6 +545,13 @@ internal class FakeGlobalBackend(
 
     private suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary =
         registryMutex.withLock {
+            val existing = request.id?.let { id -> providersFlow.value.firstOrNull { it.id == id } }
+            if (request.id != null) {
+                if (existing == null) rejectFakeRoute(BusinessErrorCode.CREDENTIAL_NOT_FOUND)
+                if (existing.generation != request.expectedGeneration) {
+                    rejectFakeRoute(BusinessErrorCode.PROVIDER_GENERATION_CONFLICT)
+                }
+            }
             val id = request.id ?: "fixture-codex-${nextProviderSeq++}"
             val summary = ProviderSummary(
                 id = id,
@@ -294,29 +560,43 @@ internal class FakeGlobalBackend(
                 capabilities = request.capabilities,
                 compactionStrategy = request.compactionStrategy,
                 baseUrl = request.baseUrl,
-                apiKeyMasked = request.apiKey?.let { "sk-...${it.takeLast(4)}" },
+                apiKeyMasked = request.apiKey?.let { "sk-...${it.takeLast(4)}" } ?: existing?.apiKeyMasked,
                 imageModel = request.imageModel,
-                customModels = request.customModels,
+                extraModelIds = request.extraModelIds,
+                modelOverrides = request.modelOverrides,
+                generation = (existing?.generation?.plus(1L)) ?: 0L,
                 updatedAt = Clock.System.now(),
             )
             providersFlow.update { list -> list.filterNot { it.id == id } + summary }
             summary
         }
 
-    private fun updateProvider(request: UpdateProviderRequest): ProviderSummary = providersFlow.updateAndGet { list ->
-        list.map { existing ->
-            if (existing.id != request.id) existing
-            else existing.copy(
-                label = request.label ?: existing.label,
-                baseUrl = request.baseUrl ?: existing.baseUrl,
-                capabilities = request.capabilities ?: existing.capabilities,
-                compactionStrategy = request.compactionStrategy ?: existing.compactionStrategy,
-                imageModel = if (request.clearImageModel) null else request.imageModel ?: existing.imageModel,
-                customModels = request.customModels ?: existing.customModels,
-                updatedAt = Clock.System.now(),
-            )
+    private fun updateProvider(request: UpdateProviderRequest): ProviderSummary {
+        val current = providersFlow.value.firstOrNull { it.id == request.id }
+            ?: rejectFakeRoute(BusinessErrorCode.CREDENTIAL_NOT_FOUND)
+        if (current.generation != request.expectedGeneration) {
+            rejectFakeRoute(BusinessErrorCode.PROVIDER_GENERATION_CONFLICT)
         }
-    }.firstOrNull { it.id == request.id } ?: rejectFakeRoute(BusinessErrorCode.CREDENTIAL_NOT_FOUND)
+        return providersFlow.updateAndGet { list ->
+            list.map { existing ->
+                if (existing.id != request.id) existing
+                else existing.copy(
+                    label = request.label ?: existing.label,
+                    baseUrl = request.baseUrl ?: existing.baseUrl,
+                    capabilities = request.capabilities ?: existing.capabilities,
+                    compactionStrategy = request.compactionStrategy ?: existing.compactionStrategy,
+                    imageModel = when (val patch = request.imageModel) {
+                        null -> existing.imageModel
+                        else -> patch.value
+                    },
+                    extraModelIds = request.extraModelIds ?: existing.extraModelIds,
+                    modelOverrides = request.modelOverrides ?: existing.modelOverrides,
+                    generation = existing.generation + 1L,
+                    updatedAt = Clock.System.now(),
+                )
+            }
+        }.firstOrNull { it.id == request.id } ?: rejectFakeRoute(BusinessErrorCode.CREDENTIAL_NOT_FOUND)
+    }
 
     private suspend fun upsertAcpClientConfig(request: BusinessRequests.UpsertAcpClientConfig): AcpClientConfig =
         registryMutex.withLock {
@@ -377,8 +657,6 @@ internal class FakeGlobalBackend(
 
             unary(G.isRootAgent) { p, _ -> kernel.mutex.withLock { kernel.agents[p.agentId]?.rootAgentId == p.agentId } }
             unary(G.spawnSession) { _, b -> spawnSession(b) }
-            unary(G.archiveSession) { p, _ -> setSessionArchived(p.rootAgentId, true) }
-            unary(G.unarchiveSession) { p, _ -> setSessionArchived(p.rootAgentId, false) }
             unary(G.forkAgentHistory) { p, b -> forkAgent(p.agentId, b) }
             unary(G.deleteSession) { p, _ -> deleteSession(p.rootAgentId) }
 
@@ -434,7 +712,7 @@ internal class FakeGlobalBackend(
                     name = entry.name,
                     cwd = entry.cwd.path,
                     environmentId = entry.cwd.environmentId,
-                    archived = entry.archived,
+                    completionStatus = entry.completionStatus,
                     hasSchedule = entry.rootAgentId in scheduled,
                     running = entry.running,
                     hasPendingAsk = ask,
@@ -485,7 +763,7 @@ internal class FakeGlobalBackend(
                 val (ask, wait) = taskInputs(agent)
                 return SubagentSummary(
                     agent.agentId, agent.parentAgentId, agent.rootAgentId, entry.name, entry.cwd,
-                    entry.providerConfig, taskStatus(ask, entry.running, wait), entry.running, agent.completed,
+                    entry.providerConfig, taskStatus(ask, entry.running, wait), entry.running, agent.completionStatus,
                     entry.updatedAt, entry.cwd.environmentId in online,
                 )
             }
@@ -551,7 +829,8 @@ internal class FakeGlobalBackend(
             val root = kernel.requireRootAgent(rootAgentId)
             kernel.mutex.withLock {
                 if (kernel.agents[rootAgentId] !== root) rejectFakeRoute(BusinessErrorCode.SESSION_NOT_FOUND)
-                root.archived = archived
+                root.completionStatus = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Success
+                    .takeIf { archived }
                 bumpAgentGroupLocked(root)
             }
         }
@@ -581,9 +860,15 @@ internal class FakeGlobalBackend(
                 kernel.mutex.withLock {
                     if (kernel.agents[agentId] !== source) rejectFakeRoute(BusinessErrorCode.AGENT_NOT_FOUND)
                     val id = AgentId(kernel.nextAgentId++)
-                    val storage = InMemoryKodexAgentStorage.importCommits(id, commits)
+                    val sourceTitle = kernel.displayNameLocked(source)
+                        ?: if (source.parentAgentId == null) "Session $agentId" else "Agent #$agentId"
+                    val storage = InMemoryKodexAgentStorage.importCommits(id, commits.map { row ->
+                        val commit = row.commit as? KodexAgentSettings
+                        if (commit == null) row else row.copy(commit = commit.copy(name = ""))
+                    })
                     kernel.agents[id] = FakeAgent(
                         id, id, null, "inv-${id.value}", storage, Clock.System.now(), cwd.environmentId,
+                        sessionName = "[fork] $sourceTitle",
                     )
                     kernel.bumpGroupLocked(cwd.environmentId, cwd.path)
                     id

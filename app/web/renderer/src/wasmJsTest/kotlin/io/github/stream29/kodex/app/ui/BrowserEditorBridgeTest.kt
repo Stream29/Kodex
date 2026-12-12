@@ -187,6 +187,27 @@ val browserEditorBridgeTest by testSuite {
         assertEquals("retained\ntext", input.value)
     }
 
+    test("single-line publish folds pasted newlines and strips line breaks from DOM value and cursor") {
+        assertEquals("hello world" to 11, sanitizeSingleLineText("hello\r\n\nworld\n", 14))
+        assertEquals("hello world" to 6, sanitizeSingleLineText("hello\r\nworld", 7))
+        assertEquals("abc" to 0, sanitizeSingleLineText("\n\rabc\n", 2))
+        assertEquals("" to 0, sanitizeSingleLineText("\r\n\n", 3))
+
+        val input = document.createElement("textarea") as HTMLTextAreaElement
+        val bridge = BrowserEditorBridge()
+        bridge.project(input, "", 0, null)
+        input.value = "first\r\nsecond\n"
+        input.setSelectionRange(14, 14)
+        val changes = mutableListOf<Pair<String, Int>>()
+        bridge.publish(input, multiline = false) { value, cursor -> changes += value to cursor; null }
+        assertEquals("first second", input.value)
+        assertFalse('\n' in input.value)
+        assertFalse('\r' in input.value)
+        assertEquals(12, input.selectionStart)
+        assertEquals(12, input.selectionEnd)
+        assertEquals(listOf("first second" to 12), changes)
+    }
+
     test("single-row HTML-looking text remains a literal value") {
         val input = document.createElement("textarea") as HTMLTextAreaElement
         val bridge = BrowserEditorBridge()

@@ -184,7 +184,7 @@ val turnWatchdogTest by testSuite(
     }
 
     for (phase in listOf(WatchdogAgentPhase.Parked, WatchdogAgentPhase.NeedsResume)) {
-        test("expired explicit Stop at $phase disarms Watchdog without waking the FIFO") {
+        test("expired explicit Stop at $phase puts FailTurn before previously queued work") {
             WatchdogFixture().use { fixture ->
                 with(fixture) {
                     val lease = startBoundTurn()
@@ -195,17 +195,17 @@ val turnWatchdogTest by testSuite(
 
                     val watchdog = watchdog { snapshot(phase) }
                     assertEquals(1, watchdog.reconcileExpired())
-                    assertEquals(listOf(queued), controls())
-                    assertEquals(listOf(agentId to turnClock), evictions)
-                    assertTrue(wakeups.isEmpty())
-                    nowMs += 1_001L
-                    assertEquals(0, watchdog.reconcileExpired())
+                    val recovery = assertIs<TurnControl.FailTurn>(controls().first())
+                    assertEquals("Turn cancelled.", recovery.message)
+                    assertEquals(queued, controls().last())
+                    assertTrue(evictions.isEmpty())
+                    assertEquals(listOf(agentId), wakeups)
                 }
             }
         }
     }
 
-    test("expired explicit Stop at ToolPending wakes only ClearPending with awaits excluded") {
+    test("expired explicit Stop at ToolPending wakes FailTurn") {
         WatchdogFixture().use { fixture ->
             with(fixture) {
                 val lease = startBoundTurn()
@@ -217,9 +217,9 @@ val turnWatchdogTest by testSuite(
                     snapshot(WatchdogAgentPhase.ToolPending)
                 }
                 assertEquals(1, watchdog.reconcileExpired())
-                val clear = assertIs<TurnControl.ClearPending>(controls().single())
+                val clear = assertIs<TurnControl.FailTurn>(controls().single())
                 assertEquals(revertClock, clear.targetEpoch)
-                assertFalse(clear.includeAwaits)
+                assertEquals("Turn cancelled.", clear.message)
                 assertEquals(listOf(agentId), wakeups)
                 assertTrue(evictions.isEmpty())
 

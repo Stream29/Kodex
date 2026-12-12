@@ -11,18 +11,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
-import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.combine
@@ -35,34 +30,28 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
-
-private const val MaxConfigSettlementAttempts = 16
 
 /** Owns the process for each active ACP binding, independently of Agent/Turn residency. */
 public class DefaultAcpBridgeRegistry(
     private val scope: CoroutineScope,
     private val configService: AcpClientConfigService,
     private val envProvider: AcpEnvironmentBridgeProvider,
-    private val storageForAgent: suspend (AgentId) -> MutableKodexAgentStorage,
+    private val storageForAgent: suspend (AgentId) -> KodexAgentStorage,
     private val injectKodexSystemPrompt: Boolean = true,
     private val loadAgentPath: suspend (AgentId) -> List<Int> = { listOf(it.value) },
     private val idleTtl: Duration = 5.minutes,
 ) : AcpBridgeRegistry {
     private class Entry(val generation: Long?, val handle: AcpBridgeHandle) {
         val promptMutex = Mutex()
-        val configMutex = Mutex()
         // A prompt can settle the durable cursor/settings after the last ACP update.
         val settledOperations = MutableStateFlow(0L)
         var pins = 0
         var idleLease: Job? = null
     }
 
-    private data class Binding(
-        val frontier: MainTrackFrontier,
-        val settings: KodexAgentSettings,
+    private data class ObservedBinding(
         val runner: AgentRunnerSettings.Acp,
         val cursor: ContinuationCursor.Acp?,
     )
@@ -139,13 +128,11 @@ public class DefaultAcpBridgeRegistry(
         } ?: return null
         try {
             return entry.promptMutex.withLock {
-                entry.configMutex.withLock {
+                requireCurrent(key, entry)
+                val handle = entry.handle
+                if (!handle.isAttachedTo(key.clientConfigId, key.cwd, externalSessionId)) return null
+                handle.reconcileConfigOverrides(key.clientConfigId, key.cwd.path, externalSessionId, overrides) {
                     requireCurrent(key, entry)
-                    val handle = entry.handle
-                    if (!handle.isAttachedTo(key.clientConfigId, key.cwd, externalSessionId)) return null
-                    handle.reconcileConfigOverrides(key.clientConfigId, key.cwd.path, externalSessionId, overrides) {
-                        requireCurrent(key, entry)
-                    }
                 }
             }
         } finally {
@@ -153,101 +140,14 @@ public class DefaultAcpBridgeRegistry(
         }
     }
 
-    override suspend fun setConfigOption(key: AcpBridgeKey, configId: String, value: String): List<AcpConfigOption> {
-        val client = resolveClient(key)
-        ensureEnvironmentOnline(client)
-        require(!(isAgyCommand(client.command) && configId == "mode")) { "Mode is fixed to accept-edits for agy sessions." }
-        return withEntry(key) { entry ->
-            // Unlike prompts/compaction this does not acquire promptMutex. Keep this lock until
-            // both the peer request and its durable settlement have completed.
-            entry.configMutex.withLock {
-                requireCurrent(key, entry)
-                val storage = storageForAgent(key.agentId)
-                val binding = checkNotNull(storage.readBinding(key)) { "The ACP execution binding changed." }
-                val cursor = checkNotNull(binding.cursor) { "No durable ACP session is available to change this option." }
-                val handle = entry.handle
-                if (!handle.isAttachedTo(key.clientConfigId, key.cwd, cursor.externalSessionId)) {
-                    val attached = handle.ensureAttached(
-                        client, key.cwd.path, cursor.externalSessionId, binding.runner.providerConfig.configOverrides,
-                    )
-                    if (attached is AcpAttachResult.ExternalMissing) {
-                        throw IllegalStateException(
-                            "ACP session '${attached.externalSessionId}' is no longer available to change this option: ${attached.cause.message}",
-                            attached.cause,
-                        )
-                    }
-                }
-                storage.readSettlementBinding(key, binding)
-                currentCoroutineContext().ensureActive()
-                // Once the write can reach the peer, finish its bounded RPC and local settlement
-                // even if the caller stops waiting. Never replay it on a storage CAS conflict.
-                withContext(NonCancellable) {
-                    val observed = handle.setLiveConfigOptions(
-                        key.clientConfigId, key.cwd.path, cursor.externalSessionId, mapOf(configId to value),
-                        requireConfirmation = true,
-                        beforeWrite = {
-                            requireCurrent(key, entry)
-                            storage.readSettlementBinding(key, binding)
-                        },
-                    )
-                    val confirmedValue = checkNotNull(observed.firstOrNull { it.id == configId }?.currentValue) {
-                        "The ACP client did not confirm option '$configId'."
-                    }
-                    storage.persistConfirmedConfig(key, binding, configId, confirmedValue, observed)
-                    observed
-                }
-            }
-        }
-    }
-
-    private suspend fun MutableKodexAgentStorage.persistConfirmedConfig(
-        key: AcpBridgeKey,
-        original: Binding,
-        configId: String,
-        value: String,
-        options: List<AcpConfigOption>,
-    ) {
-        repeat(MaxConfigSettlementAttempts) { attempt ->
-            val (frontier, settings, runner) = readSettlementBinding(key, original)
-            val next = settings.copy(
-                runner = runner.copy(
-                    providerConfig = runner.providerConfig.copy(
-                        configOverrides = runner.providerConfig.configOverrides + (configId to value),
-                    ),
-                    lastKnownConfigOptions = options,
-                ),
-            )
-            if (settings == next) return
-            try {
-                commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(next))
-                return
-            } catch (conflict: MainTrackFrontierMismatchException) {
-                // Unrelated work may advance the main track while the prompt is running.
-                // Re-read and merge only while the original turn and continuation still match.
-                if (conflict.actual.turnClock != original.frontier.turnClock ||
-                    conflict.actual.revertClock != original.frontier.revertClock ||
-                    attempt == MaxConfigSettlementAttempts - 1
-                ) throw conflict
-            }
-        }
-    }
-
-    private suspend fun KodexAgentStorage.readSettlementBinding(key: AcpBridgeKey, original: Binding): Binding {
-        val current = readBinding(key)
-        check(current != null && current.frontier.revertClock == original.frontier.revertClock &&
-            current.frontier.turnClock == original.frontier.turnClock && current.cursor == original.cursor
-        ) { "The ACP continuation or turn changed while updating config options." }
-        return current
-    }
-
-    private suspend fun KodexAgentStorage.readBindingForObservation(key: AcpBridgeKey): Binding? =
+    private suspend fun KodexAgentStorage.readBindingForObservation(key: AcpBridgeKey): ObservedBinding? =
         try {
             readBinding(key)
         } catch (_: RevertClockMismatchException) {
             readBinding(key)
         }
 
-    private suspend fun KodexAgentStorage.readBinding(key: AcpBridgeKey): Binding? {
+    private suspend fun KodexAgentStorage.readBinding(key: AcpBridgeKey): ObservedBinding? {
         val frontier = currentMainTrackFrontier()
         if (frontier.mainTrackIndex < 0) return null
         val settings = getLastCommitsIn(
@@ -255,7 +155,7 @@ public class DefaultAcpBridgeRegistry(
         ).lastOrNull()?.commit as? KodexAgentSettings ?: return null
         val runner = settings.runner as? AgentRunnerSettings.Acp ?: return null
         if (settings.cwd != key.cwd || runner.providerConfig.clientConfigId != key.clientConfigId) return null
-        return Binding(frontier, settings, runner, activeAcpContinuation(settings, frontier))
+        return ObservedBinding(runner, activeAcpContinuation(settings, frontier))
     }
 
     override suspend fun onEnvironmentDisconnected(envId: String, generation: Long) {

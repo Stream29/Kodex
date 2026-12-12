@@ -19,15 +19,15 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellType
 import io.github.stream29.kodex.utils.testmodeldsl.propertySuite
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.io.files.Path
 import kotlin.random.Random
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.Concurrent }) {
@@ -35,7 +35,7 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
         val sourceSettings = AgentContextSourceSettings(workingDirectoryEnabled = false)
         val context = MutableStateFlow(TestContext(sources = sourceSettings))
         val agent = AgentId(8)
-        val resolver = AgentContextPrefixResolver(context) { id, cwd, sources ->
+        val resolver = AgentContextPrefixResolver(context, remoteContextProvider = { id, cwd, sources ->
             assertEquals(agent, id)
             assertEquals(sourceSettings, sources)
             RemoteContextScan.Available(listOf(
@@ -45,7 +45,7 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
                 RemoteContextDocument("$cwd/skill/SKILL.md", "project", "skill", "---\nname: tools\ndescription: >\n  Project\n  tools.\n---"),
                 RemoteContextDocument("$cwd/invalid/SKILL.md", "project", "skill", "not frontmatter"),
             ))
-        }
+        })
 
         for (cwd in listOf("/daemon/repo-a", "/daemon/repo-b")) {
             val prefix = resolver.resolve(settings(cwd), agent)
@@ -62,7 +62,7 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
         var scan: RemoteContextScan = RemoteContextScan.Available(
             listOf(RemoteContextDocument("/daemon/project/AGENTS.md", "project", "agents_md", "stale project rules")),
         )
-        val resolver = AgentContextPrefixResolver(MutableStateFlow(TestContext())) { _, _, _ -> scan }
+        val resolver = AgentContextPrefixResolver(MutableStateFlow(TestContext()), { _, _, _ -> scan })
         assertEquals("stale project rules", resolver.resolve(settings, AgentId(8)).agentMd.projectInstructions.single().text)
 
         scan = RemoteContextScan.Offline(QualifiedCwd("old-daemon", "/daemon/project"), listOf("spare&ready"))
@@ -84,9 +84,73 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
         assertFalse("stale project rules" in prefix.render().toString())
     }
 
+    test("missing cwd keeps user context and excludes current and stale project documents") {
+        val settings = settings("/daemon/project")
+        val configuredCwd = QualifiedCwd("daemon&ready", settings.cwd.path)
+        val userDocuments = listOf(
+            RemoteContextDocument("/daemon/home/AGENTS.md", "user", "agents_md", "user rules"),
+            RemoteContextDocument(
+                "/daemon/home/tools/SKILL.md", "user", "skill", "---\nname: tools\ndescription: User tools.\n---",
+            ),
+        )
+        val projectDocuments = listOf(
+            RemoteContextDocument("/daemon/project/AGENTS.md", "project", "agents_md", "project rules"),
+            RemoteContextDocument(
+                "/daemon/project/tools/SKILL.md", "project", "skill", "---\nname: tools\ndescription: Project tools.\n---",
+            ),
+        )
+        var scan: RemoteContextScan = RemoteContextScan.Available(userDocuments + projectDocuments, configuredCwd)
+        val resolver = AgentContextPrefixResolver(MutableStateFlow(TestContext()), { _, _, _ -> scan })
+
+        val available = resolver.resolve(settings, AgentId(8))
+        assertEquals("project rules", available.agentMd.projectInstructions.single().text)
+        assertEquals("Project tools.", available.availableSkills.single().description)
+
+        // Ignore project documents even if the provider accidentally includes them in this result.
+        scan = RemoteContextScan.WorkingDirectoryMissing(userDocuments + projectDocuments, configuredCwd)
+        val missing = resolver.resolve(settings, AgentId(8))
+        assertTrue(missing.workingDirectoryMissing)
+        assertNull(missing.offlineContext)
+        assertEquals(configuredCwd, missing.qualifiedCwd)
+        assertEquals("user rules", missing.agentMd.globalInstructions.single().text)
+        assertTrue(missing.agentMd.projectInstructions.isEmpty())
+        assertEquals("User tools.", missing.availableSkills.single().description)
+
+        val rendered = missing.render().filterIsInstance<ResponseItem.Message>()
+        val notice = rendered.single { it.role == MessageRole.Developer }
+            .content.filterIsInstance<ContentItem.InputText>().first().text
+        assertContains(notice, "<degraded_context>")
+        assertContains(notice, "Project context was not loaded")
+        assertContains(notice, "the configured working directory does not exist or is not a directory")
+        assertContains(notice, "only with explicit user authorization")
+        assertContains(notice, "`kodex agent config set --cwd &lt;env_name&gt;:&lt;path&gt;`")
+        assertFalse("offline or disconnected" in notice)
+        assertContains(rendered.toString(), "<configured_cwd>daemon&amp;ready:/daemon/project</configured_cwd>")
+        assertFalse("<cwd>" in rendered.toString())
+        assertFalse("test-env" in rendered.toString())
+        assertFalse("project rules" in rendered.toString())
+        assertFalse("Project tools." in rendered.toString())
+
+        scan = RemoteContextScan.Available(userDocuments + projectDocuments, configuredCwd)
+        assertEquals(available, resolver.resolve(settings, AgentId(8)))
+    }
+
+    test("missing cwd without a qualified name reports the reason without rendering the raw path") {
+        val resolver = AgentContextPrefixResolver(MutableStateFlow(TestContext()), remoteContextProvider = { _, _, _ ->
+            RemoteContextScan.WorkingDirectoryMissing(emptyList(), qualifiedCwd = null)
+        })
+        val rendered = resolver.resolve(settings("/daemon/unnamed-project"), AgentId(8)).render().toString()
+        assertContains(rendered, "Project context was not loaded")
+        assertContains(rendered, "Current cwd is unavailable.")
+        assertFalse("<configured_cwd>" in rendered)
+        assertFalse("<cwd>" in rendered)
+        assertFalse("/daemon/unnamed-project" in rendered)
+        assertFalse("test-env" in rendered)
+    }
+
     test("propagates non-connectivity daemon scan failures without a local fallback") {
         for (message in listOf("Invalid context root", "Context scan exceeds the 2 MiB cap")) {
-            val resolver = AgentContextPrefixResolver(MutableStateFlow(TestContext())) { _, _, _ -> error(message) }
+            val resolver = AgentContextPrefixResolver(MutableStateFlow(TestContext()), { _, _, _ -> error(message) })
             val error = assertFailsWith<IllegalStateException> {
                 resolver.resolve(settings(), AgentId(8))
             }
@@ -100,6 +164,24 @@ val agentContextPrefixResolverTest by testSuite(compartment = { TestCompartment.
         assertTrue(prefix.agentMd.globalInstructions.isEmpty())
         assertTrue(prefix.agentMd.projectInstructions.isEmpty())
         assertTrue(prefix.availableSkills.isEmpty())
+    }
+
+    test("resolves stored ancestry only when an Agent ID is present") {
+        val root = AgentId(2)
+        val child = AgentId(8)
+        val requested = mutableListOf<AgentId>()
+        val resolver = AgentContextPrefixResolver(
+            MutableStateFlow(TestContext()),
+            agentPathProvider = { id ->
+                requested += id
+                if (id == root) listOf(root.value) else listOf(root.value, 5, child.value)
+            },
+        )
+        assertEquals(emptyList(), resolver.resolve(settings(), null).agentPath)
+        assertEquals(listOf(2), resolver.resolve(settings(), root).agentPath)
+        assertEquals(listOf(2, 5, 8), resolver.resolve(settings(), child).agentPath)
+        assertEquals(listOf(root, child), requested)
+        assertEquals(emptyList(), AgentContextPrefixResolver(MutableStateFlow(TestContext())).resolve(settings(), child).agentPath)
     }
 
     test("cache routing changes do not change the resolved context") {
@@ -258,14 +340,13 @@ private fun assertInstructions(expected: List<AgentsMdInstruction>, actual: List
 }
 
 private suspend fun resolveDocuments(documents: List<RemoteContextDocument>) =
-    AgentContextPrefixResolver(MutableStateFlow(TestContext())) { _, _, _ -> RemoteContextScan.Available(documents) }
+    AgentContextPrefixResolver(MutableStateFlow(TestContext()), { _, _, _ -> RemoteContextScan.Available(documents) })
         .resolve(settings("/root/project"), AgentId(8))
 
 private data class TestContext(
     override val agentsHome: Path = Path("/backend/agents"),
     override val kodexHome: Path = Path("/backend/kodex"),
     override val codexHome: Path = Path("/backend/codex"),
-    override val shell: Shell = Shell(ShellType.Bash, Path("/bin/bash")),
     override val sources: AgentContextSourceSettings = AgentContextSourceSettings(),
 ) : AgentContextSettings
 private fun settings(path: String = ".") = KodexAgentSettings(

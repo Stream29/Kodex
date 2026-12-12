@@ -10,25 +10,32 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
 import io.github.stream29.kodex.app.settings.contract.ProviderHealth
+import io.github.stream29.kodex.app.settings.contract.ProviderImageModelPatch
 import io.github.stream29.kodex.app.settings.contract.ProviderProtocol
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.UnifiedSettings
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsPersistence
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
+import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
+import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiAuthorizationCodeExchange
 import io.github.stream29.kodex.openai.OpenAiLoginAuthorization
 import io.github.stream29.kodex.openai.OpenAiLoginError
 import io.github.stream29.kodex.openai.OpenAiLoginResult
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionPlan
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
+import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
+import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
@@ -45,6 +52,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
@@ -111,13 +119,51 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
             repo.updateProvider(
                 UpdateProviderRequest(
                     id = created.id,
+                    expectedGeneration = created.generation,
                     capabilities = setOf(ProviderCapability.Llm, ProviderCapability.WebSearch),
                 ),
                 now,
             ),
         )
 
-        // ChatGptOAuth allows all three capabilities, but rejects custom baseUrl/apiKey on update.
+        // Stale expectedGeneration returns GenerationConflict.
+        assertEquals(
+            ProviderMutationResult.GenerationConflict,
+            repo.updateProvider(
+                UpdateProviderRequest(
+                    id = created.id,
+                    expectedGeneration = created.generation + 1L,
+                    label = "stale-update",
+                ),
+                now,
+            ),
+        )
+
+        // Whole-value imageModel patch sets and clears imageModel atomically.
+        val withImage = assertIs<ProviderMutationResult.Success>(
+            repo.updateProvider(
+                UpdateProviderRequest(
+                    id = created.id,
+                    expectedGeneration = created.generation,
+                    imageModel = ProviderImageModelPatch("gpt-image-1"),
+                ),
+                now,
+            ),
+        ).record
+        assertEquals("gpt-image-1", withImage.imageModel)
+        val clearedImage = assertIs<ProviderMutationResult.Success>(
+            repo.updateProvider(
+                UpdateProviderRequest(
+                    id = created.id,
+                    expectedGeneration = withImage.generation,
+                    imageModel = ProviderImageModelPatch(null),
+                ),
+                now,
+            ),
+        ).record
+        assertNull(clearedImage.imageModel)
+
+        // ChatGptOAuth allows all three capabilities, supports extraModelIds/modelOverrides, but rejects custom baseUrl/apiKey.
         val oauth = assertIs<ProviderMutationResult.Success>(
             repo.createOAuth(
                 id = "oauth-1",
@@ -134,14 +180,27 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
             oauth.capabilities,
         )
         assertIs<ProviderMutationResult.Invalid>(
-            repo.updateProvider(UpdateProviderRequest(id = oauth.id, baseUrl = "https://custom.invalid"), now),
+            repo.updateProvider(UpdateProviderRequest(id = oauth.id, expectedGeneration = oauth.generation, baseUrl = "https://custom.invalid"), now),
         )
         assertIs<ProviderMutationResult.Invalid>(
-            repo.updateProvider(UpdateProviderRequest(id = oauth.id, apiKey = "sk-invalid"), now),
+            repo.updateProvider(UpdateProviderRequest(id = oauth.id, expectedGeneration = oauth.generation, apiKey = "sk-invalid"), now),
         )
+        val oauthUpdated = assertIs<ProviderMutationResult.Success>(
+            repo.updateProvider(
+                UpdateProviderRequest(
+                    id = oauth.id,
+                    expectedGeneration = oauth.generation,
+                    extraModelIds = listOf(OpenAiModelId("oauth-extra")),
+                    modelOverrides = listOf(ProviderModelOverrideRule(pattern = "gpt-6*", contextWindow = 256_000L)),
+                ),
+                now,
+            ),
+        ).record
+        assertEquals(listOf(OpenAiModelId("oauth-extra")), oauthUpdated.extraModelIds)
+        assertEquals(1, oauthUpdated.modelOverrides.size)
     }
 
-    test("reference closure clears toolRouting on delete/disable and deterministically falls back newSession and sessionTitle") {
+    test("provider reference closure disables title generation without falling back") {
         coroutineScope {
             val clock = MutableClock(Instant.parse("2026-12-08T00:00:00Z"))
             val repo = InMemoryProviderRepository()
@@ -163,6 +222,14 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                     OpenAiOAuthTarget.CreateNew("p1-oauth"),
                     providerTokens("acct-1", "p1@example.com", "plus", "acc-1", "ref-1", clock.now() + 2.hours),
                 )
+                assertEquals(p1.id, unified.backendStore.settings.value.sessionTitle.providerId)
+                assertNotNull(store.resolveSessionTitleTarget())
+                unified.backendStore.update { it.copy(sessionTitle = it.sessionTitle.copy(providerId = null)) }
+                store.commitOAuthLogin(
+                    OpenAiOAuthTarget.Relogin(p1.id),
+                    providerTokens("acct-1", "p1@example.com", "plus", "acc-1b", "ref-1b", clock.now() + 2.hours),
+                )
+                assertNull(store.resolveSessionTitleTarget())
                 // Second provider (CodexApi with Llm + Image) created afterwards.
                 clock.current += 1.hours
                 val p2 = store.upsertCodexApiProvider(
@@ -173,6 +240,8 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                         capabilities = setOf(ProviderCapability.Llm, ProviderCapability.Image),
                     ),
                 )
+                assertNull(unified.backendStore.settings.value.sessionTitle.providerId)
+                assertNull(store.resolveSessionTitleTarget())
 
                 // Explicit settings pointing toolRouting and session defaults at p1.
                 unified.backendStore.update { current ->
@@ -185,9 +254,11 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 }
 
                 // 1. Disabling WebSearch + Image on p1 clears toolRouting to null without touching LLM defaults.
+                val p1Gen = requireNotNull(store.getProviderRecord(p1.id)).generation
                 store.updateProvider(
                     UpdateProviderRequest(
                         id = p1.id,
+                        expectedGeneration = p1Gen,
                         capabilities = setOf(ProviderCapability.Llm),
                     ),
                 )
@@ -197,7 +268,7 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 assertEquals(p1.id, (afterToolDisable.newSession.providerConfig as AgentProviderSelection.Responses).providerId)
                 assertEquals(p1.id, afterToolDisable.sessionTitle.providerId)
 
-                // Point image routing to p2 and verify p1 delete falls back newSession & sessionTitle to p2.
+                // Only newSession falls back after p1 is deleted.
                 unified.backendStore.update { current ->
                     current.copy(toolRouting = current.toolRouting.copy(imageProviderId = p2.id))
                 }
@@ -206,15 +277,18 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 assertNull(afterDeleteP1.toolRouting.webSearchProviderId)
                 assertEquals(p2.id, afterDeleteP1.toolRouting.imageProviderId)
                 assertEquals(p2.id, (afterDeleteP1.newSession.providerConfig as AgentProviderSelection.Responses).providerId)
-                assertEquals(p2.id, afterDeleteP1.sessionTitle.providerId)
+                assertNull(afterDeleteP1.sessionTitle.providerId)
+                assertNull(store.resolveSessionTitleTarget())
 
                 // Explicit deleted providerId must NEVER silently drift when resolving execution target.
                 assertNull(store.resolveLlmExecutionTarget(p1.id))
 
                 // 2. Disabling Llm on p2 (leaving Image only) clears newSession & sessionTitle to null while keeping image routing.
-                store.updateProvider(
+                unified.backendStore.update { it.copy(sessionTitle = it.sessionTitle.copy(providerId = p2.id)) }
+                val p2ImageOnly = store.updateProvider(
                     UpdateProviderRequest(
                         id = p2.id,
+                        expectedGeneration = p2.generation,
                         capabilities = setOf(ProviderCapability.Image),
                     ),
                 )
@@ -223,6 +297,16 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                 assertNull((afterLlmDisable.newSession.providerConfig as AgentProviderSelection.Responses).providerId)
                 assertNull(afterLlmDisable.sessionTitle.providerId)
                 assertNull(store.resolveLlmExecutionTarget(p2.id))
+                assertNull(store.resolveSessionTitleTarget())
+                store.updateProvider(
+                    UpdateProviderRequest(
+                        id = p2.id,
+                        expectedGeneration = p2ImageOnly.generation,
+                        capabilities = setOf(ProviderCapability.Image, ProviderCapability.Llm),
+                    ),
+                )
+                assertEquals(p2.id, unified.backendStore.settings.value.sessionTitle.providerId)
+                assertNotNull(store.resolveSessionTitleTarget())
 
                 // 3. Deleting p2 clears imageProviderId to null as well.
                 assertTrue(store.deleteProvider(p2.id))
@@ -344,6 +428,85 @@ val backendProviderStoreTest by testSuite(compartment = { TestCompartment.RealTi
                     "recovered-access",
                     assertIs<OpenAiAuthState.Authenticated>(store.defaultAuthState.value).credentials.accessToken,
                 )
+            } finally {
+                store.close()
+            }
+        }
+    }
+
+    test("non-LLM providers skip /models polling and modelOverrides apply at read boundary without polluting BaseCatalog") {
+        coroutineScope {
+            val clock = MutableClock(Instant.parse("2026-12-08T00:00:00Z"))
+            val repo = InMemoryProviderRepository()
+            val unified = UnifiedSettingsStore.open(InMemoryUnifiedSettingsPersistence(), defaultBackendSettings())
+            val fetchedBaseUrls = mutableListOf<String>()
+            val store = BackendProviderStore(
+                owner = this,
+                repository = repo,
+                settingsStore = unified.backendStore,
+                loginClient = ControlledRefreshLoginClient(),
+                openAiClient = mockOpenAiClient {
+                    fetchModelCatalogWithTarget { target ->
+                        target?.baseUrl?.let(fetchedBaseUrls::add)
+                        OpenAiModelCatalogFetchResult.Success(
+                            ModelsResponse(
+                                listOf(
+                                    ModelInfo(
+                                        slug = OpenAiModelId("gpt-6-sol"),
+                                        displayName = "GPT-6-Sol",
+                                        contextWindow = 272_000L,
+                                    ),
+                                ),
+                            ),
+                        )
+                    }
+                },
+                clock = clock,
+                waitMaintenance = { awaitCancellation() },
+            )
+            try {
+                store.start()
+                val imageOnly = store.upsertCodexApiProvider(
+                    UpsertCodexApiProviderRequest(
+                        label = "image-only",
+                        baseUrl = "https://image-only.invalid/v1",
+                        apiKey = "sk-image-only",
+                        capabilities = setOf(ProviderCapability.Image),
+                    ),
+                )
+                val llmRelay = store.upsertCodexApiProvider(
+                    UpsertCodexApiProviderRequest(
+                        label = "llm-relay",
+                        baseUrl = "https://llm-relay.invalid/v1",
+                        apiKey = "sk-llm-relay",
+                        capabilities = setOf(ProviderCapability.Llm),
+                        extraModelIds = listOf(OpenAiModelId("custom-extra")),
+                        modelOverrides = listOf(
+                            ProviderModelOverrideRule(pattern = "gpt-6-sol", contextWindow = 128_000L),
+                            ProviderModelOverrideRule(pattern = "custom-*", contextWindow = 64_000L),
+                        ),
+                    ),
+                )
+
+                // Wait for LLM relay fetch to complete
+                val catalogs = store.providerCatalogs.first { entries ->
+                    entries.firstOrNull { it.provider.id == llmRelay.id }?.catalogStatus?.lastSucceededAt != null
+                }
+
+                // Image-only provider MUST NOT have triggered /models fetch and returns Unavailable on manual refresh
+                assertFalse("https://image-only.invalid/v1" in fetchedBaseUrls)
+                assertTrue("https://llm-relay.invalid/v1" in fetchedBaseUrls)
+                assertNull(store.catalogManager.storeOrNull(imageOnly.id))
+                assertEquals(ModelCatalogRefreshOutcome.Unavailable, store.refreshProviderModelCatalog(imageOnly.id).outcome)
+
+                // Wire ProviderCatalogEntry carries un-overridden baseModels, while .models and resolveModelInfo apply overrides
+                val relayEntry = catalogs.single { it.provider.id == llmRelay.id }
+                assertEquals(272_000L, relayEntry.baseModels.first { it.slug == OpenAiModelId("gpt-6-sol") }.contextWindow)
+                assertEquals(128_000L, relayEntry.models.first { it.slug == OpenAiModelId("gpt-6-sol") }.contextWindow)
+                assertEquals(128_000L, store.resolveModelInfo(llmRelay.id, OpenAiModelId("gpt-6-sol")).contextWindow)
+                // Exact rule "gpt-6-sol" must NOT leak to unlisted suffix "gpt-6-sol-preview"
+                assertEquals(272_000L, store.resolveModelInfo(llmRelay.id, OpenAiModelId("gpt-6-sol-preview")).contextWindow)
+                assertEquals(64_000L, store.resolveModelInfo(llmRelay.id, OpenAiModelId("custom-extra")).contextWindow)
             } finally {
                 store.close()
             }

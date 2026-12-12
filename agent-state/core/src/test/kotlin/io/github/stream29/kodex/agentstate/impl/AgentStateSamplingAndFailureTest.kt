@@ -9,7 +9,6 @@ import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
@@ -171,7 +170,7 @@ val agentStateSamplingAndFailureTest by testSuite {
         }
     }
 
-    test("settings CAS fences in-flight sampling and a safe-point switch applies to the next request") {
+    test("settings CAS preserves in-flight sampling and a safe-point switch applies to the next request") {
         coroutineScope {
             val storage = testStateStorage()
             val model = OpenAiModelId("updated-model")
@@ -207,9 +206,9 @@ val agentStateSamplingAndFailureTest by testSuite {
                 } finally {
                     release.complete(Unit)
                 }
-                assertIs<MainTrackFrontierMismatchException>(first.await().exceptionOrNull())
-                assertEquals(at + 1, storage.currentHead().headIndex)
-                assertEquals(AgentState.UserMessage, storage.testState())
+                assertEquals(RequestFinish.Finish, first.await().getOrThrow())
+                assertEquals(at + 2, storage.currentHead().headIndex)
+                assertEquals(AgentState.AssistantFinal, storage.testState())
 
                 val binding = updated.responsesRunner.providerConfig.copy(model = model)
                 val switched = assertIs<SwitchLlmResult.Applied>(
@@ -312,7 +311,7 @@ val agentStateSamplingAndFailureTest by testSuite {
                 id = "resp_failed_fixture",
             ),
         )
-        mockOpenAiClient {
+        val failure = mockOpenAiClient {
             createResponse { request ->
                 assertEquals(question.toResponseHistoryItems(), request.input)
                 flowOf(event)
@@ -322,9 +321,10 @@ val agentStateSamplingAndFailureTest by testSuite {
             assertFailsWith<IllegalStateException> { execution.request() }
         }
         assertEquals(emptyList(), storage.recordsOf(AgentCommitType.Retry))
-        val saved = assertIs<StableError>(storage.recordsOf(AgentCommitType.Error).single())
+        assertEquals(emptyList(), storage.recordsOf(AgentCommitType.Error))
+        val failureMessage = requireNotNull(failure.message)
         for (detail in listOf("ResponseFailed", "vendor_code", "vendor_type", "vendor message", "resp_failed_fixture")) {
-            assertContains(saved.message, detail)
+            assertContains(failureMessage, detail)
         }
         assertEquals(AgentState.ToolPending(listOf(pending)), storage.testState())
         val diagnostic = requireNotNull(event.toFailureDiagnostic())
@@ -359,9 +359,7 @@ val agentStateSamplingAndFailureTest by testSuite {
         }
         assertEquals(1, attempts)
         assertEquals(emptyList(), storage.recordsOf(AgentCommitType.Retry))
-        val saved = assertIs<StableError>(storage.recordsOf(AgentCommitType.Error).single())
-        assertContains(saved.message, "vendor message")
-        assertContains(saved.message, "content_policy_violation")
+        assertEquals(emptyList(), storage.recordsOf(AgentCommitType.Error))
     }
 
     test("retry exhaustion retains the last Responses diagnostic and nested transport cause") {
@@ -374,7 +372,7 @@ val agentStateSamplingAndFailureTest by testSuite {
             errorMessage = "provider transport detail",
         )
         val transport = OpenAiRetryableStreamException(diagnostic, root)
-        mockOpenAiClient {
+        val failure = mockOpenAiClient {
             createResponse { _ ->
                 flow {
                     attempts++
@@ -386,15 +384,17 @@ val agentStateSamplingAndFailureTest by testSuite {
             execution.state.consumeSteer(listOf(testUserMessage("test retry")))
             val failure = assertFailsWith<IllegalStateException> { execution.request() }
             val carrier = assertIs<OpenAiFailureDiagnosticCarrier>(failure)
-            assertEquals(3, carrier.retries)
+            assertEquals(6, carrier.retries)
             assertEquals(diagnostic, carrier.failureDiagnostic)
             assertSame(transport, failure.cause?.cause)
             assertSame(root, transport.cause)
+            failure
         }
-        assertEquals(4, attempts)
-        val saved = assertIs<StableError>(storage.recordsOf(AgentCommitType.Error).single())
+        assertEquals(7, attempts)
+        assertEquals(emptyList(), storage.recordsOf(AgentCommitType.Error))
+        val failureMessage = requireNotNull(failure.message)
         for (detail in listOf("retries exhausted", "request-last", "provider transport detail", "EOFException", "peer closed")) {
-            assertContains(saved.message, detail)
+            assertContains(failureMessage, detail)
         }
     }
 
@@ -423,7 +423,7 @@ val agentStateSamplingAndFailureTest by testSuite {
         assertEquals(listOf(1, 2), retries.map { it.attempt })
         assertContains(retries[0].message, "ServerError")
         assertContains(retries[1].message, "without a terminal response")
-        assertContains(assertIs<StableError>(storage.recordsOf(AgentCommitType.Error).single()).message, "max_output_tokens")
+        assertEquals(emptyList(), storage.recordsOf(AgentCommitType.Error))
         val diagnostic = requireNotNull(incomplete.toFailureDiagnostic())
         assertEquals(OpenAiFailureTermination.ResponseIncomplete, diagnostic.termination)
         assertEquals(OpenAiFailureReason.MaxOutputTokens, diagnostic.reason)

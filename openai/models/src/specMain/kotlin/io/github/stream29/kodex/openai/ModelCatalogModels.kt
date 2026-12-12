@@ -144,10 +144,28 @@ public fun ModelInfo.resolvedAutoCompactionTokenLimit(configuredLimit: Long?): L
 }
 
 /**
+ * Resolves the single repository-wide auto-compaction token threshold for this
+ * model and an optional session-level [sessionLimit].
+ *
+ * An explicit [sessionLimit] replaces [ModelInfo.autoCompactionTokenLimit]
+ * rather than taking the minimum against it, then remains bounded by both the
+ * 90% nominal-context cap and [effectiveContextWindow].
+ */
+public fun ModelInfo.compactionThreshold(sessionLimit: Long? = null): Long? {
+    val autoLimit = resolvedAutoCompactionTokenLimit(sessionLimit)
+    val effectiveWindow = effectiveContextWindow()
+    return when {
+        autoLimit == null -> effectiveWindow
+        effectiveWindow == null -> autoLimit
+        else -> minOf(autoLimit, effectiveWindow)
+    }
+}
+
+/**
  * Calculates the remaining token budget before a runtime should compact.
  *
- * The result is the smaller remaining amount from the auto-compaction policy
- * and the effective context window, matching Codex's total-context policy.
+ * The result is the remaining amount until [compactionThreshold], matching
+ * Codex's total-context policy.
  */
 public fun ModelInfo.contextWindowTokenStatus(
     activeContextTokens: Long,
@@ -155,20 +173,13 @@ public fun ModelInfo.contextWindowTokenStatus(
 ): ModelContextWindowTokenStatus {
     val autoCompactionLimit = resolvedAutoCompactionTokenLimit(configuredAutoCompactionTokenLimit)
     val contextWindow = effectiveContextWindow()
-    val autoRemaining = autoCompactionLimit?.let { limit ->
-        (limit - activeContextTokens).coerceAtLeast(0L)
-    }
-    val contextRemaining = contextWindow?.let { limit ->
-        (limit - activeContextTokens).coerceAtLeast(0L)
-    }
+    val threshold = compactionThreshold(configuredAutoCompactionTokenLimit)
     return ModelContextWindowTokenStatus(
         activeContextTokens = activeContextTokens,
         autoCompactionTokenLimit = autoCompactionLimit,
         effectiveContextWindow = contextWindow,
-        tokensUntilCompaction = when {
-            autoRemaining == null -> contextRemaining
-            contextRemaining == null -> autoRemaining
-            else -> minOf(autoRemaining, contextRemaining)
+        tokensUntilCompaction = threshold?.let { limit ->
+            (limit - activeContextTokens).coerceAtLeast(0L)
         },
     )
 }

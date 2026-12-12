@@ -9,17 +9,3 @@ internal actual val shellHostPlatform: ShellHostPlatform
             else -> ShellHostPlatform.Linux
         }
     }
-
-internal fun Shell.jvmInvocation(
-    command: String,
-    login: Boolean,
-): ShellInvocation =
-    ShellInvocation(
-        executable = if (shellHostPlatform == ShellHostPlatform.Windows) {
-            path.toString().replace('/', '\\')
-        } else {
-            path.toString()
-        },
-        argumentsBeforeCommand = type.argumentsBeforeCommand(login),
-        command = command,
-    )

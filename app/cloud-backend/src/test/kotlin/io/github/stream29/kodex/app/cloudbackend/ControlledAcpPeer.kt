@@ -161,17 +161,33 @@ internal class ControlledAcpPeer(
         }
     }
 
-    suspend fun finish(request: Request, reason: String = "end_turn") =
-        reply(request, buildJsonObject { put("stopReason", reason) })
+    private val emittedTextRequests = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
 
-    suspend fun update(request: Request, update: JsonObject) = sendJson(request.bridgeId, buildJsonObject {
-        put("jsonrpc", "2.0")
-        put("method", "session/update")
-        put("params", buildJsonObject {
-            put("sessionId", request.sessionId)
-            put("update", update)
+    private fun requestKey(request: Request): String = "${request.bridgeId}:${request.message["id"]}"
+
+    suspend fun finish(request: Request, reason: String = "end_turn", allowEmpty: Boolean = false) {
+        if (reason == "end_turn" && !allowEmpty && requestKey(request) !in emittedTextRequests) {
+            update(request, buildJsonObject {
+                put("sessionUpdate", "agent_message_chunk")
+                put("content", buildJsonObject { put("type", "text"); put("text", "done") })
+            })
+        }
+        reply(request, buildJsonObject { put("stopReason", reason) })
+    }
+
+    suspend fun update(request: Request, update: JsonObject) {
+        if (update["sessionUpdate"]?.jsonPrimitive?.content == "agent_message_chunk") {
+            emittedTextRequests += requestKey(request)
+        }
+        sendJson(request.bridgeId, buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("method", "session/update")
+            put("params", buildJsonObject {
+                put("sessionId", request.sessionId)
+                put("update", update)
+            })
         })
-    })
+    }
 
     suspend fun disconnect(request: Request) =
         sendControl(EnvironmentControlFrame.AcpBridgeStatePush(generation, request.bridgeId, AcpBridgeState.Exited(23)))

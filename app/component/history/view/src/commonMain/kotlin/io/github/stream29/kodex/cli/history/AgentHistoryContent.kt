@@ -20,15 +20,17 @@ public actual fun AgentHistoryContent(
     val streaming = if (frame != null) frame.streaming else model.streamingItem.collectAsState().value
     val follows = model.followsLatest.collectAsState().value
     val effect = model.pendingScrollEffect.collectAsState().value
-    val pending = pendingTools.asReversed()
-    val newerKey = when {
-        window.hasNewer && load == AgentHistoryLoadState.Ready -> NewerHistoryDemandKey
-        load == AgentHistoryLoadState.LoadingNewer -> NewerHistoryLoadingKey
-        else -> null
+    // The live tail belongs after the newest committed item, not before a bounded
+    // window whose newer pages have not been loaded yet.
+    val showLiveTail = !window.hasNewer
+    val visibleStreaming = streaming.takeIf { showLiveTail }
+    val pending = if (showLiveTail) pendingTools.asReversed() else emptyList()
+    val visiblePendingFailure = pendingFailure.takeIf { showLiveTail }
+    val pendingFailureKey = visiblePendingFailure?.let {
+        HistoryMarkerKey(window.generation, HistoryMarker.PendingFailure)
     }
-    val pendingFailureKey = pendingFailure?.let { HistoryMarkerKey(window.generation, HistoryMarker.PendingFailure) }
-    val prefix = pending.size + (if (streaming == null) 0 else 1) +
-        (if (pendingFailureKey == null) 0 else 1) + (if (newerKey == null) 0 else 1)
+    val prefix = pending.size + (if (visibleStreaming == null) 0 else 1) +
+        (if (pendingFailureKey == null) 0 else 1)
     val marker = when (load) {
         AgentHistoryLoadState.Initializing -> HistoryMarker.Loading
         is AgentHistoryLoadState.Failed -> HistoryMarker.Failure
@@ -36,24 +38,22 @@ public actual fun AgentHistoryContent(
         else -> null
     }
     val markerKey = marker?.let { HistoryMarkerKey(window.generation, it) }
-    val latestKey = streaming?.historyIdentity()
+    val latestKey = visibleStreaming?.historyIdentity()
         ?: pendingFailureKey
         ?: pending.firstOrNull()?.let { PendingHistoryKey(window.generation, it.historyIdentity(0)) }
-        ?: newerKey
         ?: window.takeIf { it.size > 0 }?.peek(0)
         ?: markerKey
-        ?: if (load == AgentHistoryLoadState.LoadingOlder) OlderHistoryLoadingKey else null
     renderer.List(model, window, follows, effect, prefix, latestKey) { list ->
-        streaming?.let { output ->
+        visibleStreaming?.let { output ->
             list.Row(output.historyIdentity(), output.historyContentType()) {
                 renderer.StreamingItem(model, window.generation, output) {
                     HistoryStreamingContent(output, renderer) { renderer.streamingContentChanged(model) }
                 }
             }
         }
-        if (pendingFailure != null && pendingFailureKey != null) {
+        if (visiblePendingFailure != null && pendingFailureKey != null) {
             list.Row(pendingFailureKey, HistoryContentType.Marker) {
-                renderer.Marker("Could not read pending tools: ${pendingFailure.message}", true)
+                renderer.Marker("Could not read pending tools: ${visiblePendingFailure.message}", true, model::retry)
             }
         }
         pending.forEachIndexed { position, event ->
@@ -68,23 +68,18 @@ public actual fun AgentHistoryContent(
                 }
             }
         }
-        newerKey?.let { list.Row(it, HistoryContentType.Marker) {} }
         list.Committed(window, { it.historyContentType() }) { item ->
             renderer.StoredItem(item, window.generation, shellSessions)
         }
-        if (window.hasOlder && load == AgentHistoryLoadState.Ready) {
-            list.Row(OlderHistoryDemandKey, HistoryContentType.Marker) {}
-        }
         when (load) {
-            AgentHistoryLoadState.LoadingOlder -> list.Row(OlderHistoryLoadingKey, HistoryContentType.Marker) {}
-            AgentHistoryLoadState.LoadingNewer -> Unit
+            AgentHistoryLoadState.LoadingOlder, AgentHistoryLoadState.LoadingNewer -> Unit
             AgentHistoryLoadState.Initializing -> list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
                 renderer.Marker("Loading history…", false)
             }
             is AgentHistoryLoadState.Failed -> list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
-                renderer.Marker("History error: ${load.message}", true)
+                renderer.Marker("History error: ${load.message}", true, model::retry)
             }
-            AgentHistoryLoadState.Ready -> if (streaming == null && pending.isEmpty() && pendingFailure == null &&
+            AgentHistoryLoadState.Ready -> if (visibleStreaming == null && pending.isEmpty() && visiblePendingFailure == null &&
                 marker == HistoryMarker.Empty
             ) {
                 list.Row(checkNotNull(markerKey), HistoryContentType.Marker) {
@@ -140,10 +135,6 @@ private class StreamingHistoryKey(private val events: Any) {
     override fun hashCode(): Int = 0
 }
 private data class HistoryMarkerKey(val generation: Long, val marker: HistoryMarker)
-private data object OlderHistoryDemandKey
-private data object OlderHistoryLoadingKey
-private data object NewerHistoryDemandKey
-private data object NewerHistoryLoadingKey
 private data object StreamingStartedHistoryKey
 private data object CompactingHistoryKey
 private enum class HistoryMarker { Loading, Failure, PendingFailure, Empty }

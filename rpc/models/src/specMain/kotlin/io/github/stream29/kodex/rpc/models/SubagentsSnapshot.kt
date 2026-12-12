@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
@@ -25,7 +26,18 @@ public data class SubagentSummary(
     public val providerConfig: AgentProviderConfig,
     public val status: TaskSessionStatus,
     public val running: Boolean,
-    public val completed: Boolean,
+    public val completionStatus: AgentCompletionOutcome?,
     public val updatedAt: Instant?,
     public val online: Boolean,
-)
+) {
+    public val completed: Boolean get() = completionStatus != null
+
+    public constructor(
+        agentId: AgentId, parentAgentId: AgentId?, rootAgentId: AgentId, name: String?, cwd: AgentCwd,
+        providerConfig: AgentProviderConfig, status: TaskSessionStatus, running: Boolean, completed: Boolean,
+        updatedAt: Instant?, online: Boolean,
+    ) : this(
+        agentId, parentAgentId, rootAgentId, name, cwd, providerConfig, status, running,
+        AgentCompletionOutcome.Success.takeIf { completed }, updatedAt, online,
+    )
+}

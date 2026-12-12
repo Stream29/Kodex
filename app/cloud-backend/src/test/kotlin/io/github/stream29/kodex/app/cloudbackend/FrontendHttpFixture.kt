@@ -324,7 +324,11 @@ internal class FrontendHttpFixture(
         unary(StatelessAgentRoutes.completeAgent) { p, body ->
             requireAgent(p.agentId)
             boundInvocation.set(body.expectedInvocationId)
-            AgentCompletionReceipt(p.agentId)
+            AgentCompletionReceipt(p.agentId, body.outcome)
+        }
+        unary(StatelessAgentRoutes.reopenAgent) { p, _ ->
+            requireAgent(p.agentId)
+            io.github.stream29.kodex.rpc.models.AgentReopenReceipt(p.agentId, true)
         }
         unary(GlobalBusinessRoutes.spawnSession) { _, body ->
             boundInvocation.set(body.source?.invocationId ?: rejectBusiness(BusinessErrorCode.INVALID_REQUEST))

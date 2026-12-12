@@ -24,26 +24,26 @@ public actual fun AgentPageContent(
         val coreSync = viewModel.coreSync.collectAsState().value
         val coreReady = coreSync == AgentCoreSyncState.Ready
         val turnState = viewModel.turnState.collectAsState().value
-        val feedback = viewModel.timelineControlFeedback.collectAsState().value?.statusLabel()
+        val timelineCommandInProgress = viewModel.timelineCommandInProgress.collectAsState().value
         val actions = state.runtimeControls(turnState)
         val pendingSteer = viewModel.pendingSteer.collectAsState().value
         val pendingRequest = viewModel.requestUserInput.state.collectAsState().value as? RequestUserInputState.Pending
         val settings = viewModel.settings.collectAsState().value
         val pendingWorkspace = viewModel.pendingWorkspace.collectAsState().value
-        val workspaceSnapshot = pendingWorkspace ?: viewModel.workspace.collectAsState().value
+        val workspaceSnapshot = pendingWorkspace ?: settings.cwd
         val tokenCount = viewModel.tokenCount.collectAsState().value
         val llmRequestMeta = viewModel.llmRequestMeta.collectAsState().value
         val models = viewModel.models.collectAsState().value
+        val providerCatalog = viewModel.providerCatalog.collectAsState().value
         val latestResponseTpsSample = viewModel.latestResponseTpsSample.collectAsState().value
-        val metrics = remember(tokenCount, llmRequestMeta, settings.runner, models, latestResponseTpsSample) {
-            agentPageStatusMetrics(tokenCount, settings.runner, models, latestResponseTpsSample, llmRequestMeta)
+        val metrics = remember(tokenCount, llmRequestMeta, settings.runner, models, providerCatalog, latestResponseTpsSample) {
+            agentPageStatusMetrics(tokenCount, settings.runner, models, latestResponseTpsSample, llmRequestMeta, providerCatalog)
         }
         val composer = viewModel.composer.state.collectAsState().value
         val duration = viewModel.history.activeTurnDuration.collectAsState().value
         val followsLatest = viewModel.history.followsLatest.collectAsState().value
-        val rawEnvironmentId = viewModel.environmentId.collectAsState().value
-        val environmentId = (workspaceSnapshot?.environmentId ?: rawEnvironmentId).trim()
-        val effectiveSettings = if (workspaceSnapshot != null && workspaceSnapshot != settings.cwd) {
+        val environmentId = workspaceSnapshot.environmentId
+        val effectiveSettings = if (workspaceSnapshot != settings.cwd) {
             settings.copy(cwd = workspaceSnapshot)
         } else {
             settings
@@ -60,7 +60,7 @@ public actual fun AgentPageContent(
             environment = environment,
             coreSync = coreSync,
             providerSelectionRequired = pendingWorkspace != null,
-            timelineControlFeedback = feedback,
+            timelineCommandInProgress = timelineCommandInProgress,
         )
         renderer.Frame(inputs) { slots ->
             val editable = canEditHistory(coreSync, turnState)
@@ -71,13 +71,14 @@ public actual fun AgentPageContent(
             if (pendingSteer.isNotEmpty()) slots.PendingSteer()
             AgentHistorySeparatorContent(duration.takeIf { coreReady }, !followsLatest, viewModel.history::requestScrollToLatest, renderer.separator)
             slots.Composer(viewModel.composer, newLineKey, autoFocus = !coreReady || pendingRequest == null)
-            renderAgentRuntimeStatus(
-                viewModel, actions, feedback, effectiveSettings, metrics, renderer.status,
-                onBrowseWorkingDirectory, onOpenSettings,
-                environmentId = environmentId,
-                environment = environment,
-                coreSync = coreSync,
-            )
+            renderer.status?.let { status ->
+                renderAgentRuntimeStatus(
+                    viewModel, actions, timelineCommandInProgress, effectiveSettings, metrics, status,
+                    onBrowseWorkingDirectory, onOpenSettings,
+                    environment = environment,
+                    coreSync = coreSync,
+                )
+            }
         }
     }
 }

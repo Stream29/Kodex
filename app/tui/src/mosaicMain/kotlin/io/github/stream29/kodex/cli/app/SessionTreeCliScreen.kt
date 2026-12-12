@@ -28,7 +28,7 @@ import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
-import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
@@ -36,8 +36,12 @@ import io.github.stream29.kodex.app.application.contract.FrontendToast
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.components.TuiTheme
+import io.github.stream29.kodex.cli.components.TuiButton
+import io.github.stream29.kodex.cli.components.rememberScrollState
+import io.github.stream29.kodex.cli.components.verticalScroll
+import io.github.stream29.kodex.cli.components.wrapToTerminalWidth
 import io.github.stream29.kodex.cli.components.tuiColorSchemeFor
-import io.github.stream29.kodex.cli.schedules.rememberMosaicSchedulesCatalog
+import io.github.stream29.kodex.cli.schedules.rememberMosaicSchedulesSidebar
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsContent
 import io.github.stream29.kodex.cli.sessioncatalog.TasksCatalogContent
 import io.github.stream29.kodex.cli.sessioncatalog.rememberMosaicSessionGroupsRenderer
@@ -49,6 +53,21 @@ import io.github.stream29.kodex.cli.settings.ToolWindowSide
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+
+@Composable
+internal fun PersistedStatus(detail: String, onRetry: (() -> Unit)?, columns: Int, rows: Int) {
+    if (columns <= 0 || rows <= 0) return
+    val lines = remember(detail, columns) { detail.wrapToTerminalWidth(columns) }
+    Column(Modifier.width(columns).height(rows)) {
+        if (onRetry != null) TuiButton("Retry", onClick = onRetry)
+        val textRows = rows - if (onRetry != null) 1 else 0
+        if (textRows > 0) {
+            Column(Modifier.width(columns).height(textRows).verticalScroll(rememberScrollState())) {
+                for (line in lines) Text(line)
+            }
+        }
+    }
+}
 
 @Composable
 public actual fun SessionTreeCliScreen(
@@ -71,16 +90,20 @@ public actual fun SessionTreeCliScreen(
     val tabProjection = frame.tabs
     val tabStates = tabProjection.tabs
     val selectedAgent = frame.selectedAgent
-    val activeLeft = sidebarConfiguration.activeLeft
-    val activeRight = sidebarConfiguration.activeRight
+    // Unsupported selections stay in settings but take up no space in the terminal.
+    val activeLeft = when (val tool = sidebarConfiguration.activeLeft) {
+        ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules -> tool
+        else -> null
+    }
+    val preferredRight = sidebarConfiguration.activeRight
     // Existing right-hand renderers still consume their body kind, not preference state.
-    val rightContent = when (activeRight) {
+    val rightContent = when (preferredRight) {
         ToolWindowId.HistoryIndex -> SidebarContent.HistoryIndex
         ToolWindowId.TerminalSessions -> SidebarContent.TerminalSessions
         else -> SidebarContent.None
     }
-    val subagentsSelected = activeRight == ToolWindowId.Subagents
-    val tuiActiveRight = activeRight.takeIf { subagentsSelected || rightContent != SidebarContent.None }
+    val subagentsSelected = preferredRight == ToolWindowId.Subagents
+    val activeRight = preferredRight.takeIf { subagentsSelected || rightContent != SidebarContent.None }
     val overlays = rememberApplicationOverlays(selectedAgent, SidebarContent.None, rightContent, popup)
     val historyRenderStates = rememberHistoryRenderStates(tabStates)
     val agentSummary = summarizeOpenAgents(tabStates)
@@ -103,7 +126,7 @@ public actual fun SessionTreeCliScreen(
     val targetSidebarColumns = resolveSessionSidebarColumns(
         columns = columns,
         leftColumns = if (activeLeft != null) leftSidebarPreferredColumns else 0,
-        rightColumns = if (tuiActiveRight != null) rightSidebarPreferredColumns else 0,
+        rightColumns = if (activeRight != null) rightSidebarPreferredColumns else 0,
     )
     val animatedLeftSidebarColumns by animateIntAsState(
         targetValue = targetSidebarColumns.left,
@@ -116,7 +139,7 @@ public actual fun SessionTreeCliScreen(
     val displayedSidebarColumns = resolveSessionSidebarColumns(
         columns = columns,
         leftColumns = if (activeLeft != null) leftSidebarResizeColumns ?: animatedLeftSidebarColumns else 0,
-        rightColumns = if (tuiActiveRight != null) rightSidebarResizeColumns ?: animatedRightSidebarColumns else 0,
+        rightColumns = if (activeRight != null) rightSidebarResizeColumns ?: animatedRightSidebarColumns else 0,
     )
     val leftSidebarColumns = displayedSidebarColumns.left
     val rightSidebarColumns = displayedSidebarColumns.right
@@ -129,7 +152,8 @@ public actual fun SessionTreeCliScreen(
     val composerFocusRequester = remember(selectedAgent) { FocusRequester() }
     val subagentsRailFocus = remember { FocusRequester() }
     val currentComposerFocusRequester by rememberUpdatedState(composerFocusRequester)
-    val runtimeConfiguration = selectedAgent?.runtimeConfiguration
+    val activeNewSession = if (navigation.selection == ApplicationTabSelection.NewSession) viewModel.newSession else null
+    val runtimeConfiguration = selectedAgent?.runtimeConfiguration ?: activeNewSession?.runtimeConfiguration
     val runtimeDropdowns = RuntimeConfigurationDropdowns.remember(runtimeConfiguration)
 
     fun runWindowCommand(command: suspend () -> Unit) {
@@ -223,7 +247,14 @@ public actual fun SessionTreeCliScreen(
                 )
             } else null
             val schedulesRenderer = if (leftPanelVisible && activeLeft == ToolWindowId.Schedules) {
-                viewModel.schedulesCatalog?.let { rememberMosaicSchedulesCatalog(it, onOperationFailure) }
+                viewModel.schedulesCatalog?.let {
+                    rememberMosaicSchedulesSidebar(
+                        it,
+                        environments = viewModel.sessionCatalog?.environments?.collectAsState()?.value.orEmpty(),
+                        onCollapse = { collapseWindow(ToolWindowSide.Left) },
+                        onFailure = onOperationFailure,
+                    )
+                }
             } else null
             Column(modifier = Modifier.width(columns).height(rows)) {
                 MosaicApplicationTabBar(
@@ -234,7 +265,7 @@ public actual fun SessionTreeCliScreen(
                     onOpenTabMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
                 )
                 if (rows >= ApplicationTopBarRows) {
-                    ToolWindowBar(terminal.size.columns, activeLeft, tuiActiveRight, onToggle = { id ->
+                    ToolWindowBar(terminal.size.columns, activeLeft, activeRight, onToggle = { id ->
                         if (id.side == ToolWindowSide.Right) overlays.clearSide(SessionSidebarSide.Right)
                         runWindowCommand {
                             sidebarSettings.toggle(id)
@@ -334,23 +365,27 @@ public actual fun SessionTreeCliScreen(
                                         columns = contentColumns,
                                         rows = contentRows,
                                         newLineKey = currentNewLineKey,
+                                        dropdowns = runtimeDropdowns,
                                         onSubmit = submit,
                                         onBrowseWorkingDirectory = { rootActions.browseWorkingDirectory(draft) },
                                         onOpenSettings = { rootActions.openSettings(null) },
-                                        onOperationFailure = onOperationFailure,
-                                        isConfigurationCurrent = {
-                                            viewModel.navigation.value.selection == ApplicationTabSelection.NewSession
-                                        },
                                     )
                                 },
                                 agentTab = { selected ->
                                     ApplicationPersistedSurfaceContent(frame, agent = { agent ->
                                         val pageTarget = rememberAgentPageActionTarget(selected, agent)
+                                        val hasParent = selected.agentId in navigation.parentAgentIds
+                                        Column(Modifier.width(contentColumns).height(contentRows)) {
+                                        if (hasParent && contentRows > 0) {
+                                            AgentParentNavigation(viewModel, pageTarget, onOperationFailure) { label, onReturn ->
+                                                TuiButton(label, onClick = onReturn)
+                                            }
+                                        }
                                         AgentRuntimeScreen(
                                             viewModel = agent,
                                             historyViewState = historyRenderStateFor(historyRenderStates, agent.history),
                                             columns = contentColumns,
-                                            rows = contentRows,
+                                            rows = (contentRows - if (hasParent) 1 else 0).coerceAtLeast(0),
                                             newLineKey = currentNewLineKey,
                                             dropdowns = runtimeDropdowns,
                                             composerFocusRequester = composerFocusRequester,
@@ -365,7 +400,7 @@ public actual fun SessionTreeCliScreen(
                                                 )))
                                             },
                                             onBrowseWorkingDirectory = {
-                                                if (agent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
+                                                if (agent.coreSync.value == AgentCoreSyncState.Ready) {
                                                     rootActions.browseAgentWorkingDirectory(pageTarget)
                                                 }
                                             },
@@ -373,7 +408,10 @@ public actual fun SessionTreeCliScreen(
                                                 rootActions.openAgentSettings(pageTarget)
                                             },
                                         )
-                                    }, status = { Text(it) })
+                                        }
+                                    }, status = { detail, onRetry ->
+                                        PersistedStatus(detail, onRetry, contentColumns, contentRows)
+                                    })
                                 },
                             )
                         }
@@ -516,9 +554,16 @@ public actual fun SessionTreeCliScreen(
                     viewModel = runtimeConfiguration,
                     dropdowns = runtimeDropdowns,
                     onOperationFailure = onOperationFailure,
-                    isCurrent = {
-                        val tab = navigation.selectedTab
-                        tab != null && viewModel.navigation.value.selectedTab === tab && tab.agent.value === selectedAgent
+                    isCurrent = if (selectedAgent != null) {
+                        {
+                            val tab = navigation.selectedTab
+                            tab != null && viewModel.navigation.value.selectedTab === tab && tab.agent.value === selectedAgent
+                        }
+                    } else {
+                        {
+                            viewModel.navigation.value.selection == ApplicationTabSelection.NewSession &&
+                                viewModel.newSession === activeNewSession
+                        }
                     },
                 )
             }

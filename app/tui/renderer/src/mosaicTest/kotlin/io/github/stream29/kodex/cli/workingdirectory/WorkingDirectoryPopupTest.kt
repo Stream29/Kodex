@@ -14,8 +14,14 @@ import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.pathpicker.contract.*
 import io.github.stream29.kodex.app.workingdirectory.createWorkingDirectoryViewModel
+import io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryDependencies
 import io.github.stream29.kodex.cli.components.TuiPopupHost
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -25,6 +31,40 @@ import kotlinx.io.files.Path
 import kotlin.test.*
 
 val workingDirectoryPopupTest by testSuite {
+    test("revoked workspace with no online environments cannot confirm") {
+        val environmentId = "internal-revoked"
+        val environment = EnvironmentDescriptor(
+            EnvironmentId(environmentId), "Build VM", OsPlatform.Windows, "", EnvironmentCapabilities(),
+            EnvironmentStatus.Revoked,
+        )
+        val path = "C:\\Work tree"
+        val browser = RenderBrowser(DirectoryPickerLoadState.Failed(1, path, DirectoryPickerFailure.FileSystem("raw error")))
+        var selections = 0
+        val vm = createWorkspaceDirectoryViewModel(
+            environmentId, path, MutableStateFlow(listOf(environment)), true, { _, _ -> browser },
+        ) { _, _ -> selections++ }
+        try {
+            runMosaicTest {
+                val snapshot = setContentAndSnapshot {
+                    io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                        Box {
+                            TuiPopupHost(Modifier.width(90).height(24)) {
+                                WorkingDirectoryPopup(vm, {}, {})
+                            }
+                        }
+                    }
+                }
+                assertTrue("No online environments" in snapshot, snapshot)
+                assertTrue("C:\\Work tree" in snapshot, snapshot)
+                assertFalse("Build VM:C:\\Work tree" in snapshot, snapshot)
+                assertTrue("Revoked" in snapshot, snapshot)
+                assertFalse(environmentId in snapshot, snapshot)
+                assertFalse("raw error" in snapshot, snapshot)
+                assertFalse(vm.select(browser, path), "Commit must also reject the revoked host")
+                assertEquals(0, selections)
+            }
+        } finally { vm.close() }
+    }
     val path = "/browser"
     val cases = listOf(
         DirectoryPickerLoadState.Loading(1, path) to "Loading directories",

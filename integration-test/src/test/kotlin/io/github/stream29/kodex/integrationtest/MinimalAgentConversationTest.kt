@@ -2,7 +2,6 @@
 
 package io.github.stream29.kodex.integrationtest
 
-import io.github.stream29.kodex.utils.shellclient.default
 
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
@@ -65,15 +64,13 @@ import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolClient
 import io.github.stream29.kodex.tool.readmedia.ReadMediaTools
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecToolException
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalProcessSession
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalStart
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalToolException
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -192,7 +189,6 @@ private fun integrationRuntime(
             client = client,
             modelCatalog = modelCatalog,
             contextSettings = TestAgentContextSettings,
-            shellSettings = MutableStateFlow(IntegrationShellSettings),
             toolSetFactory = { state, _, _ ->
                 val tools = if (!enableMedia) emptyList() else listOf(ReadMediaTools.createTool(ReadMediaToolClient(
                     workingDirectoryProvider = {
@@ -205,17 +201,13 @@ private fun integrationRuntime(
         turnStore = turnStore,
     )
 
-private object IntegrationFixtureExecClient : UnifiedExecClient {
-    override val activeSessions = MutableStateFlow<Map<EnvironmentTerminalRef, UnifiedExecProcessSession>>(emptyMap())
+private object IntegrationFixtureExecClient : SpawnTerminalClient {
+    override val activeSessions = MutableStateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>>(emptyMap())
 
-    override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput =
-        throw UnifiedExecToolException("The integration fixture provides only media reading.")
+    override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart =
+        throw SpawnTerminalToolException("The integration fixture provides only media reading.")
 
     override fun close(): Unit = Unit
-}
-
-private data object IntegrationShellSettings : ShellSettings {
-    override val shell: Shell = Shell.default
 }
 
 private suspend fun OpenAiClient.collectResponseProbe(input: List<ResponseItem>): List<ResponsesStreamEvent> =

@@ -8,6 +8,7 @@ import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerLoadState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerState
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.pathpicker.contract.parentDirectory
+import io.github.stream29.kodex.app.workingdirectory.directoryDiagnostic
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -207,6 +208,11 @@ internal class DirectoryPickerViewModelImpl(
         }
     }
 
+    private fun directoryCallFailure(failure: Exception): DirectoryPickerFailure {
+        val target = environmentId.takeIf(String::isNotBlank)?.let { " on $it" }.orEmpty()
+        return DirectoryPickerFailure.FileSystem("Directory service request failed$target: ${failure.directoryDiagnostic()}")
+    }
+
     private companion object {
         const val InitialRequestId: Long = 1
     }
@@ -214,9 +220,6 @@ internal class DirectoryPickerViewModelImpl(
 
 private val unsupportedPathSpelling =
     DirectoryPickerFailure.FileSystem("Backend path spelling cannot be represented by this frontend.")
-private fun directoryCallFailure(failure: Exception): DirectoryPickerFailure =
-    DirectoryPickerFailure.FileSystem("Directory service request failed: $failure")
-
 private fun String.isRepresentablePath(): Boolean = isNotEmpty() && '\u0000' !in this
 
 private fun DirectoryPickerLoadState.failed(

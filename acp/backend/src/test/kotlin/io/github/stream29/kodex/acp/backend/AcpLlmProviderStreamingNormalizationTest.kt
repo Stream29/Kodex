@@ -2,24 +2,30 @@ package io.github.stream29.kodex.acp.backend
 
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import kotlin.test.assertFailsWith
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
+import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.StepStatus
@@ -39,6 +45,21 @@ import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcpLlmProviderStreamingNormalizationTest {
+    @Test
+    fun sessionInfoUpdateDoesNotChangeStoredSettings() = runTest {
+        val host = seededHost("ext-live")
+        val name = host.storage.getSettingsAt(host.storage.latestIndex()).name
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"session_info_update","title":"Ignored ACP title"}""")
+            answer(prompt, "Done")
+        })
+        withProvider(host, { wire }) { provider ->
+            assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Work"))))
+            assertEquals(name, host.storage.getSettingsAt(host.storage.latestIndex()).name)
+            assertTrue(host.history().none { it is StableError })
+        }
+    }
+
     @Test
     fun inProgressAskNeverPublishesAToolRowAndFollowingAssistantTextIsPreserved() = runTest {
         val host = seededHost("ext-live")
@@ -110,6 +131,71 @@ class AcpLlmProviderStreamingNormalizationTest {
     }
 
     @Test
+    fun completingAnOverlappingToolSettlesOnlyThatCallAndTurnEndRetiresTheOrphanBeforeFinalAnswer() = runTest {
+        val host = seededHost("ext-live")
+        val wire = ProviderWire()
+        withProvider(host, { wire }) { provider ->
+            val running = async { request(provider, host, host.accept(user("Run two tools"))) }
+            val prompt = wire.prompts.receive()
+            suspend fun pendingIds() = host.storage.getUnstableAtOrNull(host.storage.latestIndex())
+                .orEmpty().map { assertIs<PendingAcpToolCall>(it).toolCallId }
+
+            wire.update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"A","title":"First command","status":"in_progress"}""")
+            wire.update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"B","title":"Second command","status":"pending"}""")
+            wire.update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"B","status":"in_progress","title":"Second command running"}""")
+            runCurrent()
+            assertEquals(listOf("A", "B"), pendingIds())
+
+            wire.update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"B","status":"completed"}""")
+            wire.update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"B","status":"in_progress"}""")
+            wire.update(prompt.sid, """{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Continuing after B"}}""")
+            wire.update(prompt.sid, """{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done"}}""")
+            runCurrent()
+            assertEquals(listOf("A"), pendingIds())
+            val completed = host.history().filterIsInstance<StableAcpToolCall>().single()
+            assertEquals("B", completed.toolCallId)
+            assertEquals("completed", completed.status)
+            assertTrue(host.history().any { it is StableReasoning })
+
+            wire.complete(prompt, "end_turn")
+            assertEquals(RequestFinish.Finish, running.await())
+            assertEquals(emptyList(), pendingIds())
+            val commits = host.history()
+            val orphan = commits.filterIsInstance<StableAcpToolCall>().single { it.toolCallId == "A" }
+            assertEquals("failed", orphan.status)
+            assertTrue(orphan.summary.orEmpty().contains("end_turn"))
+            val final = commits.filterIsInstance<StableAssistantMessage>().single()
+            assertEquals(MessagePhase.FinalAnswer, final.phase)
+            assertEquals(listOf(ContentItem.OutputText("Done")), final.content)
+            assertTrue(commits.indexOf(orphan) < commits.indexOf(final))
+            assertTrue(commits.none { it is StableError })
+        }
+    }
+
+    @Test
+    fun cancelledPromptReplyRetiresAnOrphanWithoutMarkingPartialTextFinal() = runTest {
+        val host = seededHost("ext-live")
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"A","title":"First command","status":"in_progress"}""")
+            update(prompt.sid, """{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Partial answer"}}""")
+            complete(prompt, "cancelled")
+        })
+        withProvider(host, { wire }) { provider ->
+            val failure = assertFailsWith<IllegalStateException> {
+                request(provider, host, host.accept(user("Run command")))
+            }
+            val commits = host.history()
+            val orphan = commits.filterIsInstance<StableAcpToolCall>().single()
+            assertEquals("A", orphan.toolCallId)
+            assertEquals("failed", orphan.status)
+            assertTrue(host.storage.getUnstableAtOrNull(host.storage.latestIndex()).orEmpty().isEmpty())
+            assertEquals(MessagePhase.Commentary, commits.filterIsInstance<StableAssistantMessage>().single().phase)
+            assertTrue(failure.message.orEmpty().contains("cancelled"))
+            assertTrue(commits.none { it is StableError })
+        }
+    }
+
+    @Test
     fun commandNormalizationPreservesNonZeroExitAndStripsDecodedNul() = runTest {
         val host = TestHost(acpSettings())
         val wire = ProviderWire(onPrompt = { prompt ->
@@ -119,13 +205,15 @@ class AcpLlmProviderStreamingNormalizationTest {
         })
         withProvider(host, { wire }) { provider ->
             request(provider, host, host.accept(user("Run command")))
-            val pending = host.history().filterIsInstance<UnstableSnapshot>().flatMap { it.events }.filterIsInstance<PendingCommandExecution>().single()
-            val completed = host.history().filterIsInstance<StableCommandExecution>().single()
-            val args = assertIs<StableCommandExecutionAction.ExecCommand>(completed.action).arguments
+            val pending = host.history().filterIsInstance<UnstableSnapshot>().flatMap { it.events }.filterIsInstance<PendingSpawnTerminal>().single()
+            val completed = host.history().filterIsInstance<StableSpawnTerminal>().single()
+            val args = completed.arguments
             assertEquals(pending.callId, completed.callId)
-            assertEquals("printf test", args.command)
+            assertEquals("printf test", args.cmd)
             assertEquals("Print text", args.name)
-            val result = assertIs<StableCommandExecutionResult.Output>(completed.result).value
+            assertEquals(0L, args.timeout)
+            assertEquals(false, args.notifyOnExit)
+            val result = assertIs<StableSpawnTerminalResult.Output>(completed.result).value
             assertEquals(7, result.exitCode)
             assertEquals("ab\\u0000\npermission denied\nSpawn failed\n{\"code\":\"EACCES\"}", result.output)
         }
@@ -195,6 +283,11 @@ class AcpLlmProviderStreamingNormalizationTest {
             assertEquals(listOf(StepStatus.Completed, StepStatus.Completed, StepStatus.Pending), tool.arguments.plan.map { it.status })
             assertEquals("Build: failed\nOptional: skipped", tool.arguments.explanation)
             assertEquals(tool.arguments, host.settings().plan)
+            val planRow = host.storage.getCommitsIn(0..host.storage.latestIndex(), setOf(AgentCommitType.PlanUpdate))
+                .single { it.commit == tool }
+            val settlement = host.storage.getCommitsIn(planRow.index..planRow.index, AgentCommitType.All).map { it.commit }
+            assertTrue(settlement.filterIsInstance<UnstableSnapshot>().single().events.isEmpty())
+            assertEquals(tool.arguments, settlement.filterIsInstance<KodexAgentSettings>().single().plan)
         }
     }
 
@@ -231,8 +324,10 @@ class AcpLlmProviderStreamingNormalizationTest {
                 complete(prompt, reason)
             })
             withProvider(host, { wire }) { provider ->
-                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Answer"))))
-                assertTrue(host.history().filterIsInstance<StableError>().single().message.contains(reason))
+                val failure = assertFailsWith<IllegalStateException> {
+                    request(provider, host, host.accept(user("Answer")))
+                }
+                assertTrue(failure.message.orEmpty().contains(reason))
                 val partial = host.history().filterIsInstance<StableAssistantMessage>().single()
                 assertEquals(MessagePhase.Commentary, partial.phase)
                 assertEquals(listOf(ContentItem.OutputText("Partial answer")), partial.content)
@@ -241,17 +336,24 @@ class AcpLlmProviderStreamingNormalizationTest {
     }
 
     @Test
-    fun knownAgyQuotaNoticeIsTaggedAfterChunksAreAssembled() = runTest {
-        val host = TestHost(acpSettings())
-        val wire = ProviderWire(onPrompt = { prompt ->
-            update(prompt.sid, """{"sessionUpdate":"agent_message_chunk","content":{"text":"⚠ 5-hour third-"}}""")
-            answer(prompt, "party usage limit reached. Try again later.")
-        })
-        withProvider(host, { wire }, command = "agy") { provider ->
-            request(provider, host, host.accept(user("Work")))
-            val notice = host.history().filterIsInstance<StableAssistantMessage>().single()
-            assertEquals("quota_limit", notice.alertKind)
-            assertEquals(listOf(ContentItem.OutputText("⚠ 5-hour third-party usage limit reached. Try again later.")), notice.content)
+    fun knownAgyAlertsTerminateWithoutCommittingAnAssistantAnswer() = runTest {
+        for (body in listOf(
+            "Individual quota reached. Try again later.",
+            "5-hour third-party usage limit reached. Try again later.",
+            "failed to construct executor: complete diagnostic",
+        )) {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(onPrompt = { prompt ->
+                update(prompt.sid, """{"sessionUpdate":"agent_message_chunk","content":{"text":"⚠ "}}""")
+                answer(prompt, body)
+            })
+            withProvider(host, { wire }, command = "agy") { provider ->
+                val error = assertFailsWith<IllegalStateException> {
+                    request(provider, host, host.accept(user("Work")))
+                }
+                assertEquals("⚠ $body", error.message)
+                assertTrue(host.history().none { it is StableAssistantMessage })
+            }
         }
     }
 

@@ -1,21 +1,24 @@
 package io.github.stream29.kodex.app.mcpsettings
 
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
-import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
+import io.github.stream29.kodex.app.settings.contract.settingsDiagnostic
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpServerDraft
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 public actual fun createMcpSettingsViewModel(
@@ -29,10 +32,7 @@ private class DefaultMcpSettingsViewModel(
 ) : McpSettingsViewModel {
     private val owner = Job(ownerScope.coroutineContext[Job])
     private val scope = CoroutineScope(ownerScope.coroutineContext + owner)
-    private val mutable = MutableStateFlow(McpSettingsState(
-        servers = dependencies.servers.value,
-        operationFailure = dependencies.operationFailure.value,
-    ))
+    private val mutable = MutableStateFlow(McpSettingsState(servers = dependencies.servers.value))
     override val state: StateFlow<McpSettingsState> = mutable.asStateFlow()
     // Rendezvous: one Settings-lifetime consumer, no global replay or durable URL queue.
     private val effectChannel = Channel<McpSettingsEffect>()
@@ -53,9 +53,6 @@ private class DefaultMcpSettingsViewModel(
                 )
             }
         }
-        scope.launch {
-            dependencies.operationFailure.collect { mutable.value = mutable.value.copy(operationFailure = it) }
-        }
         owner.invokeOnCompletion { close() }
         if (!owner.isActive) close()
     }
@@ -67,15 +64,22 @@ private class DefaultMcpSettingsViewModel(
         clearDialog()
         mutable.value = mutable.value.copy(dialog = McpSettingsDialog.Details(McpDialogToken(), server))
     }
-    private fun detail(token: McpDialogToken): McpServerSettingsState? =
+    private fun detail(token: McpDialogToken): McpSettingsDialog.Details? =
         (mutable.value.dialog as? McpSettingsDialog.Details)
-            ?.takeIf { active && it.token === token }?.server
+            ?.takeIf { active && it.token === token }
+
+    private fun updateDetails(token: McpDialogToken, transform: (McpSettingsDialog.Details) -> McpSettingsDialog.Details) {
+        val current = detail(token) ?: return
+        mutable.value = mutable.value.copy(dialog = transform(current))
+    }
 
     override fun edit(token: McpDialogToken) {
-        detail(token)?.let { openEditor(it.serverName) }
+        detail(token)?.takeUnless { it.settingEnabled }?.let { openEditor(it.server.serverName, token) }
     }
-    private fun openEditor(name: String?) {
-        val handle = safely { dependencies.captureEditor(name) } ?: return
+    private fun openEditor(name: String?, token: McpDialogToken? = null) {
+        val handle = capture(token, "Edit MCP server") {
+            checkNotNull(dependencies.captureEditor(name)) { "MCP server '$name' is no longer available." }
+        } ?: return
         if (!active) { handle.release(); return }
         clearDialog()
         editor = handle
@@ -84,8 +88,8 @@ private class DefaultMcpSettingsViewModel(
         ))
     }
     override fun requestDelete(token: McpDialogToken) {
-        val server = detail(token) ?: return
-        val handle = safely { dependencies.captureServer(server.serverName) } ?: return
+        val server = detail(token)?.takeUnless { it.settingEnabled }?.server ?: return
+        val handle = captureServer(token, server.serverName, "Delete MCP server") ?: return
         if (!active) { handle.release(); return }
         clearDialog()
         deletion = handle
@@ -93,15 +97,20 @@ private class DefaultMcpSettingsViewModel(
     }
     override fun updateDraft(token: McpDialogToken, update: (McpEditorDraft) -> McpEditorDraft) {
         val current = mutable.value.dialog as? McpSettingsDialog.Editing ?: return
-        if (active && current.token === token) {
+        if (active && current.token === token && !current.saving) {
             mutable.value = mutable.value.copy(dialog = current.copy(draft = update(current.draft), error = null))
         }
     }
     override fun save(token: McpDialogToken, environments: List<EnvironmentDescriptor>) {
         val current = mutable.value.dialog as? McpSettingsDialog.Editing ?: return
-        if (!active || current.token !== token) return
+        if (!active || current.token !== token || current.saving) return
+        val handle = editor ?: return
         val draft = try {
             current.draft.validatedDraft().also { draft ->
+                require(draft.serverName == current.originalName ||
+                    dependencies.servers.value.none { it.serverName == draft.serverName }) {
+                    "An MCP server named '${draft.serverName}' already exists."
+                }
                 if (draft is McpServerDraft.Stdio) {
                     require(environments.any {
                         it.environmentId.value == draft.configuration.environmentId && it.status != EnvironmentStatus.Revoked
@@ -114,59 +123,93 @@ private class DefaultMcpSettingsViewModel(
             ))
             return
         }
-        val admission = safely { editor?.save(draft) }
-            ?: SettingsWriteAdmission.Rejected("The MCP configuration could not be queued.")
-        if (!active || mutable.value.dialog.tokenOrNull() !== token) return
-        when (admission) {
-            SettingsWriteAdmission.Accepted -> clearDialog()
-            is SettingsWriteAdmission.Rejected ->
-                mutable.value = mutable.value.copy(dialog = current.copy(error = admission.message))
+        mutable.value = mutable.value.copy(dialog = current.copy(saving = true, error = null))
+        write(token, "Save MCP server", { error -> current.copy(error = error) }) {
+            handle.save(draft)
         }
     }
     override fun confirmDelete(token: McpDialogToken) {
         val current = mutable.value.dialog as? McpSettingsDialog.Deleting ?: return
-        if (!active || current.token !== token) return
-        val admission = safely { deletion?.delete() }
-            ?: SettingsWriteAdmission.Rejected("The MCP deletion could not be queued.")
-        if (!active || mutable.value.dialog.tokenOrNull() !== token) return
-        when (admission) {
-            SettingsWriteAdmission.Accepted -> clearDialog()
-            is SettingsWriteAdmission.Rejected ->
-                mutable.value = mutable.value.copy(dialog = current.copy(error = admission.message))
+        if (!active || current.token !== token || current.deleting) return
+        val handle = deletion ?: return
+        mutable.value = mutable.value.copy(dialog = current.copy(deleting = true, error = null))
+        write(token, "Delete MCP server", { error -> current.copy(error = error) }) {
+            handle.delete()
         }
     }
-    override fun setEnabled(token: McpDialogToken, enabled: Boolean) {
-        val server = detail(token) ?: return
-        val handle = safely { dependencies.captureServer(server.serverName) } ?: return
-        try {
-            if (!active) return
-            when (val admission = safely { handle.setEnabled(enabled) }) {
-                is SettingsWriteAdmission.Rejected ->
-                    dependencies.reportFailure(IllegalStateException(admission.message))
-                else -> Unit
+    private fun write(
+        token: McpDialogToken,
+        operation: String,
+        restore: (String?) -> McpSettingsDialog,
+        action: suspend () -> Unit,
+    ) {
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var error: String? = null
+            try {
+                action()
+                ensureActive()
+                if (active && mutable.value.dialog.tokenOrNull() === token) clearDialog()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                ensureActive()
+                error = failure.settingsDiagnostic(operation)
+            } finally {
+                if (active && mutable.value.dialog.tokenOrNull() === token) {
+                    mutable.value = mutable.value.copy(dialog = restore(error))
+                }
             }
-        } finally {
-            handle.release()
+        }
+    }
+    private fun captureServer(token: McpDialogToken, name: String, operation: String): McpServerHandle? =
+        capture(token, operation) {
+            checkNotNull(dependencies.captureServer(name)) { "MCP server '$name' is no longer available." }
+        }
+
+    override fun setEnabled(token: McpDialogToken, enabled: Boolean) {
+        val current = detail(token) ?: return
+        if (current.settingEnabled || current.server.enabled == enabled) return
+        val operation = if (enabled) "Enable MCP server" else "Disable MCP server"
+        val handle = captureServer(token, current.server.serverName, operation) ?: return
+        if (detail(token) == null) { handle.release(); return }
+        updateDetails(token) { it.copy(settingEnabled = true, error = null) }
+        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                handle.setEnabled(enabled)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                ensureActive()
+                updateDetails(token) { it.copy(error = failure.settingsDiagnostic(operation)) }
+            } finally {
+                handle.release()
+                updateDetails(token) { it.copy(settingEnabled = false) }
+            }
         }
     }
     override fun reconnect(token: McpDialogToken) {
-        val name = detail(token)?.serverName ?: return
-        command { dependencies.reconnect(name) }
+        val name = detail(token)?.server?.serverName ?: return
+        command(token, "Reconnect MCP server") { dependencies.reconnect(name) }
     }
     override fun logout(token: McpDialogToken) {
-        val name = detail(token)?.serverName ?: return
-        command { dependencies.logout(name) }
+        val name = detail(token)?.server?.serverName ?: return
+        command(token, "Log out of MCP server") { dependencies.logout(name) }
     }
-    private fun command(action: suspend () -> Unit) {
+    private fun command(token: McpDialogToken, operation: String, action: suspend () -> Unit) {
+        updateDetails(token) { it.copy(error = null) }
         scope.launch {
             try { action() }
             catch (cancelled: CancellationException) { throw cancelled }
-            catch (failure: Throwable) { dependencies.reportFailure(failure) }
+            catch (failure: Throwable) {
+                ensureActive()
+                updateDetails(token) { it.copy(error = failure.settingsDiagnostic(operation)) }
+            }
         }
     }
     override fun login(token: McpDialogToken) {
-        val name = detail(token)?.serverName ?: return
-        if (logins[name] != null) return
+        val name = detail(token)?.server?.serverName ?: return
+        if (logins[name] != null || sharedLogin(name) != null) return
+        updateDetails(token) { it.copy(error = null) }
         val login = LoginWork()
         val work = scope.launch(start = CoroutineStart.LAZY) {
             var attempt: McpSettingsLogin? = null
@@ -204,7 +247,8 @@ private class DefaultMcpSettingsViewModel(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Throwable) {
-                dependencies.reportFailure(failure)
+                ensureActive()
+                updateDetails(token) { it.copy(error = failure.settingsDiagnostic("Log in to MCP server")) }
             } finally {
                 if (login.manual != null) {
                     login.manual = null
@@ -215,11 +259,28 @@ private class DefaultMcpSettingsViewModel(
         }
         login.work = work
         logins[name] = login
-        work.invokeOnCompletion { if (logins[name] === login) logins.remove(name) }
+        val registration = ActiveMcpLogin(dependencies.loginOwner, name, login)
+        activeMcpLogins.update { it + registration }
+        work.invokeOnCompletion {
+            if (logins[name] === login) logins.remove(name)
+            activeMcpLogins.update { it - registration }
+        }
         work.start()
     }
+
+    private fun sharedLogin(name: String): LoginWork? =
+        activeMcpLogins.value.firstOrNull { it.application === dependencies.loginOwner && it.name == name }?.work
+
     override fun cancelLogin(token: McpDialogToken) {
-        detail(token)?.let { logins[it.serverName]?.cancelExplicitly() }
+        val server = detail(token)?.server ?: return
+        val login = sharedLogin(server.serverName)
+        if (login != null) {
+            login.cancelExplicitly()
+        } else if (server.authentication == McpAuthenticationState.Authorizing) {
+            updateDetails(token) {
+                it.copy(error = "The sign-in attempt for MCP server '${server.serverName}' is not available in this client. Cancel it from the client that started it.")
+            }
+        }
     }
     override fun manualAuthorizations(): List<McpManualAuthorization> =
         if (active) logins.values.mapNotNull { it.manual } else emptyList()
@@ -231,7 +292,6 @@ private class DefaultMcpSettingsViewModel(
         if (active && mutable.value.dialog.tokenOrNull() === token) clearDialog()
     }
     override fun hidePage() { if (active) clearDialog() }
-    override fun dismissFailure() { if (active) dependencies.dismissFailure() }
     private fun clearDialog() {
         mutable.value = mutable.value.copy(dialog = McpSettingsDialog.Hidden)
         editor?.release()
@@ -239,12 +299,13 @@ private class DefaultMcpSettingsViewModel(
         deletion?.release()
         deletion = null
     }
-    private inline fun <T> safely(action: () -> T): T? = try {
+    private inline fun <T> capture(token: McpDialogToken?, operation: String, action: () -> T): T? = try {
         action()
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: Throwable) {
-        dependencies.reportFailure(failure)
+        if (active && token == null) dependencies.reportFailure(failure)
+        if (token != null) updateDetails(token) { it.copy(error = failure.settingsDiagnostic(operation)) }
         null
     }
     override fun close() {
@@ -255,6 +316,10 @@ private class DefaultMcpSettingsViewModel(
         owner.cancel()
     }
 }
+
+// The exact application identity scopes an OAuth attempt, independently of diagnostics.
+private class ActiveMcpLogin(val application: Any, val name: String, val work: LoginWork)
+private val activeMcpLogins = MutableStateFlow<List<ActiveMcpLogin>>(emptyList())
 
 private class LoginWork {
     lateinit var work: Job

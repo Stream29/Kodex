@@ -10,12 +10,16 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import java.net.http.HttpClient
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -24,6 +28,31 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 private fun state(id: Int) = "/api/agents/$id/turn/state/changes"
+
+class CloudBusinessSseProgressTest {
+    @kotlin.test.Test fun perChunkProgressCanExceedTheIdleBudgetButNotTheFrameBudget() = runTest {
+        val chunk = 8 * 1024
+        val wait = 15.seconds
+        val conduit = io.ktor.utils.io.ByteChannel(autoFlush = true)
+        try {
+            val valid = async { conduit.writeFrame(ByteArray(chunk * 3), wait) { delay(10.seconds) } }
+            repeat(3) { conduit.readBuffer(chunk.toLong()) }
+            valid.await()
+            assertFailsWith<BusinessSlowWriter> {
+                conduit.writeFrame(ByteArray(chunk), wait) { delay(16.seconds) }
+            }
+            assertFailsWith<BusinessSlowWriter> {
+                coroutineScope {
+                    val writing = async { conduit.writeFrame(ByteArray(chunk * 7), wait) { delay(10.seconds) } }
+                    repeat(5) { conduit.readBuffer(chunk.toLong()) }
+                    writing.await()
+                }
+            }
+        } finally {
+            conduit.cancel(null)
+        }
+    }
+}
 
 private suspend fun LocalSseReply.checkStateTerminal(code: BusinessErrorCode) {
     val frame = BusinessSse.decodeFrame(

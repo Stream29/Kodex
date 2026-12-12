@@ -18,12 +18,10 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
-import io.github.stream29.kodex.tool.unifiedexec.TerminalExecutionStatus
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
-import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
+import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -36,11 +34,11 @@ import kotlin.time.Instant
 val builtInToolEventViewTest by testSuite {
     test("commandShowsRecordedMetadataWithoutDefaultsOrIdentifiers") {
         val event = commandEvent(
-            ExecCommandArguments(
-                "printf hello",
+            SpawnTerminalArguments(
+                cmd = "printf hello",
                 name = "Print greeting",
+                timeout = 10,
                 workdir = "/repo",
-                yieldTimeMillis = 10_000,
                 maxOutputTokens = 42,
             ),
         )
@@ -48,7 +46,7 @@ val builtInToolEventViewTest by testSuite {
             val text = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers { ExpandedEvent(event) }
             }
-            assertTrue("exec_command; cwd=/repo; yield_time_ms=10000; max_output_tokens=42" in text)
+            assertTrue("spawn_terminal; cwd=/repo; timeout=10 seconds; max_output_tokens=42" in text)
             assertTrue("output(exit_code=0; wall_time=0.0s; original_token_count=0):" in text)
             assertTrue("[output truncated]" in text)
             listOf("chunk-secret", "session_id", "Arguments", "Result", "tty=false").forEach {
@@ -59,16 +57,12 @@ val builtInToolEventViewTest by testSuite {
 
     test("onlyKnownInputDefaultsAreOmitted") {
         assertEquals(
-            "exec_command; yield_time_ms=10000",
-            ExecCommandArguments("pwd", name = "Check cwd", yieldTimeMillis = 10_000).expandedCommandContext(),
+            "spawn_terminal; timeout=10 seconds",
+            SpawnTerminalArguments("pwd", name = "Check cwd", timeout = 10).expandedCommandContext(),
         )
         assertEquals(
-            "write_stdin; yield_time_ms=250",
-            WriteStdinArguments(1, yieldTimeMillis = 250).expandedCommandContext(),
-        )
-        assertEquals(
-            "exec_command; yield_time_ms=0; max_output_tokens=0",
-            ExecCommandArguments("pwd", name = "Check cwd", yieldTimeMillis = 0, maxOutputTokens = 0)
+            "spawn_terminal; timeout=0 seconds; notify_on_exit=false; max_output_tokens=42",
+            SpawnTerminalArguments("pwd", name = "Check cwd", timeout = 0, notifyOnExit = false, maxOutputTokens = 42)
                 .expandedCommandContext(),
         )
     }
@@ -78,7 +72,7 @@ val builtInToolEventViewTest by testSuite {
         runMosaicTest {
             val text = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                    ExpandedEvent(commandEvent(ExecCommandArguments(command, name = "Inspect source", yieldTimeMillis = 10_000)), 20)
+                    ExpandedEvent(commandEvent(SpawnTerminalArguments(command, name = "Inspect source", timeout = 10)), 20)
                 }
             }
             assertTrue(text.startsWith("v Inspect source\n"))
@@ -90,26 +84,24 @@ val builtInToolEventViewTest by testSuite {
         }
     }
 
-    test("pollHasNoSyntheticExitCodeAndWhitespaceWriteRemainsInput") {
-        val event = StableCommandExecution(
-            callId = "stdin",
-            action = StableCommandExecutionAction.WriteStdin(
-                WriteStdinArguments(sessionId = 98765, chars = " \n", yieldTimeMillis = 0),
-            ),
-            result = StableCommandExecutionResult.Output(
-                UnifiedExecOutput("private-chunk", 0.0, originalTokenCount = 0, output = ""),
+    test("runningTerminalOutputHasNoSyntheticExitCodeAndPreservesEmptyOutput") {
+        val event = StableSpawnTerminal(
+            callId = "spawn-bg",
+            arguments = SpawnTerminalArguments(cmd = "tail -f build.log", name = "Follow build log", timeout = 0),
+            result = StableSpawnTerminalResult.Output(
+                SpawnTerminalOutput("private-chunk", 0.0, originalTokenCount = 0, output = ""),
             ),
         )
         runMosaicTest {
             val text = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers { ExpandedEvent(event) }
             }
-            assertTrue("v Write to terminal" in text)
-            assertTrue("write_stdin; yield_time_ms=0" in text)
-            assertTrue("chars:" in text)
+            assertTrue("v Follow build log" in text)
+            assertTrue("spawn_terminal; timeout=0 seconds" in text)
+            assertTrue("cmd:\ntail -f build.log" in text)
             assertTrue("output(wall_time=0.0s; original_token_count=0):" in text)
             assertFalse("exit_code" in text)
-            assertFalse("98765" in text)
+            assertFalse("private-chunk" in text)
         }
     }
 
@@ -278,9 +270,12 @@ val builtInToolEventViewTest by testSuite {
                 }
             }
             assertEquals("> ${arguments.displayMessage}", text)
-            val opened = clickHistoryLine(text, "> ${arguments.displayMessage}", "Tool: await_event")
-            val details = clickHistoryLine(opened, "> Arguments", "Timeout: 3 seconds")
-            assertFalse("Event:" in details, details)
+            val opened = clickHistoryLine(text, "> ${arguments.displayMessage}", "await_event")
+            assertTrue("timeout: 3 seconds" in opened, opened)
+            assertTrue("deadline:" in opened, opened)
+            assertFalse("Tool: await_event" in opened, opened)
+            assertFalse("> Arguments" in opened, opened)
+            assertFalse("events:" in opened, opened)
             for ((outcome, detail) in listOf(
                 StableAwaitEventResult.Output(AwaitEventOutput(Instant.fromEpochMilliseconds(0))) to "timestamp: 1970-01-01T00:00:00Z",
                 StableAwaitEventResult.Failure("fixture wait failed") to "error: fixture wait failed",
@@ -314,10 +309,11 @@ val builtInToolEventViewTest by testSuite {
             "spawn", arguments = arguments, terminalId = terminal,
             startedAt = Instant.fromEpochSeconds(100), timeoutAt = deadline,
         )
-        val committed = StableCommandExecution(
-            pending.callId, action = StableCommandExecutionAction.SpawnTerminal(arguments),
-            result = StableCommandExecutionResult.Output(
-                UnifiedExecOutput("chunk", 0.1, 0, 1, "ok", terminal, TerminalExecutionStatus.Exited),
+        val committed = StableSpawnTerminal(
+            pending.callId,
+            arguments = arguments,
+            result = StableSpawnTerminalResult.Output(
+                SpawnTerminalOutput("chunk", 0.1, 0, 1, "ok", terminal, TerminalExecutionStatus.Exited),
             ),
         )
         runMosaicTest {
@@ -327,16 +323,42 @@ val builtInToolEventViewTest by testSuite {
                 }
             }
             assertEquals("> Check output", collapsed)
-            val running = clickHistoryLine(collapsed, "> Check output", "Tool: spawn_terminal")
-            val process = clickHistoryLine(running, "> Process", "Terminal: ${terminal.value}")
-            clickHistoryLine(process, "> Deadline", "Deadline: $deadline")
+            val running = clickHistoryLine(collapsed, "> Check output", "spawn_terminal; timeout=10 seconds; notify_on_exit=false")
+            assertTrue("cmd:\nprintf ok" in running, running)
+            assertTrue("terminal_id: ${terminal.value}" in running, running)
+            assertTrue("deadline:" in running, running)
+            assertFalse("Tool: spawn_terminal" in running, running)
+            assertFalse("> Process" in running, running)
+            assertFalse("> Deadline" in running, running)
             val recorded = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers { ExpandedEvent(committed) }
             }
-            assertTrue(recorded.startsWith("v Check output\nTool: spawn_terminal"), recorded)
-            assertTrue("timeout=10 seconds; notify_on_exit=false" in recorded, recorded)
+            assertTrue(recorded.startsWith("v Check output\nspawn_terminal; timeout=10 seconds; notify_on_exit=false"), recorded)
+            assertFalse("Tool: spawn_terminal" in recorded, recorded)
             assertTrue("cmd:\nprintf ok" in recorded, recorded)
-            assertTrue("terminal_id=${terminal.value}; status=exited; exit_code=0" in recorded, recorded)
+            assertTrue("terminal_id=${terminal.value}; exit_code=0" in recorded, recorded)
+            assertFalse("status=exited" in recorded, recorded)
+        }
+    }
+
+    test("server tool search renders failed and incomplete status lines") {
+        val failedEvent = StableServerToolSearch(
+            ResponseItem.ServerToolSearchCall(arguments = Json.parseToJsonElement("""{"query":"tools"}""")),
+            ResponseItem.ServerToolSearchOutput(status = "failed", tools = emptyList()),
+        )
+        val incompleteEvent = StableServerToolSearch(
+            ResponseItem.ServerToolSearchCall(arguments = Json.parseToJsonElement("""{"query":"tools"}""")),
+            ResponseItem.ServerToolSearchOutput(status = "incomplete", tools = emptyList()),
+        )
+        runMosaicTest {
+            val failedText = setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers { ExpandedEvent(failedEvent) }
+            }
+            assertTrue("status: failed" in failedText, failedText)
+            val incompleteText = setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers { ExpandedEvent(incompleteEvent) }
+            }
+            assertTrue("status: incomplete" in incompleteText, incompleteText)
         }
     }
 
@@ -353,6 +375,13 @@ val builtInToolEventViewTest by testSuite {
             }
             assertTrue("exec_command\narguments: $original\nerror: invalid syntax" in text)
             assertFalse("> Invocation" in text)
+            val spawn = setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                    ExpandedEvent(event.copy(invocation = InvalidToolInvocation.Function("spawn_terminal", arguments = original)))
+                }
+            }
+            assertTrue("v Run a command\nspawn_terminal\narguments: $original\nerror: invalid syntax" in spawn, spawn)
+            assertFalse("> Invocation" in spawn)
             val await = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     ExpandedEvent(event.copy(invocation = InvalidToolInvocation.Function("await_event", arguments = original)))
@@ -401,12 +430,12 @@ private fun ExpandedEvent(event: AgentCommit, width: Int = 100) {
     }
 }
 
-private fun commandEvent(arguments: ExecCommandArguments): StableCommandExecution =
-    StableCommandExecution(
+private fun commandEvent(arguments: SpawnTerminalArguments): StableSpawnTerminal =
+    StableSpawnTerminal(
         "command",
-        action = StableCommandExecutionAction.ExecCommand(arguments),
-        result = StableCommandExecutionResult.Output(
-            UnifiedExecOutput("chunk-secret", 0.0, 0, 0, "[output truncated]"),
+        arguments = arguments,
+        result = StableSpawnTerminalResult.Output(
+            SpawnTerminalOutput("chunk-secret", 0.0, 0, 0, "[output truncated]"),
         ),
     )
 

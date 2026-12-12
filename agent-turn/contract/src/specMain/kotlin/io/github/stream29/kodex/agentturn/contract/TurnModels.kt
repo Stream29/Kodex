@@ -160,6 +160,17 @@ public sealed interface TurnControl {
         @EncodeDefault(EncodeDefault.Mode.NEVER)
         @SerialName("include_awaits") public val includeAwaits: Boolean = true,
     ) : TurnControl
+
+    /** Finishes an explicit Stop whose worker lost its lease before persisting the failure. */
+    @Serializable
+    @SerialName("fail_turn")
+    public data class FailTurn(
+        override val commandId: String,
+        override val targetEpoch: RevertClock,
+        public val message: String,
+        override val traceparent: String? = null,
+        override val enqueuedAtEpochMs: Long? = null,
+    ) : TurnControl
 }
 
 public fun TurnControl.withQueueObservation(traceparent: String?, enqueuedAtEpochMs: Long?): TurnControl = when (this) {
@@ -170,6 +181,7 @@ public fun TurnControl.withQueueObservation(traceparent: String?, enqueuedAtEpoc
     is TurnControl.Compact -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.Revert -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
     is TurnControl.ClearPending -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
+    is TurnControl.FailTurn -> copy(traceparent = traceparent, enqueuedAtEpochMs = enqueuedAtEpochMs)
 }
 
 /**

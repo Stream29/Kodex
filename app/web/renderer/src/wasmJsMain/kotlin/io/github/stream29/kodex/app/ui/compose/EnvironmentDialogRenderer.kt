@@ -13,6 +13,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.app.environmentsettings.EnvironmentShellDraft
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialog
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
@@ -22,6 +23,8 @@ import io.github.stream29.kodex.cli.settings.EnvironmentDeleteContent
 import io.github.stream29.kodex.cli.settings.EnvironmentDetailsContent
 import io.github.stream29.kodex.cli.settings.EnvironmentDialogRenderer
 import io.github.stream29.kodex.cli.settings.EnvironmentEditorContent
+import io.github.stream29.kodex.cli.settings.EnvironmentShellDeleteContent
+import io.github.stream29.kodex.cli.settings.EnvironmentShellEditorContent
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 
 @Composable
@@ -31,12 +34,28 @@ internal fun rememberComposeEnvironmentDialogRenderer(): EnvironmentDialogRender
 private class ComposeEnvironmentDialogs : EnvironmentDialogRenderer {
     @Composable
     override fun Details(
-        environment: EnvironmentDescriptor,
+        details: EnvironmentSettingsDialog.Details,
         onDismiss: () -> Unit,
         onEdit: () -> Unit,
         onDelete: () -> Unit,
+        onRefreshShells: () -> Unit,
+        onSetDefaultShell: (String?) -> Unit,
+        onAddShell: () -> Unit,
+        onEditShell: (String) -> Unit,
+        onDeleteShell: (String) -> Unit,
     ) {
-        EnvironmentDetailsContent(environment, onDismiss, onEdit, onDelete) { title, dismiss, content ->
+        EnvironmentDetailsContent(
+            details = details,
+            renderer = rememberComposeSettingsRenderer(),
+            onDismiss = onDismiss,
+            onEdit = onEdit,
+            onDelete = onDelete,
+            onRefreshShells = onRefreshShells,
+            onSetDefaultShell = onSetDefaultShell,
+            onAddShell = onAddShell,
+            onEditShell = onEditShell,
+            onDeleteShell = onDeleteShell,
+        ) { title, dismiss, content ->
             EnvironmentDialogFrame(title, dismiss, content)
         }
     }
@@ -101,8 +120,36 @@ private class ComposeEnvironmentDialogs : EnvironmentDialogRenderer {
     }
 
     @Composable
-    override fun CopyableText(value: String, copyLabel: String) {
-        ComposeCopyableText(rememberComposeSettingsRenderer(), value, copyLabel)
+    override fun ShellEditor(
+        editor: EnvironmentSettingsDialog.EditingShell,
+        onDraftChange: ((EnvironmentShellDraft) -> EnvironmentShellDraft) -> Unit,
+        onDismiss: () -> Unit,
+        onSave: () -> Unit,
+    ) {
+        EnvironmentShellEditorContent(
+            editor = editor,
+            renderer = rememberComposeSettingsRenderer(),
+            onDraftChange = onDraftChange,
+            onDismiss = onDismiss,
+            onSave = onSave,
+        ) { title, dismiss, content ->
+            EnvironmentDialogFrame(title, dismiss, content)
+        }
+    }
+
+    @Composable
+    override fun DeletingShell(
+        deleting: EnvironmentSettingsDialog.DeletingShell,
+        onDismiss: () -> Unit,
+        onConfirm: () -> Unit,
+    ) {
+        EnvironmentShellDeleteContent(
+            deleting = deleting,
+            onDismiss = onDismiss,
+            onConfirm = onConfirm,
+        ) { title, dismiss, content ->
+            EnvironmentDialogFrame(title, dismiss, content)
+        }
     }
 }
 
@@ -115,7 +162,7 @@ private fun EnvironmentDialogFrame(
     Dialog(onDismissRequest = onDismiss) {
         Surface(
             modifier = Modifier.semantics { paneTitle = title },
-            shape = RoundedCornerShape(4.dp),
+            shape = RoundedCornerShape(8.dp),
             color = MaterialTheme.colorScheme.surfaceContainerHigh,
         ) {
             Box(Modifier.widthIn(max = 640.dp).heightIn(max = 560.dp).padding(12.dp)) {

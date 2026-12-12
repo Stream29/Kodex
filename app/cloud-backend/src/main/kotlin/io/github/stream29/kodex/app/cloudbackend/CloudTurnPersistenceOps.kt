@@ -69,7 +69,7 @@ internal suspend fun deliverCloudEventWakeup(
     ) {
         // A normal return acknowledges the row, including when its target is gone or completed.
         val target = sessions.getAgentRecord(entry.agentId) ?: return
-        if (target.parentAgentId != null && target.completed) return
+        if (target.completionStatus != null) return
     }
     check(turnStore.enqueueControl(entry.agentId, control) == ControlAdmission.Accepted) {
         "Conflicting wakeup outbox command ${entry.commandId}."
@@ -109,12 +109,14 @@ public suspend fun inspectPostgresAgentSnapshot(
     } catch (_: NoSuchElementException) {
         return null
     }
-    val phase = when (storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)) {
-        AgentState.Empty, AgentState.AssistantFinal, is AgentState.AwaitPending, AgentState.Compacted -> WatchdogAgentPhase.Parked
+    val state = storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)
+    val phase = when (state) {
+        AgentState.Empty, AgentState.AssistantFinal, is AgentState.AwaitPending, AgentState.Compacted,
+        AgentState.Error -> WatchdogAgentPhase.Parked
         is AgentState.ToolPending -> WatchdogAgentPhase.ToolPending
         AgentState.UserMessage, AgentState.AssistantCommentary, AgentState.ToolCompleted -> WatchdogAgentPhase.NeedsResume
     }
-    return TurnAgentSnapshot(frontier, phase)
+    return TurnAgentSnapshot(frontier, phase, isError = state == AgentState.Error)
 }
 
 internal suspend fun handleCloudTurnWakeup(

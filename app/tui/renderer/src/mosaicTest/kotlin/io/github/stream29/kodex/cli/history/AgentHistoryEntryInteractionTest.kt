@@ -31,8 +31,7 @@ import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntry
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryKind
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexWindow
-import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryAction
-import io.github.stream29.kodex.app.history.contract.item.CommandExecutionHistoryResult
+import io.github.stream29.kodex.app.history.contract.item.SpawnTerminalHistoryResult
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
@@ -56,8 +55,9 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestionOption
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -105,13 +105,15 @@ val agentHistoryEntryInteractionTest by testSuite {
             sendKeyEvent(KeyboardEvent(9))
             sendKeyEvent(KeyboardEvent(13))
             val groupExpanded = awaitFold("│ > First line")
-            assertTrue("│ > First line\n│   Second line\n│   (1 action) +2s" in groupExpanded, groupExpanded)
-            assertFalse("> demo" in groupExpanded)
+            val foldedNote = groupExpanded.lines().filter { it.startsWith("│ ") }.single().trimEnd()
+            assertEquals("│ > First line Second li... 1 action +2s", foldedNote)
 
             sendKeyEvent(KeyboardEvent(9))
             sendKeyEvent(KeyboardEvent(13))
             val noteExpanded = awaitFold("│ │ > demo")
-            assertTrue("│ v First line" in noteExpanded, noteExpanded)
+            val heading = noteExpanded.lines().single { it.startsWith("│ v First line") }.trimEnd()
+            assertTrue(heading.endsWith(" 1 action +2s"), noteExpanded)
+            assertTrue("\n│   Second line\n│   Third line\n" in noteExpanded, noteExpanded)
             assertTrue("│ │ > demo" in noteExpanded, noteExpanded)
 
             sendKeyEvent(KeyboardEvent(KeyboardEvent.F10, modifiers = KeyboardEvent.ModifierShift))
@@ -120,13 +122,60 @@ val agentHistoryEntryInteractionTest by testSuite {
             sendKeyEvent(KeyboardEvent(9, modifiers = KeyboardEvent.ModifierShift))
             sendKeyEvent(KeyboardEvent(32))
             val noteClosed = awaitFold("│ > First line")
-            assertTrue("│ > First line" in noteClosed, noteClosed)
-            assertFalse("> demo" in noteClosed)
+            assertEquals(listOf(foldedNote), noteClosed.lines().filter { it.startsWith("│ ") }.map(String::trimEnd))
             assertEquals(listOf<Triple<Long, Int, HistoryItemViewModel>>(Triple(12L, 24, note), Triple(12L, 25, action)), targets)
 
             sendKeyEvent(KeyboardEvent(9, modifiers = KeyboardEvent.ModifierShift))
             sendKeyEvent(KeyboardEvent(13))
             assertFalse("First line" in awaitFold("> Take 1 action"))
+        }
+    }
+
+    test("narrow commit headings keep loading cancellable and leaves as plain multiline text") {
+        val loading = Job()
+        val note = FoldingNote(24, listOf(FakeTool(25))).apply {
+            state.value = MessageCommitHistoryItemState.Expanding(loading)
+        }
+        val leaf = FoldingNote(26, emptyList(), message = "Open note\nStill working")
+        try {
+            runMosaicTest {
+                val initial = setContentAndSnapshot {
+                    io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                        Column(Modifier.width(30)) {
+                            HistoryItemContent(note, MosaicHistoryItemRenderer(note, 12, null, null))
+                            HistoryItemContent(leaf, MosaicHistoryItemRenderer(leaf, 12, null, null))
+                        }
+                    }
+                }
+                val initialLines = initial.lines().map(String::trimEnd)
+                val loadingHeading = initialLines.first()
+                assertTrue(loadingHeading.startsWith("~ First line"), initial)
+                assertTrue(loadingHeading.endsWith("... 1 action +2s"), initial)
+                assertEquals(listOf("Open note", "Still working"), initialLines.drop(1))
+
+                suspend fun clickHeadingAndAwait(matches: (String) -> Boolean): String {
+                    // Click near the trailing edge, not on the disclosure indicator.
+                    sendMouseEvent(MouseEvent(28, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                    sendMouseEvent(MouseEvent(28, 0, MouseEvent.Type.Release))
+                    return withTimeout(5.seconds) {
+                        var snapshot: String
+                        do { snapshot = awaitSnapshot() } while (!matches(snapshot))
+                        snapshot
+                    }
+                }
+
+                val collapsed = clickHeadingAndAwait { it.startsWith("> ") }
+                assertTrue(loading.isCancelled)
+                assertEquals(initial.replaceFirst("~ ", "> "), collapsed)
+
+                val expanded = clickHeadingAndAwait { it.startsWith("v ") && "│ > demo" in it }
+                val expandedLines = expanded.lines().map(String::trimEnd)
+                assertTrue(expandedLines.first().startsWith("v First line"), expanded)
+                assertTrue(expandedLines.first().endsWith(" 1 action +2s"), expanded)
+                assertEquals(listOf("  Second line", "  Third line"), expandedLines.slice(1..2))
+            }
+        } finally {
+            loading.cancel()
         }
     }
 
@@ -521,24 +570,23 @@ val agentHistoryEntryInteractionTest by testSuite {
     test("collapsed command header ignores live terminal session changes") {
         val session = FakeShellSession(
             sessionId = 7,
-            arguments = ExecCommandArguments(command = "tail -f build.log", name = "Follow build log", yieldTimeMillis = 10_000),
+            arguments = SpawnTerminalArguments(cmd = "tail -f build.log", name = "Follow build log", timeout = 0, notifyOnExit = false),
         )
         val sessions = FakeShellSessions(mapOf(session.sessionId to session))
         var width by mutableIntStateOf(60)
         val item = FakeTool(
             index = 33,
-            header = ToolHistoryItemHeader.CommandExecution(
-                action = CommandExecutionHistoryAction.Wait(session.sessionId),
-                result = CommandExecutionHistoryResult.Output(
+            header = ToolHistoryItemHeader.SpawnTerminal(
+                intentName = "Follow build log",
+                result = SpawnTerminalHistoryResult.Output(
                     exitCode = null,
-                    sessionId = session.sessionId,
                 ),
                 elapsed = Duration.ZERO,
             ),
         )
 
         runMosaicTest(snapshotStrategy = ansiSnapshots) {
-            val running = setContentAndSnapshot {
+            setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                 Column(modifier = Modifier.width(width)) {
                     HistoryItemContent(
@@ -549,7 +597,8 @@ val agentHistoryEntryInteractionTest by testSuite {
                 }
             }
             }
-            assertTrue("> Poll terminal output" in running, running)
+            val running = awaitSnapshot()
+            assertTrue("> Follow build log" in running, running)
             assertFalse("38;2;0;255;0" in running, running)
             assertFalse("tail -f build.log" in running)
 
@@ -634,15 +683,24 @@ private class FakeWorkGroup(
 private class FoldingNote(
     override val commitIndex: Int,
     private val actions: List<WorkGroupChildHistoryItemViewModel>,
+    override val message: String = "First line\nSecond line\nThird line",
 ) : MessageCommitHistoryItemViewModel {
-    override val message = "First line\nSecond line"
     override val workItemCount = actions.size
-    override val elapsed = 2.seconds
-    override val state = MutableStateFlow<MessageCommitHistoryItemState>(MessageCommitHistoryItemState.Collapsed)
+    override val elapsed = if (actions.isEmpty()) Duration.ZERO else 2.seconds
+    override val state = MutableStateFlow<MessageCommitHistoryItemState>(
+        if (actions.isEmpty()) MessageCommitHistoryItemState.Leaf else MessageCommitHistoryItemState.Collapsed,
+    )
 
     override fun toggle() {
-        state.value = if (state.value is MessageCommitHistoryItemState.Expanded) MessageCommitHistoryItemState.Collapsed
-        else MessageCommitHistoryItemState.Expanded(actions)
+        state.value = when (val current = state.value) {
+            MessageCommitHistoryItemState.Leaf -> error("A leaf must not toggle")
+            is MessageCommitHistoryItemState.Expanding -> {
+                current.loadingJob.cancel()
+                MessageCommitHistoryItemState.Collapsed
+            }
+            is MessageCommitHistoryItemState.Expanded -> MessageCommitHistoryItemState.Collapsed
+            else -> MessageCommitHistoryItemState.Expanded(actions)
+        }
     }
 }
 
@@ -660,7 +718,7 @@ private class FakeShellSessions(
 
 private class FakeShellSession(
     override val sessionId: Int,
-    override val arguments: ExecCommandArguments,
+    override val arguments: SpawnTerminalArguments,
 ) : AgentShellSession {
     override val completed = MutableStateFlow(false)
     override val exitCode = MutableStateFlow<Int?>(null)

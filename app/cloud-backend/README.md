@@ -265,7 +265,7 @@ In `kodex app` / `kodex web` mode, all external Cloud Backend networking, TLS, B
 
 Missing or rejected credentials open a local **Connect & Sign In** screen in App and Web mode, or a terminal sign-in prompt for the TUI. Password and device authorization require HTTPS except for an explicitly local loopback backend.
 
-Inside daemon `exec_command` shells, Kodex automatically injects `KODEX_BACKEND_URL`, `KODEX_BACKEND_ID`, `KODEX_AGENT_ID`, `KODEX_INVOCATION_ID`, and a connection-bound in-memory `KODEX_BACKEND_TOKEN` (`AgentCli`, prefix `kdx_cli_`, zero PG token churn, immediately revoked on host/session close, session delete, environment revocation, or connection generation supersession). `AgentCli` access is governed by the authorization matrix. Agent-scoped operations use the bound `(agentId, invocationId)`; `kodex agent sql` instead uses the public read-only query model. For ACP session history onboarding, use `kodex agent sql` to read `agent_timeline_preview_view`.
+Inside daemon `spawn_terminal` shells, Kodex automatically injects `KODEX_BACKEND_URL`, `KODEX_BACKEND_ID`, `KODEX_AGENT_ID`, `KODEX_INVOCATION_ID`, and a connection-bound in-memory `KODEX_BACKEND_TOKEN` (`AgentCli`, prefix `kdx_cli_`, zero PG token churn, immediately revoked on host/session close, session delete, environment revocation, or connection generation supersession). `AgentCli` access is governed by the authorization matrix. Agent-scoped operations use the bound `(agentId, invocationId)`; `kodex agent sql` instead uses the public read-only query model. For ACP session history onboarding, use `kodex agent sql` to read `agent_timeline_preview_view`.
 
 ### C. Browser Same-Origin Wasm UI
 

@@ -18,6 +18,7 @@ public val ReservedMcpServerNames: Set<String> = setOf(
     "daemon",
     "environment",
     "terminal",
+    "shell",
     "event",
     "ask",
     "schedule",

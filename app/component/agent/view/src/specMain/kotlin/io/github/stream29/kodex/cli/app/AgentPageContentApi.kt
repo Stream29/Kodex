@@ -28,7 +28,7 @@ public data class AgentPageMeasureInputs(
     public val environment: EnvironmentDescriptor? = null,
     public val coreSync: AgentCoreSyncState = AgentCoreSyncState.Ready,
     public val providerSelectionRequired: Boolean = false,
-    public val timelineControlFeedback: String? = null,
+    public val timelineCommandInProgress: Boolean = false,
 ) {
     init {
         require(pendingToolPanelCount >= 0)
@@ -47,7 +47,7 @@ public interface AgentPageRenderScope {
 }
 
 public interface AgentPageRenderer {
-    public val status: AgentStatusRenderer
+    public val status: AgentStatusRenderer? get() = null
     public val separator: AgentHistorySeparatorRenderer
     /** Mounts the ordered content once; only unavailable geometry may omit a child slot. */
     @Composable public fun Frame(inputs: AgentPageMeasureInputs, content: @Composable (AgentPageRenderScope) -> Unit)

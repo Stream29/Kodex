@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentschedule.contract.*
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.schedules.createSchedulesCatalogViewModel
 import io.github.stream29.kodex.app.ui.compose.ComposeSchedulesCatalog
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -64,6 +65,8 @@ val offscreenSchedulesTest by testSuite {
 
             scene.contextText("Review session")
             scene.settle { scene.hasText("Rename") }
+            port.setRunning(single.rootAgentId, true)
+            scene.settle { scene.hasText("Rename") && model.state.value.groups.single().directories.single().sessions.last().running }
             scene.click("Rename")
             scene.settle { actions.renamed == listOf(single.rootAgentId) && !scene.hasText("Rename") }
             scene.contextText("Friday review")
@@ -155,9 +158,25 @@ val offscreenSchedulesTest by testSuite {
             scene.settle { !scene.hasText("Delete schedule") && scene.hasText("Review output") }
             assertTrue(port.deletions.isEmpty())
             openConfirmation()
+            val response = CompletableDeferred<Unit>()
+            port.deleteResponse = response
+            scene.click("Delete")
+            scene.settle(waitForIdle = false) { scene.hasText("Deleting…") && !scene.hasText("Review output") }
+            assertTrue(scene.hasText("Delete schedule"), "A list refresh is not the command receipt")
+            response.completeExceptionally(IllegalStateException("Delete failed", IllegalArgumentException("Schedule lock held")))
+            scene.settle { scene.hasText("Could not delete schedule #6: Delete failed; caused by Schedule lock held") }
+            assertTrue(scene.hasText("Delete schedule"))
+            scene.click("Cancel")
+            scene.settle { scene.hasText("Dismiss error") }
+            scene.click("Dismiss error")
+            scene.settle { !scene.hasText("Dismiss error") }
+            port.replace(listOf(first, sibling))
+            port.deleteResponse = null
+            scene.settle { scene.hasText("Review output") }
+            openConfirmation()
             scene.click("Delete")
             scene.settle { !scene.hasText("Review output") && !scene.hasText("Delete schedule") }
-            assertEquals(listOf(6L), port.deletions)
+            assertEquals(listOf(6L, 6L), port.deletions)
             assertTrue(scene.hasText("Review logs") && scene.hasText("Build session"))
             port.removeAll()
             scene.settle { scene.hasText("No schedules") && !scene.hasText("Build session") }
@@ -200,6 +219,11 @@ private class WebSchedulesPort(initial: List<ManagedScheduleEntry>) : SchedulesC
     private val entries = MutableStateFlow(initial)
     val updates = mutableListOf<WebScheduleUpdate>()
     val deletions = mutableListOf<Long>()
+    var deleteResponse: CompletableDeferred<Unit>? = null
+    fun replace(value: List<ManagedScheduleEntry>) { entries.value = value }
+    fun setRunning(root: AgentId, running: Boolean) {
+        entries.value = entries.value.map { if (it.rootAgentId == root) it.copy(sessionRunning = running) else it }
+    }
     fun removeAll() { entries.value = emptyList() }
     override suspend fun listAllSchedules() = entries.value
     override fun getSchedulesFlow() = entries
@@ -220,5 +244,6 @@ private class WebSchedulesPort(initial: List<ManagedScheduleEntry>) : SchedulesC
     override suspend fun deleteSchedule(scheduleId: Long) {
         deletions += scheduleId
         entries.value = entries.value.filterNot { it.record.scheduleId == scheduleId }
+        deleteResponse?.await()
     }
 }

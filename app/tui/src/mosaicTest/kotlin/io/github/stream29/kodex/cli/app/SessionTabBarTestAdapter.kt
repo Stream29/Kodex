@@ -10,6 +10,7 @@ import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabBarContent
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabBarState
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabIdentity
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabPresentation
+import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.sessiontabbar.MosaicSessionTabMenuPlacement
 import io.github.stream29.kodex.cli.sessiontabbar.rememberMosaicSessionTabBarRenderer
@@ -52,7 +53,9 @@ internal fun SessionTabBar(
                 byIdentity[identity]?.target?.let(onSelectTab)
             }
 
-            override val sessionsAction: () -> Unit = onOpenSessions
+            override val leadingAction: @Composable () -> Unit = {
+                TuiButton("+", onClick = onOpenSessions)
+            }
         },
         renderer = rememberMosaicSessionTabBarRenderer(columns, runningIndicatorFrame),
         onOpenTabMenu = { request ->

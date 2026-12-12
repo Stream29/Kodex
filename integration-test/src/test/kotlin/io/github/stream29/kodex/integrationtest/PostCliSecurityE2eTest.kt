@@ -78,7 +78,7 @@ val PostCliSecurityE2eTest by testSuite {
                 assertNotEquals(URI.create(fixture.baseUrl).port, desktopUrl.port)
                 val response = fixture.client.send(
                     HttpRequest.newBuilder(desktopUrl.resolve("/api/cli")).timeout(Duration.ofSeconds(5))
-                        .header("Content-Type", "application/json").header("X-Kodex-Protocol", "0.15.0")
+                        .header("Content-Type", "application/json").header("X-Kodex-Protocol", "0.16.0")
                         .POST(HttpRequest.BodyPublishers.ofString(CliHelp)).build(),
                     HttpResponse.BodyHandlers.ofString(),
                 )

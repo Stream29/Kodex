@@ -46,9 +46,6 @@ public interface UiRenderer {
         submitKey: SubmitKey,
         revision: Long?,
     ): Unit
-
-    @Composable
-    public fun TextInputFrame(label: String, content: @Composable () -> Unit): Unit
 }
 
 @Composable

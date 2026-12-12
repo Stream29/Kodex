@@ -52,4 +52,21 @@ val shellModelContractTest by testSuite {
         assertEquals(1_024 * 1_024, StdoutBufferDefaultQuotaByteCount)
         assertEquals(10, StdoutBufferHeadTailRetentionPercent)
     }
+
+    test("multi-shell wire names and directory names are stable") {
+        assertEquals(
+            listOf("\"sh\"", "\"bash\"", "\"zsh\"", "\"fish\"", "\"nu\"", "\"powershell\"", "\"cmd\"", "\"python\""),
+            ShellKind.entries.map { Json.encodeToString(it) },
+        )
+        assertEquals(ShellName("Linux.Python-3_12"), Json.decodeFromString<ShellName>("\"Linux.Python-3_12\""))
+        for (name in listOf("", "_bash", "../bash", "sh with space", "a".repeat(65))) {
+            assertFailsWith<IllegalArgumentException> { ShellName(name) }
+        }
+        val spec: ShellLaunchSpec = ShellLaunchSpec.Derived("python", "import math")
+        assertEquals(spec, Json.decodeFromString<ShellLaunchSpec>(Json.encodeToString(spec)))
+        assertFailsWith<IllegalArgumentException> {
+            ResolvedShellSpec("bad", ShellKind.Bash, ShellKind.Python, "/usr/bin/python3",
+                hops = listOf(ResolvedShellHop(ShellKind.Bash, "bash")))
+        }
+    }
 }

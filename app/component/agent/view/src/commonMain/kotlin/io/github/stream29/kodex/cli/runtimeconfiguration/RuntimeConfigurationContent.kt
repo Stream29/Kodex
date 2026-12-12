@@ -1,23 +1,19 @@
 package io.github.stream29.kodex.cli.runtimeconfiguration
 
 import androidx.compose.runtime.*
-import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationState
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationViewModel
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuControl
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuOption
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
-import io.github.stream29.kodex.app.runtimeconfiguration.configurationMessage
 import io.github.stream29.kodex.app.runtimeconfiguration.formatRequestUserInputModeLabel
 import io.github.stream29.kodex.app.runtimeconfiguration.formatResponsesTriggerLabel
 import io.github.stream29.kodex.app.runtimeconfiguration.projectRuntimeMenuControls
 import io.github.stream29.kodex.app.runtimeconfiguration.toMenuOptions
 import io.github.stream29.kodex.openai.*
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 
 @Composable
+@Suppress("UNUSED_PARAMETER")
 public actual fun RuntimeConfigurationMenuContent(
     viewModel: RuntimeConfigurationViewModel,
     onOperationFailure: (Throwable) -> Unit,
@@ -25,27 +21,12 @@ public actual fun RuntimeConfigurationMenuContent(
     content: @Composable (RuntimeConfigurationMenu) -> Unit,
 ) {
     key(RuntimeConfigurationOwnerKey(viewModel)) {
-        val state = viewModel.state.collectAsState().value
-        val scope = rememberCoroutineScope()
-        runtimeConfigurationMenu(
-            state = state,
-            onSelect = { selection ->
-                scope.launch {
-                    if (!isCurrent() || viewModel.state.value.closed) return@launch
-                    val failure = try {
-                        val result = viewModel.select(selection)
-                        if (result == RuntimeConfigurationResult.Applied) null
-                        else result.configurationMessage()?.let(::IllegalStateException)
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Throwable) {
-                        failure
-                    }
-                    ensureActive()
-                    if (failure != null && isCurrent() && !viewModel.state.value.closed) onOperationFailure(failure)
-                }
-            },
-        )?.let { content(it) }
+        val controls = viewModel.controls.collectAsState().value
+        if (controls.isNotEmpty()) {
+            content(projectMenu(controls) { selection ->
+                if (isCurrent()) viewModel.submit(selection)
+            })
+        }
     }
 }
 
@@ -61,24 +42,28 @@ public actual fun runtimeConfigurationMenu(
     onSelect: (RuntimeMenuSelection) -> Unit,
 ): RuntimeConfigurationMenu? {
     if (state.closed) return null
-    val projected = projectRuntimeMenuControls(state)
-    return RuntimeConfigurationMenu(
-        controls = projected.map { control ->
-            val options = when (control) {
-                is RuntimeMenuControl.Cascade -> control.roots
-                is RuntimeMenuControl.Picker -> control.toMenuOptions()
-            }
-            RuntimeMenuControlEntry(
-                id = control.id,
-                fieldLabel = control.fieldLabel,
-                triggerLabel = control.triggerLabel,
-                roots = options.map { it.toEntry(onSelect) },
-                enabled = control.enabled,
-                warning = (control as? RuntimeMenuControl.Cascade)?.warning == true,
-            )
-        },
-    )
+    return projectMenu(projectRuntimeMenuControls(state), onSelect)
 }
+
+private fun projectMenu(
+    controls: List<RuntimeMenuControl>,
+    onSelect: (RuntimeMenuSelection) -> Unit,
+): RuntimeConfigurationMenu = RuntimeConfigurationMenu(
+    controls = controls.map { control ->
+        val options = when (control) {
+            is RuntimeMenuControl.Cascade -> control.roots
+            is RuntimeMenuControl.Picker -> control.toMenuOptions()
+        }
+        RuntimeMenuControlEntry(
+            id = control.id,
+            fieldLabel = control.fieldLabel,
+            triggerLabel = control.triggerLabel,
+            roots = options.map { it.toEntry(onSelect) },
+            enabled = control.enabled,
+            warning = (control as? RuntimeMenuControl.Cascade)?.warning == true,
+        )
+    },
+)
 
 private fun RuntimeMenuOption.toEntry(onSelect: (RuntimeMenuSelection) -> Unit): RuntimeMenuEntry = when (this) {
     is RuntimeMenuOption.Branch -> RuntimeMenuEntry.Branch(

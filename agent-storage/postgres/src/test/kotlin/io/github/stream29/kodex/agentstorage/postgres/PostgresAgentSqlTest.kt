@@ -5,9 +5,8 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -17,7 +16,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.applypatch.Patch
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -189,17 +188,17 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             val engine = PostgresAgentSql(db)
 
             val ok = engine.query(
-                "SELECT a.agent_id, a.completed, c.cwd_environment, c.name, (SELECT payload_json::json#>>'{cwd,path}' FROM agent_commits WHERE agent_id = a.agent_id LIMIT 1) AS cwd " +
+                "SELECT a.agent_id, a.completion_status, c.cwd_environment, c.name, (SELECT payload_json::json#>>'{cwd,path}' FROM agent_commits WHERE agent_id = a.agent_id LIMIT 1) AS cwd " +
                     "FROM agents AS a JOIN session_catalog_view AS c ON c.root_agent_id = a.agent_id",
             )
             assertNull(ok.error, ok.toString())
             assertEquals(false, ok.truncated)
-            assertEquals(listOf("agent_id", "completed", "cwd_environment", "name", "cwd"), ok.columns)
+            assertEquals(listOf("agent_id", "completion_status", "cwd_environment", "name", "cwd"), ok.columns)
             assertEquals(
                 listOf(
                     listOf(
                         buildJsonObject { put("type", "integer"); put("value", "12") },
-                        JsonPrimitive(false),
+                        JsonNull,
                         JsonPrimitive(StorageTestDaemonId),
                         JsonPrimitive("demo"),
                         JsonPrimitive("/work"),
@@ -220,7 +219,7 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             )
             assertEquals(
                 PostgresAgentSqlError.DENIED,
-                engine.query("UPDATE agents SET completed = TRUE WHERE agent_id = 12").error?.code,
+                engine.query("UPDATE agents SET completion_status = 'success' WHERE agent_id = 12").error?.code,
             )
             assertEquals(
                 PostgresAgentSqlError.DENIED,
@@ -269,10 +268,10 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             val commits = listOf(
                 StableUserMessage(listOf(ContentItem.InputImage(image), ContentItem.InputImage("DATA:IMAGE/JPEG;BASE64,Zz=="))),
                 StablePatch("patch", diff = Patch("$image ${"界".repeat(1400)}", emptyList()), result = StablePatchToolExecutionResult.Failure("fixture")),
-                StableCommandExecution(
+                StableSpawnTerminal(
                     "command",
-                    action = StableCommandExecutionAction.ExecCommand(ExecCommandArguments("echo preview", "preview fixture", yieldTimeMillis = 1000)),
-                    result = StableCommandExecutionResult.Failure(image),
+                    arguments = SpawnTerminalArguments("echo preview", "preview fixture", timeout = 1),
+                    result = StableSpawnTerminalResult.Failure(image),
                 ),
                 StableAskUserEvent(
                     AskId(1),

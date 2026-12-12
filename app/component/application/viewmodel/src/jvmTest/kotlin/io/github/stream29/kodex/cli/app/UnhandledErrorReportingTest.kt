@@ -92,7 +92,7 @@ val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.Rea
             val agentError = Json.parseToJsonElement(lines(4).last()).jsonObject
             assertEquals("unhandled_error", agentError.getValue("type").jsonPrimitive.content)
             assertEquals("No history confirmation is pending.", agentError.getValue("message").jsonPrimitive.content)
-            agent.submit(listOf(ContentItem.InputText("after local errors")))
+            agent.composer.submit(agent.composer.update("after local errors"))
             val resumed = lines(5)
             assertEquals(5, resumed.size, "Local errors and failed Hooks must not kill or recursively notify the host.")
             assertTrue(resumed.last().contains("stop_assistant_message"))
@@ -138,19 +138,19 @@ val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.Rea
             assertTrue(first.single().contains("assistant"))
             agent.turnState.first { it == TurnState.NotActive }
             fail = true
-            agent.submit(listOf(ContentItem.InputText("second")))
+            agent.composer.submit(agent.composer.update("second"))
             val both = lines(2)
             assertEquals(2, both.size, both.joinToString("\n"))
             assertTrue(both.last().contains("unhandled"))
             assertTrue(both.last().contains("test provider failure"))
             agent.turnState.first { it == TurnState.NotActive }
-            agent.submit(listOf(ContentItem.InputText("same failure in a different run")))
+            agent.composer.submit(agent.composer.update("same failure in a different run"))
             val repeated = lines(3)
             assertTrue(repeated.last().contains("stop_unhandled_error"),
                 "Separate failed runs must each notify, even when their diagnostics match.")
             agent.turnState.first { it == TurnState.NotActive }
             fail = false
-            agent.submit(listOf(ContentItem.InputText("after failed run")))
+            agent.composer.submit(agent.composer.update("after failed run"))
             val after = lines(4)
             assertTrue(after.last().contains("stop_assistant_message"),
                 "The failed run must not also emit a local unhandled_error before the next Stop.")

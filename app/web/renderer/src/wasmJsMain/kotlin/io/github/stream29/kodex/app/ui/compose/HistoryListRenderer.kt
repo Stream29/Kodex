@@ -43,12 +43,39 @@ import io.github.stream29.kodex.cli.app.ApplicationHistoryMenuPlacement
 import kotlinx.coroutines.flow.first
 
 internal val LocalHistoryEntryFocus = staticCompositionLocalOf<MutableMap<HistoryItemViewModel, FocusRequester>?> { null }
+private val LocalHistoryStreamingMarkdown = staticCompositionLocalOf<HistoryStreamingMarkdown?> { null }
+
+private class HistoryStreamingMarkdown(val generation: Long, val identity: HistoryStreamingIdentity) {
+    val parts = mutableMapOf<Any, AssistantStreamingMarkdownHost>()
+}
+
+@Composable
+internal fun retainedStreamingMarkdownHost(): AssistantStreamingMarkdownHost? {
+    if (!LocalInsideStreamingItem.current) return null
+    val stream = LocalHistoryStreamingMarkdown.current ?: return null
+    // Both typed and legacy stream composers key each Markdown body before calling the renderer.
+    val part = currentCompositeKeyHashCode
+    return stream.parts.getOrPut(part, ::AssistantStreamingMarkdownHost)
+}
 
 public actual class ComposeHistoryViewState actual constructor() {
     internal val list = LazyListState()
     internal val markdownModes = AssistantMarkdownModes()
+    internal val markdownCache = AssistantMarkdownCache()
+    private var streamingMarkdown: HistoryStreamingMarkdown? = null
     internal var owner: AgentHistoryViewModel? = null
     internal var mount: Any? = null
+
+    internal fun retainStreamingMarkdown(generation: Long, identity: Any?) {
+        val key = HistoryStreamingIdentity(identity)
+        if (streamingMarkdown?.let { it.generation == generation && it.identity == key } == true) return
+        streamingMarkdown = identity?.let { HistoryStreamingMarkdown(generation, key) }
+    }
+
+    internal fun streamingMarkdownScope(generation: Long, identity: Any?): ProvidedValue<*> {
+        retainStreamingMarkdown(generation, identity)
+        return LocalHistoryStreamingMarkdown provides streamingMarkdown
+    }
 }
 
 internal fun HistoryStreamingItem.Output.streamIdentity(): Any = typed?.stream ?: events
@@ -115,14 +142,18 @@ private class ComposeHistoryListRenderer(
         val currentWindow by rememberUpdatedState(window)
         val currentFirstCommittedIndex by rememberUpdatedState(firstCommittedIndex)
         val presentation = model.presentation?.collectAsState()?.value
-        val streaming = (presentation?.streaming ?: model.streamingItem.collectAsState().value) as? HistoryStreamingItem.Output
+        val streaming = (if (presentation != null) presentation.streaming else model.streamingItem.collectAsState().value)
+            as? HistoryStreamingItem.Output
         val effectiveLatestKey = if (firstCommittedIndex == 0 && window.size > 0 && latestKey === window.peek(0)) {
             CommittedRowKey(window.generation, window.keyAt(0))
         } else latestKey
-        var lastUserScrollDelta by remember(model, state, window.generation) { mutableFloatStateOf(0f) }
+        val currentLatestKey by rememberUpdatedState(effectiveLatestKey)
+        var pendingLatestReturn by remember(model, state, window.generation) { mutableStateOf(false) }
+        val reading = remember(model, state, window.generation) { HistoryReadingPosition() }
         var clampedTargetItem by remember(model, state, window.generation) { mutableStateOf<HistoryItemViewModel?>(null) }
         LaunchedEffect(state, model, window.generation) {
             state.markdownModes.retainGeneration(window.generation)
+            state.markdownCache.retainGeneration(window.generation)
         }
         LaunchedEffect(
             state, model, window.generation,
@@ -144,36 +175,79 @@ private class ComposeHistoryListRenderer(
                 model.reportViewport(model.currentWindow(), emptyList())
             }
         }
+        SideEffect {
+            if (effect != null) pendingLatestReturn = false
+            val previousWindow = reading.window
+            if ((previousWindow !== window || reading.firstCommittedIndex != firstCommittedIndex) &&
+                !followsLatest && effect == null
+            ) {
+                val layout = list.layoutInfo
+                val first = layout.visibleItemsInfo.firstOrNull { it.index == list.firstVisibleItemIndex }
+                // Read the last measured window directly: an input frame can run before the
+                // viewport collector is resumed, especially when the page arrives during a fling.
+                val visible = layout.visibleItemsInfo.firstOrNull {
+                    previousWindow != null && committedItemFor(it, previousWindow, reading.firstCommittedIndex) != null
+                }
+                val anchor = visible?.let {
+                    HistoryReadingAnchor(
+                        it.key as CommittedRowKey, it.index,
+                        if (it.index == list.firstVisibleItemIndex) list.firstVisibleItemScrollOffset else 0,
+                    )
+                } ?: reading.anchor
+                if (anchor != null) {
+                    val exact = (0 until window.size).firstOrNull { window.keyAt(it) == anchor.key.rowKey }
+                    val target = exact ?: window.closestReadingPosition(anchor.key.rowKey)
+                    if (target != null) {
+                        val index = firstCommittedIndex + target
+                        // Keep the ordinary 64-row prepend on Compose's native keyed path so
+                        // it preserves the offset without cancelling active scroll input.
+                        if (exact == null || first?.key != anchor.key || kotlin.math.abs(index - anchor.index) >= 90) {
+                            list.requestScrollToItem(index, if (exact != null) anchor.offset else 0)
+                        }
+                    }
+                }
+            }
+            reading.window = window
+            reading.firstCommittedIndex = firstCommittedIndex
+        }
         LaunchedEffect(model, state, window, effect, effectiveLatestKey, firstCommittedIndex) {
-            if (effect != null) lastUserScrollDelta = 0f
-            var previousAnchor: LazyListItemInfo? = null
-            snapshotFlow { list.layoutInfo to lastUserScrollDelta }.collect { (layout, delta) ->
-                val anchor = layout.visibleItemsInfo.firstOrNull { it.index == list.firstVisibleItemIndex }
-                val previous = previousAnchor
-                previousAnchor = anchor
+            snapshotFlow { Triple(list.layoutInfo, pendingLatestReturn, model.loadState.value) }.collect { (layout, returning, load) ->
+                val firstIndex = list.firstVisibleItemIndex
+                val anchor = layout.visibleItemsInfo.firstOrNull { it.index == firstIndex }
+                val visible = layout.visibleItemsInfo.mapNotNull { committedItemFor(it, window, firstCommittedIndex) }
+                layout.visibleItemsInfo.firstOrNull { committedItemFor(it, window, firstCommittedIndex) != null }?.let {
+                    reading.anchor = HistoryReadingAnchor(
+                        it.key as CommittedRowKey, it.index,
+                        if (it.index == firstIndex) list.firstVisibleItemScrollOffset else 0,
+                    )
+                }
+                val previous = reading.measuredAnchor
+                reading.measuredAnchor = anchor
                 if (anchor != null && previous?.key == anchor.key && previous.size != anchor.size &&
                     !model.followsLatest.value && model.pendingScrollEffect.value == null &&
-                    model.currentWindow() === window && !list.isScrollInProgress
+                    model.currentWindow() === window && list.layoutInfo === layout
                 ) {
                     // Reverse layout retains distance from the row's bottom. Preserve its reading
-                    // position from the top instead when an already-visible row changes height.
-                    list.requestScrollToItem(anchor.index,
-                        (list.firstVisibleItemScrollOffset + anchor.size - previous.size).coerceAtLeast(0))
+                    // depth on live height changes without cancelling an active wheel animation.
+                    val offset = list.firstVisibleItemScrollOffset
+                    val corrected = (offset + anchor.size - previous.size).coerceAtLeast(0)
+                    if (corrected != offset) {
+                        if (list.isScrollInProgress) list.dispatchRawDelta((corrected - offset).toFloat())
+                        else list.requestScrollToItem(anchor.index, corrected)
+                    }
                 }
-                model.reportViewport(
-                    window,
-                    layout.visibleItemsInfo.mapNotNull { committedItemFor(it, window, firstCommittedIndex) },
-                )
+                model.reportViewport(window, visible)
                 // The last newer page can arrive after the input animation has already stopped.
-                // Settle that genuine return only against the new provider's measured latest key.
-                if (delta < 0f && !window.hasNewer && model.loadState.value == AgentHistoryLoadState.Ready &&
-                    model.currentWindow() === window &&
-                    model.pendingScrollEffect.value == null && effectiveLatestKey != null &&
-                    list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0 &&
+                // Consume the intent once the new provider is measured, even if it inserted
+                // unread rows below the reading anchor and therefore cannot enable follow.
+                val measuredLatest = effectiveLatestKey != null &&
                     layout.visibleItemsInfo.any { it.index == 0 && it.key == effectiveLatestKey }
+                if (returning && !window.hasNewer && load == AgentHistoryLoadState.Ready &&
+                    model.currentWindow() === window &&
+                    model.pendingScrollEffect.value == null && (visible.isNotEmpty() || measuredLatest)
                 ) {
-                    lastUserScrollDelta = 0f
-                    model.setFollowsLatest(window, true)
+                    pendingLatestReturn = false
+                    if (measuredLatest && isAtLatest(list, effectiveLatestKey)) model.setFollowsLatest(window, true)
                 }
             }
         }
@@ -235,15 +309,19 @@ private class ComposeHistoryListRenderer(
                 override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
                     if (source == NestedScrollSource.UserInput && consumed.y != 0f) {
                         clampedTargetItem = null
-                        val newest = list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0
-                        lastUserScrollDelta = if (currentWindow.hasNewer && model.pendingScrollEffect.value == null) consumed.y else 0f
-                        model.setFollowsLatest(currentWindow, newest && !currentWindow.hasNewer)
+                        pendingLatestReturn = consumed.y < 0f && currentWindow.hasNewer &&
+                            model.pendingScrollEffect.value == null
+                        model.setFollowsLatest(currentWindow, !currentWindow.hasNewer && isAtLatest(list, currentLatestKey))
                     }
                     return Offset.Zero
                 }
             }
         }
-        CompositionLocalProvider(LocalHistoryEntryFocus provides entryFocus) {
+        CompositionLocalProvider(
+            LocalHistoryEntryFocus provides entryFocus,
+            LocalAssistantMarkdownCache provides state.markdownCache,
+            state.streamingMarkdownScope(window.generation, streaming?.streamIdentity()),
+        ) {
             LazyColumn(
                 state = list,
                 reverseLayout = true,
@@ -266,9 +344,9 @@ private class ComposeHistoryListRenderer(
                         if (consumed == 0f || state.owner !== model || model.currentWindow().generation != generation)
                             return@launch
                         clampedTargetItem = null
-                        val newest = list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0
-                        lastUserScrollDelta = if (currentWindow.hasNewer && model.pendingScrollEffect.value == null) -consumed else 0f
-                        model.setFollowsLatest(currentWindow, newest && !currentWindow.hasNewer)
+                        pendingLatestReturn = consumed < 0f && currentWindow.hasNewer &&
+                            model.pendingScrollEffect.value == null
+                        model.setFollowsLatest(currentWindow, !currentWindow.hasNewer && isAtLatest(list, currentLatestKey))
                         withFrameNanos { }
                         val layout = list.layoutInfo
                         val candidates = layout.visibleItemsInfo.mapNotNull { info ->
@@ -298,6 +376,7 @@ private class ComposeHistoryListRenderer(
         val messageIndex = message?.index
         CompositionLocalProvider(
             LocalHistoryNestingDepth provides 0,
+            LocalWorkspaceHistoryGeneration provides generation,
             LocalAssistantMarkdownRaw provides (messageIndex != null && state.markdownModes.storedIsRaw(generation, messageIndex)),
         ) {
             HistoryItemContent(item, rememberComposeHistoryItemRenderer(callback), shellSessions)
@@ -374,12 +453,46 @@ private class ComposeHistoryListRenderer(
     @Composable override fun Marker(value: String, failed: Boolean) {
         Text(value, color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
     }
+    @Composable override fun Marker(value: String, failed: Boolean, onRetry: (() -> Unit)?) {
+        if (onRetry == null) {
+            Marker(value, failed)
+            return
+        }
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Marker(value, failed)
+            CompactTextButton(onClick = onRetry) { Text("Retry") }
+        }
+    }
     override fun streamingContentChanged(model: AgentHistoryViewModel) {
         if (model.followsLatest.value && model.pendingScrollEffect.value == null) state.list.requestScrollToItem(0)
     }
 }
 
 private data class CommittedRowKey(val generation: Long, val rowKey: Any)
+
+private data class HistoryReadingAnchor(val key: CommittedRowKey, val index: Int, val offset: Int)
+
+private class HistoryReadingPosition {
+    var window: HistoryItemWindow? = null
+    var firstCommittedIndex = 0
+    var anchor: HistoryReadingAnchor? = null
+    var measuredAnchor: LazyListItemInfo? = null
+}
+
+private fun HistoryItemWindow.closestReadingPosition(key: Any): Int? {
+    val commitIndex = (key as? HistoryRowKey)?.commitIndex ?: return null
+    return (0 until size).firstOrNull {
+        val item = peek(it)
+        item is WorkGroupHistoryItemViewModel && commitIndex in item.indexRange
+    } ?: (0 until size).firstOrNull {
+        val row = keyAt(it) as? HistoryRowKey
+        row != null && row.commitIndex <= commitIndex
+    } ?: (size - 1).takeIf { it >= 0 }
+}
+
+private fun isAtLatest(list: LazyListState, latestKey: Any?): Boolean =
+    latestKey != null && list.firstVisibleItemIndex == 0 && list.firstVisibleItemScrollOffset == 0 &&
+        list.layoutInfo.visibleItemsInfo.any { it.index == 0 && it.key == latestKey }
 
 private fun committedItemFor(
     info: LazyListItemInfo, window: HistoryItemWindow, firstCommittedIndex: Int,

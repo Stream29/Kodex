@@ -39,6 +39,17 @@ public interface SettingsRenderer {
         onClick: () -> Unit,
     ): Unit
 
+    /** Structured selectable row with optional initial focus restoration. */
+    @Composable
+    public fun Entry(
+        label: String,
+        supportingText: String?,
+        trailingText: String?,
+        enabled: Boolean,
+        autoFocus: Boolean,
+        onClick: () -> Unit,
+    ): Unit
+
     @Composable
     public fun Action(
         label: String,
@@ -78,6 +89,17 @@ public interface SettingsRenderer {
         label: String,
         value: String,
         autoFocus: Boolean,
+        onChange: (String) -> Unit,
+    ): Unit
+
+    @Composable
+    public fun TextField(
+        token: Any,
+        label: String,
+        value: String,
+        autoFocus: Boolean,
+        enabled: Boolean,
+        onSubmit: () -> Unit,
         onChange: (String) -> Unit,
     ): Unit
 

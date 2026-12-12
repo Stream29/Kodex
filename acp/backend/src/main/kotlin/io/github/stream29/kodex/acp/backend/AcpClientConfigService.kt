@@ -6,11 +6,13 @@ import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
 
 public data class AcpEnvironmentDescriptor(
     public val environmentId: String,
@@ -59,6 +61,7 @@ public class AcpClientConfigService(
     private val scope: CoroutineScope,
     private val store: AcpClientConfigStore,
     private val envProvider: AcpEnvironmentBridgeProvider,
+    private val deleteAndEvict: suspend (String, suspend () -> Boolean) -> Boolean = { _, delete -> delete() },
 ) {
     private val catalogNonce = MutableStateFlow(1L)
 
@@ -96,8 +99,9 @@ public class AcpClientConfigService(
             .also { notifyCatalogChanged() }
     }
 
-    public suspend fun deleteClientConfig(id: String): Boolean =
-        store.deleteClientConfig(id).also { if (it) notifyCatalogChanged() }
+    public suspend fun deleteClientConfig(id: String): Boolean = withContext(NonCancellable) {
+        deleteAndEvict(id) { store.deleteClientConfig(id) }.also { if (it) notifyCatalogChanged() }
+    }
 
     public suspend fun probeClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig {
         require(cwd == null || cwd.isNotBlank()) { "ACP probe cwd must not be blank." }
@@ -138,10 +142,7 @@ public class AcpClientConfigService(
         )
 }
 
-public fun isAgyCommand(command: String): Boolean {
-    val base = command.trim().substringAfterLast('/').substringAfterLast('\\').lowercase()
-    return base == "agy" || base == "agy.exe"
-}
+public fun isAgyCommand(command: String): Boolean = io.github.stream29.kodex.acp.contract.isAgyCommand(command)
 
 public fun filterVisibleAcpConfigOptions(
     options: List<AcpConfigOption>,

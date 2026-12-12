@@ -19,7 +19,7 @@ val applicationMenuContentTest by testSuite {
         assertEquals(listOf("Session #42", "Created at: created"), assertIs<ApplicationMenuEntry.Information>(entries.first()).lines)
         val actions = entries.filterIsInstance<ApplicationMenuEntry.Action>()
         assertEquals(listOf("rename", "close", "close-and-archive", "delete"), actions.map { it.key })
-        assertEquals(listOf("Rename Session", "Close Agent tab", "Archive Session and close tab", "Delete Session"), actions.map { it.label })
+        assertEquals(listOf("Rename", "Close tab", "Archive", "Delete"), actions.map { it.label })
         actions.forEach { it.onClick() }
         assertEquals(listOf("rename", "close", "archive", "delete"), calls)
     }

@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.postgres.decodeScheduleRow
 import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
@@ -36,6 +38,7 @@ import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.count
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.core.exists
 import org.jetbrains.exposed.v1.core.not
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
@@ -60,12 +63,14 @@ private data class CatalogRow(
     val environmentId: String,
     val cwd: String?,
     val name: String?,
-    val archived: Boolean,
+    val completionStatus: AgentCompletionOutcome?,
     val hasSchedule: Boolean,
     val createdAt: Instant?,
     val updatedAt: Instant?,
     val clientConfigId: String?,
-)
+) {
+    val archived: Boolean get() = completionStatus != null
+}
 
 /** Queries unified persisted sessions (Responses + ACP) and samples live facts; never acquires a session owner. */
 internal class PostgresUnifiedSessionCatalog(
@@ -122,7 +127,7 @@ internal class PostgresUnifiedSessionCatalog(
                 providerConfig = row.providerConfig,
                 status = live.status(agent.agentId),
                 running = agent.agentId in live.running,
-                completed = agent.completed,
+                completionStatus = agent.completionStatus,
                 updatedAt = row.updatedAt,
                 online = row.cwd.environmentId in live.online,
             )
@@ -164,7 +169,7 @@ internal class PostgresUnifiedSessionCatalog(
                 name = row.name,
                 cwd = row.cwd,
                 environmentId = row.environmentId,
-                archived = row.archived,
+                completionStatus = row.completionStatus,
                 hasSchedule = row.hasSchedule,
                 running = row.rootAgentId in live.running,
                 hasPendingAsk = row.rootAgentId in live.asks,
@@ -213,13 +218,13 @@ internal fun taskStatus(hasPendingAsk: Boolean, running: Boolean, awaitingEvent:
 }
 
 private fun visibility(includeArchived: Boolean, includeScheduled: Boolean): Op<Boolean> =
-    (if (includeArchived) Op.TRUE else SessionsTable.archived eq false) and
+    (if (includeArchived) Op.TRUE else AgentsTable.completionStatus.isNull()) and
         (if (includeScheduled) Op.TRUE else not(HasSchedule))
 
 private fun JdbcTransaction.readRows(filter: Op<Boolean>, limit: Int?): Pair<List<CatalogRow>, Int> {
     val scheduled = HasSchedule
     val count = SessionsTable.rootAgentId.count().over()
-    val columns = SessionsTable.columns + AgentsTable.providerConfig + scheduled
+    val columns = SessionsTable.columns + AgentsTable.providerConfig + AgentsTable.completionStatus + scheduled
     val query = CatalogAgents.select(if (limit == null) columns else columns + count)
         .where { filter }
         .orderBy(SessionsTable.updatedAt to SortOrder.DESC_NULLS_LAST, SessionsTable.rootAgentId to SortOrder.DESC)
@@ -239,7 +244,7 @@ private fun ResultRow.catalogRow(hasSchedule: Boolean): CatalogRow = CatalogRow(
     environmentId = this[SessionsTable.cwdEnvironment],
     cwd = this[SessionsTable.cwdPath],
     name = this[SessionsTable.name],
-    archived = this[SessionsTable.archived],
+    completionStatus = this[AgentsTable.completionStatus]?.let(AgentCompletionOutcome::fromWireName),
     hasSchedule = hasSchedule,
     createdAt = this[SessionsTable.createdAt],
     updatedAt = this[SessionsTable.updatedAt],

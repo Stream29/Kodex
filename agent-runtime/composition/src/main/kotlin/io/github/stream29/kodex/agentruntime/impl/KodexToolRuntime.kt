@@ -5,25 +5,22 @@ import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.callId
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.contract.ToolName
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
 import io.github.stream29.kodex.utils.logging.tool
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -37,7 +34,7 @@ import kotlin.time.Duration.Companion.seconds
 internal class KodexToolRuntime(
     private val host: ProviderHost,
     tools: List<Tool>,
-    private val unifiedExecToolClient: UnifiedExecClient,
+    private val spawnTerminalClient: SpawnTerminalClient,
     private val clock: Clock,
     private val logger: KLogger,
     private val completeToolCall: suspend (AgentCommit.CompletedTool) -> Int,
@@ -61,10 +58,9 @@ internal class KodexToolRuntime(
                 is PendingToolCall -> {
                     val toolName = ToolRouting.requireName(pendingEvent)
                     val toolLogger = logger.tool(toolName.toString(), pendingEvent.callId)
-                    val spawn = (pendingEvent as? PendingCommandExecution)?.action as? PendingCommandExecutionAction.SpawnTerminal
                     toolLogger.runToolCall {
-                        if (spawn != null) {
-                            spawnTerminal(pendingEvent, spawn.arguments)
+                        if (pendingEvent is PendingSpawnTerminal) {
+                            spawnTerminal(pendingEvent)
                         } else {
                             handleToolCall(pendingEvent) {
                                 toolsByName[toolName]?.handle(pendingEvent)
@@ -78,26 +74,27 @@ internal class KodexToolRuntime(
         }
     }
 
-    private suspend fun KLogger.spawnTerminal(pending: PendingToolCall, args: SpawnTerminalArguments) {
-        suspend fun complete(result: StableCommandExecutionResult) {
-            completeToolCall(StableCommandExecution(
-                pending.callId, pending.itemId, StableCommandExecutionAction.SpawnTerminal(args), result,
+    private suspend fun KLogger.spawnTerminal(pending: PendingSpawnTerminal) {
+        val args = pending.arguments
+        suspend fun complete(result: StableSpawnTerminalResult) {
+            completeToolCall(StableSpawnTerminal(
+                pending.callId, pending.itemId, args, result,
             ))
         }
 
         val start = try {
-            unifiedExecToolClient.spawnTerminal(args)
+            spawnTerminalClient.spawnTerminal(args)
         } catch (cancellation: CancellationException) {
             throw cancellation
         } catch (failure: Exception) {
             currentCoroutineContext().ensureActive()
             error(failure) { "Terminal start failed." }
-            complete(StableCommandExecutionResult.Failure(openAiFailureSummary(failure)))
+            complete(StableSpawnTerminalResult.Failure(openAiFailureSummary(failure)))
             return
         }
         val immediate = start.immediateResult
         if (immediate != null) {
-            complete(StableCommandExecutionResult.Output(immediate))
+            complete(StableSpawnTerminalResult.Output(immediate))
         } else {
             check(args.timeout > 0) { "A zero-timeout terminal start must return an immediate result." }
             val now = clock.now()

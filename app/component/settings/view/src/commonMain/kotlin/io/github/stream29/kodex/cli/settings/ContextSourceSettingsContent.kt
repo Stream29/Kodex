@@ -74,7 +74,12 @@ public actual fun ContextSourceSettingsDialogHost(
                 dialog.error?.let { UiProse(it, UiTextRole.Error) }
                 UiActions {
                     UiAction("Cancel", onClick = dismiss)
-                    UiAction("Add", onClick = { viewModel.save(dialog.token) }, role = UiActionRole.Primary)
+                    UiAction(
+                        if (dialog.submitting) "Adding…" else "Add",
+                        enabled = !dialog.submitting,
+                        onClick = { viewModel.save(dialog.token) },
+                        role = UiActionRole.Primary,
+                    )
                 }
             }
         }

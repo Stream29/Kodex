@@ -31,9 +31,4 @@ internal object BrowserUiRenderer : UiRenderer {
     @Composable
     override fun UiEditor(text: String, cursorOffset: Int, onChange: (String, Int) -> Long?, onSubmit: (text: String, cursorOffset: Int) -> Unit, label: String, enabled: Boolean, readOnly: Boolean, autoFocus: Boolean, multiline: Boolean, maximumLines: Int, submitKey: SubmitKey, revision: Long?): Unit =
         BrowserUiEditor(text, cursorOffset, onChange, onSubmit, label, enabled, readOnly, autoFocus, multiline, maximumLines, submitKey, revision)
-
-    @Composable
-    override fun TextInputFrame(label: String, content: @Composable () -> Unit): Unit =
-        BrowserTextInputFrame(label, content)
-
 }

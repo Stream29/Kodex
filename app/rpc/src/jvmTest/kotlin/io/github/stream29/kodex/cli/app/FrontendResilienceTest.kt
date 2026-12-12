@@ -22,9 +22,6 @@ import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellType
-import kotlinx.io.files.Path
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.awaitCancellation
@@ -49,9 +46,18 @@ class FrontendResilienceTest {
             val draft = app.viewModel.newSession.composer
             val draftRevision = draft.update("keep this draft")
             runCurrent()
+            assertTrue(app.toasts.value.isEmpty())
+            advanceTimeBy(5_001)
+            runCurrent()
             assertEquals(1, app.toasts.value.count { it.severity == FrontendToastSeverity.Warning })
-            assertContains(app.toasts.value.single().message, "500 INTERNAL")
-            assertContains(app.toasts.value.single().message, "Reconnecting automatically")
+            val outage = app.toasts.value.single().message
+            assertContains(outage, "500 INTERNAL")
+            assertContains(outage, "Reconnecting automatically")
+            assertContains(outage, Global.getFrontendSettingsFlow.pathTemplate)
+            assertContains(outage, Global.getProviderCatalogsFlow.pathTemplate)
+            assertContains(outage, "requestId=preferences-1")
+            assertContains(outage, "requestId=models-1")
+            assertContains(outage, "fixture upstream cause")
 
             background.launch { error("isolated runtime task") }
             runCurrent()
@@ -59,6 +65,7 @@ class FrontendResilienceTest {
             assertEquals(1, client.hookReports)
 
             advanceTimeBy(90_000)
+            assertTrue(app.toasts.value.isEmpty(), "Recovery silently withdraws the aggregate warning.")
             assertTrue(client.preferenceAttempts > 5)
             assertTrue(client.modelAttempts > 5)
             assertEquals(NewLineKey.Enter, app.newLineKey.value)
@@ -104,7 +111,6 @@ class FrontendResilienceTest {
                 settingsReads++
                 if (failStartup) throw rejection(route.id, BusinessErrorCode.UNAVAILABLE, "initial")
                 BackendSettings(
-                    shell = Shell(ShellType.Sh, Path("/bin/sh")),
                     contextSources = AgentContextSourceSettings(),
                     newSession = KodexNewSessionSettings(),
                     sessionTitle = SessionTitleSettings(),
@@ -143,4 +149,5 @@ class FrontendResilienceTest {
 }
 
 private fun rejection(route: String, code: BusinessErrorCode, request: String) =
-    BusinessCallException(BusinessCallFailure.Reported(BusinessError(code, request)), route)
+    BusinessCallException(BusinessCallFailure.Reported(BusinessError(code, request)), route,
+        cause = IllegalStateException("fixture upstream cause"))

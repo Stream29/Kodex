@@ -16,12 +16,19 @@ import com.jakewharton.mosaic.terminal.KeyboardEvent
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
+import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
+import io.github.stream29.kodex.app.agent.contract.ComposerState
+import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
+import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
+import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.cli.components.TuiPopupHost
+import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -83,6 +90,7 @@ private fun configurationViewModel(settings: io.github.stream29.kodex.app.sessio
             responses.model, responses.reasoningEffort, responses.serviceTier, settings.requestUserInputMode, responses.providerId,
         )))
         override val controls = MutableStateFlow(projectRuntimeMenuControls(state.value))
+        override fun submit(selection: RuntimeMenuSelection) = Unit
         override suspend fun select(selection: RuntimeMenuSelection) = RuntimeConfigurationResult.Applied
         override suspend fun updateModelConfiguration(providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier) =
             RuntimeConfigurationResult.Applied
@@ -186,7 +194,7 @@ val newSessionStatusBarTest by testSuite {
                                 is RuntimeMenuSelection.QuestionsMode -> configuration = configuration.copy(
                                     requestUserInputMode = selection.mode,
                                 )
-                                is RuntimeMenuSelection.AcpOption, is RuntimeMenuSelection.AcpConfiguration -> error("Unexpected ACP selection")
+                                else -> error("Unexpected ACP selection: $selection")
                             }
                         },
                     )
@@ -248,7 +256,7 @@ val newSessionStatusBarTest by testSuite {
                                 is RuntimeMenuSelection.QuestionsMode -> configuration = configuration.copy(
                                     requestUserInputMode = selection.mode,
                                 )
-                                is RuntimeMenuSelection.AcpOption, is RuntimeMenuSelection.AcpConfiguration -> error("Unexpected ACP selection")
+                                else -> error("Unexpected ACP selection: $selection")
                             }
                         },
                     )
@@ -313,7 +321,7 @@ val newSessionStatusBarTest by testSuite {
                 assertTrue(lines.first().endsWith("[Settings]"), snapshot)
                 assertTrue("[test-model high]" in snapshot, snapshot)
                 assertTrue("[ask user]" in snapshot, snapshot)
-                assertTrue("[cwd]" in snapshot || "[.]" in snapshot, snapshot)
+                assertTrue("[Unknown:.]" in snapshot, snapshot)
                 assertEquals(newSessionStatusBarRows(columns, settings), lines.size, snapshot)
             }
         }
@@ -337,7 +345,7 @@ val newSessionStatusBarTest by testSuite {
                 )
             }
             }
-            val buttonStart = initial.indexOf("[workspace]")
+            val buttonStart = initial.indexOf("[Unknown:workspace]")
             assertTrue(buttonStart >= 0, initial)
 
             click(buttonStart + 1)
@@ -415,7 +423,7 @@ val newSessionStatusBarTest by testSuite {
                     }
                 }
             }
-            assertTrue("[Workstation: /workspace]" in initial, initial)
+            assertTrue("[Workstation:/workspace]" in initial, initial)
             assertFalse("[env:" in initial, initial)
             assertFalse("[/workspace]" in initial, initial)
         }
@@ -446,6 +454,118 @@ val newSessionStatusBarTest by testSuite {
                     )
                 }
             }
+        }
+    }
+
+    test("MosaicNewSessionPage mounts runtime dropdown menus in the top-level popup host without center-pane clipping") {
+        val settings = testSettings(Path("/workspace"))
+        val longProviderName = "Very Long Enterprise Provider Name"
+        val responses = settings.providerConfig as io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection.Responses
+        val modelOption = RuntimeConfigurationModelOption(
+            responses.model, listOf(responses.reasoningEffort), listOf(ServiceTier.Default),
+        )
+        val runtimeVm = object : RuntimeConfigurationViewModel {
+            override val state = MutableStateFlow(
+                RuntimeConfigurationState(
+                    runner = RuntimeRunnerConfiguration.Responses(
+                        providerId = responses.providerId,
+                        model = responses.model,
+                        reasoning = responses.reasoningEffort,
+                        tier = responses.serviceTier,
+                        requestUserInputMode = settings.requestUserInputMode,
+                    ),
+                    providerOptions = listOf(
+                        RuntimeConfigurationProviderOption(
+                            providerId = responses.providerId ?: "default",
+                            label = longProviderName,
+                            protocol = io.github.stream29.kodex.app.settings.contract.ProviderProtocol.CodexApi,
+                            models = listOf(modelOption),
+                        ),
+                    ),
+                    modelOptions = listOf(modelOption),
+                ),
+            )
+            override val controls = MutableStateFlow(projectRuntimeMenuControls(state.value))
+            override fun submit(selection: RuntimeMenuSelection) = Unit
+            override suspend fun select(selection: RuntimeMenuSelection) = RuntimeConfigurationResult.Applied
+            override suspend fun updateModelConfiguration(providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier) =
+                RuntimeConfigurationResult.Applied
+            override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) = Unit
+            override suspend fun updateAcpConfigOption(configId: String, value: String) = Unit
+            override fun close() = Unit
+        }
+        val composerVm = object : ComposerViewModel {
+            override val state = MutableStateFlow(ComposerState(ComposerOwnerId("new-session")))
+            override fun update(text: String, cursorOffset: Int): Long = 0L
+            override fun clear(expectedRevision: Long): Boolean = false
+            override suspend fun submit(expectedRevision: Long) = Unit
+            override fun close() = Unit
+        }
+        val onlineEnvironment = EnvironmentDescriptor(
+            environmentId = EnvironmentId("fixture"),
+            displayName = "Fixture",
+            osPlatform = OsPlatform.Linux,
+            hostname = "fixture.local",
+            capabilities = EnvironmentCapabilities(),
+            status = EnvironmentStatus.Online,
+        )
+        val draftVm = object : NewSessionViewModel {
+            override val settings = MutableStateFlow(settings)
+            override val composer = composerVm
+            override val runtimeConfiguration = runtimeVm
+            override val environmentId = MutableStateFlow("fixture")
+            override val environments = MutableStateFlow(listOf(onlineEnvironment))
+            override val submissionBlock = MutableStateFlow<String?>(null)
+            override val models = MutableStateFlow(emptyList<ModelInfo>())
+            override suspend fun updateModel(model: OpenAiModelId) = Unit
+            override suspend fun updateWorkingDirectory(workingDirectory: String) = Unit
+            override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort) = Unit
+            override suspend fun updateServiceTier(serviceTier: ServiceTier) = Unit
+            override suspend fun updateRequestUserInputMode(mode: RequestUserInputMode) = Unit
+            override suspend fun updateModelConfiguration(model: OpenAiModelId, reasoningEffort: ReasoningEffort, serviceTier: ServiceTier) = Unit
+            override suspend fun submit(expectedRevision: Long): PersistedSessionViewModel? = null
+            override fun close() = Unit
+        }
+        lateinit var dropdowns: RuntimeConfigurationDropdowns
+        runMosaicTest {
+            val initial = setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                    dropdowns = RuntimeConfigurationDropdowns.remember(draftVm.runtimeConfiguration)
+                    TuiPopupHost(Modifier.width(80).height(14)) {
+                        Row(Modifier.width(80).height(14)) {
+                            Box(Modifier.width(20).height(14)) { Text("Left sidebar") }
+                            Box(Modifier.width(34).height(14)) {
+                                MosaicNewSessionPage(
+                                    columns = 34,
+                                    rows = 14,
+                                    viewModel = draftVm,
+                                    newLineKey = NewLineKey.ShiftEnter,
+                                    dropdowns = dropdowns,
+                                    onSubmit = {},
+                                    onBrowseWorkingDirectory = {},
+                                    onOpenSettings = {},
+                                )
+                            }
+                        }
+                        RuntimeConfigurationMenus(draftVm.runtimeConfiguration, dropdowns, onOperationFailure = { throw it })
+                    }
+                }
+            }
+            val triggerRow = initial.lines().indexOfFirst { "[test-model high]" in it }
+            assertTrue(triggerRow >= 0, initial)
+            val triggerCol = initial.lines()[triggerRow].indexOf("[test-model high]") + 1
+            sendMouseEvent(MouseEvent(triggerCol, triggerRow, MouseEvent.Type.Press, MouseEvent.Button.Left))
+            awaitSnapshot()
+            sendMouseEvent(MouseEvent(triggerCol, triggerRow, MouseEvent.Type.Release))
+            val opened = awaitSnapshotContaining("[$longProviderName >]")
+            assertTrue("[$longProviderName >]" in opened, opened)
+            assertTrue(dropdowns.model.expanded)
+
+            // Clicking outside the center pane (on the left sidebar) dismisses via the top-level backdrop.
+            sendMouseEvent(MouseEvent(2, 2, MouseEvent.Type.Press, MouseEvent.Button.Left))
+            sendMouseEvent(MouseEvent(2, 2, MouseEvent.Type.Release))
+            awaitSnapshot()
+            assertFalse(dropdowns.model.expanded)
         }
     }
 }

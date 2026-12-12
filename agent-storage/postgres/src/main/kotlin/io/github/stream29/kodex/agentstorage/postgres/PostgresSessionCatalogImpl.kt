@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -21,18 +22,20 @@ public data class PostgresSessionCatalogRow(
     public val cwd: AgentCwd,
     public val providerConfig: AgentProviderConfig,
     public val name: String?,
-    public val archived: Boolean,
+    public val completionStatus: AgentCompletionOutcome?,
     public val createdAt: Instant?,
     public val updatedAt: Instant?,
-)
+) {
+    public val archived: Boolean get() = completionStatus != null
+}
 
 public fun ResultRow.toPostgresSessionCatalogRow(): PostgresSessionCatalogRow = with(SessionCatalogViewTable) {
     PostgresSessionCatalogRow(
         rootAgentId = AgentId(this@toPostgresSessionCatalogRow[rootAgentId]),
         cwd = AgentCwd(this@toPostgresSessionCatalogRow[cwdEnvironment], this@toPostgresSessionCatalogRow[cwdPath]),
         providerConfig = this@toPostgresSessionCatalogRow[providerConfig],
-        name = this@toPostgresSessionCatalogRow[name],
-        archived = this@toPostgresSessionCatalogRow[archived],
+        name = this@toPostgresSessionCatalogRow[name]?.takeIf(String::isNotBlank),
+        completionStatus = this@toPostgresSessionCatalogRow[completionStatus]?.let(AgentCompletionOutcome::fromWireName),
         createdAt = this@toPostgresSessionCatalogRow[createdAt],
         updatedAt = this@toPostgresSessionCatalogRow[updatedAt],
     )
@@ -72,7 +75,6 @@ internal fun JdbcTransaction.appendSessionCatalog(
         if (commitIndex == 0) it[SessionsTable.createdAt] = timestamp
         it[SessionsTable.updatedAt] = timestamp
         if (settings != null) {
-            it[SessionsTable.name] = settings.name
             it[cwdEnvironment] = settings.cwd.environmentId
             it[cwdPath] = settings.cwd.path
         }
@@ -114,7 +116,6 @@ public fun JdbcTransaction.recomputeAgentExecution(agentId: AgentId, isRoot: Boo
             it[cwdEnvironment] = decodedSettings.cwd.environmentId
             it[cwdPath] = decodedSettings.cwd.path
         }
-        it[name] = decodedSettings?.name
         it[SessionsTable.createdAt] = createdAt
         it[SessionsTable.updatedAt] = updatedAt
     }

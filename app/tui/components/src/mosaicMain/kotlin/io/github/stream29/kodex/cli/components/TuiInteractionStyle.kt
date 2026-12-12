@@ -9,14 +9,16 @@ public actual fun tuiInteractionTextStyle(
     selected: Boolean,
     idleTextStyle: TextStyle,
     interactionStyle: TuiInteractionStyle,
+    focused: Boolean,
 ): TextStyle = when {
     !enabled -> TextStyle.Dim
     interactionStyle == TuiInteractionStyle.PreserveColors &&
-        (pressed || selected || hovered) -> idleTextStyle + TextStyle.Bold
+        (pressed || selected || hovered || focused) -> idleTextStyle + TextStyle.Bold
 
     pressed -> TextStyle.Invert + TextStyle.Bold
-    selected && hovered -> TextStyle.Invert + TextStyle.Bold
-    selected -> TextStyle.Invert
+    (selected || focused) && hovered -> TextStyle.Invert + TextStyle.Bold
+    selected && focused -> TextStyle.Invert + TextStyle.Bold
+    selected || focused -> TextStyle.Invert
     hovered -> idleTextStyle + TextStyle.Bold
     else -> idleTextStyle
 }

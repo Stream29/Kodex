@@ -9,10 +9,8 @@ import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
-import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.applypatch.parsePatch
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -108,19 +106,17 @@ val pendingToolEventHierarchySerializationTest by testSuite {
                 startedAt = startedAt,
                 timeoutAt = timeoutAt,
             ) to "spawn_terminal_await",
-            PendingCommandExecution(
-                callId = "call_command_execution",
-                itemId = ResponseItemId("item_command_execution"),
-                action = PendingCommandExecutionAction.ExecCommand(
-                    ExecCommandArguments(
-                        command = "./gradlew check",
-                        name = "Verify project checks",
-                        workdir = "Kodex",
-                        yieldTimeMillis = 10_000,
-                        maxOutputTokens = 20_000,
-                    ),
+            PendingSpawnTerminal(
+                callId = "call_spawn_terminal",
+                itemId = ResponseItemId("item_spawn_terminal"),
+                arguments = SpawnTerminalArguments(
+                    cmd = "./gradlew check",
+                    name = "Verify project checks",
+                    workdir = "Kodex",
+                    timeout = 10,
+                    maxOutputTokens = 20_000,
                 ),
-            ) to "command_execution",
+            ) to "spawn_terminal",
             PendingPlanUpdate(
                 callId = "call_plan_update",
                 itemId = ResponseItemId("item_plan_update"),
@@ -181,20 +177,14 @@ val pendingToolEventHierarchySerializationTest by testSuite {
         )
     }
 
-    test("round trips pending command action wire names") {
-        val cases = listOf(
-            PendingCommandExecutionAction.ExecCommand(ExecCommandArguments("echo old", "Run fixture", yieldTimeMillis = 0)) to "exec_command",
-            PendingCommandExecutionAction.WriteStdin(WriteStdinArguments(42, yieldTimeMillis = 250)) to "write_stdin",
-            PendingCommandExecutionAction.SpawnTerminal(spawnArguments) to "spawn_terminal",
-        )
-        for ((action, name) in cases) {
-            val pending = PendingCommandExecution(callId = "cmd", action = action)
-            val encoded = pendingHierarchyJson.encodeToString<PendingRecord>(pending)
-            val element = pendingHierarchyJson.parseToJsonElement(encoded).jsonObject
-            assertEquals(JsonPrimitive(name), element.getValue("action").jsonObject["type"])
-            assertEquals(name, pending.toolName)
-            assertEquals(pending, pendingHierarchyJson.decodeFromString<PendingRecord>(encoded))
-        }
+    test("round trips pending spawn_terminal wire name without polymorphic action wrapper") {
+        val pending = PendingSpawnTerminal(callId = "cmd", arguments = spawnArguments)
+        val encoded = pendingHierarchyJson.encodeToString<PendingRecord>(pending)
+        val element = pendingHierarchyJson.parseToJsonElement(encoded).jsonObject
+        assertEquals(JsonPrimitive("spawn_terminal"), element["type"])
+        assertEquals(null, element["action"])
+        assertEquals("spawn_terminal", pending.toolName)
+        assertEquals(pending, pendingHierarchyJson.decodeFromString<PendingRecord>(encoded))
     }
 
     test("round trips every pending invalid tool-call kind") {

@@ -19,7 +19,7 @@ public actual fun AgentCommit.toResponseHistoryItems(): List<ResponseItem.Histor
         is StableSummaryCompaction -> toResponseHistoryItems()
         is StableTurnAborted -> toResponseHistoryItems()
         is StableReasoning -> toResponseHistoryItems()
-        is StableCommandExecution -> toResponseHistoryItems()
+        is StableSpawnTerminal -> toResponseHistoryItems()
         is StableAwait -> toResponseHistoryItems()
         is StablePatch -> toResponseHistoryItems()
         is StableReadMedia -> toResponseHistoryItems()
@@ -29,8 +29,9 @@ public actual fun AgentCommit.toResponseHistoryItems(): List<ResponseItem.Histor
         is StableServerToolSearch -> toResponseHistoryItems()
         is StableWebSearchCall -> toResponseHistoryItems()
         is StableImageGenerationCall -> toResponseHistoryItems()
+        is StableError -> emptyList()
         is KodexAgentSettings, is LlmRequestMeta, is UnstableSnapshot, is AskUserSnapshot,
-        is ContinuationCommit, is StableRetry, is StableError, is StableMessageCommit,
+        is ContinuationCommit, is StableRetry, is StableMessageCommit,
         ->
             throw IllegalArgumentException("Commit ${commitType.wireName} is not a conversation record.")
     }

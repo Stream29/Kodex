@@ -18,17 +18,17 @@ public interface UserInputQuestionRenderer {
     @Composable public fun Header(text: String)
     @Composable public fun Option(
         label: String, description: String, selected: Boolean, enabled: Boolean,
-        autoFocus: Boolean, first: Boolean, onClick: () -> Unit,
+        multiSelect: Boolean, first: Boolean, onClick: () -> Unit,
     )
-    @Composable public fun Other(selected: Boolean, enabled: Boolean, onClick: () -> Unit)
     @Composable public fun FreeForm(
-        text: String, enabled: Boolean, autoFocus: Boolean,
+        text: String, enabled: Boolean, isSecret: Boolean,
         onChange: (String) -> Boolean, onSubmitted: () -> Unit,
     )
 }
 
 /** Renderer-only focus/scroll lifetime for one exact ask-user entry. */
 public interface UserInputRenderScope {
+    /** Request focus once for the current action; never replay it on a later draft update. */
     public fun requestFocus(target: UserInputFocusTarget)
     public fun question(index: Int, questionId: String): UserInputQuestionRenderer
     @Composable public fun Failure(message: String)
@@ -37,7 +37,7 @@ public interface UserInputRenderScope {
 
 public interface UserInputRenderer {
     @Composable public fun Frame(
-        askId: AskId, revision: Long, questionCount: Int,
+        askId: AskId, questionCount: Int, initialFocus: UserInputFocusTarget?,
         content: @Composable (UserInputRenderScope) -> Unit,
     )
 }
@@ -52,7 +52,7 @@ public expect fun RequestUserInputContent(
 @Composable
 public expect fun RequestUserInputQuestionContent(
     question: RequestUserInputQuestion, draft: RequestUserInputDraftAnswer?,
-    renderer: UserInputQuestionRenderer, enabled: Boolean, autoFocus: Boolean,
+    renderer: UserInputQuestionRenderer, enabled: Boolean,
     onSelectOption: (String) -> Boolean, onSelectOther: () -> Boolean,
     onFreeFormChanged: (String) -> Boolean, onFreeFormSubmitted: () -> Unit,
 )

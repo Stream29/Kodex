@@ -8,7 +8,6 @@ import io.github.stream29.kodex.acp.backend.AcpLlmProvider
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
 import io.github.stream29.kodex.acp.backend.AcpEnvironmentDescriptor
-import io.github.stream29.kodex.acp.backend.AcpRecoveryContinuationPrompt
 import io.github.stream29.kodex.acp.backend.DefaultAcpBridgeRegistry
 import io.github.stream29.kodex.acp.backend.InMemoryAcpClientConfigStore
 import io.github.stream29.kodex.acp.contract.AcpContractJson
@@ -44,14 +43,11 @@ import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
 import io.github.stream29.kodex.tool.contract.Tool
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellSettings
-import io.github.stream29.kodex.utils.shellclient.ShellType
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalProcessSession
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalStart
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
@@ -62,7 +58,6 @@ import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
-import kotlinx.io.files.Path
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
@@ -167,14 +162,11 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 client = client,
                 modelCatalog = modelCatalog,
                 contextSettings = TestAgentContextSettings,
-                shellSettings = MutableStateFlow<ShellSettings>(object : ShellSettings {
-                    override val shell: Shell = Shell(ShellType.Sh, Path("/bin/sh"))
-                }).asStateFlow(),
                 turnStore = turnStore,
                 clock = object : Clock {
                     override fun now(): Instant = Instant.fromEpochMilliseconds(testScheduler.currentTime)
                 },
-                toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedUnifiedExecClient() },
+                toolSetFactory = { _, _, _ -> emptyList<Tool>() to UnusedSpawnTerminalClient() },
                 acpProviderFactory = { id, _, _, _ -> AcpLlmProvider(id, bridges) },
             )
             val runtime = state.buildMasterAgentRuntime(
@@ -188,7 +180,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 if (id != agentId) return null
                 val frontier = storage.currentMainTrackFrontier()
                 val phase = when (storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)) {
-                    AgentState.Empty, AgentState.AssistantFinal, is AgentState.AwaitPending, AgentState.Compacted -> WatchdogAgentPhase.Parked
+                    AgentState.Empty, AgentState.AssistantFinal, is AgentState.AwaitPending, AgentState.Compacted, AgentState.Error -> WatchdogAgentPhase.Parked
                     is AgentState.ToolPending -> WatchdogAgentPhase.ToolPending
                     AgentState.UserMessage, AgentState.AssistantCommentary, AgentState.ToolCompleted -> WatchdogAgentPhase.NeedsResume
                 }
@@ -236,7 +228,10 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
 
                 assertEquals(2, promptsSeen.size)
                 assertEquals("ext-e2e" to listOf("Deploy v0.12.1"), promptsSeen[0])
-                assertEquals("ext-e2e" to listOf(AcpRecoveryContinuationPrompt), promptsSeen[1])
+                assertEquals(
+                    "ext-e2e" to listOf("Connection was briefly interrupted; continue your previous task in the conversation's language."),
+                    promptsSeen[1],
+                )
                 assertEquals(WatchdogAgentPhase.Parked, checkNotNull(inspectInMemorySnapshot(agentId)).phase)
                 val finalAnswer = storage.getCommitsIn(0..storage.latestIndex(), AgentCommitType.All)
                     .map { it.commit }
@@ -352,9 +347,9 @@ private class EndToEndAcpTransport(
     }
 }
 
-private class UnusedUnifiedExecClient : UnifiedExecClient {
-    override val activeSessions: StateFlow<Map<EnvironmentTerminalRef, UnifiedExecProcessSession>> = MutableStateFlow(emptyMap())
-    override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput =
+private class UnusedSpawnTerminalClient : SpawnTerminalClient {
+    override val activeSessions: StateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>> = MutableStateFlow(emptyMap())
+    override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart =
         error("Unused in ACP E2E recovery test")
     override fun close() = Unit
 }

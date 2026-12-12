@@ -12,18 +12,21 @@ internal suspend fun dispatchCli(
     forward: suspend (List<String>) -> Int,
     execute: suspend (KodexLeafCommand) -> Int,
 ): Int {
-    val local = when (arguments.firstOrNull()) {
-        null, "tui", "web", "app" -> true
-        "config" -> arguments.getOrNull(1) in setOf("login", "status", "logout")
-        "daemon" -> arguments.getOrNull(1) in setOf("register", "enroll", "run")
-        else -> false
+    val name = arguments.firstOrNull()
+    if (name != null && name !in setOf("tui", "web", "app", "config", "daemon")) {
+        return forward(arguments)
     }
-    if (!local) return forward(arguments)
 
     val command = KodexCommand()
+    val group = command.registeredSubcommands().firstOrNull { it.commandName == name } as? KodexGroupCommand
+    val verb = arguments.getOrNull(1)
+    if (group != null && verb != null && verb !in setOf("-h", "--help") && verb !in group.registeredSubcommandNames()) {
+        return forward(arguments)
+    }
+    val localArguments = if (group != null && verb == null) arguments + "--help" else arguments
     var selected: KodexLeafCommand? = null
     try {
-        CommandLineParser.parseAndRun(command, arguments) { invoked ->
+        CommandLineParser.parseAndRun(command, localArguments) { invoked ->
             when (invoked) {
                 is KodexGroupCommand -> if (invoked.currentContext.invokedSubcommand == null) {
                     throw PrintHelpMessage(invoked.currentContext)

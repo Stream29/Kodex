@@ -8,6 +8,14 @@ plugins {
 }
 
 kotlin {
+    wasmJs {
+        compilations.named("main") {
+            compileTaskProvider.configure {
+                // The pinned LaTeX renderer has no public KaTeX readiness signal.
+                compilerOptions.freeCompilerArgs.add("-Xwarning-level=ERROR_SUPPRESSION:disabled")
+            }
+        }
+    }
     sourceSets {
         named("specMain").dependencies {
             api(project(":app-component-application-viewmodel"))
@@ -24,6 +32,9 @@ kotlin {
             implementation(project(":utils-external-url"))
             implementation(libs.multiplatform.markdown.core)
             implementation(libs.multiplatform.markdown.m3)
+            implementation(libs.latex.renderer)
+            implementation(libs.latex.fonts.katex)
+            implementation(libs.latex.parser)
             implementation(libs.navigation.event)
             implementation(libs.navigation.event.compose)
             implementation(libs.kotlinx.coroutines.core)

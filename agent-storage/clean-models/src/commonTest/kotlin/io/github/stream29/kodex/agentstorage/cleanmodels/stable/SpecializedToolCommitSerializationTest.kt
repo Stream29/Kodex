@@ -15,12 +15,10 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
-import io.github.stream29.kodex.tool.unifiedexec.TerminalExecutionStatus
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
-import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
+import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -81,67 +79,6 @@ val stableSpecializedToolEventSerializationTest by testSuite {
         )
     }
 
-    test("round trips command execution actions") {
-        val events = listOf(
-            StableCommandExecution(
-                callId = "call_exec_command",
-                itemId = ResponseItemId("item_exec_command"),
-                action = StableCommandExecutionAction.ExecCommand(
-                    ExecCommandArguments(
-                        command = "./gradlew check",
-                        name = "Verify project checks",
-                        workdir = "Kodex",
-                        yieldTimeMillis = 10_000,
-                        maxOutputTokens = 20_000,
-                    ),
-                ),
-                result = StableCommandExecutionResult.Output(
-                    UnifiedExecOutput(
-                        chunkId = "chunk-1",
-                        wallTimeSeconds = 1.25,
-                        exitCode = 0,
-                        originalTokenCount = 120,
-                        output = "BUILD SUCCESSFUL",
-                    ),
-                ),
-            ),
-            StableCommandExecution(
-                callId = "call_write_stdin",
-                itemId = ResponseItemId("item_write_stdin"),
-                action = StableCommandExecutionAction.WriteStdin(
-                    WriteStdinArguments(sessionId = 42, chars = "\u0003", yieldTimeMillis = 250),
-                ),
-                result = StableCommandExecutionResult.Failure("Session 42 is not running."),
-            ),
-        )
-
-        events.forEach(::assertStableToolEventRoundTrip)
-        events.forEach { event -> assertIs<WorkCommit>(event) }
-        assertEquals(
-            listOf("exec_command", "write_stdin"),
-            events.map { event -> event.projectedFunctionName() },
-        )
-        val execFunctionCall = assertIs<ResponseItem.FunctionCall>(
-            events[0].toResponseHistoryItems().first(),
-        )
-        val writeFunctionCall = assertIs<ResponseItem.FunctionCall>(
-            events[1].toResponseHistoryItems().first(),
-        )
-        assertTrue(""""yield_time_ms":10000""" in execFunctionCall.arguments)
-        assertTrue(""""yield_time_ms":250""" in writeFunctionCall.arguments)
-
-        assertFailsWith<SerializationException> {
-            specializedToolJson.decodeFromString<WorkCommit>(
-                """{"type":"command_execution_tool_event","call_id":"call_exec_command","action":{"type":"exec_command","arguments":{"cmd":"./gradlew check","name":"Verify project checks"}},"result":{"type":"failure","message":"failed"}}""",
-            )
-        }
-        assertFailsWith<SerializationException> {
-            specializedToolJson.decodeFromString<WorkCommit>(
-                """{"type":"command_execution_tool_event","call_id":"call_write_stdin","action":{"type":"write_stdin","arguments":{"session_id":42}},"result":{"type":"failure","message":"failed"}}""",
-            )
-        }
-    }
-
     test("round trips plan update event") {
         val event = StablePlanUpdate(
             callId = "call_update_plan",
@@ -162,7 +99,7 @@ val stableSpecializedToolEventSerializationTest by testSuite {
     test("round trips a completed spawn and replays its function call and output") {
         val terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
         val args = SpawnTerminalArguments("echo ready", "Run fixture", timeout = 5, notifyOnExit = false)
-        val outcome = UnifiedExecOutput(
+        val outcome = SpawnTerminalOutput(
             chunkId = "chunk",
             wallTimeSeconds = 5.0,
             terminalId = terminalId,
@@ -171,18 +108,20 @@ val stableSpecializedToolEventSerializationTest by testSuite {
             status = TerminalExecutionStatus.Running,
             timedOut = true,
         )
-        val event = StableCommandExecution(
+        val event = StableSpawnTerminal(
             callId = "spawn",
             itemId = ResponseItemId("item_spawn"),
-            action = StableCommandExecutionAction.SpawnTerminal(args),
-            result = StableCommandExecutionResult.Output(outcome),
+            arguments = args,
+            result = StableSpawnTerminalResult.Output(outcome),
         )
         assertStableToolEventRoundTrip(event)
-        val type = AgentCommitType.ToolCommandExecution
+        val type = AgentCommitType.ToolSpawnTerminal
         assertEquals(type, event.commitType)
         val payload = event.encodePayloadJson()
-        val action = specializedToolJson.parseToJsonElement(payload).jsonObject.getValue("action").jsonObject
-        assertEquals(JsonPrimitive("spawn_terminal"), action["type"])
+        val payloadObject = specializedToolJson.parseToJsonElement(payload).jsonObject
+        assertEquals(JsonPrimitive("spawn_terminal_tool_event"), payloadObject["type"])
+        assertTrue("action" !in payloadObject)
+        assertTrue("arguments" in payloadObject)
         assertEquals(event, type.decodePayloadJson(payload))
         val (call, output) = event.toResponseHistoryItems()
         val function = assertIs<ResponseItem.FunctionCall>(call)
@@ -194,7 +133,13 @@ val stableSpecializedToolEventSerializationTest by testSuite {
         assertEquals(args, specializedToolJson.decodeFromString<SpawnTerminalArguments>(function.arguments))
         val result = assertIs<ResponseItem.FunctionCallOutput>(output)
         val body = assertIs<FunctionCallOutputBody.Text>(result.output.body)
-        assertEquals(outcome, specializedToolJson.decodeFromString<UnifiedExecOutput>(body.text))
+        assertEquals(outcome, specializedToolJson.decodeFromString<SpawnTerminalOutput>(body.text))
+
+        assertFailsWith<SerializationException> {
+            specializedToolJson.decodeFromString<WorkCommit>(
+                """{"type":"spawn_terminal_tool_event","call_id":"call_spawn","arguments":{"cmd":"./gradlew check","name":"Verify project checks"},"result":{"type":"failure","message":"failed"}}""",
+            )
+        }
     }
 }
 

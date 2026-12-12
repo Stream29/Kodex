@@ -3,13 +3,10 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
@@ -40,21 +37,29 @@ import kotlin.time.Duration.Companion.seconds
 val environmentTerminalStoreUnitTest by testSuite(
     compartment = { TestCompartment.RealTime },
 ) {
-    test("EnvironmentTerminalStore handles staged UTF-8 output, follow, observation, quota, and disconnect in Redis") {
+    test("EnvironmentTerminalStore handles ordered HTTP UTF-8 output, follow, observation, quota, and kill tombstone in Redis") {
         val redisUri = requireCloudTestRedis()
         SharedRedisClient.open(RedisConnectionConfig(uri = redisUri)).use { redis ->
             EnvironmentTerminalStore(redis, keyPrefix = "env-term-unit:${UUID.randomUUID()}", maxRetainedBytes = 32).use { store ->
                 val envId = EnvironmentId("env-unit")
-                val gen = ConnectionGeneration(1L)
                 val worldBytes = "世界!".encodeToByteArray()
 
-                // Early output chunk split mid-UTF-8 char arrives before register() completes
-                store.recordOutputPush(envId, gen, 42, "n42", offset = 6uL, bytes = worldBytes.copyOfRange(0, 2))
-                val summary = store.register(
-                    EnvironmentTerminalRegistration(envId, "MacBook", gen, sessionId = 42, registrationNonce = "n42", name = "Greet world", command = "echo", cwd = "/work", initialBytes = "hello ".encodeToByteArray(), initialTotalByteCount = 6uL, ttlSeconds = 30L),
+                val summary = store.createPendingRunning(
+                    environmentId = envId,
+                    environmentName = "MacBook",
+                    name = "Greet world",
+                    command = "echo",
+                    cwd = "/work",
+                    shell = "bash",
+                    ttlSeconds = 30L,
                 )
-                assertEquals(8uL, summary.totalByteCount)
                 assertEquals("Greet world", summary.name)
+                assertEquals("bash", summary.shell)
+
+                assertIs<TerminalHttpReportResult.Accepted>(
+                    store.acceptHttpReport(summary.ref, envId, 0uL, "hello ".encodeToByteArray() + worldBytes.copyOfRange(0, 2), null),
+                )
+                assertEquals(8uL, store.get(summary.ref)?.totalByteCount)
 
                 val chunks = mutableListOf<String>()
                 coroutineScope {
@@ -65,10 +70,16 @@ val environmentTerminalStoreUnitTest by testSuite(
                         }
                     }
                     delay(40)
-                    // Overlapping retry + rest of "世界!"
-                    store.recordOutputPush(envId, gen, 42, "n42", offset = 7uL, bytes = byteArrayOf(worldBytes[1]) + worldBytes.copyOfRange(2, worldBytes.size))
-                    delay(40)
-                    store.markExited(envId, gen, 42, "n42", exitCode = 5)
+                    // Overlapping retry + rest of "世界!" + final exitCode
+                    assertIs<TerminalHttpReportResult.Accepted>(
+                        store.acceptHttpReport(
+                            summary.ref,
+                            envId,
+                            7uL,
+                            byteArrayOf(worldBytes[1]) + worldBytes.copyOfRange(2, worldBytes.size),
+                            exitCode = 5,
+                        ),
+                    )
 
                     followJob.await()
                     assertEquals(5, exitObserver.await()?.exitCode)
@@ -77,18 +88,25 @@ val environmentTerminalStoreUnitTest by testSuite(
                 val read = assertIs<ReadTerminalResult.Chunk>(store.readOutput(summary.ref, 0uL, UInt.MAX_VALUE))
                 assertEquals("hello 世界!", read.slice.head.decodeToString())
 
-                val overflow = store.register(EnvironmentTerminalRegistration(envId, "MacBook", gen, sessionId = 43, registrationNonce = "n43", command = "big", cwd = "/work"))
-                store.recordOutputPush(envId, gen, 43, "n43", offset = 0uL, bytes = "0123456789abcdef0123456789abcdefTAIL".encodeToByteArray())
+                val overflow = store.createPendingRunning(
+                    environmentId = envId,
+                    environmentName = "MacBook",
+                    command = "big",
+                    cwd = "/work",
+                )
+                assertIs<TerminalHttpReportResult.Accepted>(
+                    store.acceptHttpReport(overflow.ref, envId, 0uL, "0123456789abcdef0123456789abcdefTAIL".encodeToByteArray(), null),
+                )
                 val retained = assertIs<ReadTerminalResult.Chunk>(store.readOutput(overflow.ref, 0uL, 100u)).slice
                 assertEquals(36uL, retained.totalByteCount)
                 assertEquals(30uL, retained.omittedByteCount)
                 assertEquals("012", retained.head.decodeToString())
                 assertEquals("AIL", retained.tail.decodeToString())
 
-                store.onConnectionDisconnected(envId, gen, DisconnectReason.SocketClosed)
-                val afterDisconnect = assertNotNull(store.get(overflow.ref))
-                assertEquals(EnvironmentTerminalStatus.Disconnected, afterDisconnect.status)
-                assertNull(afterDisconnect.exitCode)
+                val afterKill = assertNotNull(store.markKilled(overflow.ref))
+                assertEquals(EnvironmentTerminalStatus.Killed, afterKill.status)
+                assertNull(afterKill.exitCode)
+                assertEquals(TerminalHttpReportResult.Gone, store.acceptHttpReport(overflow.ref, envId, 36uL, ByteArray(0), null))
                 assertTrue(store.observeList(envId, null).first().any { it.ref == overflow.ref })
             }
         }
@@ -98,22 +116,23 @@ val environmentTerminalStoreUnitTest by testSuite(
 val environmentTerminalEndToEndTest by testSuite(
     compartment = { TestCompartment.RealTime },
 ) {
-    test("cross-device spawn/list/details/read/follow/write via Redis, Auth, Disconnect, and --ttl") {
+    test("cross-device spawn/list/details/read/follow/write/kill via HTTP report, Auth, --ttl, and offline kill tombstone") {
         withTimeout(90.seconds) {
             withGlobalBusinessLiveFixture {
                 val envAlpha = EnvironmentId("env-term-alpha")
                 val envBeta = EnvironmentId("env-term-beta")
                 daemon(envBeta, "WinBox") { betaDaemon ->
-                    val interactiveRef = coroutineScope {
+                    val sleeperRef = coroutineScope {
                         daemon(envAlpha, "MacBook") {
                             business { g ->
-                                // 1. Short command completes during spawn yield and remains inspectable
+                                // 1. Short command completes during spawn timeout and remains inspectable
                                 val fast = g.spawnEnvironmentTerminal(
-                                    EnvironmentTerminalSpawnRequest("MacBook", "echo quick-ok", "/work", yieldTimeMs = 5_000L, tty = false, login = false),
+                                    EnvironmentTerminalSpawnRequest("MacBook", "echo quick-ok", cwd = "/work", timeoutSeconds = 5L, tty = false, login = false),
                                 )
                                 assertEquals(EnvironmentTerminalStatus.Exited, fast.status)
                                 assertEquals(0, fast.exitCode)
                                 assertContains(fast.output, "quick-ok")
+                                assertNotNull(fast.shell)
                                 assertEquals(EnvironmentTerminalStatus.Exited, g.getEnvironmentTerminalDetails(fast.ref).status)
 
                                 // 2. Streaming interactive terminal on WinBox: write + follow + read
@@ -121,7 +140,7 @@ val environmentTerminalEndToEndTest by testSuite(
                                     EnvironmentTerminalSpawnRequest(
                                         environmentName = "WinBox",
                                         command = "while IFS= read -r line; do echo \"GOT:${'$'}line\"; if [ \"${'$'}line\" = \"quit\" ]; then exit 7; fi; done",
-                                        cwd = "/work", yieldTimeMs = 200L, tty = false, login = false,
+                                        cwd = "/work", timeoutSeconds = 0L, tty = false, login = false,
                                     ),
                                 )
                                 assertEquals(EnvironmentTerminalStatus.Running, interactive.status)
@@ -133,25 +152,30 @@ val environmentTerminalEndToEndTest by testSuite(
                                 val followJob = async { g.followEnvironmentTerminalOutput(interactive.ref, 0uL).collect { if (it.text.isNotEmpty()) followChunks += it.text } }
                                 delay(120)
 
-                                assertEquals(EnvironmentTerminalStatus.Running, g.writeEnvironmentTerminal(interactive.ref, EnvironmentTerminalWriteRequest("alpha\n", yieldTimeMs = 500L)).status)
-                                val w2 = g.writeEnvironmentTerminal(interactive.ref, EnvironmentTerminalWriteRequest("quit\n", yieldTimeMs = 2_000L))
-                                assertEquals(EnvironmentTerminalStatus.Exited, w2.status)
-                                assertEquals(7, w2.exitCode)
+                                g.writeEnvironmentTerminal(interactive.ref, EnvironmentTerminalWriteRequest("alpha\n"))
+                                g.writeEnvironmentTerminal(interactive.ref, EnvironmentTerminalWriteRequest("quit\n", closeInput = true))
 
                                 followJob.await()
-                                withTimeout(5.seconds) { while (liveTerminals.none { list -> list.any { it.ref == interactive.ref && it.status == EnvironmentTerminalStatus.Exited } }) delay(20) }
+                                withTimeout(5.seconds) {
+                                    while (liveTerminals.none { list -> list.any { it.ref == interactive.ref && it.status == EnvironmentTerminalStatus.Exited } }) delay(20)
+                                }
                                 listFlowJob.cancel()
+                                val detailsAfterExit = g.getEnvironmentTerminalDetails(interactive.ref)
+                                assertEquals(EnvironmentTerminalStatus.Exited, detailsAfterExit.status)
+                                assertEquals(7, detailsAfterExit.exitCode)
                                 val combined = followChunks.joinToString("")
                                 assertContains(combined, "GOT:alpha")
                                 assertContains(combined, "GOT:quit")
                                 assertContains(g.readEnvironmentTerminalOutput(interactive.ref, 0uL, UInt.MAX_VALUE).head.decodeToString(), "GOT:quit")
-                                assertTrue((checkNotNull(g.getEnvironmentTerminalDetails(interactive.ref).expiresAt)).toEpochMilliseconds() > 0L)
+                                assertTrue((checkNotNull(detailsAfterExit.expiresAt)).toEpochMilliseconds() > 0L)
 
                                 // 3. AgentCli allowed (defaults to bound env); EnvironmentAgent forbidden (403)
                                 val agentId = g.spawnTestSession("/work", envAlpha.value)
                                 val cliCred = restricted(agentId, envAlpha)
                                 business(cliCred.plaintextToken) { cli ->
-                                    val ownSpawn = cli.spawnEnvironmentTerminal(EnvironmentTerminalSpawnRequest(command = "echo from-cli", cwd = "/work", yieldTimeMs = 5_000L, tty = false, login = false))
+                                    val ownSpawn = cli.spawnEnvironmentTerminal(
+                                        EnvironmentTerminalSpawnRequest(command = "echo from-cli", cwd = "/work", timeoutSeconds = 5L, tty = false, login = false),
+                                    )
                                     assertEquals("MacBook", ownSpawn.environmentName)
                                     assertContains(ownSpawn.output, "from-cli")
                                     assertTrue(cli.listEnvironmentTerminals(null).any { it.ref == interactive.ref })
@@ -163,36 +187,37 @@ val environmentTerminalEndToEndTest by testSuite(
                                 }
                                 assertEquals(HttpStatusCode.Forbidden, agentResp.status)
 
-                                // 4. --ttl 1 auto-reaps running terminal on WinBox
+                                // 4. --ttl 1 auto-reaps running terminal on WinBox as Killed
                                 val ttlSpawn = g.spawnEnvironmentTerminal(
-                                    EnvironmentTerminalSpawnRequest("WinBox", "sleep 30", "/work", yieldTimeMs = 150L, ttlSeconds = 1L, tty = false, login = false),
+                                    EnvironmentTerminalSpawnRequest("WinBox", "sleep 30", cwd = "/work", timeoutSeconds = 0L, ttlSeconds = 1L, tty = false, login = false),
                                 )
                                 assertEquals(EnvironmentTerminalStatus.Running, ttlSpawn.status)
                                 val reaped = withTimeout(10.seconds) {
                                     g.listEnvironmentTerminalsFlow("WinBox").first { terminals ->
-                                        terminals.any { it.ref == ttlSpawn.ref && it.status == EnvironmentTerminalStatus.Exited }
+                                        terminals.any { it.ref == ttlSpawn.ref && it.status == EnvironmentTerminalStatus.Killed }
                                     }
                                 }
-                                assertEquals(EnvironmentTerminalStatus.Exited, reaped.single { it.ref == ttlSpawn.ref }.status)
+                                assertEquals(EnvironmentTerminalStatus.Killed, reaped.single { it.ref == ttlSpawn.ref }.status)
 
-                                // 5. Running sleeper on MacBook transitions to Disconnected when daemon block exits
+                                // 5. Running sleeper on MacBook can be killed offline via Redis tombstone
                                 g.spawnEnvironmentTerminal(
-                                    EnvironmentTerminalSpawnRequest("MacBook", "sleep 30", "/work", yieldTimeMs = 150L, tty = false, login = false),
+                                    EnvironmentTerminalSpawnRequest("MacBook", "sleep 30", cwd = "/work", timeoutSeconds = 0L, tty = false, login = false),
                                 ).ref
                             }
                         }
                     }
 
-                    // Outside MacBook daemon block: sleeper is Disconnected and rejects write (SHELL_STDIN_CLOSED)
+                    // Outside MacBook daemon block: offline kill succeeds via Killed tombstone and subsequent write rejects with SHELL_STDIN_CLOSED
                     business { g ->
+                        g.killEnvironmentTerminal(sleeperRef)
                         val terminal = withTimeout(10.seconds) {
                             g.listEnvironmentTerminalsFlow(null).first { terminals ->
-                                terminals.any { it.ref == interactiveRef && it.status == EnvironmentTerminalStatus.Disconnected }
-                            }.single { it.ref == interactiveRef }
+                                terminals.any { it.ref == sleeperRef && it.status == EnvironmentTerminalStatus.Killed }
+                            }.single { it.ref == sleeperRef }
                         }
                         assertNull(terminal.exitCode)
                         val ex = assertFailsWith<BusinessCallException> {
-                            g.writeEnvironmentTerminal(interactiveRef, EnvironmentTerminalWriteRequest("hi\n"))
+                            g.writeEnvironmentTerminal(sleeperRef, EnvironmentTerminalWriteRequest("hi\n"))
                         }
                         val reported = assertIs<BusinessCallFailure.Reported>(ex.failure)
                         assertEquals(BusinessErrorCode.SHELL_STDIN_CLOSED, reported.error.code)

@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.rpc.contract.http
 
+import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
+
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -65,6 +67,7 @@ public interface StatelessAgentBusiness {
 
     public suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult
     public suspend fun completeAgent(agentId: AgentId, request: BusinessRequests.CompleteAgent): AgentCompletionReceipt
+    public suspend fun reopenAgent(agentId: AgentId): AgentReopenReceipt
     public suspend fun createAskUser(agentId: AgentId, request: BusinessRequests.CreateAsk): AskUserEntry
 
     /** Independent A41 configuration snapshots; not part of the five session-kernel streams. */

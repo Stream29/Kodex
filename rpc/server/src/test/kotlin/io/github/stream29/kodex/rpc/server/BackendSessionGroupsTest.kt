@@ -114,14 +114,8 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
             assertEquals(sessionId, page.entries.single().rootAgentId)
             assertEquals(0, page.hiddenCount)
 
-            val head = agent.getHead(sessionId)
-            val settings = agent.getLastCommitsIn(
-                sessionId,
-                BusinessRequests.HistoryPage(head.revertClock.value, 0, Int.MAX_VALUE, setOf(AgentCommitType.SettingsSnapshot), 1),
-            ).single().commit as KodexAgentSettings
-            val renamed = settings.copy(name = "Grouped fixture")
             change(global.getSessionGroupNonceFlow(oldPath, FixtureDaemonId)) {
-                assertTrue(agent.compareAndSetSettings(sessionId, settings, renamed))
+                agent.renameSession(sessionId, "Grouped fixture")
             }
             assertEquals("Grouped fixture", global.listSessionsInGroup(oldPath, false, environmentId = FixtureDaemonId).entries.single().name)
             change(global.getSessionGroupsNonceFlow()) {
@@ -130,12 +124,12 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
             assertEquals(listOf(AgentCwd(FixtureDaemonId, newPath)), global.listSessionGroups().map { it.cwd })
             assertTrue(global.listSessionGroups().single().hasUnarchived)
             assertTrue(global.listSessionsInGroup(oldPath, true, environmentId = FixtureDaemonId).entries.isEmpty())
-            change(global.getSessionGroupsNonceFlow()) { global.archiveSession(sessionId) }
+            change(global.getSessionGroupsNonceFlow()) { agent.completeAgent(sessionId, BusinessRequests.CompleteAgent()) }
             assertEquals(AgentCwd(FixtureDaemonId, newPath), global.listSessionGroups().single().cwd)
             assertFalse(global.listSessionGroups().single().hasUnarchived)
             assertTrue(global.listSessionsInGroup(newPath, false, 5, FixtureDaemonId).entries.isEmpty())
             assertTrue(global.listSessionsInGroup(newPath, true, 5, FixtureDaemonId).entries.single().archived)
-            change(global.getSessionGroupsNonceFlow()) { global.unarchiveSession(sessionId) }
+            change(global.getSessionGroupsNonceFlow()) { agent.reopenAgent(sessionId) }
             assertTrue(global.listSessionGroups().single().hasUnarchived)
             assertEquals(sessionId, global.getSessionCatalog(false).single().rootAgentId)
             change(global.getSessionGroupNonceFlow(newPath, FixtureDaemonId)) { assertTrue(global.deleteSession(sessionId)) }
@@ -257,7 +251,7 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
                             val initialNonceA = withTimeout(5.seconds) { nonceEventsA.receive() }
                             val initialNonceB = withTimeout(5.seconds) { nonceEventsB.receive() }
 
-                            global.archiveSession(rootA)
+                            services.agent.completeAgent(rootA, BusinessRequests.CompleteAgent())
                             val nextNonceA = withTimeout(5.seconds) {
                                 var v = nonceEventsA.receive()
                                 while (v == initialNonceA) v = nonceEventsA.receive()

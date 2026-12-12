@@ -37,7 +37,3 @@ public actual fun UiAction(label: String, onClick: () -> Unit, enabled: Boolean,
 @Composable
 public actual fun UiEditor(text: String, cursorOffset: Int, onChange: (String, Int) -> Long?, onSubmit: (text: String, cursorOffset: Int) -> Unit, label: String, enabled: Boolean, readOnly: Boolean, autoFocus: Boolean, multiline: Boolean, maximumLines: Int, submitKey: SubmitKey, revision: Long?): Unit =
     LocalUiRenderer.current.UiEditor(text, cursorOffset, onChange, onSubmit, label, enabled, readOnly, autoFocus, multiline, maximumLines, submitKey, revision)
-
-@Composable
-internal actual fun TextInputFrame(label: String, content: @Composable () -> Unit): Unit =
-    LocalUiRenderer.current.TextInputFrame(label, content)

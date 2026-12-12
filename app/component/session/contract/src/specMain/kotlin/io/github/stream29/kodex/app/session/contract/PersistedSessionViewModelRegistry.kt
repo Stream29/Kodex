@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.session.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 
 /**
  * Application-facing registry for persisted Session ViewModels.
@@ -50,6 +51,13 @@ public interface PersistedSessionViewModelRegistry {
      * @throws kotlinx.coroutines.CancellationException if caller waiting is cancelled.
      */
     public suspend fun unarchive(rootAgentId: AgentId): Unit
+
+    public suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) {
+        check(outcome == AgentCompletionOutcome.Success) { "Failure completion is not supported by this registry." }
+        archive(agentId)
+    }
+
+    public suspend fun reopenAgent(agentId: AgentId): Unit = unarchive(agentId)
 
     /**
      * Forks root storage without changing source navigation or archived state.

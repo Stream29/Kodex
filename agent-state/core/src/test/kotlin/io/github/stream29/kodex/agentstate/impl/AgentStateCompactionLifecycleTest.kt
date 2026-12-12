@@ -168,6 +168,7 @@ val agentStateCompactionLifecycleTest by testSuite {
                 }
                 assertIs<MainTrackFrontierMismatchException>(compaction.await().exceptionOrNull())
                 assertEquals(at + 1, storage.currentHead().headIndex)
+                assertEquals(emptyList(), storage.recordsOf(AgentCommitType.Error))
                 assertEquals(AgentState.UserMessage, storage.testState())
                 val compactedAt = execution.manualCompact()
                 assertEquals(

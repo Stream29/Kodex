@@ -10,7 +10,13 @@ public interface AccessSettingsRenderer {
     public val hasPasskeyRegistration: Boolean
 
     @Composable
-    public fun PasswordField(label: String, value: String, onChange: (String) -> Unit)
+    public fun PasswordField(
+        label: String,
+        value: String,
+        autoFocus: Boolean = false,
+        readOnly: Boolean = false,
+        onChange: (String) -> Unit,
+    )
 
     /** Displays [value] and copies it only on explicit user action. Never persist it. */
     @Composable
@@ -18,4 +24,24 @@ public interface AccessSettingsRenderer {
 
     /** Complete native registration; throws if it cannot be confirmed. */
     public suspend fun registerPasskey(label: String): Unit
+}
+
+/** Settings fields that can handle credentials without exposing their contents. */
+public interface PasswordSettingsRenderer : SettingsRenderer {
+    @Composable
+    public fun PasswordField(
+        token: Any,
+        label: String,
+        value: String,
+        onChange: (String) -> Unit,
+    )
+
+    @Composable
+    public fun PasswordField(
+        token: Any,
+        label: String,
+        value: String,
+        autoFocus: Boolean,
+        onChange: (String) -> Unit,
+    )
 }

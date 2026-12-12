@@ -47,8 +47,8 @@ import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -294,20 +294,17 @@ val agentStateTurnStateMatrixTest by testSuite {
 
                     // Verify Compact admission & settlement gating under each (AgentState, TurnState) cell.
                     val fixture = MatrixControlsFixture(backgroundScope, initialTurn = turnState)
-                    val compact = async { fixture.vm.compact() }
+                    val compact = async { runCatching { fixture.vm.compact() } }
                     runCurrent()
                     val cmd = assertIs<TurnControl.Compact>(fixture.submitted)
                     assertEquals(RevertClock(2), cmd.targetEpoch)
-                    assertEquals(
-                        AgentTimelineControlFeedback.Accepted(AgentTimelineControlKind.Compact, cmd.commandId),
-                        fixture.vm.feedback.value,
-                    )
+                    assertTrue(fixture.vm.inProgress.value)
                     fixture.claim()
                     if (!row.canCompact) {
                         // In states where compact is disallowed, backend emits matching TurnError regardless of TurnState.
                         val err = TurnError(cmd.commandId, "compact", "INVALID_STATE", "Cannot compact in ${row.name}")
                         fixture.turnErrors.emit(err)
-                        assertEquals(AgentTimelineControlOutcome.Rejected(err), compact.await())
+                        assertEquals(err, assertIs<AgentTimelineControlRejected>(compact.await().exceptionOrNull()).error)
                     } else if (isRuntimeActive) {
                         // Even with a checkpoint committed, Active TurnState gates settlement until TurnState.NotActive.
                         fixture.compactionAt = 11
@@ -316,12 +313,13 @@ val agentStateTurnStateMatrixTest by testSuite {
                         runCurrent()
                         assertFalse(compact.isCompleted, "Compact must stay gated while $turnName is active.")
                         fixture.turnState.value = TurnState.NotActive
-                        assertEquals(AgentTimelineControlOutcome.Applied(fixture.head.value), compact.await())
+                        compact.await().getOrThrow()
                     } else {
                         fixture.compactionAt = 11
                         fixture.head.value = TimelineHead(RevertClock(2), 11)
-                        assertEquals(AgentTimelineControlOutcome.Applied(fixture.head.value), compact.await())
+                        compact.await().getOrThrow()
                     }
+                    assertFalse(fixture.vm.inProgress.value)
                 }
             }
             assertEquals(48, checkedCells)
@@ -338,11 +336,7 @@ val agentStateTurnStateMatrixTest by testSuite {
                 appliedFixture.claim()
                 appliedFixture.head.value = TimelineHead(RevertClock(3), 5)
                 applied.await()
-                assertEquals(
-                    AgentTimelineControlOutcome.Applied(TimelineHead(RevertClock(3), 5)),
-                    appliedFixture.settled(),
-                    "Revert must confirm while $turnName is active.",
-                )
+                assertFalse(appliedFixture.vm.inProgress.value, "Revert must confirm while $turnName is active.")
 
                 // Path 2: dequeued without matching clock bump stays pending during Active, becomes Unknown only after NotActive + 2s.
                 val unknownFixture = MatrixControlsFixture(backgroundScope, initialTurn = turnState)
@@ -362,7 +356,7 @@ val agentStateTurnStateMatrixTest by testSuite {
                 assertFalse(unknown.isCompleted, "Revert must allow 2s grace window after NotActive.")
                 advanceTimeBy(1)
                 assertEquals(unknownFixture.submitted?.commandId, unknown.await().commandId)
-                assertEquals(AgentTimelineControlOutcome.Unknown, unknownFixture.settled())
+                assertFalse(unknownFixture.vm.inProgress.value)
             }
         }
     }
@@ -392,7 +386,7 @@ val agentStateTurnStateMatrixTest by testSuite {
             fixture.head.value = TimelineHead(RevertClock(4), 5)
             advanceTimeBy(2_000)
             assertEquals(fixture.submitted?.commandId, jump.await().commandId)
-            assertEquals(AgentTimelineControlOutcome.Unknown, fixture.settled())
+            assertFalse(fixture.vm.inProgress.value)
         }
     }
 
@@ -412,20 +406,21 @@ val agentStateTurnStateMatrixTest by testSuite {
             runCurrent()
             assertFalse(activeClear.isCompleted)
             activeFixture.turnState.value = TurnState.NotActive
-            assertEquals(AgentTimelineControlOutcome.Applied(activeFixture.head.value), activeClear.await())
+            activeClear.await()
+            assertFalse(activeFixture.vm.inProgress.value)
 
             // Partial clear error settles Rejected immediately.
             val partialFixture = MatrixControlsFixture(backgroundScope)
-            val partial = async { partialFixture.vm.clearPending() }
+            val partial = async { assertFailsWith<AgentTimelineControlRejected> { partialFixture.vm.clearPending() } }
             runCurrent()
             val cmd = assertIs<TurnControl.ClearPending>(partialFixture.submitted)
             val partialErr = TurnError(cmd.commandId, "clear_pending", PendingClearPartiallyCommittedCode, "1 of 2 failed")
             partialFixture.turnErrors.emit(partialErr)
-            assertEquals(AgentTimelineControlOutcome.Rejected(partialErr), partial.await())
+            assertEquals(partialErr, partial.await().error)
 
             // Version regression (queue.version < queueBefore) triggers dequeue detection -> Unknown after 2s.
             val resetFixture = MatrixControlsFixture(backgroundScope, initialQueueVersion = 10L)
-            val resetClear = async { resetFixture.vm.clearPending() }
+            val resetClear = async { assertFailsWith<AgentTimelineControlOutcomeUnknown> { resetFixture.vm.clearPending() } }
             runCurrent()
             // Simulate queue reset to lower version without ever listing the command.
             resetFixture.controls.value = ControlsSnapshot(1L, emptyList())
@@ -433,38 +428,35 @@ val agentStateTurnStateMatrixTest by testSuite {
             runCurrent()
             assertFalse(resetClear.isCompleted)
             advanceTimeBy(1)
-            assertEquals(AgentTimelineControlOutcome.Unknown, resetClear.await())
+            assertEquals(resetFixture.submitted?.commandId, resetClear.await().commandId)
 
             // RevertClockMismatchException during storage probe does not crash or falsely confirm Applied.
             val mismatchFixture = MatrixControlsFixture(backgroundScope, throwMismatchOnRead = true)
-            val mismatchClear = async { mismatchFixture.vm.clearPending() }
+            val mismatchClear = async { assertFailsWith<AgentTimelineControlOutcomeUnknown> { mismatchFixture.vm.clearPending() } }
             runCurrent()
             mismatchFixture.claim()
             mismatchFixture.head.value = TimelineHead(RevertClock(2), 11)
             advanceTimeBy(2_000)
-            assertEquals(AgentTimelineControlOutcome.Unknown, mismatchClear.await())
+            assertEquals(mismatchFixture.submitted?.commandId, mismatchClear.await().commandId)
         }
     }
 
-    test("AgentTimelineControls rejects overlapping commands and mismatched 202 receipt IDs cleanly") {
+    test("AgentTimelineControls ignores overlapping buttons and releases admission after a mismatched receipt") {
         runTest {
             val fixture = MatrixControlsFixture(backgroundScope)
             val first = async { fixture.vm.compact() }
             runCurrent()
             val firstCmd = assertIs<TurnControl.Compact>(fixture.submitted)
 
-            // Overlapping command rejected without touching submit or active feedback.
-            val overlap = assertFailsWith<IllegalStateException> { fixture.vm.clearPending() }
-            assertTrue(overlap.message.orEmpty().contains("already pending"))
-            assertEquals(
-                AgentTimelineControlFeedback.Accepted(AgentTimelineControlKind.Compact, firstCmd.commandId),
-                fixture.vm.feedback.value,
-            )
+            fixture.vm.clearPending()
+            assertEquals(firstCmd, fixture.submitted)
+            assertTrue(fixture.vm.inProgress.value)
 
             fixture.claim()
             fixture.compactionAt = 11
             fixture.head.value = TimelineHead(RevertClock(2), 11)
-            assertEquals(AgentTimelineControlOutcome.Applied(fixture.head.value), first.await())
+            first.await()
+            assertFalse(fixture.vm.inProgress.value)
 
             // Mismatched admission receipt fails caller and releases mutex for a subsequent command.
             val badFixture = MatrixControlsFixture(backgroundScope, wrongReceiptId = "other-id")
@@ -476,7 +468,8 @@ val agentStateTurnStateMatrixTest by testSuite {
             badFixture.claim()
             badFixture.compactionAt = 11
             badFixture.head.value = TimelineHead(RevertClock(2), 11)
-            assertEquals(AgentTimelineControlOutcome.Applied(badFixture.head.value), retry.await())
+            retry.await()
+            assertFalse(badFixture.vm.inProgress.value)
         }
     }
 
@@ -510,7 +503,7 @@ val agentStateTurnStateMatrixTest by testSuite {
 
         // Contract state invariants.
         assertFailsWith<IllegalArgumentException> { AgentShellSessionsLoadState.Failed("   ") }
-        assertFailsWith<IllegalArgumentException> { AgentWorkspaceSyncState.Unsynced("   ") }
+        assertNull(defaultAgentPendingWorkspaceState().value)
         assertFailsWith<IllegalArgumentException> { AgentHistoryActionState.ConfirmRevert(0L, 1, 0L) }
         assertFailsWith<IllegalArgumentException> { AgentHistoryActionState.ConfirmRevert(-5L, 1, 0L) }
         assertEquals(AgentCoreSyncState.Ready, defaultAgentCoreSyncState().value)
@@ -585,8 +578,6 @@ private class MatrixControlsFixture(
         controls.value = ControlsSnapshot(controls.value.version + 1, emptyList())
     }
 
-    fun settled(): AgentTimelineControlOutcome =
-        assertIs<AgentTimelineControlFeedback.Settled>(vm.feedback.value).outcome
 
     override suspend fun currentHead(): TimelineHead = head.value
     override suspend fun currentMainTrackFrontier(): MainTrackFrontier = error("Not used")

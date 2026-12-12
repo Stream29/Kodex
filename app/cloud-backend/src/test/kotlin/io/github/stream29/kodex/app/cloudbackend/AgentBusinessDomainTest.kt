@@ -93,8 +93,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecToolException
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.request.bearerAuth
@@ -260,7 +259,7 @@ private suspend fun withRealAgentHttp(
                         webSearchProviderId = seededProviderId,
                         imageProviderId = seededProviderId,
                     ),
-                    sessionTitle = SessionTitleSettings(enabled = false),
+                    sessionTitle = SessionTitleSettings(),
                 ),
                 createClient = { createClient() },
                 providerRepository = providerRepo,
@@ -284,7 +283,7 @@ private suspend fun withRealAgentHttp(
                         override suspend fun execute(callId: ExecutionCallId, agentId: AgentId?, operation: EnvironmentOperation,
                             injectedEnv: Map<String, String>) =
                             processExecutor.execute(callId, agentId,
-                                if (operation is EnvironmentOperation.ExecCommand) operation.copy(tty = false) else operation,
+                                if (operation is EnvironmentOperation.SpawnTerminal) operation.copy(tty = false) else operation,
                                 injectedEnv)
                     }
                     val daemon = ClientAgentDaemon(
@@ -431,9 +430,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
             val target = f.root()
             val callerLease = TurnLeaseId("cli-author-host")
             f.turns.actual.startTurn(caller, callerLease)
-            val sourceStorage = f.storage(caller)
-            val source = sourceStorage.getSettingsAt(sourceStorage.latestIndex())
-            sourceStorage.seedCommits(source.copy(name = "Verified source"))
+            f.business { it.agent.renameSession(caller, "Verified source") }
             val lease = TurnLeaseId("hold-messages")
             f.turns.actual.startTurn(target, lease)
             try {
@@ -444,7 +441,10 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
                     val request = TurnControlRequests.Submit("cli-author", content, epoch)
                     assertEquals("cli-author", api.submit(target, request).commandId)
                     // Renaming the author cannot change the fingerprint of an already admitted command.
-                    sourceStorage.seedCommits(source.copy(name = "Renamed source"))
+                    f.business {
+                        it.agent.renameSession(caller, "Renamed source")
+                        assertEquals("Renamed source", it.agent.getSessionName(caller))
+                    }
                     assertEquals("cli-author", api.submit(target, request).commandId)
                 }
                 f.business { ports ->
@@ -465,7 +465,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
     test("stateless registrations deny unauthenticated and EnvironmentAgent; retired paths are absent") {
         withRealAgentHttp { f ->
             val peer = f.root()
-            val retainedIds = setOf("A08", "A09", "A10", "A11", "A34", "A35", "A37", "A40", "A41", "A42", "A43")
+            val retainedIds = setOf("A08", "A09", "A10", "A11", "A34", "A35", "A37", "A40", "A41", "A43", "A44")
             val shipped = AgentBusinessRoutes.all.filter { it.id in retainedIds } + StatelessAgentRoutes.routes
             val endpoints = shipped.associate { (it.method to it.pathTemplate) to it.id } +
                 StatelessAgentRoutes.controls.associate { (it.method to it.pathTemplate) to it.id }
@@ -668,8 +668,11 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
                 val before = head.headIndex
                 assertEquals(head, turns.observeHead(id).first())
                 val settings = f.storage(id).getSettingsAt(before)
-                assertTrue(a.compareAndSetSettings(id, settings, settings.copy(name = "new name")))
-                assertFalse(a.compareAndSetSettings(id, settings, settings.copy(name = "stale name")))
+                rejected(BusinessErrorCode.INVALID_SETTINGS, BusinessEffect.NotApplied) {
+                    a.compareAndSetSettings(id, settings, settings.copy(name = "new name"))
+                }
+                assertTrue(a.compareAndSetSettings(id, settings, settings.copy(autoCompactionTokenLimit = 200_000)))
+                assertFalse(a.compareAndSetSettings(id, settings, settings.copy(requestUserInputMode = RequestUserInputMode.NoQuestion)))
                 val afterSettings = turns.getHead(id).headIndex
                 assertTrue(afterSettings > before)
                 val types = AgentCommitType.SettingsTypes
@@ -750,10 +753,10 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
             val id = f.root()
             val runtime = f.repo.openSessions.value.getValue(id).runtime
             f.global(f.cli(id)) { g ->
-                val exec = runtime.unifiedExecToolClient.execCommand(
-                    ExecCommandArguments("cat", "Echo isolated input", yieldTimeMillis = 10),
+                val exec = runtime.spawnTerminalClient.spawnTerminal(
+                    SpawnTerminalArguments("cat", "Echo isolated input", timeout = 0, notifyOnExit = false),
                 )
-                val terminalId = assertNotNull(exec.terminalId)
+                val terminalId = exec.terminalId
                 val first = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
                     list.any { it.ref == terminalId }
                 }.single { it.ref == terminalId }
@@ -761,7 +764,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
                 assertNull(first.exitCode)
                 assertEquals("Echo isolated input", first.name)
                 assertEquals(first, g.listEnvironmentTerminals(agentId = id).single { it.ref == first.ref })
-                g.writeEnvironmentTerminal(first.ref, EnvironmentTerminalWriteRequest("once\n", closeInput = true, yieldTimeMs = 2_000L))
+                g.writeEnvironmentTerminal(first.ref, EnvironmentTerminalWriteRequest("once\n", closeInput = true))
                 val completed = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
                     list.firstOrNull { it.ref == first.ref }?.status == EnvironmentTerminalStatus.Exited
                 }.single { it.ref == first.ref }
@@ -778,9 +781,9 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
                 g.killEnvironmentTerminal(first.ref)
                 assertEquals("once\n", g.readEnvironmentTerminalOutput(first.ref).head.decodeToString())
 
-                val second = assertNotNull(runtime.unifiedExecToolClient.execCommand(
-                    ExecCommandArguments("cat", "Echo second isolated input", yieldTimeMillis = 10),
-                ).terminalId)
+                val second = runtime.spawnTerminalClient.spawnTerminal(
+                    SpawnTerminalArguments("cat", "Echo second isolated input", timeout = 0, notifyOnExit = false),
+                ).terminalId
                 val secondSummary = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
                     list.any { it.ref == second }
                 }.single { it.ref == second }
@@ -796,23 +799,19 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
                 assertEquals("flushed\u0004\n", bytes.head.decodeToString())
                 assertEquals(2, f.observations.count { it.operation == "G68" && it.stage == BusinessStage.Handler && it.outcome == BusinessOutcome.Ok })
 
-                val third = assertNotNull(runtime.unifiedExecToolClient.execCommand(
-                    ExecCommandArguments("printf 'retained\\n'; cat", "Keep final isolated output", yieldTimeMillis = 15),
-                ).terminalId)
+                val third = runtime.spawnTerminalClient.spawnTerminal(
+                    SpawnTerminalArguments("printf 'retained\\n'; cat", "Keep final isolated output", timeout = 0, notifyOnExit = false),
+                ).terminalId
                 val thirdSummary = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
                     list.any { it.ref == third }
                 }.single { it.ref == third }
-                assertEquals(0, thirdSummary.sessionId)
-                assertEquals("", thirdSummary.registrationNonce)
-                // The public summary masks daemon identity; capture the Redis binding while it is live.
-                val binding = assertNotNull(f.hub.terminalStore?.runningBinding(third))
-                assertEquals(testEnvironment, binding.environmentId)
+                assertTrue(f.hub.terminalStore?.isTerminalRunning(third, testEnvironment, id) == true)
                 withTimeout(5.seconds) {
                     while (g.readEnvironmentTerminalOutput(thirdSummary.ref).head.isEmpty()) delay(15)
                 }
                 g.killEnvironmentTerminal(thirdSummary.ref)
                 g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
-                    list.firstOrNull { it.ref == thirdSummary.ref }?.status == EnvironmentTerminalStatus.Exited
+                    list.firstOrNull { it.ref == thirdSummary.ref }?.status == EnvironmentTerminalStatus.Killed
                 }
                 assertEquals("retained\n", g.readEnvironmentTerminalOutput(thirdSummary.ref).head.decodeToString())
                 rejected(SHELL_STDIN_CLOSED, BusinessEffect.NotApplied) {
@@ -829,10 +828,8 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
                 f.fixture.redis.connectStrings().use { conn ->
                     val prefix = f.terminalKeyPrefix
                     val ref = third.value
-                    val idxKey = "$prefix:idx:${binding.environmentId.value}:${binding.generation.value}:${binding.sessionId}:${binding.registrationNonce}"
                     val redis = conn.async()
-                    assertEquals(ref, redis.get(idxKey).awaitRedisCancellable())
-                    assertTrue(redis.pttl(idxKey).awaitRedisCancellable() > 0L, "daemon index must expire")
+                    assertTrue(redis.pttl("$prefix:session:${id.value}:terminals").awaitRedisCancellable() > 0L, "session ZSET index must expire")
                     assertTrue(redis.pttl("$prefix:meta:$ref").awaitRedisCancellable() > 0L, "terminal metadata must expire")
                     assertTrue(redis.pttl("$prefix:buf:$ref").awaitRedisCancellable() > 0L, "terminal buffer must expire")
                 }

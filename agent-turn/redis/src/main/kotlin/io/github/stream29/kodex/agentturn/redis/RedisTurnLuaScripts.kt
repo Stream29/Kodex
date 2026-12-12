@@ -94,7 +94,7 @@ private fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
       local existing = redis.call('GET', admission)
       if existing then return existing == fingerprint end
       redis.call('SET', admission, fingerprint, 'PX', dedupTtl)
-      redis.call('RPUSH', controls, raw)
+      redis.call(decodeRoutingControl(raw).type == 'fail_turn' and 'LPUSH' or 'RPUSH', controls, raw)
       controlsChanged()
       return true
     end
@@ -310,15 +310,16 @@ internal val LUA_WAKE_WATCHDOG = turnScript("""
     local stopped = wasStopped()
     local recovery = ARGV[9] ~= '' and decodeRoutingControl(ARGV[9]) or nil
     local kind = recovery and recovery.type
-    if stopped and kind ~= 'clear_pending' then return 0 end
+    if stopped and kind ~= 'fail_turn' then return 0 end
     if recovery then
-      if kind ~= 'resume' and kind ~= 'clear_pending' then return 0 end
+      if kind ~= 'resume' and kind ~= 'clear_pending' and kind ~= 'fail_turn' then return 0 end
       local covered = false
       for _, raw in ipairs(redis.call('LRANGE', controls, 0, -1)) do
         local command = decodeRoutingControl(raw)
         local sameEpoch = command.targetEpoch == recovery.targetEpoch
         if command.type == kind and (
             (kind == 'resume' and (not command.targetEpoch or sameEpoch))
+            or (kind == 'fail_turn' and sameEpoch)
             or (kind == 'clear_pending' and sameEpoch
                 and (command.include_awaits ~= false) == (recovery.include_awaits ~= false))) then
           covered = true

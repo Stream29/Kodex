@@ -54,6 +54,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.coroutines.use
+import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -71,8 +72,10 @@ import kotlinx.coroutines.flow.produceIn
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.jetbrains.exposed.v1.jdbc.update
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -214,21 +217,25 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     val root = repo.create(cwd, Provider)
                     assertEquals(emptyList(), assertNotNull(repo.readAgentNeighborhood(root)).children)
                     repo.open(root)
-                    repo.fixtureStorage(root).initialize(settings("parent", cwd))
+                    repo.fixtureStorage(root).initialize(settings("legacy root settings name", cwd))
                     repo.closeSession(root)
                     val childCwd = AgentCwd(TestDaemonId, "/child")
                     val child = repo.createChild(root, childCwd, Provider)
                     val acpProvider = AgentProviderConfig.Acp("profile", mapOf("mode" to "review"))
                     val acp = repo.createChild(root, cwd, acpProvider)
                     val grandchild = repo.createChild(child.agentId, cwd, Provider)
+                    assertNull(repo.readAgentNeighborhood(child.agentId)?.parent?.name)
+                    repo.renameSession(root, "parent")
+                    repo.fixtureStorage(child.agentId).initialize(settings("worker", childCwd))
                     assertTrue(repo.markChildCompleted(child.agentId).transitioned)
                     assertNotNull(repo.newRuntime(child.agentId))
                     val rootView = assertNotNull(repo.readAgentNeighborhood(root))
                     assertNull(rootView.parent)
-                    assertEquals(listOf(acp.agentId, child.agentId), rootView.children.map { it.identity.agentId })
+                    assertEquals(listOf(child.agentId, acp.agentId), rootView.children.map { it.identity.agentId })
                     val children = rootView.children.associateBy { it.identity.agentId }
                     assertEquals(acpProvider, children.getValue(acp.agentId).providerConfig)
                     assertEquals(childCwd, children.getValue(child.agentId).cwd)
+                    assertEquals("worker", children.getValue(child.agentId).name)
                     assertTrue(children.getValue(child.agentId).identity.completed)
                     assertFalse(children.getValue(acp.agentId).identity.completed)
                     val nested = assertNotNull(repo.readAgentNeighborhood(child.agentId))
@@ -237,6 +244,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     assertEquals(root, nested.parent?.identity?.agentId)
                     assertNotNull(nested.parent?.updatedAt)
                     assertEquals(child.agentId, repo.readAgentNeighborhood(grandchild.agentId)?.parent?.identity?.agentId)
+                    assertEquals("worker", repo.readAgentNeighborhood(grandchild.agentId)?.parent?.name)
                     assertNull(repo.readAgentNeighborhood(AgentId(Int.MAX_VALUE)))
                     assertTrue(repo.openSessions.value.isEmpty())
                 }
@@ -260,8 +268,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     val childStorage = repo.fixtureStorage(child.agentId)
                     childStorage.initialize(settings("child", childCwd))
                     val original = storage.getSettingsAt(0)
-                    val renamed = original.copy(name = "renamed")
-                    assertTrue(owner.runtime.compareAndSetSettings(original, renamed))
+                    repo.renameSession(id, "renamed")
 
                     coroutineScope {
                         val oldChanges = repo.sessionGroupNonce(previous).produceIn(this)
@@ -282,12 +289,13 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                             }
                             repo.resync()
                             assertEquals(index, owner.storage.latestIndexFlow.value)
-                            assertEquals(renamed.copy(cwd = target), owner.storage.getSettingsAt(index))
+                            assertEquals(original.copy(cwd = target), owner.storage.getSettingsAt(index))
                             repo.runControl(owner, TurnControl.ReconfigureExecution(
                                 "repeat-move", epoch, ExecutionConfigurationIntent.Patch.Workspace(target),
                             ))
                             assertEquals(index, storage.latestIndex())
                             assertEquals(target, repo.getEntry(id).cwd)
+                            assertEquals("renamed", repo.getEntry(id).name)
                             assertEquals(listOf(target), repo.listSessionGroups().map { it.cwd })
                             assertSame(owner, repo.open(id))
                             assertSame(childOwner, repo.openAgent(child.agentId))
@@ -327,7 +335,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                         Instant.fromEpochSeconds(1),
                     )
                     assertEquals(listOf("/first"), repo.listSessionGroups().map { it.cwd.path })
-                    val second = first.copy(name = "renamed", cwd = first.cwd.copy(path = "/second"))
+                    val second = first.copy(cwd = first.cwd.copy(path = "/second"))
                     val secondGroup = repo.sessionGroupNonce(second.cwd)
                     assertNotNull(secondGroup.nextCatalogChangeAfter {
                         storage.appendFixture(Instant.fromEpochSeconds(1, 1_000), second)
@@ -335,6 +343,8 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     assertEquals(listOf("/second"), repo.listSessionGroups().map { it.cwd.path })
                     val page = repo.listSessionsInGroup(second.cwd, false, 5)
                     assertEquals(listOf(id), page.entries.map { it.rootAgentId })
+                    assertNotNull(secondGroup.nextCatalogChangeAfter { repo.renameSession(id, "renamed") })
+                    assertEquals("renamed", repo.getEntry(id).name)
 
                     val childCwd = AgentCwd("child-daemon", "/child")
                     assertNull(
@@ -358,6 +368,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     val firstGroup = repo.sessionGroupNonce(first.cwd)
                     assertNotNull(firstGroup.nextCatalogChangeAfter { storage.revertThrough(0) })
                     assertEquals(listOf("/first"), repo.listSessionGroups().map { it.cwd.path })
+                    assertEquals("renamed", repo.getEntry(id).name)
                     var forkId: AgentId? = null
                     assertNotNull(firstGroup.nextCatalogChangeAfter {
                         forkId = checkNotNull(repo.createAgentFork(id, untilExclusive = null)).rootAgentId
@@ -409,13 +420,14 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     assertEquals(firstEntry.rootAgentId, session.runtime.agentId)
                     assertSame(session, repository.open(first))
                     val storage = repository.fixtureStorage(first)
-                    storage.initialize(settings("original"))
+                    storage.initialize(settings(""))
+                    repository.renameSession(first, "original")
                     val created = repository.getEntry(first).createdAt
                     assertNotNull(created)
                     val switchedProvider = Provider.copy(providerId = "historical-provider")
                     val appendedIndex = storage.appendFixture(
                         Instant.fromEpochSeconds(123, 456_000),
-                        storage.getSettingsAt(0).copy(name = "new", runner = AgentRunnerSettings.fresh(switchedProvider)),
+                        storage.getSettingsAt(0).copy(runner = AgentRunnerSettings.fresh(switchedProvider)),
                     )
                     assertEquals(1, appendedIndex)
                     repository.resync()
@@ -428,11 +440,11 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     assertEquals(AgentId(2), second)
                     val fork = repository.open(second)
                     assertNotEquals(session.storage.agentId, fork.storage.agentId)
-                    assertEquals("new", repository.getEntry(second).name)
+                    assertEquals("[fork] original", repository.getEntry(second).name)
                     assertEquals(switchedProvider, repository.getEntry(second).providerConfig)
                     assertEquals(switchedProvider, fork.storage.getSettingsAt(1).runner.providerConfig)
                     repository.revertSession(fork, untilExclusive = 1)
-                    assertEquals("original", repository.getEntry(second).name)
+                    assertEquals("[fork] original", repository.getEntry(second).name)
                     assertEquals(Provider, repository.getEntry(second).providerConfig)
                     assertEquals(created, repository.getEntry(second).lastActivityAt)
                     repository.revertSession(session, untilExclusive = 1)
@@ -459,7 +471,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                         assertEquals(listOf(first, second), reopened.listEntries(true).map { it.rootAgentId })
                         assertEquals("original", reopened.getEntry(first).name)
                         assertEquals(created, reopened.getEntry(second).createdAt)
-                        assertEquals("original", reopened.open(second).storage.getSettingsAt(0).name)
+                        assertEquals("", reopened.open(second).storage.getSettingsAt(0).name)
                         assertEquals(Provider, reopened.getEntry(second).providerConfig)
                         reopened.delete(first)
                         assertEquals(listOf(second), reopened.listEntries(true).map { it.rootAgentId })
@@ -517,6 +529,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     db.transaction { exec("DROP TRIGGER reject_init ON agent_commits") }
 
                     storage.initialize(settings("committed"))
+                    repository.renameSession(id, "committed title")
                     assertEquals(0, storage.latestIndexFlow.value)
 
                     db.transaction {
@@ -546,7 +559,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     val originalCatalog = readCatalogSnapshot()
                     val message = StableUserMessage(listOf(ContentItem.InputText("batch fixture")))
                     val renamed = storage.getSettingsAt(0)
-                        .copy(name = "catalog batch", cwd = AgentCwd(TestDaemonId, "/batch/cwd"))
+                        .copy(cwd = AgentCwd(TestDaemonId, "/batch/cwd"))
                     val timestamp = Instant.fromEpochSeconds(123)
                     assertFailsWith<PostgresFailure> { storage.appendFixture(timestamp, renamed, message) }
                     assertEquals(0, storage.latestIndex())
@@ -556,7 +569,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     db.transaction { exec("DROP TRIGGER reject_catalog ON sessions") }
 
                     assertEquals(1, storage.appendFixture(timestamp, renamed, message))
-                    assertEquals("catalog batch", repository.getEntry(id).name)
+                    assertEquals("committed title", repository.getEntry(id).name)
                     storage.revertThrough(0)
                     assertEquals(originalCatalog, readCatalogSnapshot())
                 }
@@ -571,14 +584,15 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     val sourceId = repository.createFixture()
                     val source = repository.open(sourceId)
                     val storage = repository.fixtureStorage(sourceId)
-                    storage.initialize(settings("source"))
+                    storage.initialize(settings(""))
+                    repository.renameSession(sourceId, "source")
                     val resolvedTargetId = checkNotNull(
                         repository.createAgentFork(
                             source.runtime.agentId, untilExclusive = null, expectedRevertClock = storage.currentHead().revertClock,
                         ),
                     ).rootAgentId
                     repository.revertSession(repository.open(resolvedTargetId), untilExclusive = 1)
-                    assertEquals("source", repository.getEntry(resolvedTargetId).name)
+                    assertEquals("[fork] source", repository.getEntry(resolvedTargetId).name)
                     val ids = coroutineScope { (0 until 8).map { async { repository.createFixture() } }.awaitAll() }
                     assertEquals(8, ids.distinct().size)
                     coroutineScope {
@@ -668,6 +682,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     ).rootAgentId
                     assertEquals(childCwd, repo.getAgentCwd(forkedRoot))
                     assertEquals(childProvider, repo.getEntry(forkedRoot).providerConfig)
+                    assertEquals("[fork] remote-child", repo.getSessionName(forkedRoot))
                 }
             }
         }
@@ -766,7 +781,7 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
         }
     }
 
-    test("root manually_renamed flag persists across reopen and stays root-scoped") {
+    test("root title CAS normalizes blank rows, commits once and ignores missing roots") {
         shared().pgFixture { db ->
             withPgDependencies { dependencies ->
                 var rootId = AgentId(0)
@@ -774,16 +789,32 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                 PostgresKodexSessionRepository(db, dependencies).use { repo ->
                     rootId = repo.createFixture()
                     childId = repo.createChild(rootId, AgentCwd(TestDaemonId, "."), Provider).agentId
-                    assertEquals(false, repo.isManuallyRenamed(rootId))
-                    assertEquals(false, repo.isManuallyRenamed(childId))
-                    repo.markManuallyRenamed(childId)
-                    assertEquals(false, repo.isManuallyRenamed(rootId))
-                    repo.markManuallyRenamed(rootId)
-                    assertEquals(true, repo.isManuallyRenamed(rootId))
+                    assertNull(repo.getSessionName(rootId))
+                    assertFalse(repo.compareAndSetDefaultSessionName(childId, "wrong identity"))
+                    assertFailsWith<SessionNotFound> { repo.renameSession(childId, "wrong identity") }
+                    assertFailsWith<IllegalArgumentException> { repo.renameSession(rootId, "  ") }
+
+                    db.transaction {
+                        SessionsTable.update({ SessionsTable.rootAgentId eq rootId.value }) { it[name] = "   " }
+                    }
+                    assertNull(repo.getSessionName(rootId))
+                    assertNull(repo.getEntry(rootId).name)
+
+                    val candidates = listOf("First", "Second")
+                    val written = coroutineScope {
+                        candidates.map { name -> async { repo.compareAndSetDefaultSessionName(rootId, "  $name  ") } }.awaitAll()
+                    }
+                    assertEquals(1, written.count { it })
+                    assertEquals(candidates[written.indexOf(true)], repo.getSessionName(rootId))
+                    repo.renameSession(rootId, "  Session 42  ")
+                    assertFalse(repo.compareAndSetDefaultSessionName(rootId, "Generated title"))
                 }
                 PostgresKodexSessionRepository(db, dependencies).use { reopened ->
-                    assertEquals(true, reopened.isManuallyRenamed(rootId))
-                    assertEquals(false, reopened.isManuallyRenamed(childId))
+                    assertEquals("Session 42", reopened.getSessionName(rootId))
+                    assertNull(reopened.getSessionName(childId))
+                    reopened.delete(rootId)
+                    assertFalse(reopened.compareAndSetDefaultSessionName(rootId, "deleted"))
+                    assertFailsWith<SessionNotFound> { reopened.renameSession(rootId, "deleted") }
                 }
             }
         }

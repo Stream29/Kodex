@@ -7,6 +7,7 @@ import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
+import com.jakewharton.mosaic.ui.UnderlineStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
 
 @Composable
@@ -32,7 +33,12 @@ public actual fun TuiCheckbox(
         onKeyEvent = onKeyEvent,
         autoFocus = autoFocus,
         onSecondaryClick = onSecondaryClick,
-    ) { _, isHovered, isPressed ->
+    ) { isFocused, isHovered, isPressed ->
+        val underlineStyle = if (enabled && isFocused && interactionStyle == TuiInteractionStyle.PreserveColors) {
+            UnderlineStyle.Straight
+        } else {
+            UnderlineStyle.Unspecified
+        }
         Text(
             value = "[${if (checked) "x" else " "}] $label",
             color = color,
@@ -42,7 +48,9 @@ public actual fun TuiCheckbox(
                 pressed = isPressed,
                 idleTextStyle = idleTextStyle,
                 interactionStyle = interactionStyle,
+                focused = isFocused,
             ),
+            underlineStyle = underlineStyle,
         )
     }
 }

@@ -165,8 +165,8 @@ val contextSourceSettingsViewModelTest by testSuite {
             vm.save(next)
             runCurrent()
             assertEquals("/new", vm.editor().draft)
-            assertEquals("Queue unavailable.", vm.editor().error)
-            assertEquals("Queue unavailable.", deps.failures.single().message)
+            assertEquals("Could not add '/new': Queue unavailable.", vm.editor().error)
+            assertTrue(deps.failures.isEmpty())
             deps.admission = SettingsWriteAdmission.Accepted
             vm.save(next)
             runCurrent()
@@ -185,16 +185,15 @@ val contextSourceSettingsViewModelTest by testSuite {
             deps.policyFailure = IllegalStateException("private home path")
             vm.save(token)
             runCurrent()
-            assertEquals(1, deps.failures.size)
-            assertTrue(vm.state.value.operationFailure)
-            assertContains(assertNotNull(vm.editor().error), "Could not evaluate '/valid': IllegalStateException: private home path")
+            assertTrue(deps.failures.isEmpty())
+            assertContains(assertNotNull(vm.editor().error), "Could not evaluate '/valid': private home path")
             deps.policyFailure = null
             deps.writeFailure = IllegalStateException("write queue is full")
             vm.save(token)
             runCurrent()
-            assertEquals(2, deps.failures.size)
+            assertTrue(deps.failures.isEmpty())
             assertEquals("/valid", vm.editor().draft)
-            assertContains(assertNotNull(vm.editor().error), "Could not queue '/valid': IllegalStateException: write queue is full")
+            assertContains(assertNotNull(vm.editor().error), "Could not add '/valid': write queue is full")
             deps.writeFailure = null
             vm.save(token)
             runCurrent()
@@ -202,10 +201,7 @@ val contextSourceSettingsViewModelTest by testSuite {
             assertEquals(ContextSourceSettingsDialog.Hidden, vm.state.value.dialog)
             vm.close()
             val reopened = createContextSourceSettingsViewModel(deps, backgroundScope)
-            assertTrue(reopened.state.value.operationFailure)
-            reopened.dismissFailure()
-            runCurrent()
-            assertFalse(reopened.state.value.operationFailure)
+            assertEquals(ContextSourceSettingsDialog.Hidden, reopened.state.value.dialog)
             reopened.close()
         }
     }
@@ -438,7 +434,6 @@ val contextSourceSettingsViewModelTest by testSuite {
                 assertEquals("/new draft", reopened.editor().draft)
                 assertSame(next, reopened.editor().token)
                 assertNull(reopened.editor().error)
-                assertFalse(reopened.state.value.operationFailure)
                 assertTrue(deps.failures.isEmpty())
                 assertTrue(deps.lists.isEmpty())
                 deps.evaluation = null
@@ -526,17 +521,16 @@ val contextSourceSettingsViewModelTest by testSuite {
             assertTrue(deps.failures.isEmpty())
             gate.complete(Unit)
             runCurrent()
-            assertSame(failure, deps.failures.single())
+            assertTrue(deps.failures.isEmpty())
             assertSame(token, vm.editor().token)
             assertEquals("  ~/retry  ", vm.editor().draft)
             assertContains(assertNotNull(vm.editor().error), "Could not evaluate '~/retry'")
-            assertTrue(vm.state.value.operationFailure)
             assertTrue(deps.lists.isEmpty())
             deps.evaluation = null
             vm.save(token)
             runCurrent()
             assertEquals("~/retry", deps.lists.single().second.single().path)
-            assertEquals(1, deps.failures.size)
+            assertTrue(deps.failures.isEmpty())
             vm.close()
         }
     }
@@ -570,7 +564,7 @@ val contextSourceSettingsViewModelTest by testSuite {
                 runCurrent()
                 assertEquals("/retry", vm.editor().draft)
                 assertContains(assertNotNull(vm.editor().error), "different number of original paths")
-                assertEquals(1, deps.failures.size)
+                assertTrue(deps.failures.isEmpty())
                 assertTrue(deps.lists.isEmpty())
                 deps.evaluation = null
                 vm.save(token)
@@ -688,7 +682,7 @@ val contextSourceSettingsViewModelTest by testSuite {
             vm.setBuiltInEnabled(BuiltInContextSource.GitRoot, false)
             runCurrent()
             assertEquals(1, deps.failures.size)
-            assertTrue(vm.state.value.operationFailure)
+            assertTrue(deps.operationFailure.value)
             assertTrue(deps.builtIns.isEmpty())
             deps.sources.value = deps.sources.value.copy(customSources = listOf(AgentContextCustomSource("/observed")))
             runCurrent()
@@ -708,7 +702,7 @@ private fun ContextSourceSettingsViewModel.editor(): ContextSourceSettingsDialog
 
 private class ContextPorts : ContextSourceSettingsDependencies {
     override val sources = MutableStateFlow(AgentContextSourceSettings())
-    override val operationFailure = MutableStateFlow(false)
+    val operationFailure = MutableStateFlow(false)
     var policyFailure: Throwable? = null
     var writeFailure: Throwable? = null
     var onEvaluate: (() -> Unit)? = null
@@ -737,8 +731,10 @@ private class ContextPorts : ContextSourceSettingsDependencies {
     }
     override fun setBuiltInEnabled(source: BuiltInContextSource, expected: Boolean, enabled: Boolean) =
         accept { builtIns += Triple(source, expected, enabled) }
-    override fun replaceCustomSources(expected: List<AgentContextCustomSource>, updated: List<AgentContextCustomSource>) =
-        accept { lists += expected.toList() to updated.toList() }
+    override suspend fun replaceCustomSources(expected: List<AgentContextCustomSource>, updated: List<AgentContextCustomSource>) {
+        val result = accept { lists += expected.toList() to updated.toList() }
+        if (result is SettingsWriteAdmission.Rejected) error(result.message)
+    }
     override fun setCustomEnabled(original: AgentContextCustomSource, enabled: Boolean) =
         accept { custom += original to enabled }
     override fun removeCustom(original: AgentContextCustomSource) = accept { removed += original }

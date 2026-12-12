@@ -16,18 +16,38 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchExcepti
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
+import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
+import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.test.assertEquals
+import kotlin.test.assertContains
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 val localCompactionSummaryTest by testSuite {
+    test("requests a plaintext handoff summary in the conversation's language") {
+        val summary = "已保留用户要求。"
+        mockOpenAiClient {
+            createResponse { request ->
+                assertContains(request.instructions, "plaintext handoff summary in the conversation's language.")
+                flowOf(ResponsesStreamEvent.OutputTextDelta("summary", 0, 0, summary))
+            }
+        }.use { client ->
+            assertEquals(summary, requestLocalCompactionSummary(
+                client, target = null, model = OpenAiModelId("fixture-model"),
+                historyInput = listOf(ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText("保留用户要求。")))),
+            ))
+        }
+    }
+
     test("backtracking uses only state commits at the captured generation and starts at the summary ordinal") {
         val storage = InMemoryKodexAgentStorage(testResponsesSettings())
         val host = ProjectionTestHost(storage)
@@ -37,7 +57,7 @@ val localCompactionSummaryTest by testSuite {
         val after = StableUserMessage(listOf(ContentItem.InputText("new followup")))
         host.commit(host.currentFrontier(), listOf(obsolete, summary))
         host.commit(host.currentFrontier(), listOf(StableContextCompaction(encryptedContent = "discard")))
-        val atIndex = host.commit(host.currentFrontier(), listOf(StableContinuationInvalid(), after, StableError("excluded")))
+        val atIndex = host.commit(host.currentFrontier(), listOf(StableContinuationInvalid(), after, StableRetry(1, "excluded")))
         val frontier = host.currentFrontier()
         assertEquals(listOf(summary, after), readPlaintextCommitsForHandoff(storage, atIndex, frontier.revertClock))
         storage.revertTo(frontier.revertClock, frontier.turnClock, atIndex)

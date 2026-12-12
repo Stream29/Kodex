@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.mcpsettings
 
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
-import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.mcp.contract.DefaultMcpOAuthRedirectUri
 import io.github.stream29.kodex.mcp.contract.McpServerDraft
@@ -20,20 +19,20 @@ import kotlinx.coroutines.flow.StateFlow
 public interface McpEditHandle {
     public val originalName: String?
     public val initialDraft: McpServerDraft?
-    /** @throws Exception Unexpected admission failure, reported once by the component. */
-    public fun save(draft: McpServerDraft): SettingsWriteAdmission
-    /** Idempotent/nonthrowing; does not invalidate an admitted write. */
+    /** Await the configuration write; failures propagate to the editor. */
+    public suspend fun save(draft: McpServerDraft): Unit
+    /** Idempotent/nonthrowing; does not invalidate a submitted write. */
     public fun release(): Unit
 }
 
 /** Captures one name's raw baseline privately for delete/enable; no credentials are exposed. */
 public interface McpServerHandle {
     public val serverName: String
-    /** @throws Exception Unexpected admission failure. */
-    public fun delete(): SettingsWriteAdmission
-    /** @throws Exception Unexpected admission failure. */
-    public fun setEnabled(enabled: Boolean): SettingsWriteAdmission
-    /** Idempotent/nonthrowing; already admitted writes retain their own captured values. */
+    /** Await deletion of the captured configuration. */
+    public suspend fun delete(): Unit
+    /** Await the update for the captured configuration. */
+    public suspend fun setEnabled(enabled: Boolean): Unit
+    /** Idempotent/nonthrowing; submitted writes retain their own captured values. */
     public fun release(): Unit
 }
 
@@ -50,7 +49,7 @@ public interface McpSettingsLogin {
     /**
      * Complete only after existing protocol completion; do not infer backend Healthy.
      * @throws kotlinx.coroutines.CancellationException Interaction wait was cancelled.
-     * @throws Exception Existing protocol failed; raw detail is not rendered.
+     * @throws Exception Existing protocol failed; credential material must not be exposed.
      */
     public suspend fun awaitCompletion(): Unit
     public fun release(): Unit
@@ -60,11 +59,12 @@ public interface McpSettingsLogin {
 /**
  * Typed frontend ports, without GlobalRpc/store/BackendSettings/raw credentials. Sanitized server
  * source is not configuration authority. Commands are dispatcher-confined to the component owner.
- * Reporting/acknowledgement are nonthrowing and application-local; cancellation is never reported.
+ * Reporting outside a dialog is nonthrowing and application-local; cancellation is never reported.
  */
 public interface McpSettingsDependencies {
     public val servers: StateFlow<List<McpServerSettingsState>>
-    public val operationFailure: StateFlow<Boolean>
+    /** Stable identity shared by Settings instances able to cancel this client's login attempts. */
+    public val loginOwner: Any get() = this
     /**
      * Capture Add (null name) or exact editor target. Missing target returns null.
      * @throws Exception Unexpected capture failure.
@@ -90,7 +90,6 @@ public interface McpSettingsDependencies {
      */
     public suspend fun logout(serverName: String): Unit
     public fun reportFailure(failure: Throwable): Unit
-    public fun dismissFailure(): Unit
 }
 
 /** Identity of one dialog; late callbacks are ignored and never target a replacement dialog. */
@@ -136,27 +135,30 @@ public sealed interface McpSettingsDialog {
     public data class Details(
         public val token: McpDialogToken,
         public val server: McpServerSettingsState,
+        public val error: String? = null,
+        public val settingEnabled: Boolean = false,
     ) : McpSettingsDialog
     public data class Editing(
         public val token: McpDialogToken,
         public val originalName: String?,
         public val draft: McpEditorDraft,
         public val error: String? = null,
+        public val saving: Boolean = false,
     ) : McpSettingsDialog
     public data class Deleting(
         public val token: McpDialogToken,
         public val server: McpServerSettingsState,
         public val error: String? = null,
+        public val deleting: Boolean = false,
     ) : McpSettingsDialog
 }
 
-/** Ordered runtime rows / None configured and Add. Failure is generic/dismissible.
+/** Ordered runtime rows / None configured and Add.
  * Closed freezes rows, hides dialog and disables commands; hosts stop rendering it.
  */
 public data class McpSettingsState(
     public val servers: List<McpServerSettingsState>,
     public val dialog: McpSettingsDialog = McpSettingsDialog.Hidden,
-    public val operationFailure: Boolean = false,
     public val closed: Boolean = false,
     /** Invalidates only transient manual authorization projections, not persistent settings. */
     public val authorizationRevision: Long = 0,
@@ -184,7 +186,7 @@ public sealed interface McpSettingsEffect {
 
 /**
  * Complete MCP interaction owner. Commands run on owner dispatcher and reject post-close/late
- * tokens. Unknown port failures report once via application state, never raw remote text.
+ * tokens. Dialog failures remain in the exact active dialog; cancellation is not a failure.
  * Synchronous cancellation propagates; asynchronous cancellation terminates work without failure.
  * Hide clears dialogs and drafts, NOT OAuth. Close/owner termination stops child observations and
  * short-lived login/read/command waits; login disposal uses release, not explicit cancel.
@@ -224,32 +226,25 @@ public interface McpSettingsViewModel : AutoCloseable {
     public fun updateDraft(token: McpDialogToken, update: (McpEditorDraft) -> McpEditorDraft): Unit
     /** Validate the draft and require a stdio target in the latest [environments] inventory.
      * Offline targets are valid; revoked or missing targets cannot be saved. Invalid or
-     * rejected admission retains the draft. Accepted hides once, without claiming persistence.
+     * failed writes retain the draft. Only a successful write closes the matching dialog.
      * The Settings host supplies its current environment observation; HTTP does not use it.
-     * @throws kotlinx.coroutines.CancellationException Dependency admission was cancelled.
      */
     public fun save(token: McpDialogToken, environments: List<EnvironmentDescriptor> = emptyList()): Unit
-    /** Delete captured configuration once.
-     * @throws kotlinx.coroutines.CancellationException Dependency admission was cancelled.
-     */
+    /** Await deletion of the captured configuration. */
     public fun confirmDelete(token: McpDialogToken): Unit
-    /** Capture exact current configuration at click, admit into shared queue.
-     * @throws kotlinx.coroutines.CancellationException Dependency admission was cancelled.
-     */
+    /** Capture exact current configuration at click and await the update. */
     public fun setEnabled(token: McpDialogToken, enabled: Boolean): Unit
     /** Existing exact-name backend command; runtime source alone determines resulting status. */
     public fun reconnect(token: McpDialogToken): Unit
     public fun logout(token: McpDialogToken): Unit
     /** One component-owned preparation/wait per exact name; duplicates ignored until cleanup. */
     public fun login(token: McpDialogToken): Unit
-    /** Cancel this component's current interaction for the exact Details target only. */
+    /** Cancel the application's live interaction for the exact Details target only. */
     public fun cancelLogin(token: McpDialogToken): Unit
     /** Discard only a matching active dialog and release unaccepted edits. */
     public fun dismiss(token: McpDialogToken): Unit
     /** Page leave cleanup; ongoing component-owned OAuth and admitted writes are unchanged. */
     public fun hidePage(): Unit
-    /** Acknowledge application failure without clearing business text or changing server state. */
-    public fun dismissFailure(): Unit
     /** Idempotently release local observations/interactions, never application queue/shared clients. */
     public override fun close(): Unit
 }

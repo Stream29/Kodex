@@ -16,7 +16,7 @@ public data class StableRetry(
 @SerialName("error")
 public data class StableError(
     public val message: String,
-) : AgentCommit
+) : IndexCommit
 
 /** A progress note on the timeline, not replay input. */
 @Serializable

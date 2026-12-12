@@ -61,12 +61,20 @@ public expect class InMemoryKodexAgentStorage(
         commits: List<AgentCommit>,
         timestamp: Instant,
     ): Int
+    override suspend fun addPendingIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        pending: PendingRecord,
+        timestamp: Instant,
+    ): Int
     override suspend fun settlePendingIfAt(
         revertClock: RevertClock,
         turnClock: TurnClock,
         pending: PendingRecord,
         completed: AgentCommit.CompletedTool?,
         timestamp: Instant,
+        trailingCommits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
     ): Int
     override suspend fun replacePendingIfAt(
         revertClock: RevertClock,
@@ -75,6 +83,13 @@ public expect class InMemoryKodexAgentStorage(
         newPending: PendingRecord,
         timestamp: Instant,
     ): Int
+    override suspend fun patchSettingsIfAt(
+        expectedRevertClock: RevertClock,
+        expectedTurnClock: TurnClock?,
+        trailingCommits: List<AgentCommit>,
+        timestamp: Instant,
+        transform: (KodexAgentSettings) -> KodexAgentSettings?,
+    ): Int?
     override suspend fun revertTo(
         expectedRevertClock: RevertClock,
         expectedTurnClock: TurnClock,

@@ -11,7 +11,7 @@ if [[ -x /opt/homebrew/opt/openssl@3/bin/openssl ]]; then
     digest_tool=/opt/homebrew/opt/openssl@3/bin/openssl
 fi
 test "$("$digest_tool" dgst -sha3-256 "$archive" | awk '{print $NF}')" = 92281c86e2957f9b9305890f9ac04204caa7b677cc868dc326d942689df28e30
-unzip -oq "$archive" -d "$out"
+unzip -oqj "$archive" '*/sqlite3.c' '*/sqlite3.h' -d "$out/include"
 deps="${KONAN_DATA_DIR:-$HOME/.konan}/dependencies"
 flags=(-O2 -fPIC -DSQLITE_THREADSAFE=1 -DSQLITE_OMIT_LOAD_EXTENSION)
 if [[ $(uname -s) == Darwin ]]; then
@@ -30,14 +30,5 @@ case "$target" in
         flags+=(-target arm64-apple-macos13 -isysroot "$(xcrun --sdk macosx --show-sdk-path)") ;;
     *) exit 2 ;;
 esac
-"$llvm/clang" "${flags[@]}" -c "$out/sqlite-amalgamation-3540100/sqlite3.c" -o "$out/sqlite.o"
+"$llvm/clang" "${flags[@]}" -c "$out/include/sqlite3.c" -o "$out/sqlite.o"
 "$llvm/llvm-ar" rcs "$out/libkodexsqlite.a" "$out/sqlite.o"
-cat > "$out/bundled.def" <<DEF
-package = io.github.stream29.kodex.utils.localstorage.bundled
-headers = sqlite3.h
-headerFilter = sqlite3.h
-noStringConversion = sqlite3_bind_text sqlite3_prepare_v2
-compilerOpts = -I"$out/sqlite-amalgamation-3540100"
-staticLibraries = libkodexsqlite.a
-libraryPaths = "$out"
-DEF

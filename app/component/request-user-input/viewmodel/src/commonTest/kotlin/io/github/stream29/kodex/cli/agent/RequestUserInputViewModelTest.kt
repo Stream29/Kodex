@@ -35,6 +35,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.assertEquals
+import kotlin.test.assertContains
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
@@ -84,7 +85,7 @@ val requestUserInputViewModelTest by testSuite {
             assertTrue(model.updateFreeForm(AskId(1), "scope", " Whole workspace "))
             assertEquals(valid.revision, model.pending().revision)
             assertTrue(model.selectOther(AskId(1), "scope"))
-            assertEquals(valid.revision + 1, model.pending().revision)
+            assertEquals(valid, model.pending())
             model.close()
         }
     }
@@ -193,6 +194,11 @@ val requestUserInputViewModelTest by testSuite {
             assertFalse(accepted.canEdit)
             assertFalse(accepted.canSubmit)
             assertFalse(model.selectOther(accepted.askId, "scope"))
+            assertFalse(model.selectOption(accepted.askId, "scope", "Whole workspace"))
+            assertFalse(model.updateFreeForm(accepted.askId, "scope", "late edit"))
+            ports.publish(requestEntry(), requestEntry(AskId(2)))
+            runCurrent()
+            assertEquals(accepted, model.pending())
             model.submit(accepted.askId, accepted.revision)
             assertEquals(1, ports.submitted.size)
             ports.recordAnswer(requestEntry())
@@ -227,18 +233,32 @@ val requestUserInputViewModelTest by testSuite {
         }
     }
 
-    test("dependency cancellation propagates and retains Submitting until replacement") {
+    test("dependency cancellation while suspended releases Submitting and allows an unchanged explicit retry") {
         runTest {
-            val ports = RequestPorts().apply { submissionHook = { throw CancellationException("cancel") } }
+            val gate = CompletableDeferred<Unit>()
+            val ports = RequestPorts().apply { submissionHook = { gate.await() } }
             val model = createRequestUserInputViewModel(ports, backgroundScope)
             runCurrent()
             model.selectOption(AskId(1), "scope", "Current module")
-            assertFailsWith<CancellationException> { model.submit(AskId(1), model.pending().revision) }
-            assertIs<RequestUserInputSubmissionState.Submitting>(model.pending().submission)
-            assertEquals(listOf("submit"), ports.order)
-            ports.publish(requestEntry(AskId(2)))
+            val editing = model.pending()
+            val submit = async { model.submit(editing.askId, editing.revision) }
             runCurrent()
-            assertIs<RequestUserInputSubmissionState.Editing>(model.pending().submission)
+            assertIs<RequestUserInputSubmissionState.Submitting>(model.pending().submission)
+            gate.cancel(CancellationException("socket interrupted before receipt"))
+            assertFailsWith<CancellationException> { submit.await() }
+            val recovered = model.pending()
+            val failed = assertIs<RequestUserInputSubmissionState.Failed>(recovered.submission)
+            val command = ports.commandIds.single()
+            assertContains(failed.message, "socket interrupted before receipt")
+            assertContains(failed.message, command)
+            assertEquals(command, failed.retryCommandId)
+            assertEquals(editing.answers, recovered.answers)
+            assertTrue(recovered.canSubmit)
+            assertEquals(listOf("submit"), ports.order)
+            ports.submissionHook = {}
+            model.submit(recovered.askId, recovered.revision)
+            assertEquals(listOf(command, command), ports.commandIds)
+            assertIs<RequestUserInputSubmissionState.Accepted>(model.pending().submission)
             model.close()
         }
     }
@@ -326,7 +346,6 @@ val requestUserInputViewModelTest by testSuite {
         val state = RequestUserInputState.Pending(
             askId = AskId(1),
             arguments = requestEntry().questions,
-            waitForAnswer = false,
             revision = Long.MAX_VALUE,
         )
         assertFailsWith<IllegalStateException> { state.nextRevision() }
@@ -374,7 +393,6 @@ val requestUserInputViewModelTest by testSuite {
                             id = "targets",
                             header = "Targets",
                             question = "Which targets should be built?",
-                            isOther = true,
                             isMultiSelect = true,
                             options = listOf(
                                 RequestUserInputQuestionOption("JVM", "Build JVM target"),
@@ -411,6 +429,10 @@ val requestUserInputViewModelTest by testSuite {
             assertTrue(model.updateFreeForm(request.askId, "targets", "  Custom target  "))
             assertEquals("  Custom target  ", model.pending().answers["targets"].freeFormText)
             assertTrue(model.pending().canSubmit)
+            assertTrue(model.selectOther(request.askId, "targets"))
+            assertFalse(model.pending().answers["targets"].isOtherSelected)
+            assertTrue(model.selectOther(request.askId, "targets"))
+            assertEquals("  Custom target  ", model.pending().answers["targets"].freeFormText)
 
             // Submit preserves declaration order (JVM, Native) followed by trimmed user_note.
             model.submit(request.askId, model.pending().revision)
@@ -476,7 +498,6 @@ val requestUserInputViewModelTest by testSuite {
             val model = createRequestUserInputViewModel(ports, backgroundScope)
             runCurrent()
             assertEquals(waiting.askId, model.pending().askId)
-            assertTrue(model.pending().waitForAnswer)
             model.selectOption(waiting.askId, "scope", "Current module")
             val submission = async { model.submit(waiting.askId, model.pending().revision) }
             runCurrent()
@@ -485,7 +506,6 @@ val requestUserInputViewModelTest by testSuite {
             assertEquals(waiting.askId, ports.submitted.single().first)
             val replacement = model.pending()
             assertEquals(next.askId, replacement.askId)
-            assertFalse(replacement.waitForAnswer)
             assertIs<RequestUserInputSubmissionState.Editing>(replacement.submission)
             receipt.complete(Unit)
             submission.await()
@@ -525,7 +545,6 @@ val requestUserInputViewModelTest by testSuite {
                 }
                 val model = createRequestUserInputViewModel(ports, backgroundScope)
                 runCurrent()
-                assertFalse(model.pending().waitForAnswer)
                 model.selectOption(AskId(1), "scope", "Current module")
                 val editing = model.pending()
                 val submit = async { model.submit(editing.askId, editing.revision) }
@@ -548,7 +567,7 @@ val requestUserInputViewModelTest by testSuite {
                 assertEquals(editing.answers, failed.answers)
                 assertTrue(failed.canSubmit)
                 assertEquals(
-                    "Answer rejected",
+                    "Ask #1, command $command (submit_ask_user_answer, REJECTED): Answer rejected",
                     assertIs<RequestUserInputSubmissionState.Failed>(failed.submission).message,
                 )
                 ports.submissionHook = {}
@@ -603,7 +622,6 @@ private fun requestEntry(askId: AskId = AskId(1)): AskUserEntry =
                     id = "scope",
                     header = "Scope",
                     question = "Which scope should be changed?",
-                    isOther = false,
                     options = listOf(
                         RequestUserInputQuestionOption("Current module", "Change only the active module."),
                         RequestUserInputQuestionOption("Whole workspace", "Change every affected module."),

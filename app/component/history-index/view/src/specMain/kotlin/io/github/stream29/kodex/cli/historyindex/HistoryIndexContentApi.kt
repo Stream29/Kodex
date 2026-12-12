@@ -22,6 +22,9 @@ public class HistoryIndexTarget(
 
 public expect fun HistoryIndexTarget.isCurrent(): Boolean
 
+/** Scrolls the owning History view to this captured entry if it is still current. */
+public expect fun HistoryIndexTarget.checkOut(): Boolean
+
 /** The two anchors that a caller may resolve on the same direct parent. */
 public enum class HistoryIndexParentAnchor(public val label: String) {
     Creation("Return to creation"), Completion("Return to completion"),
@@ -84,6 +87,7 @@ public interface HistoryIndexListScope {
     /** Render each distinct index from [HistoryIndexWindow.indexes] once, oldest first. */
     public fun Rows(window: HistoryIndexWindow, content: @Composable (index: Int) -> Unit)
     public fun ParentRow(anchor: HistoryIndexParentAnchor, content: @Composable () -> Unit)
+    public fun FailureRow(content: @Composable () -> Unit) {}
 }
 
 public interface HistoryIndexRenderer {
@@ -92,6 +96,7 @@ public interface HistoryIndexRenderer {
         viewModel: HistoryIndexViewModel, window: HistoryIndexWindow, parentRowCount: Int, content: (HistoryIndexListScope) -> Unit,
     )
     @Composable public fun ParentAction(anchor: HistoryIndexParentAnchor, onReturn: () -> Unit)
+    @Composable public fun Failure(message: String, onRetry: () -> Unit) {}
     @Composable public fun rememberInteraction(target: HistoryIndexTarget, side: HistoryIndexSide): HistoryIndexRowInteraction
     @Composable public fun Row(
         interaction: HistoryIndexRowInteraction, presentation: HistoryIndexRowPresentation,

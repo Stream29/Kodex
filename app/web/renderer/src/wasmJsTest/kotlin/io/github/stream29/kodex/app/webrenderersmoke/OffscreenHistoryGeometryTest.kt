@@ -24,6 +24,9 @@ import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.TurnStream
 import kotlinx.serialization.json.JsonPrimitive
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.app.history.contract.*
@@ -122,13 +125,18 @@ val offscreenHistoryGeometryTest by testSuite {
     }
 
     test("product streaming text keeps its tail visible and respects genuine wheel departure and return") { historyGeometryModel(2) { model ->
-        val events = MutableSharedFlow<AgentStreamEvent>(replay = 128)
+        val stream = TurnStream(RevertClock(0), TurnClock(1), "geometry-stream", 0)
+        val noLegacy = MutableSharedFlow<AgentStreamEvent>()
         val initialText = "Stream beginning"
+        var streamText = initialText
         var tail = initialText
         var row = 0
-        events.tryEmit(AgentStreamEvent.MessageStarted("assistant"))
-        events.tryEmit(AgentStreamEvent.TextDelta("0", initialText))
-        val streaming = MutableStateFlow<HistoryStreamingItem?>(HistoryStreamingItem.Output(HistoryStreamingKind.Message, events))
+        fun outputOf(text: String) = HistoryStreamingItem.Output(
+            HistoryStreamingKind.Message,
+            noLegacy,
+            HistoryStreamingOutput(stream, listOf(HistoryStreamingPart.Message(0u, MessagePhase.FinalAnswer, text))),
+        )
+        val streaming = MutableStateFlow<HistoryStreamingItem?>(outputOf(streamText))
         val displayed = object : AgentHistoryViewModel by model {
             override val streamingItem = streaming
             override val presentation = null
@@ -145,13 +153,14 @@ val offscreenHistoryGeometryTest by testSuite {
         suspend fun append(lines: Int) {
             val delta = (1..lines).joinToString("") { "\n\nStream row ${++row}" }
             tail = "Stream row $row"
-            events.emit(AgentStreamEvent.TextDelta("0", delta))
+            streamText += delta
+            streaming.value = outputOf(streamText)
             scene.settle("stream text applied") { scene.hasText(tail) }
         }
         try {
             scene.settle("initial stream") { scene.hasText(tail) }
             assertTrue(renderedTail() <= height.toFloat() + 1f)
-            assertTrue(scene.entryBounds(2).bottom <= scene.text("Assistant responding").boundsInWindow.top + 1f)
+            assertTrue(scene.entryBounds(2).bottom <= scene.text("Assistant").boundsInWindow.top + 1f)
             repeat(3) {
                 append(20)
                 assertEquals(height.toFloat(), renderedTail(), 1f, "Streaming growth $it must keep the actual text tail visible")
@@ -223,8 +232,8 @@ val offscreenHistoryGeometryTest by testSuite {
             else scene.click("Input")
             scene.settle { scene.hasText(input) }
             val body = scene.text(input)
-            assertEquals(300f, body.positionInRoot.y + body.size.height, 1f,
-                "The actual expanded newest detail tail must be at the viewport bottom")
+            assertEquals(300f, body.positionInRoot.y + body.size.height + 6f, 1f,
+                "The expanded output panel, including its 6 dp bottom padding, must reach the viewport bottom")
             assertTrue(model.followsLatest.value, "Disclosure is not genuine scrolling away")
             scene.frame()
         } finally { scene.close() }

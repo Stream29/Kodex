@@ -12,7 +12,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.BiasAlignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.session.contract.NewSessionViewModel
@@ -23,12 +25,17 @@ import io.github.stream29.kodex.cli.app.NewSessionStatusContent
 import io.github.stream29.kodex.cli.app.NewSessionDraft
 import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
+import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 
 @Composable
 internal fun ComposeNewSessionScreen(
     viewModel: NewSessionViewModel,
     newLineKey: NewLineKey,
     onSubmit: (Long) -> Unit,
+    submissionPending: StateFlow<Boolean>,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
     onOperationFailure: (Throwable) -> Unit,
@@ -47,25 +54,38 @@ internal fun ComposeNewSessionScreen(
             Text("Start a new session", style = MaterialTheme.typography.headlineMedium)
             if (environments.none { it.status == EnvironmentStatus.Online }) {
                 Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    ComposeDaemonOnboarding(viewModel.daemonRegistrationCommand, onOpenSettings)
+                    val cwd = viewModel.settings.collectAsState().value.cwd
+                    if (cwd != null) {
+                        val name = environments.firstOrNull { it.environmentId.value == cwd.environmentId }?.displayName
+                        Text("Selected workspace: ${formatWorkspaceDirectory(name ?: UnknownEnvironmentLabel, cwd.path)}")
+                    }
+                    ComposeDaemonOnboarding(viewModel.daemonRegistrationCommand)
                 }
             } else {
                 val block by viewModel.submissionBlock.collectAsState()
+                val submitting by submissionPending.collectAsState()
+                val composer = viewModel.composer
+                val draft by composer.state.collectAsState()
                 val submitRevision: (Long) -> Unit = { revision ->
-                    if (viewModel.submissionBlock.value == null) onSubmit(revision)
+                    val current = composer.state.value
+                    if (!submissionPending.value && viewModel.submissionBlock.value == null &&
+                        current.revision == revision && current.text.isNotEmpty()
+                    ) onSubmit(revision)
                 }
-                Text(
-                    block ?: "Describe a task to work on together.",
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Spacer(Modifier.height(4.dp))
+                block?.let { Text(it, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                 ComposeComposerCard(
                     variant = ComposerCardVariant.Hero,
                     editor = {
                         CompositionLocalProvider(LocalBrowserEditorSendHint provides true) {
-                            NewSessionDraft(viewModel.composer, newLineKey, onSubmit = submitRevision)
+                            NewSessionDraft(composer, newLineKey, onSubmit = submitRevision, readOnly = submitting)
                         }
+                    },
+                    trailingAction = {
+                        ComposerPrimaryActionButton(
+                            label = "Send",
+                            enabled = !submitting && block == null && draft.text.isNotEmpty(),
+                            onClick = { submitRevision(composer.state.value.revision) },
+                        )
                     },
                 )
                 val baseStatus = rememberComposeAgentStatusRenderer(
@@ -115,26 +135,42 @@ internal fun ComposeNewSessionScreen(
 @Composable
 internal fun ComposeDaemonOnboarding(
     registrationCommand: String,
-    onOpenSettings: () -> Unit,
     copyCommand: (String, (Boolean) -> Unit) -> Unit = ::copyDaemonRegistrationCommand,
 ) {
-    val result = remember(registrationCommand) { mutableStateOf<Boolean?>(null) }
+    val latestCopy = remember(registrationCommand) { mutableStateOf<Any?>(null) }
+    var result by remember(registrationCommand) { mutableStateOf<Boolean?>(null) }
+    val copy = latestCopy.value
+    DisposableEffect(latestCopy) { onDispose { latestCopy.value = null } }
+    LaunchedEffect(copy, result) {
+        if (result == true) {
+            delay(2_000)
+            if (latestCopy.value === copy) result = null
+        }
+    }
     Text("No execution daemons are online", style = MaterialTheme.typography.titleMedium)
     Text("Use the environment ID and daemon token from your administrator. Register on the execution machine:")
     val mono = browserMonospaceFontFamily()
     SelectionContainer {
         Text(registrationCommand, style = MaterialTheme.typography.bodyMedium.copy(fontFamily = mono))
     }
-    CompactTextButton(onClick = { copyCommand(registrationCommand) { result.value = it } }) {
+    CompactTextButton(onClick = {
+        val request = Any()
+        latestCopy.value = request
+        result = null
+        copyCommand(registrationCommand) { if (latestCopy.value === request) result = it }
+    }) {
         Text("Copy registration command")
     }
-    when (result.value) {
-        true -> Text("Command copied.", style = MaterialTheme.typography.bodySmall)
+    when (result) {
+        true -> Text(
+            "Command copied.",
+            Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            style = MaterialTheme.typography.bodySmall,
+        )
         false -> Text("Clipboard unavailable. Select and copy the command above.", style = MaterialTheme.typography.bodySmall)
         null -> Unit
     }
-    Text("Then run `kodex daemon run` on that machine and keep it running. The session editor will appear once a daemon is online.")
-    SettingsEntry(onOpenSettings)
+    Text("Then run kodex daemon run on the execution machine.")
 }
 
 @JsFun(

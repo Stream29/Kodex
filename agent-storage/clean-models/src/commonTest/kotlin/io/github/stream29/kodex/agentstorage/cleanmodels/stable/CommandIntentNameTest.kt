@@ -1,8 +1,7 @@
 package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.tool.intentname.isValidIntentName
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -23,15 +22,13 @@ val commandIntentNameTest by testSuite {
 
     test("pending and completed calls and exit events require a valid name when decoding") {
         val json = Json
-        fun actionWithName(nameFragment: String): String {
-            val arguments = """{"cmd":"pwd","yield_time_ms":10$nameFragment}"""
-            return """{"type":"exec_command","arguments":$arguments}"""
-        }
-        fun decodePending(nameFragment: String) = json.decodeFromString<PendingCommandExecution>(
-            """{"call_id":"call","action":${actionWithName(nameFragment)}}""",
+        fun argumentsWithName(nameFragment: String): String =
+            """{"cmd":"pwd","timeout":10$nameFragment}"""
+        fun decodePending(nameFragment: String) = json.decodeFromString<PendingSpawnTerminal>(
+            """{"call_id":"call","arguments":${argumentsWithName(nameFragment)}}""",
         )
-        fun decodeCompleted(nameFragment: String) = json.decodeFromString<StableCommandExecution>(
-            """{"call_id":"call","action":${actionWithName(nameFragment)},"result":{"type":"failure","message":"fixture"}}""",
+        fun decodeCompleted(nameFragment: String) = json.decodeFromString<StableSpawnTerminal>(
+            """{"call_id":"call","arguments":${argumentsWithName(nameFragment)},"result":{"type":"failure","message":"fixture"}}""",
         )
         fun decodeExit(nameFragment: String) = json.decodeFromString<StableTerminalExitedEvent>(
             """{"session_id":2,"command":"pwd","exit_code":7$nameFragment}""",
@@ -45,8 +42,8 @@ val commandIntentNameTest by testSuite {
         }
         val expected = "  检查编译 🧪  "
         val valid = ""","name":${JsonPrimitive(expected)}"""
-        assertEquals(expected, (decodePending(valid).action as PendingCommandExecutionAction.ExecCommand).arguments.name)
-        assertEquals(expected, (decodeCompleted(valid).action as StableCommandExecutionAction.ExecCommand).arguments.name)
+        assertEquals(expected, decodePending(valid).arguments.name)
+        assertEquals(expected, decodeCompleted(valid).arguments.name)
         val exited = decodeExit(valid)
         assertEquals(expected, exited.name)
         assertEquals(exited, json.decodeFromString<StableTerminalExitedEvent>(

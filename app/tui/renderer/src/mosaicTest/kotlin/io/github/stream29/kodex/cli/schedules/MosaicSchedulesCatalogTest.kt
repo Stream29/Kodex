@@ -18,11 +18,13 @@ import io.github.stream29.kodex.app.schedules.ScheduleDirectoryGroup
 import io.github.stream29.kodex.app.schedules.ScheduleEnvironmentGroup
 import io.github.stream29.kodex.app.schedules.ScheduleItem
 import io.github.stream29.kodex.app.schedules.ScheduleSessionGroup
+import io.github.stream29.kodex.app.schedules.ScheduleMutation
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogState
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 import io.github.stream29.kodex.app.schedules.scheduleTriggerTimeLabel
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.components.TuiPopupHost
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.assertEquals
@@ -36,19 +38,19 @@ val mosaicSchedulesCatalogTest by testSuite {
         val first = schedule(10, "Earlier trigger")
         val second = schedule(11, "Later trigger", cron = "0 9 * * *")
         val other = schedule(12, "Other trigger")
-        val release = group(1, "Release", first, second).copy(running = true, hasPendingAsk = true)
+        val release = group(1, "Release", first, second).copy(running = true, hasPendingAsk = true, environmentOnline = false)
         val archived = group(2, "Old project", other).copy(archived = true)
         val catalog = RecordingSchedulesCatalog(release, archived)
         runMosaicTest {
             state.size.value = Terminal.Size(90, 28)
             val screen = setContentAndSnapshot { CatalogScene(catalog) }
-            for (label in listOf("Schedules", "workstation", "/workspace", "Release", "Once", "Daily 09:00", "Awaiting reply")) {
+            for (label in listOf("Schedules", "workstation", "/workspace", "Release", "Once", "Daily 09:00", "Awaiting reply", "Offline")) {
                 assertTrue(label in screen, screen)
             }
             val lines = screen.lines()
             val titleRow = lines.indexOfFirst { "Earlier trigger" in it }
             assertTrue(titleRow >= 0 && titleRow < lines.indexOfFirst { "Later trigger" in it }, screen)
-            assertTrue("Next ${scheduleTriggerTimeLabel(first.nextTriggerAt)}" in screen, screen)
+            assertTrue(scheduleTriggerTimeLabel(first.nextTriggerAt) in screen, screen)
             assertTrue(lines.first { "Release" in it }.contains(Regex("[⠋-⠿]Release")), screen)
             assertFalse("Awaiting reply" in lines.drop(titleRow).joinToString("\n"), screen)
             assertFalse("Other trigger" in screen, screen)
@@ -65,7 +67,9 @@ val mosaicSchedulesCatalogTest by testSuite {
             awaitText("Later trigger", ready = { catalog.opened.isNotEmpty() })
             assertEquals(listOf(release.rootAgentId), catalog.opened)
 
-            clickText(awaitText("Show archived"), "[ ] Show archived")
+            assertFalse("Show archived" in screen, screen)
+            clickText(awaitText("[…]"), "[…]")
+            clickText(awaitText("Show archived"), "Show archived")
             val filtered = awaitText("Other trigger")
             assertTrue("Archived" in filtered, filtered)
             assertTrue(catalog.state.value.showArchived)
@@ -108,8 +112,7 @@ val mosaicSchedulesCatalogTest by testSuite {
         runMosaicTest {
             state.size.value = Terminal.Size(90, 28)
             val screen = setContentAndSnapshot { CatalogScene(catalog) }
-            val row = screen.lines().indexOfFirst { "Send reminder" in it }
-            clickText(screen, "[…]", row = row)
+            clickText(screen, "Send reminder", MouseEvent.Button.Right)
             val menu = awaitText("Edit…")
             assertFalse("Rename" in menu, menu)
             clickText(menu, "Edit…")
@@ -125,6 +128,7 @@ val mosaicSchedulesCatalogTest by testSuite {
             val invalidCron = awaitText("must not be blank")
             assertTrue("Cron expression" in invalidCron && "backend time zone" in invalidCron, invalidCron)
             val lines = invalidCron.lines()
+            assertEquals(1, lines.count { it.trim() == "Cron expression" }, invalidCron)
             val cronLabelRow = lines.indexOfLast { it.trim() == "Cron expression" }
             assertTrue(cronLabelRow >= 0 && lines[cronLabelRow + 1].isBlank(), invalidCron)
             click(lines[cronLabelRow].indexOf("Cron expression") + 1, cronLabelRow + 1)
@@ -258,6 +262,14 @@ private class RecordingSchedulesCatalog(vararg initial: ScheduleSessionGroup) : 
     override suspend fun rename(rootAgentId: AgentId) { renamed += rootAgentId }
     override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { this.archived += rootAgentId to archived }
     override suspend fun requestDelete(rootAgentId: AgentId) { requestedDelete += rootAgentId }
+    override fun clearActionError() { state.value = state.value.copy(actionError = null) }
+    override fun submitScheduleMutation(rootAgentId: AgentId, scheduleId: Long, mutation: ScheduleMutation) =
+        CompletableDeferred<String?>(value = null).also {
+            when (mutation) {
+                is ScheduleMutation.Edit -> updateSchedule(scheduleId, mutation.trigger, mutation.description)
+                ScheduleMutation.Delete -> deleteSchedule(scheduleId)
+            }
+        }
     override fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) {
         updated += ScheduleUpdate(scheduleId, trigger, description)
     }

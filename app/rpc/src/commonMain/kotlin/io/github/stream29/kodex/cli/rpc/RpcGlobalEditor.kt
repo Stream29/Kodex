@@ -18,10 +18,14 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
+import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
+import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
+import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.*
@@ -47,11 +51,13 @@ public actual class RpcGlobalEditor actual constructor(
     actual override val operationFailure: StateFlow<io.github.stream29.kodex.app.settings.contract.SettingsOperationFailure?> =
         global.operationFailure
     actual override fun dismissOperationFailure() { global.dismissOperationFailure() }
+    private fun reportOperationFailure(operation: String, failure: Throwable) {
+        global.reportOperationFailure(operation, failure, visible = !closed)
+    }
 
     actual override val environmentSettings: EnvironmentSettingsViewModel = createEnvironmentSettingsViewModel(
         object : EnvironmentSettingsDependencies {
             override val environments = global.environments
-            override val operationFailure = global.hasOperationFailure
             override suspend fun revoke(environmentId: EnvironmentId): Boolean =
                 rpc.revokeEnvironment(environmentId)
             override suspend fun rename(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor =
@@ -66,8 +72,16 @@ public actual class RpcGlobalEditor actual constructor(
                         foreground = foreground,
                     ),
                 )
-            override fun reportFailure(failure: Throwable) { global.reportOperationFailure("Environment settings operation failed", failure) }
-            override fun dismissFailure() { global.dismissOperationFailure() }
+            override suspend fun listShells(environmentId: EnvironmentId): EnvironmentShellCatalog =
+                rpc.listEnvironmentShells(environmentId)
+            override suspend fun upsertShell(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog =
+                rpc.upsertEnvironmentShell(request)
+            override suspend fun deleteShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog =
+                rpc.deleteEnvironmentShell(request)
+            override suspend fun setDefaultShell(request: SetEnvironmentDefaultShellRequest): EnvironmentShellCatalog =
+                rpc.setEnvironmentDefaultShell(request)
+            override suspend fun refreshShells(environmentId: EnvironmentId): EnvironmentShellCatalog =
+                rpc.refreshEnvironmentShells(environmentId)
         },
         scope,
     )
@@ -77,6 +91,7 @@ public actual class RpcGlobalEditor actual constructor(
             global.settings.projectState { it.contextSources },
             writes,
             RpcContextSourcePathPolicy(rpc, launchBaseDirectory),
+            ::write,
         ),
         scope,
     )
@@ -93,7 +108,6 @@ public actual class RpcGlobalEditor actual constructor(
             override val providerCatalogs: StateFlow<List<ProviderCatalogEntry>> = global.providerCatalogs
             override val toolRouting: StateFlow<ToolRoutingSettings> = global.settings.projectState { it.toolRouting }
             override val environments: StateFlow<List<EnvironmentDescriptor>> = global.environments
-            override val operationFailure: StateFlow<Boolean> = global.hasOperationFailure
 
             override fun openChatGptOAuthLogin(target: OpenAiOAuthTarget) {
                 if (!owner.isActive) return
@@ -130,6 +144,11 @@ public actual class RpcGlobalEditor actual constructor(
             override suspend fun listAcpClientConfigs(): List<AcpClientConfig> =
                 rpc.listAcpClientConfigs().also { global.updateAcpClients(it) }
 
+            override fun observeAcpClientAccountUsage(clientId: String) = rpc.getAcpClientAccountUsageFlow(clientId)
+
+            override suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long?) =
+                rpc.refreshAcpClientAccountUsage(clientId, maxAgeSeconds)
+
             override suspend fun upsertAcpClientConfig(
                 id: String?,
                 name: String,
@@ -150,32 +169,37 @@ public actual class RpcGlobalEditor actual constructor(
             override fun admitToolRouting(
                 expected: ToolRoutingSettings,
                 requested: ToolRoutingSettings,
-            ): Boolean = writes.edit(expected, { it.toolRouting }) { it.copy(toolRouting = requested) }
+            ) = writes.edit(expected, { it.toolRouting }) { it.copy(toolRouting = requested) }
 
-            override fun reportFailure(failure: Throwable) { global.reportOperationFailure("Provider settings operation failed", failure) }
-            override fun dismissFailure() { global.dismissOperationFailure() }
+            override fun reportFailure(failure: Throwable) { reportOperationFailure("Provider settings operation failed", failure) }
         },
         scope,
     )
     actual override val mcpSettings: McpSettingsViewModel = createMcpSettingsViewModel(
-        RpcMcpSettingsDependencies(global, loginStarter, mcp, ::acceptWrite), scope,
+        RpcMcpSettingsDependencies(global, loginStarter, mcp, ::write), scope,
     )
     actual override val hookSettings: HookSettingsViewModel = createHookSettingsViewModel(
-        RpcHookSettingsDependencies(global, global.settings.projectState { it.hooks }, backend = true, accept = ::acceptWrite), scope,
+        RpcHookSettingsDependencies(global, global.settings.projectState { it.hooks }, backend = true, write = ::write), scope,
     )
     actual override val frontendErrorHooks: HookSettingsViewModel = createHookSettingsViewModel(
-        RpcHookSettingsDependencies(global, global.frontend.settings.projectState { it.hooks }, backend = false, accept = ::acceptWrite), scope,
+        RpcHookSettingsDependencies(global, global.frontend.settings.projectState { it.hooks }, backend = false, write = ::write), scope,
     )
 
     /** Admission only. Frozen closures drain after child close and preserve original queue order. */
-    private fun acceptWrite(action: suspend () -> Unit): Boolean {
-        if (!owner.isActive) return false
-        return updates.submit { action(); global.dismissOperationFailure() }
+    private fun acceptWrite(action: suspend () -> Unit) {
+        check(owner.isActive) { "The Settings editor is closed." }
+        updates.enqueue(global.captureFailureReporter(), action)
+    }
+
+    private suspend fun write(action: suspend () -> Unit) {
+        check(owner.isActive) { "The Settings editor is closed." }
+        updates.write(action)
     }
 
     actual override fun close() {
         if (closed) return
         closed = true
+        global.dismissOperationFailure()
         environmentSettings.close()
         contextSourceSettings.close()
         sessionTitleSettings.close()

@@ -47,18 +47,22 @@ internal fun RecordedErrorField(label: String, value: String) {
 
 internal fun WebSearchAction?.operationTitles(): List<String> = when (this) {
     is WebSearchAction.Search -> buildList {
-        query?.takeIf(String::isNotEmpty)?.let { add("Search $it") }
-        queries.orEmpty().forEach { add("Search $it") }
+        query?.takeIf(String::isNotBlank)?.let { add("Search $it") }
+        queries.orEmpty().filter(String::isNotBlank).forEach { add("Search $it") }
     }
-    is WebSearchAction.OpenPage -> listOfNotNull(url?.takeIf(String::isNotEmpty)?.let { "Open $it" })
-    is WebSearchAction.FindInPage -> listOfNotNull(
-        when {
-            pattern != null && url != null -> "Find \"$pattern\" in $url"
-            pattern != null -> "Find \"$pattern\""
-            url != null -> "Find in $url"
-            else -> null
-        },
-    )
+    is WebSearchAction.OpenPage -> listOfNotNull(url?.takeIf(String::isNotBlank)?.let { "Open $it" })
+    is WebSearchAction.FindInPage -> {
+        val cleanPattern = pattern?.takeIf(String::isNotBlank)
+        val cleanUrl = url?.takeIf(String::isNotBlank)
+        listOfNotNull(
+            when {
+                cleanPattern != null && cleanUrl != null -> "Find \"$cleanPattern\" in $cleanUrl"
+                cleanPattern != null -> "Find \"$cleanPattern\""
+                cleanUrl != null -> "Find in $cleanUrl"
+                else -> null
+            },
+        )
+    }
     WebSearchAction.Other, null -> emptyList()
 }
 
@@ -108,7 +112,7 @@ internal fun HistoryContentDetailsScope.DiscoveredTools(
 }
 
 internal fun isRedesignedInternalCall(name: String): Boolean = name in setOf(
-    "exec_command", "write_stdin", "apply_patch", "read_media", "await_event",
+    "spawn_terminal", "exec_command", "write_stdin", "apply_patch", "read_media", "await_event",
     "web.run", "tool_search", "server_tool_search", "clock.curr_time",
     "get_context_remaining", "image_gen.imagegen", "view_image",
 )

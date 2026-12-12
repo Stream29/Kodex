@@ -14,7 +14,10 @@ import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.app.history.contract.*
 import io.github.stream29.kodex.app.ui.compose.ComposeHistoryViewState
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryListRenderer
@@ -34,14 +37,17 @@ val offscreenHistoryReadingAnchorTest by testSuite {
             AgentHistorySource(InMemoryKodexAgentStorage.empty(), MutableStateFlow(0)),
             owner, MutableStateFlow(false),
         )
-        val events = MutableSharedFlow<AgentStreamEvent>(replay = 128)
+        val stream = TurnStream(RevertClock(0), TurnClock(1), "anchor-stream", 0)
+        val noLegacy = MutableSharedFlow<AgentStreamEvent>()
         val text = (0 until 80).joinToString("\n\n") { "READING_${it.toString().padStart(3, '0')}" }
-        events.tryEmit(AgentStreamEvent.MessageStarted("assistant"))
-        events.tryEmit(AgentStreamEvent.TextDelta("0", text))
+        fun outputOf(value: String) = HistoryStreamingItem.Output(
+            HistoryStreamingKind.Message,
+            noLegacy,
+            HistoryStreamingOutput(stream, listOf(HistoryStreamingPart.Message(0u, MessagePhase.FinalAnswer, value))),
+        )
+        val streaming = MutableStateFlow<HistoryStreamingItem?>(outputOf(text))
         val displayed = object : AgentHistoryViewModel by model {
-            override val streamingItem = MutableStateFlow<HistoryStreamingItem?>(
-                HistoryStreamingItem.Output(HistoryStreamingKind.Message, events),
-            )
+            override val streamingItem = streaming
             override val presentation = null
         }
         val scene = OffscreenScene.create(width = 480, height = 600) {
@@ -64,7 +70,7 @@ val offscreenHistoryReadingAnchorTest by testSuite {
             assertEquals(1, before.lineCount)
             val anchorY = scene.text(marker).positionInRoot.y + before.getLineTop(0)
             val delta = (80 until 88).joinToString("") { "\n\nREADING_$it" }
-            events.emit(AgentStreamEvent.TextDelta("0", delta))
+            streaming.value = outputOf(text + delta)
             scene.settle { scene.hasText("READING_87") }
             val after = layout(marker)
             assertEquals(1, after.lineCount)

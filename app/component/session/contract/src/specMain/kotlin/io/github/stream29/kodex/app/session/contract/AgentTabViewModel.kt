@@ -13,6 +13,9 @@ public interface AgentTabViewModel : AutoCloseable {
     public val name: StateFlow<String>
     public val agent: StateFlow<AgentViewModel?>
     public val lifecycle: StateFlow<PersistedSessionLifecycleState>
+    /** Starts a new open attempt for a retryable failure; otherwise does nothing. */
+    public fun retry(): Unit = Unit
+
     /** Daemon binding of this tab's root Session, or empty until loaded. */
     public val environmentId: StateFlow<String>
         get() = defaultAgentEnvironmentIdState()

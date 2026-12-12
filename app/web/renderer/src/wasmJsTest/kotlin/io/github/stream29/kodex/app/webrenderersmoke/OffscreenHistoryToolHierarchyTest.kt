@@ -18,15 +18,14 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.cli.history.acpHistoryTitle
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.app.history.contract.item.*
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryItemRenderer
 import io.github.stream29.kodex.cli.history.*
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -115,15 +114,15 @@ val offscreenHistoryToolHierarchyTest by testSuite {
             val preview = "printf " + "long-command-".repeat(12)
             val command = "$preview\nprintf 'second line'"
             val summary = "检查命令 🧪 " + "long-intent-".repeat(12)
-            val event = StableCommandExecution(
-                "one-line", action = StableCommandExecutionAction.ExecCommand(
-                    ExecCommandArguments(command, name = summary, yieldTimeMillis = 1000)),
-                result = if (failed) StableCommandExecutionResult.Failure("fixture error")
-                else StableCommandExecutionResult.Output(UnifiedExecOutput("chunk", 0.0, 0, originalTokenCount = 1, output = "ok")),
+            val event = StableSpawnTerminal(
+                "one-line",
+                arguments = SpawnTerminalArguments(command, name = summary, timeout = 1),
+                result = if (failed) StableSpawnTerminalResult.Failure("fixture error")
+                else StableSpawnTerminalResult.Output(SpawnTerminalOutput("chunk", 0.0, 0, originalTokenCount = 1, output = "ok")),
             )
-            val header = ToolHistoryItemHeader.CommandExecution(
-                CommandExecutionHistoryAction.Run(summary),
-                if (failed) CommandExecutionHistoryResult.Failure else CommandExecutionHistoryResult.Output(0, null),
+            val header = ToolHistoryItemHeader.SpawnTerminal(
+                summary,
+                if (failed) SpawnTerminalHistoryResult.Failure else SpawnTerminalHistoryResult.Output(0),
                 0.milliseconds,
             )
             val states = MutableStateFlow<ToolHistoryItemState>(ToolHistoryItemState.Collapsed(header))
@@ -154,9 +153,9 @@ val offscreenHistoryToolHierarchyTest by testSuite {
         test("running command stays one visual line when collapsed width=$width") { offscreenTest {
             val command = "printf " + "long-command-".repeat(12)
             val summary = "等待命令 🧪 " + "long-intent-".repeat(12)
-            val event = PendingCommandExecution(
-                "running-one-line", action = PendingCommandExecutionAction.ExecCommand(
-                    ExecCommandArguments(command, name = summary, yieldTimeMillis = 1000)),
+            val event = PendingSpawnTerminal(
+                "running-one-line",
+                arguments = SpawnTerminalArguments(command, name = summary, timeout = 1),
             )
             val scene = OffscreenScene.create(width = width, height = 1000) {
                 MaterialTheme { HistoryEventContent(event, rememberComposeHistoryItemRenderer()) }
@@ -210,7 +209,7 @@ val offscreenHistoryToolHierarchyTest by testSuite {
                 assertEquals(collapsed.color, expanded.color)
                 assertEquals(scheme.onSurfaceVariant, scene.hierarchyLayout("Tool: external").layoutInput.style.color)
                 scene.click("Result")
-                val result = "Result: full result\n  retained"
+                val result = "full result\n  retained"
                 scene.settle { scene.hasText(result) }
                 assertEquals(scheme.onSurface, scene.hierarchyLayout(result).layoutInput.style.color)
                 assertEquals(result, scene.hierarchyLayout(result).layoutInput.text.text)
@@ -219,12 +218,11 @@ val offscreenHistoryToolHierarchyTest by testSuite {
     }
     for (dark in listOf(false, true)) {
         test("command metadata is secondary and recorded output stays primary dark=$dark") { offscreenTest {
-            val event = StableCommandExecution(
+            val event = StableSpawnTerminal(
                 "command-hierarchy",
-                action = StableCommandExecutionAction.ExecCommand(
-                    ExecCommandArguments("printf hello", name = "Print greeting", workdir = "/fixture", yieldTimeMillis = 10_000)),
-                result = StableCommandExecutionResult.Output(
-                    UnifiedExecOutput("fake", 0.0, exitCode = 0, originalTokenCount = 2, output = "raw\n  output")),
+                arguments = SpawnTerminalArguments("printf hello", name = "Print greeting", timeout = 10, workdir = "/fixture"),
+                result = StableSpawnTerminalResult.Output(
+                    SpawnTerminalOutput("fake", 0.0, exitCode = 0, originalTokenCount = 2, output = "raw\n  output")),
             )
             val scheme = if (dark) darkColorScheme() else lightColorScheme()
             val scene = OffscreenScene.create(width = 360) {
@@ -235,7 +233,7 @@ val offscreenHistoryToolHierarchyTest by testSuite {
             try {
                 scene.settle { scene.hasDescription("History tool: Print greeting") }
                 scene.clickDescription("History tool: Print greeting")
-                val metadata = "exec_command; cwd=/fixture; yield_time_ms=10000"
+                val metadata = "spawn_terminal; cwd=/fixture; timeout=10 seconds"
                 val outputHeader = "output(exit_code=0; wall_time=0.0s; original_token_count=2):"
                 scene.settle { scene.hasText(metadata) && scene.hasText("raw\n  output") }
                 assertEquals(scheme.onSurfaceVariant, scene.hierarchyLayout(metadata).layoutInput.style.color)
@@ -267,7 +265,7 @@ val offscreenHistoryToolHierarchyTest by testSuite {
                 scene.clickDescription("History tool: Read media: sample.png")
                 scene.settle { scene.hasText("error: fixture failed") }
                 assertEquals(scheme.onSurfaceVariant, scene.hierarchyLayout("read_media").layoutInput.style.color)
-                assertEquals(scheme.onSurface, scene.hierarchyLayout("error: fixture failed").layoutInput.style.color)
+                assertEquals(scheme.error, scene.hierarchyLayout("error: fixture failed").layoutInput.style.color)
             } finally { scene.close() }
         } }
     }

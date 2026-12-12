@@ -25,6 +25,8 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessSessionBusiness
 import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
+import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.FlowCollector
@@ -40,6 +42,8 @@ public expect class FakeBackendServices {
     public val agent: StatelessAgentBusiness
     public val session: StatelessSessionBusiness
     public fun upsertEnvironment(descriptor: EnvironmentDescriptor)
+    public fun seedWorkspaceEntries(environmentId: String, result: WorkspaceEntriesResult)
+    public fun seedWorkspaceFile(environmentId: String, rootDirectory: String, result: WorkspaceFileReadResult)
     public suspend fun seedHistory(
         cwd: Path,
         name: String,

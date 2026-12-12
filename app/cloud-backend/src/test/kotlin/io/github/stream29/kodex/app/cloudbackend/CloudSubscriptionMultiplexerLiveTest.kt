@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -13,14 +12,18 @@ import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.backend.http.BusinessSse
+import io.github.stream29.kodex.backend.http.BusinessSseEvent
+import io.github.stream29.kodex.backend.http.BusinessSseFrame
+import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
-import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionItem
+import io.github.stream29.kodex.rpc.models.BusinessSubscriptionMaxPerStream
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionTarget
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
@@ -34,6 +37,7 @@ import io.github.stream29.kodex.rpc.models.SubscriptionStreamRef
 import io.github.stream29.kodex.rpc.models.UpdateSubscriptionStreamRequest
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.engine.cio.endpoint
@@ -60,6 +64,7 @@ import io.ktor.server.response.respondBytes
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
+import io.lettuce.core.api.async.RedisAsyncCommands
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
@@ -76,7 +81,17 @@ import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.net.http.HttpClient as JdkHttpClient
+import java.net.http.HttpClient.Version.HTTP_1_1
+import java.net.http.HttpClient.Version.HTTP_2
+import java.nio.file.Files
+import java.nio.file.Path
 import java.util.UUID
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -226,7 +241,7 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
         }
     }
 
-    test("real Netty server and 3-connection HTTP/1.1 client multiplex 12+ streams, enforce URL token validation, and bound frame quota") {
+    test("real Jetty server and 3-connection HTTP/1.1 client multiplex 12+ streams, enforce URL token validation, and bound frame quota") {
         coroutineScope {
             val bgScope = CoroutineScope(coroutineContext + SupervisorJob())
             val subscriptions = CloudBusinessSubscriptions(
@@ -518,6 +533,7 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                         RedisDesiredSnapshot(
                             revision = 1L,
                             items = mapOf(1L to badItem, 2L to finiteItem),
+                            maxSubscribedId = 2L,
                         )
                     }
                     val frames = listOf(outbound.receive(), outbound.receive(), outbound.receive())
@@ -538,6 +554,7 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                         RedisDesiredSnapshot(
                             revision = 2L,
                             items = mapOf(2L to finiteItem, 3L to modelsItem),
+                            maxSubscribedId = 3L,
                         )
                     }
                     val modelsSnap = assertIs<SubscriptionStreamFrame.Snapshot>(outbound.receive())
@@ -547,10 +564,10 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
 
                     // Late stale HGETALL from revision=1 arrives out of order: must be ignored so subId=3 stays alive.
                     session.reconcileFromRedis {
-                        RedisDesiredSnapshot(revision = 1L, items = emptyMap())
+                        RedisDesiredSnapshot(revision = 1L, items = emptyMap(), maxSubscribedId = 2L)
                     }
                     session.reconcileFromRedis {
-                        RedisDesiredSnapshot(revision = 2L, items = mapOf(3L to modelsItem))
+                        RedisDesiredSnapshot(revision = 2L, items = mapOf(3L to modelsItem), maxSubscribedId = 3L)
                     }
                     assertEquals(1, modelsRuns.get(), "Out-of-order stale snapshot must not cancel and restart active subId=3")
                 }
@@ -669,12 +686,9 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
 val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
     compartment = { TestCompartment.RealTime },
 ) {
-    test("two Netty nodes synchronize G82/G83 over real Redis Lua and PubSub, survive busy TTL > 2x, and enforce credential isolation") {
-        val redisUri = requireCloudTestRedis()
-        val namespace = "muxtest-" + UUID.randomUUID().toString().replace("-", "").take(12)
-        val redisNodeA = SharedRedisClient.open(RedisConnectionConfig(uri = redisUri))
-        val redisNodeB = SharedRedisClient.open(RedisConnectionConfig(uri = redisUri))
-        try {
+    test("two Jetty nodes synchronize G82/G83 over real Redis Lua and PubSub, survive busy TTL > 2x, and enforce credential isolation") {
+        withTwoMuxRedisClients { redisNodeA, redisNodeB ->
+            val namespace = "muxtest-" + UUID.randomUUID().toString().replace("-", "").take(12)
             coroutineScope {
                 val bgScope = CoroutineScope(coroutineContext + SupervisorJob())
                 val subscriptionsA = CloudBusinessSubscriptions(
@@ -880,9 +894,236 @@ val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
                     nodeB.stop(100, 1_000)
                 }
             }
-        } finally {
-            runCatching { redisNodeA.close() }
-            runCatching { redisNodeB.close() }
         }
+    }
+
+    test("registered G82/G83 recycle fields, preserve the capacity boundary, and clean up on disconnect") {
+        withRedisMux { mux, namespace, redis ->
+            val max = BusinessSubscriptionMaxPerStream.toLong()
+            val config = CloudBackendServerConfig(sseMaxPerCredential = 1, sseMaxPerInstance = 2)
+            withLocalBusinessSse(HTTP_1_1, config, multiplexer = mux) { fixture, client ->
+                val finite = BusinessSubscriptionItem(
+                    2L, "finite", BusinessSubscriptionTarget(
+                        GlobalBusinessRoutes.followEnvironmentTerminalOutput.id,
+                        path = mapOf("ref" to localTerminalRef.value),
+                        query = mapOf("offset" to "0"),
+                    ),
+                )
+                val invalid = BusinessSubscriptionItem(3L, "missing", BusinessSubscriptionTarget("missing"))
+                val initial = listOf(muxItem(1L), finite, invalid)
+                val ref = client.openMux(fixture, initial).use { stream ->
+                    val ref = stream.opened()
+                    val key = muxKey(namespace, ref)
+                    val frames = List(5) { stream.nextMuxFrame() }
+                    assertEquals(listOf(1L, 2L, 2L), frames.filterIsInstance<SubscriptionStreamFrame.Snapshot>().map { it.subId }.sorted())
+                    assertEquals(SubscriptionStreamFrame.SubEof(2L), frames.filterIsInstance<SubscriptionStreamFrame.SubEof>().single())
+                    assertEquals(BusinessErrorCode.INVALID_REQUEST, frames.filterIsInstance<SubscriptionStreamFrame.SubError>().single().error.code)
+                    awaitMuxRedis { redis.hlen(key).awaitRedisCancellable() == 4L }
+                    assertEquals(setOf("_cred", "_rev", "_maxSub", "sub:1"), redis.hkeys(key).awaitRedisCancellable().toSet())
+
+                    client.openMux(fixture).use { it.checkHeadError(BusinessErrorCode.BUSY) }
+                    client.openLocal(fixture, localSidebar, credential = 1).use { direct ->
+                        assertEquals("event: snapshot\ndata: \"0\"\n\n", direct.nextEvent())
+                        client.openMux(fixture, credential = 2).use { it.checkHeadError(BusinessErrorCode.BUSY) }
+                        fixture.tick.value = 1L
+                        assertEquals("event: snapshot\ndata: \"1\"\n\n", direct.nextEvent())
+                    }
+                    assertTrue(fixture.observations.any { it.sseLimit == BusinessSseLimitReason.CredentialFull })
+                    assertTrue(fixture.observations.any { it.sseLimit == BusinessSseLimitReason.InstanceFull })
+
+                    // Completed IDs cannot reopen; fill the other slots with fresh IDs.
+                    val fill = (4L..(max + 2L)).map(::muxItem)
+                    client.updateMux(fixture, ref, UpdateSubscriptionStreamRequest(1L, fill + finite)).use {
+                        assertEquals(204, it.status)
+                    }
+                    assertEquals(3L + max, redis.hlen(key).awaitRedisCancellable())
+                    // Duplicates are one removal. Without normalization this update admitted max + 1 fields.
+                    val replacement = max + 3L
+                    client.updateMux(fixture, ref, UpdateSubscriptionStreamRequest(
+                        2L, listOf(muxItem(replacement), muxItem(replacement + 1)), listOf(1L, 1L),
+                    )).use { it.checkHeadError(BusinessErrorCode.BUSY) }
+                    assertEquals(3L + max, redis.hlen(key).awaitRedisCancellable())
+                    assertEquals("1", redis.hget(key, "_rev").awaitRedisCancellable())
+                    client.updateMux(fixture, ref, UpdateSubscriptionStreamRequest(
+                        2L, listOf(muxItem(replacement)), listOf(1L, 1L),
+                    )).use { assertEquals(204, it.status) }
+                    assertFalse(redis.hexists(key, "sub:1").awaitRedisCancellable())
+                    assertTrue(redis.hexists(key, "sub:$replacement").awaitRedisCancellable())
+                    assertEquals(3L + max, redis.hlen(key).awaitRedisCancellable())
+                    ref
+                }
+                awaitMuxRedis { redis.exists(muxKey(namespace, ref)).awaitRedisCancellable() == 0L }
+                awaitSseState { fixture.subscriptions.snapshot().let { it.open == 0 && it.pending == 0 && it.inFlightBytes == 0 } }
+                client.updateMux(fixture, ref, UpdateSubscriptionStreamRequest(3L)).use {
+                    it.checkHeadError(BusinessErrorCode.SUBSCRIPTION_STREAM_NOT_FOUND)
+                }
+                client.openMux(fixture).use { reopened ->
+                    val key = muxKey(namespace, reopened.opened())
+                    fixture.subscriptions.stop()
+                    val terminal = assertIs<BusinessSseFrame.Error>(reopened.nextMuxEvent())
+                    assertEquals(BusinessErrorCode.UNAVAILABLE, terminal.error.code)
+                    assertEquals(null, reopened.nextFrame())
+                    awaitMuxRedis { redis.exists(key).awaitRedisCancellable() == 0L }
+                }
+            }
+        }
+    }
+
+    test("idle G82 renews Redis TTL and ends after authoritative expiry") {
+        withRedisMux(ttlMs = 1_500L, refreshMs = 300L) { mux, namespace, redis ->
+            withLocalBusinessSse(HTTP_1_1, timing = BusinessIoTiming(keepalive = 100.milliseconds), multiplexer = mux) { fixture, client ->
+                client.openMux(fixture).use { stream ->
+                    val key = muxKey(namespace, stream.opened())
+                    val start = TimeSource.Monotonic.markNow()
+                    while (start.elapsedNow() < 3.seconds) assertEquals(BusinessSseKeepalive, stream.nextFrame())
+                    assertTrue(redis.pttl(key).awaitRedisCancellable() in 1L..1_500L)
+
+                    // Force the missing-key branch without restarting or affecting any shared Redis.
+                    assertEquals(true, redis.pexpire(key, 0L).awaitRedisCancellable())
+                    val terminal = assertIs<BusinessSseFrame.Error>(stream.nextMuxEvent())
+                    assertEquals(BusinessErrorCode.UNAVAILABLE, terminal.error.code)
+                    assertEquals(null, stream.nextFrame())
+                }
+                awaitSseState { fixture.subscriptions.snapshot().open == 0 }
+            }
+        }
+    }
+
+    test("the original Redis TTL reclaims the key when owner cleanup is unavailable") {
+        withRedisMux(ttlMs = 3_000L, refreshMs = 500L) { mux, namespace, redis ->
+            withLocalBusinessSse(HTTP_1_1, multiplexer = mux) { fixture, client ->
+                val key = client.openMux(fixture).use { stream ->
+                    val key = muxKey(namespace, stream.opened())
+                    mux.close() // No further renewal or UNLINK, modeling the missing owner cleanup.
+                    key
+                }
+                awaitSseState(2.seconds) { fixture.subscriptions.snapshot().open == 0 }
+                assertTrue(redis.pttl(key).awaitRedisCancellable() in 1L..3_000L)
+                awaitMuxRedis { redis.pttl(key).awaitRedisCancellable() == -2L }
+            }
+        }
+    }
+
+    test("slow G82 write frees Redis and its lease without interrupting direct SSE") {
+        val timing = BusinessIoTiming(keepalive = 150.milliseconds, write = 800.milliseconds)
+        withRedisMux { mux, namespace, redis ->
+            withLocalBusinessSse(HTTP_2, timing = timing, multiplexer = mux) { fixture, client ->
+                client.openLocal(fixture, localSidebar, track = "direct").use { direct ->
+                    assertEquals(HTTP_2, direct.response.version())
+                    assertEquals("event: snapshot\ndata: \"0\"\n\n", direct.nextEvent())
+                    val flood = BusinessSubscriptionItem(
+                        1L, "slow", BusinessSubscriptionTarget(StatelessAgentRoutes.turnState.id, path = mapOf("agentId" to "42")),
+                    )
+                    client.openMux(fixture, listOf(flood), track = "mux").use { slow ->
+                        assertEquals(HTTP_2, slow.response.version())
+                        val key = muxKey(namespace, slow.opened())
+                        assertEquals(fixture.trackedConnections.getValue("direct"), fixture.trackedConnections.getValue("mux"))
+                        fixture.trigger.complete(Unit)
+                        // Do not read the mux body again: real HTTP/2 backpressure.
+                        awaitSseState(12.seconds) {
+                            fixture.observations.any { it.operation == "G82" && it.sseLimit == BusinessSseLimitReason.SlowWriter }
+                        }
+                        awaitMuxRedis { redis.exists(key).awaitRedisCancellable() == 0L }
+                        awaitSseState {
+                            fixture.subscriptions.snapshot().let { it.open == 1 && it.pending == 0 && it.inFlightBytes == 0 }
+                        }
+                        fixture.tick.value = 1L
+                        assertEquals("event: snapshot\ndata: \"1\"\n\n", direct.nextEvent())
+                        client.openLocal(fixture, localUnary).use { assertEquals("[]", it.body()) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun muxItem(id: Long) =
+    BusinessSubscriptionItem(id, "req-$id", BusinessSubscriptionTarget(GlobalBusinessRoutes.unifiedSessionCatalogNonce.id))
+
+private fun muxKey(namespace: String, ref: SubscriptionStreamRef) =
+    "kodex:sse-mux:v1:$namespace:stream:${ref.value}"
+
+private suspend fun JdkHttpClient.openMux(
+    fixture: LocalBusinessSseFixture,
+    items: List<BusinessSubscriptionItem> = emptyList(),
+    credential: Int = 0,
+    track: String? = null,
+) = openLocal(fixture, "/api/subscriptions/streams", credential, track,
+    BusinessJson.encode(OpenSubscriptionStreamRequest.serializer(), OpenSubscriptionStreamRequest(items)))
+
+private suspend fun JdkHttpClient.updateMux(
+    fixture: LocalBusinessSseFixture,
+    ref: SubscriptionStreamRef,
+    request: UpdateSubscriptionStreamRequest,
+) = openLocal(fixture, "/api/subscriptions/streams/${ref.value}/update",
+    json = BusinessJson.encode(UpdateSubscriptionStreamRequest.serializer(), request))
+
+private suspend fun LocalSseReply.nextMuxEvent() = BusinessSse.decodeFrame(
+    nextEvent().encodeToByteArray(), BusinessSseEvent.Snapshot, SubscriptionStreamFrame.serializer(),
+)
+
+private suspend fun LocalSseReply.nextMuxFrame() =
+    assertIs<BusinessSseFrame.Value<SubscriptionStreamFrame>>(nextMuxEvent()).value
+
+private suspend fun LocalSseReply.opened(): SubscriptionStreamRef {
+    assertEquals(200, status)
+    return assertIs<SubscriptionStreamFrame.Opened>(nextMuxFrame()).streamRef
+}
+
+private suspend fun awaitMuxRedis(check: suspend () -> Boolean) = withTimeout(6.seconds) {
+    while (!check()) delay(20.milliseconds)
+}
+
+private suspend fun withRedisMux(
+    ttlMs: Long = DefaultStreamRedisTtlMs,
+    refreshMs: Long = DefaultStreamRedisRefreshInterval.inWholeMilliseconds,
+    block: suspend (CloudSubscriptionMultiplexer, String, RedisAsyncCommands<String, String>) -> Unit,
+) = withEphemeralMuxRedis { uri ->
+    SharedRedisClient.open(RedisConnectionConfig(uri)).use { shared ->
+        val namespace = UUID.randomUUID().toString()
+        shared.connectStrings().use { connection ->
+            CloudSubscriptionMultiplexer(shared, namespace, ttlMs, refreshMs.milliseconds).use { mux ->
+                block(mux, namespace, connection.async())
+            }
+        }
+    }
+}
+
+private suspend fun withTwoMuxRedisClients(block: suspend (SharedRedisClient, SharedRedisClient) -> Unit) =
+    withEphemeralMuxRedis { uri ->
+        SharedRedisClient.open(RedisConnectionConfig(uri)).use { first ->
+            SharedRedisClient.open(RedisConnectionConfig(uri)).use { second -> block(first, second) }
+        }
+    }
+
+/** Never consume the general cloud test URI: these cases deliberately expire fixture state. */
+private suspend fun withEphemeralMuxRedis(block: suspend (String) -> Unit) {
+    val temp = Files.createTempDirectory(Path.of("/tmp"), "wt-multiplex-redis-").toFile()
+    try {
+        val loopback = InetAddress.getByName("127.0.0.1")
+        val port = ServerSocket(0, 1, loopback).use { it.localPort }
+        val password = UUID.randomUUID().toString()
+        val log = temp.resolve("redis.log")
+        val process = ProcessBuilder(
+            "redis-server", "--bind", "127.0.0.1", "--port", "$port", "--dir", temp.absolutePath,
+            "--save", "", "--appendonly", "no", "--daemonize", "no", "--requirepass", password,
+        ).redirectErrorStream(true).redirectOutput(log).start()
+        try {
+            awaitMuxRedis {
+                check(process.isAlive) { "Ephemeral Redis exited: ${log.readText()}" }
+                runCatching {
+                    Socket().use { it.connect(InetSocketAddress(loopback, port), 100) }
+                }.isSuccess
+            }
+            block("redis://:$password@127.0.0.1:$port/0")
+        } finally {
+            process.destroy()
+            if (!process.waitFor(2, TimeUnit.SECONDS)) {
+                process.destroyForcibly()
+                check(process.waitFor(2, TimeUnit.SECONDS)) { "Ephemeral Redis did not exit" }
+            }
+        }
+    } finally {
+        check(temp.deleteRecursively()) { "Could not remove ephemeral Redis directory $temp" }
     }
 }

@@ -27,7 +27,7 @@ internal fun renderAcpHistoryReadInstruction(agentId: AgentId): String = """
     Check `truncated` before treating a short page as the end. For full details (such as a patch
     diff or long output), query `payload_json` from `agent_commits` for the same `agent_id` and
     `commit_index` (and `type` when needed). Use `kodex agent sql --schema` for the schema.
-    Continue from the recorded state without rerunning completed work.
+    Continue from the recorded state in the conversation's language without rerunning completed work.
 """.trimIndent()
 
 // The external session ID is negotiated during session/new or session/resume. Refer to environment
@@ -39,7 +39,8 @@ internal fun renderAcpSessionRuntimeInstructions(): String = """
     - Do not use the ACP host's native subagent tools to delegate work; they do not create Kodex children.
     - Your shell tool runs on this host. For another environment, use `kodex terminal spawn --env <env> [--cwd <dir>] <command>`. Backend MCP servers can also be hosted on other environments.
     - `kodex ask` and `kodex schedule create`/`list` use `KODEX_AGENT_ID` when no `--agent` is given. To ask the operator and wait for their answer, use `kodex ask create --wait` with `--json JSON` or `--stdin`.
-    - Before starting a new step or running a tool, record a concise progress note with `kodex agent commit --message "<concise step note>"`. In the shell you can put it first: `kodex agent commit -m "<note>" && <command>`.
+    - Before a new step or tool call, record a concise progress note in the conversation's language: `kodex agent commit -m "<note>"` (in shell, prepend `kodex agent commit -m "<note>" && <command>`).
+    - Match the user's conversation language in all user-visible text (replies, plans, notes), even after English notices.
     - Do not put `kodex agent commit` in the same parallel tool batch as fast local file tools such as `read_file` or `edit_file`. Wait for the note to be recorded so the actions appear under the right step.
     - Do not wrap `kodex agent commit` itself in another commit.
     </acp_session_runtime_instructions>
@@ -52,5 +53,9 @@ internal fun renderAcpSystemPromptAppend(agentPath: List<Int>): String = buildSt
     if (agentPath.size >= 2) {
         append("\n\n")
         append(subagentHierarchyInstructions(agentPath))
+        append("\n\n")
+        append("Before sending your final summary, run the applicable completion command in your shell tool. " +
+            "A text-only reply does not notify your parent. " +
+            "Omit `--agent` so the command uses your own invocation.")
     }
 }

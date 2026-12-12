@@ -4,9 +4,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
@@ -15,8 +14,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
@@ -36,12 +34,12 @@ public actual fun PendingToolCall.toFailedToolEvent(message: String): AgentCommi
                 result = StablePatchToolExecutionResult.Failure(message),
             )
 
-        is PendingCommandExecution ->
-            StableCommandExecution(
+        is PendingSpawnTerminal ->
+            StableSpawnTerminal(
                 callId = callId,
                 itemId = itemId,
-                action = action.toStableAction(),
-                result = StableCommandExecutionResult.Failure(message),
+                arguments = arguments,
+                result = StableSpawnTerminalResult.Failure(message),
             )
 
         is PendingAwait ->
@@ -53,11 +51,11 @@ public actual fun PendingToolCall.toFailedToolEvent(message: String): AgentCommi
             )
 
         is PendingSpawnTerminalAwait ->
-            StableCommandExecution(
+            StableSpawnTerminal(
                 callId = callId,
                 itemId = itemId,
-                action = StableCommandExecutionAction.SpawnTerminal(arguments),
-                result = StableCommandExecutionResult.Failure(
+                arguments = arguments,
+                result = StableSpawnTerminalResult.Failure(
                     "$message\nTerminal ${terminalId.value} may still be running in the background.",
                 ),
             )
@@ -85,18 +83,6 @@ public actual fun PendingToolCall.toFailedToolEvent(message: String): AgentCommi
                 invocation = invocation.toStableInvocation(),
                 message = message,
             )
-    }
-
-private fun PendingCommandExecutionAction.toStableAction(): StableCommandExecutionAction =
-    when (this) {
-        is PendingCommandExecutionAction.ExecCommand ->
-            StableCommandExecutionAction.ExecCommand(arguments)
-
-        is PendingCommandExecutionAction.WriteStdin ->
-            StableCommandExecutionAction.WriteStdin(arguments)
-
-        is PendingCommandExecutionAction.SpawnTerminal ->
-            StableCommandExecutionAction.SpawnTerminal(arguments)
     }
 
 private fun PendingInvalidToolInvocation.toStableInvocation(): InvalidToolInvocation =

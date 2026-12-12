@@ -56,19 +56,19 @@ public object AgentBusinessRoutes {
         a("A41", AgentBusiness::getAcpConfigOptionsFlow, "/agents/{agentId}/acp-config/changes", ActiveAgent,
         legacy = null, errors = active)
         .watch(agentUrl, ListSerializer(AcpConfigOption.serializer()))
-    public val setAcpConfigOption: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.SetAcpConfigOption, List<AcpConfigOption>> =
-        a("A42", AgentBusiness::setAcpConfigOption, "/agents/{agentId}/acp-config", ActiveAgent,
-        legacy = null, errors = arrayOf(*active, INVALID_REQUEST, UNAVAILABLE))
-        .post(agentUrl, BusinessRequests.SetAcpConfigOption.serializer(), ListSerializer(AcpConfigOption.serializer()), W)
     public val renameSession: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.RenameSession, Unit> =
         a("A43", AgentBusiness::renameSession, "/agents/{agentId}/rename", PersistentAgent,
-        legacy = null, errors = arrayOf(AGENT_NOT_FOUND, INVALID_REQUEST))
+        legacy = null, errors = arrayOf(AGENT_NOT_FOUND, SESSION_NOT_FOUND, INVALID_REQUEST))
         .command(agentUrl, BusinessRequests.RenameSession.serializer(), W)
+    public val getSessionName: BusinessHttpRoute<BusinessParameters.Agent, Unit, BusinessRequests.SessionName> =
+        a("A44", AgentBusiness::getSessionName, "/agents/{agentId}/session-name", PersistentAgent,
+        legacy = null, errors = arrayOf(AGENT_NOT_FOUND, SESSION_NOT_FOUND))
+        .get(agentUrl, BusinessRequests.SessionName.serializer(), Q)
 
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
         countCommitsIn, getFirstCommitsIn, getLastCommitsIn, summarizeWorkIntervals,
         compareAndSetSettings, submitAskUserAnswer, cancelRunningTurn, getWorkspace,
-        getAcpConfigOptions, getAcpConfigOptionsFlow, setAcpConfigOption, renameSession,
+        getAcpConfigOptions, getAcpConfigOptionsFlow, renameSession, getSessionName,
     )
 }
 

@@ -1,8 +1,7 @@
 package io.github.stream29.kodex.openai.modelcatalog
 
 import io.github.oshai.kotlinlogging.KotlinLogging
-import io.github.stream29.kodex.openai.CustomModelSpec
-import io.github.stream29.kodex.openai.DefaultEffectiveContextWindowPercent
+import io.github.stream29.kodex.openai.BuiltInModelCatalog
 import io.github.stream29.kodex.openai.ModelCatalogAttemptDiagnostic
 import io.github.stream29.kodex.openai.ModelCatalogFailureReason
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
@@ -13,6 +12,8 @@ import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderTarget
+import io.github.stream29.kodex.openai.enrichModelCatalog
+import io.github.stream29.kodex.openai.resolveModelInfo
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
@@ -248,7 +249,7 @@ internal class OpenAiModelCatalogStoreImpl(
         val accountChanged = !authInitialized || nextKey != currentAccountKey
         val tokenChanged = !accountChanged && nextTarget != previousConfig?.target
         val projectionChanged = previousConfig == null ||
-            nextConfig.customModels != previousConfig.customModels ||
+            nextConfig.extraModelIds != previousConfig.extraModelIds ||
             nextConfig.enrichWithBuiltIn != previousConfig.enrichWithBuiltIn ||
             nextConfig.fallbackModels != previousConfig.fallbackModels
 
@@ -740,111 +741,34 @@ internal fun CoroutineScope.ownedOpenAiModelCatalogForTest(
         manualRefreshCooldown = manualRefreshCooldown,
     )
 
-/**
- * Resolves [model] against [models] using the longest matching slug prefix.
- * If no direct match exists, a single provider namespace segment may be
- * stripped before matching. The result retains the requested slug, even when
- * a more general entry supplied its metadata. An unknown slug receives
- * conservative 272k fallback metadata.
- */
-public fun resolveModelInfo(
-    models: List<ModelInfo>,
-    model: OpenAiModelId,
-): ModelInfo {
-    val requestedSlug = model.value
-    val matchingModel = models.longestPrefixMatch(requestedSlug)
-        ?: requestedSlug.singleNamespaceSuffix()?.let(models::longestPrefixMatch)
-    return matchingModel?.copy(slug = model) ?: fallbackModelInfo(model)
-}
-
-/**
- * Enriches [models] with built-in reference metadata and user-configured [customModels].
- *
- * For any model in [models] missing `contextWindow`, `supportedReasoningLevels`,
- * or `defaultReasoningLevel`, overlays those missing fields from [BuiltInModelCatalog]
- * (matching by exact slug, longest prefix, or single-namespace suffix) without
- * injecting account-specific `serviceTiers`. Then merges [customModels], adding
- * custom entries not already present and overriding `contextWindow` or
- * `effectiveContextWindowPercent` whenever explicitly specified.
- */
-public fun enrichModelCatalogWithBuiltInAndCustom(
-    models: List<ModelInfo>,
-    customModels: List<CustomModelSpec> = emptyList(),
-): List<ModelInfo> {
-    val merged = linkedMapOf<OpenAiModelId, ModelInfo>()
-    for (model in models) {
-        if (model.slug !in merged) {
-            merged[model.slug] = model.overlayBuiltInMetadata()
-        }
-    }
-    for (spec in customModels) {
-        val slug = OpenAiModelId(spec.id)
-        val existing = merged[slug]
-        if (existing != null) {
-            merged[slug] = existing.copy(
-                contextWindow = spec.contextWindowTokens ?: existing.contextWindow,
-                effectiveContextWindowPercent = spec.effectiveContextWindowPercent
-                    ?: existing.effectiveContextWindowPercent,
-            )
-        } else {
-            val base = ModelInfo(
-                slug = slug,
-                displayName = spec.id,
-            ).overlayBuiltInMetadata()
-            merged[slug] = base.copy(
-                contextWindow = spec.contextWindowTokens ?: base.contextWindow,
-                effectiveContextWindowPercent = spec.effectiveContextWindowPercent
-                    ?: base.effectiveContextWindowPercent,
-            )
-        }
-    }
-    return merged.values.toList()
-}
-
 private fun projectProviderModels(
     source: ModelCatalogSource,
     rawRemote: List<ModelInfo>?,
     config: ProviderCatalogConfig,
 ): List<ModelInfo> = when {
     source == ModelCatalogSource.Remote && rawRemote != null -> {
-        if (config.enrichWithBuiltIn || config.customModels.isNotEmpty()) {
-            enrichModelCatalogWithBuiltInAndCustom(rawRemote, config.customModels)
+        if (config.enrichWithBuiltIn || config.extraModelIds.isNotEmpty()) {
+            enrichModelCatalog(
+                models = rawRemote,
+                extraModelIds = config.extraModelIds,
+                enrichWithBuiltIn = config.enrichWithBuiltIn,
+            )
         } else {
             rawRemote
         }
     }
 
     else -> {
-        if (config.customModels.isNotEmpty()) {
-            enrichModelCatalogWithBuiltInAndCustom(config.fallbackModels, config.customModels)
+        if (config.extraModelIds.isNotEmpty()) {
+            enrichModelCatalog(
+                models = config.fallbackModels,
+                extraModelIds = config.extraModelIds,
+                enrichWithBuiltIn = config.enrichWithBuiltIn,
+            )
         } else {
             config.fallbackModels
         }
     }
-}
-
-private fun ModelInfo.overlayBuiltInMetadata(): ModelInfo {
-    val builtIn = BuiltInModelCatalog.longestPrefixMatch(slug.value)
-        ?: slug.value.singleNamespaceSuffix()?.let(BuiltInModelCatalog::longestPrefixMatch)
-        ?: return this
-    val resolvedContextWindow = contextWindow ?: builtIn.contextWindow
-    val resolvedMaxContextWindow = maxContextWindow ?: if (contextWindow == null) builtIn.maxContextWindow else null
-    val resolvedDefaultReasoning = defaultReasoningLevel ?: builtIn.defaultReasoningLevel
-    val resolvedSupportedReasoning = supportedReasoningLevels.ifEmpty { builtIn.supportedReasoningLevels }
-    if (
-        resolvedContextWindow == contextWindow &&
-        resolvedMaxContextWindow == maxContextWindow &&
-        resolvedDefaultReasoning == defaultReasoningLevel &&
-        resolvedSupportedReasoning == supportedReasoningLevels
-    ) {
-        return this
-    }
-    return copy(
-        contextWindow = resolvedContextWindow,
-        maxContextWindow = resolvedMaxContextWindow,
-        defaultReasoningLevel = resolvedDefaultReasoning,
-        supportedReasoningLevels = resolvedSupportedReasoning,
-    )
 }
 
 private fun ProviderTarget?.providerTargetAccountKey(): String? =
@@ -866,37 +790,3 @@ private fun List<ModelInfo>.normalizeReasoningPresets(): List<ModelInfo> =
             model.copy(supportedReasoningLevels = normalizedPresets)
         }
     }
-
-private fun List<ModelInfo>.longestPrefixMatch(requestedSlug: String): ModelInfo? =
-    asSequence()
-        .filter { candidate -> requestedSlug.startsWith(candidate.slug.value) }
-        .maxByOrNull { candidate -> candidate.slug.value.length }
-
-private fun String.singleNamespaceSuffix(): String? {
-    val slashIndex = indexOf('/')
-    if (slashIndex <= 0 || slashIndex == lastIndex || indexOf('/', slashIndex + 1) >= 0) {
-        return null
-    }
-    val namespace = substring(0, slashIndex)
-    if (namespace.any { character -> !character.isAsciiProviderNamespaceCharacter() }) {
-        return null
-    }
-    return substring(slashIndex + 1)
-}
-
-private fun Char.isAsciiProviderNamespaceCharacter(): Boolean =
-    isAsciiLetterOrDigit() || this == '_' || this == '-'
-
-private fun Char.isAsciiLetterOrDigit(): Boolean =
-    this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
-
-private fun fallbackModelInfo(model: OpenAiModelId): ModelInfo =
-    ModelInfo(
-        slug = model,
-        displayName = model.value,
-        contextWindow = FallbackContextWindow,
-        maxContextWindow = FallbackContextWindow,
-        effectiveContextWindowPercent = DefaultEffectiveContextWindowPercent,
-    )
-
-private const val FallbackContextWindow: Long = 272_000L

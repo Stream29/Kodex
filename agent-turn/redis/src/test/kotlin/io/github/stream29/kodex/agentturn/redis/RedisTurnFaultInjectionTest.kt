@@ -408,7 +408,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
         val agent = AgentId(309)
         val epoch = RevertClock(4)
         val resume = TurnControl.Resume("recovery", epoch, interruptedAtIndex = 1)
-        val clear = TurnControl.ClearPending("clear-tools", epoch, includeAwaits = false)
+        val clear = TurnControl.FailTurn("fail-turn", epoch, "Turn cancelled.")
 
         try {
             client.connectStrings().use { conn ->

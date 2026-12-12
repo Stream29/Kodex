@@ -82,8 +82,32 @@ val tuiPopupMenuTest by testSuite {
             awaitSnapshotContaining("[item]")
             val snapshot = draw().render(AnsiLevel.TRUECOLOR, supportsKittyUnderlines = false)
 
-            assertTrue("\u001B[48;2;12;34;56m[item]" in snapshot, snapshot)
-            assertFalse("\u001B[48;2;1;2;3m[item]" in snapshot, snapshot)
+            assertTrue(Regex("\u001B\\[(?:[0-9]+;)*48;2;12;34;56(?:;[0-9]+)*m\\[item]").containsMatchIn(snapshot), snapshot)
+            assertFalse(Regex("\u001B\\[(?:[0-9]+;)*48;2;1;2;3(?:;[0-9]+)*m\\[item]").containsMatchIn(snapshot), snapshot)
+        }
+    }
+
+    test("keyboard focus visibly highlights the focused menu item and moves on ArrowDown") {
+        val state = TuiPopupMenuState(initialFocusedKey = "alpha")
+        fun highlighted(label: String) = Regex("\u001B\\[(?:[0-9]+;)*7(?:;[0-9]+)*m\\[${Regex.escape(label)} *]")
+
+        runMosaicTest(snapshotStrategy = popupMenuAnsiSnapshots) {
+            setContentAndSnapshot {
+                Box {
+                    PopupMenuHarness(state = state) {
+                        TuiPopupMenuItem(key = "alpha", onClick = {}) { Text("alpha") }
+                        TuiPopupMenuItem(key = "beta", onClick = {}) { Text("beta") }
+                    }
+                }
+            }
+            val first = awaitAnsiSnapshotUntil { state.focusedKey == "alpha" && "[alpha]" in it.withoutAnsi() }
+            assertTrue(highlighted("alpha").containsMatchIn(first), first)
+            assertFalse(highlighted("beta").containsMatchIn(first), first)
+
+            sendKeyEvent(KeyboardEvent(codepoint = 57353))
+            val second = awaitAnsiSnapshotUntil { state.focusedKey == "beta" && highlighted("beta").containsMatchIn(it) }
+            assertFalse(highlighted("alpha").containsMatchIn(second), second)
+            assertTrue(highlighted("beta").containsMatchIn(second), second)
         }
     }
 
@@ -825,6 +849,20 @@ private suspend fun TestMosaic<String>.awaitSnapshotUntil(predicate: () -> Boole
         if (predicate()) return latest
     }
     assertTrue(predicate(), latest)
+    return latest
+}
+
+private suspend fun TestMosaic<String>.awaitAnsiSnapshotUntil(predicate: (String) -> Boolean): String {
+    var latest = ""
+    repeat(5) {
+        latest = try {
+            awaitSnapshot()
+        } catch (_: TimeoutCancellationException) {
+            draw().render(AnsiLevel.TRUECOLOR, supportsKittyUnderlines = false)
+        }
+        if (predicate(latest)) return latest
+    }
+    assertTrue(predicate(latest), latest)
     return latest
 }
 

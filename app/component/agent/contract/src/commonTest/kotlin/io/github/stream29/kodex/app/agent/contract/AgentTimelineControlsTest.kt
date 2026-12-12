@@ -30,6 +30,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -46,8 +47,7 @@ val agentTimelineControlsTest by testSuite {
             val command = assertIs<TurnControl.Revert>(source.submitted)
             assertEquals(8, command.untilExclusive)
             assertEquals(RevertClock(2), command.targetEpoch)
-            assertEquals(AgentTimelineControlFeedback.Accepted(AgentTimelineControlKind.Revert, command.commandId),
-                source.vm.feedback.value)
+            assertTrue(source.vm.inProgress.value)
             assertEquals(TimelineHead(RevertClock(2), 10), source.head.value)
             assertEquals("existing draft", draft)
             source.claim()
@@ -57,7 +57,7 @@ val agentTimelineControlsTest by testSuite {
             source.head.value = TimelineHead(RevertClock(3), 7)
             edit.await()
             assertEquals("captured history text", draft)
-            assertEquals(AgentTimelineControlOutcome.Applied(source.head.value), source.settled())
+            assertFalse(source.vm.inProgress.value)
         }
     }
     test("Revert confirms an epoch advance even when Head retains its index") {
@@ -68,7 +68,7 @@ val agentTimelineControlsTest by testSuite {
             source.claim()
             source.head.value = TimelineHead(RevertClock(3), 10)
             revert.await()
-            assertEquals(AgentTimelineControlOutcome.Applied(source.head.value), source.settled())
+            assertFalse(source.vm.inProgress.value)
         }
     }
     test("matching rejection before 202 is retained; unrelated errors and draft are untouched") {
@@ -82,7 +82,7 @@ val agentTimelineControlsTest by testSuite {
             assertEquals("CONFLICT", failure.error.code)
             assertEquals(source.submitted?.commandId, failure.error.commandId)
             assertEquals("existing draft", draft)
-            assertEquals(AgentTimelineControlOutcome.Rejected(failure.error), source.settled())
+            assertFalse(source.vm.inProgress.value)
         }
     }
     test("claimed Revert stays unresolved during execution, then becomes unknown without changing the draft") {
@@ -103,7 +103,7 @@ val agentTimelineControlsTest by testSuite {
             source.turnState.value = TurnState.NotActive
             assertEquals(source.submitted?.commandId, revert.await().commandId)
             assertEquals("existing draft", draft)
-            assertEquals(AgentTimelineControlOutcome.Unknown, source.settled())
+            assertFalse(source.vm.inProgress.value)
         }
     }
     test("compact needs a new checkpoint, not just Head advance or queue removal") {
@@ -117,7 +117,8 @@ val agentTimelineControlsTest by testSuite {
             assertFalse(compact.isCompleted)
             source.compactionAt = 12
             source.head.value = TimelineHead(RevertClock(2), 12)
-            assertEquals(AgentTimelineControlOutcome.Applied(source.head.value), compact.await())
+            compact.await()
+            assertFalse(source.vm.inProgress.value)
         }
     }
     test("clear pending does not confirm a partially cleared snapshot") {
@@ -135,7 +136,8 @@ val agentTimelineControlsTest by testSuite {
             assertFalse(clear.isCompleted)
             source.pendingSnapshot = source.pendingSnapshot!!.copy(index = 12, commit = UnstableSnapshot(emptyList()))
             source.head.value = TimelineHead(RevertClock(2), 12)
-            assertEquals(AgentTimelineControlOutcome.Applied(source.head.value), clear.await())
+            clear.await()
+            assertFalse(source.vm.inProgress.value)
         }
     }
     test("stale Revert never submits; caller cancellation does not cancel accepted reconciliation") {
@@ -149,7 +151,7 @@ val agentTimelineControlsTest by testSuite {
             source.claim()
             source.head.value = TimelineHead(RevertClock(3), 7)
             runCurrent()
-            assertEquals(AgentTimelineControlOutcome.Applied(source.head.value), source.settled())
+            assertFalse(source.vm.inProgress.value)
         }
     }
 }
@@ -180,7 +182,6 @@ private class TimelineFixture(
     }
 
     fun claim() { controls.value = ControlsSnapshot(2, emptyList()) }
-    fun settled(): AgentTimelineControlOutcome = assertIs<AgentTimelineControlFeedback.Settled>(vm.feedback.value).outcome
     override suspend fun currentHead() = head.value
     override suspend fun currentMainTrackFrontier() = error("Not used for timeline controls")
     override suspend fun countCommitsIn(range: IntRange, types: Set<AgentCommitType>, expectedRevertClock: RevertClock?): Int {

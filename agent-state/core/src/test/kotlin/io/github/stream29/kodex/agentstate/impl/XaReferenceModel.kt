@@ -25,8 +25,8 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.canonicalIdentity
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
@@ -205,7 +205,9 @@ internal fun generateXaTrace(random: Random): List<XaAction> {
 internal data class XaRow(val index: Int, val ordinal: Int, val commit: AgentCommit, val track: TrackKind)
 
 internal data class XaGroup(val index: Int, val rows: List<XaRow>) {
-    val isMainTrack: Boolean get() = rows.any { it.track != TrackKind.A && it.commit !is StableMessageCommit }
+    val isMainTrack: Boolean get() = rows.any {
+        it.track != TrackKind.A && it.commit !is StableMessageCommit && it.commit !is StableSubagentCreatedEvent
+    }
 }
 
 internal data class XaObservation(
@@ -276,7 +278,7 @@ internal class XaOracleModel {
         frontier = MainTrackFrontier(RevertClock(revertClock), TurnClock(turnClock), mainTrackIndex),
         phaseAtMain = projectStateAt(mainTrackIndex),
         phaseAtHead = projectStateAt(headIndex),
-        activeWindowSize = activeWindowAt(mainTrackIndex).size,
+        activeWindowSize = activeWindowAt(headIndex).size,
         activeSettings = settingsAt(mainTrackIndex),
         activeContinuation = activeContinuationAt(mainTrackIndex),
         askUsers = currentAskUsers(),
@@ -292,7 +294,7 @@ internal class XaOracleModel {
         previousMainTrackIndex = mainTrackIndex
         previousHeadBeforeStep = TimelineHead(RevertClock(revertClock), headIndex)
         previousFrontierBeforeStep = MainTrackFrontier(RevertClock(revertClock), TurnClock(turnClock), mainTrackIndex)
-        previousWindow = activeWindowAt(mainTrackIndex)
+        previousWindow = activeWindowAt(headIndex)
         previousCheckpointCount = hState.count { it.commit is StableContextCompaction || it.commit is StableSummaryCompaction }
         lastSwitchRejected = false
         cancelledByAction = emptyList()
@@ -493,7 +495,7 @@ internal class XaOracleModel {
         }
         val targetProviderConfig = request.providerConfig
         if (!reuse && targetProviderConfig is AgentProviderConfig.Responses) {
-            val window = activeWindowAt(mainTrackIndex)
+            val window = activeWindowAt(headIndex)
             val nativeCheckpoints = window.filterIsInstance<StableContextCompaction>()
             if (nativeCheckpoints.isNotEmpty()) {
                 val originProviderId = latestCheckpointProviderId(mainTrackIndex)
@@ -598,12 +600,13 @@ internal class XaOracleModel {
     fun projectStateAt(commitIndex: Int): AgentState {
         require(commitIndex >= -1)
         val latestPending = (pTrack.lastOrNull { it.index <= commitIndex }?.commit as? UnstableSnapshot)?.events.orEmpty()
+        val latestState = hState.lastOrNull { it.index <= commitIndex && it.commit !is StableSubagentCreatedEvent }?.commit
+        if (latestState is StableError) return AgentState.Error
         if (latestPending.isNotEmpty()) {
             val awaits = latestPending.filterIsInstance<PendingAwaitRecord>()
             return if (awaits.size == latestPending.size) AgentState.AwaitPending(awaits) else AgentState.ToolPending(latestPending)
         }
-        val latestState = hState.lastOrNull { it.index <= commitIndex && it.commit !is StableSubagentCreatedEvent }?.commit
-            ?: return AgentState.Empty
+        if (latestState == null) return AgentState.Empty
         return when (latestState) {
             is StableUserMessage,
             is StableAgentMessage,
@@ -623,7 +626,7 @@ internal class XaOracleModel {
             is StableContextCompaction, is StableSummaryCompaction -> AgentState.Compacted
             is StablePlanUpdate,
             is StableAcpPlanUpdate,
-            is StableCommandExecution,
+            is StableSpawnTerminal,
             is StableAwait,
             is StablePatch,
             is StableReadMedia,

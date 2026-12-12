@@ -88,6 +88,7 @@ val responsesProviderIdSchemaTest by testSuite {
             db.migrate(providerIdMigration, "explicit-backfill")
             db.migrate(providerIdMigration)
             db.migrate(v6ToV7Migration)
+            db.migrate(v7ToV8Migration)
             requireKodexPostgresSchema(db)
             for ((agent, id) in listOf(10 to "explicit-backfill", 99 to "must-keep")) {
                 val bound = PostgresAgentStorage(db, AgentId(agent)).getSettingsAt(0).runner.providerConfig

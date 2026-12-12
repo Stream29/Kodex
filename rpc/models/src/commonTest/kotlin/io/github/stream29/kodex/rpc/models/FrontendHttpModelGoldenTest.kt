@@ -16,7 +16,7 @@ class FrontendHttpModelGoldenTest {
         val default = EnvironmentTerminalSpawnRequest(command = "echo done")
         assertEquals(true, default.notifyOnExit)
         assertEquals(default, BusinessJson.decode(serializer, """{"command":"echo done"}"""))
-        val prefix = """{"environmentName":null,"command":"echo done","name":null,"cwd":"~","shell":null,"yieldTimeMs":"10000","maxOutputTokens":null,"tty":true,"login":true,"ttlSeconds":null,"notify_on_exit":"""
+        val prefix = """{"environmentName":null,"command":"echo done","name":null,"cwd":"~","shell":null,"timeoutSeconds":"10","maxOutputTokens":null,"tty":true,"login":true,"ttlSeconds":null,"notify_on_exit":"""
         for (notifyOnExit in listOf(true, false)) {
             val request = default.copy(notifyOnExit = notifyOnExit)
             val wire = "$prefix$notifyOnExit}"

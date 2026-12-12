@@ -72,7 +72,7 @@ val offscreenMaterialDesignTest by testSuite {
                 }
             }
             try {
-                scene.settle { scene.hasText("Workspace preferences") && scene.hasText("Close") }
+                scene.settle { scene.hasText("Workspace preferences") && scene.hasDescription("Dismiss settings") }
                 val navigation = scene.nodes().first {
                     it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Settings page General") == true
                 }.boundsInWindow
@@ -83,7 +83,7 @@ val offscreenMaterialDesignTest by testSuite {
                 println("KODEX_DESIGN_PNG settings-$width ${Base64.encode(scene.frame())}")
                 scene.clickDescription("Settings page Hooks")
                 scene.settle { page == SettingsPage.Hooks }
-                scene.click("Close")
+                scene.clickDescription("Dismiss settings")
                 assertEquals(1, dismissals)
             } finally { scene.close() }
         } }

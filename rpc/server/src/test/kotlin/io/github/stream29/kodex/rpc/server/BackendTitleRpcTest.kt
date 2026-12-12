@@ -2,173 +2,107 @@ package io.github.stream29.kodex.rpc.server
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerationResult
 import io.github.stream29.kodex.cli.sessiontitle.SessionTitleGenerator
 import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
-import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.first
-import kotlin.test.*
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
+import kotlinx.coroutines.withTimeout
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.time.Duration.Companion.seconds
 
 val backendTitleRpcTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("accepted submit survives removal of a borrowed head observer; other observers see the title") {
-        val generatorJob = CompletableDeferred<Job>()
-        val release = CompletableDeferred<Unit>()
+    test("first accepted submit names a running session without moving its head; revert and fork keep the title semantics") {
         withServices(titleGenerator = SessionTitleGenerator { _, _, _ ->
-            generatorJob.complete(currentCoroutineContext().job)
-            release.await()
-            SessionTitleGenerationResult.Generated("Keep backend naming alive")
+            SessionTitleGenerationResult.Generated("Name while running")
         }) { services, _ ->
             val id = services.global.spawnTestSession()
             val agent = services.agent
-            assertEquals("Session $id", agent.currentSettings(id).name)
-            coroutineScope {
-                val titleJob = services.sessionTitles.attach(this, id)
-                val borrowed = launch(start = CoroutineStart.UNDISPATCHED) { agent.observeHead(id).collect {} }
-                val other = async(start = CoroutineStart.UNDISPATCHED) { agent.awaitName(id, "Keep backend naming alive") }
-                try {
-                    agent.submit(id, TurnControlRequests.Submit("submit-1", listOf(ContentItem.InputText("Name this accepted message"))))
-                    val job = withTimeout(5.seconds) { generatorJob.await() }
-                    borrowed.cancelAndJoin()
-                    assertTrue(job.isActive)
-                    release.complete(Unit)
-                    job.join()
-                    assertEquals(other.await(), agent.currentSettings(id))
-                    val catalog = services.global.getSessionCatalog(false).single()
-                    assertEquals("Keep backend naming alive", catalog.name)
-                    assertFalse(catalog.running)
-                } finally {
-                    release.complete(Unit)
-                    titleJob.cancelAndJoin()
-                }
+            val store = services.sessionRepository.turnStore
+            val lease = TurnLeaseId("held-title")
+            store.startTurn(id, lease)
+            try {
+                val original = agent.getHead(id)
+                assertNull(agent.getSessionName(id))
+                assertFailsWith<IllegalArgumentException> { agent.submit(id, titleSubmit("")) }
+                agent.submit(id, titleSubmit("valid"))
+                withTimeout(5.seconds) { while (agent.getSessionName(id) == null) delay(10) }
+                assertEquals(original, agent.getHead(id))
+                assertEquals("Name while running", agent.getSessionName(id))
+            } finally {
+                store.releaseAndWake(id, lease)
+            }
+            val storage = services.sessionRepository.getAgentStorage(id) as MutableKodexAgentStorage
+            val f = storage.currentMainTrackFrontier()
+            storage.revertTo(f.revertClock, f.turnClock, 0)
+            assertEquals("Name while running", agent.getSessionName(id))
+            val fork = services.global.forkAgent(id)
+            assertEquals("[fork] Name while running", agent.getSessionName(fork))
+        }
+    }
+
+    test("a manual Session N name wins over delayed automatic output during the turn") {
+        val started = CompletableDeferred<Job>()
+        val release = CompletableDeferred<Unit>()
+        withServices(titleGenerator = SessionTitleGenerator { _, _, _ ->
+            started.complete(currentCoroutineContext().job)
+            release.await()
+            SessionTitleGenerationResult.Generated("Must not overwrite manual title")
+        }) { services, _ ->
+            val id = services.global.spawnTestSession()
+            val store = services.sessionRepository.turnStore
+            val lease = TurnLeaseId("held-manual")
+            store.startTurn(id, lease)
+            try {
+                val head = services.agent.getHead(id)
+                services.agent.submit(id, titleSubmit("first"))
+                val job = withTimeout(5.seconds) { started.await() }
+                services.agent.renameSession(id, "  Session 42  ")
+                assertEquals("Session 42", services.agent.getSessionName(id))
+                release.complete(Unit)
+                job.join()
+                assertEquals("Session 42", services.agent.getSessionName(id))
+                assertEquals(head, services.agent.getHead(id))
+            } finally {
+                release.complete(Unit)
+                store.releaseAndWake(id, lease)
             }
         }
     }
 
-    test("settings CAS rename defeats delayed output without repeating generation") {
-        val generatorJob = CompletableDeferred<Job>()
-        val release = CompletableDeferred<Unit>()
+    test("rejection does not retry on a later message") {
+        val request = CompletableDeferred<Job>()
         var calls = 0
         withServices(titleGenerator = SessionTitleGenerator { _, _, _ ->
             calls++
-            generatorJob.complete(currentCoroutineContext().job)
-            release.await()
-            SessionTitleGenerationResult.Generated("Late automatic title")
+            request.complete(currentCoroutineContext().job)
+            SessionTitleGenerationResult.Rejected("Unavailable")
         }) { services, _ ->
             val id = services.global.spawnTestSession()
-            val agent = services.agent
-            coroutineScope {
-                val titleJob = services.sessionTitles.attach(this, id)
-                try {
-                    agent.submit(id, TurnControlRequests.Submit("submit-1", listOf(ContentItem.InputText("First text"))))
-                    val job = withTimeout(5.seconds) { generatorJob.await() }
-                    val old = agent.currentSettings(id)
-                    assertTrue(agent.compareAndSetSettings(id, old, old.copy(name = "Explicit name wins")))
-                    release.complete(Unit)
-                    job.join()
-                    assertEquals("Explicit name wins", services.global.getSessionCatalog(false).single().name)
-                    agent.submit(id, TurnControlRequests.Submit("submit-2", listOf(ContentItem.InputText("Second text"))))
-                    delay(50)
-                    assertEquals(1, calls)
-                } finally {
-                    release.complete(Unit)
-                    titleJob.cancelAndJoin()
-                }
+            val store = services.sessionRepository.turnStore
+            val lease = TurnLeaseId("held-failure")
+            store.startTurn(id, lease)
+            try {
+                services.agent.submit(id, titleSubmit("first"))
+                withTimeout(5.seconds) { request.await().join() }
+                services.agent.submit(id, titleSubmit("second"))
+                assertEquals(2, store.listControlsWithVersion(id).commands.filterIsInstance<TurnControl.Steer>().size)
+                assertEquals(1, calls)
+                assertNull(services.agent.getSessionName(id))
+            } finally {
+                store.releaseAndWake(id, lease)
             }
-        }
-    }
-
-    test("history replacement rejects cancellation-insensitive late output and reopens first-text eligibility") {
-        val oldJob = CompletableDeferred<Job>()
-        val release = CompletableDeferred<Unit>()
-        var calls = 0
-        withServices(titleGenerator = SessionTitleGenerator { _, _, _ ->
-            if (++calls == 1) {
-                oldJob.complete(currentCoroutineContext().job)
-                withContext(NonCancellable) { release.await() }
-                SessionTitleGenerationResult.Generated("Obsolete generated name")
-            } else {
-                SessionTitleGenerationResult.Generated("Name replacement history")
-            }
-        }) { services, _ ->
-            val id = services.global.spawnTestSession()
-            val agent = services.agent
-            val storage = services.sessionRepository.getAgentStorage(id) as MutableKodexAgentStorage
-            coroutineScope {
-                val titleJob = services.sessionTitles.attach(this, id)
-                try {
-                    val f1 = storage.currentMainTrackFrontier()
-                    storage.commitIfAt(
-                        f1.revertClock, f1.turnClock, f1.mainTrackIndex,
-                        listOf(StableUserMessage(listOf(ContentItem.InputText("Obsolete text")))),
-                    )
-                    val job = withTimeout(5.seconds) { oldJob.await() }
-                    val beforeRevert = storage.currentMainTrackFrontier()
-                    val revertedHead = storage.revertTo(beforeRevert.revertClock, beforeRevert.turnClock, 0)
-                    assertNotEquals(beforeRevert.revertClock, revertedHead.revertClock)
-                    release.complete(Unit)
-                    job.join()
-                    assertEquals(0, agent.getHead(id).headIndex)
-                    assertEquals("Session $id", agent.currentSettings(id).name)
-                    val f2 = storage.currentMainTrackFrontier()
-                    storage.commitIfAt(
-                        f2.revertClock, f2.turnClock, f2.mainTrackIndex,
-                        listOf(StableUserMessage(listOf(ContentItem.InputText("Replacement text")))),
-                    )
-                    withTimeout(5.seconds) { agent.awaitName(id, "Name replacement history") }
-                    assertEquals("Name replacement history", services.global.getSessionCatalog(false).single().name)
-                    assertEquals(2, calls)
-                } finally {
-                    release.complete(Unit)
-                    titleJob.cancelAndJoin()
-                }
-            }
-        }
-    }
-
-    test("manual rename protects a Session N title against auto-title and one-shot stateless generation respects manual rename") {
-        var calls = 0
-        withServices(titleGenerator = SessionTitleGenerator { _, _, _ ->
-            calls++
-            SessionTitleGenerationResult.Generated("Should not overwrite manual title")
-        }) { services, _ ->
-            val id = services.global.spawnTestSession()
-            val agent = services.agent
-            val storage = services.sessionRepository.getAgentStorage(id) as MutableKodexAgentStorage
-            val initial = agent.currentSettings(id)
-            val name = "Session ${id.value + 999}"
-            assertTrue(agent.compareAndSetSettings(id, initial, initial.copy(name = name)))
-            val frontier = storage.currentMainTrackFrontier()
-            storage.commitIfAt(
-                frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
-                listOf(StableUserMessage(listOf(ContentItem.InputText("Trigger auto title if unlocked")))),
-            )
-            assertFalse(services.sessionTitles.generateIfEligible(id))
-            assertEquals(0, calls)
-            assertEquals(name, services.global.getSessionCatalog(false).single().name)
         }
     }
 }
 
-private suspend fun BackendAgentService.currentSettings(id: AgentId, index: Int? = null): KodexAgentSettings {
-    val head = getHead(id)
-    val toIndex = index ?: head.headIndex
-    return getLastCommitsIn(
-        id,
-        BusinessRequests.HistoryPage(head.revertClock.value, 0, toIndex, AgentCommitType.SettingsTypes, 1),
-    ).last().commit as KodexAgentSettings
-}
-
-private suspend fun BackendAgentService.awaitName(id: AgentId, name: String): KodexAgentSettings {
-    val head = observeHead(id).first { h ->
-        h.headIndex >= 0 && currentSettings(id, h.headIndex).name == name
-    }
-    return currentSettings(id, head.headIndex)
-}
+private fun titleSubmit(id: String) = TurnControlRequests.Submit(id, listOf(ContentItem.InputText("Title this session")))

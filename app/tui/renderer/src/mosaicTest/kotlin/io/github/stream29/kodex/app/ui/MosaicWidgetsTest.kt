@@ -10,6 +10,7 @@ import com.jakewharton.mosaic.layout.onPreviewKeyEvent
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.terminal.KeyboardEvent
+import com.jakewharton.mosaic.terminal.PasteEvent
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.ui.Box
@@ -240,6 +241,114 @@ val mosaicWidgetsTest by testSuite {
                 awaitContaining("value=one|X submits=1")
                 assertEquals("one\nX", text)
             }
+        }
+    }
+
+    test("UiTextInput renders its label once and folds pasted newlines on TUI") {
+        var value by mutableStateOf("")
+        runMosaicTest {
+            val initial = setContentAndSnapshot {
+                WithMosaicComponentRenderers {
+                    Box(Modifier.width(40).height(6)) {
+                        UiTextInput(
+                            text = value,
+                            onChange = { value = it },
+                            label = "Display name",
+                            autoFocus = true,
+                        )
+                    }
+                }
+            }
+            assertEquals(1, initial.lines().count { "Display name" in it }, initial)
+
+            sendPasteEvent(PasteEvent("alpha\r\nbeta\n"))
+            val updated = awaitContaining("alpha beta")
+            assertEquals(1, updated.lines().count { "Display name" in it }, updated)
+            assertEquals("alpha beta", value)
+            assertFalse('\n' in value)
+            assertFalse('\r' in value)
+        }
+    }
+
+    test("unrevisioned UiEditor keeps rapid edits and undo stack across lagging external echoes") {
+        var echoedText by mutableStateOf("seed")
+        val reported = mutableListOf<String>()
+        runMosaicTest {
+            setContentAndSnapshot {
+                WithMosaicComponentRenderers {
+                    Box(Modifier.width(40).height(6)) {
+                        UiColumn {
+                            UiEditor(
+                                text = echoedText,
+                                cursorOffset = echoedText.length,
+                                onChange = { updated, _ ->
+                                    reported += updated
+                                    null
+                                },
+                                onSubmit = { _, _ -> },
+                                autoFocus = true,
+                                multiline = false,
+                                maximumLines = 1,
+                            )
+                            UiText("echo=$echoedText")
+                        }
+                    }
+                }
+            }
+            sendKeyEvent(KeyboardEvent('1'.code))
+            sendKeyEvent(KeyboardEvent('2'.code))
+            sendKeyEvent(KeyboardEvent('3'.code))
+            val typed = awaitContaining("seed123")
+            assertTrue("seed123" in typed, typed)
+            assertEquals(listOf("seed1", "seed12", "seed123"), reported)
+
+            // Deliver lagging intermediate echoes; the editor must not roll back or drop undo history.
+            echoedText = "seed1"
+            awaitContaining("echo=seed1")
+            echoedText = "seed12"
+            val afterLagging = awaitContaining("echo=seed12")
+            assertTrue("seed123" in afterLagging, afterLagging)
+
+            sendKeyEvent(KeyboardEvent('z'.code, modifiers = KeyboardEvent.ModifierCtrl))
+            var afterUndo = awaitSnapshot()
+            repeat(4) {
+                if ("seed123" !in afterUndo) return@repeat
+                afterUndo = awaitSnapshot()
+            }
+            assertFalse("seed123" in afterUndo, afterUndo)
+            assertTrue(reported.last().length < "seed123".length, reported.toString())
+        }
+    }
+
+    test("MosaicUiRenderer UiText wraps long multiline diagnostics instead of clipping") {
+        val diagnostic = "POST /api/v1/sessions failed HTTP 502 requestId=req-9981 upstream connection reset by peer"
+        runMosaicTest {
+            val wrapped = setContentAndSnapshot {
+                WithMosaicComponentRenderers {
+                    Box(Modifier.width(28).height(8)) {
+                        UiText(diagnostic, UiTextRole.Error, maximumLines = 6)
+                    }
+                }
+            }
+            assertTrue(wrapped.lines().count { it.isNotBlank() } >= 3, wrapped)
+            assertTrue("POST /api/v1/sessions" in wrapped, wrapped)
+            assertTrue("req-9981" in wrapped, wrapped)
+            assertTrue("peer" in wrapped, wrapped)
+            assertFalse("…" in wrapped, wrapped)
+        }
+
+        runMosaicTest {
+            val bounded = setContentAndSnapshot {
+                WithMosaicComponentRenderers {
+                    Box(Modifier.width(24).height(6)) {
+                        UiText(diagnostic, UiTextRole.Error, maximumLines = 2)
+                    }
+                }
+            }
+            val nonBlank = bounded.lines().filter { it.isNotBlank() }
+            assertEquals(2, nonBlank.size, bounded)
+            assertTrue(nonBlank.last().endsWith("…"), bounded)
+            assertFalse("……" in bounded, bounded)
         }
     }
 }

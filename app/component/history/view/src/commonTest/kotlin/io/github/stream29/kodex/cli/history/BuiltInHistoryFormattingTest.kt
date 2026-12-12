@@ -1,15 +1,18 @@
 package io.github.stream29.kodex.cli.history
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.openai.WebSearchAction
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -26,9 +29,18 @@ val builtInHistoryFormattingTest by testSuite {
         assertEquals("completed", legacy.terminalExitHistoryStatus())
     }
 
-    test("recorded terminal context includes the timeout and notification setting") {
-        val args = SpawnTerminalArguments("printf ok", "Check output", timeout = 0, notifyOnExit = false)
-        assertEquals("spawn_terminal; timeout=0 seconds; notify_on_exit=false", args.expandedCommandContext())
+    test("recorded terminal context omits default notify_on_exit=true and keeps explicit notify_on_exit=false") {
+        val defaultNotify = SpawnTerminalArguments("printf ok", "Check output", timeout = 0, notifyOnExit = true)
+        assertEquals("spawn_terminal; timeout=0 seconds", defaultNotify.expandedCommandContext())
+        val explicitFalse = SpawnTerminalArguments("printf ok", "Check output", timeout = 0, notifyOnExit = false)
+        assertEquals("spawn_terminal; timeout=0 seconds; notify_on_exit=false", explicitFalse.expandedCommandContext())
+    }
+
+    test("spawn_terminal is classified as a redesigned internal tool with a clean ongoing summary") {
+        assertTrue(isRedesignedInternalCall("spawn_terminal"))
+        assertTrue(isRedesignedInternalCall("exec_command"))
+        assertTrue(isRedesignedInternalCall("write_stdin"))
+        assertEquals("Running a command", functionToolOngoingSummary("spawn_terminal", null))
     }
 
     test("work group title falls back to commits only when there are no actions") {
@@ -48,36 +60,38 @@ val builtInHistoryFormattingTest by testSuite {
         )
         assertEquals("Turn stopped", StableTurnAborted(TurnAbortReason.NonMessageStop).historyTitle())
     }
-    test("protocol-neutral AgentStreamEvent reducer accumulates text, reasoning, tool, and unknown states") {
-        var snapshot = StreamingResponseSnapshot()
-        snapshot = snapshot.reduce(AgentStreamEvent.MessageStarted(role = "assistant"))
-        snapshot = snapshot.reduce(AgentStreamEvent.TextDelta(slot = "0", delta = "Hello"))
-        snapshot = snapshot.reduce(AgentStreamEvent.TextDelta(slot = "0", delta = " world"))
-        assertEquals("assistant", snapshot.messageRole)
-        assertEquals(listOf(StreamingTextPart("0", "Hello world", true)), snapshot.messageParts)
-
-        snapshot = snapshot.reduce(AgentStreamEvent.ReasoningStarted(initialSummary = "Step 1"))
-        snapshot = snapshot.reduce(AgentStreamEvent.ReasoningDelta(slot = "0", delta = " -> 2"))
-        assertEquals(listOf(StreamingTextPart("0", "Step 1 -> 2", true)), snapshot.reasoningSummaryParts)
-
-        snapshot = snapshot.reduce(
-            AgentStreamEvent.ToolCallStarted(
-                callId = "tc-1",
-                name = "read_file",
-                kind = "read",
-                summary = "Read file",
-                status = "in_progress",
-                initialInput = "{\"path\":",
+    test("containsInlineMedia only flags genuine media payloads and expandedJsonDetail does not truncate at 512 chars") {
+        val longValue = "x".repeat(700)
+        val regularPayload = JsonObject(
+            mapOf(
+                "status" to JsonPrimitive("ok"),
+                "data" to JsonObject(
+                    mapOf(
+                        "rows" to JsonArray(listOf(JsonPrimitive(1), JsonPrimitive(2))),
+                        "payload" to JsonPrimitive(longValue),
+                    ),
+                ),
             ),
         )
-        snapshot = snapshot.reduce(AgentStreamEvent.ToolInputDelta(slot = "tc-1", delta = "\"a.kt\"}"))
-        snapshot = snapshot.reduce(AgentStreamEvent.ToolStatusChanged(status = "completed", summary = "Read a.kt"))
-        assertEquals("Read a.kt", snapshot.toolSummary)
-        assertEquals("completed", snapshot.toolStatus)
-        assertEquals(listOf(StreamingTextPart("tc-1", "{\"path\":\"a.kt\"}", true)), snapshot.toolInputParts)
+        assertFalse(regularPayload.containsInlineMedia())
+        val detail = regularPayload.expandedJsonDetail()
+        assertTrue(detail.length > 700)
+        assertTrue(longValue in detail)
 
-        snapshot = snapshot.reduce(AgentStreamEvent.UnknownItem(diagnostic = "opaque"))
-        assertEquals("opaque", snapshot.unknownDiagnostic)
+        val plainStringData = JsonObject(mapOf("data" to JsonPrimitive("plain text")))
+        assertFalse(plainStringData.containsInlineMedia())
+
+        val imageTyped = JsonObject(mapOf("type" to JsonPrimitive("image"), "data" to JsonPrimitive("AAAA")))
+        assertTrue(imageTyped.containsInlineMedia())
+        assertEquals("[inline image, 4 characters]", imageTyped.expandedJsonDetail())
+
+        val mimeImage = JsonObject(mapOf("mimeType" to JsonPrimitive("image/png"), "data" to JsonPrimitive("AAAA")))
+        assertTrue(mimeImage.containsInlineMedia())
+        assertEquals("[inline image, 4 characters]", mimeImage.expandedJsonDetail())
+
+        val dataUri = JsonObject(mapOf("image_url" to JsonPrimitive("data:image/png;base64,AAA")))
+        assertTrue(dataUri.containsInlineMedia())
+        assertTrue(JsonPrimitive("data:image/png;base64,AAA").containsInlineMedia())
     }
     test("await history displays Agent IDs and both current and legacy terminal identifiers") {
         val ref = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
@@ -90,12 +104,13 @@ val builtInHistoryFormattingTest by testSuite {
         assertNull("data:image/png;base64,aGVsbG8=".readableHostedImageReference())
         assertEquals("https://example.test/a.png", "https://example.test/a.png".readableHostedImageReference())
     }
-    test("hosted Web retains all queries and explicit unknown actions have no invented operations") {
+    test("hosted Web retains non-blank queries and explicit unknown actions have no invented operations") {
         assertEquals(
             listOf("Search first", "Search second", "Search third"),
-            WebSearchAction.Search("first", listOf("second", "third")).operationTitles(),
+            WebSearchAction.Search("first", listOf("  ", "second", "third")).operationTitles(),
         )
         assertTrue(WebSearchAction.Other.operationTitles().isEmpty())
         assertTrue(WebSearchAction.OpenPage().operationTitles().isEmpty())
+        assertTrue(WebSearchAction.OpenPage("   ").operationTitles().isEmpty())
     }
 }

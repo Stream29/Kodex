@@ -583,7 +583,7 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
                 pgColumn("agent_id", "INTEGER"),
                 pgColumn("root_agent_id", "INTEGER"),
                 pgColumn("parent_agent_id", "INTEGER", nullable = true),
-                pgColumn("completed", "BOOLEAN"),
+                pgColumn("completion_status", "TEXT"),
                 pgColumn("cache_nonce", "BIGINT"),
                 pgColumn("turn_clock", "BIGINT"),
                 pgColumn("cwd_environment", "TEXT"),
@@ -639,7 +639,7 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
                 pgColumn("cwd_path", "TEXT"),
                 pgColumn("provider_config", "JSONB"),
                 pgColumn("name", "TEXT", nullable = true),
-                pgColumn("archived", "BOOLEAN"),
+                pgColumn("completion_status", "TEXT"),
                 pgColumn("created_at", "TIMESTAMPTZ", nullable = true),
                 pgColumn("updated_at", "TIMESTAMPTZ", nullable = true),
             ),
@@ -688,7 +688,7 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
         PostgresAgentSqlExample(
             title = "Recently updated sessions (Responses and ACP)",
             sql = "SELECT root_agent_id, cwd_environment, cwd_path, provider_config, name, updated_at FROM session_catalog_view " +
-                "WHERE NOT archived ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT 30",
+                "WHERE completion_status IS NULL ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT 30",
         ),
         PostgresAgentSqlExample(
             title = "Turn and revert clocks for Agent 12",

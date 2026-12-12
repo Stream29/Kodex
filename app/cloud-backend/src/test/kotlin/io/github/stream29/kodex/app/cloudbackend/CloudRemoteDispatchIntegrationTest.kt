@@ -15,9 +15,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecToolException
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
+import io.github.stream29.kodex.utils.shellclient.ShellKind
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.channels.Channel
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -40,6 +43,7 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
+import io.github.stream29.kodex.env.protocol.AgentTerminalReportPathPrefix
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DiscoveredContextFile
@@ -59,6 +63,9 @@ import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.RemoteStdioMcpState
+import io.github.stream29.kodex.env.protocol.TerminalReportConflictResponse
+import io.github.stream29.kodex.env.protocol.TerminalReportRequest
+import io.github.stream29.kodex.env.protocol.TerminalReportResponse
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientState
@@ -194,10 +201,17 @@ private suspend fun withIsolatedStage404Schema(
     }
 }
 
+private val Stage404TestShell = ResolvedShellSpec(
+    name = "bash",
+    kind = ShellKind.Bash,
+    baseKind = ShellKind.Bash,
+    baseExecutable = "/bin/bash",
+    baseLogin = true,
+)
+
 internal suspend fun withStage404LiveServer(
     env: Stage404PgEnv,
     hubConfig: EnvironmentHubConfig = EnvironmentHubConfig(),
-    onTerminalExited: (suspend (EnvironmentTerminalExitedEvent) -> Unit)? = null,
     useRedisTurns: Boolean = false,
     enableTurnWakeups: Boolean = false,
     block: suspend (
@@ -239,7 +253,7 @@ internal suspend fun withStage404LiveServer(
                 codexHome = Path(File(tempRoot, "codex").absolutePath),
                 agentsHome = Path(File(tempRoot, "agents").absolutePath),
                 defaults = defaultBackendSettings().copy(
-                    sessionTitle = SessionTitleSettings(enabled = false),
+                    sessionTitle = SessionTitleSettings(),
                     newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
                 ),
                 providerRepository = cloudTestProviderRepository(),
@@ -264,17 +278,6 @@ internal suspend fun withStage404LiveServer(
                     )
                 },
             ) { services ->
-                var liveUrl = ""
-                val customHub = if (onTerminalExited != null) {
-                    EnvironmentConnectionHub(
-                        tokenStore = tokenStore,
-                        config = hubConfig,
-                        backendUrlProvider = { liveUrl },
-                        onTerminalExited = onTerminalExited,
-                    )
-                } else {
-                    null
-                }
                 val serverConfig = CloudBackendServerConfig(
                     host = "127.0.0.1",
                     port = 0,
@@ -301,13 +304,11 @@ internal suspend fun withStage404LiveServer(
                             for (agentId in wakeups) onWakeup(agentId.value.toString())
                         }
                     } else null,
-                    environmentHub = customHub,
                     environmentBridge = environmentBridge,
                     sharedRedis = sharedRedis,
                 ) { handle ->
                     val baseHttp = "http://127.0.0.1:${handle.boundPort}"
                     val baseWs = "ws://127.0.0.1:${handle.boundPort}"
-                    liveUrl = baseHttp
                     val httpClient = HttpClient(CIO) {
                         followRedirects = false
                         install(WebSockets)
@@ -529,7 +530,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 val tokenB = tokens.createToken("config-b", TokenRole.EnvironmentAgent, b)
                 val operator = tokens.createToken("config-operator", TokenRole.FrontendClient)
                 val cli = TestCloudCliCommands(http, baseHttp, operator.plaintextToken)
-                val closed = CompletableDeferred<EnvironmentOperation.CloseShellSession>()
+                val killed = CompletableDeferred<EnvironmentOperation.KillTerminal>()
                 withTrackOneCloudTestDaemon(baseHttp, handle, a, tokenA.plaintextToken, httpClient = http,
                     handleOperation = { operation ->
                         when (operation) {
@@ -538,13 +539,13 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                                     "/absolute" to "/absolute", "~" to "/home/a")[operation.path]
                                 EnvironmentOperationResult.DirectoryValidation(resolved != null, resolved)
                             }
-                            is EnvironmentOperation.ExecCommand -> {
+                            is EnvironmentOperation.SpawnTerminal -> {
                                 assertEquals("/home/a", operation.workingDirectory)
-                                EnvironmentOperationResult.ShellOutput(1, "first-terminal", "A", null, true)
+                                EnvironmentOperationResult.SpawnTerminalStarted
                             }
-                            is EnvironmentOperation.CloseShellSession -> {
-                                closed.complete(operation)
-                                EnvironmentOperationResult.ShellOutput(1, "first-terminal", "", 0, false)
+                            is EnvironmentOperation.KillTerminal -> {
+                                killed.complete(operation)
+                                EnvironmentOperationResult.KillTerminalAccepted
                             }
                             else -> null
                         }
@@ -581,8 +582,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         it.environmentId == b && it.status == EnvironmentStatus.Offline
                     } }
                     assertRejected("$envBName:/new", "TargetUnavailable")
-                    val exec = assertNotNull(owner.runtime.unifiedExecToolClient)
-                    val started = exec.spawnTerminal(io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments(
+                    val exec = assertNotNull(owner.runtime.spawnTerminalClient)
+                    val started = exec.spawnTerminal(SpawnTerminalArguments(
                         "printf ok", "Check daemon", timeout = 0, notifyOnExit = false,
                     ))
                     withTrackOneCloudTestDaemon(baseHttp, handle, b, tokenB.plaintextToken, httpClient = http,
@@ -594,9 +595,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     ) {
                         assertRejected("$envBName:child", "InvalidWorkspace")
                         apply("$envBName:~/new", AgentCwd(b.value, "/home/b/new"))
-                        assertEquals("first-terminal", closed.await().registrationNonce)
+                        assertEquals(started.terminalId, killed.await().terminalId)
                         val store = checkNotNull(handle.environmentHub.terminalStore)
-                        assertEquals(EnvironmentTerminalStatus.Exited, store.observe(started.terminalId)
+                        assertEquals(EnvironmentTerminalStatus.Killed, store.observe(started.terminalId)
                             .first { it?.status != EnvironmentTerminalStatus.Running }?.status)
                         assertTrue(services.global.revokeEnvironment(a))
                         assertRejected("$envAName:/start", "TargetUnavailable")
@@ -618,21 +619,19 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 val sharedDir = "/shared/repo"
                 val childDir = "/shared/repo/child"
                 val dirs = setOf("/start", sharedDir, childDir)
+                val spawnedOn = mutableListOf<String>()
                 suspend fun handleWsOp(tag: String, op: EnvironmentOperation): EnvironmentOperationResult? = when (op) {
                     is EnvironmentOperation.ValidateDirectory ->
                         if (op.path in dirs) EnvironmentOperationResult.DirectoryValidation(true, op.path)
                         else EnvironmentOperationResult.DirectoryValidation(false, null, "missing ${op.path}")
                     is EnvironmentOperation.ListDirectories ->
                         EnvironmentOperationResult.DirectoryListing(op.path.orEmpty(), "/", listOf(childDir))
-                    is EnvironmentOperation.ExecCommand ->
-                        EnvironmentOperationResult.ShellOutput(
-                            sessionId = if (tag == "A") 1 else 2,
-                            registrationNonce = "ws-term-$tag",
-                            output = tag,
-                            exitCode = null,
-                            running = true,
-                            totalBytes = 1uL,
-                        )
+                    is EnvironmentOperation.SpawnTerminal -> {
+                        spawnedOn += tag
+                        EnvironmentOperationResult.SpawnTerminalStarted
+                    }
+                    is EnvironmentOperation.KillTerminal ->
+                        EnvironmentOperationResult.KillTerminalAccepted
                     else -> null
                 }
                 withTrackOneCloudTestDaemon(baseHttp, handle, a, tokenA.plaintextToken, httpClient = http,
@@ -648,10 +647,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
 
                             // Start a live terminal on environment A; cross-env switch must retire it.
                             val owner = services.sessionRepository.open(created)
-                            val execClient = assertIs<RemoteUnifiedExecClient>(owner.runtime.unifiedExecToolClient)
-                            val termA = execClient.execCommand(ExecCommandArguments("cat", "ws-term-a", yieldTimeMillis = 5))
-                            val termAId = assertNotNull(termA.terminalId)
-                            val oldTerminal = execClient.activeSessions.value.values.single { it.terminalId == termAId }
+                            val execClient = assertIs<RemoteSpawnTerminalClient>(owner.runtime.spawnTerminalClient)
+                            val termA = execClient.spawnTerminal(SpawnTerminalArguments("cat", "ws-term-a", timeout = 0, notifyOnExit = false))
+                            val termAId = termA.terminalId
 
                             // Same logical path across environment A -> B succeeds atomically and moves group.
                             suspend fun setCwd(id: AgentId, environment: EnvironmentId, path: String) {
@@ -668,15 +666,29 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             val groups = ports.global.listSessionGroupHeads()
                             assertTrue(groups.any { it.environmentId == b.value && it.cwd == sharedDir })
                             assertFalse(groups.any { it.environmentId == a.value && it.cwd == sharedDir })
-                            assertFailsWith<UnifiedExecToolException> {
-                                oldTerminal.writeStdin("after-switch", false)
-                            }
+                            val store = checkNotNull(handle.environmentHub.terminalStore)
+                            assertEquals(
+                                EnvironmentTerminalStatus.Killed,
+                                store.observe(termAId).first { it?.status != EnvironmentTerminalStatus.Running }?.status,
+                            )
+                            assertEquals(
+                                BusinessErrorCode.SHELL_STDIN_CLOSED,
+                                assertIs<BusinessCallFailure.Reported>(
+                                    assertFailsWith<BusinessCallException> {
+                                        ports.global.writeEnvironmentTerminal(
+                                            termAId,
+                                            EnvironmentTerminalWriteRequest("after-switch", closeInput = false),
+                                        )
+                                    }.failure,
+                                ).error.code,
+                            )
 
                             // Spawn on A while the root is on B; the token must bind to A, not the root's host.
                             val parentOwner = services.sessionRepository.open(created)
                             val registry = checkNotNull(handle.agentCliRegistry)
                             val turnStore = services.sessionRepository.turnStore
                             val parentLease = TurnLeaseId("workspace-spawn")
+                            ports.turns.observeTurnState(created).first { it == io.github.stream29.kodex.agentturn.contract.TurnState.NotActive }
                             turnStore.startTurn(created, parentLease)
                             val parentToken = registry.issue(AgentCliHostKey(
                                 created, parentOwner.runtime.invocationId, b,
@@ -717,11 +729,13 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                                 registry.revokeByCredentialId(wrong.credentialId)
                                 withContext(NonCancellable) { turnStore.releaseAndWake(childId, childLease) }
                             }
-                            val childExec = assertIs<RemoteUnifiedExecClient>(childOwner.runtime.unifiedExecToolClient)
+                            val childExec = assertIs<RemoteSpawnTerminalClient>(childOwner.runtime.spawnTerminalClient)
                             setCwd(childId, b, childDir)
                             assertEquals(AgentCwd(b.value, childDir), ports.agent.getWorkspace(childId))
                             assertEquals(AgentCwd(b.value, sharedDir), ports.agent.getWorkspace(created))
-                            assertEquals("B", childExec.execCommand(ExecCommandArguments("cat", "child-terminal", yieldTimeMillis = 5)).output)
+                            val childTerm = childExec.spawnTerminal(SpawnTerminalArguments("cat", "child-terminal", timeout = 0, notifyOnExit = false))
+                            assertEquals("B", spawnedOn.last())
+                            assertEquals(b.value, store.get(childTerm.terminalId)?.environmentId)
                             assertEquals(listOf(b.value to sharedDir), ports.global.listSessionGroupHeads().map { it.environmentId to it.cwd })
 
                             val profile = ports.global.upsertAcpClientConfig(
@@ -1189,21 +1203,15 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
         }
     }
 
-    test("Remote dispatch enforces offline immediate failure, capability/concurrency gates, streaming chunks, AgentCliToken injection, and TerminalExitedPush") {
+    test("Remote dispatch enforces offline immediate failure, capability/concurrency gates, AgentCliToken injection, and HTTP terminal report") {
         val env = requireCloudTestPostgres()
-        val receivedTerminalExits = mutableListOf<EnvironmentTerminalExitedEvent>()
-        val terminalExitSignal = CompletableDeferred<EnvironmentTerminalExitedEvent>()
         withTimeout(90.seconds) {
-            withStage404LiveServer(
-                env = env,
-                onTerminalExited = { ev ->
-                    receivedTerminalExits.add(ev)
-                    terminalExitSignal.complete(ev)
-                },
-            ) { _, tokenStore, services, handle, httpClient, baseHttp, baseWs ->
+            withStage404LiveServer(env = env) { _, tokenStore, services, handle, httpClient, baseHttp, baseWs ->
                 val envId = EnvironmentId("env-happy-path")
+                val otherEnvId = EnvironmentId("env-other-forbidden")
                 val frontendTok = tokenStore.createToken("happy-fe", TokenRole.FrontendClient)
                 val agentTok = tokenStore.createToken("happy-agent", TokenRole.EnvironmentAgent, envId)
+                val otherAgentTok = tokenStore.createToken("other-agent", TokenRole.EnvironmentAgent, otherEnvId)
                 val settings = cloudResponsesSettings(envId.value, "/work",
                     providerId = checkNotNull(services.providerStore.defaultLlmProviderId()))
                 val liveAgentId = services.sessionRepository.create(settings.cwd, settings.runner.providerConfig)
@@ -1216,8 +1224,13 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 )
 
                 // 1. Offline dispatch fails immediately with FAILED_NOT_DISPATCHED (zero queueing!)
-                val offlineResult = gateway.execCommand(
-                    EnvironmentOperation.ExecCommand(command = "echo offline", workingDirectory = "/work"),
+                val offlineResult = gateway.spawnTerminal(
+                    EnvironmentOperation.SpawnTerminal(
+                        terminalId = EnvironmentTerminalRef.random(),
+                        command = "echo offline",
+                        workingDirectory = "/work",
+                        shellSpec = Stage404TestShell,
+                    ),
                 )
                 val offlineFailure = assertIs<RemoteExecutionResult.Failure>(offlineResult)
                 val offlineState = assertIs<RemoteCallState.FailedNotDispatched>(offlineFailure.state)
@@ -1255,12 +1268,27 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         assertEquals(ConnectionGeneration(1L), daemon.connectionGeneration)
                     }
 
-                    // 3. Happy path ExecCommand + injectedEnv + ConcurrencyLimitReached gate!
+                    // 3. Happy path SpawnTerminal + injectedEnv + ConcurrencyLimitReached gate!
+                    val termRef = EnvironmentTerminalRef.random()
+                    val terminalStore = checkNotNull(handle.environmentHub.terminalStore)
+                    terminalStore.createPendingRunning(
+                        ref = termRef,
+                        environmentId = envId,
+                        environmentName = "Dev Workstation",
+                        agentId = liveAgentId,
+                        name = "echo hello",
+                        command = "echo hello",
+                        cwd = "/repo",
+                        shell = Stage404TestShell.name,
+                        notifyOnExit = false,
+                    )
                     val execDeferred = async {
-                        gateway.execCommand(
-                            operation = EnvironmentOperation.ExecCommand(
+                        gateway.spawnTerminal(
+                            operation = EnvironmentOperation.SpawnTerminal(
+                                terminalId = termRef,
                                 command = "echo hello",
                                 workingDirectory = "/repo",
+                                shellSpec = Stage404TestShell,
                             ),
                         )
                     }
@@ -1274,7 +1302,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     assertEquals(handle.backendInstanceId.value, dispatch.injectedEnv["KODEX_BACKEND_ID"])
                     assertEquals(liveAgentId.value.toString(), dispatch.injectedEnv["KODEX_AGENT_ID"])
                     val injectedToken = dispatch.injectedEnv["KODEX_BACKEND_TOKEN"]
-                    assertNotNull(injectedToken, "Expected KODEX_BACKEND_TOKEN to be injected into ExecCommand")
+                    assertNotNull(injectedToken, "Expected KODEX_BACKEND_TOKEN to be injected into SpawnTerminal")
 
                     // Verify concurrency limit (maxConcurrentCalls = 1) rejects 2nd concurrent call immediately!
                     val overLimit = gateway.validateDirectory(EnvironmentOperation.ValidateDirectory("/repo"))
@@ -1300,29 +1328,18 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         withContext(NonCancellable) { liveTurns.releaseAndWake(liveAgentId, liveLease) }
                     }
 
-                    // Send Succeeded outcome
+                    // Send Succeeded outcome (SpawnTerminalStarted)
                     agentWs.sendControlFrame(
                         EnvironmentControlFrame.CallResult(
                             callId = dispatch.callId,
                             generation = ConnectionGeneration(1L),
-                            outcome = EnvironmentCallOutcome.Succeeded(
-                                EnvironmentOperationResult.ShellOutput(
-                                    sessionId = 7,
-                                    registrationNonce = "nonce-7",
-                                    output = "hello world\n",
-                                    exitCode = 0,
-                                    running = false,
-                                    totalBytes = 12uL,
-                                ),
-                            ),
+                            outcome = EnvironmentCallOutcome.Succeeded(EnvironmentOperationResult.SpawnTerminalStarted),
                         ),
                     )
 
-                    val execSuccess = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.ShellOutput>>(
+                    assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.SpawnTerminalStarted>>(
                         execDeferred.await(),
                     )
-                    assertEquals("hello world\n", execSuccess.value.output)
-                    assertEquals(0, execSuccess.value.exitCode)
 
                     // 5. Happy path ApplyPatch, ValidateDirectory, ScanEnvironmentContext
                     val responder = launch {
@@ -1330,7 +1347,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             val req = assertIs<EnvironmentControlFrame.DispatchCall>(
                                 agentWs.receiveNextNonHeartbeatFrame(),
                             )
-                            // Non-ExecCommand operations must NOT inject AgentCliToken
+                            // Non-SpawnTerminal operations must NOT inject AgentCliToken
                             assertTrue(req.injectedEnv.isEmpty())
                             val res: EnvironmentOperationResult = when (req.operation) {
                                 is EnvironmentOperation.ApplyPatch -> EnvironmentOperationResult.PatchApplied(
@@ -1382,39 +1399,70 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     assertEquals("/repo/AGENTS.md", scanRes.value.files.single().path)
                     responder.join()
 
-                    // 6. TerminalExitedPush forwarding (and stale generation ignored)
-                    val flowEventDeferred = async { handle.environmentHub.terminalExitedEvents.first() }
-                    // Stale generation (2 != 1) must be dropped!
-                    agentWs.sendControlFrame(
-                        EnvironmentControlFrame.TerminalExitedPush(
-                            generation = ConnectionGeneration(2L),
-                            agentId = AgentId(101),
-                            sessionId = 999,
-                            registrationNonce = "forged-nonce",
-                            commandName = "forged",
-                            tailOutput = "bad",
-                            exitCode = 1,
-                        ),
+                    // 6. Ordered HTTP terminal reporting enforces env ownership (403), offset match (409), and exit transition
+                    val reportUrl = "$baseHttp$AgentTerminalReportPathPrefix/${termRef.value}/report"
+                    val payloadB64 = java.util.Base64.getEncoder().encodeToString("hello world\n".encodeToByteArray())
+                    val forbiddenResp = httpClient.post(reportUrl) {
+                        header(HttpHeaders.Authorization, "Bearer ${otherAgentTok.plaintextToken}")
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            EnvironmentControlJson.encodeToString(
+                                TerminalReportRequest.serializer(),
+                                TerminalReportRequest(offset = 0uL, dataBase64 = payloadB64),
+                            ),
+                        )
+                    }
+                    assertEquals(HttpStatusCode.Forbidden, forbiddenResp.status)
+
+                    val chunkResp = httpClient.post(reportUrl) {
+                        header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            EnvironmentControlJson.encodeToString(
+                                TerminalReportRequest.serializer(),
+                                TerminalReportRequest(offset = 0uL, dataBase64 = payloadB64),
+                            ),
+                        )
+                    }
+                    assertEquals(HttpStatusCode.OK, chunkResp.status)
+                    val chunkAck = EnvironmentControlJson.decodeFromString(
+                        TerminalReportResponse.serializer(),
+                        chunkResp.bodyAsText(),
                     )
-                    // Valid generation (1) must be forwarded!
-                    agentWs.sendControlFrame(
-                        EnvironmentControlFrame.TerminalExitedPush(
-                            generation = ConnectionGeneration(1L),
-                            agentId = AgentId(101),
-                            sessionId = 7,
-                            registrationNonce = "nonce-7",
-                            commandName = "gradle test",
-                            tailOutput = "BUILD SUCCESSFUL",
-                            exitCode = 0,
-                        ),
+                    assertEquals(12uL, chunkAck.acceptedOffset)
+
+                    val conflictResp = httpClient.post(reportUrl) {
+                        header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            EnvironmentControlJson.encodeToString(
+                                TerminalReportRequest.serializer(),
+                                TerminalReportRequest(offset = 99uL),
+                            ),
+                        )
+                    }
+                    assertEquals(HttpStatusCode.Conflict, conflictResp.status)
+                    val conflictBody = EnvironmentControlJson.decodeFromString(
+                        TerminalReportConflictResponse.serializer(),
+                        conflictResp.bodyAsText(),
                     )
-                    val fromFlow = withTimeout(5_000L) { flowEventDeferred.await() }
-                    val fromCallback = withTimeout(5_000L) { terminalExitSignal.await() }
-                    assertEquals(7, fromFlow.sessionId)
-                    assertEquals("gradle test", fromFlow.commandName)
-                    assertEquals(0, fromFlow.exitCode)
-                    assertEquals(fromFlow, fromCallback)
-                    assertEquals(1, receivedTerminalExits.size)
+                    assertEquals(12uL, conflictBody.expectedOffset)
+
+                    val exitResp = httpClient.post(reportUrl) {
+                        header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            EnvironmentControlJson.encodeToString(
+                                TerminalReportRequest.serializer(),
+                                TerminalReportRequest(offset = 12uL, exitCode = 0),
+                            ),
+                        )
+                    }
+                    assertEquals(HttpStatusCode.OK, exitResp.status)
+                    val finalSummary = checkNotNull(terminalStore.get(termRef))
+                    assertEquals(EnvironmentTerminalStatus.Exited, finalSummary.status)
+                    assertEquals(0, finalSummary.exitCode)
+                    assertEquals(12uL, finalSummary.totalByteCount)
                 } finally {
                     runCatching { agentWs.close() }
                 }
@@ -1450,7 +1498,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 val call1 = async {
                     handle.environmentHub.dispatchCall(
                         environmentId = envId,
-                        operation = EnvironmentOperation.ExecCommand("sleep 60", "/work"),
+                        operation = EnvironmentOperation.RunOneShotCommand("sleep", listOf("60"), "/work"),
                         callId = ExecutionCallId("call-socket-drop"),
                     )
                 }
@@ -1478,7 +1526,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     val call2 = async {
                         handle.environmentHub.dispatchCall(
                             environmentId = envId,
-                            operation = EnvironmentOperation.ExecCommand("npm run build", "/work"),
+                            operation = EnvironmentOperation.RunOneShotCommand("npm", listOf("run", "build"), "/work"),
                             callId = ExecutionCallId("call-draining"),
                         )
                     }
@@ -1507,7 +1555,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     val call3 = async {
                         handle.environmentHub.dispatchCall(
                             environmentId = envId,
-                            operation = EnvironmentOperation.ExecCommand("hang-forever", "/work"),
+                            operation = EnvironmentOperation.RunOneShotCommand("hang-forever", emptyList(), "/work"),
                             callId = ExecutionCallId("call-hb-timeout"),
                         )
                     }
@@ -1548,7 +1596,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 val call1Deferred = async {
                     handle.environmentHub.dispatchCall(
                         environmentId = envId,
-                        operation = EnvironmentOperation.ExecCommand("slow-cmd", "/work"),
+                        operation = EnvironmentOperation.RunOneShotCommand("slow-cmd", emptyList(), "/work"),
                         callId = call1Id,
                     )
                 }
@@ -1584,12 +1632,11 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             callId = call1Id,
                             generation = ConnectionGeneration(1L),
                             outcome = EnvironmentCallOutcome.Succeeded(
-                                EnvironmentOperationResult.ShellOutput(
-                                    sessionId = null,
-                                    registrationNonce = null,
-                                    output = "forged success",
+                                EnvironmentOperationResult.OneShotCommandOutput(
                                     exitCode = 0,
-                                    running = false,
+                                    output = "forged success",
+                                    timedOut = false,
+                                    outputTruncated = false,
                                 ),
                             ),
                         ),
@@ -1599,7 +1646,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     val call2Deferred = async {
                         handle.environmentHub.dispatchCall(
                             environmentId = envId,
-                            operation = EnvironmentOperation.ExecCommand("echo g2", "/work"),
+                            operation = EnvironmentOperation.RunOneShotCommand("echo", listOf("g2"), "/work"),
                             callId = ExecutionCallId("call-g2-ok"),
                         )
                     }
@@ -1610,18 +1657,17 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             callId = req2.callId,
                             generation = ConnectionGeneration(2L),
                             outcome = EnvironmentCallOutcome.Succeeded(
-                                EnvironmentOperationResult.ShellOutput(
-                                    sessionId = null,
-                                    registrationNonce = null,
-                                    output = "g2 ok",
+                                EnvironmentOperationResult.OneShotCommandOutput(
                                     exitCode = 0,
-                                    running = false,
+                                    output = "g2 ok",
+                                    timedOut = false,
+                                    outputTruncated = false,
                                 ),
                             ),
                         ),
                     )
                     val ok2 = assertIs<RemoteCallState.Succeeded>(call2Deferred.await())
-                    assertEquals("g2 ok", assertIs<EnvironmentOperationResult.ShellOutput>(ok2.result).output)
+                    assertEquals("g2 ok", assertIs<EnvironmentOperationResult.OneShotCommandOutput>(ok2.result).output)
 
                     // Verify forged G=1 result NEVER overwrote call1Id's terminal state!
                     val trackedState1 = assertIs<RemoteCallState.FailedDisconnectedUnknownOutcome>(
@@ -1659,7 +1705,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     val callerJob = launch {
                         handle.environmentHub.dispatchCall(
                             environmentId = envId,
-                            operation = EnvironmentOperation.ExecCommand("sleep 300", "/work"),
+                            operation = EnvironmentOperation.RunOneShotCommand("sleep", listOf("300"), "/work"),
                             callId = callId,
                         )
                     }
@@ -1719,7 +1765,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     val inFlight = async {
                         handle.environmentHub.dispatchCall(
                             environmentId = envId,
-                            operation = EnvironmentOperation.ExecCommand("dir", "C:\\work"),
+                            operation = EnvironmentOperation.RunOneShotCommand("cmd", listOf("/c", "dir"), "C:\\work"),
                             callId = ExecutionCallId("call-revoked"),
                         )
                     }
@@ -1842,7 +1888,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
 
                     val gatewayA = RemoteEnvironmentExecutionGateway(handle.environmentHub, boundEnvironment, sessionId)
                     val inFlightA = async {
-                        gatewayA.execCommand(EnvironmentOperation.ExecCommand("echo still-alive", cwd))
+                        gatewayA.runOneShotCommand(EnvironmentOperation.RunOneShotCommand("echo", listOf("still-alive"), cwd))
                     }
                     val reqA = assertIs<EnvironmentControlFrame.DispatchCall>(wsA.receiveNextNonHeartbeatFrame())
 
@@ -1857,17 +1903,16 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             callId = reqA.callId,
                             generation = ConnectionGeneration(1L),
                             outcome = EnvironmentCallOutcome.Succeeded(
-                                EnvironmentOperationResult.ShellOutput(
-                                    sessionId = null,
-                                    registrationNonce = null,
-                                    output = "still-alive\n",
+                                EnvironmentOperationResult.OneShotCommandOutput(
                                     exitCode = 0,
-                                    running = false,
+                                    output = "still-alive\n",
+                                    timedOut = false,
+                                    outputTruncated = false,
                                 ),
                             ),
                         ),
                     )
-                    val completedA = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.ShellOutput>>(
+                    val completedA = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.OneShotCommandOutput>>(
                         inFlightA.await(),
                     )
                     assertEquals("still-alive\n", completedA.value.output)
@@ -2068,10 +2113,10 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
         }
     }
 
-    test("Ephemeral AgentCli tokens are excluded from listTokens and deleted after ExecCommand finishes, and token/session touches throttle + prune") {
+    test("Ephemeral AgentCli tokens are excluded from listTokens, survive WS disconnect, and revoke on spawn failure or HTTP terminal exit") {
         val env = requireCloudTestPostgres()
         withTimeout(90.seconds) {
-            withStage404LiveServer(env) { database, tokenStore, _, handle, httpClient, _, baseWs ->
+            withStage404LiveServer(env) { database, tokenStore, _, handle, httpClient, baseHttp, baseWs ->
                 val envId = EnvironmentId("env-ephemeral-cleanup")
                 val agentTok = tokenStore.createToken(
                     label = "agent-daemon",
@@ -2082,9 +2127,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
 
                 var daemonWs: DefaultClientWebSocketSession? = null
                 var responderJob: kotlinx.coroutines.Job? = null
-                    val observedInjectedToken = CompletableDeferred<String>()
-                    val observedBgInjectedToken = CompletableDeferred<String>()
-                    val releaseExec = CompletableDeferred<Unit>()
+                val observedFailedToken = CompletableDeferred<String>()
+                val observedBgInjectedToken = CompletableDeferred<String>()
+                val releaseFailedExec = CompletableDeferred<Unit>()
 
                 try {
                     daemonWs = httpClient.webSocketSession("$baseWs$AgentConnectWebSocketPath") {
@@ -2111,7 +2156,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                                 frame.readText(),
                             )
                             if (decoded is EnvironmentControlFrame.DispatchCall) {
-                                val op = decoded.operation as EnvironmentOperation.ExecCommand
+                                val op = decoded.operation as EnvironmentOperation.SpawnTerminal
                                 if (op.command == "bg-daemon") {
                                     observedBgInjectedToken.complete(decoded.injectedEnv.getValue("KODEX_BACKEND_TOKEN"))
                                     daemonWs.sendControlFrame(
@@ -2119,33 +2164,20 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                                             callId = decoded.callId,
                                             generation = decoded.generation,
                                             outcome = EnvironmentCallOutcome.Succeeded(
-                                                EnvironmentOperationResult.ShellOutput(
-                                                    sessionId = 77,
-                                                    registrationNonce = "nonce-bg",
-                                                    output = "spawned",
-                                                    exitCode = null,
-                                                    running = true,
-                                                    totalBytes = 7uL,
-                                                ),
+                                                EnvironmentOperationResult.SpawnTerminalStarted,
                                             ),
                                         ),
                                     )
                                 } else {
-                                    observedInjectedToken.complete(decoded.injectedEnv.getValue("KODEX_BACKEND_TOKEN"))
-                                    releaseExec.await()
+                                    observedFailedToken.complete(decoded.injectedEnv.getValue("KODEX_BACKEND_TOKEN"))
+                                    releaseFailedExec.await()
                                     daemonWs.sendControlFrame(
                                         EnvironmentControlFrame.CallResult(
                                             callId = decoded.callId,
                                             generation = decoded.generation,
-                                            outcome = EnvironmentCallOutcome.Succeeded(
-                                                EnvironmentOperationResult.ShellOutput(
-                                                    sessionId = 1,
-                                                    registrationNonce = "nonce-cleanup",
-                                                    output = "done",
-                                                    exitCode = 0,
-                                                    running = false,
-                                                    totalBytes = 4uL,
-                                                ),
+                                            outcome = EnvironmentCallOutcome.ToolError(
+                                                message = "ENOENT",
+                                                code = "SPAWN_FAILED",
                                             ),
                                         ),
                                     )
@@ -2154,38 +2186,58 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         }
                     }
 
+                    val failedRef = EnvironmentTerminalRef.random()
                     val dispatchDeferred = async {
                         handle.environmentHub.dispatchCall(
                             environmentId = envId,
-                            operation = EnvironmentOperation.ExecCommand(
-                                command = "echo test",
+                            operation = EnvironmentOperation.SpawnTerminal(
+                                terminalId = failedRef,
+                                command = "echo fail",
                                 workingDirectory = "/tmp",
+                                shellSpec = Stage404TestShell,
                             ),
                             agentId = AgentId(42),
                         )
                     }
 
                     val cliRegistry = requireNotNull(handle.agentCliRegistry)
-                    val cliPlaintext = withTimeout(10.seconds) { observedInjectedToken.await() }
-                    // While ExecCommand is active, the in-memory AgentCli credential is valid and NEVER creates PG rows!
+                    val cliPlaintext = withTimeout(10.seconds) { observedFailedToken.await() }
+                    // While SpawnTerminal is active, the in-memory AgentCli credential is valid and NEVER creates PG rows!
                     val activeCli = cliRegistry.verify(cliPlaintext)
                     assertNotNull(activeCli)
                     assertEquals(AgentId(42), activeCli.hostKey.agentId)
+                    assertEquals(failedRef, activeCli.hostKey.terminalId)
+                    assertNull(activeCli.hostKey.connectionGeneration)
                     assertNull(tokenStore.verifyTokenContext(cliPlaintext))
                     assertTrue(tokenStore.listTokens().none { it.role == TokenRole.AgentCli })
                     assertTrue(tokenStore.listTokens().any { it.tokenId == feTok.record.tokenId })
 
-                    // Finish ExecCommand -> finally block revokes the in-memory AgentCli credential immediately!
-                    releaseExec.complete(Unit)
-                    assertIs<RemoteCallState.Succeeded>(withTimeout(10.seconds) { dispatchDeferred.await() })
+                    // Failed SpawnTerminal -> finally block revokes the in-memory AgentCli credential immediately!
+                    releaseFailedExec.complete(Unit)
+                    assertIs<RemoteCallState.FailedToolError>(withTimeout(10.seconds) { dispatchDeferred.await() })
                     assertNull(cliRegistry.verify(cliPlaintext))
 
-                    // Background shell (running = true) retains its in-memory AgentCli credential until TerminalExitedPush!
+                    // Started terminal retains its terminal-bound AgentCli credential across WS disconnect until HTTP exit!
+                    val bgRef = EnvironmentTerminalRef.random()
+                    val terminalStore = checkNotNull(handle.environmentHub.terminalStore)
+                    terminalStore.createPendingRunning(
+                        ref = bgRef,
+                        environmentId = envId,
+                        environmentName = "Cleanup Worker",
+                        agentId = AgentId(42),
+                        name = "bg-daemon",
+                        command = "bg-daemon",
+                        cwd = "/tmp",
+                        shell = Stage404TestShell.name,
+                        notifyOnExit = false,
+                    )
                     val bgState = handle.environmentHub.dispatchCall(
                         environmentId = envId,
-                        operation = EnvironmentOperation.ExecCommand(
+                        operation = EnvironmentOperation.SpawnTerminal(
+                            terminalId = bgRef,
                             command = "bg-daemon",
                             workingDirectory = "/tmp",
+                            shellSpec = Stage404TestShell,
                         ),
                         agentId = AgentId(42),
                     )
@@ -2193,21 +2245,27 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     val bgPlaintext = withTimeout(10.seconds) { observedBgInjectedToken.await() }
                     assertNotNull(cliRegistry.verify(bgPlaintext))
 
-                    val exitedDeferred = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) {
-                        handle.environmentHub.terminalExitedEvents.first { it.sessionId == 77 }
+                    // Short WS disconnect must NOT revoke a terminal-scoped AgentCli credential.
+                    daemonWs.close()
+                    withTimeout(5.seconds) {
+                        while (handle.environmentHub.activeGeneration(envId) != null) {
+                            delay(15.milliseconds)
+                        }
                     }
-                    daemonWs.sendControlFrame(
-                        EnvironmentControlFrame.TerminalExitedPush(
-                            generation = ConnectionGeneration(1L),
-                            agentId = AgentId(42),
-                            sessionId = 77,
-                            registrationNonce = "nonce-77",
-                            commandName = "bg-daemon",
-                            tailOutput = "done",
-                            exitCode = 0,
-                        ),
-                    )
-                    withTimeout(5.seconds) { exitedDeferred.await() }
+                    assertNotNull(cliRegistry.verify(bgPlaintext))
+
+                    // HTTP exit report terminates the terminal and immediately revokes its AgentCli credential.
+                    val exitResp = httpClient.post("$baseHttp$AgentTerminalReportPathPrefix/${bgRef.value}/report") {
+                        header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
+                        contentType(ContentType.Application.Json)
+                        setBody(
+                            EnvironmentControlJson.encodeToString(
+                                TerminalReportRequest.serializer(),
+                                TerminalReportRequest(offset = 0uL, exitCode = 0),
+                            ),
+                        )
+                    }
+                    assertEquals(HttpStatusCode.OK, exitResp.status)
                     withTimeout(5.seconds) {
                         while (cliRegistry.verify(bgPlaintext) != null) {
                             delay(15.milliseconds)
@@ -2249,7 +2307,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     assertTrue(prunedCount >= 1)
                 } finally {
                     withContext(NonCancellable) {
-                        releaseExec.complete(Unit)
+                        releaseFailedExec.complete(Unit)
                         responderJob?.cancelAndJoin()
                         runCatching { daemonWs?.close() }
                     }

@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.settings
 
+import io.github.stream29.kodex.openai.ReasoningEffort
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 
@@ -80,7 +82,7 @@ val backendSettingsCasTest by testSuite(
             val store = unified.backendStore
             val actual = store.update { it.withDefaultEnvironment("test-env") }
             val text = SystemCoroutineFileSystem.readString(unified.path)
-            val rejected = initial.copy(sessionTitle = initial.sessionTitle.copy(enabled = false))
+            val rejected = initial.copy(sessionTitle = initial.sessionTitle.copy(reasoningEffort = ReasoningEffort.High))
             assertFalse(store.compareAndSet(initial, rejected))
             assertEquals(actual, store.settings.value)
             assertEquals(text, SystemCoroutineFileSystem.readString(unified.path))
@@ -92,7 +94,7 @@ val backendSettingsCasTest by testSuite(
             val initial = backendDefaults()
             val store = UnifiedSettingsStore.open(directory, initial).backendStore
             val update = initial.copy(
-                sessionTitle = initial.sessionTitle.copy(enabled = false),
+                sessionTitle = initial.sessionTitle.copy(reasoningEffort = ReasoningEffort.High),
                 newSession = KodexNewSessionSettings("test-env", AgentProviderSelection.Responses(model = OpenAiModelId("selected"))),
             )
             assertTrue(store.compareAndSet(initial.copy(), update))
@@ -211,7 +213,7 @@ val backendSettingsCasTest by testSuite(
                     val update = async(start = CoroutineStart.UNDISPATCHED) {
                         store.update {
                             transformed = true
-                            it.copy(sessionTitle = it.sessionTitle.copy(enabled = false))
+                            it.copy(sessionTitle = it.sessionTitle.copy(reasoningEffort = ReasoningEffort.High))
                         }
                     }
                     assertFalse(transformed)
@@ -219,7 +221,7 @@ val backendSettingsCasTest by testSuite(
                     assertTrue(comparison.await())
                     val result = update.await()
                     assertEquals("test-env", result.newSession.defaultEnvironmentId)
-                    assertFalse(result.sessionTitle.enabled)
+                    assertEquals(ReasoningEffort.High, result.sessionTitle.reasoningEffort)
                 } finally {
                     finish.complete(Unit)
                 }
@@ -245,7 +247,7 @@ val backendSettingsCasTest by testSuite(
                     val comparison = async(start = CoroutineStart.UNDISPATCHED) {
                         store.compareAndSet(
                             initial,
-                            initial.copy(sessionTitle = initial.sessionTitle.copy(enabled = false)),
+                            initial.copy(sessionTitle = initial.sessionTitle.copy(reasoningEffort = ReasoningEffort.High)),
                         )
                     }
                     assertFalse(comparison.isCompleted)

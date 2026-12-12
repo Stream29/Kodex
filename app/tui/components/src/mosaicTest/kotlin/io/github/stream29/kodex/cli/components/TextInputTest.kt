@@ -749,4 +749,27 @@ val textInputTest by testSuite {
             assertEquals(2, state.scrollOffset)
         }
     }
+
+    test("single-line TextInput folds pasted newlines and ignores bare newline paste") {
+        val state = TextInputState(TextInputValue(""))
+
+        runMosaicTest {
+            setContentAndSnapshot {
+                TextInput(
+                    state = state,
+                    layout = TextInputLayout.create(value = state.value, width = 40),
+                    autoFocus = true,
+                    multiline = false,
+                )
+            }
+            sendPasteEvent(PasteEvent("line1\r\n\nline2\n"))
+            awaitSnapshot()
+            assertEquals("line1 line2", state.value.text)
+            assertFalse('\n' in state.value.text)
+            assertFalse('\r' in state.value.text)
+
+            sendPasteEvent(PasteEvent("\r\n"))
+            assertEquals("line1 line2", state.value.text)
+        }
+    }
 }

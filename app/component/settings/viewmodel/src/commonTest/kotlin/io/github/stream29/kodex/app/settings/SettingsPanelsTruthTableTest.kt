@@ -12,7 +12,6 @@ import io.github.stream29.kodex.app.accountusage.AccountUsageState
 import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreferencesDependencies
 import io.github.stream29.kodex.app.applicationpreferences.ApplicationPreferencesState
 import io.github.stream29.kodex.app.applicationpreferences.createApplicationPreferencesViewModel
-import io.github.stream29.kodex.app.authenticationsettings.*
 import io.github.stream29.kodex.app.contextsourcesettings.*
 import io.github.stream29.kodex.app.hooksettings.*
 import io.github.stream29.kodex.app.mcpsettings.*
@@ -92,7 +91,7 @@ val settingsPanelsPureTruthTableTest by testSuite(compartment = { TestCompartmen
         }
     }
 
-    test("AccountUsageState flags truth table across all SettingsAccountUsageState variants x closed x credits") {
+    test("AccountUsageState flags across usage and credit variants") {
         val credit = CodexRateLimitResetCredit("c1", null, null)
         val snapWithCredits = usageSnapshotWith(count = 1L, credits = listOf(credit))
         val snapCountOnly = usageSnapshotWith(count = 2L, credits = null)
@@ -113,10 +112,8 @@ val settingsPanelsPureTruthTableTest by testSuite(compartment = { TestCompartmen
             SettingsAccountUsageState.Available(usageSnapshotWith(null, null)) to Triple(true, true, false),
         )
         for ((usage, expectedOpen) in cases) {
-            val openState = AccountUsageState(usage = usage, closed = false)
+            val openState = AccountUsageState(usage)
             assertEquals(expectedOpen, Triple(openState.actionsVisible, openState.refreshEnabled, openState.resetEnabled), "open $usage")
-            val closedState = AccountUsageState(usage = usage, closed = true)
-            assertEquals(Triple(false, false, false), Triple(closedState.actionsVisible, closedState.refreshEnabled, closedState.resetEnabled), "closed $usage")
         }
     }
 
@@ -241,6 +238,7 @@ val settingsPanelsTruthTableTest by testSuite {
                 val editToken = assertIs<HookSettingsDialog.Editing>(vm.state.value.dialog).token
                 vm.updateDraft(editToken) { it.copy(command = "echo updated") }
                 vm.save(editToken)
+                runCurrent()
                 assertEquals(HookSettingsDialog.Hidden, vm.state.value.dialog)
                 assertEquals("env-revoked", ports.saved.single().environmentId)
                 assertEquals("echo updated", ports.saved.single().command)
@@ -251,9 +249,10 @@ val settingsPanelsTruthTableTest by testSuite {
                 vm.requestDelete(assertIs<HookSettingsDialog.Details>(vm.state.value.dialog).token)
                 val delToken = assertIs<HookSettingsDialog.Deleting>(vm.state.value.dialog).token
                 vm.confirmDelete(delToken)
+                runCurrent()
                 val stillDeleting = assertIs<HookSettingsDialog.Deleting>(vm.state.value.dialog)
                 assertSame(delToken, stillDeleting.token)
-                assertEquals("Delete blocked.", stillDeleting.error)
+                assertContains(assertNotNull(stillDeleting.error), "Delete blocked.")
             } finally {
                 vm.close()
             }
@@ -334,6 +333,7 @@ val settingsPanelsTruthTableTest by testSuite {
                 )
                 vm.updateDraft(token) { it.copy(transport = McpTransportKind.StreamableHttp) }
                 vm.save(token, environments)
+                runCurrent()
                 assertEquals(McpSettingsDialog.Hidden, vm.state.value.dialog)
 
                 val savedHttp = assertIs<McpServerDraft.StreamableHttp>(ports.saved.single())
@@ -366,6 +366,7 @@ val settingsPanelsTruthTableTest by testSuite {
                     )
                 }
                 vm.save(stdioToken, environments)
+                runCurrent()
                 val savedStdio = assertIs<McpServerDraft.Stdio>(ports.saved[1])
                 assertEquals("env-offline", savedStdio.configuration.environmentId)
                 assertEquals("  run-mcp --stdio  ", savedStdio.configuration.command)
@@ -374,14 +375,16 @@ val settingsPanelsTruthTableTest by testSuite {
                 ports.serverAdmission = SettingsWriteAdmission.Rejected("Queue rejected.")
                 vm.details("existing")
                 vm.setEnabled(assertIs<McpSettingsDialog.Details>(vm.state.value.dialog).token, false)
-                assertEquals(1, ports.failures.size)
+                runCurrent()
+                assertTrue(ports.failures.isEmpty())
                 assertEquals(1, ports.serverHandles.single().releases)
 
                 // confirmDelete Rejected retains Deleting dialog with exact error.
                 vm.requestDelete(assertIs<McpSettingsDialog.Details>(vm.state.value.dialog).token)
                 val delToken = assertIs<McpSettingsDialog.Deleting>(vm.state.value.dialog).token
                 vm.confirmDelete(delToken)
-                assertEquals("Queue rejected.", assertIs<McpSettingsDialog.Deleting>(vm.state.value.dialog).error)
+                runCurrent()
+                assertContains(assertNotNull(assertIs<McpSettingsDialog.Deleting>(vm.state.value.dialog).error), "Queue rejected.")
 
                 // Explicit cancel before startLogin completes cancels the returned attempt and emits no URL effect.
                 val loginGate = CompletableDeferred<Unit>()
@@ -483,60 +486,6 @@ val settingsPanelsTruthTableTest by testSuite {
                     ),
                     ports.fieldAdmissions.drop(beforeCount),
                 )
-            } finally {
-                vm.close()
-            }
-        }
-    }
-
-    test("Authentication Settings rejects blank identifiers and gates rename and logout while renaming") {
-        runTest {
-            val ports = TruthAuthPorts()
-            val vm = createAuthenticationSettingsViewModel(ports, backgroundScope)
-            try {
-                // Blank id / blank label guards are silent no-ops.
-                vm.requestRelogin("  ")
-                vm.requestLogout("  ", "Label")
-                vm.renameCredential("  ", "New")
-                vm.renameCredential("cred-1", "   ")
-                assertTrue(ports.loginTargets.isEmpty())
-                assertNull(vm.state.value.confirmation)
-                assertTrue(ports.renames.isEmpty())
-
-                // requestAddCredential normalizes blank label to null and trims non-blank labels.
-                vm.requestAddCredential("   ")
-                vm.requestAddCredential("  Personal  ")
-                assertEquals(
-                    listOf<OpenAiOAuthTarget>(OpenAiOAuthTarget.CreateNew(null), OpenAiOAuthTarget.CreateNew("Personal")),
-                    ports.loginTargets,
-                )
-
-                // While Renaming is in-flight: rename & requestLogout blocked, select/add/relogin still allowed.
-                val renameGate = CompletableDeferred<Unit>()
-                ports.renameGate = renameGate
-                vm.renameCredential("cred-1", "  Trimmed  ")
-                runCurrent()
-                assertEquals(SettingsAuthenticationOperationState.Renaming, vm.state.value.operation)
-                vm.renameCredential("cred-2", "Blocked")
-                vm.requestLogout("cred-2", "Secondary")
-                assertNull(vm.state.value.confirmation)
-                assertTrue(vm.selectCredential("cred-2"))
-                vm.requestAddCredential("During rename")
-                vm.requestRelogin("cred-2")
-                assertEquals(listOf<String?>("cred-2"), ports.selected)
-                assertEquals(
-                    listOf<OpenAiOAuthTarget>(
-                        OpenAiOAuthTarget.CreateNew("During rename"),
-                        OpenAiOAuthTarget.Relogin("cred-2"),
-                    ),
-                    ports.loginTargets.drop(2),
-                )
-                vm.dismissFailure() // Does NOT reset Renaming to Idle.
-                assertEquals(SettingsAuthenticationOperationState.Renaming, vm.state.value.operation)
-                renameGate.complete(Unit)
-                runCurrent()
-                assertEquals(SettingsAuthenticationOperationState.Idle, vm.state.value.operation)
-                assertEquals(listOf("cred-1" to "Trimmed"), ports.renames)
             } finally {
                 vm.close()
             }
@@ -647,7 +596,7 @@ private fun usageSnapshotWith(count: Long?, credits: List<CodexRateLimitResetCre
 
 private class TruthContextPorts : ContextSourceSettingsDependencies {
     override val sources = MutableStateFlow(AgentContextSourceSettings())
-    override val operationFailure = MutableStateFlow(false)
+    val operationFailure = MutableStateFlow(false)
     var evalResult: ContextPathEvaluation = ContextPathEvaluation.Evaluated(ContextPathComparison("/p", false), emptyList())
     override val pathPolicy = ContextSourcePathPolicy { _, _ -> evalResult }
     var listAdmission: SettingsWriteAdmission = SettingsWriteAdmission.Accepted
@@ -658,7 +607,9 @@ private class TruthContextPorts : ContextSourceSettingsDependencies {
         builtInCalls += Triple(source, expected, enabled)
         return listAdmission
     }
-    override fun replaceCustomSources(expected: List<AgentContextCustomSource>, updated: List<AgentContextCustomSource>) = listAdmission
+    override suspend fun replaceCustomSources(expected: List<AgentContextCustomSource>, updated: List<AgentContextCustomSource>) {
+        (listAdmission as? SettingsWriteAdmission.Rejected)?.let { error(it.message) }
+    }
     override fun setCustomEnabled(original: AgentContextCustomSource, enabled: Boolean) = listAdmission
     override fun removeCustom(original: AgentContextCustomSource) = listAdmission
     override fun reportFailure(failure: Throwable) { failures += failure; operationFailure.value = true }
@@ -672,7 +623,6 @@ private class TruthHookPorts(
 ) : HookSettingsDependencies {
     override val hooks = MutableStateFlow(initialHooks)
     override val environments = MutableStateFlow(initialEnvs)
-    override val operationFailure = MutableStateFlow(false)
     val saved = mutableListOf<NotificationHook>()
     var deleteAdmission: SettingsWriteAdmission = SettingsWriteAdmission.Accepted
 
@@ -680,16 +630,16 @@ private class TruthHookPorts(
         val orig = name?.let { n -> hooks.value.find { it.name == n } ?: return null }
         return object : HookEditHandle {
             override val original = orig
-            override fun save(updated: NotificationHook): SettingsWriteAdmission {
+            override suspend fun save(updated: NotificationHook) {
                 saved += updated
-                return SettingsWriteAdmission.Accepted
             }
             override fun release() = Unit
         }
     }
-    override fun delete(original: NotificationHook): SettingsWriteAdmission = deleteAdmission
-    override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-    override fun dismissFailure() { operationFailure.value = false }
+    override suspend fun delete(original: NotificationHook) {
+        (deleteAdmission as? SettingsWriteAdmission.Rejected)?.let { error(it.message) }
+    }
+    override fun reportFailure(failure: Throwable) { throw AssertionError("Unexpected Hook failure", failure) }
 }
 
 private class TruthMcpPorts : McpSettingsDependencies {
@@ -701,7 +651,6 @@ private class TruthMcpPorts : McpSettingsDependencies {
             ).asMcpServerSettingsState(),
         ),
     )
-    override val operationFailure = MutableStateFlow(false)
     val saved = mutableListOf<McpServerDraft>()
     val failures = mutableListOf<Throwable>()
     val serverHandles = mutableListOf<ServerHandle>()
@@ -713,9 +662,8 @@ private class TruthMcpPorts : McpSettingsDependencies {
     override fun captureEditor(serverName: String?): McpEditHandle = object : McpEditHandle {
         override val originalName = serverName
         override val initialDraft: McpServerDraft? = null
-        override fun save(draft: McpServerDraft): SettingsWriteAdmission {
+        override suspend fun save(draft: McpServerDraft) {
             saved += draft
-            return SettingsWriteAdmission.Accepted
         }
         override fun release() = Unit
     }
@@ -725,8 +673,10 @@ private class TruthMcpPorts : McpSettingsDependencies {
 
     inner class ServerHandle(override val serverName: String) : McpServerHandle {
         var releases = 0
-        override fun delete(): SettingsWriteAdmission = serverAdmission
-        override fun setEnabled(enabled: Boolean): SettingsWriteAdmission = serverAdmission
+        override suspend fun delete() {
+            (serverAdmission as? SettingsWriteAdmission.Rejected)?.let { error(it.message) }
+        }
+        override suspend fun setEnabled(enabled: Boolean) = delete()
         override fun release() { releases++ }
     }
 
@@ -748,8 +698,7 @@ private class TruthMcpPorts : McpSettingsDependencies {
 
     override suspend fun reconnect(serverName: String) = Unit
     override suspend fun logout(serverName: String) = Unit
-    override fun reportFailure(failure: Throwable) { failures += failure; operationFailure.value = true }
-    override fun dismissFailure() { operationFailure.value = false }
+    override fun reportFailure(failure: Throwable) { failures += failure }
 }
 
 private class TruthDefaultsPorts : NewSessionDefaultsDependencies {
@@ -763,7 +712,7 @@ private class TruthDefaultsPorts : NewSessionDefaultsDependencies {
             provCatalog("img-only", listOf("img-1"), setOf(ProviderCapability.Image)),
         ),
     )
-    override val operationFailure = MutableStateFlow(false)
+    val operationFailure = MutableStateFlow(false)
     override val environments = MutableStateFlow(
         listOf(
             panelEnv("env-online", EnvironmentStatus.Online),
@@ -778,25 +727,20 @@ private class TruthDefaultsPorts : NewSessionDefaultsDependencies {
     val executionAdmissions = mutableListOf<Triple<KodexNewSessionSettings, String?, AgentProviderSelection>>()
     val fieldAdmissions = mutableListOf<Pair<String, Pair<Any, Any>>>()
 
-    override fun admitExecutionDefaults(expected: KodexNewSessionSettings, environmentId: String?, providerConfig: AgentProviderSelection): Boolean {
+    override fun admitExecutionDefaults(expected: KodexNewSessionSettings, environmentId: String?, providerConfig: AgentProviderSelection) {
         executionAdmissions += Triple(expected, environmentId, providerConfig)
-        return true
     }
-    override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId): Boolean {
+    override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId) {
         fieldAdmissions += "model" to (expected to requested)
-        return true
     }
-    override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort): Boolean {
+    override fun admitReasoningEffort(expected: ReasoningEffort, requested: ReasoningEffort) {
         fieldAdmissions += "effort" to (expected to requested)
-        return true
     }
-    override fun admitServiceTier(expected: ServiceTier, requested: ServiceTier): Boolean {
+    override fun admitServiceTier(expected: ServiceTier, requested: ServiceTier) {
         fieldAdmissions += "tier" to (expected to requested)
-        return true
     }
-    override fun admitRequestUserInputMode(expected: RequestUserInputMode, requested: RequestUserInputMode): Boolean {
+    override fun admitRequestUserInputMode(expected: RequestUserInputMode, requested: RequestUserInputMode) {
         fieldAdmissions += "questions" to (expected to requested)
-        return true
     }
     override fun reportFailure(failure: Throwable) { operationFailure.value = true }
     override fun dismissFailure() { operationFailure.value = false }
@@ -812,51 +756,9 @@ private fun provCatalog(id: String, models: List<String>, capabilities: Set<Prov
         baseUrl = "https://relay.example/v1",
         updatedAt = Instant.fromEpochMilliseconds(0L),
     ),
-    models = models.map { ModelInfo(OpenAiModelId(it), it) },
+    baseModels = models.map { ModelInfo(OpenAiModelId(it), it) },
     catalogStatus = ModelCatalogStatus(ModelCatalogSource.Remote, models.size),
 )
-
-private class TruthAuthPorts : AuthenticationSettingsDependencies {
-    private val now = Instant.fromEpochSeconds(1_700_000_000)
-    override val activeCredentialId = MutableStateFlow<String?>("cred-1")
-    override val credentials = MutableStateFlow(
-        listOf(
-            credential("cred-1", "Primary", "a@example.test"),
-            credential("cred-2", "Secondary", "b@example.test"),
-        ),
-    )
-    override val authentication =
-        MutableStateFlow<SettingsAuthenticationState>(SettingsAuthenticationState.Authenticated("a@example.test"))
-    override val operationFailure = MutableStateFlow(false)
-    val loginTargets = mutableListOf<OpenAiOAuthTarget>()
-    val renames = mutableListOf<Pair<String, String>>()
-    val selected = mutableListOf<String?>()
-    var renameGate: CompletableDeferred<Unit>? = null
-
-    private fun credential(id: String, label: String, email: String) = CloudOpenAiCredentialSummary(
-        id = id,
-        label = label,
-        authMode = "chatgpt",
-        email = email,
-        status = CloudOpenAiCredentialStatus.Active,
-        lastRefreshAt = now,
-        updatedAt = now,
-    )
-
-    override fun selectCredential(credentialId: String?): Boolean {
-        selected += credentialId
-        return true
-    }
-    override suspend fun renameCredential(id: String, label: String): CloudOpenAiCredentialSummary {
-        renameGate?.await()
-        renames += id to label
-        return credentials.value.first { it.id == id }.copy(label = label)
-    }
-    override suspend fun remove(credentialId: String) = Unit
-    override fun openLogin(target: OpenAiOAuthTarget) { loginTargets += target }
-    override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-    override fun dismissFailure() { operationFailure.value = false }
-}
 
 private class TruthUsageResetDeps(initial: SettingsAccountUsageState) : UsageResetDependencies {
     override val usage = MutableStateFlow(initial)
@@ -875,13 +777,13 @@ private class TruthUsageResetDeps(initial: SettingsAccountUsageState) : UsageRes
 private class TruthPreferencesDeps : ApplicationPreferencesDependencies {
     override val widths = MutableStateFlow(28 to 24)
     override val newLineKey = MutableStateFlow(NewLineKey.ShiftEnter)
-    override val operationFailure = MutableStateFlow(false)
+    val operationFailure = MutableStateFlow(false)
     val resizes = mutableListOf<Pair<Int, Int>>()
     val keys = mutableListOf<NewLineKey>()
 
     override fun setLeftWidth(columns: Int) { resizes += columns to widths.value.second }
     override fun setRightWidth(columns: Int) { resizes += widths.value.first to columns }
-    override fun setNewLineKey(newLineKey: NewLineKey): Boolean { keys += newLineKey; return true }
+    override fun setNewLineKey(newLineKey: NewLineKey) { keys += newLineKey }
     override fun reportFailure(failure: Throwable) { operationFailure.value = true }
     override fun dismissFailure() { operationFailure.value = false }
 }

@@ -139,6 +139,10 @@ private fun ApplicationMenu(bounds: Rect, point: Offset?, entries: List<Applicat
                             is ApplicationMenuEntry.Action -> CompactTextButton(
                                 onClick = entry.onClick,
                                 enabled = entry.enabled,
+                                colors = ButtonDefaults.textButtonColors(
+                                    contentColor = if (entry.destructive) MaterialTheme.colorScheme.error
+                                    else MaterialTheme.colorScheme.onSurface,
+                                ),
                                 modifier = Modifier.fillMaxWidth().then(
                                     if (entry.enabled) Modifier.focusRequester(requesters.getValue(entry.key))
                                         .onFocusChanged { if (it.isFocused) focusedKey = entry.key } else Modifier,

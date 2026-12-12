@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.agent
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
@@ -12,6 +13,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCom
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
@@ -23,6 +26,7 @@ import io.github.stream29.kodex.app.agent.contract.HistoryIndexDependencies
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntry
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryDetail
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryKind
+import io.github.stream29.kodex.app.agent.contract.HistoryIndexLoadFailure
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexWindow
 import io.github.stream29.kodex.app.agent.contract.editableHistoryText
@@ -31,6 +35,8 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
+import io.github.stream29.kodex.utils.coroutines.observeReadRecovery
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
@@ -64,19 +70,29 @@ internal class HistoryIndexViewModelImpl(
     private val scanMutex = Mutex()
     private var scannedThrough = -1
     private var oldestScannedFrom = 0
-    private val olderScanInProgress = MutableStateFlow(false)
+    private var pendingSyncForceInvalidate = false
+    private var failedOlderLoad = false
+    private val olderScanDemand = MutableStateFlow<OlderPageDemand?>(null)
     // Local invalidation guard, never sent as or substituted for a backend cache nonce.
     private val readRevision = MutableStateFlow(0L)
     private val generation: Long? get() = dependencies.head?.value?.revertClock?.value ?: dependencies.cacheNonce?.value
     private val mutableWindow = MutableStateFlow(
         HistoryIndexWindow(generation ?: 0, emptyList()),
     )
+    private val mutableLoadFailure = MutableStateFlow<HistoryIndexLoadFailure?>(null)
 
     override val window: StateFlow<HistoryIndexWindow> = mutableWindow.asStateFlow()
+    override val loadFailure: StateFlow<HistoryIndexLoadFailure?> = mutableLoadFailure.asStateFlow()
     override val canRevertAndFork: StateFlow<Boolean> = dependencies.canRevertAndFork
     override val isActive: Boolean get() = job.isActive
 
     init {
+        scope.launch {
+            observeReadRecovery(
+                loadFailure, dependencies.recoverySignal, dependencies.coreReady,
+                { it.cause?.let(dependencies.isRetryableFailure) == true },
+            ) { failed -> retry(failed) }
+        }
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
             try { awaitCancellation() } finally { advanceRevision() }
         }
@@ -119,7 +135,7 @@ internal class HistoryIndexViewModelImpl(
         if (oldestScannedFrom > 0 && current.generation == generation) {
             val position = current.indexes.binarySearch(index)
             if (position in 0 until HistoryIndexPrefetchDistance) {
-                requestOlder(generation)
+                requestOlder(current)
             }
         }
     }
@@ -134,6 +150,33 @@ internal class HistoryIndexViewModelImpl(
         if (!contains(generation, index) || mutableWindow.value.entryAtOrNull(index, ordinal) == null) return false
         dependencies.requestScrollToStorageRow(index, ordinal)
         return true
+    }
+
+    override fun retry() {
+        if (!isActive) return
+        val expected = loadFailure.value
+        scope.launch { retry(expected) }
+    }
+
+    private suspend fun retry(expected: HistoryIndexLoadFailure?) {
+        val olderDemand = scanMutex.withLock {
+            val failure = mutableLoadFailure.value
+            if (failure !== expected) return
+            val current = mutableWindow.value
+            if (failedOlderLoad && failure?.isOlderPage == true &&
+                oldestScannedFrom > 0 && current.indexes.isNotEmpty()
+            ) {
+                OlderPageDemand(current)
+            } else {
+                null
+            }
+        }
+        if (olderDemand != null) {
+            loadOlder(olderDemand)
+        } else {
+            val target = dependencies.head?.value?.headIndex ?: dependencies.latestIndex.value
+            sync(target, forceInvalidate = scanMutex.withLock { pendingSyncForceInvalidate })
+        }
     }
 
     override fun close() {
@@ -151,14 +194,16 @@ internal class HistoryIndexViewModelImpl(
             val head = dependencies.head?.value
             val nonce = head?.revertClock?.value ?: generation
             val target = head?.headIndex ?: if (dependencies.cacheNonce != null) dependencies.latestIndex.value else latest
+            val destructive = forceInvalidate || (head == null && target < scannedThrough) ||
+                (nonce != null && nonce != current.generation)
             try {
                 when {
-                    forceInvalidate || (head == null && target < scannedThrough) ||
-                        (nonce != null && nonce != current.generation) -> {
+                    destructive -> {
                         advanceRevision()
                         val page = loadLatestPage(target, head?.revertClock)
                         if (nonce != generation) return
                         oldestScannedFrom = page.oldestScannedFrom
+                        failedOlderLoad = false
                         mutableWindow.value = HistoryIndexWindow(
                             generation = nonce ?: (current.generation + 1),
                             entries = page.entries,
@@ -170,6 +215,7 @@ internal class HistoryIndexViewModelImpl(
                             val page = loadLatestPage(target, head?.revertClock)
                             if (nonce != generation) return
                             oldestScannedFrom = page.oldestScannedFrom
+                            failedOlderLoad = false
                             if (page.entries.isNotEmpty()) {
                                 mutableWindow.value = current.copy(entries = page.entries)
                             }
@@ -184,28 +230,59 @@ internal class HistoryIndexViewModelImpl(
                     }
                 }
                 if (head == null || nonce != current.generation || target >= scannedThrough) scannedThrough = target
-            } catch (_: RevertClockMismatchException) {
-                // The next Head carries the new clock and index together.
+                pendingSyncForceInvalidate = false
+                if (destructive || mutableLoadFailure.value?.isOlderPage != true) {
+                    mutableLoadFailure.value = null
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: RevertClockMismatchException) {
+                if (dependencies.head == null) {
+                    pendingSyncForceInvalidate = pendingSyncForceInvalidate || destructive
+                    mutableLoadFailure.value = HistoryIndexLoadFailure(
+                        message = formatIndexReadFailure(failure),
+                        cause = failure,
+                        isOlderPage = false,
+                    )
+                }
+                // Otherwise the next Head carries the new clock and index together.
             } catch (failure: CacheNonceMismatch) {
-                if (dependencies.cacheNonce == null) throw failure
-                // Wait for subscribed nonce metadata; do not replay the stale query.
+                if (dependencies.cacheNonce == null) {
+                    pendingSyncForceInvalidate = pendingSyncForceInvalidate || destructive
+                    mutableLoadFailure.value = HistoryIndexLoadFailure(
+                        message = formatIndexReadFailure(failure),
+                        cause = failure,
+                        isOlderPage = false,
+                    )
+                }
+                // Otherwise wait for subscribed nonce metadata; do not replay the stale query.
+            } catch (failure: Throwable) {
+                pendingSyncForceInvalidate = pendingSyncForceInvalidate || destructive
+                mutableLoadFailure.value = HistoryIndexLoadFailure(
+                    message = formatIndexReadFailure(failure),
+                    cause = failure,
+                    isOlderPage = false,
+                )
             }
         }
     }
 
-    private fun requestOlder(generation: Long) {
-        if (!isActive || oldestScannedFrom <= 0) return
-        if (!olderScanInProgress.compareAndSet(expect = false, update = true)) return
-        scope.launch {
-            try {
-                loadOlder(generation)
-            } finally {
-                olderScanInProgress.value = false
-            }
+    private fun requestOlder(window: HistoryIndexWindow) {
+        if (!isActive || oldestScannedFrom <= 0 || failedOlderLoad) return
+        val demand = OlderPageDemand(window)
+        while (true) {
+            val pending = olderScanDemand.value
+            val current = mutableWindow.value
+            if (!demand.matches(current) || pending?.matches(current) == true) return
+            if (olderScanDemand.compareAndSet(pending, demand)) break
+        }
+        // A newly published older boundary can admit its own request before this scan returns.
+        scope.launch { loadOlder(demand) }.invokeOnCompletion {
+            olderScanDemand.compareAndSet(demand, null)
         }
     }
 
-    private suspend fun loadOlder(expectedGeneration: Long) {
+    private suspend fun loadOlder(demand: OlderPageDemand) {
         scanMutex.withLock {
             val current = mutableWindow.value
             val nonce = generation
@@ -213,35 +290,70 @@ internal class HistoryIndexViewModelImpl(
             if (
                 !isActive ||
                 upperExclusive <= 0 ||
-                current.generation != expectedGeneration ||
+                !demand.matches(current) ||
                 current.revision != readRevision.value ||
                 (nonce != null && nonce != current.generation)
             ) {
                 return
             }
+            fun isCurrentOlderRead(): Boolean =
+                isActive &&
+                    nonce == generation &&
+                    mutableWindow.value.generation == current.generation &&
+                    mutableWindow.value.revision == current.revision
             try {
                 val page = loadLatestPage(upperExclusive - 1, dependencies.head?.value?.revertClock)
-                if (
-                    !isActive ||
-                    nonce != generation ||
-                    mutableWindow.value.generation != current.generation ||
-                    mutableWindow.value.revision != current.revision
-                ) {
-                    return
-                }
+                if (!isCurrentOlderRead()) return
                 oldestScannedFrom = page.oldestScannedFrom
+                failedOlderLoad = false
+                if (mutableLoadFailure.value?.isOlderPage == true) mutableLoadFailure.value = null
                 if (page.entries.isNotEmpty()) {
                     val latestWindow = mutableWindow.value
                     mutableWindow.value = latestWindow.copy(
                         entries = page.entries + latestWindow.entries,
                     )
                 }
-            } catch (_: RevertClockMismatchException) {
-                // Superseded by a newer Head.
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: RevertClockMismatchException) {
+                if (dependencies.head == null && isCurrentOlderRead()) {
+                    failedOlderLoad = true
+                    mutableLoadFailure.value = HistoryIndexLoadFailure(
+                        message = formatIndexReadFailure(failure),
+                        cause = failure,
+                        isOlderPage = true,
+                    )
+                }
+                // Otherwise superseded by a newer Head.
             } catch (failure: CacheNonceMismatch) {
-                if (dependencies.cacheNonce == null) throw failure
+                if (dependencies.cacheNonce == null && isCurrentOlderRead()) {
+                    failedOlderLoad = true
+                    mutableLoadFailure.value = HistoryIndexLoadFailure(
+                        message = formatIndexReadFailure(failure),
+                        cause = failure,
+                        isOlderPage = true,
+                    )
+                }
+            } catch (failure: Throwable) {
+                if (isCurrentOlderRead()) {
+                    failedOlderLoad = true
+                    mutableLoadFailure.value = HistoryIndexLoadFailure(
+                        message = formatIndexReadFailure(failure),
+                        cause = failure,
+                        isOlderPage = true,
+                    )
+                }
             }
         }
+    }
+
+    private class OlderPageDemand(window: HistoryIndexWindow) {
+        private val generation = window.generation
+        private val revision = window.revision
+        private val oldestIndex = window.indexes.first()
+
+        fun matches(window: HistoryIndexWindow): Boolean =
+            window.generation == generation && window.revision == revision && window.indexes.firstOrNull() == oldestIndex
     }
 
     private data class LoadedIndexPage(
@@ -283,6 +395,22 @@ internal class HistoryIndexViewModelImpl(
         }
 }
 
+private fun formatIndexReadFailure(cause: Throwable): String = buildString {
+    val seen = mutableListOf<Throwable>()
+    var next: Throwable? = cause
+    while (next != null) {
+        val current = next
+        if (seen.any { it === current }) break
+        val detail = current.message?.takeIf(String::isNotBlank) ?: current.toString()
+        if (seen.none { it.message?.contains(detail) == true }) {
+            if (isNotEmpty()) append("; caused by ")
+            append(detail)
+        }
+        seen += current
+        next = current.cause
+    }
+}.ifBlank { cause.toString() }
+
 private fun IndexedAgentCommit.toHistoryIndexEntryOrNull(): HistoryIndexEntry? {
     val event = commit as? IndexCommit ?: return null
     val kind = event.toHistoryIndexEntryKind()
@@ -292,6 +420,7 @@ private fun IndexedAgentCommit.toHistoryIndexEntryOrNull(): HistoryIndexEntry? {
         content = event.toHistoryIndexDetail(),
         requestUserInput = event as? StableAskUserEvent,
         plan = event as? PlanCommit,
+        titleOverride = event.toHistoryIndexTitleOverride(),
     )
     return HistoryIndexEntry(
         index = index,
@@ -307,9 +436,8 @@ private fun IndexedAgentCommit.toHistoryIndexEntryOrNull(): HistoryIndexEntry? {
 
 private fun IndexCommit.toHistoryIndexEntryKind(): HistoryIndexEntryKind = when (this) {
     is CompactionCheckpoint -> HistoryIndexEntryKind.CompactionPoint
-    is StableUserMessage,
-    is StableScheduleEvent,
-        -> HistoryIndexEntryKind.UserMessage
+    is StableUserMessage -> HistoryIndexEntryKind.UserMessage
+    is StableScheduleEvent -> HistoryIndexEntryKind.ScheduleEvent
     is StableAssistantMessage -> when (phase) {
         MessagePhase.Commentary -> HistoryIndexEntryKind.AssistantCommentary
         MessagePhase.FinalAnswer, null -> HistoryIndexEntryKind.AssistantFinal
@@ -319,6 +447,28 @@ private fun IndexCommit.toHistoryIndexEntryKind(): HistoryIndexEntryKind = when 
     is StableAskUserEvent -> HistoryIndexEntryKind.RequestUserInput
     is PlanCommit -> HistoryIndexEntryKind.PlanUpdate
     is StableTurnAborted -> HistoryIndexEntryKind.TurnAborted
+    is StableError -> HistoryIndexEntryKind.TurnAborted
+}
+
+private fun IndexCommit.toHistoryIndexTitleOverride(): String? = when (this) {
+    is StableSubagentCreatedEvent -> "Subagent created"
+    is StableSubagentCompletedEvent -> if (outcome == AgentCompletionOutcome.Failure) "Subagent failed" else "Subagent completed"
+    is StableError -> "Turn failed"
+    is StableUserMessage -> if (authorAgentId != null || authorName != null) {
+        "Subagent ${subagentIndexIdentity(authorAgentId, authorName)}"
+    } else null
+    is StableTurnAborted -> turnAbortTitle()
+    else -> null
+}
+
+private fun subagentIndexIdentity(id: AgentId?, name: String?): String {
+    val label = name?.takeIf(String::isNotBlank)
+    return when {
+        label != null && id != null -> "$label (#$id)"
+        label != null -> label
+        id != null -> "#$id"
+        else -> "Unknown agent"
+    }
 }
 
 private fun IndexCommit.toHistoryIndexSummary(): String = when (this) {
@@ -329,16 +479,17 @@ private fun IndexCommit.toHistoryIndexSummary(): String = when (this) {
     is StableAgentMessage -> content.toAgentDisplayContent().toSummary()
     is StableAskUserEvent ->
         arguments.questions.joinToString(separator = " ") { it.question }.toSummary()
-    is StableScheduleEvent -> "schedule #$scheduleId: $description".toSummary()
-    is StableSubagentCreatedEvent -> if (childName.isEmpty()) notice.toSummary() else "$childName (spawned)".toSummary()
+    is StableScheduleEvent -> "Schedule #$scheduleId: $description".toSummary()
+    is StableSubagentCreatedEvent -> "Subagent ${subagentIndexIdentity(childAgentId, childName)} created".toSummary()
     is StableSubagentCompletedEvent -> notice.toSummary()
+    is StableError -> message.toSummary()
     is PlanCommit -> {
         val selected = arguments.plan.lastOrNull { it.status != StepStatus.Pending } ?: arguments.plan.firstOrNull()
         selected?.step.orEmpty().toSummary()
     }
     is StableTurnAborted -> buildString {
         append(turnAbortTitle())
-        message?.takeIf(String::isNotBlank)?.let {
+        turnAbortDetail()?.let {
             append(": ")
             append(it)
         }
@@ -359,19 +510,31 @@ private fun IndexCommit.toHistoryIndexDetail(): String = when (this) {
     }.joinToString("\n")
     is StableAskUserEvent -> toRequestUserInputDetail()
     is StableScheduleEvent -> "Schedule #$scheduleId\n\n$description".toDetail()
-    is StableSubagentCreatedEvent -> notice.toDetail()
-    is StableSubagentCompletedEvent -> notice.toDetail()
+    is StableSubagentCreatedEvent -> "Subagent ${subagentIndexIdentity(childAgentId, childName)} created".toDetail()
+    is StableSubagentCompletedEvent -> notice
+    is StableError -> message
     is PlanCommit -> toPlanDetail()
     is StableTurnAborted -> buildList {
         add(turnAbortTitle())
-        message?.takeIf(String::isNotBlank)?.let {
+        turnAbortDetail()?.let {
             add("")
             add(it)
         }
     }.joinToString("\n").toDetail()
 }
 
-private fun StableTurnAborted.turnAbortTitle(): String = when (reason) {
+private fun StableTurnAborted.isIndexCancellation(): Boolean =
+    reason == TurnAbortReason.Cancelled ||
+        message?.trim()?.trimEnd('.')?.equals("Job was cancelled", ignoreCase = true) == true
+
+private fun StableTurnAborted.turnAbortDetail(): String? = message?.takeIf { value ->
+    value.isNotBlank() && (!isIndexCancellation() ||
+        !value.trim().trimEnd('.').equals("ACP turn cancelled", ignoreCase = true) &&
+        !value.trim().trimEnd('.').equals("Job was cancelled", ignoreCase = true) &&
+        !value.trim().trimEnd('.').equals("Turn cancelled", ignoreCase = true))
+}
+
+private fun StableTurnAborted.turnAbortTitle(): String = if (isIndexCancellation()) "Turn cancelled" else when (reason) {
     TurnAbortReason.Cancelled -> "Turn cancelled"
     TurnAbortReason.Interrupted -> "Turn interrupted"
     TurnAbortReason.Failed -> "Turn failed"

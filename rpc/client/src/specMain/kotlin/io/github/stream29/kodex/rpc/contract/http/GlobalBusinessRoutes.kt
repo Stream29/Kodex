@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.contract.http
 
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
@@ -94,11 +95,11 @@ public object GlobalBusinessRoutes {
         .watch(noUrl, ListSerializer(ProviderSummary.serializer()))
     public val upsertCodexApiProvider: BusinessHttpRoute<Unit, UpsertCodexApiProviderRequest, ProviderSummary> =
         g("G90", GlobalBusiness::upsertCodexApiProvider, "/providers/codex-api", Provider, legacy = null,
-        errors = arrayOf(INVALID_REQUEST, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT))
+        errors = arrayOf(INVALID_REQUEST, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT, PROVIDER_GENERATION_CONFLICT))
         .post(UpsertCodexApiProviderRequest.serializer(), ProviderSummary.serializer(), W)
     public val updateProvider: BusinessHttpRoute<Unit, UpdateProviderRequest, ProviderSummary> =
         g("G91", GlobalBusiness::updateProvider, "/providers/update", Provider, legacy = null,
-        errors = arrayOf(INVALID_REQUEST, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT))
+        errors = arrayOf(INVALID_REQUEST, CREDENTIAL_NOT_FOUND, CREDENTIAL_LABEL_CONFLICT, PROVIDER_GENERATION_CONFLICT))
         .post(UpdateProviderRequest.serializer(), ProviderSummary.serializer(), W)
     public val deleteProvider: BusinessHttpRoute<Unit, BusinessRequests.ProviderId, Boolean> =
         g("G92", GlobalBusiness::deleteProvider, "/providers/delete", Provider, legacy = null)
@@ -216,12 +217,6 @@ public object GlobalBusinessRoutes {
     public val deleteSchedule: BusinessHttpRoute<Unit, BusinessRequests.DeleteSchedule, Boolean> =
         g("G50", GlobalBusiness::deleteSchedule, "/schedules/delete", BusinessScope.ScheduleRecord)
         .post(BusinessRequests.DeleteSchedule.serializer(), Boolean.serializer(), W)
-    public val archiveSession: BusinessHttpRoute<BusinessParameters.Root, Unit, Unit> =
-        g("G53", GlobalBusiness::archiveSession, "/sessions/{rootAgentId}/archive", SessionRoot,
-        errors = arrayOf(SESSION_NOT_FOUND)).command(rootUrl, W)
-    public val unarchiveSession: BusinessHttpRoute<BusinessParameters.Root, Unit, Unit> =
-        g("G54", GlobalBusiness::unarchiveSession, "/sessions/{rootAgentId}/unarchive", SessionRoot,
-        errors = arrayOf(SESSION_NOT_FOUND)).command(rootUrl, W)
     public val forkAgentHistory: BusinessHttpRoute<BusinessParameters.Agent, BusinessRequests.HistoryBoundary, AgentId> =
         g("G56", GlobalBusiness::forkAgentHistory, "/agents/{agentId}/history/fork", HistoryWindow,
         errors = arrayOf(AGENT_NOT_FOUND, CACHE_NONCE_MISMATCH, INVALID_HISTORY_BOUNDARY, TURN_BUSY, FORK_NOT_ALLOWED))
@@ -313,6 +308,41 @@ public object GlobalBusinessRoutes {
             legacy = null, errors = arrayOf(AGENT_NOT_FOUND))
         .get(agentUrl, SubagentsSnapshot.serializer(), QX)
 
+    public val listWorkspaceEntries: BusinessHttpRoute<Unit, WorkspaceEntriesQuery, WorkspaceEntriesResult> =
+        g("G107", GlobalBusiness::listWorkspaceEntries, "/workspace/entries/list", Directory,
+            legacy = null, errors = arrayOf(INVALID_ENVIRONMENT_OR_DIRECTORY))
+        .post(WorkspaceEntriesQuery.serializer(), WorkspaceEntriesResult.serializer(), QD)
+    public val readWorkspaceFile: BusinessHttpRoute<Unit, WorkspaceFileQuery, WorkspaceFileReadResult> =
+        g("G108", GlobalBusiness::readWorkspaceFile, "/workspace/files/read", Directory,
+            legacy = null, errors = arrayOf(INVALID_ENVIRONMENT_OR_DIRECTORY))
+        .post(WorkspaceFileQuery.serializer(), WorkspaceFileReadResult.serializer(), QD)
+    public val openWorkspaceFileLocally: BusinessHttpRoute<Unit, WorkspaceFileQuery, WorkspaceFileOpenLocalResult> =
+        g("G109", GlobalBusiness::openWorkspaceFileLocally, "/workspace/files/open-local", Directory,
+            legacy = null, errors = arrayOf(INVALID_ENVIRONMENT_OR_DIRECTORY))
+        .post(WorkspaceFileQuery.serializer(), WorkspaceFileOpenLocalResult.serializer(), W)
+
+    // --- Environment Shell Catalog (G110-G114) ---
+    public val listEnvironmentShells: BusinessHttpRoute<BusinessParameters.Environment, Unit, EnvironmentShellCatalog> =
+        g("G110", GlobalBusiness::listEnvironmentShells, "/environments/{environmentId}/shells", Environment,
+            legacy = null, errors = arrayOf(INVALID_ENVIRONMENT_OR_DIRECTORY))
+        .get(environmentUrl, EnvironmentShellCatalog.serializer(), Q)
+    public val upsertEnvironmentShell: BusinessHttpRoute<Unit, UpsertEnvironmentShellRequest, EnvironmentShellCatalog> =
+        g("G111", GlobalBusiness::upsertEnvironmentShell, "/environments/shells", Environment,
+            legacy = null, errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY, SHELL_NOT_REGISTERED))
+        .post(UpsertEnvironmentShellRequest.serializer(), EnvironmentShellCatalog.serializer(), W)
+    public val deleteEnvironmentShell: BusinessHttpRoute<Unit, DeleteEnvironmentShellRequest, EnvironmentShellCatalog> =
+        g("G112", GlobalBusiness::deleteEnvironmentShell, "/environments/shells/delete", Environment,
+            legacy = null, errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY, SHELL_NOT_REGISTERED))
+        .post(DeleteEnvironmentShellRequest.serializer(), EnvironmentShellCatalog.serializer(), W)
+    public val setEnvironmentDefaultShell: BusinessHttpRoute<Unit, SetEnvironmentDefaultShellRequest, EnvironmentShellCatalog> =
+        g("G113", GlobalBusiness::setEnvironmentDefaultShell, "/environments/shells/set-default", Environment,
+            legacy = null, errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY, SHELL_NOT_REGISTERED))
+        .post(SetEnvironmentDefaultShellRequest.serializer(), EnvironmentShellCatalog.serializer(), W)
+    public val refreshEnvironmentShells: BusinessHttpRoute<BusinessParameters.Environment, Unit, EnvironmentShellCatalog> =
+        g("G114", GlobalBusiness::refreshEnvironmentShells, "/environments/{environmentId}/shells/refresh", Environment,
+            legacy = null, errors = arrayOf(INVALID_ENVIRONMENT_OR_DIRECTORY, UNAVAILABLE))
+        .post(environmentUrl, EnvironmentShellCatalog.serializer(), W)
+
     public val getOAuthAttempt: BusinessHttpRoute<BusinessParameters.Attempt, Unit, OAuthAttemptState> =
         g("OA-GET", GlobalBusiness::getOAuthAttempt, "/oauth/attempts/{ref}", OAuthAttempt,
         legacy = null, errors = arrayOf(OAUTH_RESULT_UNAVAILABLE)).get(attemptUrl, OAuthAttemptState.serializer(), Q)
@@ -324,6 +354,19 @@ public object GlobalBusinessRoutes {
         g("OA-REL", GlobalBusiness::releasePendingOAuthAttempt,
         "/oauth/attempts/{ref}/release-pending", OAuthAttempt, legacy = null).command(attemptUrl, W)
 
+    public val getAcpClientAccountUsage: BusinessHttpRoute<BusinessParameters.AcpClient, Unit, AcpAccountUsageState> =
+        g("G115", GlobalBusiness::getAcpClientAccountUsage, "/acp/clients/{clientId}/usage", AcpConfig, legacy = null,
+        errors = arrayOf(ACP_CLIENT_NOT_FOUND))
+        .get(acpClientUrl, AcpAccountUsageState.serializer(), Q)
+    public val getAcpClientAccountUsageFlow: BusinessHttpRoute<BusinessParameters.AcpClient, Unit, AcpAccountUsageState> =
+        g("G116", GlobalBusiness::getAcpClientAccountUsageFlow, "/acp/clients/{clientId}/usage/changes", AcpConfig, legacy = null,
+        errors = arrayOf(ACP_CLIENT_NOT_FOUND))
+        .watch(acpClientUrl, AcpAccountUsageState.serializer())
+    public val refreshAcpClientAccountUsage: BusinessHttpRoute<BusinessParameters.AcpClient, BusinessRequests.RefreshAcpClientUsage, Unit> =
+        g("G117", GlobalBusiness::refreshAcpClientAccountUsage, "/acp/clients/{clientId}/usage/refresh", AcpConfig, legacy = null,
+        errors = arrayOf(INVALID_REQUEST, ACP_CLIENT_NOT_FOUND))
+        .command(acpClientUrl, BusinessRequests.RefreshAcpClientUsage.serializer(), W)
+
     public val all: List<BusinessHttpRoute<*, *, *>> = listOf(
         listDeviceTokens, createDeviceToken, revokeDeviceToken, listPasskeys, deletePasskey, changeAccessPassword,
         logoutAllBrowserSessions, validateDirectory, listDirectories, evaluateContextPaths, getFrontendSettings,
@@ -332,17 +375,21 @@ public object GlobalBusinessRoutes {
         getProviderCatalogs, getProviderCatalogsFlow, refreshProviderModelCatalog,
         getProviderAccountUsage, getProviderAccountUsageFlow, refreshProviderAccountUsage, consumeProviderUsageReset,
         listAcpClientConfigs, upsertAcpClientConfig, deleteAcpClientConfig, probeAcpClientConfigOptions,
+        getAcpClientAccountUsage, getAcpClientAccountUsageFlow, refreshAcpClientAccountUsage,
         startOAuthAttempt, reportFrontendError, cancelOAuthAttempt,
         getMcpServers, getMcpServersFlow, setMcpServerEnabled, reconnectMcpServer, logoutMcpServer,
         getEnvironments, getEnvironmentsFlow, revokeEnvironment, renameEnvironment, createEnvironmentConnectCommand,
         getSessionGroupsNonceFlow, isRootAgent,
         spawnSession, queryAgentSql, getAgentSqlSchema, deleteSchedule,
-        archiveSession, unarchiveSession, forkAgentHistory, deleteSession,
+        forkAgentHistory, deleteSession,
         spawnEnvironmentTerminal, listEnvironmentTerminals, getEnvironmentTerminalDetails, readEnvironmentTerminalOutput,
         followEnvironmentTerminalOutput, writeEnvironmentTerminal, killEnvironmentTerminal, listEnvironmentTerminalsFlow,
         listAllSchedules, getSchedule, updateSchedule,
         openSubscriptionStream, updateSubscriptionStream,
         listSessionGroupHeads, listUnifiedSessionsInGroup, listTaskSessions, unifiedSessionCatalogNonce, listSubagents,
+        listWorkspaceEntries, readWorkspaceFile, openWorkspaceFileLocally,
+        listEnvironmentShells, upsertEnvironmentShell, deleteEnvironmentShell,
+        setEnvironmentDefaultShell, refreshEnvironmentShells,
         getOAuthAttempt, observeOAuthAttempt, releasePendingOAuthAttempt,
     )
 }

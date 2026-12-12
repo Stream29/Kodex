@@ -2,6 +2,11 @@ package io.github.stream29.kodex.env.protocol
 
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
+import io.github.stream29.kodex.utils.shellclient.ResolvedShellHop
+import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
+import io.github.stream29.kodex.utils.shellclient.ShellKind
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -133,14 +138,19 @@ class EnvironmentControlFramesTest {
                 callId = callId,
                 generation = gen,
                 agentId = AgentId(7),
-                operation = EnvironmentOperation.ExecCommand(
+                operation = EnvironmentOperation.SpawnTerminal(
+                    terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
                     command = "git status",
                     workingDirectory = "/home/user/repo",
-                    shell = "/bin/bash",
+                    shellSpec = ResolvedShellSpec(
+                        name = "bash",
+                        kind = ShellKind.Bash,
+                        baseKind = ShellKind.Bash,
+                        baseExecutable = "/bin/bash",
+                        baseLogin = true,
+                    ),
                     login = true,
                     tty = false,
-                    yieldTimeMillis = 5_000L,
-                    maxOutputTokens = 2048,
                 ),
                 injectedEnv = mapOf(
                     "KODEX_AGENT_ID" to "7",
@@ -156,42 +166,8 @@ class EnvironmentControlFramesTest {
                 callId = callId,
                 generation = gen,
                 outcome = EnvironmentCallOutcome.Succeeded(
-                    result = EnvironmentOperationResult.ShellOutput(
-                        sessionId = 9,
-                        registrationNonce = "nonce-123",
-                        output = "clean working tree",
-                        exitCode = 0,
-                        running = false,
-                        totalBytes = 18uL,
-                        originalTokenCount = 5L,
-                    ),
+                    result = EnvironmentOperationResult.SpawnTerminalStarted,
                 ),
-            ),
-            EnvironmentControlFrame.TerminalOutputPush(
-                generation = gen,
-                sessionId = 9,
-                registrationNonce = "nonce-123",
-                offset = 18uL,
-                dataBase64 = "c3Rkb3V0Cg==",
-                omittedByteCount = 0uL,
-            ),
-            EnvironmentControlFrame.TerminalExitedPush(
-                generation = gen,
-                agentId = AgentId(7),
-                sessionId = 9,
-                registrationNonce = "nonce-123",
-                commandName = "gradle test",
-                tailOutput = "BUILD SUCCESSFUL",
-                exitCode = 0,
-            ),
-            EnvironmentControlFrame.TerminalExitedPush(
-                generation = gen,
-                agentId = null,
-                sessionId = 10,
-                registrationNonce = "nonce-456",
-                commandName = "sleep 1",
-                tailOutput = "",
-                exitCode = 0,
             ),
             EnvironmentControlFrame.AcpBridgeOpen(
                 generation = gen,
@@ -232,22 +208,42 @@ class EnvironmentControlFramesTest {
 
     @Test
     fun allEnvironmentOperationsRoundTripThroughJson() {
+        val terminalRef = EnvironmentTerminalRef("BBBBBBBBBBBBBBBBBBBBBA")
         val operations: List<EnvironmentOperation> = listOf(
-            EnvironmentOperation.ExecCommand(
+            EnvironmentOperation.SpawnTerminal(
+                terminalId = terminalRef,
                 command = "ls -la",
                 workingDirectory = "/repo",
+                shellSpec = ResolvedShellSpec(
+                    name = "conda-ml",
+                    kind = ShellKind.Bash,
+                    baseKind = ShellKind.Bash,
+                    baseExecutable = "/bin/bash",
+                    baseLogin = true,
+                    hops = listOf(
+                        ResolvedShellHop(
+                            targetKind = ShellKind.Bash,
+                            script = "conda activate ml",
+                        ),
+                    ),
+                ),
             ),
-            EnvironmentOperation.WriteStdin(
-                sessionId = 1,
-                registrationNonce = "nonce-1",
+            EnvironmentOperation.WriteTerminal(
+                terminalId = terminalRef,
                 chars = "y\n",
-                yieldTimeMillis = 300L,
-                maxOutputTokens = 512,
+                closeInput = false,
             ),
-            EnvironmentOperation.CloseShellSession(
-                sessionId = 1,
-                registrationNonce = "nonce-a",
+            EnvironmentOperation.KillTerminal(
+                terminalId = terminalRef,
             ),
+            EnvironmentOperation.RunOneShotCommand(
+                executable = "agy",
+                arguments = listOf("usage", "--json"),
+                workingDirectory = "~",
+                timeoutMillis = 15_000L,
+                maxOutputBytes = 131_072,
+            ),
+            EnvironmentOperation.ProbeShells,
             EnvironmentOperation.ApplyPatch(
                 workingDirectory = "/repo",
                 patch = "*** Begin Patch\n*** End Patch",
@@ -284,14 +280,14 @@ class EnvironmentControlFramesTest {
     @Test
     fun allOperationResultsAndCallOutcomesRoundTripThroughJson() {
         val results: List<EnvironmentOperationResult> = listOf(
-            EnvironmentOperationResult.ShellOutput(
-                sessionId = 4,
-                registrationNonce = "nonce-4",
-                output = "ok",
+            EnvironmentOperationResult.SpawnTerminalStarted,
+            EnvironmentOperationResult.WriteTerminalAccepted,
+            EnvironmentOperationResult.KillTerminalAccepted,
+            EnvironmentOperationResult.OneShotCommandOutput(
                 exitCode = 0,
-                running = false,
-                totalBytes = 2uL,
-                originalTokenCount = 1L,
+                output = """{"quota":42}""",
+                timedOut = false,
+                outputTruncated = false,
             ),
             EnvironmentOperationResult.PatchApplied(
                 summary = "Updated 1 file",
@@ -348,6 +344,35 @@ class EnvironmentControlFramesTest {
     }
 
     @Test
+    fun contextScanWithoutWorkingDirectoryStatusDecodesAsAvailable() {
+        val legacyWire = """{"frame_type":"environment_context_scanned","canonicalWorkingDirectory":"/repo","files":[]}"""
+        val available = EnvironmentOperationResult.EnvironmentContextScanned("/repo", emptyList())
+
+        assertEquals(ContextWorkingDirectoryStatus.Available, available.workingDirectoryStatus)
+        assertEquals(available, EnvironmentControlJson.decodeFromString<EnvironmentOperationResult>(legacyWire))
+        assertFalse("workingDirectoryStatus" in EnvironmentControlJson.encodeToString<EnvironmentOperationResult>(available))
+    }
+
+    @Test
+    fun partialContextScanRoundTripsInsideCallResult() {
+        val partial = EnvironmentControlFrame.CallResult(
+            callId = ExecutionCallId("partial-context"),
+            generation = ConnectionGeneration(1L),
+            outcome = EnvironmentCallOutcome.Succeeded(
+                EnvironmentOperationResult.EnvironmentContextScanned(
+                    canonicalWorkingDirectory = "/repo/missing",
+                    files = listOf(DiscoveredContextFile("/home/user/.agents/AGENTS.md", "user", "agents_md", "# Rules")),
+                    workingDirectoryStatus = ContextWorkingDirectoryStatus.MissingOrNotDirectory,
+                ),
+            ),
+        )
+
+        val wire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(partial)
+        assertTrue("\"workingDirectoryStatus\":\"MissingOrNotDirectory\"" in wire)
+        assertEquals(partial, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(wire))
+    }
+
+    @Test
     fun descriptorRoundTripsAndUnknownKeysFail() {
         val descriptor = EnvironmentDescriptor(
             environmentId = EnvironmentId("env-win-01"),
@@ -367,5 +392,76 @@ class EnvironmentControlFramesTest {
         assertFailsWith<SerializationException> {
             EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(unknownFieldPayload)
         }
+    }
+
+    @Test
+    fun probeShellsAndAgentHelloShellFieldsRoundTripThroughJson() {
+        val discovered = listOf(
+            AutoDetectedShell(
+                name = "bash",
+                kind = ShellKind.Bash,
+                executable = "/bin/bash",
+                version = "5.2.26",
+            ),
+            AutoDetectedShell(
+                name = "python",
+                kind = ShellKind.Python,
+                executable = "/usr/bin/python3",
+                args = listOf("-u"),
+                version = "3.12.3",
+            ),
+        )
+        val hello = EnvironmentControlFrame.AgentHello(
+            protocolVersion = EnvironmentControlProtocolVersion,
+            expectedBackendInstanceId = BackendInstanceId("backend-prod-1"),
+            environmentId = EnvironmentId("env-linux-shells"),
+            displayName = "Workstation",
+            osPlatform = OsPlatform.Linux,
+            hostname = "workstation.local",
+            capabilities = EnvironmentCapabilities(),
+            discoveredShells = discovered,
+            hostDefaultShell = "bash",
+        )
+        val helloWire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(hello)
+        assertEquals(hello, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(helloWire))
+
+        val legacyHelloWire =
+            """{"frame_type":"agent_hello","protocolVersion":4,"expectedBackendInstanceId":"backend-prod-1","environmentId":"env-linux-shells","displayName":"Workstation","osPlatform":"Linux","hostname":"workstation.local","capabilities":{"maxFrameBytes":16777216,"maxConcurrentCalls":32}}"""
+        val decodedLegacy = EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(legacyHelloWire)
+            as EnvironmentControlFrame.AgentHello
+        assertEquals(emptyList(), decodedLegacy.discoveredShells)
+        assertEquals(null, decodedLegacy.hostDefaultShell)
+
+        val probeOp: EnvironmentOperation = EnvironmentOperation.ProbeShells
+        val probeWire = EnvironmentControlJson.encodeToString(probeOp)
+        assertTrue("\"frame_type\":\"probe_shells\"" in probeWire)
+        assertEquals(probeOp, EnvironmentControlJson.decodeFromString<EnvironmentOperation>(probeWire))
+
+        val probeResult: EnvironmentOperationResult = EnvironmentOperationResult.ShellsProbed(
+            discoveredShells = discovered,
+            hostDefaultShell = "bash",
+        )
+        val resultWire = EnvironmentControlJson.encodeToString(probeResult)
+        assertTrue("\"frame_type\":\"shells_probed\"" in resultWire)
+        assertEquals(probeResult, EnvironmentControlJson.decodeFromString<EnvironmentOperationResult>(resultWire))
+    }
+
+    @Test
+    fun terminalHttpReportPayloadsRoundTripThroughJson() {
+        val req = TerminalReportRequest(
+            offset = 1024uL,
+            dataBase64 = "aGVsbG8K",
+            exitCode = 0,
+        )
+        assertEquals(req, EnvironmentControlJson.decodeFromString<TerminalReportRequest>(EnvironmentControlJson.encodeToString(req)))
+
+        val resp = TerminalReportResponse(acceptedOffset = 1030uL, leaseSeconds = 60L)
+        assertEquals(resp, EnvironmentControlJson.decodeFromString<TerminalReportResponse>(EnvironmentControlJson.encodeToString(resp)))
+
+        val conflict = TerminalReportConflictResponse(error = "offset ahead", expectedOffset = 512uL)
+        assertEquals(
+            conflict,
+            EnvironmentControlJson.decodeFromString<TerminalReportConflictResponse>(EnvironmentControlJson.encodeToString(conflict)),
+        )
     }
 }

@@ -72,10 +72,6 @@ public interface AgentLlmProvider {
     /** Providers without dynamic configuration expose an empty snapshot. */
     public fun observeConfigOptions(): Flow<List<AcpConfigOption>> = flowOf(emptyList())
 
-    /** Applies a live option under the caller's execution ownership and persists the confirmed value. */
-    public suspend fun setConfigOption(host: ProviderHost, configId: String, value: String): List<AcpConfigOption> =
-        throw UnsupportedOperationException("This provider does not support live configuration.")
-
     public suspend fun onEnvironmentDisconnected(environmentId: String, generation: Long) {}
 
     /** Releases resident resources without invalidating durable continuation state. */
@@ -119,17 +115,25 @@ public interface ProviderHost {
     public suspend fun hasValidPreemptingControl(): Boolean
 
     /**
-     * Publishes at most one ordered output stream at [expected]. The host attaches the
+     * Publishes at most one ordered output stream for the active turn. The host attaches the
      * `(revertClock, turnClock, flowId)` identity and monotonic offsets. An old emission cannot
      * write to a replacement stream. Closing publication does not change the durable AgentState.
      */
     public suspend fun <T> withStreamingOutput(
-        expected: MainTrackFrontier,
         block: suspend ProviderStreamSink.() -> T,
     ): T
 
-    /** Commits a batch with both durable clocks and the captured main-track position. */
+    /** Commits a closed history boundary with both clocks and the captured main-track position. */
     public suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int
+
+    /** Appends under both durable clocks, merging any settings patch with the current settings. */
+    public suspend fun append(
+        commits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)? = null,
+    ): Int
+
+    /** Adds to the latest pending snapshot under both durable clocks. */
+    public suspend fun addPending(pending: PendingRecord): Int
 
     /**
      * With both clocks still current, removes this exact [pending] record from the latest pending
@@ -137,7 +141,12 @@ public interface ProviderHost {
      * completion must merge with the current snapshot, never replace it with a stale list.
      * Null [completed] retires an orphan record that has no replayable result.
      */
-    public suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int
+    public suspend fun settlePending(
+        pending: PendingRecord,
+        completed: AgentCommit.CompletedTool?,
+        trailingCommits: List<AgentCommit> = emptyList(),
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)? = null,
+    ): Int
 
     /**
      * Delegates to [MutableKodexAgentStorage.replacePendingIfAt] with both active durable clocks.

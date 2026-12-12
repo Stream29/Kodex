@@ -23,6 +23,7 @@ public interface HookDialogRenderer {
     public fun Details(
         hook: NotificationHook,
         environments: List<EnvironmentDescriptor>,
+        operationError: String?,
         onDismiss: () -> Unit,
         onEdit: () -> Unit,
         onDelete: () -> Unit,
@@ -32,6 +33,7 @@ public interface HookDialogRenderer {
     public fun Deleting(
         hook: NotificationHook,
         error: String?,
+        deleting: Boolean,
         onDismiss: () -> Unit,
         onConfirm: () -> Unit,
     ): Unit
@@ -74,6 +76,7 @@ public expect fun HookEditorContent(
 public expect fun HookDetailsContent(
     hook: NotificationHook,
     environments: List<EnvironmentDescriptor>,
+    operationError: String? = null,
     onDismiss: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
@@ -84,6 +87,7 @@ public expect fun HookDetailsContent(
 public expect fun HookDeleteContent(
     hook: NotificationHook,
     error: String?,
+    deleting: Boolean = false,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
     frame: @Composable (title: String, onDismiss: () -> Unit, content: @Composable () -> Unit) -> Unit,

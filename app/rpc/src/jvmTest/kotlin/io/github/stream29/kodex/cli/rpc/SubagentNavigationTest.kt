@@ -105,7 +105,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             assertTrue(application.closeTab(view))
             assertSame(childTab, application.navigation.value.selectedTab)
             assertSame(selected, childTab.agent.value)
-            services.global.archiveSession(root.rootAgentId)
+            services.agent.completeAgent(root.rootAgentId, io.github.stream29.kodex.rpc.contract.http.BusinessRequests.CompleteAgent())
             application.returnToParent(selectedTarget(), AgentParentAnchor.Creation)
             val reopened = assertNotNull(application.navigation.value.selectedTab)
             assertEquals(root.rootAgentId, reopened.agentId)
@@ -250,7 +250,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
         frontend {
             SystemCoroutineFileSystem.createDirectories(home)
             val root = services.global.spawnFixtureSession(home.toString())
-            services.global.archiveSession(root)
+            services.agent.completeAgent(root, io.github.stream29.kodex.rpc.contract.http.BusinessRequests.CompleteAgent())
             val tab = application.openAgent(root)
             assertSame(tab, application.openAgent(root))
             assertEquals(listOf(tab), application.navigation.value.builtInTabs)

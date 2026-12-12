@@ -6,21 +6,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.TurnError
-import io.github.stream29.kodex.app.agent.contract.ComposerDependencies
-import io.github.stream29.kodex.app.agent.contract.ComposerFailureReporter
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
-import io.github.stream29.kodex.app.agent.contract.ComposerRequestInputPort
-import io.github.stream29.kodex.app.agent.contract.ComposerRequestInputPresentation
-import io.github.stream29.kodex.app.agent.contract.ComposerRuntimePort
-import io.github.stream29.kodex.app.agent.contract.ComposerSubmitPort
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.session.contract.DraftProviderSelection
 import io.github.stream29.kodex.app.session.contract.NewSessionDraftSettings
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
-import io.github.stream29.kodex.cli.agent.createComposerViewModel
+import io.github.stream29.kodex.cli.agent.createComposerDraft
 import io.github.stream29.kodex.cli.newsession.NewSessionDraftPort
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -42,9 +34,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 
@@ -63,7 +55,6 @@ public actual class RpcSessionDraft actual constructor(
         val environmentId: String,
         val path: String,
         val revision: Long,
-        val lastEnvironmentId: String,
         val providerOverride: DraftProviderSelection? = null,
         val environmentEdited: Boolean = false,
     ) {
@@ -72,8 +63,7 @@ public actual class RpcSessionDraft actual constructor(
         }
     }
     private val location = MutableStateFlow(
-        DraftLocation(seedEnvironmentId, defaultPath(seedEnvironmentId), 0,
-            seedEnvironmentId.ifEmpty { preferredEnvironmentId }),
+        DraftLocation(seedEnvironmentId, defaultPath(seedEnvironmentId), 0),
     )
     private val owner = SupervisorJob(requireNotNull(ownerScope.coroutineContext[Job]) {
         "A draft requires an explicit coroutine owner."
@@ -93,26 +83,7 @@ public actual class RpcSessionDraft actual constructor(
             requestUserInputMode = defaults.requestUserInputMode,
         )
 
-    actual override val composer: ComposerViewModel = createComposerViewModel(
-        ownerId = ComposerOwnerId("session-draft"),
-        dependencies = object : ComposerDependencies {
-            override val runtime = object : ComposerRuntimePort {
-                override val running = MutableStateFlow(false)
-                override val controlsSnapshot = MutableStateFlow(ControlsSnapshot(0L, emptyList()))
-                override val turnErrors = emptyFlow<TurnError>()
-            }
-            override val submit = ComposerSubmitPort { _, _ ->
-                error("A draft must be submitted through its New Session owner.")
-            }
-            override val requestInput = object : ComposerRequestInputPort {
-                override val presentation = MutableStateFlow<ComposerRequestInputPresentation>(
-                    ComposerRequestInputPresentation.None,
-                )
-            }
-            override val failures = ComposerFailureReporter { _, _ -> }
-        },
-        ownerScope = composerScope,
-    )
+    actual override val composer: ComposerViewModel = createComposerDraft(ComposerOwnerId("session-draft"), composerScope)
     private var closed = false
 
     init {
@@ -129,15 +100,12 @@ public actual class RpcSessionDraft actual constructor(
     private fun reconcileEnvironment(online: List<String>, defaults: KodexNewSessionSettings): DraftLocation {
         while (true) {
             val before = location.value
-            val environmentId = when {
-                !before.environmentEdited -> defaultEnvironment(defaults, online)
-                providerFor(defaults, before).let { (it as? DraftProviderSelection.Selected)?.configuration is AgentProviderConfig.Acp } ->
-                    before.environmentId
-                else -> chooseEnvironment(online, before.lastEnvironmentId)
-            }
+            // A selected workspace remains the target when its daemon disconnects.
+            if (before.environmentEdited) return before
+            val environmentId = defaultEnvironment(defaults, online)
             if (environmentId == before.environmentId) return before
             val next = before.next(environmentId, defaultPath(environmentId))
-                .copy(providerOverride = if (before.environmentEdited || before.providerOverride != null) {
+                .copy(providerOverride = if (before.providerOverride != null) {
                     before.providerAfterMove(defaults, environmentId)
                 } else null)
             if (location.compareAndSet(before, next)) return next
@@ -171,8 +139,7 @@ public actual class RpcSessionDraft actual constructor(
 
     private fun DraftLocation.next(environmentId: String, path: String): DraftLocation {
         check(revision < Long.MAX_VALUE) { "Working directory revisions exhausted." }
-        return copy(environmentId = environmentId, path = path, revision = revision + 1,
-            lastEnvironmentId = environmentId.ifEmpty { lastEnvironmentId })
+        return copy(environmentId = environmentId, path = path, revision = revision + 1)
     }
 
     private fun checkOpen() {
@@ -231,13 +198,13 @@ public actual class RpcSessionDraft actual constructor(
 
     actual override fun updateWorkingDirectory(path: String) {
         checkOpen()
-        location.update { it.next(it.environmentId, path) }
+        location.update { it.next(it.environmentId, path).copy(environmentEdited = it.environmentId.isNotBlank()) }
     }
 
     actual override fun updateEnvironmentAndDirectory(environmentId: String, path: String) {
         checkOpen()
         val normalized = environmentId.trim()
-        if (normalized !in environments.value.onlineIds()) return
+        if (normalized.isEmpty()) return
         location.update { current ->
             current.next(normalized, path).copy(environmentEdited = true,
                 providerOverride = current.providerAfterMove(global.settings.value.newSession, normalized))
@@ -247,16 +214,17 @@ public actual class RpcSessionDraft actual constructor(
     actual override suspend fun selectEnvironment(environmentId: String) {
         checkOpen()
         val normalized = environmentId.trim()
-        if (normalized !in environments.value.onlineIds()) return
-        val previous = location.value
-        if (previous.environmentId == normalized) return
-        val next = previous.next(normalized, "~").copy(environmentEdited = true,
-            providerOverride = previous.providerAfterMove(global.settings.value.newSession, normalized))
-        if (location.compareAndSet(previous, next)) resolveHome(next)
+        if (normalized.isEmpty()) return
+        val next = location.updateAndGet { previous ->
+            if (previous.environmentId == normalized) previous.copy(environmentEdited = true)
+            else previous.next(normalized, "~").copy(environmentEdited = true,
+                providerOverride = previous.providerAfterMove(global.settings.value.newSession, normalized))
+        }
+        resolveHome(next)
     }
 
     private suspend fun resolveHome(expected: DraftLocation) {
-        if (expected.environmentId.isBlank() || expected.path != "~") return
+        if (expected.path != "~" || expected.environmentId !in environments.value.onlineIds()) return
         val validated = try {
             views.validateDirectory(
                 DirectoryQuery(path = "~", launchBaseDirectory = "", environmentId = expected.environmentId),

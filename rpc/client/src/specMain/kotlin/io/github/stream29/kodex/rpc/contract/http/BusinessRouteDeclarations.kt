@@ -56,6 +56,14 @@ internal val providerUrl = BusinessUrl(
     BusinessParameters.Provider.serializer(),
     path = listOf(BusinessUrlField("providerId", BusinessToken.ProviderId)),
 )
+internal val acpClientUrl = BusinessUrl(
+    BusinessParameters.AcpClient.serializer(),
+    path = listOf(BusinessUrlField("clientId", BusinessToken.ProviderId)),
+)
+internal val environmentUrl = BusinessUrl(
+    BusinessParameters.Environment.serializer(),
+    path = listOf(BusinessUrlField("environmentId", BusinessToken.EnvironmentId)),
+)
 internal fun <P, B, R> BusinessOperation.route(
     method: BusinessHttpMethod,
     url: BusinessUrl<P>,

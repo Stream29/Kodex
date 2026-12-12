@@ -17,8 +17,7 @@ import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.client.contract.OpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.tool.contract.Tool
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
-import io.github.stream29.kodex.utils.shellclient.ShellSettings
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Clock
 
@@ -33,10 +32,9 @@ public class KodexAgentDependencies(
     public val client: OpenAiClient,
     public val modelCatalog: OpenAiModelCatalogStore,
     public val contextSettings: StateFlow<AgentContextSettings>,
-    public val shellSettings: StateFlow<ShellSettings>,
     public val clock: Clock = Clock.System,
     public val turnStore: TurnStore? = null,
-    public val toolSetFactory: ((state: KodexAgentState, dependencies: KodexAgentDependencies, invocationId: String) -> Pair<List<Tool>, UnifiedExecClient>?)? = null,
+    public val toolSetFactory: ((state: KodexAgentState, dependencies: KodexAgentDependencies, invocationId: String) -> Pair<List<Tool>, SpawnTerminalClient>?)? = null,
     public val remoteContextProvider: (suspend (agentId: AgentId, cwd: AgentCwd, sources: AgentContextSourceSettings) -> RemoteContextScan?)? = null,
     public val additionalToolSpecs: List<ToolSpec> = emptyList(),
     public val registeredEnvironmentNames: () -> Map<String, String> = { emptyMap() },
@@ -44,6 +42,8 @@ public class KodexAgentDependencies(
     public val modelResolver: ((providerId: String, model: OpenAiModelId) -> ModelInfo)? = null,
     /** Creates a resident ACP provider for a target binding, without attaching a remote session. */
     public val acpProviderFactory: AcpProviderFactory? = null,
+    /** Reads the stored root-to-Agent ancestry for prompt projection. */
+    public val loadAgentPath: (suspend (AgentId) -> List<Int>)? = null,
 ) : AutoCloseable {
     /**
      * Stops higher-level consumers before closing the OpenAI client they use.

@@ -12,9 +12,6 @@ import io.github.stream29.kodex.mcp.contract.McpOAuthClient
 import io.github.stream29.kodex.mcp.contract.McpOAuthConfiguration
 import io.github.stream29.kodex.mcp.contract.McpSecret
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellType
-import kotlinx.io.files.Path
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -27,7 +24,6 @@ val settingsModelsTest by testSuite {
 
     test("backend settings round trip complete MCP credentials without frontend fields") {
         val settings = BackendSettings(
-            shell = Shell(ShellType.Bash, Path("/bin/bash")),
             contextSources = AgentContextSourceSettings(
                 customSources = listOf(AgentContextCustomSource("/test/context")),
             ),
@@ -60,7 +56,7 @@ val settingsModelsTest by testSuite {
         )
         val encoded = json.encodeToJsonElement(BackendSettings.serializer(), settings)
         assertEquals(
-            setOf("toolRouting", "shell", "contextSources", "newSession", "sessionTitle", "mcpServers", "hooks"),
+            setOf("toolRouting", "contextSources", "newSession", "sessionTitle", "mcpServers", "hooks"),
             encoded.jsonObject.keys,
         )
         for (secret in listOf(

@@ -7,7 +7,10 @@ package io.github.stream29.kodex.app.ui.browser
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -41,55 +44,75 @@ private const val MONO_REG_BYTES = 264_860L
 private const val MONO_BOLD_BYTES = 268_484L
 private const val NOTO_MATH_BYTES = 1_015_396L
 private const val TOTAL_PACKAGED_FONT_BYTES = NOTO_SC_BYTES + MONO_REG_BYTES + MONO_BOLD_BYTES + NOTO_MATH_BYTES
+private val successfullyLoadedFontAssets = mutableMapOf<String, LoadedFontBytes>()
 
 @Composable
 public actual fun BrowserTheme(content: @Composable () -> Unit) {
     val resolver = LocalFontFamilyResolver.current
+    val canFetch = canFetchBrowserResources()
+    val expectedBytes = if (canFetch) TOTAL_PACKAGED_FONT_BYTES else TOTAL_PACKAGED_FONT_BYTES - NOTO_MATH_BYTES
+    val initial = FontStatus.Loading(0L, expectedBytes, "Loading interface fonts…")
+    var attempt by remember { mutableIntStateOf(0) }
     val status by produceState<FontStatus>(
-        FontStatus.Loading(0L, TOTAL_PACKAGED_FONT_BYTES, "Loading interface fonts…"),
-        resolver,
+        initial, resolver, attempt,
     ) {
+        value = initial
         try {
             var completedBeforeCurrent = 0L
-            var totalBytes = TOTAL_PACKAGED_FONT_BYTES
-            val canFetch = canFetchBrowserResources()
+            var totalBytes = expectedBytes
 
-            suspend fun loadAsset(path: String, fallbackSize: Long, stage: String): ByteArray {
+            suspend fun loadAsset(path: String, fallbackSize: Long, stage: String): LoadedFontBytes {
+                successfullyLoadedFontAssets[path]?.let { cached ->
+                    completedBeforeCurrent += cached.size.toLong()
+                    value = FontStatus.Loading(completedBeforeCurrent.coerceAtMost(totalBytes), totalBytes, stage)
+                    return cached
+                }
                 var assetExpected = fallbackSize
                 var assetLoaded = 0L
-                val bytes = if (canFetch) {
-                    val arr = fetchBytesWithProgress(
-                        url = resolveDomResourceUri(Res.getUri(path)),
-                        onTotal = { actual ->
-                            if (actual > 0) {
-                                totalBytes = (totalBytes - assetExpected + actual.toLong()).coerceAtLeast(1L)
-                                assetExpected = actual.toLong()
-                                value = FontStatus.Loading(
-                                    (completedBeforeCurrent + assetLoaded).coerceAtMost(totalBytes),
-                                    totalBytes,
-                                    stage,
-                                )
-                            }
-                        },
-                        onChunk = { delta ->
-                            assetLoaded += delta.toLong()
-                            val loaded = (completedBeforeCurrent + assetLoaded).coerceAtMost(totalBytes)
-                            value = FontStatus.Loading(loaded, totalBytes, stage)
-                        },
-                    ).await<Int8Array>()
-                    ByteArray(arr.length) { arr[it] }
-                } else {
-                    Res.readBytes(path)
+                val bytes = try {
+                    if (canFetch) {
+                        val controller = newFontFetchController()
+                        try {
+                            LoadedFontBytes(browser = fetchBytesWithProgress(
+                                url = resolveDomResourceUri(Res.getUri(path)),
+                                controller = controller,
+                                onTotal = { actual ->
+                                    totalBytes = (totalBytes - assetExpected + actual.toLong()).coerceAtLeast(1L)
+                                    assetExpected = actual.toLong()
+                                    value = FontStatus.Loading(
+                                        (completedBeforeCurrent + assetLoaded).coerceAtMost(totalBytes),
+                                        totalBytes,
+                                        stage,
+                                    )
+                                },
+                                onChunk = { delta ->
+                                    assetLoaded += delta.toLong()
+                                    val loaded = (completedBeforeCurrent + assetLoaded).coerceAtMost(totalBytes)
+                                    value = FontStatus.Loading(loaded, totalBytes, stage)
+                                },
+                            ).await<Int8Array>())
+                        } finally {
+                            abortFontFetch(controller)
+                        }
+                    } else {
+                        LoadedFontBytes(packaged = Res.readBytes(path))
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    throw IllegalStateException("Could not load $path.", failure)
                 }
                 if (bytes.size.toLong() != assetExpected) {
                     totalBytes = (totalBytes - assetExpected + bytes.size.toLong()).coerceAtLeast(1L)
                 }
+                successfullyLoadedFontAssets[path] = bytes
                 completedBeforeCurrent += bytes.size.toLong()
                 value = FontStatus.Loading(completedBeforeCurrent.coerceAtMost(totalBytes), totalBytes, stage)
                 return bytes
             }
 
-            val scBytes = loadAsset("font/noto_sans_sc.ttf", NOTO_SC_BYTES, "Loading interface fonts…")
+            val sc = loadAsset("font/noto_sans_sc.ttf", NOTO_SC_BYTES, "Loading interface fonts…")
+            val scBytes = sc.forCompose()
             val scNormal = Font(
                 "NotoSansSC", scBytes,
                 weight = FontWeight.Normal,
@@ -111,9 +134,9 @@ public actual fun BrowserTheme(content: @Composable () -> Unit) {
                 variationSettings = FontVariation.Settings(FontVariation.weight(700)),
             )
             val sansFamily = FontFamily(scNormal, scMedium, scSemiBold, scBold)
-            val monoRegBytes = loadAsset("font/jetbrains_mono_regular.ttf", MONO_REG_BYTES, "Loading monospace & math fonts…")
-            val monoBoldBytes = loadAsset("font/jetbrains_mono_bold.ttf", MONO_BOLD_BYTES, "Loading monospace & math fonts…")
-            val mathBytes = loadAsset("font/noto_sans_math.ttf", NOTO_MATH_BYTES, "Loading monospace & math fonts…")
+            val monoRegBytes = loadAsset("font/jetbrains_mono_regular.ttf", MONO_REG_BYTES, "Loading monospace fonts…").forCompose()
+            val monoBoldBytes = loadAsset("font/jetbrains_mono_bold.ttf", MONO_BOLD_BYTES, "Loading monospace fonts…").forCompose()
+            val math = if (canFetch) loadAsset("font/noto_sans_math.ttf", NOTO_MATH_BYTES, "Loading math font…") else null
             val monoFamily = FontFamily(
                 Font("JetBrainsMono", monoRegBytes, weight = FontWeight.Normal),
                 Font("JetBrainsMono", monoBoldBytes, weight = FontWeight.Medium),
@@ -124,13 +147,13 @@ public actual fun BrowserTheme(content: @Composable () -> Unit) {
             value = FontStatus.Loading(totalBytes, totalBytes, "Initializing renderer…")
             resolver.preload(sansFamily)
             resolver.preload(monoFamily)
-            resolver.preload(FontFamily(Font("NotoSansMath", mathBytes)))
-            if (canFetch) domFonts.await()
+            if (math != null) loadDomFonts(requireNotNull(sc.browser), requireNotNull(math.browser)).await()
             value = FontStatus.Ready(sansFamily, monoFamily)
+            successfullyLoadedFontAssets.clear()
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (_: Exception) {
-            value = FontStatus.Failed
+        } catch (failure: Exception) {
+            value = FontStatus.Failed(failure)
         }
     }
     val ready = status as? FontStatus.Ready
@@ -145,13 +168,47 @@ public actual fun BrowserTheme(content: @Composable () -> Unit) {
                 when (val current = status) {
                     is FontStatus.Ready -> content()
                     is FontStatus.Loading -> BrowserLoadingProgress(current.loadedBytes, current.totalBytes, current.stage)
-                    FontStatus.Failed -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Text("Unable to load packaged fonts. Reload the page to retry.")
-                    }
+                    is FontStatus.Failed -> BrowserFontFailure(current.cause) { attempt++ }
                 }
             }
         }
     }
+}
+
+@Composable
+private fun BrowserFontFailure(cause: Throwable, retry: () -> Unit) {
+    Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
+        Column(
+            Modifier.widthIn(max = 540.dp).fillMaxWidth().verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text("Could not load packaged fonts", style = MaterialTheme.typography.titleMedium)
+            Button(onClick = retry) { Text("Retry font loading") }
+            SelectionContainer {
+                Text(remember(cause) { cause.fontDiagnostic() }, color = MaterialTheme.colorScheme.error)
+            }
+        }
+    }
+}
+
+private fun Throwable.fontDiagnostic(): String {
+    val visited = mutableSetOf<Throwable>()
+    val diagnostics = mutableListOf<String>()
+    var failure: Throwable? = this
+    while (failure != null && visited.add(failure)) {
+        diagnostics += protectFontDiagnostic(failure.toString())
+        failure = failure.cause
+    }
+    return diagnostics.joinToString("\nCaused by: ")
+}
+
+private fun protectFontDiagnostic(text: String): String = js(
+    "globalThis.kodexBrowserAuth?.diagnosticText(text) ?? text",
+)
+
+private class LoadedFontBytes(val browser: Int8Array? = null, private val packaged: ByteArray? = null) {
+    val size: Int get() = browser?.length ?: requireNotNull(packaged).size
+    fun forCompose(): ByteArray = browser?.let { arr -> ByteArray(arr.length) { arr[it] } } ?: requireNotNull(packaged)
 }
 
 @Composable
@@ -209,7 +266,7 @@ private fun formatByteSize(bytes: Long, preferMb: Boolean = false): String {
 private sealed interface FontStatus {
     data class Loading(val loadedBytes: Long, val totalBytes: Long, val stage: String) : FontStatus
     data class Ready(val sansFamily: FontFamily, val monoFamily: FontFamily) : FontStatus
-    data object Failed : FontStatus
+    data class Failed(val cause: Throwable) : FontStatus
 }
 
 private val BrowserLightColors = lightColorScheme(
@@ -274,14 +331,6 @@ private fun browserTypography(family: FontFamily): Typography {
     )
 }
 
-private val domFonts by lazy {
-    loadDomFonts(
-        resolveDomResourceUri(Res.getUri("font/noto_sans_sc.ttf")),
-        resolveDomResourceUri(Res.getUri("font/noto_sans_math.ttf")),
-        resolveDomResourceUri(Res.getUri("font/jetbrains_mono_regular.ttf")),
-    )
-}
-
 // The pinned resource helper appends to location.href, including an explicit index.html.
 private fun resolveDomResourceUri(uri: String): String = js("""
     new URL(uri.startsWith(location.href) ? uri.slice(location.href.length) : uri, document.baseURI).href
@@ -291,34 +340,56 @@ private fun canFetchBrowserResources(): Boolean = js(
     """typeof fetch === "function" && typeof document !== "undefined" && typeof location !== "undefined"""",
 )
 
+private fun newFontFetchController(): JsAny = js("new AbortController()")
+
+private fun abortFontFetch(controller: JsAny): Unit = js("controller.abort()")
+
 private fun fetchBytesWithProgress(
     url: String,
+    controller: JsAny,
     onTotal: (Int) -> Unit,
     onChunk: (Int) -> Unit,
 ): Promise<Int8Array> = js("""
     (async () => {
-        const response = await fetch(url);
-        if (!response.ok) throw new Error("HTTP " + response.status);
+        const signal = controller.signal;
+        const response = await fetch(url, { signal });
+        if (!response.ok) {
+            const requestId = response.headers.get("X-Request-Id");
+            const summary = url + ": HTTP " + response.status +
+                (response.statusText ? " " + response.statusText : "") +
+                (requestId ? "; requestId: " + requestId : "");
+            let detail;
+            try {
+                detail = await response.text();
+            } catch (cause) {
+                throw new Error(summary + ": Could not read response.", { cause });
+            }
+            throw new Error(detail.trim() ? summary + ": " + detail : summary);
+        }
         const encoding = response.headers.get("Content-Encoding");
         const header = !encoding || encoding.toLowerCase() === "identity" ? response.headers.get("Content-Length") : null;
         const contentLength = header ? parseInt(header, 10) : 0;
-        if (contentLength > 0) onTotal(contentLength);
+        if (!signal.aborted && contentLength > 0) onTotal(contentLength);
         if (!response.body || typeof response.body.getReader !== "function") {
             const buf = new Int8Array(await response.arrayBuffer());
-            onChunk(buf.length);
+            if (!signal.aborted) onChunk(buf.length);
             return buf;
         }
         const reader = response.body.getReader();
         const chunks = [];
         let received = 0;
-        while (true) {
-            const step = await reader.read();
-            if (step.done) break;
-            if (step.value && step.value.byteLength > 0) {
-                chunks.push(step.value);
-                received += step.value.byteLength;
-                onChunk(step.value.byteLength);
+        try {
+            while (true) {
+                const step = await reader.read();
+                if (step.done) break;
+                if (step.value && step.value.byteLength > 0) {
+                    chunks.push(step.value);
+                    received += step.value.byteLength;
+                    if (!signal.aborted) onChunk(step.value.byteLength);
+                }
             }
+        } finally {
+            reader.releaseLock();
         }
         const merged = new Uint8Array(received);
         let offset = 0;
@@ -330,10 +401,22 @@ private fun fetchBytesWithProgress(
     })()
 """)
 
-private fun loadDomFonts(sc: String, math: String, mono: String): Promise<JsAny?> = js("""
-    Promise.all([
-        new FontFace("Kodex Browser SC", "url('" + sc + "')", {weight:"100 900"}).load(),
-        new FontFace("Kodex Browser Math", "url('" + math + "')").load(),
-        new FontFace("Kodex Browser Mono", "url('" + mono + "')").load()
-    ]).then(fonts => { fonts.forEach(font => document.fonts.add(font)); return null; })
+private fun loadDomFonts(sc: Int8Array, math: Int8Array): Promise<JsAny?> = js("""
+    (async () => {
+        async function load(family, bytes, options) {
+            try {
+                return await new FontFace(family, bytes, options).load();
+            } catch (cause) {
+                throw new Error("Could not register " + family + ".", { cause });
+            }
+        }
+        const fonts = await Promise.all([
+            load("Kodex Browser SC", sc, { weight: "100 900" }),
+            load("Kodex Browser Math", math)
+        ]);
+        for (const font of fonts) {
+            if (![...document.fonts].some(registered => registered.family === font.family)) document.fonts.add(font);
+        }
+        return null;
+    })()
 """)

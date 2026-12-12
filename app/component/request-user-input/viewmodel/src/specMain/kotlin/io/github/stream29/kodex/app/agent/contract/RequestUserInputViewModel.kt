@@ -89,8 +89,6 @@ public sealed interface RequestUserInputState {
     public data class Pending(
         public val askId: AskId,
         public val arguments: RequestUserInputArgs,
-        /** True for `ask create --wait`; false for answers that can wake or resume an offline Agent. */
-        public val waitForAnswer: Boolean,
         public val answers: Map<String, RequestUserInputDraftAnswer> = emptyMap(),
         public val revision: Long = 0,
         public val submission: RequestUserInputSubmissionState =
@@ -148,10 +146,10 @@ public interface RequestUserInputViewModel : AutoCloseable {
     ): Boolean
 
     /**
-     * Selects an empty free-form draft (or toggles Other for a multi-select question) for a
-     * question allowing Other, and increments revision. False for closed/stale/frozen entries,
-     * absent question or disallowed Other. Clears Failed; option-less questions instead accept
-     * direct [updateFreeForm].
+     * Activates the Other draft on a question with choices, or toggles it for a multi-select
+     * question. Text is kept on reselection or across a toggle off/on. An unchanged selection
+     * in Editing does not advance revision. Clears Failed. False for closed/stale/frozen entries,
+     * absent question or a question without choices (which accepts direct [updateFreeForm]).
      * @throws IllegalStateException if an admitted edit exhausts the revision counter.
      */
     public fun selectOther(
@@ -178,10 +176,11 @@ public interface RequestUserInputViewModel : AutoCloseable {
      * HTTP 202 freezes the draft until a parallel AskUser update or a matching live error.
      * This never waits for a Turn or for a queued Steer to settle.
      *
-     * Cancelling the caller only stops awaiting accepted work. Owner/dependency cancellation
-     * propagates and retains Submitting until projection replacement or close. Ordinary
-     * failure retains the exact draft as Failed if still current; late receipts/errors
-     * cannot replace a newer state's snapshot. There is no automatic retry.
+     * Cancelling the caller only stops awaiting owner work. Owner/dependency cancellation
+     * propagates and releases Submitting: the owner closes the view model, or the still-current
+     * draft becomes Failed with its command ID available for unchanged retry. Ordinary failure
+     * also retains the current draft as Failed. Late completions cannot replace a newer
+     * snapshot. There is no automatic retry.
      *
      * @throws CancellationException if the caller, owner or dependency is cancelled.
      * @throws IllegalStateException if an admitted transition exhausts revisions.
@@ -225,10 +224,6 @@ public interface RequestUserInputDependencies {
     ): TurnControlAccepted
 }
 
-/** Whether the host must offer a free-form answer for this question. */
-public val RequestUserInputQuestion.allowsOtherAnswer: Boolean
-    get() = isOther || options.orEmpty().isNotEmpty()
-
 /** Whether [label] is currently selected in this draft (single- or multi-select). */
 public fun RequestUserInputDraftAnswer?.isOptionSelected(label: String): Boolean = when (this) {
     is RequestUserInputDraftAnswer.Option -> this.label == label
@@ -248,7 +243,7 @@ public val RequestUserInputDraftAnswer?.isOtherSelected: Boolean
 public val RequestUserInputDraftAnswer?.freeFormText: String
     get() = when (this) {
         is RequestUserInputDraftAnswer.FreeForm -> text
-        is RequestUserInputDraftAnswer.MultiSelect -> otherText
+        is RequestUserInputDraftAnswer.MultiSelect -> if (otherSelected) otherText else ""
         is RequestUserInputDraftAnswer.Option, null -> ""
     }
 

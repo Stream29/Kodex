@@ -49,7 +49,7 @@ val pgTestEnvNames = listOf(
 )
 
 tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
-    for (name in listOf("agent-control-settlements", "agent-cwd-and-provider-config", "require-responses-provider-id", "v6-to-v7")) {
+    for (name in listOf("agent-control-settlements", "agent-cwd-and-provider-config", "require-responses-provider-id", "v6-to-v7", "v7-to-v8")) {
         val migration = rootProject.layout.projectDirectory.file("scripts/maintenance/$name.sql")
         inputs.file(migration).withPathSensitivity(PathSensitivity.RELATIVE)
         systemProperty("kodex.test.migration.$name", migration.asFile.absolutePath)

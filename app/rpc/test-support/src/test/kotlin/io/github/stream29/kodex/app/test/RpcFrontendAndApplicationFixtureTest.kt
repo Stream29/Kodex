@@ -88,7 +88,7 @@ val rpcFrontendAndApplicationFixtureTest by testSuite(compartment = { TestCompar
             try {
                 val id = assertNotNull(seededId)
                 val session = fixture.sessions.open(id)
-                assertEquals("Seeded Session", session.settings.first { it.name == "Seeded Session" }.name)
+                assertEquals("Seeded Session", session.name.first { it == "Seeded Session" })
             } finally {
                 fixture.closeAndJoin()
             }
@@ -109,7 +109,7 @@ val rpcFrontendAndApplicationFixtureTest by testSuite(compartment = { TestCompar
                 )
                 store.backendStore.update {
                     it.copy(
-                        sessionTitle = it.sessionTitle.copy(enabled = false),
+                        sessionTitle = it.sessionTitle.copy(providerId = null),
                         newSession = it.newSession.copy(
                             providerConfig = (it.newSession.providerConfig as AgentProviderSelection.Responses)
                                 .copy(model = OpenAiModelId("test-model")),

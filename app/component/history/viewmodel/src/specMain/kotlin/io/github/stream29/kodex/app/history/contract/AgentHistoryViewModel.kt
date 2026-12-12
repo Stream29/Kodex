@@ -2,15 +2,13 @@ package io.github.stream29.kodex.app.history.contract
 
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
-
-/** Empty map flow used by fake [AgentHistoryViewModel] implementations without an environment catalog. */
-public expect fun defaultHistoryEnvironmentNamesState(): StateFlow<Map<String, String>>
 
 /** Default revert/fork capability flow used by callers and fakes that do not gate on runner kind. */
 public expect fun defaultHistoryCanRevertAndForkState(): StateFlow<Boolean>
@@ -231,10 +229,6 @@ public interface AgentHistoryViewModel : AutoCloseable {
     /** Elapsed duration of the currently active turn, rendered by the composer. */
     public val activeTurnDuration: StateFlow<Duration?>
 
-    /** Registered environment display names keyed by environment ID for `set_cwd` history projection. */
-    public val environmentNames: StateFlow<Map<String, String>>
-        get() = defaultHistoryEnvironmentNamesState()
-
     /** Whether this binding supports Revert / Edit / Fork, independent of current runtime availability. */
     public val canRevertAndFork: StateFlow<Boolean>
         get() = defaultHistoryCanRevertAndForkState()
@@ -279,6 +273,14 @@ public interface AgentHistoryViewModel : AutoCloseable {
     public fun contains(generation: Long, storageIndex: Int): Boolean
 
     /**
+     * Reads the recorded patches in the turn containing this materialized patch row, oldest
+     * first. This does not expand rows or read workspace files. An open turn is bounded by the
+     * head observed at invocation. Implementations without a recorded history source return none.
+     * @throws IllegalStateException if the captured row or history generation is no longer current.
+     */
+    public suspend fun readTurnPatches(generation: Long, patchIndex: Int): List<StablePatch> = emptyList()
+
+    /**
      * Restores follow intent and loads the latest bounded window before publishing a Latest
      * effect. Requests coalesce to the newest pending navigation even while reads are blocked
      * and the bounded command buffer is full. Cache-nonce invalidation precedes navigation for
@@ -307,6 +309,9 @@ public interface AgentHistoryViewModel : AutoCloseable {
     public fun requestScrollToAnchor(storageIndex: Int, generation: Long, isCurrent: () -> Boolean) {
         if (historyItems.value.generation == generation && isCurrent()) requestScrollToStorageIndex(storageIndex)
     }
+
+    /** Retries the latest failed structural load, paging step, navigation, or pending-tool read. */
+    public fun retry(): Unit {}
 
     /**
      * Releases cached payloads and Work Group children, closes the command loop, and cancels the

@@ -15,6 +15,7 @@ import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
+import io.github.stream29.kodex.agentsession.contract.getAgentAncestry
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
 import io.github.stream29.kodex.agentsession.inmemory.InMemoryScheduleRepository
 import io.github.stream29.kodex.agentsession.inmemory.InMemorySessionStore
@@ -29,6 +30,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
@@ -76,10 +78,13 @@ import io.github.stream29.kodex.rpc.models.SubagentSummary
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.rpc.server.AgentInvocationVerifier
 import io.github.stream29.kodex.rpc.server.BackendAgentSqlService
+import io.github.stream29.kodex.rpc.server.BackendEnvironmentShells
 import io.github.stream29.kodex.rpc.server.BackendPersistence
+import io.github.stream29.kodex.rpc.server.BackendWorkspaceFiles
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupPage
 import io.github.stream29.kodex.rpc.server.BackendSessionGroupSummary
+import io.github.stream29.kodex.rpc.server.InMemoryBackendEnvironmentShells
 import io.github.stream29.kodex.rpc.server.OAuthLoopbackListener
 import io.github.stream29.kodex.rpc.server.StreamingContentReader
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
@@ -136,12 +141,14 @@ public fun createInMemoryBackendPersistence(
     checkAdmission: () -> Unit = {},
     additionalDaemons: List<String> = emptyList(),
     publishNotification: (Notification) -> Unit = {},
+    workspaceFiles: BackendWorkspaceFiles? = null,
 ): BackendPersistence = TestInMemoryBackendPersistence(
     owner = owner,
     dependencies = dependencies,
     checkAdmission = checkAdmission,
     additionalDaemons = additionalDaemons,
     publishNotification = publishNotification,
+    workspaceFiles = workspaceFiles,
 )
 
 /**
@@ -163,6 +170,7 @@ public suspend fun <R> withInMemoryBackendServices(
     providerRepository: ProviderRepository? = null,
     seedDefaultProvider: Boolean = true,
     seed: suspend CoroutineScope.(KodexSessionRepository) -> Unit = {},
+    workspaceFiles: BackendWorkspaceFiles? = null,
     block: suspend CoroutineScope.(BackendServices) -> R,
 ): R {
     var seededProviderId: String? = null
@@ -187,9 +195,6 @@ public suspend fun <R> withInMemoryBackendServices(
                 if (provider != null && provider.providerId == null) settings.copy(providerConfig = provider.copy(providerId = seededProviderId))
                 else settings
             },
-            sessionTitle = if (defaults.sessionTitle.providerId == null) {
-                defaults.sessionTitle.copy(providerId = seededProviderId)
-            } else defaults.sessionTitle,
         )
     } else {
         defaults
@@ -223,6 +228,7 @@ public suspend fun <R> withInMemoryBackendServices(
                 checkAdmission = admission,
                 additionalDaemons = additionalDaemons,
                 publishNotification = { notificationSink.get().invoke(it) },
+                workspaceFiles = workspaceFiles,
             ).also { persistence ->
                 owner.seed(persistence.sessionRepository)
             }
@@ -314,6 +320,7 @@ internal class TestInMemoryBackendPersistence(
     additionalDaemons: List<String> = emptyList(),
     private val publishNotification: (Notification) -> Unit = {},
     private val executionReconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
+    override val workspaceFiles: BackendWorkspaceFiles? = null,
 ) : BackendPersistence {
     private val persistenceScope = CoroutineScope(owner.coroutineContext.minusKey(Job) + SupervisorJob())
     private val drainMutex = Mutex()
@@ -348,7 +355,6 @@ internal class TestInMemoryBackendPersistence(
         client = dependencies.client,
         modelCatalog = dependencies.modelCatalog,
         contextSettings = dependencies.contextSettings,
-        shellSettings = dependencies.shellSettings,
         clock = dependencies.clock,
         turnStore = ownedTurnStore,
         remoteContextProvider = dependencies.remoteContextProvider,
@@ -358,10 +364,12 @@ internal class TestInMemoryBackendPersistence(
         modelResolver = dependencies.modelResolver,
         acpProviderFactory = dependencies.acpProviderFactory,
         toolSetFactory = dependencies.toolSetFactory,
+        loadAgentPath = ::loadAgentPath,
     ).withTestToolSet()
 
     internal val streamingStore: InMemoryStreamingStore = InMemoryStreamingStore(ownedTurnStore)
     override val streamingContentReader: StreamingContentReader get() = streamingStore
+    override val environmentShells: BackendEnvironmentShells = InMemoryBackendEnvironmentShells { daemons.value }
     override val invocationVerifier: AgentInvocationVerifier = AgentInvocationVerifier { _, _ -> true }
 
     private val schedules = InMemoryScheduleRepository()
@@ -392,6 +400,11 @@ internal class TestInMemoryBackendPersistence(
         delegate = delegateSessions,
         turnStore = ownedTurnStore,
     )
+
+    private suspend fun loadAgentPath(agentId: AgentId): List<Int> {
+        val agent = checkNotNull(delegateSessions.getAgentRecord(agentId)) { "Missing agent $agentId." }
+        return delegateSessions.getAgentAncestry(agent).map { it.value }
+    }
 
     override val answerTransaction: AskUserAnswerTransaction =
         AskUserAnswerTransaction { storage, askId, response ->
@@ -436,7 +449,7 @@ internal class TestInMemoryBackendPersistence(
                 providerConfig = summary.providerConfig,
                 status = if (running) TaskSessionStatus.Running else TaskSessionStatus.Idle,
                 running = running,
-                completed = summary.identity.completed,
+                completionStatus = summary.identity.completionStatus,
                 updatedAt = summary.updatedAt,
                 online = summary.cwd.environmentId in online,
             )
@@ -597,8 +610,10 @@ internal class TestInMemoryBackendPersistence(
             streamPublisher = streamingStore,
             executionReconfigureHooks = executionReconfigureHooks,
         )
+        val turnErrorSeen = kotlinx.coroutines.CompletableDeferred<Unit>()
         val errorCollector = persistenceScope.launch(start = CoroutineStart.UNDISPATCHED) {
             ownedTurnStore.subscribeTurnErrors(agentId).collect { turnError ->
+                turnErrorSeen.complete(Unit)
                 publishNotification(Notification.Stop.UnhandledError(record.rootAgentId, turnError.message, agentId))
             }
         }
@@ -621,7 +636,18 @@ internal class TestInMemoryBackendPersistence(
         } catch (cancelled: CancellationException) {
             if (stopping) throw cancelled
         } catch (failure: Exception) {
-            if (!stopping) {
+            val afterHead = storage.currentHead()
+            val wroteError = afterHead.revertClock == beforeHead.revertClock &&
+                afterHead.headIndex > beforeHead.headIndex &&
+                storage.getLastCommitsIn(
+                    (beforeHead.headIndex + 1)..afterHead.headIndex,
+                    setOf(AgentCommitType.Error),
+                    limit = 1,
+                    expectedRevertClock = afterHead.revertClock,
+                ).isNotEmpty()
+            if (wroteError) {
+                kotlinx.coroutines.withTimeoutOrNull(1_000L) { turnErrorSeen.await() }
+            } else if (!stopping && !turnErrorSeen.isCompleted) {
                 publishNotification(Notification.Stop.UnhandledError(record.rootAgentId, failure.message, agentId))
             }
         } finally {
@@ -753,13 +779,6 @@ private class StatelessSessionRepositoryAdapter(
     override suspend fun getAgentStorage(agentId: AgentId): MutableKodexAgentStorage? =
         delegate.storageOrNull(agentId)?.let { PublishingStorage(agentId, it, turnStore) }
 
-    override suspend fun isManuallyRenamed(rootAgentId: AgentId): Boolean =
-        delegate.isManuallyRenamed(rootAgentId)
-
-    override suspend fun markManuallyRenamed(rootAgentId: AgentId) {
-        delegate.markManuallyRenamed(rootAgentId)
-    }
-
     override suspend fun openAgent(agentId: AgentId): KodexAgentSession? =
         throw UnsupportedOperationException("Stateless in-memory fixture has no resident sessions.")
 
@@ -792,13 +811,23 @@ private class PublishingStorage(
         timestamp: Instant,
     ): Int = delegate.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp).also { publish() }
 
+    override suspend fun addPendingIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        pending: PendingRecord,
+        timestamp: Instant,
+    ): Int = delegate.addPendingIfAt(revertClock, turnClock, pending, timestamp).also { publish() }
+
     override suspend fun settlePendingIfAt(
         revertClock: RevertClock,
         turnClock: TurnClock,
         pending: PendingRecord,
         completed: AgentCommit.CompletedTool?,
         timestamp: Instant,
-    ): Int = delegate.settlePendingIfAt(revertClock, turnClock, pending, completed, timestamp).also { publish() }
+        trailingCommits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+    ): Int = delegate.settlePendingIfAt(revertClock, turnClock, pending, completed, timestamp, trailingCommits, patchSettings)
+        .also { publish() }
 
     override suspend fun replacePendingIfAt(
         revertClock: RevertClock,
@@ -807,6 +836,15 @@ private class PublishingStorage(
         newPending: PendingRecord,
         timestamp: Instant,
     ): Int = delegate.replacePendingIfAt(revertClock, turnClock, oldPending, newPending, timestamp).also { publish() }
+
+    override suspend fun patchSettingsIfAt(
+        expectedRevertClock: RevertClock,
+        expectedTurnClock: TurnClock?,
+        trailingCommits: List<AgentCommit>,
+        timestamp: Instant,
+        transform: (KodexAgentSettings) -> KodexAgentSettings?,
+    ): Int? = delegate.patchSettingsIfAt(expectedRevertClock, expectedTurnClock, trailingCommits, timestamp, transform)
+        .also { if (it != null) publish() }
 
     override suspend fun revertTo(
         expectedRevertClock: RevertClock,

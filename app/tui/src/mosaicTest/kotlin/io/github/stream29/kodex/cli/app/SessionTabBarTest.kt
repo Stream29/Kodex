@@ -178,8 +178,8 @@ val sessionTabBarTest by testSuite {
                 }
                 assertTrue("[Tab 0]" in initial, initial)
                 assertFalse("[Tab 9]" in initial, initial)
-                assertTrue("[Sessions]" in initial, initial)
-                assertFalse("[+]" in initial, initial)
+                assertTrue("[+]" in initial, initial)
+                assertFalse("[Sessions]" in initial, initial)
 
                 awaitSnapshot()
                 repeat(4) {
@@ -196,8 +196,8 @@ val sessionTabBarTest by testSuite {
                 }
 
                 assertTrue("[Tab 9]" in latest, latest)
-                assertTrue("[Sessions]" in latest, latest)
-                assertFalse("[+]" in latest, latest)
+                assertTrue("[+]" in latest, latest)
+                assertFalse("[Sessions]" in latest, latest)
             }
         } finally {
             fixture.close()
@@ -234,7 +234,8 @@ val sessionTabBarTest by testSuite {
                     }
                 }
                 assertTrue("[Tab 0]" in initial, initial)
-                assertFalse("[Tab 2]" in initial, initial)
+                assertTrue("[Tab 2]" in initial, initial)
+                assertFalse("[Tab 3]" in initial, initial)
 
                 var scrolled = initial
                 repeat(3) {
@@ -244,9 +245,9 @@ val sessionTabBarTest by testSuite {
                     scrolled = awaitSnapshot()
                 }
 
-                assertTrue("[Tab 2]" in scrolled, scrolled)
-                assertTrue("[Sessions]" in scrolled, scrolled)
-                assertFalse("[+]" in scrolled, scrolled)
+                assertTrue("[Tab 3]" in scrolled, scrolled)
+                assertTrue("[+]" in scrolled, scrolled)
+                assertFalse("[Sessions]" in scrolled, scrolled)
             }
         } finally {
             fixture.close()
@@ -333,8 +334,8 @@ val sessionTabBarTest by testSuite {
                     }
                 }
 
-                sendMouseEvent(MouseEvent(20, 0, MouseEvent.Type.Press, MouseEvent.Button.Right))
-                sendMouseEvent(MouseEvent(20, 0, MouseEvent.Type.Release))
+                sendMouseEvent(MouseEvent(13, 0, MouseEvent.Type.Press, MouseEvent.Button.Right))
+                sendMouseEvent(MouseEvent(13, 0, MouseEvent.Type.Release))
                 awaitSnapshot()
 
                 assertEquals(null, selectedTarget)
@@ -377,8 +378,8 @@ val sessionTabBarTest by testSuite {
                     }
                 }
 
-                sendMouseEvent(MouseEvent(12, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
-                sendMouseEvent(MouseEvent(12, 0, MouseEvent.Type.Release))
+                sendMouseEvent(MouseEvent(5, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                sendMouseEvent(MouseEvent(5, 0, MouseEvent.Type.Release))
                 awaitSnapshot()
 
                 assertSame(target, selectedTarget)

@@ -48,6 +48,7 @@ internal fun HistoryEventDisclosure(
     val pending = LocalPendingAcpDisclosure.current
     val expanded = externalExpansion?.expanded?.invoke() ?: pending?.expanded ?: localExpanded
     val headerColor = toolHeaderColor(status)
+    val binding = LocalMosaicEntryBinding.current
     Column(Modifier.fillMaxWidth()) {
         TuiPressable(
             onClick = {
@@ -57,9 +58,11 @@ internal fun HistoryEventDisclosure(
                     else -> localExpanded = !localExpanded
                 }
             },
+            focusRequester = binding?.focusRequester,
+            onSecondaryClick = binding?.onSecondaryClick,
             modifier = Modifier.fillMaxWidth(),
-        ) { _, isHovered, isPressed ->
-            val style = tuiInteractionTextStyle(hovered = isHovered, pressed = isPressed)
+        ) { isFocused, isHovered, isPressed ->
+            val style = tuiInteractionTextStyle(selected = isFocused, hovered = isHovered, pressed = isPressed)
             if (expanded && expandedSummary != null) {
                 WrappedHistoryText(
                     "v $expandedSummary" + LocalHistoryElapsed.current?.historyElapsedSuffix().orEmpty(),
@@ -73,14 +76,16 @@ internal fun HistoryEventDisclosure(
                 )
             }
         }
-        if (expanded) content()
+        if (expanded) {
+            CompositionLocalProvider(LocalMosaicEntryBinding provides null) { content() }
+        }
     }
 }
 
 @Composable
 internal fun toolHeaderColor(status: String): Color = when (status) {
     "failed", "error" -> TuiTheme.colorScheme.error
-    "pending" -> if (TuiTheme.colorScheme == LightTuiColorScheme) Color(128, 85, 0) else Color(255, 207, 119)
+    "pending", "incomplete" -> if (TuiTheme.colorScheme == LightTuiColorScheme) Color(128, 85, 0) else Color(255, 207, 119)
     "cancelled" -> TuiTheme.colorScheme.onSurfaceVariant
     "running", "streaming", "starting", "in_progress", "inprogress" ->
         if (TuiTheme.colorScheme == LightTuiColorScheme) LightTuiColorScheme.onTertiaryContainer

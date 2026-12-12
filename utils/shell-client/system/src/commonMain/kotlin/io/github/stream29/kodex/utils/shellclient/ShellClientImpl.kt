@@ -18,17 +18,16 @@ import kotlin.coroutines.CoroutineContext
 
 internal expect class PlatformShellClient(
     scope: CoroutineScope,
-) : ShellClient {
+) : CoroutineScope, AutoCloseable {
     override val coroutineContext: CoroutineContext
 
-    /** Starts [command] in a session owned by this client. */
-    override suspend fun start(command: ShellProcessCommand): ProcessSession
+    suspend fun start(command: RawProcessCommand, markers: ShellMarkers? = null): ProcessSession
 
     override fun close()
 }
 
 public actual fun CoroutineScope.ShellClient(): ShellClient {
-    return PlatformShellClient(supervisorChildScope())
+    return SystemShellClient(PlatformShellClient(supervisorChildScope()))
 }
 
 internal fun CoroutineScope.requireOpen() {

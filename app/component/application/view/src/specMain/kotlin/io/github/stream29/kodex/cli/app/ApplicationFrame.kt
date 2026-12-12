@@ -35,6 +35,14 @@ public expect fun ApplicationPersistedSurfaceContent(
     status: @Composable (String) -> Unit,
 ): Unit
 
+/** Renders the exact selected tab's status, with an action only for a retryable failure. */
+@Composable
+public expect fun ApplicationPersistedSurfaceContent(
+    frame: ApplicationFrame,
+    agent: @Composable (AgentViewModel) -> Unit,
+    status: @Composable (detail: String, onRetry: (() -> Unit)?) -> Unit,
+): Unit
+
 /** Captured root targets; callers never replace them with the selected tab after suspension. */
 public interface ApplicationRootActions {
     public fun openNewSession()

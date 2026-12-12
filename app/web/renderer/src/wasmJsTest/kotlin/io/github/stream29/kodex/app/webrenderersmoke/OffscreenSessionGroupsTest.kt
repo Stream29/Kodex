@@ -65,7 +65,7 @@ val offscreenSessionGroupsTest by testSuite {
                     )
                 }
             }
-            menu?.let { (row, origin) -> renderer.ContextMenu(row, origin, { menu = null }, {}, {}, {}) }
+            menu?.let { (row, origin) -> renderer.ContextMenu(row, origin, { menu = null }, {}, {}, {}, {}) }
         }
         try {
             val plus = "New session in $path"
@@ -353,13 +353,13 @@ val offscreenSessionGroupsTest by testSuite {
             val collapsedTitleLeft = scene.text("Mac").boundsInWindow.left
             assertEquals("Collapsed; Running", scene.control("Mac").config.getOrNull(SemanticsProperties.StateDescription))
             scene.clickDescription("Mac")
-            scene.settle(waitForIdle = false) { scene.hasDescription("/running (Mac)") && indicators() == 1 }
+            scene.settle(waitForIdle = false) { scene.hasDescription("/running") && indicators() == 1 }
             assertEquals(collapsedTitleLeft, scene.text("Mac").boundsInWindow.left, "Running indicator must not shift the device title")
             assertEquals("Expanded; Running", scene.control("Mac").config.getOrNull(SemanticsProperties.StateDescription))
-            assertEquals("Collapsed; Running", scene.control("/running (Mac)").config.getOrNull(SemanticsProperties.StateDescription))
-            scene.clickDescription("/running (Mac)")
+            assertEquals("Collapsed; Running", scene.control("/running").config.getOrNull(SemanticsProperties.StateDescription))
+            scene.clickDescription("/running")
             scene.settle(waitForIdle = false) { scene.hasText("Working") && indicators() == 1 }
-            assertEquals("Expanded; Running", scene.control("/running (Mac)").config.getOrNull(SemanticsProperties.StateDescription))
+            assertEquals("Expanded; Running", scene.control("/running").config.getOrNull(SemanticsProperties.StateDescription))
             assertEquals("Running", scene.control("Working").config.getOrNull(SemanticsProperties.StateDescription))
         } finally { scene.close() }
     } }
@@ -400,6 +400,7 @@ val offscreenSessionGroupsTest by testSuite {
                         row, origin, ::dismiss,
                         onRename = { dismiss(); commands += "rename" to row.entry.rootAgentId },
                         onToggleArchived = { dismiss(); commands += "unarchive" to row.entry.rootAgentId },
+                        onCompleteFailed = { dismiss(); commands += "fail" to row.entry.rootAgentId },
                         onDelete = {
                             dismiss()
                             pendingDelete = createSessionDeleteViewModel(row.entry.rootAgentId, row.entry.name) {
@@ -428,7 +429,7 @@ val offscreenSessionGroupsTest by testSuite {
                 val formatted = formatPopupTimestamp(timestamp, TimeZone.currentSystemDefault())
                 assertTrue(scene.hasText("Created at: $formatted"))
                 assertTrue(scene.hasText("Updated at: $formatted"))
-                assertTrue(scene.hasText("Unarchive"))
+                assertTrue(scene.hasText("Reopen"))
                 assertFalse(scene.hasText("Fork"))
                 scene.key(Key.Enter)
                 scene.settle { !scene.hasText("Rename") && scene.isFocused("Bulk row 1500") }
@@ -437,13 +438,13 @@ val offscreenSessionGroupsTest by testSuite {
 
                 scene.key(Key.F10, shift = true)
                 scene.settle { scene.overlayTextFocused("Rename") }
-                scene.click("Unarchive")
+                scene.click("Reopen")
                 scene.settle { !scene.hasText("Rename") && scene.isFocused("Bulk row 1500") }
                 val expected = listOf("rename" to lastRef, "unarchive" to lastRef)
                 assertEquals(expected, commands)
                 scene.key(Key.F10, shift = true)
                 scene.settle { scene.overlayTextFocused("Rename") }
-                val stale = scene.controlText("Unarchive").config[SemanticsActions.OnClick].action!!
+                val stale = scene.controlText("Reopen").config[SemanticsActions.OnClick].action!!
                 last = last.copy(entry = last.entry.copy(name = "Replacement", rootAgentId = AgentId(9000)))
                 scene.settle { !scene.hasText("Rename") && scene.isFocused("New session") }
                 stale()
@@ -548,13 +549,13 @@ val offscreenSessionGroupsTest by testSuite {
                     "Expanded; Offline",
                     scene.control("MacBook Pro").config.getOrNull(SemanticsProperties.StateDescription),
                 )
-                assertEquals(
-                    "Expanded; Offline",
-                    scene.control("$sharedPath (MacBook Pro)").config.getOrNull(SemanticsProperties.StateDescription),
-                )
+                val macDirectoryControl = scene.nodes().single {
+                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(sharedPath) == true &&
+                        it.config.getOrNull(SemanticsProperties.StateDescription) == "Expanded; Offline"
+                }
                 val localHeader = scene.control("local").boundsInWindow
                 val macHeader = scene.control("MacBook Pro").boundsInWindow
-                val macDirectory = scene.control("$sharedPath (MacBook Pro)").boundsInWindow
+                val macDirectory = macDirectoryControl.boundsInWindow
                 assertEquals(localHeader.left, macHeader.left)
                 assertEquals(
                     scene.text("local").boundsInWindow.left,
@@ -564,18 +565,18 @@ val offscreenSessionGroupsTest by testSuite {
                 assertTrue(macHeader.left < macDirectory.left)
                 assertTrue(macDirectory.left < scene.control("Mac iOS test").boundsInWindow.left)
                 scene.clickDescription("New session in local")
-                scene.clickDescription("New session in $sharedPath (local)")
-                scene.clickDescription("New session in $sharedPath (MacBook Pro)")
+                scene.clickDescription("New session in $sharedPath")
+                assertTrue(scene.nodes().single {
+                    it.config.getOrNull(SemanticsProperties.ContentDescription)
+                        ?.contains("New session in $sharedPath (environment offline)") == true
+                }.config.getOrNull(SemanticsProperties.Disabled) != null)
                 assertEquals(listOf("local"), createdInEnvs)
                 assertEquals(
-                    listOf(
-                        SessionGroupKey(environmentId = "local", cwd = sharedPath),
-                        SessionGroupKey(environmentId = "macbook", cwd = sharedPath),
-                    ),
+                    listOf(SessionGroupKey(environmentId = "local", cwd = sharedPath)),
                     createdInGroups,
                 )
                 scene.clickDescription("MacBook Pro")
-                scene.clickDescription("$sharedPath (MacBook Pro)")
+                assertTrue(macDirectoryControl.config.getOrNull(SemanticsActions.OnClick)?.action?.invoke() == true)
                 assertEquals(listOf("macbook"), toggledEnvs)
                 assertEquals(listOf(SessionGroupKey(environmentId = "macbook", cwd = sharedPath)), toggledGroups)
             } finally { scene.close() }

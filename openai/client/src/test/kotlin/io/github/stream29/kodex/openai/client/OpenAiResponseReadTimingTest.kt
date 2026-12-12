@@ -41,7 +41,7 @@ val openAiResponseReadTimingTest by testSuite {
 
     test("the read clock measures buffered SSE frames before the collector can resume") {
         val terminalRead = CompletableDeferred<Unit>()
-        val clock = FrameClock { if (it == 4) terminalRead.complete(Unit) }
+        val clock = FrameClock { if (it == 5) terminalRead.complete(Unit) }
         withSseAttempts(
             frame("created") + frame("created") + frame("in_progress") + frame("completed", usage = fullUsage(9)),
         ) {
@@ -55,6 +55,7 @@ val openAiResponseReadTimingTest by testSuite {
                 observed.completion?.let { completions += it }
             }
             assertEquals(300.microseconds, completions.single().elapsed)
+            assertEquals(100_000L, completions.single().ttftNanoseconds)
             assertEquals(9L, completions.single().reportedOutputTokens)
         }
     }
@@ -71,11 +72,11 @@ val openAiResponseReadTimingTest by testSuite {
             val partial = flow.toList().last()
             val zero = flow.toList().last()
             assertNull(assertIs<ResponsesStreamEvent.Completed>(missing.event).response.usage)
-            assertEquals(ObservedResponseCompletion(100.microseconds, null, null), missing.completion)
+            assertEquals(ObservedResponseCompletion(100.microseconds, null, null, 100_000L), missing.completion)
             assertNull(assertIs<ResponsesStreamEvent.Completed>(partial.event).response.usage)
-            assertEquals(ObservedResponseCompletion(100.microseconds, null, 140L), partial.completion)
+            assertEquals(ObservedResponseCompletion(100.microseconds, null, 140L, 100_000L), partial.completion)
             assertEquals(0L, assertIs<ResponsesStreamEvent.Completed>(zero.event).response.usage?.outputTokens)
-            assertEquals(ObservedResponseCompletion(100.microseconds, 0L, 100L), zero.completion)
+            assertEquals(ObservedResponseCompletion(100.microseconds, 0L, 100L, 100_000L), zero.completion)
         }
     }
 
@@ -102,7 +103,9 @@ val openAiResponseReadTimingTest by testSuite {
             val mismatched = readObserved(FrameClock()).toList().last()
             val sameTime = readObserved(FrameClock(step = Duration.ZERO)).toList().last()
             assertNull(assertNotNull(mismatched.completion).elapsed)
+            assertNull(mismatched.completion.ttftNanoseconds)
             assertNull(assertNotNull(sameTime.completion).elapsed)
+            assertNull(sameTime.completion.ttftNanoseconds)
         }
     }
 
@@ -141,10 +144,13 @@ private class FrameClock(
     }
 }
 
-private fun frame(kind: String, id: String = "r", usage: String? = null): String {
+internal fun responseTimingFrame(kind: String, id: String = "r", usage: String? = null): String {
     val usageProperty = usage?.let { ""","usage":$it""" }.orEmpty()
     return """data: {"type":"response.$kind","response":{"id":"$id"$usageProperty}}""" + "\n\n"
 }
+
+private fun frame(kind: String, id: String = "r", usage: String? = null): String =
+    responseTimingFrame(kind, id, usage)
 
 private fun fullUsage(outputTokens: Long): String =
     """{"input_tokens":100,"output_tokens":$outputTokens,"total_tokens":${100 + outputTokens}}"""
@@ -159,6 +165,7 @@ private suspend fun withSseAttempts(vararg bodies: String, block: suspend HttpCl
     HttpClient(SseMockEngine {
         respond(bodies[attempt++], headers = headersOf(HttpHeaders.ContentType, "text/event-stream"))
     }) {
+        installOpenAiRetry(OpenAiClientRetryConfig(maxRetries = 0))
         install(SSE)
         install(SseCompatibility)
     }.use { it.block() }

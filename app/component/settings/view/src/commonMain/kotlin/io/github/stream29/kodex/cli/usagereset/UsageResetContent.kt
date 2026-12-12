@@ -14,7 +14,9 @@ import io.github.stream29.kodex.app.ui.UiColumn
 import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
+import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
+import kotlinx.datetime.TimeZone
 
 @Composable
 public actual fun UsageResetContent(
@@ -97,9 +99,9 @@ public actual fun UsageResetContent(
                     )
                     state.diagnostic?.let { UiProse(it, UiTextRole.Error) }
                     if (state.refreshDiagnostic == null) {
-                        UiText("Usage refresh was requested; it may not be up to date. Select again to try again.")
+                        UiText("Usage may not be up to date yet. Try again to choose a reset without resubmitting this request.")
                     } else {
-                        UiProse("Could not refresh usage: ${state.refreshDiagnostic}", UiTextRole.Error)
+                        UiProse(state.refreshDiagnostic.orEmpty(), UiTextRole.Error)
                     }
                     UiActions {
                         UiAction("Close", onClick = onDismiss, autoFocus = true)
@@ -141,7 +143,7 @@ public actual fun UsageResetContent(
 @Composable
 private fun OptionDetails(option: UsageResetOption) {
     UiText(
-        option.expiresAt?.let { "Expires $it" } ?: "Expiry unknown",
+        option.expiresAt?.let { "Expires ${formatPopupTimestamp(it, TimeZone.currentSystemDefault())}" } ?: "Expiry unknown",
         role = UiTextRole.Supporting,
     )
     UiText(option.description)

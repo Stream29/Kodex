@@ -20,6 +20,7 @@ import com.jakewharton.mosaic.layout.ContentDrawScope
 import com.jakewharton.mosaic.layout.DrawModifier
 import com.jakewharton.mosaic.layout.KeyEvent
 import com.jakewharton.mosaic.layout.MeasurePolicy
+import com.jakewharton.mosaic.layout.clipToBounds
 import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.onPointerEvent
@@ -594,14 +595,17 @@ private fun TuiPopupMenuItemContent(
                 else -> false
             }
         },
-    ) { _, hovered, pressed ->
-        val textStyle = tuiInteractionTextStyle(
+    ) { isFocused, hovered, pressed ->
+        val itemFocused = entry.enabled && (isFocused || focused)
+        val baseTextStyle = tuiInteractionTextStyle(
             enabled = entry.enabled,
             hovered = hovered,
             pressed = pressed,
             selected = entry.selected,
             idleTextStyle = TuiTheme.typography.label,
+            focused = itemFocused,
         )
+        val textStyle = if (itemFocused) baseTextStyle + TextStyle.Bold else baseTextStyle
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -612,14 +616,18 @@ private fun TuiPopupMenuItemContent(
                 leading()
                 Text(" ")
             }
-            entry.content()
-            Filler(
-                char = ' ',
-                modifier = Modifier
-                    .height(1)
-                    .weight(1f),
-                textStyle = TextStyle.Empty,
-            )
+            Box(modifier = Modifier.weight(1f).clipToBounds()) {
+                Row(modifier = Modifier.fillMaxWidth()) {
+                    entry.content()
+                    Filler(
+                        char = ' ',
+                        modifier = Modifier
+                            .height(1)
+                            .weight(1f),
+                        textStyle = TextStyle.Empty,
+                    )
+                }
+            }
             if (entry.trailingContent != null) {
                 Text(" ")
                 entry.trailingContent.invoke()

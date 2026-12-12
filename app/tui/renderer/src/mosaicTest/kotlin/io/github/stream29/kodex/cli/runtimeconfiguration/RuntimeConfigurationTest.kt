@@ -16,11 +16,16 @@ import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Arrangement
+import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.Layout
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.Constraints
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationModelOption
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationProviderOption
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
@@ -31,6 +36,9 @@ import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeRunnerConfigurat
 import io.github.stream29.kodex.app.runtimeconfiguration.projectRuntimeMenuControls
 import io.github.stream29.kodex.cli.components.TuiButton
 import io.github.stream29.kodex.cli.components.TuiPopupHost
+import io.github.stream29.kodex.cli.components.TuiPopupMenu
+import io.github.stream29.kodex.cli.components.rememberTuiPopupAnchor
+import io.github.stream29.kodex.cli.components.tuiPopupAnchor
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
@@ -39,8 +47,10 @@ import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -50,18 +60,18 @@ import kotlin.test.assertTrue
 val runtimeConfigurationRendererTest by testSuite {
     test("runtime failures report once and the same TUI menu can retry") {
         val busy = ReconfigureAgentExecutionResult.Rejected(ReconfigureAgentExecutionRejection.AgentBusy, "Backend busy")
-        val vm = RuntimeFakeViewModel().apply {
+        val failures = mutableListOf<Throwable>()
+        val vm = RuntimeFakeViewModel(this, { failures += it }).apply {
             modelResult = RuntimeConfigurationResult.Rejected(busy, "Backend busy")
         }
         val unexpected = IllegalArgumentException("Unexpected reconfiguration failure")
-        val failures = mutableListOf<Throwable>()
         runMosaicTest {
             setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     val dropdowns = RuntimeConfigurationDropdowns.remember(vm)
                     TuiPopupHost(modifier = Modifier.width(60).height(12)) {
                         SpacedTriggers(vm, dropdowns)
-                        RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { failures += it })
+                        RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
                     }
                 }
             }
@@ -107,14 +117,14 @@ val runtimeConfigurationRendererTest by testSuite {
         assertEquals("no question", runtimeRequestUserInputModeLabel(RequestUserInputMode.NoQuestion))
     }
     test("real three-level menu submits atomic tuple once and model effort navigation writes nothing") {
-        val vm = RuntimeFakeViewModel()
+        val vm = RuntimeFakeViewModel(this)
         runMosaicTest {
             val initial = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                 val dropdowns = RuntimeConfigurationDropdowns.remember(vm)
                 TuiPopupHost(modifier = Modifier.width(60).height(12)) {
                     SpacedTriggers(vm, dropdowns)
-                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = ::expectAppliedNotice)
+                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
                 }
             }
             }
@@ -141,14 +151,14 @@ val runtimeConfigurationRendererTest by testSuite {
         assertEquals(0, vm.closeCount)
     }
     test("questions menu writes only mode once") {
-        val vm = RuntimeFakeViewModel()
+        val vm = RuntimeFakeViewModel(this)
         runMosaicTest {
             val initial = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                 val dropdowns = RuntimeConfigurationDropdowns.remember(vm)
                 TuiPopupHost(modifier = Modifier.width(60).height(8)) {
                     SpacedTriggers(vm, dropdowns)
-                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = ::expectAppliedNotice)
+                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
                 }
             }
             }
@@ -164,7 +174,7 @@ val runtimeConfigurationRendererTest by testSuite {
         assertTrue(vm.tuples.isEmpty())
     }
     test("Ultrafast uses a name-only leaf and submits its tuple on a narrow menu") {
-        val vm = RuntimeFakeViewModel()
+        val vm = RuntimeFakeViewModel(this)
         vm.setModelOptions(listOf(
             RuntimeConfigurationModelOption(
                 OpenAiModelId("test-model"), listOf(ReasoningEffort.Max), ServiceTier.entries.toList(),
@@ -176,7 +186,7 @@ val runtimeConfigurationRendererTest by testSuite {
                 val dropdowns = RuntimeConfigurationDropdowns.remember(vm)
                 TuiPopupHost(modifier = Modifier.width(32).height(14)) {
                     SpacedTriggers(vm, dropdowns)
-                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = ::expectAppliedNotice)
+                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
                 }
             }
             }
@@ -200,7 +210,7 @@ val runtimeConfigurationRendererTest by testSuite {
         }
     }
     test("selected model effort and tier focus bypass first descendant options and Escape never writes") {
-        val vm = RuntimeFakeViewModel()
+        val vm = RuntimeFakeViewModel(this)
         vm.updateState(
             runner = vm.responsesRunner.copy(tier = ServiceTier.Fast),
             modelOptions = listOf(
@@ -245,7 +255,7 @@ val runtimeConfigurationRendererTest by testSuite {
         assertTrue(vm.modes.isEmpty())
     }
     test("missing catalog custom effort fallback renders default tier without correcting saved tier") {
-        val vm = RuntimeFakeViewModel()
+        val vm = RuntimeFakeViewModel(this)
         val custom = ReasoningEffort.Custom("unknown")
         vm.updateState(
             runner = RuntimeRunnerConfiguration.Responses(
@@ -265,7 +275,7 @@ val runtimeConfigurationRendererTest by testSuite {
                 val dropdowns = RuntimeConfigurationDropdowns.remember(vm)
                 TuiPopupHost(modifier = Modifier.width(65).height(12)) {
                     SpacedTriggers(vm, dropdowns)
-                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = ::expectAppliedNotice)
+                    RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
                 }
             }
             }
@@ -286,7 +296,7 @@ val runtimeConfigurationRendererTest by testSuite {
         assertEquals(listOf(MenuTuple(OpenAiModelId("missing"), custom, ServiceTier.Default)), vm.tuples)
     }
     test("no spacing emits two direct host measurables alongside other status controls") {
-        val vm = RuntimeFakeViewModel()
+        val vm = RuntimeFakeViewModel(this)
         var measuredChildren = 0
         runMosaicTest {
             val snapshot = setContentAndSnapshot {
@@ -331,8 +341,8 @@ val runtimeConfigurationRendererTest by testSuite {
         }
     }
     test("owner switch discards open menus and closed state removes both triggers and menus") {
-        val old = RuntimeFakeViewModel()
-        val next = RuntimeFakeViewModel()
+        val old = RuntimeFakeViewModel(this)
+        val next = RuntimeFakeViewModel(this)
         next.updateState(
             runner = next.responsesRunner.copy(model = OpenAiModelId("next-model")),
             modelOptions = listOf(RuntimeConfigurationModelOption(
@@ -380,7 +390,7 @@ val runtimeConfigurationRendererTest by testSuite {
         assertTrue(next.tuples.isEmpty())
     }
     test("narrow trigger rows retain both controls and disabling dismisses menus without writing") {
-        val vm = RuntimeFakeViewModel()
+        val vm = RuntimeFakeViewModel(this)
         listOf(30, 40, 60).forEach { columns ->
             runMosaicTest {
                 val snapshot = setContentAndSnapshot {
@@ -417,7 +427,7 @@ val runtimeConfigurationRendererTest by testSuite {
         assertTrue(vm.modes.isEmpty())
     }
     test("catalog capability updates refresh real open menus without a write") {
-        val vm = RuntimeFakeViewModel()
+        val vm = RuntimeFakeViewModel(this)
         runMosaicTest {
             val initial = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
@@ -446,12 +456,10 @@ val runtimeConfigurationRendererTest by testSuite {
         assertEquals(ReasoningEffort.Max, vm.responsesRunner.reasoning)
     }
     for (replaceOwner in listOf(false, true)) {
-    test("renderer disposal replaceOwner=$replaceOwner cancels command wait without closing borrowed child") {
-        val vm = RuntimeFakeViewModel()
-        val replacement = RuntimeFakeViewModel().apply {
-            state.value = state.value.copy(
-                runner = responsesRunner.copy(model = OpenAiModelId("replacement")),
-            )
+    test("owner command finishes after renderer disposal or replacement replaceOwner=$replaceOwner") {
+        val vm = RuntimeFakeViewModel(this)
+        val replacement = RuntimeFakeViewModel(this).apply {
+            updateState(runner = responsesRunner.copy(model = OpenAiModelId("replacement")))
         }
         vm.gate = CompletableDeferred()
         var shown by mutableStateOf(true)
@@ -483,15 +491,90 @@ val runtimeConfigurationRendererTest by testSuite {
                 shown = false
                 awaitSnapshotContaining("unmounted")
             }
-            awaitRuntimeCondition { vm.cancelled == 1 }
-            assertEquals(1, vm.cancelled)
-            assertEquals(0, vm.completed)
+            vm.gate?.complete(Unit)
+            awaitRuntimeCondition { vm.completed == 1 }
+            assertEquals(0, vm.cancelled)
+            assertEquals(1, vm.completed)
             assertEquals(0, vm.closeCount)
             assertTrue(replacement.modes.isEmpty())
             assertTrue(replacement.tuples.isEmpty())
             assertEquals(0, replacement.closeCount)
         }
     }
+    }
+
+    test("empty roots disable trigger and clear expanded state so loading options later does not auto-pop") {
+        val vm = RuntimeFakeViewModel(this)
+        val initialProviders = vm.state.value.providerOptions
+        vm.state.value = vm.state.value.copy(providerOptions = emptyList(), modelOptions = emptyList())
+        vm.controls.value = projectRuntimeMenuControls(vm.state.value)
+        lateinit var dropdowns: RuntimeConfigurationDropdowns
+        runMosaicTest {
+            val emptySnapshot = setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                    dropdowns = RuntimeConfigurationDropdowns.remember(vm)
+                    TuiPopupHost(modifier = Modifier.width(60).height(12)) {
+                        SpacedTriggers(vm, dropdowns)
+                        RuntimeConfigurationMenus(vm, dropdowns, onOperationFailure = { throw it })
+                    }
+                }
+            }
+            val triggerCol = emptySnapshot.indexOf("[test-model max]") + 1
+            sendMouseEvent(MouseEvent(triggerCol, 0, MouseEvent.Type.Press, MouseEvent.Button.Left))
+            sendMouseEvent(MouseEvent(triggerCol, 0, MouseEvent.Type.Release))
+            assertFalse(dropdowns.model.expanded)
+
+            // Even if expanded is set externally while roots are empty, RuntimeConfigurationMenus dismisses it.
+            dropdowns.model.expand()
+            awaitRuntimeCondition { !dropdowns.model.expanded }
+
+            // Loading options afterwards must NOT auto-open the menu or steal focus.
+            vm.state.value = vm.state.value.copy(providerOptions = initialProviders, modelOptions = initialProviders.first().models)
+            vm.controls.value = projectRuntimeMenuControls(vm.state.value)
+            try { awaitSnapshot(100.milliseconds) } catch (_: TimeoutCancellationException) { }
+            assertFalse(dropdowns.model.expanded)
+            val afterLoad = draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
+            assertFalse("[Default >]" in afterLoad, afterLoad)
+        }
+    }
+
+    test("runtimeConfigurationButtonWidths computes positive width for ACP settings") {
+        val settings = KodexAgentSettings(
+            cwd = AgentCwd("local", "/workspace"),
+            runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp-client-1")),
+        )
+        val widths = runtimeConfigurationButtonWidths(settings)
+        assertTrue(widths.isNotEmpty(), "ACP settings must contribute status bar button widths")
+        assertTrue(widths.all { it > 0 }, widths.toString())
+    }
+
+    test("multiline runtime supporting text stays on a single bracketed popup menu row") {
+        val entries = listOf(
+            RuntimeMenuEntry.Command(
+                key = "retry",
+                label = "Retry loading options",
+                selected = false,
+                supportingText = "first line\nsecond line",
+                onSelect = {},
+            ),
+        )
+        runMosaicTest {
+            setContentAndSnapshot {
+                TuiPopupHost(Modifier.width(70).height(6)) {
+                    val anchor = rememberTuiPopupAnchor()
+                    Text("[trigger]", Modifier.tuiPopupAnchor(anchor))
+                    TuiPopupMenu(expanded = true, onDismissRequest = {}, anchor = anchor) {
+                        RuntimeNodes(entries, background = Color.Unspecified)
+                    }
+                }
+            }
+            val snapshot = awaitSnapshotContaining("Retry loading options")
+            val itemLines = snapshot.lines().filter { "Retry loading options" in it }
+            assertEquals(1, itemLines.size, snapshot)
+            val row = itemLines.single()
+            assertTrue("[" in row && "]" in row, row)
+            assertTrue("first line second line" in row, row)
+        }
     }
 }
 
@@ -518,7 +601,10 @@ private fun SpacedTriggers(
 
 private data class MenuTuple(val model: OpenAiModelId, val effort: ReasoningEffort, val tier: ServiceTier)
 
-private class RuntimeFakeViewModel : RuntimeConfigurationViewModel {
+private class RuntimeFakeViewModel(
+    private val owner: CoroutineScope,
+    private val reportFailure: (Throwable) -> Unit = { throw it },
+) : RuntimeConfigurationViewModel {
     private val initialModels = listOf(
         RuntimeConfigurationModelOption(
             OpenAiModelId("test-model"), listOf(ReasoningEffort.Max), listOf(ServiceTier.Default, ServiceTier.Fast),
@@ -571,6 +657,18 @@ private class RuntimeFakeViewModel : RuntimeConfigurationViewModel {
     var gate: CompletableDeferred<Unit>? = null
     var modelResult: RuntimeConfigurationResult = RuntimeConfigurationResult.Applied
     var modelFailure: Throwable? = null
+    override fun submit(selection: RuntimeMenuSelection) {
+        owner.launch {
+            try {
+                val result = select(selection)
+                if (result is RuntimeConfigurationResult.Rejected) reportFailure(IllegalStateException(result.message))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                reportFailure(failure)
+            }
+        }
+    }
     override suspend fun select(selection: RuntimeMenuSelection): RuntimeConfigurationResult =
         when (selection) {
             is RuntimeMenuSelection.ResponsesModel ->
@@ -583,7 +681,7 @@ private class RuntimeFakeViewModel : RuntimeConfigurationViewModel {
                 updateAcpConfigOption(selection.configId, selection.value)
                 RuntimeConfigurationResult.Applied
             }
-            is RuntimeMenuSelection.AcpConfiguration -> error("Unexpected ACP selection")
+            is RuntimeMenuSelection.AcpConfiguration, RuntimeMenuSelection.RetryAcpProbe -> error("Unexpected ACP selection")
         }
     override suspend fun updateModelConfiguration(
         providerId: String?, model: OpenAiModelId, effort: ReasoningEffort, tier: ServiceTier,
@@ -640,10 +738,6 @@ private suspend fun TestMosaic<String>.awaitSnapshotContaining(expected: String)
     }
     assertTrue(expected in latest, latest)
     return latest
-}
-
-private fun expectAppliedNotice(notice: Throwable) {
-    assertEquals("Configuration applied.", notice.message)
 }
 
 private suspend fun TestMosaic<String>.awaitRuntimeCondition(condition: () -> Boolean) {

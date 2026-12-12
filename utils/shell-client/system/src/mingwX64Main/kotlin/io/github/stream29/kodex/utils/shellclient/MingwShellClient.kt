@@ -64,17 +64,16 @@ import kotlin.time.Duration.Companion.seconds
 
 internal actual class PlatformShellClient actual constructor(
     scope: CoroutineScope,
-) : CoroutineScope by scope, ShellClient {
+) : CoroutineScope by scope, AutoCloseable {
     private val processClient = scope.ProcessClient()
 
-    actual override suspend fun start(command: ShellProcessCommand): ProcessSession =
+    actual suspend fun start(command: RawProcessCommand, markers: ShellMarkers?): ProcessSession =
         acquireShellSession(WindowsPtyStart) {
             requireOpen()
-            if (command.command.isBlank()) throw ProcessException("Process command must not be blank.")
             if (command.tty) {
-                command.startWindowsPtyProcess(this@PlatformShellClient)
+                command.startWindowsPtyProcess(this@PlatformShellClient, markers)
             } else {
-                startPipeProcess(processClient, command.shell.invocation(command.command, command.login), command)
+                startPipeProcess(processClient, command, markers)
             }
         }
 
@@ -86,7 +85,7 @@ internal actual class PlatformShellClient actual constructor(
 internal val WindowsPtyStart = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ShellPipeIO.Start")
 internal val WindowsPtyClose = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.ShellPipeIO.Close")
 
-private suspend fun ShellProcessCommand.startWindowsPtyProcess(owner: CoroutineScope): ProcessSession {
+private suspend fun RawProcessCommand.startWindowsPtyProcess(owner: CoroutineScope, markers: ShellMarkers?): ProcessSession {
     val native = memScoped {
         val process = alloc<COpaquePointerVar>()
         val thread = alloc<COpaquePointerVar>()
@@ -128,7 +127,7 @@ private suspend fun ShellProcessCommand.startWindowsPtyProcess(owner: CoroutineS
         }
         thread = null
         closeHandle(native.thread)
-        return WindowsPtySession(native.process, jobHandle, native.console, exitWatch, stdin, stdout, owner)
+        return WindowsPtySession(native.process, jobHandle, native.console, exitWatch, stdin, stdout, owner, markers)
     } catch (primary: Throwable) {
         withContext(NonCancellable) {
             val cleanup = PtyCleanup(primary)
@@ -173,6 +172,7 @@ private class WindowsPtySession(
     private val input: NativeProcessStream,
     private val output: NativeProcessStream,
     owner: CoroutineScope,
+    private val markers: ShellMarkers?,
 ) : ProcessSession {
     private val sessionJob = SupervisorJob(owner.coroutineContext[Job])
     override val scope = CoroutineScope(owner.coroutineContext + sessionJob)
@@ -229,8 +229,10 @@ private class WindowsPtySession(
                 val size = output.readAtMostTo(buffer, 8_192L)
                 if (size < 0L) break
                 val bytes = buffer.readByteArray(size.toInt())
-                stdout.send(bytes)
-                standardOutput.send(bytes)
+                if (markers == null) {
+                    stdout.send(bytes)
+                    standardOutput.send(bytes)
+                } else markers.emit(bytes, stdout, standardOutput)
             }
         } catch (failure: CancellationException) {
             throw failure
@@ -255,6 +257,7 @@ private class WindowsPtySession(
                 // returns without waiting for it. In both cases await pipe EOF.
                 closeConsole()
                 reader.join()
+                markers?.finish()
                 ensureActive()
                 buffers.forEach { it.flush() }
                 buffers.forEach { it.signalTerminal() }
@@ -372,9 +375,8 @@ private fun closeHandle(handle: COpaquePointer?) {
     }
 }
 
-private fun ShellProcessCommand.windowsCommandLine(): String {
-    val invocation = shell.invocation(command, login)
-    return (listOf(invocation.executable) + invocation.argumentsBeforeCommand + invocation.command)
+private fun RawProcessCommand.windowsCommandLine(): String {
+    return (listOf(executable.replace('/', '\\')) + argv)
         .joinToString(" ") { it.quoteWindowsArgument() }
 }
 

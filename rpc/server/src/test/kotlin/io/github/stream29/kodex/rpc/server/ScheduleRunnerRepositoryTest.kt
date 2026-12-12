@@ -24,8 +24,6 @@ import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.default
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
@@ -60,10 +58,10 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
                 storage.initialize(
                     KodexAgentSettings(
                         cwd = cwd,
-                        name = "ACP workspace",
                         runner = AgentRunnerSettings.fresh(provider),
                     ),
                 )
+                sessions.renameSession(agentId, "ACP workspace")
                 val schedules = backend.scheduleRepository
                 val original = schedules.create(agentId, Clock.System.now() + 60.seconds, null, "before", Clock.System.now())
                 val updated = schedules.update(original.scheduleId) { it.copy(description = "after") }
@@ -105,7 +103,7 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
                 assertEquals(
                     ManagedScheduleEntry(
                         saved,
-                        sessionName = initialSettings.name,
+                        sessionName = null,
                         cwd = initialSettings.cwd.path,
                         environmentId = FixtureDaemonId,
                         environmentOnline = true,
@@ -114,7 +112,7 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
                 )
                 global.spawnTestSession()
                 assertNull(withTimeoutOrNull(200.milliseconds) { updates.receive() })
-                assertTrue(services.agent.compareAndSetSettings(root, initialSettings, initialSettings.copy(name = "renamed")))
+                services.agent.renameSession(root, "renamed")
                 val renamed = updates.receive().single()
                 assertEquals("renamed", renamed.sessionName)
                 assertEquals(saved, renamed.record)
@@ -201,7 +199,6 @@ private suspend fun CoroutineScope.withTestDependencies(
             override val agentsHome: Path = Path("/agents")
             override val kodexHome: Path = Path("/kodex")
             override val codexHome: Path = Path("/codex")
-            override val shell: Shell = Shell.default
             override val sources: AgentContextSourceSettings = AgentContextSourceSettings()
         },
     )
@@ -209,7 +206,6 @@ private suspend fun CoroutineScope.withTestDependencies(
         client = client,
         modelCatalog = catalog,
         contextSettings = contextSettings,
-        shellSettings = contextSettings,
         clock = clock,
     ).use { dependencies ->
         block(dependencies)

@@ -2,7 +2,7 @@ package io.github.stream29.kodex.tool.awaitevent
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray

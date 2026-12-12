@@ -2,8 +2,6 @@ package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ButtonDefaults
@@ -49,7 +47,7 @@ internal enum class ComposerCardVariant(
 /**
  * Unified Material 3 composer surface wrapping the native browser `<textarea>` editor.
  * Preserves full browser input capabilities (IME, clipboard, undo/redo, selection) while
- * keeping border, shape, focus animation, and click-to-focus consistent across all screens.
+ * keeping border, shape, and focus animation consistent across all screens.
  */
 @Composable
 internal fun ComposeComposerCard(
@@ -78,36 +76,13 @@ internal fun ComposeComposerCard(
             Modifier.padding(variant.contentPadding),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            if (showEditor) {
-                val editorBoxModifier = Modifier
-                    .then(
-                        if (variant.minimumEditorHeight > 0.dp) {
-                            Modifier.heightIn(min = variant.minimumEditorHeight)
-                        } else {
-                            Modifier
-                        },
-                    )
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) { effectiveFocus.requestFocus() }
-                if (trailingAction != null) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.Bottom,
-                    ) {
-                        Box(editorBoxModifier.weight(1f)) {
-                            WithUiEditorFocus(effectiveFocus) {
-                                WithAdaptiveEditor(borderless = true, onFocusChanged = { editorFocused = it }) {
-                                    editor()
-                                }
-                            }
-                        }
-                        trailingAction()
-                    }
-                } else {
-                    Box(editorBoxModifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = if (showEditor) Arrangement.spacedBy(10.dp) else Arrangement.End,
+                verticalAlignment = Alignment.Bottom,
+            ) {
+                if (showEditor) {
+                    Box(Modifier.weight(1f).heightIn(min = variant.minimumEditorHeight)) {
                         WithUiEditorFocus(effectiveFocus) {
                             WithAdaptiveEditor(borderless = true, onFocusChanged = { editorFocused = it }) {
                                 editor()
@@ -115,10 +90,7 @@ internal fun ComposeComposerCard(
                         }
                     }
                 }
-            } else if (trailingAction != null) {
-                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                    trailingAction()
-                }
+                trailingAction?.invoke()
             }
         }
     }

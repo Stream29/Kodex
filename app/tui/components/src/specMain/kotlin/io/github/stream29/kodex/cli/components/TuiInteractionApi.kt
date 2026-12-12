@@ -24,10 +24,13 @@ public enum class TuiInteractionStyle {
 }
 
 /**
- * Resolves the shared terminal interaction style without changing focus presentation.
+ * Resolves the shared terminal interaction style across focus, hover, press, selection, and
+ * disabled states.
  *
- * Focus remains represented by the physical terminal cursor. Hover adds bold, press combines bold
- * with inverse video, selection uses inverse video, and disabled content is dim.
+ * Focus and selection use inverse video by default (bold inverse when combined with hover or each
+ * other), hover adds bold, press combines bold with inverse video, and disabled content is dim.
+ * [TuiInteractionStyle.PreserveColors] expresses interaction through bold text emphasis instead of
+ * inverse video.
  */
 public expect fun tuiInteractionTextStyle(
     enabled: Boolean = true,
@@ -36,6 +39,7 @@ public expect fun tuiInteractionTextStyle(
     selected: Boolean = false,
     idleTextStyle: TextStyle = TextStyle.Unspecified,
     interactionStyle: TuiInteractionStyle = TuiInteractionStyle.TerminalInvert,
+    focused: Boolean = false,
 ): TextStyle
 
 /**
@@ -62,13 +66,14 @@ public expect fun TuiPressable(
 /**
  * Compact bracketed command surface with terminal-native interaction feedback.
  *
- * Focus is represented by the terminal cursor, hover uses bold text, a held primary-pointer press
- * combines inverse video and bold by default, [selected] uses inverse video, and a disabled button
- * is dim. [interactionStyle] can preserve semantic foreground/container pairs instead. Enter,
- * Space, and primary-pointer activation converge on the same command. [idleTextStyle] applies while
- * the enabled button is neither selected, hovered, nor pressed. [onSecondaryClick] optionally
- * handles the secondary pointer button, Shift+F10, and the Menu/Application key. Its position is
- * local to this button for pointer activation and `null` for keyboard activation.
+ * Keyboard focus and [selected] use inverse video by default (with [TuiInteractionStyle.PreserveColors]
+ * using bold and underline so semantic foreground/container pairs stay intact), hover uses bold
+ * text, a held primary-pointer press combines inverse video and bold by default, and a disabled
+ * button is dim. Enter, Space, and primary-pointer activation converge on the same command.
+ * [idleTextStyle] applies while the enabled button is neither focused, selected, hovered, nor
+ * pressed. [onSecondaryClick] optionally handles the secondary pointer button, Shift+F10, and the
+ * Menu/Application key. Its position is local to this button for pointer activation and `null` for
+ * keyboard activation.
  */
 @Composable
 public expect fun TuiButton(
@@ -106,8 +111,8 @@ public expect fun TuiButton(
 /**
  * A terminal checkbox whose marker and label form one pressable setting row.
  *
- * Enter, Space, and primary-pointer activation toggle the value. Focus remains represented by the
- * terminal cursor; hover, press, and disabled states use the shared interaction treatment.
+ * Enter, Space, and primary-pointer activation toggle the value. Focus, hover, press, and disabled
+ * states use the shared interaction treatment.
  */
 @Composable
 public expect fun TuiCheckbox(
@@ -200,7 +205,7 @@ public expect fun <T : Any> BoxScope.TuiDropdownMenu(
     modifier: Modifier = Modifier,
 ): Unit
 
-/** Framework-only exclusive-choice button and wrapped description; owns no business state. */
+/** Radio or checkbox choice with a wrapped description; owns no business state. */
 @Composable
 public expect fun InteractionOption(
     label: String,
@@ -208,7 +213,7 @@ public expect fun InteractionOption(
     columns: Int,
     selected: Boolean,
     enabled: Boolean,
-    autoFocus: Boolean = false,
+    multiSelect: Boolean,
     focusRequester: FocusRequester? = null,
     onClick: () -> Unit,
 ): Unit
@@ -223,16 +228,15 @@ public expect fun InteractionFreeForm(
     inputId: String,
     text: String,
     columns: Int,
-    autoFocus: Boolean,
     focusRequester: FocusRequester,
-    focusOnPlacement: Boolean,
     enabled: Boolean,
-    allowEmpty: Boolean = false,
+    isSecret: Boolean,
     onValueChanged: (String) -> Unit,
     onSubmitted: () -> Unit,
-    onFocusRequested: () -> Unit,
 ): Unit
 
 /** Wrapped text with a minimum one-cell width; no domain formatting or state. */
 @Composable
-public expect fun InteractionText(value: String, columns: Int, textStyle: TextStyle): Unit
+public expect fun InteractionText(
+    value: String, columns: Int, textStyle: TextStyle, color: Color = Color.Unspecified,
+): Unit

@@ -172,7 +172,6 @@ private suspend fun exerciseHandoff(
                 )
                 assertEquals(ask.askId, pending.askId)
                 assertEquals(ask.questions, pending.arguments)
-                assertTrue(pending.waitForAnswer)
                 assertEquals(original.active(), it.agent.binding.turnState.value)
                 assertEquals(
                     HistoryStreamingOutput(original, listOf(HistoryStreamingPart.Reasoning(0u, "Think"))),
@@ -428,6 +427,7 @@ private class HandoffBackend {
             Stateless.stateAt.path() -> json(Stateless.stateAt, AgentStateSnapshot.AssistantFinal)
             Stateless.head.path() -> json(Stateless.head, timeline.value.head)
             Agent.getWorkspace.path() -> json(Agent.getWorkspace, cwd)
+            Agent.getSessionName.path() -> json(Agent.getSessionName, BusinessRequests.SessionName(null))
             Agent.countCommitsIn.path() -> {
                 val req = Agent.countCommitsIn.decode()
                 json(Agent.countCommitsIn, commits(req.fromInclusive, req.toInclusive, req.types).size)

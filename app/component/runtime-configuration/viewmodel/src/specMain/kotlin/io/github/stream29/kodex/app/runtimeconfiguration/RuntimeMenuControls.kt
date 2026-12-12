@@ -35,6 +35,9 @@ public sealed interface RuntimeMenuSelection {
         public val clientConfigId: String,
         public val configOverrides: Map<String, String>,
     ) : RuntimeMenuSelection
+
+    /** Retry discovery for the selected draft client's options; performs no configuration write. */
+    public data object RetryAcpProbe : RuntimeMenuSelection
 }
 
 /**

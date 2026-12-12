@@ -36,9 +36,8 @@ public expect fun MosaicNewSessionPage(
     rows: Int,
     viewModel: NewSessionViewModel,
     newLineKey: NewLineKey,
+    dropdowns: RuntimeConfigurationDropdowns,
     onSubmit: (Long) -> Unit,
     onBrowseWorkingDirectory: () -> Unit,
     onOpenSettings: () -> Unit,
-    onOperationFailure: (Throwable) -> Unit,
-    isConfigurationCurrent: () -> Boolean,
 )

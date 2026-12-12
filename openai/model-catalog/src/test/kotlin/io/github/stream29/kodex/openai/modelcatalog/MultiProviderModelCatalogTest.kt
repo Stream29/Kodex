@@ -5,16 +5,19 @@ package io.github.stream29.kodex.openai.modelcatalog
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.openai.CustomModelSpec
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ProviderModelOverrideRule
 import io.github.stream29.kodex.openai.ProviderTarget
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.openai.applyModelOverrides
 import io.github.stream29.kodex.openai.availableServiceTiers
+import io.github.stream29.kodex.openai.enrichModelCatalog
+import io.github.stream29.kodex.openai.resolveModelInfo
 import io.github.stream29.kodex.openai.client.contract.OpenAiModelCatalogFetchResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import kotlinx.coroutines.CompletableDeferred
@@ -31,7 +34,7 @@ import kotlin.time.Instant
 private val TestBaseInstant = Instant.parse("2026-12-08T00:00:00Z")
 
 val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope(isEnabled = false)) {
-    test("enrichModelCatalogWithBuiltInAndCustom overlays built-in window/reasoning without injecting serviceTiers and merges customModels") {
+    test("enrichModelCatalog overlays built-in window/reasoning without injecting serviceTiers and appends extraModelIds cleanly") {
         val remoteModels = listOf(
             // Standard OpenAI /v1/models style: missing contextWindow, reasoning, serviceTiers
             ModelInfo(slug = OpenAiModelId("gpt-6.2-sol"), displayName = "gpt-6.2-sol"),
@@ -42,26 +45,26 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
             // Unknown relay model
             ModelInfo(slug = OpenAiModelId("relay-proprietary"), displayName = "relay-proprietary"),
         )
-        val customModels = listOf(
-            // Override existing model's contextWindow & effectiveContextWindowPercent
-            CustomModelSpec(
-                id = "gpt-6.2-sol",
-                contextWindowTokens = 400_000L,
+        val extraModelIds = listOf(
+            OpenAiModelId("gpt-6.2-sol"), // already in remoteModels -> deduplicated
+            OpenAiModelId("deepseek-r1-local"),
+            OpenAiModelId("gpt-6-sol-fast-alias"),
+        )
+        val rules = listOf(
+            ProviderModelOverrideRule(
+                pattern = "gpt-6.2-sol",
+                contextWindow = 400_000L,
                 effectiveContextWindowPercent = 90L,
             ),
-            // Add brand new custom model
-            CustomModelSpec(
-                id = "deepseek-r1-local",
-                contextWindowTokens = 131_072L,
+            ProviderModelOverrideRule(
+                pattern = "deepseek-r1-local",
+                contextWindow = 131_072L,
                 effectiveContextWindowPercent = 85L,
-            ),
-            // Add custom model whose prefix matches a built-in model without overriding window
-            CustomModelSpec(
-                id = "gpt-6-sol-fast-alias",
             ),
         )
 
-        val enriched = enrichModelCatalogWithBuiltInAndCustom(remoteModels, customModels)
+        val base = enrichModelCatalog(remoteModels, extraModelIds)
+        val effective = base.map { applyModelOverrides(rules, it) }
         assertEquals(
             listOf(
                 "gpt-6.2-sol",
@@ -71,10 +74,12 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
                 "deepseek-r1-local",
                 "gpt-6-sol-fast-alias",
             ),
-            enriched.map { it.slug.value },
+            base.map { it.slug.value },
         )
 
-        val sol = enriched[0]
+        // BaseCatalog keeps built-in enriched window without overrides
+        assertEquals(500_000L, base[0].contextWindow)
+        val sol = effective[0]
         assertEquals(400_000L, sol.contextWindow)
         assertEquals(90L, sol.effectiveContextWindowPercent)
         assertEquals(ReasoningEffort.Low, sol.defaultReasoningLevel)
@@ -82,29 +87,29 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
         // Must NEVER inject Ultrafast or Fast tiers from BuiltInModelCatalog
         assertEquals(listOf(ServiceTier.Default), sol.availableServiceTiers())
 
-        val terra = enriched[1]
+        val terra = effective[1]
         assertEquals(500_000L, terra.contextWindow)
         assertEquals(872_000L, terra.maxContextWindow)
         assertEquals(ReasoningEffort.Low, terra.defaultReasoningLevel)
         assertTrue(terra.supportedReasoningLevels.isNotEmpty())
         assertEquals(listOf(ServiceTier.Default), terra.availableServiceTiers())
 
-        val astra = enriched[2]
+        val astra = effective[2]
         assertEquals(128_000L, astra.contextWindow)
         assertNull(astra.maxContextWindow)
         assertEquals(ReasoningEffort.Low, astra.defaultReasoningLevel)
         assertTrue(astra.supportedReasoningLevels.isNotEmpty())
 
-        val relay = enriched[3]
+        val relay = effective[3]
         assertNull(relay.contextWindow)
         assertNull(relay.defaultReasoningLevel)
         assertTrue(relay.supportedReasoningLevels.isEmpty())
 
-        val deepseek = enriched[4]
+        val deepseek = effective[4]
         assertEquals(131_072L, deepseek.contextWindow)
         assertEquals(85L, deepseek.effectiveContextWindowPercent)
 
-        val solAlias = enriched[5]
+        val solAlias = effective[5]
         assertEquals(272_000L, solAlias.contextWindow)
         assertEquals(ReasoningEffort.Medium, solAlias.defaultReasoningLevel)
         assertEquals(listOf(ServiceTier.Default), solAlias.availableServiceTiers())
@@ -203,9 +208,8 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
                         ProviderCatalogConfig(
                             providerId = "p-relay",
                             target = relayTarget,
-                            customModels = listOf(
-                                CustomModelSpec(id = "relay-mini", contextWindowTokens = 64_000L),
-                                CustomModelSpec(id = "relay-custom-only", contextWindowTokens = 256_000L),
+                            extraModelIds = listOf(
+                                OpenAiModelId("relay-custom-only"),
                             ),
                             fallbackModels = emptyList(),
                         ),
@@ -228,7 +232,7 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
                 assertEquals(ModelCatalogSource.Remote, oauthSnapshot.status.source)
                 assertEquals(listOf("gpt-6.2-sol"), oauthSnapshot.models.map { it.slug.value })
 
-                // Relay provider catalog has built-in enrichment + customModels overlay
+                // Relay provider catalog has built-in enrichment + extraModelIds (BaseCatalog only)
                 val relaySnapshot = assertNotNull(manager.snapshots.value["p-relay"])
                 assertEquals(ModelCatalogSource.Remote, relaySnapshot.status.source)
                 assertEquals(
@@ -236,29 +240,32 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
                     relaySnapshot.models.map { it.slug.value },
                 )
                 assertEquals(500_000L, manager.resolve("p-relay", OpenAiModelId("gpt-6.2-sol")).contextWindow)
-                assertEquals(64_000L, manager.resolve("p-relay", OpenAiModelId("relay-mini")).contextWindow)
-                assertEquals(256_000L, manager.resolve("p-relay", OpenAiModelId("relay-custom-only")).contextWindow)
+                assertNull(manager.resolve("p-relay", OpenAiModelId("relay-mini")).contextWindow)
+                assertNull(manager.resolve("p-relay", OpenAiModelId("relay-custom-only")).contextWindow)
 
                 // Unavailable provider did not fetch and returns Unavailable on manual refresh
                 val unavailableResult = manager.refresh("p-unavailable")
                 assertEquals(ModelCatalogRefreshOutcome.Unavailable, unavailableResult?.outcome)
                 assertNull(manager.refresh("non-existent"))
 
-                // Updating only customModels updates the snapshot immediately without losing remote source or re-fetching
+                // Updating only extraModelIds updates the snapshot immediately without losing remote source or re-fetching
                 val fetchesBeforeCustomEdit = fetchTargets.size
                 manager.upsertProvider(
                     ProviderCatalogConfig(
                         providerId = "p-relay",
                         target = relayTarget,
-                        customModels = listOf(
-                            CustomModelSpec(id = "relay-mini", contextWindowTokens = 128_000L),
+                        extraModelIds = listOf(
+                            OpenAiModelId("relay-second-extra"),
                         ),
                         fallbackModels = emptyList(),
                     ),
                 )
                 runCurrent()
                 assertEquals(fetchesBeforeCustomEdit, fetchTargets.size)
-                assertEquals(128_000L, manager.resolve("p-relay", OpenAiModelId("relay-mini")).contextWindow)
+                assertEquals(
+                    listOf("gpt-6.2-sol", "relay-mini", "relay-second-extra"),
+                    manager.modelsFor("p-relay").map { it.slug.value },
+                )
                 assertEquals(ModelCatalogSource.Remote, manager.statusFor("p-relay")?.source)
 
                 // Updating bearer token on same provider triggers refresh with new token while retaining remote snapshot
@@ -267,8 +274,8 @@ val multiProviderModelCatalogTest by testSuite(testConfig = TestConfig.testScope
                     ProviderCatalogConfig(
                         providerId = "p-relay",
                         target = relayTarget.copy(bearerToken = "sk-relay-rotated"),
-                        customModels = listOf(
-                            CustomModelSpec(id = "relay-mini", contextWindowTokens = 128_000L),
+                        extraModelIds = listOf(
+                            OpenAiModelId("relay-second-extra"),
                         ),
                         fallbackModels = emptyList(),
                     ),

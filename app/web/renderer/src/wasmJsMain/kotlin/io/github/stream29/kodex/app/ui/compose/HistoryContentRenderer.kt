@@ -44,6 +44,7 @@ internal val LocalInsideStreamingItem = staticCompositionLocalOf { false }
 internal val LocalHistoryNestingDepth = staticCompositionLocalOf { 0 }
 
 private val HistoryNestIndent = 16.dp
+private val LocalInsideToolDetails = staticCompositionLocalOf { false }
 
 internal fun Modifier.historyNestingGuides(depth: Int, color: Color): Modifier {
     var guides = this
@@ -52,18 +53,6 @@ internal fun Modifier.historyNestingGuides(depth: Int, color: Color): Modifier {
     }
     return guides.padding(start = HistoryNestIndent * depth)
 }
-
-internal enum class ObservationRenderKind { Retry, Error }
-
-internal val LocalObservationKind = staticCompositionLocalOf<ObservationRenderKind?> { null }
-
-internal enum class HistoryFrameKind { Default, Reasoning }
-
-internal class HistoryFrameState {
-    var kind: HistoryFrameKind = HistoryFrameKind.Default
-}
-
-internal val LocalHistoryFrameState = compositionLocalOf<HistoryFrameState?> { null }
 
 internal fun Duration.formatWebDuration(): String {
     if (isInfinite()) return toString()
@@ -120,33 +109,18 @@ private class ComposeHistoryContentRenderer(
     private val toggle: State<(() -> Unit)?>,
 ) : HistoryContentRenderer {
     @Composable override fun Frame(content: @Composable () -> Unit) {
-        val frameState = remember { HistoryFrameState() }
-        val observationKind = LocalObservationKind.current
-        CompositionLocalProvider(LocalHistoryFrameState provides frameState) {
-            if (observationKind == ObservationRenderKind.Retry) {
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                        .testTag("history-observation-retry"),
-                    color = historyWaitingColor().copy(alpha = 0.08f),
-                    shape = RoundedCornerShape(8.dp),
-                ) {
-                    Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) { content() }
-                }
-            } else {
-                Column(Modifier.fillMaxWidth()) { content() }
-            }
-        }
+        Column(Modifier.fillMaxWidth()) { content() }
     }
     @Composable override fun Row(row: RequestUserInputHistoryRowModel) { rememberComposeHistoryFormRenderer().Row(row) }
     @Composable override fun Heading(value: String, style: HistoryTextStyle) {
-        if (value == "Assistant" && LocalSuppressAssistantHeading.current) return
+        Heading(value, style, HistoryHeadingRole.Default)
+    }
+    @Composable override fun Heading(value: String, style: HistoryTextStyle, role: HistoryHeadingRole) {
+        if (role == HistoryHeadingRole.Assistant && LocalSuppressAssistantHeading.current) return
         val insideGroupHeader = LocalInsideGroupHeading.current
-        val isRetryObservation = LocalObservationKind.current == ObservationRenderKind.Retry
         val colors = MaterialTheme.colorScheme
-        val isThink = value == "Think" && style == HistoryTextStyle.Dim
-        val isUser = value == "User" && style == HistoryTextStyle.Bold
+        val isThink = role == HistoryHeadingRole.Reasoning
+        val isUser = role == HistoryHeadingRole.User
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -170,49 +144,67 @@ private class ComposeHistoryContentRenderer(
             MaterialText(
                 value,
                 Modifier.weight(1f),
-                style = if (isRetryObservation) MaterialTheme.typography.labelLarge else MaterialTheme.typography.bodyLarge,
+                style = MaterialTheme.typography.bodyLarge,
                 fontWeight = when {
                     style == HistoryTextStyle.Bold -> FontWeight.Bold
-                    isThink || isRetryObservation -> FontWeight.Medium
+                    isThink -> FontWeight.Medium
                     else -> FontWeight.Normal
                 },
                 color = when {
-                    isRetryObservation -> historyWaitingColor()
                     isUser -> colors.primary
                     style == HistoryTextStyle.Dim -> colors.onSurfaceVariant
                     else -> colors.onSurface
                 },
             )
-            if (!isRetryObservation) {
-                HistoryElapsed(elapsed.value, colors.onSurfaceVariant)
-            }
+            HistoryElapsed(elapsed.value, colors.onSurfaceVariant)
         }
     }
     @Composable override fun Text(value: String, style: HistoryTextStyle) {
-        when {
-            LocalHistoryFrameState.current?.kind == HistoryFrameKind.Reasoning -> HistoryReasoningDetail(value)
-            LocalInsideStreamingItem.current && value == "Thinking" && style == HistoryTextStyle.Dim ->
-                ComposeStreamingReasoningHeading(value)
-            LocalInsideStreamingItem.current && value == "Commentary" && style == HistoryTextStyle.Bold ->
-                ComposeStreamingMessageHeading(value, isCommentary = true)
-            LocalInsideStreamingItem.current && value == "Assistant" && style == HistoryTextStyle.Bold ->
-                ComposeStreamingMessageHeading(value, isCommentary = false)
-            else -> HistoryPlainText(value, style, modifier = Modifier.padding(horizontal = 8.dp))
-        }
+        HistoryPlainText(value, style, modifier = Modifier.padding(horizontal = 8.dp))
     }
     @Composable override fun AssistantText(value: String) {
         Box(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
-            AssistantMarkdownText(value)
+            AssistantMarkdownText(value, retainedStreamingMarkdownHost())
         }
     }
     @Composable override fun Markdown(value: String) {
-        if (LocalHistoryFrameState.current?.kind == HistoryFrameKind.Reasoning || LocalInsideStreamingItem.current) {
-            HistoryReasoningDetail(value)
-        } else AssistantText(value)
+        AssistantText(value)
+    }
+    @Composable override fun StreamingReasoningHeading(value: String) {
+        ComposeStreamingReasoningHeading(value)
+    }
+    @Composable override fun StreamingMessageHeading(value: String) {
+        ComposeStreamingMessageHeading(value)
+    }
+    @Composable override fun ReasoningDetail(value: String) {
+        HistoryReasoningDetail(value)
+    }
+    @Composable override fun RetryObservation(title: String, message: String) {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+                .testTag("history-observation-retry"),
+            color = historyWaitingColor().copy(alpha = 0.08f),
+            shape = RoundedCornerShape(8.dp),
+        ) {
+            Column(Modifier.fillMaxWidth().padding(vertical = 6.dp)) {
+                MaterialText(
+                    title,
+                    Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 2.dp),
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Medium,
+                    color = historyWaitingColor(),
+                )
+                HistoryPlainText(message, HistoryTextStyle.Dim, modifier = Modifier.padding(horizontal = 8.dp))
+            }
+        }
     }
     @Composable override fun Alert(title: String, content: @Composable () -> Unit) {
+        Alert(title, isError = false, content = content)
+    }
+    @Composable override fun Alert(title: String, isError: Boolean, content: @Composable () -> Unit) {
         val colors = MaterialTheme.colorScheme
-        val isError = LocalObservationKind.current == ObservationRenderKind.Error || title == "Execution error"
         val container = if (isError) colors.errorContainer.copy(alpha = 0.45f) else historyWaitingColor().copy(alpha = 0.13f)
         val titleColor = if (isError) colors.error else historyWaitingColor()
         Surface(
@@ -229,8 +221,8 @@ private class ComposeHistoryContentRenderer(
     }
     @Composable override fun subagentNavigation(child: AgentId, creationIndex: Int?): (() -> Unit)? {
         val navigation = LocalHistoryIndexNavigation.current ?: return null
-        return rememberSubagentHistoryNavigation(navigation.owner, child, creationIndex) { index, generation, revision ->
-            navigation.enterChild(HistoryIndexTarget(navigation.owner, generation, index, revision), child)
+        return rememberSubagentHistoryRowNavigation(navigation.owner, child, creationIndex) { index, ordinal, generation, revision ->
+            navigation.enterChild(HistoryIndexTarget(navigation.owner, generation, index, revision, ordinal), child)
         }
     }
     @Composable override fun SubagentCard(
@@ -283,7 +275,10 @@ private class ComposeHistoryContentRenderer(
         SideEffect { report(isAssistant) }
     }
     @Composable override fun RecordedError(value: String, fallback: HistoryTextStyle) {
-        HistoryPlainText(value, fallback, colorOverride = MaterialTheme.colorScheme.error)
+        HistoryPlainText(
+            value, fallback, colorOverride = MaterialTheme.colorScheme.error,
+            modifier = if (LocalInsideToolDetails.current) Modifier else Modifier.padding(horizontal = 8.dp),
+        )
     }
     @Composable override fun RecordedMetadata(value: String, fallback: HistoryTextStyle) {
         HistoryPlainText(value, HistoryTextStyle.Dim, textStyle = MaterialTheme.typography.bodySmall)
@@ -406,17 +401,19 @@ private class ComposeHistoryContentRenderer(
     }
 
     @Composable private fun HistoryDisclosureDetails(content: @Composable () -> Unit) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .historyVerticalGuideLine(
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = HistoryGuideLineAlpha),
-                    xOffset = 15.dp, topInset = 2.dp, bottomInset = 2.dp,
-                )
-                .padding(start = 26.dp, end = 8.dp, top = 2.dp)
-                .testTag("history-tool-detail-guide"),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
-        ) { content() }
+        CompositionLocalProvider(LocalInsideToolDetails provides true, LocalPrimaryEntryFocus provides null) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .historyVerticalGuideLine(
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = HistoryGuideLineAlpha),
+                        xOffset = 15.dp, topInset = 2.dp, bottomInset = 2.dp,
+                    )
+                    .padding(start = 26.dp, end = 8.dp, top = 2.dp)
+                    .testTag("history-tool-detail-guide"),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) { content() }
+        }
     }
     @Composable override fun StablePatch(event: StablePatch) {
         val presentation = remember(event) { event.toStablePatchPresentation() }
@@ -427,8 +424,6 @@ private class ComposeHistoryContentRenderer(
         PatchContent(presentation, diff)
     }
     @Composable private fun PatchContent(presentation: PatchPresentation, identity: Any) {
-        var visible by remember(identity) { mutableIntStateOf(200) }
-        val mono = browserMonospaceFontFamily()
         CompositionLocalProvider(LocalHistoryPatchTitle provides true) {
             Tool(
                 presentation.header, null, when (presentation.status) {
@@ -438,6 +433,29 @@ private class ComposeHistoryContentRenderer(
                 }, identity, HistoryTextStyle.Normal, null,
             ) {
                 RecordedMetadata(presentation.rawToolName, HistoryTextStyle.Dim)
+                PatchDiffLines(presentation, identity)
+            }
+        }
+    }
+}
+
+@Composable
+internal fun WorkspacePatchDiff(patches: List<StablePatch>, path: String) {
+    patches.forEach { patch ->
+        key(patch.callId, path) {
+            val presentation = remember(patch, path) {
+                patch.copy(diff = patch.diff.copy(hunks = patch.diff.hunks.filter { it.path == path }))
+                    .toStablePatchPresentation()
+            }
+            PatchDiffLines(presentation, patch)
+        }
+    }
+}
+
+@Composable
+private fun PatchDiffLines(presentation: PatchPresentation, identity: Any) {
+                var visible by remember(identity) { mutableIntStateOf(200) }
+                val mono = browserMonospaceFontFamily()
                 presentation.lines.take(visible).forEach { line ->
                     val lineBg = when (line.kind) {
                         PatchPresentationLineKind.Addition -> MaterialTheme.colorScheme.tertiary.copy(alpha = 0.08f)
@@ -472,11 +490,8 @@ private class ComposeHistoryContentRenderer(
                     modifier = Modifier.semantics {
                         contentDescription = "Show next ${minOf(200, remaining)} lines, $remaining remaining"
                     },
-                ) { MaterialText("Show next ${minOf(200, remaining)} lines $remaining remaining",
+                ) { MaterialText("Show next ${minOf(200, remaining)} lines ($remaining remaining)",
                     style = MaterialTheme.typography.labelLarge) }
-            }
-        }
-    }
 }
 
 private class ComposeHistoryToolDetails(private val style: HistoryTextStyle) : HistoryToolDetails {

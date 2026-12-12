@@ -1,0 +1,173 @@
+package io.github.stream29.kodex.utils.shellclient
+
+import io.github.stream29.kodex.utils.osenvironment.environmentVariable
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.io.files.Path
+
+internal expect fun executableRealPath(path: String): String?
+
+public actual suspend fun discoverHostShells(): HostShellDiscovery = coroutineScope {
+    ShellClient().use { client ->
+        BuiltInShellProbe(shellHostPlatform, ::environmentVariable, ::executableRealPath) { argv ->
+            val session = client.start(RawProcessCommand(argv.first(), argv.drop(1)))
+            try {
+                session.stdin.close()
+                ProbeResult(
+                    session.exitCode.await(),
+                    session.standardOutput.read().renderedBytes().decodeToString(),
+                )
+            } finally {
+                session.close()
+            }
+        }.discover()
+    }
+}
+
+internal data class ProbeResult(val code: Int, val stdout: String)
+
+internal class BuiltInShellProbe(
+    private val platform: ShellHostPlatform,
+    private val environment: (String) -> String?,
+    private val realPath: (String) -> String?,
+    private val run: suspend (List<String>) -> ProbeResult,
+) {
+    private val windows = platform == ShellHostPlatform.Windows
+    private val specs = listOf(
+        Probe(ShellKind.Sh, "sh", listOf("-c", "printf ok")),
+        Probe(ShellKind.Bash, "bash", listOf("--version")),
+        Probe(ShellKind.Zsh, "zsh", listOf("--version")),
+        Probe(ShellKind.Fish, "fish", listOf("--version")),
+        Probe(ShellKind.Nushell, "nu", listOf("--version")),
+        Probe(ShellKind.PowerShell, "powershell", listOf("-NoLogo", "-NoProfile", "-Command", "\$PSVersionTable.PSVersion.ToString()"),
+            names = if (windows) listOf("pwsh", "powershell") else listOf("pwsh")),
+        Probe(ShellKind.Cmd, "cmd", listOf("/d", "/s", "/c", "ver")),
+        Probe(ShellKind.Python, "python", listOf("-c", "import sys; print('%d.%d.%d' % sys.version_info[:3])"),
+            names = listOf("python3", "python")),
+    ).filter { windows || it.kind != ShellKind.Cmd }
+
+    suspend fun discover(): HostShellDiscovery = coroutineScope {
+        val anchor = environment(if (windows) "COMSPEC" else "SHELL")?.takeIf { it.isNotBlank() }
+        val anchorProbe = anchor?.let { file -> specs.firstOrNull { binaryName(file) in it.names } }
+        val path = linkedSetOf<String>()
+        addPath(path, environment("PATH"))
+        if (!windows) {
+            val loginShell = anchor?.takeIf { anchorProbe != null && anchorProbe.kind != ShellKind.Python && realPath(it) != null }
+                ?: (if (platform == ShellHostPlatform.Macos) listOf("/bin/zsh", "/bin/bash", "/bin/sh")
+                    else listOf("/bin/bash", "/bin/zsh", "/bin/sh")).firstOrNull { realPath(it) != null }
+            if (loginShell != null) {
+                val printPath = when (binaryName(loginShell)) {
+                    "fish" -> """printf '\n_KODEX_PATH=%s\n' (string join : ${'$'}PATH)"""
+                    "nu" -> """print $"\n_KODEX_PATH=(${'$'}env.PATH | str join ':')""""
+                    "pwsh", "powershell" -> "[Console]::WriteLine(); [Console]::WriteLine('_KODEX_PATH=' + \$env:PATH)"
+                    else -> """printf '\n_KODEX_PATH=%s\n' "${'$'}PATH"""".trimEnd()
+                }
+                val flags = when (binaryName(loginShell)) {
+                    "nu" -> listOf("--login", "-c")
+                    "pwsh", "powershell" -> listOf("-Login", "-Command")
+                    else -> listOf("-l", "-c")
+                }
+                val output = probe(listOf(loginShell) + flags + printPath)
+                addPath(path, output?.lineSequence()?.lastOrNull { it.startsWith("_KODEX_PATH=") }?.substringAfter('='))
+            }
+        }
+        val detected = specs.map { spec ->
+            async {
+                val seen = mutableSetOf<String>()
+                candidates(spec, anchor?.takeIf { spec == anchorProbe }, path).firstNotNullOfOrNull { candidate ->
+                    val (executable, arguments) = candidate
+                    val canonical = executable.takeUnless(::isWindowsStub)?.let(realPath)
+                        ?.takeUnless(::isWindowsStub) ?: return@firstNotNullOfOrNull null
+                    if (!seen.add(if (windows) canonical.lowercase() else canonical)) return@firstNotNullOfOrNull null
+                    val output = probe(listOf(executable) + arguments + spec.versionArgs)
+                        ?: return@firstNotNullOfOrNull null
+                    val version = output.lineSequence().firstOrNull { it.isNotBlank() }?.trim()
+                        ?: return@firstNotNullOfOrNull null
+                    if (spec.kind == ShellKind.Sh && version != "ok") return@firstNotNullOfOrNull null
+                    if (spec.kind == ShellKind.Python && (version.substringBefore('.').toIntOrNull() ?: 0) < 3) {
+                        return@firstNotNullOfOrNull null
+                    }
+                    // Keep the invocation path: sh symlinks and venv Python depend on argv[0].
+                    AutoDetectedShell(spec.name, spec.kind, executable, arguments, version)
+                }
+            }
+        }.awaitAll().filterNotNull()
+        val defaults = when (platform) {
+            ShellHostPlatform.Windows -> listOf(ShellKind.PowerShell, ShellKind.Cmd)
+            ShellHostPlatform.Macos -> listOf(ShellKind.Zsh, ShellKind.Bash, ShellKind.Sh)
+            ShellHostPlatform.Linux -> listOf(ShellKind.Bash, ShellKind.Zsh, ShellKind.Sh)
+        }
+        HostShellDiscovery(
+            detected,
+            (detected.firstOrNull { !windows && it.executable == anchor }
+                ?: defaults.firstNotNullOfOrNull { kind -> detected.firstOrNull { it.kind == kind } }
+                ?: detected.firstOrNull())?.name,
+        )
+    }
+
+    private fun candidates(spec: Probe, anchor: String?, path: Set<String>): Sequence<Pair<String, List<String>>> = sequence {
+        if (anchor != null) yield(anchor to emptyList())
+        val common = commonDirectories()
+        for (directories in listOf(path, common)) {
+            for (name in spec.names) {
+                val filename = if (windows) "$name.exe" else name
+                for (dir in directories) yield(Path(dir, filename).toString() to emptyList())
+            }
+        }
+        if (windows && spec.kind == ShellKind.Python) {
+            for (dir in path + common) yield(Path(dir, "py.exe").toString() to listOf("-3"))
+        }
+    }
+
+    private fun commonDirectories(): Set<String> = if (windows) buildSet {
+        val root = environment("SystemRoot") ?: "C:\\Windows"
+        add(Path(root, "System32").toString())
+        add(Path(root, "System32", "WindowsPowerShell", "v1.0").toString())
+        add(root)
+        for (variable in listOf("ProgramW6432", "ProgramFiles")) {
+            environment(variable)?.let { add(Path(it, "PowerShell", "7").toString()) }
+        }
+        environment("LOCALAPPDATA")?.let { add(Path(it, "Programs", "Python", "Launcher").toString()) }
+    } else buildSet {
+        addAll(listOf("/bin", "/usr/bin", "/opt/homebrew/bin", "/usr/local/bin", "/snap/bin"))
+        environment("HOME")?.let { home ->
+            add(Path(home, ".cargo", "bin").toString())
+            add(Path(home, ".local", "bin").toString())
+        }
+    }
+
+    private suspend fun probe(argv: List<String>): String? = withTimeoutOrNull(1_000) {
+        try {
+            run(argv).takeIf { it.code == 0 }?.stdout
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: ProcessException) {
+            null
+        }
+    }
+
+    private fun addPath(path: MutableSet<String>, value: String?) {
+        value?.split(if (windows) ';' else ':')?.filterTo(path) { it.isNotBlank() }
+    }
+
+    private fun isWindowsStub(path: String): Boolean {
+        if (!windows) return false
+        val normalized = path.replace('/', '\\').lowercase()
+        return normalized.endsWith("\\system32\\bash.exe") ||
+            normalized.endsWith("\\sysnative\\bash.exe") ||
+            ("\\microsoft\\windowsapps\\" in normalized && binaryName(normalized).startsWith("python"))
+    }
+
+    private fun binaryName(path: String): String =
+        path.substringAfterLast('/').substringAfterLast('\\').lowercase().removeSuffix(".exe")
+
+    private data class Probe(
+        val kind: ShellKind,
+        val name: String,
+        val versionArgs: List<String>,
+        val names: List<String> = listOf(name),
+    )
+}

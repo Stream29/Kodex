@@ -24,25 +24,20 @@ val globalSettingsGroupingTest by testSuite {
             val child = object : SessionTitleSettingsViewModel {
                 override val state = MutableStateFlow(
                     SessionTitleSettingsState(
-                        enabled = true,
                         effectiveModel = titleModel,
                         modelOptions = listOf(titleModel),
                         reasoningEffort = ReasoningEffort.Low,
                     ),
                 )
-                override fun setEnabled(enabled: Boolean) {}
                 override fun setProviderId(providerId: String?) {}
-                override fun setModel(model: OpenAiModelId?) {}
+                override fun setModel(model: OpenAiModelId) {}
                 override fun setReasoningEffort(reasoningEffort: ReasoningEffort) {}
                 override fun dismissFailure() {}
                 override fun close() {}
             }
             val snapshot = setContentAndSnapshot {
                 WithMosaicComponentRenderers {
-                    val menus = rememberTwoChoiceDropdowns(
-                        TitleChoiceField.Model.name,
-                        TitleChoiceField.Reasoning.name,
-                    )
+                    val menus = rememberChoiceDropdowns(TitleChoiceField.entries.map { it.name })
                     Column(Modifier.width(80)) {
                         SessionTitleSettingsContent(child, menus.renderer)
                     }
@@ -50,7 +45,7 @@ val globalSettingsGroupingTest by testSuite {
             }
 
             val section = snapshot.indexOf("Title generation")
-            val titleGeneration = snapshot.indexOf("[x] Automatic session title")
+            val titleGeneration = snapshot.indexOf("Title provider")
             val model = snapshot.indexOf("Title model")
             val reasoning = snapshot.indexOf("Title reasoning")
             assertTrue(section >= 0, snapshot)
@@ -75,10 +70,7 @@ val globalSettingsGroupingTest by testSuite {
         runMosaicTest {
             val snapshot = setContentAndSnapshot {
                 WithMosaicComponentRenderers {
-                    val menus = rememberTwoChoiceDropdowns(
-                        PreferencesChoiceField.NewLineKey.name,
-                        PreferencesChoiceField.SubmitKey.name,
-                    )
+                    val menus = rememberChoiceDropdowns(listOf(PreferencesChoiceField.InputKeys.name))
                     Column(Modifier.width(80)) {
                         ApplicationPreferencesContent(child, menus.renderer)
                     }

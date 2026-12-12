@@ -87,10 +87,10 @@ private class MosaicSessionTabBarRenderer(
 ) : SessionTabBarRenderer {
     @Composable
     override fun Frame(
-        state: SessionTabBarState, sessions: (@Composable () -> Unit)?,
+        state: SessionTabBarState, leadingAction: (@Composable () -> Unit)?,
         tab: @Composable (SessionTabPresentation, Int) -> Unit,
     ) {
-        val controlsColumns = if (sessions == null) 0 else TabControlsColumns
+        val controlsColumns = if (leadingAction == null) 0 else LeadingActionColumns
         val minimumColumns = controlsColumns + 1
         val tabColumns = (columns - controlsColumns).coerceAtLeast(1)
         val scrollState = rememberScrollState()
@@ -114,8 +114,8 @@ private class MosaicSessionTabBarRenderer(
                 Modifier.width(columns.coerceAtLeast(minimumColumns)).height(1).background(SessionTopBarBackground)
                     .scrollablePaging(scrollState, viewportSize = { scrollState.viewportSize }, orientation = ScrollOrientation.Horizontal),
             ) {
-                if (sessions != null) {
-                    sessions()
+                if (leadingAction != null) {
+                    leadingAction()
                     Text(" ")
                 }
                 Row(Modifier.width(tabColumns).horizontalScroll(scrollState)) {
@@ -123,11 +123,6 @@ private class MosaicSessionTabBarRenderer(
                 }
             }
         }
-    }
-
-    @Composable
-    override fun Sessions(onClick: () -> Unit) {
-        TuiButton("Sessions", Modifier.background(SessionButtonBackground), color = SessionButtonForeground, onClick = onClick)
     }
 
     @Composable
@@ -167,13 +162,9 @@ internal fun ScrollState.ensureSessionTabRangeVisible(bounds: SessionTabBounds) 
 private const val MaximumTabLabelColumns: Int = 20
 private const val TabBracketsColumns: Int = 2
 private const val TabSpacingColumns: Int = 1
-private const val TabControlsColumns: Int = 11
+private const val LeadingActionColumns: Int = 4
 
 private val SessionForeground
     @Composable get() = TuiTheme.colorScheme.onSurface
-private val SessionButtonForeground
-    @Composable get() = TuiTheme.colorScheme.onPrimaryContainer
 private val SessionTopBarBackground
     @Composable get() = com.jakewharton.mosaic.ui.Color.Unspecified
-private val SessionButtonBackground
-    @Composable get() = TuiTheme.colorScheme.primaryContainer

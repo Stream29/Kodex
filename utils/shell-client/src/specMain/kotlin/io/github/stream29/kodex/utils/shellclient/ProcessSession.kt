@@ -41,6 +41,24 @@ public data class ShellProcessCommand(
 
 private val EnvironmentVariableName: Regex = Regex("[A-Za-z_][A-Za-z0-9_]*")
 
+/** An OS executable and its literal arguments (not including argv[0]). */
+public data class RawProcessCommand(
+    public val executable: String,
+    public val argv: List<String> = emptyList(),
+    public val workingDirectory: Path = Path("."),
+    public val environment: Map<String, String> = emptyMap(),
+    public val tty: Boolean = false,
+) {
+    init {
+        require(executable.isNotBlank() && '\u0000' !in executable && argv.none { '\u0000' in it }) {
+            "An executable must be nonblank and process arguments must not contain NUL."
+        }
+        require(environment.keys.all(EnvironmentVariableName::matches) && environment.values.none { '\u0000' in it }) {
+            "Environment overrides must use portable names and NUL-free values."
+        }
+    }
+}
+
 /**
  * A local child process with explicit input, output, and lifecycle ownership.
  *
@@ -104,6 +122,9 @@ public interface ProcessSession : AutoCloseable {
      * @throws kotlinx.coroutines.CancellationException when the session or awaiting caller is cancelled.
      */
     public val exitCode: Deferred<Int>
+
+    /** Waits until the shell accepts user input; startup failures complete this with an exception. */
+    public suspend fun awaitReady() {}
 
     /**
      * Requests termination of the child process tree and returns without

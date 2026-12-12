@@ -34,10 +34,10 @@ val contextSourceSettingsComponentTest by testSuite {
                 val snapshot = setContentAndSnapshot {
                     WithMosaicComponentRenderers {
                         TuiPopupHost(Modifier.width(100).height(35)) {
-                            val state by vm.state.collectAsState()
                             val renderer = remember { MosaicSettingsRenderer() }
+                            val failed by deps.operationFailure.collectAsState()
                             Column {
-                                SettingsOperationFailureBanner(state.operationFailure, vm::dismissFailure)
+                                SettingsOperationFailureBanner(failed, vm::dismissFailure)
                                 ContextSourceSettingsContent(vm, renderer)
                             }
                             ContextSourceSettingsDialogHost(vm, renderer) { title, onDismiss, content ->
@@ -130,7 +130,7 @@ val contextSourceSettingsComponentTest by testSuite {
                 assertNull((vm.state.value.dialog as ContextSourceSettingsDialog.Adding).error)
                 vm.updateDraft(token, "/from-vm")
                 contextSnapshot("/from-vm")
-                deps.admission = SettingsWriteAdmission.Rejected("Queue unavailable.")
+                deps.replaceFailure = IllegalStateException("Queue unavailable.")
                 vm.save(token)
                 val rejected = contextSnapshot("Queue unavailable.")
                 assertTrue("/from-vm" in rejected, rejected)
@@ -219,7 +219,7 @@ private suspend fun TestMosaic<String>.clickContextText(snapshot: String, text: 
 
 private class ContextRenderPorts : ContextSourceSettingsDependencies {
     override val sources = MutableStateFlow(AgentContextSourceSettings())
-    override val operationFailure = MutableStateFlow(false)
+    val operationFailure = MutableStateFlow(false)
     override val pathPolicy = object : ContextSourcePathPolicy {
         override suspend fun evaluate(candidate: String, originalPaths: List<String>): ContextPathEvaluation {
             fun compare(path: String): ContextPathComparison {
@@ -237,6 +237,7 @@ private class ContextRenderPorts : ContextSourceSettingsDependencies {
         }
     }
     var admission: SettingsWriteAdmission = SettingsWriteAdmission.Accepted
+    var replaceFailure: Exception? = null
     val saved = mutableListOf<List<AgentContextCustomSource>>()
     val builtIns = mutableListOf<Pair<BuiltInContextSource, Boolean>>()
     val custom = mutableListOf<Pair<String, Boolean>>()
@@ -245,11 +246,11 @@ private class ContextRenderPorts : ContextSourceSettingsDependencies {
         builtIns += source to enabled
         return admission
     }
-    override fun replaceCustomSources(
+    override suspend fun replaceCustomSources(
         expected: List<AgentContextCustomSource>, updated: List<AgentContextCustomSource>,
-    ): SettingsWriteAdmission {
-        if (admission == SettingsWriteAdmission.Accepted) saved += updated.toList()
-        return admission
+    ) {
+        replaceFailure?.let { throw it }
+        saved += updated.toList()
     }
     override fun setCustomEnabled(original: AgentContextCustomSource, enabled: Boolean): SettingsWriteAdmission {
         custom += original.path to enabled

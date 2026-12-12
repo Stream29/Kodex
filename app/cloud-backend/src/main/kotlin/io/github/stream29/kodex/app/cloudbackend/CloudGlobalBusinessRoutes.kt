@@ -24,6 +24,9 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     // Selection never waits for the independently cancellable enumeration request.
     unary(G.validateDirectory) { _, query -> daemon { global.validateDirectory(query) } }
     unary(G.listDirectories) { _, query -> daemon { global.listDirectories(query) } }
+    unary(G.listWorkspaceEntries) { _, query -> daemon { global.listWorkspaceEntries(query) } }
+    unary(G.readWorkspaceFile) { _, query -> daemon { global.readWorkspaceFile(query) } }
+    unary(G.openWorkspaceFileLocally) { _, query -> daemon { global.openWorkspaceFileLocally(query) } }
     unary(G.evaluateContextPaths) { _, query -> global.evaluateContextPaths(query) }
 
     stream(G.getSessionGroupsNonceFlow) { _, _ -> global.getSessionGroupsNonceFlow() }
@@ -98,6 +101,11 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.probeAcpClientConfigOptions) { _, b ->
         globalOutcome { global.probeAcpClientConfigOptions(b.id, b.cwd) }
     }
+    unary(G.getAcpClientAccountUsage) { p, _ -> globalOutcome { global.getAcpClientAccountUsage(p.clientId) } }
+    stream(G.getAcpClientAccountUsageFlow) { p, _ -> globalOutcome { global.getAcpClientAccountUsageFlow(p.clientId) } }
+    unary(G.refreshAcpClientAccountUsage) { p, b ->
+        globalOutcome { global.refreshAcpClientAccountUsage(p.clientId, b.maxAgeSeconds) }
+    }
 
     unary(G.getMcpServers) { _, _ -> global.getMcpServers() }
     stream(G.getMcpServersFlow) { _, _ -> global.getMcpServersFlow() }
@@ -110,6 +118,11 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.revokeEnvironment) { _, b -> global.revokeEnvironment(b.environmentId) }
     unary(G.renameEnvironment) { _, b -> globalOutcome { global.renameEnvironment(b.environmentId, b.displayName) } }
     unary(G.createEnvironmentConnectCommand) { _, b -> globalOutcome { access.createEnvironmentConnectCommand(b) } }
+    unary(G.listEnvironmentShells) { p, _ -> globalOutcome { global.listEnvironmentShells(p.environmentId) } }
+    unary(G.upsertEnvironmentShell) { _, b -> globalOutcome { global.upsertEnvironmentShell(b) } }
+    unary(G.deleteEnvironmentShell) { _, b -> globalOutcome { global.deleteEnvironmentShell(b) } }
+    unary(G.setEnvironmentDefaultShell) { _, b -> globalOutcome { global.setEnvironmentDefaultShell(b) } }
+    unary(G.refreshEnvironmentShells) { p, _ -> daemon { globalOutcome { global.refreshEnvironmentShells(p.environmentId) } } }
     unary(G.isRootAgent) { p, _ -> sessions.isRootAgent(p.agentId) }
     unary(G.spawnSession) { _, b -> globalOutcome { sessions.spawnSession(b) } }
 
@@ -122,8 +135,6 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
         globalOutcome { global.updateSchedule(b.scheduleId, b.trigger, b.description) }
     }
 
-    unary(G.archiveSession) { p, _ -> globalOutcome { sessions.archiveSession(p.rootAgentId) } }
-    unary(G.unarchiveSession) { p, _ -> globalOutcome { sessions.unarchiveSession(p.rootAgentId) } }
     unary(G.forkAgentHistory) { p, b -> globalOutcome { sessions.forkAgentHistory(p.agentId, b) } }
     unary(G.deleteSession) { p, _ -> globalOutcome { sessions.deleteSession(p.rootAgentId) } }
 }
@@ -134,7 +145,7 @@ private fun CloudBusinessCall.requireCatalogOperator() {
     }
 }
 
-private suspend inline fun <T> globalOutcome(call: () -> T): T = try {
+internal suspend inline fun <T> globalOutcome(call: () -> T): T = try {
     call()
 } catch (failure: AgentNotFound) {
     rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND, cause = failure)

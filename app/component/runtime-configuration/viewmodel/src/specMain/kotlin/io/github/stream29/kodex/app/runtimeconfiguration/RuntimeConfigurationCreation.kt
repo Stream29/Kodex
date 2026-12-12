@@ -6,4 +6,5 @@ import kotlinx.coroutines.CoroutineScope
 public expect fun createRuntimeConfigurationViewModel(
     dependencies: RuntimeConfigurationDependencies,
     ownerScope: CoroutineScope,
+    reportFailure: (Throwable) -> Unit = { throw it },
 ): RuntimeConfigurationViewModel

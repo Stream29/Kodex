@@ -9,8 +9,9 @@ plugins {
     alias(libs.plugins.kotlin.serialization)
 }
 
+val releaseVersion = kodexReleaseVersion
 val generateLauncherVersion = tasks.register<GenerateKodexVersion>("generateLauncherVersion") {
-    applicationVersion.set(project.version.toString())
+    applicationVersion.set(releaseVersion)
     packageName.set("io.github.stream29.kodex.launcher")
     outputFile.set(layout.buildDirectory.file("generated/version/LauncherVersion.kt"))
 }

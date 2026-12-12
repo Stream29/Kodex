@@ -175,11 +175,11 @@ private fun T21bBackendFixture.checkControlAdmissionAndEntities(
         assertEquals(0, commitCount(parent, "t21b-conflicting-steer", "user_message"))
         assertEquals("1", sql("SELECT count(*) FROM agent_commits WHERE agent_id=$parent AND type='event_subagent_created'"))
 
-        val complete = postCliText("agent", "complete", "--agent", "$child").receipt()
+        val complete = postCliText("agent", "complete", "--success", "--agent", "$child").receipt()
         assertEquals("$child", complete.field("agent_id"))
-        assertEquals("true", complete.field("completed"))
+        assertEquals("success", complete.field("outcome"))
         // The receipt is synchronous: the completion row must already be visible.
-        assertEquals("true", sql("SELECT completed::text FROM agents WHERE agent_id=$child"))
+        assertEquals("success", sql("SELECT completion_status FROM agents WHERE agent_id=$child"))
         eventuallyGroup3("exactly one child-completion notice reaches the parent") {
             sql("SELECT count(*) FROM agent_commits WHERE agent_id=$parent AND type='event_subagent_completed'") == "1" &&
                 turnIdle(parent)
@@ -351,7 +351,7 @@ private fun T21bBackendFixture.checkStaleWriter(peer: Group3Peer, cwd: String, p
 private fun T21bBackendFixture.checkWaitAndTerminalReconnect(agent: Int, cwd: String) {
     val terminal = postCliText(
         "terminal", "spawn", "--env", Group3Environment, "--cwd", cwd, "--no-tty", "--no-login",
-        "--yield-ms", "1000", "--ttl", "240", "printf 'pre-\\303\\251\\n'; read -r line; printf 'post-%s\\n' \"\$line\"",
+        "--timeout", "1", "--ttl", "240", "printf 'pre-\\303\\251\\n'; read -r line; printf 'post-%s\\n' \"\$line\"",
     ).field("ref")
     val timeoutMs = 108_000L
     val started = System.nanoTime()

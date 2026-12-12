@@ -122,7 +122,7 @@ val patchToolEventViewTest by testSuite {
             assertTrue("\u001B[38;2;255;0;0m- old" in rendered)
             assertTrue("\u001B[38;2;0;255;0m+ new" in rendered)
             assertTrue(
-                rendered.indexOf("38;2;0;255;0") < rendered.indexOf("v Editing file.txt"),
+                rendered.indexOf("38;2;218;226;255") < rendered.indexOf("v Editing file.txt"),
             )
         }
     }
@@ -268,7 +268,7 @@ val patchToolEventViewTest by testSuite {
                 supportsKittyUnderlines = false,
             )
             assertEquals(203, rendered.lineSequence().count())
-            assertTrue("1801 remaining" in rendered)
+            assertTrue("(1801 remaining)" in rendered)
 
             val nodeDump = mosaic.dumpNodes()
             val textNodeCount = nodeDump.lineSequence().count { line ->
@@ -285,7 +285,7 @@ val patchToolEventViewTest by testSuite {
                 supportsKittyUnderlines = false,
             )
             assertEquals(403, afterSecondClick.lineSequence().count())
-            assertTrue("1601 remaining" in afterSecondClick)
+            assertTrue("(1601 remaining)" in afterSecondClick)
         }
     }
 }

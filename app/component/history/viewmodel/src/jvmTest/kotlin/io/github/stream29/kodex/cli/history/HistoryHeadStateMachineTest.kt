@@ -108,7 +108,7 @@ val historyHeadStateMachineTest by testSuite {
                 val action = storage.commit(work("first action"))
                 // A rewind can exceed the forward page size without starving newer rows.
                 repeat(HistoryPaging.PageSize + 5) { storage.commit(StableRetry(it + 1, "retry")) }
-                val error = storage.commit(StableError("old error"))
+                val error = storage.commit(StableRetry(999, "old observation"))
                 val model = createAgentHistoryViewModel(
                     AgentHistorySource(storage, storage.latestIndexFlow, head = storage.head),
                     CoroutineScope(coroutineContext + SupervisorJob()), MutableStateFlow(false),
@@ -116,12 +116,9 @@ val historyHeadStateMachineTest by testSuite {
                 fun HistoryItemWindow.keys() = (0 until size).map { keyAt(it) }
                 fun HistoryItemWindow.at(index: Int) = peek(keys().indexOf(HistoryRowKey(index, 0)))
                 suspend fun settle(newIndex: Int): HistoryItemWindow = withTimeout(5.seconds) {
-                    if (!follow) {
-                        val detached = model.historyItems.first { it.hasNewer }
-                        detached[0]
-                    }
                     val full = storage.readHistoryPage(newIndex, newIndex).items.map { it.rowKey }
                     model.historyItems.first { it.size > 0 && it.keyAt(0) == HistoryRowKey(newIndex, 0) }.also {
+                        assertEquals(follow, model.followsLatest.value)
                         assertEquals(full, it.keys().take(full.size))
                     }
                 }
@@ -131,7 +128,11 @@ val historyHeadStateMachineTest by testSuite {
                     val flat = assertIs<MessageCommitHistoryItemViewModel>(initial.at(first))
                     assertEquals(MessageCommitHistoryItemState.Leaf, flat.state.value)
                     assertTrue(model.contains(initial.generation, flat.commitIndex))
-                    if (!follow) model.setFollowsLatest(initial, false)
+                    if (!follow) {
+                        model.setFollowsLatest(initial, false)
+                        // The retained viewport near the newest edge drives paging without following latest.
+                        model.reportViewport(initial, listOf(oldError))
+                    }
                     val second = storage.appendMessageCommit("second").index
                     val partial = settle(second)
                     val folded = assertIs<MessageCommitHistoryItemViewModel>(partial.at(first))
@@ -947,7 +948,7 @@ private class HistoryHeadSut(
 
     private suspend fun awaitRefreshSettled(previous: HistoryItemWindow, newHeadIndex: Int) {
         withTimeout(10.seconds) {
-            if (model.followsLatest.value && !previous.hasNewer) {
+            if ((model.followsLatest.value || previous.size == 0) && !previous.hasNewer) {
                 model.historyItems.first { window ->
                     window !== previous && window.size > 0 && window.keyAt(0).let { key ->
                         (key as HistoryRowKey).commitIndex == newHeadIndex

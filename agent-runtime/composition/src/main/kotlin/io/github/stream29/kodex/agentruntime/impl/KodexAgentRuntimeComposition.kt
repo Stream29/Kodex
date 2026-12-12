@@ -1,5 +1,11 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
+import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
+
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentcontext.prefix.impl.AgentContextPrefixResolver
 import io.github.stream29.kodex.agentcontext.prefix.render.render
@@ -11,6 +17,7 @@ import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptio
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
@@ -35,9 +42,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
@@ -65,12 +71,12 @@ import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
 import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
-import io.github.stream29.kodex.openai.resolvedAutoCompactionTokenLimit
+import io.github.stream29.kodex.openai.compactionThreshold
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventOutput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.TerminalExecutionStatus
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
+import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.NonCancellable
@@ -150,7 +156,7 @@ private class ComposedRuntime(
     // Tool definitions and the borrowed client are not execution owners. State-bound tools use
     // this facade, which routes completions through the coroutine-local provider host.
     private val fixedTools by lazy { fixedTools(dependencies, invocationId) }
-    override val unifiedExecToolClient: UnifiedExecClient get() = fixedTools.unifiedExecToolClient
+    override val spawnTerminalClient: SpawnTerminalClient get() = fixedTools.spawnTerminalClient
 
     private val prefixResolver = AgentContextPrefixResolver(
         dependencies.contextSettings,
@@ -161,6 +167,7 @@ private class ComposedRuntime(
                 if (id == null) null else remote(id, cwd.copy(path = path), sources)
             }
         },
+        agentPathProvider = dependencies.loadAgentPath,
     )
 
     override val llmProviders: AgentLlmProviderRegistry = AgentLlmProviderRegistry { id, cwd, config ->
@@ -171,9 +178,9 @@ private class ComposedRuntime(
                 toolSpecs = fixedTools.tools.map { it.spec } + dependencies.additionalToolSpecs,
                 providerResolver = dependencies.providerResolver,
                 environmentNames = dependencies.registeredEnvironmentNames,
-                contextBudgetTokens = {
-                    (dependencies.modelResolver?.invoke(it.providerId, it.model) ?: dependencies.modelCatalog.resolve(it.model))
-                        .resolvedAutoCompactionTokenLimit(null)
+                contextBudgetTokens = { config, sessionLimit ->
+                    (dependencies.modelResolver?.invoke(config.providerId, config.model) ?: dependencies.modelCatalog.resolve(config.model))
+                        .compactionThreshold(sessionLimit)
                 },
                 replayPrefix = { prefixResolver.resolve(it, id).render() },
                 clock = dependencies.clock,
@@ -182,7 +189,7 @@ private class ComposedRuntime(
     }
 
     override suspend fun drainControls(onLeaseAcquired: () -> Unit) {
-        withTurn(onLeaseAcquired) { run() }
+        withTurn(onLeaseAcquired, failOnUnhandledError = true) { run() }
     }
 
     override suspend fun consumeSteer(events: List<AgentCommit.Steerable>): Int =
@@ -207,10 +214,14 @@ private class ComposedRuntime(
 
     private suspend fun <T> inTurn(action: suspend TurnRunner.() -> T): T {
         val active = currentCoroutineContext()[OwnedTurn]
-        return if (active?.runtime === this) action(active.runner) else withTurn({}, action)
+        return if (active?.runtime === this) action(active.runner) else withTurn({}, action = action)
     }
 
-    private suspend fun <T> withTurn(onLeaseAcquired: () -> Unit, action: suspend TurnRunner.() -> T): T = supervisorScope {
+    private suspend fun <T> withTurn(
+        onLeaseAcquired: () -> Unit,
+        failOnUnhandledError: Boolean = false,
+        action: suspend TurnRunner.() -> T,
+    ): T = supervisorScope {
         val leaseId = TurnLeaseId(Uuid.random().toString())
         val lease = store.startTurn(agentId, leaseId)
         val release = TurnRelease()
@@ -316,32 +327,69 @@ private class ComposedRuntime(
                             val recover = live.phase != TurnPhase.Cancelling && recoverInterruptedTurns &&
                                 (failure is RecoverableTurnInterruptionException || failure is CancellationException)
                             if (!recover) {
-                                val frontier = storage.currentMainTrackFrontier()
-                                if (storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex) is AgentState.ToolPending) {
-                                    // Use the lease's clock, not a newer clock observed in storage.
-                                    if (live.turnClock != frontier.turnClock) throw TurnOwnershipLost()
-                                    val host = RuntimeProviderHost(
-                                        mutableStorage, store, agentId, leaseId, frontier, worker, controls,
-                                        dependencies.clock, streamPublisher,
-                                    ).pendingCleanupHost()
-                                    val current = host.currentFrontier()
-                                    val active = resolveProvider(current)
-                                    KodexAgentState(
-                                        mutableStorage, state::answerAskUser, AgentStateExecution(active, host), dependencies.clock,
-                                    ).clearPending(includeAwaits = false)
-                                }
+                                var pendingCleanupFailure: Throwable? = null
                                 try {
-                                    store.releaseAndWake(agentId, leaseId)
-                                    release.released = true
-                                } catch (_: TurnInvalidException) {
-                                    // Watchdog owns eviction.
+                                    val frontier = storage.currentMainTrackFrontier()
+                                    val terminalFailure = failure?.takeIf { failOnUnhandledError }?.takeUnless {
+                                        it is CancellationException || it is RecoverableTurnInterruptionException ||
+                                            it is TurnInvalidException || it is TurnCancellingException ||
+                                            it.isProviderWriteOwnershipLost()
+                                    }
+                                    if (live.phase == TurnPhase.Cancelling) {
+                                        if (live.turnClock != frontier.turnClock) throw TurnOwnershipLost()
+                                        val host = RuntimeProviderHost(
+                                            mutableStorage, store, agentId, leaseId, frontier, worker, controls,
+                                            dependencies.clock, streamPublisher,
+                                        ).pendingCleanupHost()
+                                        failActiveTurn(host, leaseId.value, "stop", "CANCELLED", "Turn cancelled.", true)
+                                    } else if (terminalFailure != null) {
+                                        if (live.turnClock != frontier.turnClock) throw TurnOwnershipLost()
+                                        val host = RuntimeProviderHost(
+                                            mutableStorage, store, agentId, leaseId, frontier, worker, controls,
+                                            dependencies.clock, streamPublisher,
+                                        ).pendingCleanupHost()
+                                        failActiveTurn(
+                                            host, leaseId.value, "turn", "EXECUTION_FAILED",
+                                            terminalFailure.failureMessage(), false,
+                                        )
+                                    } else if (storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex) is AgentState.ToolPending) {
+                                        // Use the lease's clock, not a newer clock observed in storage.
+                                        if (live.turnClock != frontier.turnClock) throw TurnOwnershipLost()
+                                        val host = RuntimeProviderHost(
+                                            mutableStorage, store, agentId, leaseId, frontier, worker, controls,
+                                            dependencies.clock, streamPublisher,
+                                        ).pendingCleanupHost()
+                                        val current = host.currentFrontier()
+                                        val active = resolveProvider(current)
+                                        KodexAgentState(
+                                            mutableStorage, state::answerAskUser, AgentStateExecution(active, host), dependencies.clock,
+                                        ).clearPending(includeAwaits = false)
+                                    }
+                                } catch (e: Throwable) {
+                                    pendingCleanupFailure = e
+                                    throw e
+                                } finally {
+                                    // A storage/provider failure must not strand an owned lease and its queue.
+                                    try {
+                                        if (live.phase != TurnPhase.Cancelling || pendingCleanupFailure == null) {
+                                            store.releaseAndWake(agentId, leaseId)
+                                            release.released = true
+                                        }
+                                    } catch (_: TurnInvalidException) {
+                                        // Watchdog owns eviction.
+                                    } catch (releaseFailure: Throwable) {
+                                        val primary = pendingCleanupFailure
+                                        if (primary == null) throw releaseFailure
+                                        if (primary !== releaseFailure) primary.addSuppressed(releaseFailure)
+                                    }
                                 }
                             }
                         }
                     }
-                } catch (cleanup: Exception) {
-                    if (failure != null && failure !== cleanup) cleanup.addSuppressed(failure)
-                    throw cleanup
+                } catch (cleanup: Throwable) {
+                    val primary = failure
+                    if (primary == null) throw cleanup
+                    if (primary !== cleanup) primary.addSuppressed(cleanup)
                 } finally {
                     observation?.finish(outcome, ranTurn)
                 }
@@ -360,6 +408,41 @@ private class ComposedRuntime(
         return llmProviders.resolve(agentId, settings.cwd, settings.runner.providerConfig)
             ?: throw RejectedControl("TARGET_UNAVAILABLE", "No provider is configured for the current binding.")
     }
+
+    private suspend fun failActiveTurn(
+        host: ProviderHost,
+        commandId: String,
+        kind: String,
+        code: String,
+        message: String,
+        clearAwaits: Boolean,
+    ) {
+        val frontier = host.currentFrontier()
+        val pending = (storage.getLastCommitsIn(
+            0..frontier.mainTrackIndex, AgentCommitType.UnstableTypes, 1, frontier.revertClock,
+        ).lastOrNull()?.commit as? UnstableSnapshot)?.events.orEmpty()
+        val hasTargetPending = if (clearAwaits) pending.isNotEmpty() else pending.any { it !is PendingAwaitRecord }
+        if (hasTargetPending) {
+            val active = try {
+                resolveProvider(frontier)
+            } catch (_: RejectedControl) {
+                null
+            }
+            if (active != null) {
+                KodexAgentState(
+                    mutableStorage, state::answerAskUser, AgentStateExecution(active, host), dependencies.clock,
+                ).clearPending(includeAwaits = clearAwaits)
+            } else {
+                val remaining = if (clearAwaits) emptyList() else pending.filterIsInstance<PendingAwaitRecord>()
+                if (remaining != pending) host.append(listOf(UnstableSnapshot(remaining)))
+            }
+        }
+        host.append(listOf(StableError(message)))
+        store.publishTurnError(agentId, TurnError(commandId, kind, code, message))
+    }
+
+    private fun Throwable.failureMessage(): String =
+        message?.takeIf { it.isNotEmpty() } ?: openAiFailureSummary(this)
 
     private inner class TurnRunner(
         private val host: RuntimeProviderHost,
@@ -389,6 +472,16 @@ private class ComposedRuntime(
         }
 
         suspend fun run() {
+            drain()
+        }
+
+        private suspend fun requireReplay(phase: AgentState, frontier: MainTrackFrontier) {
+            if (phase == AgentState.Error &&
+                storage.activeMessageWindowAt(frontier.mainTrackIndex, frontier.revertClock).none { it !is StableError }
+            ) throw RejectedControl("PRECONDITION_FAILED", "Cannot resume or compact without replayable history.")
+        }
+
+        private suspend fun drain() {
             var resumeReason: ResumeReason? = null
             var continuation = false
             var dispatchTools = false
@@ -407,14 +500,19 @@ private class ComposedRuntime(
                 if (candidate != null) {
                     val command = candidate
                     val validEpoch = command.targetEpoch == null || command.targetEpoch == frontier.revertClock
+                    val parkedEvent = phase == AgentState.Error && command is TurnControl.Steer &&
+                        command.events.none { it is StableUserMessage }
                     // ACP checks device availability without attaching or consuming the input first.
                     val unavailable = try {
-                        if (validEpoch && command is TurnControl.Steer && command.events.isNotEmpty() && beforeInputs >= 0) {
+                        if (validEpoch && !parkedEvent && command is TurnControl.Steer && command.events.isNotEmpty() && beforeInputs >= 0) {
                             selectedProvider = provider(frontier)
                             selectedProvider.beforeConsumeSteer(host, storage.getSettingsAt(beforeInputs))
                         }
                         null
-                    } catch (e: RejectedControl) {
+                    } catch (e: Exception) {
+                        if (e is CancellationException || e is RecoverableTurnInterruptionException ||
+                            e is TurnInvalidException || e.isProviderWriteOwnershipLost()
+                        ) throw e
                         e
                     }
                     try {
@@ -431,6 +529,7 @@ private class ComposedRuntime(
                             "Dequeue outcome is unknown for control ${command.commandId}: ${openAiFailureSummary(e)}", e,
                         )
                     }
+                    if (parkedEvent) continue
                     if (command is TurnControl.AwaitTimeout) {
                         if (!validEpoch || phase !is AgentState.AwaitPending ||
                             phase.events.none { it.callId == command.callId }
@@ -473,6 +572,7 @@ private class ComposedRuntime(
                             is TurnControl.Resume -> {
                                 if (frontier.mainTrackIndex < 0) throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
                                 if (!stillNeedsResume(command, frontier)) continue
+                                requireReplay(phase, frontier)
                                 if (command.interruptedAtIndex != null) observation?.recovery()
                                 if (phase is AgentState.ToolPending) domain().clearPending(includeAwaits = false)
                                 continuation = phase !is AgentState.AwaitPending
@@ -482,6 +582,7 @@ private class ComposedRuntime(
                             }
                             is TurnControl.Compact -> {
                                 if (!phase.canCompact) throw RejectedControl("PRECONDITION_FAILED", "Cannot compact with empty history or pending work.")
+                                requireReplay(phase, frontier)
                                 compactAt(CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
                                 continue
                             }
@@ -491,6 +592,11 @@ private class ComposedRuntime(
                                 resumeReason = null
                                 if (phase is AgentState.ToolPending || phase is AgentState.AwaitPending) clear(command.includeAwaits)
                                 continue
+                            }
+                            is TurnControl.FailTurn -> {
+                                failActiveTurn(host, command.commandId, "fail_turn", "CANCELLED", command.message, true)
+                                release.parked = true
+                                return
                             }
                             is TurnControl.ReconfigureExecution -> {
                                 reconfigure(command, frontier, phase)
@@ -534,6 +640,10 @@ private class ComposedRuntime(
                         val detail = rejection.message?.takeIf { it.isNotBlank() }
                         val message = rejection.cause?.let { listOfNotNull(detail, openAiFailureSummary(it)).joinToString(" ") }
                             ?: detail ?: openAiFailureSummary(rejection)
+                        if (command is TurnControl.Steer || command is TurnControl.Resume && rejection.code != "PRECONDITION_FAILED") {
+                            failActiveTurn(host, command.commandId, "turn", rejection.code, message, false)
+                            return
+                        }
                         report(command, rejection.code, message, rejection)
                         continue
                     } catch (e: CancellationException) {
@@ -545,7 +655,13 @@ private class ComposedRuntime(
                     } catch (e: RecoverableTurnInterruptionException) {
                         throw e
                     } catch (e: Exception) {
-                        if (reverted) throw e
+                        if (reverted || e is TurnInvalidException || e is TurnCancellingException ||
+                            e.isProviderWriteOwnershipLost() || command is TurnControl.FailTurn
+                        ) throw e
+                        if (command is TurnControl.Steer || command is TurnControl.Resume) {
+                            failActiveTurn(host, command.commandId, "turn", "EXECUTION_FAILED", e.failureMessage(), false)
+                            return
+                        }
                         report(command, "EXECUTION_FAILED", openAiFailureSummary(e), e)
                         continue
                     }
@@ -555,7 +671,7 @@ private class ComposedRuntime(
                     val active = provider(frontier)
                     host.phase(TurnPhase.ExecuteTool)
                     KodexToolRuntime(
-                        host, fixedTools.tools, unifiedExecToolClient, dependencies.clock, logger,
+                        host, fixedTools.tools, spawnTerminalClient, dependencies.clock, logger,
                         { active.completeToolCall(host, it) },
                     ).handlePendingTools(phase)
                     host.phase(TurnPhase.Running)
@@ -597,7 +713,7 @@ private class ComposedRuntime(
                     continue
                 }
                 if (finishIfIdle()) {
-                    release.parked = phase is AgentState.AwaitPending
+                    release.parked = phase is AgentState.AwaitPending || phase == AgentState.Error
                     return
                 }
                 controls.refresh()
@@ -617,16 +733,23 @@ private class ComposedRuntime(
                     )
                     is PendingSpawnTerminalAwait -> {
                         host.requireActiveTurn()
-                        val snapshot = unifiedExecToolClient.snapshotTerminal(
-                            pending.terminalId, pending.arguments.maxOutputTokens, pending.startedAt, timedOut(pending),
+                        val didTimeOut = timedOut(pending)
+                        val snapshot = spawnTerminalClient.snapshotTerminal(
+                            pending.terminalId, pending.arguments.maxOutputTokens, pending.startedAt, didTimeOut,
                         )
+                        if (!pending.arguments.notifyOnExit &&
+                            (snapshot == null || snapshot.status == TerminalExecutionStatus.Running)
+                        ) {
+                            spawnTerminalClient.disableExitNotification(pending.terminalId)
+                        }
                         if (snapshot?.status == TerminalExecutionStatus.Exited ||
+                            snapshot?.status == TerminalExecutionStatus.Killed ||
                             snapshot?.status == TerminalExecutionStatus.Disconnected
                         ) add(pending.terminalId)
-                        StableCommandExecution(
-                            pending.callId, pending.itemId, StableCommandExecutionAction.SpawnTerminal(pending.arguments),
-                            if (snapshot != null) StableCommandExecutionResult.Output(snapshot)
-                            else StableCommandExecutionResult.Failure(
+                        StableSpawnTerminal(
+                            pending.callId, pending.itemId, pending.arguments,
+                            if (snapshot != null) StableSpawnTerminalResult.Output(snapshot)
+                            else StableSpawnTerminalResult.Failure(
                                 "Terminal ${pending.terminalId.value} is no longer available.",
                             ),
                         )

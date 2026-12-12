@@ -2,8 +2,6 @@ package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.InvalidToolInvocation
@@ -14,7 +12,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEve
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
@@ -26,6 +23,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaR
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableServerToolSearch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
@@ -36,8 +34,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchC
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
@@ -45,18 +41,17 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpd
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
-import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
+import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.history.HistoryTextStyle as TextStyle
 import io.github.stream29.kodex.openai.SearchCommands
-import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.readmedia.MediaDetail
 import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
+import kotlinx.coroutines.CancellationException
+import kotlinx.datetime.TimeZone
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -65,6 +60,7 @@ import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 import kotlin.time.Duration
+import kotlin.time.Instant
 
 @Composable
 public actual fun HistoryEventContent(
@@ -83,12 +79,14 @@ public actual fun HistoryEventContent(
             is StableSubagentCreatedEvent,
             is StableSubagentCompletedEvent,
                 ->
-                HistoryMessageContent(
+                HistoryMessageContentInternal(
                     this,
-                    heading = { Header(it, TextStyle.Bold) },
+                    heading = { text, role -> renderer.Heading(text, TextStyle.Bold, role) },
                     body = { text, supporting -> DetailText(text, if (supporting) TextStyle.Dim else TextStyle.Normal) },
                     assistantBody = { renderer.AssistantText(it) },
                     renderer = renderer,
+                    creationIndex = null,
+                    childName = null,
                     elapsed = elapsed,
                 )
             is StableTerminalExitedEvent -> renderer.TerminalExit(
@@ -112,7 +110,7 @@ public actual fun HistoryEventContent(
             is StableTurnAborted -> renderTurnAborted()
             is StablePatch -> renderer.StablePatch(this)
             is StableAwait -> renderAwaitEvent()
-            is StableCommandExecution -> HistoryCommandContent(this, renderer)
+            is StableSpawnTerminal -> HistorySpawnTerminalContent(this, renderer)
             is StableFallbackJsonTool -> renderFallbackJsonTool()
             is StableAcpToolCall -> renderAcpToolCall()
             is StableReadMedia -> renderReadMedia()
@@ -131,6 +129,7 @@ internal fun StableTerminalExitedEvent.terminalExitHistoryStatus(): String =
 private fun StableTerminalExitedEvent.terminalHistoryId(): String = terminalId?.value ?: "#$sessionId"
 
 private fun StableTerminalExitedEvent.terminalExitOutcome(): String = when (status) {
+    StableTerminalExitedEvent.Status.Killed -> "killed"
     StableTerminalExitedEvent.Status.Disconnected -> "disconnected (exit code unknown)"
     StableTerminalExitedEvent.Status.Exited -> exitCode?.let { "exit $it" } ?: "exited (exit code unknown)"
 }
@@ -155,49 +154,57 @@ public actual fun HistoryEventContent(
 
         is PendingPatch -> renderer.PendingPatch(diff)
         is PendingPlanUpdate -> HistoryPlanContent(this, renderer)
-        is PendingAwait -> ToolEvent(
+        is PendingAwait -> BuiltInToolEvent(
             summary = arguments.displayMessage,
-            rawName = "await_event",
+            firstLine = "await_event",
             status = "running",
             expansionKey = callId,
         ) {
-            section("Arguments") { arguments.renderDetails() }
-            timeoutAt?.let { section("Deadline") { Detail("Deadline", it.toString()) } }
+            arguments.timeoutSeconds?.let { RecordedField("timeout", "$it seconds") }
+            if (arguments.events.isNotEmpty()) RecordedField("events", arguments.events.joinToString("\n") { it.description() })
+            timeoutAt?.let { RecordedField("deadline", it.formatHistoryTimestamp()) }
         }
 
-        is PendingCommandExecution -> renderCommandExecution(shellSessions)
-        is PendingSpawnTerminalAwait -> ToolEvent(
+        is PendingSpawnTerminal -> BuiltInToolEvent(
             summary = arguments.name,
-            rawName = toolName,
+            firstLine = arguments.expandedCommandContext(),
             status = "running",
             expansionKey = callId,
         ) {
-            section("Arguments") { arguments.renderDetails() }
-            section("Process") { Detail("Terminal", terminalId.value) }
-            section("Deadline") { Detail("Deadline", timeoutAt.toString()) }
+            LocalHistoryRenderer.current.RecordedMetadata("cmd:", TextStyle.Normal)
+            WrappedHistoryText(arguments.cmd)
+        }
+        is PendingSpawnTerminalAwait -> BuiltInToolEvent(
+            summary = arguments.name,
+            firstLine = arguments.expandedCommandContext(),
+            status = "running",
+            expansionKey = callId,
+        ) {
+            LocalHistoryRenderer.current.RecordedMetadata("cmd:", TextStyle.Normal)
+            WrappedHistoryText(arguments.cmd)
+            RecordedField("terminal_id", terminalId.value)
+            RecordedField("deadline", timeoutAt.formatHistoryTimestamp())
         }
 
-        is PendingReadMedia -> ToolEvent(
+        is PendingReadMedia -> BuiltInToolEvent(
             summary = arguments.ongoingToolSummary(),
-            rawName = "read_media",
+            firstLine = compactToolLine(
+                "read_media",
+                "detail" to arguments.detail?.takeUnless { it == MediaDetail.High }?.name?.lowercase(),
+            ),
             status = "running",
             expansionKey = callId,
         ) {
-            section("Arguments") { arguments.renderDetails() }
+            arguments.path.takeIf(String::isNotBlank)?.let { RecordedField("path", it) }
         }
 
         is PendingInvalidToolCall -> renderInvalidToolCall()
-        is PendingServerToolSearch -> ToolEvent(
+        is PendingServerToolSearch -> BuiltInToolEvent(
             summary = call.arguments.ongoingServerToolSearchSummary(),
-            rawName = "server_tool_search",
+            firstLine = call.arguments.toolSearchContext("server_tool_search"),
             status = call.status ?: "running",
             expansionKey = call.id?.value ?: "server_tool_search",
-            detailStyle = TextStyle.Dim,
-        ) {
-            section("Arguments") {
-                JsonDetail("Arguments", call.arguments, textStyle = TextStyle.Dim)
-            }
-        }
+        )
     } } }
 }
 
@@ -231,12 +238,17 @@ private fun StableInvalidToolCall.renderInvalidToolCall() {
 
 @Composable
 private fun StableServerToolSearch.renderServerToolSearch() {
+    val normalizedStatus = output.status.trim().lowercase().ifEmpty { "completed" }
     BuiltInToolEvent(
-        summary = functionToolSummary("server_tool_search", null, failed = output.status == "failed"),
+        summary = functionToolSummary("server_tool_search", null, failed = normalizedStatus == "failed"),
         firstLine = call.arguments.toolSearchContext("server_tool_search"),
-        status = output.status,
+        status = normalizedStatus,
         expansionKey = call.id?.value ?: "server_tool_search",
     ) {
+        when (normalizedStatus) {
+            "failed" -> RecordedErrorField("status", "failed")
+            "incomplete" -> RecordedField("status", "incomplete")
+        }
         DiscoveredTools(output.tools) {
             LocalHistoryRenderer.current.RecordedJson(it, TextStyle.Normal)
         }
@@ -270,7 +282,7 @@ private fun StableImageGenerationCall.renderHostedImageGeneration() {
 
 @Composable
 private fun StableReasoning.renderReasoning() {
-    Header("Think", TextStyle.Dim)
+    LocalHistoryRenderer.current.Heading("Think", TextStyle.Dim, HistoryHeadingRole.Reasoning)
 }
 
 @Composable
@@ -283,7 +295,7 @@ private fun ContextCompactionEvent(summary: String?) {
 private fun StableTurnAborted.renderTurnAborted() {
     val renderer = LocalHistoryRenderer.current
     val detail = historyDetail()
-    if (isHistoryAlert()) renderer.Alert(historyTitle()) { detail?.let { renderer.Text(it, TextStyle.Normal) } }
+    if (isHistoryAlert()) renderer.Alert(historyTitle(), isError = false) { detail?.let { renderer.Text(it, TextStyle.Normal) } }
     else {
         Header(historyTitle(), TextStyle.Dim)
         detail?.let { if (reason == TurnAbortReason.Failed) renderer.RecordedError(it, TextStyle.Dim) else DetailText(it, TextStyle.Dim) }
@@ -312,27 +324,6 @@ internal fun StableTurnAborted.historyTitle(): String = if (isHistoryCancellatio
 }
 
 @Composable
-private fun PendingCommandExecution.renderCommandExecution(
-    shellSessions: AgentShellSessionRegistry?,
-) {
-    val session = activeAgentShellSession(shellSessions, action.activeSessionId())
-    val completed = session.completedForPresentation()
-    ToolEvent(
-        summary = action.ongoingToolSummary(session?.arguments),
-        rawName = toolName,
-        status = "running",
-        expansionKey = callId,
-    ) {
-        section("Arguments") {
-            action.renderDetails(sourceArguments = session?.arguments)
-        }
-        session?.let {
-            section("Process") { it.renderProcessStatus(completed) }
-        }
-    }
-}
-
-@Composable
 private fun StableFallbackJsonTool.renderFallbackJsonTool() {
     val toolName = qualifiedName(name, namespace)
     if (isReadOnlyUtility(toolName)) {
@@ -348,8 +339,8 @@ private fun StableFallbackJsonTool.renderFallbackJsonTool() {
         status = success.completedStatus(),
         expansionKey = callId,
     ) {
-        section("Arguments") { JsonDetail("Arguments", arguments) }
-        section("Result") { JsonDetail("Result", result) }
+        section("Arguments") { JsonDetail(arguments) }
+        section("Result") { JsonDetail(result) }
     }
 }
 
@@ -378,16 +369,16 @@ private fun HistoryContentDetailsScope.acpDetails(
         content.forEach { entry ->
             val obj = entry as? JsonObject
             when (obj?.stringOrNull("type")) {
-                "content" -> obj["content"]?.let { DetailText(it.historyPreview()) }
+                "content" -> obj["content"]?.let { DetailText(it.expandedJsonDetail()) }
                 "text" -> obj.stringOrNull("text")?.let { DetailText(it) }
                 "terminal" -> obj.stringOrNull("terminalId")?.let { DetailText("Terminal: $it") }
-                    ?: DetailText(entry.historyPreview())
+                    ?: DetailText(entry.expandedJsonDetail())
                 "diff" -> {
                     obj.stringOrNull("path")?.let { DetailText(it, TextStyle.Bold) }
                     obj.stringOrNull("oldText")?.let { DetailText("Before:\n$it") }
                     obj.stringOrNull("newText")?.let { DetailText("After:\n$it") }
                 }
-                else -> DetailText(entry.historyPreview())
+                else -> DetailText(entry.expandedJsonDetail())
             }
         }
     }
@@ -396,14 +387,14 @@ private fun HistoryContentDetailsScope.acpDetails(
             val obj = entry as? JsonObject
             DetailText(obj?.stringOrNull("path")?.let { path ->
                 path + obj.stringOrNull("line")?.let { ":$it" }.orEmpty()
-            } ?: entry.historyPreview())
+            } ?: entry.expandedJsonDetail())
         }
     }
 }
 
 private fun JsonElement.acpRawDetail(): String = when {
-    containsInlineMedia() -> historyPreview()
-    this is JsonPrimitive -> contentOrNull.orEmpty()
+    containsInlineMedia() -> expandedJsonDetail()
+    this is JsonPrimitive -> contentOrNull.orEmpty().expandedMediaSafeText()
     else -> PrettyAcpHistoryJson.encodeToString(JsonElement.serializer(), this)
 }
 
@@ -411,8 +402,9 @@ private val PrettyAcpHistoryJson = Json { prettyPrint = true }
 
 @Composable
 private fun StableReadMedia.renderReadMedia() {
+    val path = arguments.path.singleLineSummary().takeIf(String::isNotBlank)
     BuiltInToolEvent(
-        summary = "Read media: ${arguments.path}",
+        summary = path?.let { "Read media: $it" } ?: "Read media",
         firstLine = compactToolLine(
             "read_media",
             "detail" to arguments.detail?.takeUnless { it == MediaDetail.High }?.name?.lowercase(),
@@ -427,7 +419,7 @@ private fun StableReadMedia.renderReadMedia() {
                     RecordedField("output_detail", outcome.output.detail.name.lowercase())
                 }
             }
-            is StableReadMediaResult.Failure -> RecordedField("error", outcome.message)
+            is StableReadMediaResult.Failure -> RecordedErrorField("error", outcome.message)
         }
     }
 }
@@ -553,13 +545,12 @@ private fun DetailText(
 
 @Composable
 private fun JsonDetail(
-    label: String,
     value: JsonElement,
     textStyle: TextStyle = TextStyle.Normal,
 ) {
-    val preview = value.historyPreview()
-    if (preview.isNotBlank()) {
-        LocalHistoryRenderer.current.RecordedJson("$label: $preview", textStyle)
+    val detail = value.expandedJsonDetail()
+    if (detail.isNotBlank()) {
+        LocalHistoryRenderer.current.RecordedJson(detail, textStyle)
     }
 }
 
@@ -583,63 +574,12 @@ private fun PendingInvalidToolInvocation.renderDetails(
     }
 }
 
-@Composable
-private fun PendingCommandExecutionAction.renderDetails(
-    sourceArguments: ExecCommandArguments? = null,
-    textStyle: TextStyle = TextStyle.Normal,
-) {
-    when (this) {
-        is PendingCommandExecutionAction.ExecCommand -> arguments.renderDetails(textStyle)
-        is PendingCommandExecutionAction.SpawnTerminal -> arguments.renderDetails(textStyle)
-        is PendingCommandExecutionAction.WriteStdin -> arguments.renderDetails(sourceArguments, textStyle)
-    }
-}
-
-@Composable
-private fun SpawnTerminalArguments.renderDetails(textStyle: TextStyle = TextStyle.Normal) {
-    Detail("Command", cmd, textStyle)
-    workdir?.takeIf(String::isNotBlank)?.let { Detail("Working directory", it, textStyle) }
-    shell?.let { Detail("Shell", it.path.toString(), textStyle) }
-    Detail("Timeout", "$timeout seconds", textStyle)
-    Detail("Notify on exit", notifyOnExit.toString(), textStyle)
-    Detail("Output limit", "$maxOutputTokens tokens", textStyle)
-}
-
-@Composable
-private fun ExecCommandArguments.renderDetails(
-    textStyle: TextStyle = TextStyle.Normal,
-) {
-    Detail("Command", command, textStyle)
-    workdir?.takeIf(String::isNotBlank)?.let { Detail("Working directory", it, textStyle) }
-    shell?.let { Detail("Shell", it.path.toString(), textStyle) }
-    Detail("Yield", "${yieldTimeMillis}ms", textStyle)
-    Detail("Output limit", "$maxOutputTokens tokens", textStyle)
-}
-
-@Composable
-private fun WriteStdinArguments.renderDetails(
-    sourceArguments: ExecCommandArguments? = null,
-    textStyle: TextStyle = TextStyle.Normal,
-) {
-    sourceArguments?.command?.takeIf(String::isNotBlank)?.let { Detail("Command", it, textStyle) }
-    Detail("Session", sessionId.toString(), textStyle)
-    Detail("Input", chars.displayStdin(), textStyle)
-    Detail("Yield", "${yieldTimeMillis}ms", textStyle)
-    Detail("Output limit", "$maxOutputTokens tokens", textStyle)
-}
-
-@Composable
-private fun ReadMediaToolArguments.renderDetails(
-    textStyle: TextStyle = TextStyle.Normal,
-) {
-    Detail("Path", path, textStyle)
-    Detail("Detail", detail?.name?.lowercase() ?: "high", textStyle)
-}
-
-@Composable
-private fun AwaitEventArguments.renderDetails() {
-    timeoutSeconds?.let { Detail("Timeout", "$it seconds") }
-    for (event in events) Detail("Event", event.description())
+private fun Instant.formatHistoryTimestamp(): String = try {
+    formatPopupTimestamp(this, TimeZone.currentSystemDefault())
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (_: Exception) {
+    toString()
 }
 
 internal fun AwaitEventInput.description(): String = when (this) {
@@ -649,36 +589,6 @@ internal fun AwaitEventInput.description(): String = when (this) {
     is AwaitEventInput.TerminalExited -> "Terminal ${terminalId?.value ?: "#$sessionId"} exits"
     is AwaitEventInput.AgentStopped -> "Agent #$agentId stops"
     is AwaitEventInput.Timeout -> "Timeout after $durationMillis ms"
-}
-
-private fun PendingCommandExecutionAction.activeSessionId(): Int? = when (this) {
-    is PendingCommandExecutionAction.ExecCommand, is PendingCommandExecutionAction.SpawnTerminal -> null
-    is PendingCommandExecutionAction.WriteStdin -> arguments.sessionId
-}
-
-@Composable
-private fun activeAgentShellSession(
-    registry: AgentShellSessionRegistry?,
-    sessionId: Int?,
-): AgentShellSession? {
-    if (registry == null || sessionId == null) return null
-    val sessions by registry.activeSessions.collectAsState()
-    return sessions[sessionId]
-}
-
-@Composable
-private fun AgentShellSession?.completedForPresentation(): Boolean {
-    if (this == null) return false
-    val completed by this.completed.collectAsState()
-    return completed
-}
-
-@Composable
-private fun AgentShellSession.renderProcessStatus(completed: Boolean) {
-    Detail(
-        label = "Process",
-        value = if (completed) "finished; final output is ready" else "running",
-    )
 }
 
 private fun StableReadMediaResult.status(): String = when (this) {
@@ -712,8 +622,7 @@ internal fun functionToolOngoingSummary(
     namespace: String?,
 ): String = when (qualifiedName(name, namespace)) {
     "await_event" -> "Waiting for events"
-    "exec_command" -> UnnamedCommandHistoryTitle
-    "shell.run" -> "Running a command"
+    "spawn_terminal", "exec_command", "shell.run" -> "Running a command"
 
     "write_stdin" -> "Interacting with a terminal session"
     "read_media" -> "Reading media"
@@ -755,29 +664,6 @@ internal fun customToolOngoingSummary(
         HistoryViewJson.decodeFromString(SearchCommands.serializer(), input)
     }.getOrNull()
     return commands?.ongoingToolSummary() ?: "Searching the web"
-}
-
-private fun PendingCommandExecutionAction.ongoingToolSummary(
-    sourceArguments: ExecCommandArguments? = null,
-): String = when (this) {
-    is PendingCommandExecutionAction.ExecCommand -> arguments.name
-    is PendingCommandExecutionAction.SpawnTerminal -> arguments.name
-    is PendingCommandExecutionAction.WriteStdin -> arguments.ongoingToolSummary(sourceArguments)
-}
-
-private fun WriteStdinArguments.ongoingToolSummary(
-    sourceArguments: ExecCommandArguments? = null,
-): String {
-    val command = sourceArguments
-        ?.command
-        ?.singleLineSummary()
-        ?.takeIf(String::isNotBlank)
-    return when {
-        command == null && chars.isEmpty() -> "Waiting for terminal session $sessionId"
-        command == null -> "Interacting with terminal session $sessionId"
-        chars.isEmpty() -> "Waiting for $command"
-        else -> "Interacting with $command"
-    }
 }
 
 private fun ReadMediaToolArguments.ongoingToolSummary(): String =
@@ -825,68 +711,64 @@ private fun String.singleLineSummary(): String =
         .filter(String::isNotEmpty)
         .joinToString(" ")
 
-private fun String.displayStdin(): String =
-    if (isEmpty()) "[poll]" else replace("\r", "\\r").replace("\n", "\\n")
-
 private val HistoryViewJson = Json {
     ignoreUnknownKeys = true
 }
 
-private fun JsonElement.historyPreview(): String = when (this) {
+internal fun JsonElement.expandedJsonDetail(): String = when (this) {
     is JsonObject -> when {
+        isInlineMediaObject() -> binaryReference()
         containsInlineMedia() -> "[structured data with inline media]"
-        stringOrNull("type") == "text" -> stringOrNull("text").orEmpty().historyTextPreview()
-        stringOrNull("type") == "image" -> binaryReference()
-        else -> toString().historyTextPreview()
+        stringOrNull("type") == "text" -> stringOrNull("text").orEmpty().expandedMediaSafeText()
+        else -> toString()
     }
 
     is JsonArray ->
         if (containsInlineMedia()) {
             "[list with inline media]"
         } else {
-            toString().historyTextPreview()
+            toString()
         }
 
-    is JsonPrimitive -> contentOrNull?.historyTextPreview() ?: toString().historyTextPreview()
+    is JsonPrimitive -> contentOrNull?.expandedMediaSafeText() ?: toString().expandedMediaSafeText()
 }
 
-private fun JsonElement.containsInlineMedia(): Boolean = when (this) {
-    is JsonObject ->
-        stringOrNull("data") != null ||
-            stringOrNull("image_url")?.startsWith("data:", ignoreCase = true) == true ||
-            stringOrNull("imageUrl")?.startsWith("data:", ignoreCase = true) == true ||
-            values.any(JsonElement::containsInlineMedia)
+private val InlineMediaTypes = setOf("image", "audio", "video", "image_url", "input_image", "input_audio")
 
+private fun JsonObject.isInlineMediaObject(): Boolean {
+    val type = stringOrNull("type")?.lowercase()
+    val mime = (stringOrNull("mimeType") ?: stringOrNull("mime_type"))?.lowercase()
+    val hasBinaryPayload = stringOrNull("data") != null || stringOrNull("blob") != null
+    val hasDataUri = stringOrNull("image_url")?.startsWith("data:", ignoreCase = true) == true ||
+        stringOrNull("imageUrl")?.startsWith("data:", ignoreCase = true) == true
+    return type in InlineMediaTypes ||
+        (mime != null && (mime.startsWith("image/") || mime.startsWith("audio/") || mime.startsWith("video/")) && hasBinaryPayload) ||
+        hasDataUri
+}
+
+internal fun JsonElement.containsInlineMedia(): Boolean = when (this) {
+    is JsonObject -> isInlineMediaObject() || values.any(JsonElement::containsInlineMedia)
     is JsonArray -> any(JsonElement::containsInlineMedia)
     is JsonPrimitive -> contentOrNull?.startsWith("data:", ignoreCase = true) == true
 }
 
 private fun JsonObject.binaryReference(): String {
+    val type = stringOrNull("type")?.lowercase()
+    val mime = (stringOrNull("mimeType") ?: stringOrNull("mime_type"))?.lowercase()
+    val isImage = type == "image" || type == "image_url" || type == "input_image" ||
+        mime?.startsWith("image/") == true ||
+        stringOrNull("image_url")?.startsWith("data:", ignoreCase = true) == true ||
+        stringOrNull("imageUrl")?.startsWith("data:", ignoreCase = true) == true
+    val kind = if (isImage) "image" else "media"
     val data = stringOrNull("data")
+        ?: stringOrNull("blob")
         ?: stringOrNull("image_url")
         ?: stringOrNull("imageUrl")
-    return data?.let { "[inline image, ${it.length} characters]" } ?: "[image]"
+    return data?.let { "[inline $kind, ${it.length} characters]" } ?: "[$kind]"
 }
 
 private fun JsonObject.stringOrNull(name: String): String? =
     (this[name] as? JsonPrimitive)?.contentOrNull
 
-private fun String.historyTextPreview(): String = when {
-    startsWith("data:", ignoreCase = true) -> safeMediaReference()
-    length > MaximumInlineJsonLength ->
-        take(MaximumInlineJsonLength - Ellipsis.length) + Ellipsis
-
-    else -> this
-}
-
-private fun String.safeMediaReference(): String = when {
-    startsWith("data:", ignoreCase = true) -> "[inline data, $length characters]"
-    length > MaximumInlineReferenceLength ->
-        take(MaximumInlineReferenceLength - Ellipsis.length) + Ellipsis
-
-    else -> this
-}
-
-private const val MaximumInlineReferenceLength: Int = 160
-private const val MaximumInlineJsonLength: Int = 512
-private const val Ellipsis: String = "..."
+private fun String.expandedMediaSafeText(): String =
+    if (startsWith("data:", ignoreCase = true)) "[inline data, $length characters]" else this

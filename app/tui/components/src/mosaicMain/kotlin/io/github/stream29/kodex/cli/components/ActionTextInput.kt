@@ -30,6 +30,7 @@ public actual fun ActionTextInput(
         modifier = Modifier.fillMaxWidth(),
         enabled = enabled,
         readOnly = readOnly,
+        multiline = multiline,
         autoFocus = autoFocus,
         focusRequester = focusRequester,
         onValueChanged = onValueChanged,

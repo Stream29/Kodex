@@ -21,39 +21,15 @@ public interface AgentTurnObservations {
     public val turnErrors: SharedFlow<TurnError>
 }
 
-public enum class AgentTimelineControlKind { Revert, ClearPending, Compact }
-
-public sealed interface AgentTimelineControlOutcome {
-    public data class Applied(public val head: TimelineHead) : AgentTimelineControlOutcome
-    public data class Rejected(public val error: TurnError) : AgentTimelineControlOutcome
-    /** A claim or queue loss was observed, but no matching durable effect or error was observable. */
-    public data object Unknown : AgentTimelineControlOutcome
-}
-
-/** The latest local command's feedback. Accepted explicitly does not mean applied. */
-public sealed interface AgentTimelineControlFeedback {
-    public val kind: AgentTimelineControlKind
-    public val commandId: String
-
-    public data class Accepted(override val kind: AgentTimelineControlKind, override val commandId: String) :
-        AgentTimelineControlFeedback
-
-    public data class Settled(
-        override val kind: AgentTimelineControlKind,
-        override val commandId: String,
-        public val outcome: AgentTimelineControlOutcome,
-    ) : AgentTimelineControlFeedback
-}
-
 public class AgentTimelineControlRejected(public val error: TurnError) :
-    IllegalStateException(error.message)
+    IllegalStateException("${error.kind} (${error.code}), command ${error.commandId}: ${error.message}")
 
 public class AgentTimelineControlOutcomeUnknown(public val commandId: String) :
     IllegalStateException("The outcome of command $commandId is unknown.")
 
 /** One tracker per Agent binding. The binding owns its lifetime and never replays a write on recovery. */
 public interface AgentTimelineControls {
-    public val feedback: StateFlow<AgentTimelineControlFeedback?>
+    public val inProgress: StateFlow<Boolean>
 
     /**
      * Returns only on observed effect, so Revert and edit may restore its captured draft afterwards.
@@ -62,8 +38,11 @@ public interface AgentTimelineControls {
      */
     public suspend fun revert(untilExclusive: Int, expectedEpoch: RevertClock): Unit
 
-    public suspend fun clearPending(): AgentTimelineControlOutcome
-    public suspend fun compact(): AgentTimelineControlOutcome
+    /** Duplicate input while another timeline command is in progress is ignored. */
+    public suspend fun clearPending(): Unit
+
+    /** Duplicate input while another timeline command is in progress is ignored. */
+    public suspend fun compact(): Unit
 }
 
 /**

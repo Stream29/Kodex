@@ -14,6 +14,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -195,6 +196,7 @@ val schedulesTruthTableTest by testSuite {
             val port = TruthSchedulesPort()
             val actions = TruthSessionActions()
             val vm = createSchedulesCatalogViewModel(backgroundScope, port, actions)
+            backgroundScope.launch { vm.state.collect {} }
             try {
                 val t1 = Instant.parse("2030-02-03T08:00:00Z")
                 val t2 = Instant.parse("2030-02-03T08:05:00Z")
@@ -282,10 +284,11 @@ val schedulesTruthTableTest by testSuite {
                 }
             }
             val vm = createSchedulesCatalogViewModel(backgroundScope, port, TruthSessionActions())
+            backgroundScope.launch { vm.state.collect {} }
             try {
                 runCurrent()
                 assertEquals(1, port.subscriptions)
-                assertEquals("Schedule updates disconnected. Reconnecting…", vm.state.value.loadError)
+                assertEquals("Could not subscribe to schedule updates: Schedules subscription ended unexpectedly (EOF).", vm.state.value.loadError)
 
                 // Backoff 1s -> attempt 2 (err)
                 advanceTimeBy(999); runCurrent()
@@ -336,6 +339,7 @@ val schedulesTruthTableTest by testSuite {
                 updateError = IllegalStateException("update refused")
             }
             val vm = createSchedulesCatalogViewModel(backgroundScope, port, TruthSessionActions())
+            backgroundScope.launch { vm.state.collect {} }
             try {
                 runCurrent()
                 vm.deleteSchedule(10L)

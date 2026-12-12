@@ -627,8 +627,13 @@ private class MosaicSessionSidebarRenderer(
     @Composable override fun Shells(sessions: List<AgentShellSession>, content: (SidebarShellListScope) -> Unit) {
         LazyColumn(Modifier.width(columns).height((rows - 1).coerceAtLeast(0))) { content(MosaicSidebarShellListScope(this)) }
     }
-    @Composable override fun ShellStatus(message: String) {
-        EllipsizedText(message, color = TuiTheme.colorScheme.onSurfaceVariant)
+    @Composable override fun ShellStatus(message: String, failed: Boolean, onRetry: (() -> Unit)?) {
+        val lines = remember(message, columns) { message.wrapToTerminalWidth(columns.coerceAtLeast(1)) }
+        val color = if (failed) TuiTheme.colorScheme.error else TuiTheme.colorScheme.onSurfaceVariant
+        LazyColumn(Modifier.width(columns).height((rows - 1).coerceAtLeast(0))) {
+            if (onRetry != null) item { TuiButton(label = "Retry", color = color, onClick = onRetry) }
+            items(lines) { line -> Text(line, color = color) }
+        }
     }
     @Composable override fun Index(viewModel: HistoryIndexViewModel, side: HistoryIndexSide) {
         HistoryIndexSidebarBody(
@@ -683,7 +688,10 @@ private class MosaicSessionSidebarRenderer(
                 onDismissRequest = onDismiss, backgroundColor = SettingsDialogHomeBackground,
             ) {
                 TuiPopupMenuItem(key = "shell-information", onClick = {}, enabled = false) {
-                    Text("Terminal #$sessionId")
+                    val intentName = opening.interaction.session.terminalIntentTitle().trim()
+                    val fallbackTitle = "Terminal #$sessionId"
+                    val menuTitle = if (intentName.isEmpty() || intentName == fallbackTitle) fallbackTitle else "$intentName (#$sessionId)"
+                    Text(menuTitle)
                 }
                 if (onViewOutput != null) {
                     TuiPopupMenuItem(key = "view-shell-output", onClick = onViewOutput, dismissOnClick = false) {
@@ -704,7 +712,7 @@ private class MosaicSessionSidebarRenderer(
         with(checkNotNull(popupScope)) {
             val session = opening.original.opening.interaction.session
             MosaicTerminalOutput(
-                columns, rows, session.terminalIntentTitle(), session.arguments.command, output,
+                columns, rows, session.terminalIntentTitle(), session.arguments.cmd, output,
                 dismissLabel = if (opening.returnToMenu) "Back" else "Dismiss",
                 onBack = onBack,
             )

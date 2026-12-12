@@ -361,12 +361,18 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
             assertEquals(key1, registry.verify(rotated.plaintextToken)?.hostKey)
             assertTrue(revokedEvents.any { issued1.credentialId in it })
 
-            // Generation supersession revokes only that generation.
+            // Generation supersession revokes only that generation; terminal-scoped credentials survive.
             val keyGen2 = key1.copy(connectionGeneration = io.github.stream29.kodex.env.protocol.ConnectionGeneration(2L))
             val issuedGen2 = registry.issue(keyGen2, ttl = 10.seconds)
+            val termRef = io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+            val keyTerm = key1.copy(connectionGeneration = null, terminalId = termRef)
+            val issuedTerm = registry.issue(keyTerm, ttl = 10.seconds)
             registry.revokeByEnvironment(key1.environmentId, key1.connectionGeneration)
             assertNull(registry.verify(rotated.plaintextToken))
             assertNotNull(registry.verify(issuedGen2.plaintextToken))
+            assertNotNull(registry.verify(issuedTerm.plaintextToken))
+            assertEquals(setOf(issuedTerm.credentialId), registry.revokeByTerminal(termRef))
+            assertNull(registry.verify(issuedTerm.plaintextToken))
 
             // Expiry invalidates credentials without DB churn.
             now = kotlin.time.Instant.parse("2026-12-03T00:00:11Z")

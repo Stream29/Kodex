@@ -21,7 +21,7 @@ kotlin {
                 implementation(project(":tool-intent-name"))
                 api(project(":tool-read-media-contract"))
                 api(project(":tool-request-user-input"))
-                api(project(":tool-unified-exec-contract"))
+                api(project(":tool-spawn-terminal-contract"))
                 api(project(":utils-patch"))
             }
         }

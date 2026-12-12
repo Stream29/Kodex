@@ -7,6 +7,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -16,6 +17,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.semantics.CollectionInfo
@@ -30,30 +32,39 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mikepenz.markdown.annotator.annotatorSettings
+import com.mikepenz.markdown.compose.LocalMarkdownAnnotator
+import com.mikepenz.markdown.compose.LocalMarkdownInlineContent
+import com.mikepenz.markdown.compose.Markdown
+import com.mikepenz.markdown.compose.components.CurrentComponentsBridge
+import com.mikepenz.markdown.compose.components.MarkdownComponent
 import com.mikepenz.markdown.compose.components.MarkdownComponents
 import com.mikepenz.markdown.compose.components.markdownComponents
 import com.mikepenz.markdown.compose.elements.MarkdownCodeBackground
 import com.mikepenz.markdown.compose.elements.MarkdownCodeBlock
 import com.mikepenz.markdown.compose.elements.MarkdownCodeFence
 import com.mikepenz.markdown.compose.elements.MarkdownTableBasicText
-import com.mikepenz.markdown.m3.Markdown
 import com.mikepenz.markdown.m3.markdownColor
 import com.mikepenz.markdown.m3.markdownTypography
 import com.mikepenz.markdown.model.MarkdownTypography
 import com.mikepenz.markdown.model.NoOpImageTransformerImpl
+import com.mikepenz.markdown.model.markdownAnnotator
 import com.mikepenz.markdown.model.markdownDimens
+import com.mikepenz.markdown.model.markdownInlineContent
 import com.mikepenz.markdown.model.markdownPadding
-import com.mikepenz.markdown.model.rememberStreamingMarkdownState
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
 import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.ast.findChildOfType
 import org.intellij.markdown.ast.getTextInNode
+import org.intellij.markdown.MarkdownElementTypes
+import org.intellij.markdown.MarkdownTokenTypes
+import org.intellij.markdown.flavours.gfm.GFMElementTypes.INLINE_MATH
 import org.intellij.markdown.flavours.gfm.GFMElementTypes.HEADER
 import org.intellij.markdown.flavours.gfm.GFMElementTypes.ROW
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes.CELL
 
 internal val LocalAssistantMarkdownRaw = staticCompositionLocalOf { false }
 internal val LocalAssistantStreamEligibility = staticCompositionLocalOf<(Boolean?) -> Unit> { {} }
+internal val LocalAssistantMarkdownCache = staticCompositionLocalOf<AssistantMarkdownCache?> { null }
 
 internal fun isSafeAssistantMarkdownUrl(value: String): Boolean {
     val prefix = when {
@@ -67,9 +78,15 @@ internal fun isSafeAssistantMarkdownUrl(value: String): Boolean {
     return true
 }
 
-internal class AssistantMarkdownUriHandler(private val delegate: UriHandler) : UriHandler {
+internal class AssistantMarkdownUriHandler(
+    private val delegate: UriHandler,
+    private val workspaceReference: ((String) -> Boolean)? = null,
+) : UriHandler {
     override fun openUri(uri: String) {
-        if (!isSafeAssistantMarkdownUrl(uri)) return
+        if (!isSafeAssistantMarkdownUrl(uri)) {
+            workspaceReference?.invoke(uri)
+            return
+        }
         try {
             delegate.openUri(uri)
         } catch (_: Throwable) {
@@ -78,24 +95,55 @@ internal class AssistantMarkdownUriHandler(private val delegate: UriHandler) : U
     }
 }
 
-@Composable
-internal fun AssistantMarkdownText(value: String) {
-    var revision by remember { mutableIntStateOf(0) }
-    val markdown = key(revision) { rememberStreamingMarkdownState() }
-    LaunchedEffect(value, markdown) {
-        val current = markdown.content.toString()
-        if (!value.startsWith(current)) {
-            revision++
-        } else if (value.length > current.length) {
-            markdown.append(value.substring(current.length))
+/** Retained by the owner of one streaming Markdown body, not shared between bodies. */
+internal class AssistantStreamingMarkdownHost {
+    private var retained by mutableStateOf<AssistantMarkdownFrames?>(null)
+
+    @Composable
+    fun frameFor(value: String): AssistantMarkdownFrame? {
+        val mountedValue = remember(this) { value }
+        val previous = retained
+        val previousFrame = previous?.frameFor(value)
+        // A newly mounted body must measure the current source, even if it grew offscreen.
+        // While mounted, continue to show the last valid prefix until an append is committed.
+        val frames = if (previousFrame != null && (value != mountedValue || previousFrame.source == value)) {
+            previous
+        } else {
+            remember(this, previous, value) {
+                parseAssistantMarkdownOrNull { AssistantMarkdownFrames.start(value, (previous?.revision ?: -1) + 1) }
+            }
         }
+        val frame = frames?.frameFor(value)
+        if (frames != null && frame != null) {
+            SideEffect { retained = frames }
+            if (frame.source != value) {
+                LaunchedEffect(frames, value) { frames.append(value) }
+            }
+        }
+        return frame
+    }
+}
+
+@Composable
+internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStreamingMarkdownHost? = null) {
+    val isStreaming = streamingHost != null || LocalInsideStreamingItem.current
+    val raw = LocalAssistantMarkdownRaw.current
+    val cache = LocalAssistantMarkdownCache.current
+    val host = if (isStreaming) streamingHost ?: remember { AssistantStreamingMarkdownHost() } else null
+    val frame = if (raw) null else if (!isStreaming) {
+        remember(value, cache) {
+            parseAssistantMarkdownOrNull { cache?.get(value) ?: parseAssistantMarkdown(value) }
+        }
+    } else {
+        host?.frameFor(value)
     }
     val delegate = LocalUriHandler.current
-    val guarded = remember(delegate) { AssistantMarkdownUriHandler(delegate) }
+    val workspaceReference = LocalWorkspaceConversationPreview.current?.openReference
+    val guarded = remember(delegate, workspaceReference) { AssistantMarkdownUriHandler(delegate, workspaceReference) }
     val colors = MaterialTheme.colorScheme
     CompositionLocalProvider(LocalUriHandler provides guarded) {
         SelectionContainer {
-            if (LocalAssistantMarkdownRaw.current || !value.startsWith(markdown.content.toString())) {
+            if (raw || frame == null) {
                 Text(
                     value,
                     Modifier.fillMaxWidth(),
@@ -103,8 +151,10 @@ internal fun AssistantMarkdownText(value: String) {
                     color = colors.onSurface,
                 )
             } else {
+                val typography = assistantMarkdownTypography()
+                val math = rememberAssistantMarkdownMath(frame, typography)
                 Markdown(
-                    streamingMarkdownState = markdown,
+                    state = frame.markdownState,
                     colors = markdownColor(
                         text = colors.onSurface,
                         codeBackground = colors.surfaceContainer,
@@ -112,7 +162,7 @@ internal fun AssistantMarkdownText(value: String) {
                         dividerColor = colors.outlineVariant.copy(alpha = HistoryGuideLineAlpha),
                         tableBackground = colors.surfaceContainerLowest,
                     ),
-                    typography = assistantMarkdownTypography(),
+                    typography = typography,
                     padding = markdownPadding(
                         block = 4.dp,
                         list = 2.dp,
@@ -127,7 +177,7 @@ internal fun AssistantMarkdownText(value: String) {
                         tableCellPadding = 8.dp,
                         tableCornerSize = 8.dp,
                     ),
-                    components = rememberAssistantMarkdownComponents(),
+                    components = rememberAssistantMarkdownComponents(math),
                     modifier = Modifier.fillMaxWidth(),
                     imageTransformer = NoOpImageTransformerImpl(),
                 )
@@ -136,11 +186,136 @@ internal fun AssistantMarkdownText(value: String) {
     }
 }
 
+private data class AssistantMarkdownMathItem(
+    val math: AssistantMarkdownMath,
+    val spec: AssistantMarkdownMathSpec,
+) {
+    val inlineId get() = "kodex-math-${math.startOffset}"
+}
+
+private data class AssistantMarkdownMathContent(
+    val inlineByHost: Map<ASTNode, List<AssistantMarkdownMathItem>>,
+    val blockByParagraph: Map<ASTNode, AssistantMarkdownMathItem>,
+    val layouts: Map<AssistantMarkdownMathSpec, AssistantMarkdownMathLayout>,
+)
+
+private fun ASTNode.assistantMathStyle(typography: MarkdownTypography): TextStyle = when (
+    if (type == MarkdownTokenTypes.ATX_CONTENT || type == MarkdownTokenTypes.SETEXT_CONTENT) parent?.type else type
+) {
+    MarkdownElementTypes.ATX_1, MarkdownElementTypes.SETEXT_1 -> typography.h1
+    MarkdownElementTypes.ATX_2, MarkdownElementTypes.SETEXT_2 -> typography.h2
+    MarkdownElementTypes.ATX_3 -> typography.h3
+    MarkdownElementTypes.ATX_4 -> typography.h4
+    MarkdownElementTypes.ATX_5 -> typography.h5
+    MarkdownElementTypes.ATX_6 -> typography.h6
+    CELL -> typography.table
+    else -> typography.paragraph
+}
+
 @Composable
-private fun rememberAssistantMarkdownComponents(): MarkdownComponents {
-    val colors = MaterialTheme.colorScheme
-    return remember(colors) {
+private fun rememberAssistantMarkdownMath(
+    frame: AssistantMarkdownFrame,
+    typography: MarkdownTypography,
+): AssistantMarkdownMathContent {
+    val inlineByHost = remember(frame, typography) {
+        frame.math.asSequence().filter { it.mode == AssistantMarkdownMathMode.Inline }.groupBy({ it.host }) { math ->
+            AssistantMarkdownMathItem(
+                math, AssistantMarkdownMathSpec(math.tex, false, math.host.assistantMathStyle(typography).fontSize),
+            )
+        }
+    }
+    val blockByParagraph = remember(frame, typography) {
+        frame.math.asSequence().filter { it.mode == AssistantMarkdownMathMode.Block }.associate { math ->
+            math.host to AssistantMarkdownMathItem(
+                math, AssistantMarkdownMathSpec(math.tex, true, typography.paragraph.fontSize),
+            )
+        }
+    }
+    val specs = remember(inlineByHost, blockByParagraph) {
+        buildSet {
+            inlineByHost.values.forEach { items -> items.forEach { add(it.spec) } }
+            blockByParagraph.values.forEach { add(it.spec) }
+        }
+    }
+    val layouts = if (specs.isEmpty()) emptyMap() else rememberAssistantMarkdownMathLayouts(specs)
+    return remember(inlineByHost, blockByParagraph, layouts) {
+        AssistantMarkdownMathContent(inlineByHost, blockByParagraph, layouts)
+    }
+}
+
+@Composable
+private fun WithAssistantInlineMath(
+    items: List<AssistantMarkdownMathItem>,
+    layouts: Map<AssistantMarkdownMathSpec, AssistantMarkdownMathLayout>,
+    widthPx: Int,
+    content: @Composable () -> Unit,
+) {
+    val fitting = remember(items, layouts, widthPx) {
+        items.mapNotNull { item ->
+            layouts[item.spec]?.takeIf { it.fitsInline(widthPx) }?.let { item to it }
+        }
+    }
+    if (fitting.isEmpty()) {
+        content()
+        return
+    }
+    val baseAnnotator = LocalMarkdownAnnotator.current
+    val baseInline = LocalMarkdownInlineContent.current
+    val annotator = remember(fitting, baseAnnotator) {
+        val byStart = fitting.associate { (item, _) -> item.math.startOffset to item }
+        markdownAnnotator(config = baseAnnotator.config) { source, node ->
+            val item = byStart[node.startOffset]
+            if (item != null && node.type == INLINE_MATH &&
+                item.math.endOffset == node.endOffset
+            ) {
+                appendInlineContent(item.inlineId, item.math.source)
+                true
+            } else {
+                baseAnnotator.annotate?.invoke(this, source, node) == true
+            }
+        }
+    }
+    val inlineEntries = remember(fitting, baseInline) {
+        baseInline.inlineContent + fitting.associate { (item, layout) ->
+            item.inlineId to layout.inlineContent()
+        }
+    }
+    CompositionLocalProvider(
+        LocalMarkdownAnnotator provides annotator,
+        LocalMarkdownInlineContent provides markdownInlineContent(inlineEntries),
+        content = content,
+    )
+}
+
+private fun AssistantMarkdownMathContent.textComponent(fallback: MarkdownComponent): MarkdownComponent = { model ->
+    val block = blockByParagraph[model.node]
+    val blockLayout = block?.let { layouts[it.spec] }
+    val textHost = model.node.findChildOfType(MarkdownTokenTypes.ATX_CONTENT)
+        ?: model.node.findChildOfType(MarkdownTokenTypes.SETEXT_CONTENT)
+        ?: model.node
+    val items = inlineByHost[textHost].orEmpty()
+    when {
+        block != null && blockLayout != null -> AssistantMarkdownMathBlock(blockLayout, block.math.source)
+        items.none { it.spec in layouts } -> fallback(model)
+        else -> BoxWithConstraints {
+            WithAssistantInlineMath(items, layouts, constraints.maxWidth) { fallback(model) }
+        }
+    }
+}
+
+@Composable
+private fun rememberAssistantMarkdownComponents(math: AssistantMarkdownMathContent): MarkdownComponents {
+    return remember(math) {
         markdownComponents(
+            paragraph = math.textComponent(CurrentComponentsBridge.paragraph),
+            heading1 = math.textComponent(CurrentComponentsBridge.heading1),
+            heading2 = math.textComponent(CurrentComponentsBridge.heading2),
+            heading3 = math.textComponent(CurrentComponentsBridge.heading3),
+            heading4 = math.textComponent(CurrentComponentsBridge.heading4),
+            heading5 = math.textComponent(CurrentComponentsBridge.heading5),
+            heading6 = math.textComponent(CurrentComponentsBridge.heading6),
+            setextHeading1 = math.textComponent(CurrentComponentsBridge.setextHeading1),
+            setextHeading2 = math.textComponent(CurrentComponentsBridge.setextHeading2),
             codeFence = { model ->
                 MarkdownCodeFence(content = model.content, node = model.node, style = model.typography.code) { code, language, style ->
                     AssistantCodeBlockBox(code = code, language = language, style = style)
@@ -156,6 +331,7 @@ private fun rememberAssistantMarkdownComponents(): MarkdownComponents {
                     content = model.content,
                     node = model.node,
                     style = model.typography.table,
+                    math = math,
                 )
             },
         )
@@ -193,6 +369,7 @@ private fun IdeaWrappingMarkdownTable(
     content: String,
     node: ASTNode,
     style: TextStyle,
+    math: AssistantMarkdownMathContent,
 ) {
     val colors = MaterialTheme.colorScheme
     val headerNode = remember(node) { node.findChildOfType(HEADER) }
@@ -218,7 +395,6 @@ private fun IdeaWrappingMarkdownTable(
     }
 
     val shape = RoundedCornerShape(6.dp)
-    val annotator = annotatorSettings()
     val tabularStyle = style.copy(fontFeatureSettings = "tnum")
 
     BoxWithConstraints(
@@ -271,13 +447,11 @@ private fun IdeaWrappingMarkdownTable(
                                 },
                             contentAlignment = Alignment.CenterStart,
                         ) {
-                            MarkdownTableBasicText(
+                            AssistantMarkdownTableCell(
                                 content = content,
                                 cell = cell,
                                 style = tabularStyle.copy(fontWeight = FontWeight.SemiBold),
-                                maxLines = Int.MAX_VALUE,
-                                overflow = TextOverflow.Clip,
-                                annotatorSettings = annotator,
+                                math = math,
                             )
                         }
                     }
@@ -318,19 +492,47 @@ private fun IdeaWrappingMarkdownTable(
                             contentAlignment = Alignment.TopStart,
                         ) {
                             if (cell != null) {
-                                MarkdownTableBasicText(
+                                AssistantMarkdownTableCell(
                                     content = content,
                                     cell = cell,
                                     style = tabularStyle,
-                                    maxLines = Int.MAX_VALUE,
-                                    overflow = TextOverflow.Clip,
-                                    annotatorSettings = annotator,
+                                    math = math,
                                 )
                             }
                         }
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun AssistantMarkdownTableCell(
+    content: String,
+    cell: ASTNode,
+    style: TextStyle,
+    math: AssistantMarkdownMathContent,
+) {
+    val items = math.inlineByHost[cell].orEmpty()
+    val render: @Composable () -> Unit = {
+        MarkdownTableBasicText(
+            content = content,
+            cell = cell,
+            style = style,
+            maxLines = Int.MAX_VALUE,
+            overflow = TextOverflow.Clip,
+            annotatorSettings = annotatorSettings(),
+        )
+    }
+    if (items.none { it.spec in math.layouts }) {
+        render()
+    } else {
+        // Rows use intrinsic height; BoxWithConstraints (subcomposition) cannot answer it.
+        // The cell's weighted, padded width does not depend on the content we put inside.
+        var widthPx by remember(cell) { mutableIntStateOf(0) }
+        Box(Modifier.fillMaxWidth().onSizeChanged { widthPx = it.width }) {
+            WithAssistantInlineMath(items, math.layouts, widthPx, render)
         }
     }
 }

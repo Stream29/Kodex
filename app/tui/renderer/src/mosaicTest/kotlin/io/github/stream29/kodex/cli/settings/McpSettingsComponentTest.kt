@@ -10,6 +10,7 @@ import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.terminal.AnsiLevel
 import com.jakewharton.mosaic.terminal.KeyboardEvent
+import com.jakewharton.mosaic.terminal.Terminal
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.BoxScope
@@ -18,7 +19,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.mcpsettings.*
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsState
 import io.github.stream29.kodex.app.settings.contract.McpServerSettingsStatus
-import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.env.protocol.*
@@ -71,28 +71,24 @@ val mcpSettingsComponentTest by testSuite {
             }
         }
     }
-    test("full renderer empty list and failure use actual component state") {
+    test("full renderer draws the empty MCP list without creating an error banner") {
         val deps = McpRenderPorts()
         deps.servers.value = emptyList()
-        deps.operationFailure.value = true
         withMcpVm(deps) { vm ->
             runMosaicTest {
+                state.size.value = Terminal.Size(100, 45)
                 val snapshot = setContentAndSnapshot {
                     WithMosaicComponentRenderers {
                         TuiPopupHost(Modifier.width(100).height(36)) {
-                            val state by vm.state.collectAsState()
                             val renderer = remember { MosaicSettingsRenderer() }
-                            Column {
-                                SettingsOperationFailureBanner(state.operationFailure, vm::dismissFailure)
-                                McpSettingsPage(vm, renderer)
-                            }
+                            McpSettingsPage(vm, renderer)
                             McpSettingsDialogHost(vm, MosaicMcpDialogs(this), deps.environments)
                         }
                     }
                 }
                 assertTrue("MCP servers [Add]" in snapshot, snapshot)
                 assertTrue("None configured" in snapshot, snapshot)
-                assertTrue("Could not confirm a Settings operation" in snapshot, snapshot)
+                assertFalse("Could not confirm a Settings operation" in snapshot, snapshot)
             }
         }
     }
@@ -117,7 +113,7 @@ val mcpSettingsComponentTest by testSuite {
                             TuiPopupHost(Modifier.width(100).height(36)) { RenderMcpSettings(vm) }
                         }
                     }
-                    assertTrue(label in snapshot, snapshot)
+                    assertEquals(status !is McpServerSettingsStatus.Healthy, label in snapshot, snapshot)
                     assertFalse("Headers:" in snapshot, snapshot)
                     assertTrue(deps.saved.isEmpty())
                 }
@@ -236,6 +232,7 @@ val mcpSettingsComponentTest by testSuite {
             vm.updateDraft(editor.token) { it.copy(oauthRedirect = "") }
             vm.save(editor.token)
             runMosaicTest {
+                state.size.value = Terminal.Size(100, 45)
                 val snapshot = setContentAndSnapshot {
                     WithMosaicComponentRenderers {
                         TuiPopupHost(Modifier.width(100).height(45)) { RenderMcpSettings(vm) }
@@ -255,6 +252,7 @@ val mcpSettingsComponentTest by testSuite {
             vm.details("server")
             vm.requestDelete((vm.state.value.dialog as McpSettingsDialog.Details).token)
             runMosaicTest {
+                state.size.value = Terminal.Size(100, 45)
                 val snapshot = setContentAndSnapshot {
                     WithMosaicComponentRenderers {
                         TuiPopupHost(Modifier.width(100).height(36)) { RenderMcpSettings(vm) }
@@ -349,28 +347,25 @@ private class McpRenderPorts : McpSettingsDependencies {
             ),
         ),
     )
-    override val operationFailure = MutableStateFlow(false)
     var initial: McpServerDraft = McpServerDraft.StreamableHttp(
         "server",
         configuration = McpStreamableHttpDraft("https://server/mcp"),
     )
-    var admission: SettingsWriteAdmission = SettingsWriteAdmission.Accepted
     var deletions = 0
     val saved = mutableListOf<McpServerDraft>()
     val logins = mutableListOf<Login>()
     override fun captureEditor(serverName: String?): McpEditHandle = object : McpEditHandle {
         override val originalName = serverName
         override val initialDraft = if (serverName == null) null else initial
-        override fun save(draft: McpServerDraft): SettingsWriteAdmission {
-            if (admission == SettingsWriteAdmission.Accepted) saved += draft
-            return admission
+        override suspend fun save(draft: McpServerDraft) {
+            saved += draft
         }
         override fun release() = Unit
     }
     override fun captureServer(serverName: String): McpServerHandle = object : McpServerHandle {
         override val serverName = serverName
-        override fun delete(): SettingsWriteAdmission { deletions++; return admission }
-        override fun setEnabled(enabled: Boolean): SettingsWriteAdmission = admission
+        override suspend fun delete() { deletions++ }
+        override suspend fun setEnabled(enabled: Boolean) = Unit
         override fun release() = Unit
     }
     override suspend fun startLogin(serverName: String, interactionScope: CoroutineScope): McpSettingsLogin =
@@ -386,6 +381,5 @@ private class McpRenderPorts : McpSettingsDependencies {
     }
     override suspend fun reconnect(serverName: String) = Unit
     override suspend fun logout(serverName: String) = Unit
-    override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-    override fun dismissFailure() { operationFailure.value = false }
+    override fun reportFailure(failure: Throwable) { throw AssertionError("Unexpected global MCP failure", failure) }
 }

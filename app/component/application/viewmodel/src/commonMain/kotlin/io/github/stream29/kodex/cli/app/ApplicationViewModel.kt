@@ -2,14 +2,16 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnError
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
-import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
+import io.github.stream29.kodex.app.application.contract.SubagentTabAncestry
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
@@ -17,6 +19,11 @@ import io.github.stream29.kodex.app.application.contract.ApplicationSessionCatal
 import io.github.stream29.kodex.app.application.contract.FrontendToastHost
 import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort
+import io.github.stream29.kodex.app.application.contract.WorkspaceFilesLocation
+import io.github.stream29.kodex.app.application.contract.WorkspaceFilesPort
+import io.github.stream29.kodex.app.application.contract.WorkspaceFilesViewModelImpl
+import io.github.stream29.kodex.app.application.contract.WorkspacePreviewViewModel
+import io.github.stream29.kodex.app.application.contract.WorkspacePreviewViewModelImpl
 import io.github.stream29.kodex.app.sessiondelete.createSessionDeleteViewModel
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteDependencies
 import io.github.stream29.kodex.app.sessionrename.createSessionRenameViewModel
@@ -37,6 +44,7 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModelRe
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
+import io.github.stream29.kodex.app.sessioncatalog.contract.canDeleteSession
 import io.github.stream29.kodex.app.sessioncatalog.contract.createSessionGroupsViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.createTasksCatalogViewModel
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
@@ -68,10 +76,11 @@ public actual fun createApplicationViewModel(
     subagents: SubagentsCatalogPort?,
     turnErrors: (AgentTabViewModel) -> Flow<TurnError>,
     toastHost: FrontendToastHost?,
+    workspaceFilesPort: WorkspaceFilesPort?,
 ): ApplicationViewModel = ApplicationViewModelImpl(
     sessions, newSessionFactory,
     settingsFactory, loginFactory, { path, _ -> createDirectoryPicker(path) }, newSessionArguments,
-    ownerScope, sessionGroups, schedules, subagents, turnErrors, toastHost,
+    ownerScope, sessionGroups, schedules, subagents, turnErrors, toastHost, workspaceFilesPort,
 )
 
 public actual fun createApplicationViewModel(
@@ -87,10 +96,11 @@ public actual fun createApplicationViewModel(
     subagents: SubagentsCatalogPort?,
     turnErrors: (AgentTabViewModel) -> Flow<TurnError>,
     toastHost: FrontendToastHost?,
+    workspaceFilesPort: WorkspaceFilesPort?,
 ): ApplicationViewModel = ApplicationViewModelImpl(
     sessions, newSessionFactory,
     settingsFactory, loginFactory, createDirectoryPicker, newSessionArguments,
-    ownerScope, sessionGroups, schedules, subagents, turnErrors, toastHost,
+    ownerScope, sessionGroups, schedules, subagents, turnErrors, toastHost, workspaceFilesPort,
 )
 
 /**
@@ -113,6 +123,7 @@ internal class ApplicationViewModelImpl(
     subagents: SubagentsCatalogPort? = null,
     private val turnErrors: (AgentTabViewModel) -> Flow<TurnError> = { emptyFlow() },
     toastHost: FrontendToastHost? = null,
+    workspaceFilesPort: WorkspaceFilesPort? = null,
 ) : ApplicationViewModel {
     constructor(
         sessions: PersistedSessionViewModelRegistry,
@@ -130,7 +141,8 @@ internal class ApplicationViewModelImpl(
     )
     private val commandMutex = Mutex()
     private val relatedAgentMutex = Mutex()
-    private val submissionGate = Mutex()
+    private val submissionGate = MutableStateFlow(false)
+    override val newSessionSubmitting: StateFlow<Boolean> = submissionGate.asStateFlow()
     private val parent = requireNotNull(ownerScope.coroutineContext[Job]) {
         "Application commands require a frontend owner."
     }
@@ -139,13 +151,16 @@ internal class ApplicationViewModelImpl(
     private val commands = CoroutineScope(ownerScope.coroutineContext + commandOwner)
     private val closed = MutableStateFlow(false)
     override val toastHost: FrontendToastHost = toastHost ?: FrontendToastHost(commands)
+    override val workspaceFiles = workspaceFilesPort?.let { WorkspaceFilesViewModelImpl(commands, it) }
+    override val workspacePreview: WorkspacePreviewViewModel? =
+        workspaceFilesPort?.let { WorkspacePreviewViewModelImpl(commands, it) }
     // Mutated under commandMutex. Tab selection never controls the error feed lifetime.
     private val errorObservers = mutableMapOf<AgentId, Pair<AgentTabViewModel, Job>>()
     private val catalogActions = object : SessionGroupActions {
         override suspend fun open(row: SessionCatalogRow) {
             commandMutex.withLock {
                 ensureOpen()
-                val tab = sessionGroups?.open(row.rootAgentId, row.name, row.environmentId)
+                val tab = sessionGroups?.open(row.rootAgentId, row.name, row.environmentId, row.completionStatus)
                     ?: sessions.open(row.rootAgentId)
                 ensureOpen()
                 selectOpened(tab)
@@ -178,14 +193,26 @@ internal class ApplicationViewModelImpl(
             commandMutex.withLock {
                 ensureOpen()
                 check(sessionGroups?.isCurrentRoot(rootAgentId) != false) { "The original Session no longer exists." }
-                if (archived) sessions.archive(rootAgentId) else sessions.unarchive(rootAgentId)
+                if (archived) sessions.completeAgent(
+                    rootAgentId, io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Success,
+                ) else sessions.reopenAgent(rootAgentId)
+            }
+        }
+
+        override suspend fun completeFailed(rootAgentId: AgentId) {
+            commandMutex.withLock {
+                ensureOpen()
+                check(sessionGroups?.isCurrentRoot(rootAgentId) != false) { "The original Session no longer exists." }
+                sessions.completeAgent(
+                    rootAgentId, io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Failure,
+                )
             }
         }
 
         override suspend fun requestDelete(row: SessionCatalogRow) {
             commandMutex.withLock {
                 ensureOpen()
-                if (row.running) return@withLock
+                if (!canDeleteSession(row.running) || !canDeleteOpenRoot(row.rootAgentId)) return@withLock
                 installDeleteSessionPopup(row.rootAgentId, row.name) { id ->
                     sessionGroups?.isCurrentRoot(id) != false && deleteSessionLocked(id)
                 }
@@ -223,7 +250,12 @@ internal class ApplicationViewModelImpl(
         mutableNavigation.asStateFlow()
     override val popup: StateFlow<ApplicationPopupState> = mutablePopup.asStateFlow()
     override val subagentsSidebar = subagents?.let {
-        SubagentsSidebarViewModelImpl(commands, it, { navigation.value.selectedTab }) { source, target, relation, valid ->
+        SubagentsSidebarViewModelImpl(commands, it, { navigation.value.selectedTab }, { target, outcome ->
+            commandMutex.withLock {
+                ensureOpen()
+                if (outcome == null) sessions.reopenAgent(target) else sessions.completeAgent(target, outcome)
+            }
+        }) { source, target, relation, valid ->
             navigateFromAgent(target, relation) {
                 !closed.value && navigation.value.selectedTab === source && valid()
             } != null
@@ -232,6 +264,15 @@ internal class ApplicationViewModelImpl(
 
     init {
         commandOwner.invokeOnCompletion { closeOwnedResources() }
+        workspaceFiles?.let { files ->
+            commands.launch {
+                newSession.environments.collect { inventory ->
+                    val location = files.state.value.location ?: return@collect
+                    val name = inventory.firstOrNull { it.environmentId.value == location.environmentId }?.displayName
+                    files.selectLocation(location.copy(environmentName = name))
+                }
+            }
+        }
     }
 
     override suspend fun openSession(rootAgentId: AgentId): PersistedSessionViewModel =
@@ -274,10 +315,12 @@ internal class ApplicationViewModelImpl(
             "Registry changed the open handle for Agent ${opened.agentId}."
         }
         observeTurnErrors(opened)
+        val parent = (opened as? SubagentTabAncestry)?.parentAgentId
+        val effectiveRelation = parent?.let { opened.agentId to it } ?: relation
         val next = current.copy(
             tabs = if (index < 0) current.tabs + ApplicationTab.BuiltInAgent(opened) else current.tabs,
             selection = ApplicationTabSelection.SelectedTab(if (index < 0) current.tabs.size else index),
-            parentAgentIds = if (relation == null) current.parentAgentIds else current.parentAgentIds + relation,
+            parentAgentIds = if (effectiveRelation == null) current.parentAgentIds else current.parentAgentIds + effectiveRelation,
         )
         publishNavigation(next)
         return mutableNavigation.value
@@ -291,9 +334,9 @@ internal class ApplicationViewModelImpl(
             turnErrors(tab).collect { error ->
                 ensureActive()
                 if (!closed.value) toastHost.show(
-                    "Agent #${tab.agentId.value}: ${error.message}",
+                    "Agent #${tab.agentId.value}: ${error.kind} (${error.code}), command ${error.commandId}\n${error.message}",
                     FrontendToastSeverity.Error,
-                    key = "turn-error:${tab.agentId.value}:${error.kind}:${error.code}:${error.message}",
+                    key = "turn-error:${tab.agentId.value}:${error.commandId}:${error.kind}:${error.code}",
                 )
             }
         }
@@ -314,6 +357,11 @@ internal class ApplicationViewModelImpl(
 
     override suspend fun enterChild(
         source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: AgentId,
+    ): Unit = enterChild(source, index, generation, revision, childAgentId, ordinal = null)
+
+    override suspend fun enterChild(
+        source: AgentPageActionTarget, index: Int, generation: Long, revision: Long, childAgentId: AgentId,
+        ordinal: Int?,
     ) {
         if (source.tab.agentId == childAgentId) return
         fun matchesRow(): Boolean {
@@ -328,17 +376,29 @@ internal class ApplicationViewModelImpl(
             }
             val history = source.agent.historyIndex
             val window = history.window.value
-            return window.revision == revision && history.contains(generation, index) &&
-                window.entryAtOrNull(index)?.createdChildAgentId == childAgentId
+            val matched = if (ordinal != null) {
+                window.entryAtOrNull(index, ordinal)?.createdChildAgentId == childAgentId
+            } else {
+                window.entriesAt(index).any { it.createdChildAgentId == childAgentId }
+            }
+            return window.revision == revision && history.contains(generation, index) && matched
         }
         navigateFromAgent(childAgentId, childAgentId to source.tab.agentId) { isCurrentPage(source) && matchesRow() }
     }
 
-    override suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor) {
-        val parentId = navigation.value.parentAgentIds[source.tab.agentId] ?: return
-        val selected = navigateFromAgent(parentId, relation = null) {
+    private suspend fun selectParent(source: AgentPageActionTarget): ApplicationNavigationState? {
+        val parentId = navigation.value.parentAgentIds[source.tab.agentId] ?: return null
+        return navigateFromAgent(parentId, relation = null) {
             isCurrentPage(source) && navigation.value.parentAgentIds[source.tab.agentId] == parentId
-        } ?: return
+        }
+    }
+
+    override suspend fun returnToParent(source: AgentPageActionTarget) {
+        selectParent(source)
+    }
+
+    override suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor) {
+        val selected = selectParent(source) ?: return
         val parent = requireNotNull(selected.selectedTab)
         val binding = parent.agent.value ?: return
         parent.locateChildEvent(binding, source.tab.agentId, anchor) {
@@ -430,9 +490,9 @@ internal class ApplicationViewModelImpl(
     override suspend fun submitNewSession(expectedRevision: Long): ApplicationTab? {
         ensureOpen()
         currentCoroutineContext().ensureActive()
-        if (!submissionGate.tryLock()) return null
+        if (!submissionGate.compareAndSet(expect = false, update = true)) return null
         // This Deferred belongs to Application, never to the renderer/caller Job.
-        // Completion unlocks admission even if shutdown cancels it before its body starts.
+        // Completion resets admission even if shutdown cancels it before its body starts.
         val accepted = commands.async {
             commandMutex.withLock {
                 ensureOpen()
@@ -456,7 +516,7 @@ internal class ApplicationViewModelImpl(
                 }
             }
         }
-        accepted.invokeOnCompletion { submissionGate.unlock() }
+        accepted.invokeOnCompletion { submissionGate.value = false }
         try {
             return accepted.await()
         } catch (cancelled: CancellationException) {
@@ -506,12 +566,10 @@ internal class ApplicationViewModelImpl(
             ensureOpen()
             if (!isCurrentPage(target)) return@withLock null
             val agent = target.agent
-            check(agent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
-                "Workspace is unsynced. Retry workspace sync before changing the working directory."
-            }
-            val initialSnapshot = agent.pendingWorkspace.value ?: agent.workspace.value
-            val envId = initialSnapshot?.environmentId ?: resolveEnvironmentId(target.tab, agent)
-            val initialCwd = initialSnapshot?.path ?: agent.settings.value.cwd.path
+            check(agent.coreSync.value == AgentCoreSyncState.Ready) { "The Agent is not synchronized." }
+            val initialSnapshot = agent.pendingWorkspace.value ?: agent.settings.value.cwd
+            val envId = initialSnapshot.environmentId
+            val initialCwd = initialSnapshot.path
             lateinit var created: ApplicationPopupState.WorkingDirectory
             created = ApplicationPopupState.WorkingDirectory(createWorkspaceDirectoryViewModel(
                 initialEnvironmentId = envId,
@@ -523,11 +581,53 @@ internal class ApplicationViewModelImpl(
                 check(mutablePopup.value === created && isCurrentPage(target)) {
                     "The working directory changed. Open the picker again."
                 }
-                updateAgentDirectory(target.tab, agent, envId, initialCwd, chosenEnvId, cwd)
+                updateAgentDirectory(agent, envId, initialCwd, chosenEnvId, cwd)
             })
             workingDirectoryOwner = created to target.tab
             installPopup(created)
         }
+
+    override fun initializeWorkspaceFiles() {
+        val files = workspaceFiles ?: return
+        if (files.state.value.location != null || !commandOwner.isActive) return
+        val agent = navigation.value.selectedTab?.agent?.value ?: return
+        val cwd = agent.settings.value.cwd
+        val name = workspaceEnvironmentName(cwd.environmentId)
+            ?: agent.environment.value?.takeIf { it.environmentId.value == cwd.environmentId }?.displayName
+        files.selectLocation(WorkspaceFilesLocation(cwd.environmentId, name, cwd.path))
+    }
+
+    override suspend fun openWorkspaceFilesDirectoryPopup(): ApplicationPopupState.WorkingDirectory? =
+        commandMutex.withLock {
+            ensureOpen()
+            val files = workspaceFiles ?: return@withLock null
+            initializeWorkspaceFiles()
+            val location = files.state.value.location
+            val draft = newSession.settings.value.cwd
+            val envId = location?.environmentId ?: draft?.environmentId ?: newSession.environmentId.value
+            val directory = location?.rootDirectory ?: draft?.path ?: "~"
+            lateinit var created: ApplicationPopupState.WorkingDirectory
+            created = ApplicationPopupState.WorkingDirectory(createWorkspaceDirectoryViewModel(
+                initialEnvironmentId = envId,
+                initialDirectory = directory,
+                environments = newSession.environments,
+                canChangeEnvironment = true,
+                createPicker = createDirectoryPicker,
+            ) { selectedEnvironment, selectedDirectory ->
+                commandMutex.withLock {
+                    ensureOpen()
+                    check(mutablePopup.value === created) { "The Files directory picker is no longer current." }
+                    check(selectedEnvironment.isNotBlank()) { "Select an execution environment to browse Files." }
+                    files.selectLocation(WorkspaceFilesLocation(
+                        selectedEnvironment, workspaceEnvironmentName(selectedEnvironment), selectedDirectory,
+                    ))
+                }
+            })
+            installPopup(created)
+        }
+
+    private fun workspaceEnvironmentName(environmentId: String): String? =
+        newSession.environments.value.firstOrNull { it.environmentId.value == environmentId }?.displayName
 
     override suspend fun openRenameSessionPopup(
         target: PersistedSessionViewModel,
@@ -553,7 +653,7 @@ internal class ApplicationViewModelImpl(
         target: PersistedSessionViewModel,
     ): ApplicationPopupState.DeleteSession? = commandMutex.withLock {
         ensureOpen()
-        if (navigation.value.builtInTabs.none { it === target }) return@withLock null
+        if (navigation.value.builtInTabs.none { it === target } || !canDeleteOpenRoot(target.rootAgentId)) return@withLock null
         installDeleteSessionPopup(target.rootAgentId, target.name.value) {
             navigation.value.builtInTabs.any { it === target } && deleteSessionLocked(target.rootAgentId)
         }
@@ -597,18 +697,14 @@ internal class ApplicationViewModelImpl(
         val sessionOwner = requireOwned(target)
         val targetAgent = (target as? AgentViewModel) ?: sessionOwner?.agent?.value
         if (target !== newSession && targetAgent != null) {
-            check(targetAgent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
-                "Workspace is unsynced. Retry workspace sync before changing the working directory."
-            }
+            check(targetAgent.coreSync.value == AgentCoreSyncState.Ready) { "The Agent is not synchronized." }
         }
         val draftWorkspace = if (target === newSession) newSession.settings.value.cwd else null
-        val agentWorkspace = targetAgent?.let { it.pendingWorkspace.value ?: it.workspace.value }
+        val agentWorkspace = targetAgent?.let { it.pendingWorkspace.value ?: it.settings.value.cwd }
         val envId = when {
             target === newSession -> draftWorkspace?.environmentId ?: newSession.environmentId.value
             agentWorkspace != null -> agentWorkspace.environmentId
-            sessionOwner != null -> resolveEnvironmentId(sessionOwner, targetAgent)
-            target is AgentViewModel -> target.environmentId.value
-            target is AgentTabViewModel -> target.environmentId.value
+            target is AgentSettingsViewModel -> target.settings.value.cwd.environmentId
             else -> ""
         }
         val initialCwd = draftWorkspace?.path ?: agentWorkspace?.path ?: if (target === newSession) {
@@ -635,9 +731,11 @@ internal class ApplicationViewModelImpl(
                 }
             } else {
                 check(mutablePopup.value === created) { "The working directory changed. Open the picker again." }
-                if (sessionOwner != null && targetAgent != null) {
-                    check(sessionOwner.agent.value === targetAgent) { "The working directory changed. Open the picker again." }
-                    updateAgentDirectory(sessionOwner, targetAgent, envId, initialCwd, chosenEnvId, cwd)
+                if (targetAgent != null) {
+                    check(sessionOwner == null || sessionOwner.agent.value === targetAgent) {
+                        "The working directory changed. Open the picker again."
+                    }
+                    updateAgentDirectory(targetAgent, envId, initialCwd, chosenEnvId, cwd)
                 } else target.updateWorkingDirectory(cwd)
             }
         })
@@ -646,44 +744,15 @@ internal class ApplicationViewModelImpl(
     }
 
     private suspend fun updateAgentDirectory(
-        tab: AgentTabViewModel,
         agent: AgentViewModel,
         initialEnvironmentId: String,
         initialDirectory: String,
         chosenEnvironmentId: String,
         directory: String,
     ) {
-        check(agent.workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
-            "Workspace is unsynced. Retry workspace sync before changing the working directory."
-        }
+        check(agent.coreSync.value == AgentCoreSyncState.Ready) { "The Agent is not synchronized." }
         val environmentId = chosenEnvironmentId.ifEmpty { initialEnvironmentId }
-        if (environmentId == initialEnvironmentId && agent.workspace.value == null && agent.pendingWorkspace.value == null) {
-            check(resolveEnvironmentId(tab, agent) == initialEnvironmentId && agent.settings.value.cwd.path == initialDirectory) {
-                "The working directory changed. Open the picker again."
-            }
-            agent.updateWorkingDirectory(directory)
-        } else {
-            agent.updateWorkspace(initialEnvironmentId, initialDirectory, environmentId, directory)
-        }
-    }
-
-    private fun resolveEnvironmentId(tab: AgentTabViewModel, agent: AgentViewModel?): String {
-        val agentEnv = agent?.environmentId?.value?.trim()?.takeIf(String::isNotEmpty)
-        if (agentEnv != null) return agentEnv
-        val tabEnv = tab.environmentId.value.trim()
-        if (tabEnv.isNotEmpty()) return tabEnv
-        val parents = mutableNavigation.value.parentAgentIds
-        var ancestor = parents[tab.agentId]
-        val visited = mutableSetOf<AgentId>()
-        while (ancestor != null && visited.add(ancestor)) {
-            val ancestorTab = mutableNavigation.value.builtInTabs.firstOrNull { it.agentId == ancestor }
-            if (ancestorTab != null) {
-                val ancestorEnv = ancestorTab.environmentId.value.trim()
-                if (ancestorEnv.isNotEmpty()) return ancestorEnv
-            }
-            ancestor = parents[ancestor]
-        }
-        return tabEnv
+        agent.updateWorkspace(initialEnvironmentId, initialDirectory, environmentId, directory)
     }
 
     override fun dismissPopup(expected: ApplicationPopupState.Open): Boolean {
@@ -757,17 +826,31 @@ internal class ApplicationViewModelImpl(
     }
 
     private suspend fun deleteSessionLocked(rootAgentId: AgentId): Boolean {
+        if (!canDeleteOpenRoot(rootAgentId)) return false
         val current = mutableNavigation.value
         val removed = current.tabs.filterIsInstance<ApplicationTab.BuiltInAgent>()
-            .filter { (it.tab as? PersistedSessionViewModel)?.rootAgentId == rootAgentId }
-        removed.forEach { closePopupOwnedBy(it.tab) }
+            .filter { current.rootAgentIdOf(it.tab) == rootAgentId }
         val deleted = sessions.delete(rootAgentId)
         if (!deleted) return false
+        removed.forEach { closePopupOwnedBy(it.tab) }
         val remaining = current.tabs - removed.toSet()
         publishNavigation(current.afterRemoval(remaining))
         removed.forEach { stopObservingTurnErrors(it.tab) }
         closeDeletePopupFor(rootAgentId)
+        withContext(NonCancellable) {
+            removed.forEach {
+                // The registry's successful delete already releases the root binding.
+                if (it.tab !is PersistedSessionViewModel) sessions.releaseAgent(it.tab)
+            }
+        }
         return true
+    }
+
+    private fun canDeleteOpenRoot(rootAgentId: AgentId): Boolean {
+        val root = navigation.value.builtInTabs.filterIsInstance<PersistedSessionViewModel>()
+            .firstOrNull { it.rootAgentId == rootAgentId }
+        val turn = root?.agent?.value?.turnState?.value
+        return canDeleteSession(turn != null && turn != TurnState.NotActive)
     }
 
     private fun ApplicationNavigationState.afterRemoval(

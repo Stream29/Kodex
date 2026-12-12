@@ -142,6 +142,7 @@ internal suspend fun <T> withLocalBusinessSse(
     timing: BusinessIoTiming = BusinessIoTiming(),
     verifyDelay: Duration = Duration.ZERO,
     frameBudget: Int = BusinessSseInFlightBytes,
+    multiplexer: CloudSubscriptionMultiplexer? = null,
     block: suspend (LocalBusinessSseFixture, HttpClient) -> T,
 ): T = coroutineScope {
     val temp = Files.createTempDirectory(Files.createDirectories(Path.of("build")), "isolated-sse-")
@@ -175,8 +176,11 @@ internal suspend fun <T> withLocalBusinessSse(
                 installCloudBusinessRoutes(
                     fixture::authenticate, subscriptions, CloudCommandAdmission(null, "local-sse"),
                     access = { error("Local SSE fixture does not use access operations") },
-                    timing = timing, observe = { fixture.observations.add(it) }, register = fixture::register,
-                )
+                    timing = timing, observe = { fixture.observations.add(it) },
+                ) {
+                    fixture.register(this)
+                    if (multiplexer != null) registerSubscriptionMultiplexer(multiplexer)
+                }
             }
         }
         try {
@@ -205,10 +209,12 @@ internal suspend fun HttpClient.openLocal(
     path: String,
     credential: Int = 0,
     track: String? = null,
+    json: String? = null,
 ): LocalSseReply {
     val request = HttpRequest.newBuilder(URI.create(fixture.url + path)).timeout(JavaDuration.ofSeconds(8))
         .header("X-Fixture-Credential", "$credential")
     track?.let { request.header("X-Fixture-Track", it) }
+    json?.let { request.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(it)) }
     return LocalSseReply(sendAsync(request.build(), HttpResponse.BodyHandlers.ofInputStream()).await())
 }
 

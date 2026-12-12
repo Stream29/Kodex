@@ -1,7 +1,10 @@
 package io.github.stream29.kodex.rpc.contract.http
 
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
@@ -26,6 +29,7 @@ import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResult
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
@@ -57,6 +61,15 @@ public interface GlobalBusiness {
     public suspend fun logoutAllBrowserSessions()
     public suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult
     public suspend fun listDirectories(query: DirectoryQuery): DirectoryListResult
+    /** @throws BusinessCallException if the target rejects the read or cannot be reached (UNAVAILABLE). */
+    public suspend fun listWorkspaceEntries(query: WorkspaceEntriesQuery): WorkspaceEntriesResult
+    /** @throws BusinessCallException if the target rejects the read or cannot be reached (UNAVAILABLE). */
+    public suspend fun readWorkspaceFile(query: WorkspaceFileQuery): WorkspaceFileReadResult
+    /**
+     * Opens the original file on the requested environment. A lost reply must not trigger replay.
+     * @throws BusinessCallException if the target rejects the request or cannot be reached (UNAVAILABLE).
+     */
+    public suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult
     public suspend fun evaluateContextPaths(query: ContextPathQuery): ContextPathEvaluation
     public suspend fun getFrontendSettings(): CliFrontendSettings
     public fun getFrontendSettingsFlow(): Flow<CliFrontendSettings>
@@ -78,6 +91,9 @@ public interface GlobalBusiness {
     public suspend fun getProviderAccountUsage(providerId: String): SettingsAccountUsageState
     public fun getProviderAccountUsageFlow(providerId: String): Flow<SettingsAccountUsageState>
     public suspend fun refreshProviderAccountUsage(providerId: String)
+    public suspend fun getAcpClientAccountUsage(clientId: String): AcpAccountUsageState
+    public fun getAcpClientAccountUsageFlow(clientId: String): Flow<AcpAccountUsageState>
+    public suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long?)
     public suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome
 
     // --- ACP Client Profiles ---
@@ -114,6 +130,11 @@ public interface GlobalBusiness {
     public suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean
     public suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String): EnvironmentDescriptor
     public suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest): EnvironmentConnectCommand
+    public suspend fun listEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog
+    public suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest): EnvironmentShellCatalog
+    public suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog
+    public suspend fun setEnvironmentDefaultShell(request: SetEnvironmentDefaultShellRequest): EnvironmentShellCatalog
+    public suspend fun refreshEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog
     public fun getSessionGroupsNonceFlow(): Flow<Long>
     public fun unifiedSessionCatalogNonce(): Flow<Long>
     public suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary>
@@ -138,8 +159,6 @@ public interface GlobalBusiness {
         trigger: ScheduleTriggerSpec? = null,
         description: String? = null,
     ): ScheduleRecord
-    public suspend fun archiveSession(rootAgentId: AgentId)
-    public suspend fun unarchiveSession(rootAgentId: AgentId)
     public suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long): AgentId
     public suspend fun deleteSession(rootAgentId: AgentId): Boolean
     public suspend fun spawnEnvironmentTerminal(request: EnvironmentTerminalSpawnRequest): EnvironmentTerminalOutputResult
@@ -173,7 +192,13 @@ public interface GlobalBusiness {
  * roll back work accepted by the Agent owner; Stop is explicit and targets the current turn.
  */
 public interface AgentBusiness {
-    public suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String? = null)
+    public suspend fun completeAgent(
+        agentId: AgentId,
+        outcome: AgentCompletionOutcome = AgentCompletionOutcome.Success,
+        reason: String? = null,
+        expectedInvocationId: String? = null,
+    )
+    public suspend fun reopenAgent(agentId: AgentId): AgentReopenReceipt
     public suspend fun getCacheNonce(agentId: AgentId): Long
     public fun getCacheNonceFlow(agentId: AgentId): Flow<Long>
     public suspend fun getLatestIndex(agentId: AgentId): Int
@@ -197,9 +222,10 @@ public interface AgentBusiness {
     public suspend fun getWorkspace(agentId: AgentId): AgentCwd =
         error("Workspace read is unavailable.")
     public suspend fun renameSession(agentId: AgentId, name: String)
+    /** Returns the root session's persisted name, or null when it has not been named. */
+    public suspend fun getSessionName(agentId: AgentId): String?
     public suspend fun getAcpConfigOptions(agentId: AgentId): List<AcpConfigOption>
     public fun getAcpConfigOptionsFlow(agentId: AgentId): Flow<List<AcpConfigOption>>
-    public suspend fun setAcpConfigOption(agentId: AgentId, configId: String, value: String): List<AcpConfigOption>
     public suspend fun getState(agentId: AgentId): AgentStateSnapshot
     public fun getStateFlow(agentId: AgentId): Flow<AgentStateSnapshot>
     /** Append-only text for this exact field from a UTF-8 byte offset; EOF is not business completion. */

@@ -9,9 +9,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 
-/** Only the forwarded command owns this handler; local hosts retain their own terminal lifecycle. */
+/** The forwarded command or TUI startup owns the handler until the next host takes over. */
+internal suspend fun withCliInterrupt(block: suspend () -> Int): Int =
+    withStartupInterrupt { block() }
+
 @OptIn(ExperimentalForeignApi::class)
-internal suspend fun withCliInterrupt(block: suspend () -> Int): Int = coroutineScope {
+internal suspend fun <T> withStartupInterrupt(block: suspend (release: () -> Unit) -> T): T = coroutineScope {
     check(kodex_cli_interrupt_begin() != 0) { "Could not register the CLI interrupt handler." }
     val command = coroutineContext.job
     val watcher = launch {
@@ -19,10 +22,13 @@ internal suspend fun withCliInterrupt(block: suspend () -> Int): Int = coroutine
         while (kodex_cli_interrupt_requested() == 0) delay(50)
         command.cancel()
     }
-    try {
-        block()
-    } finally {
-        watcher.cancel()
-        kodex_cli_interrupt_end()
+    var released = false
+    fun release() {
+        if (!released) {
+            released = true
+            watcher.cancel()
+            kodex_cli_interrupt_end()
+        }
     }
+    try { block(::release) } finally { release() }
 }

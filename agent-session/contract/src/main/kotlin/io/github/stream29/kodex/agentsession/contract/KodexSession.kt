@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.agentsession.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -37,7 +39,7 @@ public interface KodexSessionEntry {
     /** The persisted root Agent ID identifying this Session. */
     public val rootAgentId: AgentId
 
-    /** The latest root Agent name, or `null` while the entry is uninitialized. */
+    /** The persisted root Session title, or `null` while unnamed. */
     public val name: String?
 
     /** Exact timestamp zero for this entry, or `null` when timestamp zero is absent. */
@@ -47,7 +49,8 @@ public interface KodexSessionEntry {
     public val lastActivityAt: Instant?
 
     /** Whether this root Session was archived when the snapshot was listed. */
-    public val archived: Boolean
+    public val completionStatus: AgentCompletionOutcome?
+    public val archived: Boolean get() = completionStatus != null
 
     /** Whether the root held a Turn lease when this entry was read. */
     public val running: Boolean
@@ -67,8 +70,13 @@ public data class StoredAgent(
     public val agentId: AgentId,
     public val rootAgentId: AgentId,
     public val parentAgentId: AgentId?,
-    public val completed: Boolean,
-)
+    public val completionStatus: AgentCompletionOutcome?,
+) {
+    public val completed: Boolean get() = completionStatus != null
+
+    public constructor(agentId: AgentId, rootAgentId: AgentId, parentAgentId: AgentId?, completed: Boolean) :
+        this(agentId, rootAgentId, parentAgentId, AgentCompletionOutcome.Success.takeIf { completed })
+}
 
 /** An unopened, independent Session and its source settings at the captured fork boundary. */
 public data class AgentForkCopy(
@@ -95,12 +103,6 @@ public interface KodexSessionRepository : CoroutineScope, SessionApplicationServ
 
     /** Opens or renews an exact Agent; returns null if it does not exist. */
     public suspend fun openAgent(agentId: AgentId): KodexAgentSession?
-
-    /** Returns whether this root Session has been explicitly renamed by the user. */
-    public suspend fun isManuallyRenamed(rootAgentId: AgentId): Boolean = false
-
-    /** Marks this root Session as explicitly renamed so automatic titles will not overwrite its name. */
-    public suspend fun markManuallyRenamed(rootAgentId: AgentId): Unit = Unit
 
     /** Opens (or reuses) one root Session entry and grants/renews its residency TTL. */
     public suspend fun open(rootAgentId: AgentId): KodexAgentSession

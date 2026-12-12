@@ -57,7 +57,7 @@ val sessionCatalogVisualTest by testSuite {
                 .sessionBrowserLabel(80, now, showEnvironmentTag = false).text,
         )
         assertEquals(
-            "Review [ACP]",
+            "Review",
             catalogRow(AgentId(1), "Review", runnerKind = SessionRunnerKind.Acp)
                 .sessionBrowserLabel(80, now).text,
         )
@@ -65,13 +65,13 @@ val sessionCatalogVisualTest by testSuite {
             AgentId(2), "Review", runnerKind = SessionRunnerKind.Acp,
             running = true, updatedAt = Instant.parse("2026-09-28T10:25:00Z"),
         ).copy(hasPendingAsk = true)
-        assertEquals("⠹Review [ACP]", runningAcpAwaitingReply.sessionBrowserLabel(80, now, "⠹").text)
+        assertEquals("⠹Review", runningAcpAwaitingReply.sessionBrowserLabel(80, now, "⠹").text)
         assertEquals(
-            "Review [ACP] 5m ago",
+            "Review 5m ago",
             runningAcpAwaitingReply.copy(running = false).sessionBrowserLabel(80, now, "⠹").text,
         )
         assertEquals(
-            "Review [ACP] 1m ago",
+            "Review 1m ago",
             runningAcpAwaitingReply.copy(running = false, updatedAt = Instant.parse("2026-09-28T10:29:00Z"))
                 .sessionBrowserLabel(80, now, "⠹").text,
         )

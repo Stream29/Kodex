@@ -1,27 +1,20 @@
 package io.github.stream29.kodex.cli.modelcatalog
 
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import io.github.stream29.kodex.app.modelcatalog.ModelCatalogSettingsState
-import io.github.stream29.kodex.app.modelcatalog.ModelCatalogSettingsViewModel
 import io.github.stream29.kodex.app.ui.UiAction
 import io.github.stream29.kodex.app.ui.UiActions
 import io.github.stream29.kodex.app.ui.UiColumn
 import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
+import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.openai.ModelCatalogAttemptDiagnostic
 import io.github.stream29.kodex.openai.ModelCatalogFailureReason
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogSource
 import io.github.stream29.kodex.openai.ModelCatalogStatus
-
-@Composable
-public actual fun ModelCatalogStatusComponent(viewModel: ModelCatalogSettingsViewModel) {
-    val state by viewModel.state.collectAsState()
-    ModelCatalogStatusContent(state, viewModel::refresh)
-}
+import kotlinx.datetime.TimeZone
 
 @Composable
 public actual fun ModelCatalogStatusContent(
@@ -31,21 +24,20 @@ public actual fun ModelCatalogStatusContent(
     if (state.closed) return
     val status = state.status
     val isRefreshing = state.refreshing || status?.refreshing == true
+    val zone = TimeZone.currentSystemDefault()
 
     UiColumn {
         UiText("Model catalog", UiTextRole.Title)
         when {
             status != null -> {
                 UiText(status.sourceLine())
-                status.lastSucceededAt?.let { syncedAt ->
-                    UiText("Last synced: $syncedAt", UiTextRole.Supporting)
-                }
+                val failedAttempt = status.lastAttempt?.takeUnless { it.succeeded }
                 when {
-                    isRefreshing -> UiText("Refreshing model list…", UiTextRole.Supporting)
+                    isRefreshing -> Unit
                     state.lastRefreshOutcome == ModelCatalogRefreshOutcome.Cooldown -> {
                         val until = state.retryAfterAt ?: status.nextAutoRefreshAt
                         val detail = if (until != null) {
-                            "Refresh cooling down; retry after $until."
+                            "Refresh cooling down; retry after ${formatPopupTimestamp(until, zone)}."
                         } else {
                             "Refresh cooling down; try again shortly."
                         }
@@ -55,24 +47,17 @@ public actual fun ModelCatalogStatusContent(
                         UiText("Account authentication is unavailable; using built-in fallback.", UiTextRole.Supporting)
                     state.lastRefreshOutcome == ModelCatalogRefreshOutcome.Superseded ->
                         UiText("Refresh superseded by an account change.", UiTextRole.Supporting)
-                    status.lastAttempt != null -> {
-                        val attempt = status.lastAttempt!!
-                        if (attempt.succeeded) {
-                            UiText("Last check: succeeded at ${attempt.attemptedAt}.", UiTextRole.Supporting)
-                        } else {
-                            val activeCatalog = when (status.source) {
-                                ModelCatalogSource.Remote -> "using last successful catalog"
-                                ModelCatalogSource.BuiltIn -> "using built-in fallback"
-                            }
-                            UiText(
-                                "Last check failed (${attempt.reasonLabel()}) at ${attempt.attemptedAt}; $activeCatalog.",
-                                UiTextRole.Error,
-                            )
+                    failedAttempt != null -> {
+                        val activeCatalog = when (status.source) {
+                            ModelCatalogSource.Remote -> "using last successful catalog"
+                            ModelCatalogSource.BuiltIn -> "using built-in fallback"
                         }
+                        UiText(
+                            "Last check failed (${failedAttempt.reasonLabel()}) at " +
+                                "${formatPopupTimestamp(failedAttempt.attemptedAt, zone)}; $activeCatalog.",
+                            UiTextRole.Error,
+                        )
                     }
-                }
-                status.nextAutoRefreshAt?.let { nextAt ->
-                    UiText("Next automatic check: $nextAt", UiTextRole.Supporting)
                 }
             }
             state.loadingStatus -> UiText("Loading model catalog status…", UiTextRole.Supporting)

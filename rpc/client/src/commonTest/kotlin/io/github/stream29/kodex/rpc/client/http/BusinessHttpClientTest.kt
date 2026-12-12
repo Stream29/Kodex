@@ -41,13 +41,13 @@ import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonNull
@@ -63,6 +63,36 @@ import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 class BusinessHttpClientTest {
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    @Test fun sseFrameUsesByteProgressButBoundsTheTotalWait() = runTest {
+        fun reply(parts: List<String>, pauses: List<Long>) = object : BusinessHttpReply {
+            override val status = 200
+            override val contentType = "text/event-stream"
+            override val requestId = "test-stream"
+            var next = 0
+            override suspend fun read(destination: ByteArray, offset: Int, length: Int): Int {
+                if (next == parts.size) awaitCancellation()
+                delay(pauses[next])
+                val bytes = parts[next++].encodeToByteArray()
+                bytes.copyInto(destination, offset)
+                return bytes.size
+            }
+            override fun close() = Unit
+        }
+        val wait = kotlin.time.Duration.parse("45s")
+        val chunks = listOf("event: snapshot\n", "data: null", "\n\n")
+        val reader = SseReader(reply(chunks, listOf(0, 25_000, 25_000)), testScheduler.timeSource)
+        assertEquals(chunks.joinToString(""), reader.frame(1024, wait, false)?.decodeToString())
+        val stalled = SseReader(reply(emptyList(), emptyList()), testScheduler.timeSource)
+        val start = testScheduler.currentTime
+        assertFailsWith<BusinessTransportUnavailable> { stalled.frame(1024, wait, false) }
+        assertEquals(45_000L, testScheduler.currentTime - start)
+        val neverFinishes = SseReader(reply(List(5) { "data" }, List(5) { 40_000L }), testScheduler.timeSource)
+        val limitStart = testScheduler.currentTime
+        assertFailsWith<BusinessTransportUnavailable> { neverFinishes.frame(1024, wait, false) }
+        assertEquals(135_000L, testScheduler.currentTime - limitStart)
+    }
+
     private val id = BusinessParameters.Agent(AgentId(37))
     private val directory = DirectoryQuery(".", ".", "fixture")
     private val state = TimelineHead(RevertClock(1), 37)
@@ -189,7 +219,7 @@ class BusinessHttpClientTest {
                 4 -> routes.turnErrors.relativePath to ""
                 else -> error("Cold live error tap must not replay or automatically reconnect")
             }
-            assertEquals("0.15.0", request.protocol)
+            assertEquals("0.16.0", request.protocol)
             assertEquals("$BusinessHttpPrefix${path.replace("{agentId}", "37")}", request.target)
             assertNull(request.commandNonce)
             reply(request, frame, contentType = BusinessSseContentType, split = 1)
@@ -203,7 +233,7 @@ class BusinessHttpClientTest {
         assertTrue(script.replies.all { it.closed })
     }
 
-    @Test fun contentReconnectAndGapRereadUseTheNextUnappliedFrameOfTheSameFlow() = runTest {
+    @Test fun contentReconnectAndGapRereadResumeFromTheNextUnappliedFrameAndStopAtCleanEof() = runTest {
         val route = StatelessAgentRoutes.streamingContent
         val start = StreamingCursor(RevertClock(13), TurnClock(42), "fixture-flow", 0uL)
         fun frame(frame: StreamingContentFrame) = BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, frame)
@@ -220,7 +250,7 @@ class BusinessHttpClientTest {
                 else -> error("Unexpected reconnect")
             }
             val cursor = start.copy(offset = offset)
-            assertEquals("0.15.0", req.protocol)
+            assertEquals("0.16.0", req.protocol)
             assertEquals("/api/agents/37/streaming-content", req.target)
             assertEquals(cursor, BusinessJson.decode(StreamingCursor.serializer(), checkNotNull(req.body)))
             assertNull(req.commandNonce)
@@ -232,7 +262,7 @@ class BusinessHttpClientTest {
             }
             reply(req, wire, contentType = BusinessSseContentType, split = 3)
         }
-        val received = httpStatelessAgentBusiness(script.http).followStreamingContent(id.agentId, start).take(4).toList()
+        val received = httpStatelessAgentBusiness(script.http).followStreamingContent(id.agentId, start).toList()
         assertEquals(listOf(0uL, 1uL, 2uL, 3uL), received.map { it.cursor.offset })
         assertEquals("中🙂文", received.mapNotNull { (it.delta as? StreamingDelta.ReasoningDelta)?.text }.joinToString(""))
         assertEquals(3, script.seen.size)
@@ -243,7 +273,7 @@ class BusinessHttpClientTest {
         val route = StatelessAgentRoutes.resume
         val command = TurnControlRequests.AtEpoch("stable-command", RevertClock(13))
         val script = Script { n, req ->
-            assertEquals("0.15.0", req.protocol)
+            assertEquals("0.16.0", req.protocol)
             assertEquals("/api/agents/37/turn/resume", req.target)
             assertEquals(command, BusinessJson.decode(route.requestSerializer, checkNotNull(req.body)))
             assertTrue(req.nonReplayable)
@@ -333,6 +363,8 @@ class BusinessHttpClientTest {
             }
             val message = failure.message.orEmpty()
             assertContains(message, "[${route.id}]")
+            assertContains(message, proxy.seen.single().target)
+            if (status == 200) assertNull(failure.cause) else assertIs<BusinessTransportUnavailable>(failure.cause)
             assertContains(message, "HTTP $status (text/html)")
             assertContains(message, if (status == 200) "expected Content-Type" else "expected HTTP 200")
             assertContains(message, prefix)

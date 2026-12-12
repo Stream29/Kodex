@@ -21,6 +21,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -34,12 +35,15 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.core.asTurnWakeupSource
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
+import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
+import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
+import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
@@ -69,6 +73,7 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
+import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.server.BackendServices
@@ -100,6 +105,13 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
+import io.ktor.server.engine.embeddedServer
+import io.ktor.server.jetty.jakarta.Jetty
+import io.ktor.server.request.receiveText
+import io.ktor.server.response.respondText
+import io.ktor.server.routing.get
+import io.ktor.server.routing.post
+import io.ktor.server.routing.routing
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -116,6 +128,7 @@ import kotlinx.io.files.Path
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNamingStrategy
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -140,6 +153,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 
 private typealias OrchestrationCloudEnv = CloudTestServices
@@ -178,6 +192,7 @@ private suspend fun withLiveTlsCloudBackend(
         heartbeatIntervalMillis = 500L,
         deadTimeoutMillis = 5_000L,
     ),
+    responsesBaseUrl: String? = null,
     block: suspend CoroutineScope.(LiveTlsCloudContext) -> Unit,
 ) {
     val tempRoot = Files.createTempDirectory("kodex-c3-orchestration-").toFile()
@@ -220,14 +235,30 @@ private suspend fun withLiveTlsCloudBackend(
                     codexHome = Path(File(tempRoot, "codex").absolutePath),
                     agentsHome = Path(File(tempRoot, "agents").absolutePath),
                     defaults = defaultBackendSettings().copy(
-                        sessionTitle = SessionTitleSettings(enabled = false),
+                        sessionTitle = SessionTitleSettings(),
                         newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model"))),
                     ),
-                    providerRepository = cloudTestProviderRepository(),
+                    providerRepository = if (responsesBaseUrl == null) {
+                        cloudTestProviderRepository()
+                    } else {
+                        InMemoryProviderRepository().apply {
+                            assertIs<ProviderMutationResult.Success>(
+                                upsertCodexApi(
+                                    UpsertCodexApiProviderRequest(
+                                        label = "Loopback Responses",
+                                        baseUrl = responsesBaseUrl,
+                                        apiKey = "loopback-only",
+                                    ),
+                                    now = Clock.System.now(),
+                                ),
+                            )
+                        }
+                    },
                     createLoginClient = { OrchestrationStubLoginClient },
                     turnStore = turns,
-                    createClient = {
-                        mockOpenAiClient {
+                    createClient = { auth ->
+                        if (responsesBaseUrl != null) OpenAiClient(auth)
+                        else mockOpenAiClient {
                             listModels { OpenAiResult.Success(ModelsResponse(emptyList())) }
                         }
                     },
@@ -547,7 +578,8 @@ val cloudAcpNewSessionTest by testSuite(
                         val childInstructions = childSession.systemPromptAppend()
                         assertContains(childInstructions, "You are subagent #$child, delegated by Agent #$root.")
                         assertContains(childInstructions, "Your Agent hierarchy (root to you) is $root → $child.")
-                        assertContains(childInstructions, "run `kodex agent complete`")
+                        assertContains(childInstructions, "Work from the task you received and match its language;")
+                        assertContains(childInstructions, "run `kodex agent complete --success`")
                         val childPrompt = childPeer.requests.receive()
                         assertEquals(childOpen.bridgeId, childPrompt.bridgeId)
                         assertEquals(listOf(task), childPrompt.texts)
@@ -829,6 +861,99 @@ val cloudAcpNewSessionTest by testSuite(
 }
 
 val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("built-in Responses child sends persisted ancestry as developer input and omits top-level instructions") {
+        val env = CloudTestServices.fromEnvironment()
+        val childRequest = CompletableDeferred<JsonObject>()
+        val upstream = embeddedServer(Jetty, host = "127.0.0.1", port = 0) {
+            routing {
+                get("/models") { call.respondText("""{"models":[]}""", ContentType.Application.Json) }
+                post("/responses") {
+                    childRequest.complete(OrchestrationJson.parseToJsonElement(call.receiveText()).jsonObject)
+                    call.respondText(
+                        """
+                        event: response.output_item.done
+                        data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg-child","role":"assistant","content":[{"type":"output_text","text":"完成"}],"phase":"final_answer"}}
+
+                        event: response.completed
+                        data: {"type":"response.completed","response":{"id":"resp-child","end_turn":true}}
+                        """.trimIndent() + "\n\n",
+                        ContentType.Text.EventStream,
+                    )
+                }
+            }
+        }
+        try {
+            withTimeout(60.seconds) {
+                upstream.startSuspend()
+                val baseUrl = "http://127.0.0.1:${upstream.engine.resolvedConnectors().single().port}"
+                withLiveTlsCloudBackend(env, responsesBaseUrl = baseUrl) { ctx ->
+                    val environment = EnvironmentId("responses-delegation")
+                    val daemon = ctx.tokenStore.createToken("delegation daemon", TokenRole.EnvironmentAgent, environment)
+                    val operator = ctx.tokenStore.createToken("delegation operator", TokenRole.FrontendClient).plaintextToken
+                    val peer = ControlledAcpPeer(ctx.certFile)
+                    val repository = ctx.services.sessionRepository
+                    peer.connected(ctx.handle, environment, daemon.plaintextToken) {
+                        withTestBearerBusiness(ctx.baseHttps, operator, ctx.certFile) { api ->
+                            val profile = api.global.upsertAcpClientConfig(
+                                null, "Fixture ACP", environment.value, "fixture-acp", emptyList(), emptyMap(),
+                            )
+                            val root = api.global.spawnTestSession("/fixture", environment.value, AgentProviderConfig.Acp(profile.id))
+                            api.turns.submitTestInput(root, "Delegate to a parent agent")
+                            val rootOpen = peer.bridgeOpens.receive()
+                            val rootPrompt = peer.requests.receive()
+                            val parent = assertIs<SubagentSpawnResult.Created>(ctx.services.agent.spawnSubagent(
+                                SubagentSpawnRequest(rootOpen.spawnSource(), "Parent", "Delegate to a Responses child"),
+                            )).agentId
+                            val parentOpen = peer.bridgeOpens.receive()
+                            assertEquals(parent, parentOpen.spawnSource().agentId)
+                            val parentPrompt = peer.requests.receive()
+
+                            val task = "请检查夹具并报告状态。"
+                            val child = assertIs<SubagentSpawnResult.Created>(ctx.services.agent.spawnSubagent(
+                                SubagentSpawnRequest(
+                                    parentOpen.spawnSource(), "Responses child", task,
+                                    providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("test-model")),
+                                ),
+                            )).agentId
+                            val childRecord = assertNotNull(repository.getAgentRecord(child))
+                            assertEquals(root, childRecord.rootAgentId)
+                            assertEquals(parent, childRecord.parentAgentId)
+                            val childStorage = assertNotNull(repository.getAgentStorage(child))
+                            assertEquals("", childStorage.getSettingsAt(0).instructions)
+
+                            val wire = childRequest.await()
+                            assertFalse("instructions" in wire, "Empty instructions must be absent from the wire request")
+                            val input = wire.getValue("input").jsonArray.map { it.jsonObject }
+                            val developerText = input.filter { it["role"]?.jsonPrimitive?.content == "developer" }
+                                .flatMap { it.getValue("content").jsonArray }
+                                .joinToString("\n") { it.jsonObject.getValue("text").jsonPrimitive.content }
+                            assertContains(developerText, "You are subagent #$child, delegated by Agent #$parent.")
+                            assertContains(developerText, "Your Agent hierarchy (root to you) is $root → $parent → $child.")
+                            assertContains(developerText, "Work from the task you received and match its language;")
+                            assertContains(developerText, "run `kodex agent complete --success`")
+                            val userText = input.filter { it["role"]?.jsonPrimitive?.content == "user" }
+                                .flatMap { it.getValue("content").jsonArray }
+                                .map { it.jsonObject.getValue("text").jsonPrimitive.content }
+                            assertContains(userText, task)
+
+                            api.turns.observeTurnState(child).first { it == TurnState.NotActive }
+                            val final = childStorage.getCommitsIn(
+                                0..childStorage.latestIndex(), setOf(AgentCommitType.AssistantMessageFinal),
+                            ).single()
+                            assertEquals(listOf(ContentItem.OutputText("完成")), assertIs<StableAssistantMessage>(final.commit).content)
+                            peer.finish(parentPrompt)
+                            peer.finish(rootPrompt)
+                            api.turns.observeTurnState(parent).first { it == TurnState.NotActive }
+                            api.turns.observeTurnState(root).first { it == TurnState.NotActive }
+                        }
+                    }
+                }
+            }
+        } finally {
+            withContext(NonCancellable) { upstream.stopSuspend(0, 2_000) }
+        }
+    }
+
     test("Dual real ClientAgentDaemons over Direct TLS WSS isolate tools, context, patch, media, dirs, hooks, AgentCliToken PG SQL, and Browser Cookie SQL gate") {
         val env = CloudTestServices.fromEnvironment()
         withTimeout(120.seconds) {
@@ -1111,25 +1236,41 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     assertEquals("image/jpeg", betaMedia.mimeType)
                     assertContentEquals(jpgBytes, Base64.getDecoder().decode(betaMedia.dataBase64))
 
-                    // 6. ExecCommand on env-alpha verifies real injected KODEX_BACKEND_* vars and uses EXACT AgentCliToken for PG kodex_sql_ro while running, then revokes it upon completion!
+                    // 6. SpawnTerminal on env-alpha verifies real injected KODEX_BACKEND_* vars and uses EXACT AgentCliToken for PG kodex_sql_ro while running, then revokes it upon completion!
                     val cliEnvFile = File(alphaWork, ".cli_env").apply { delete() }
                     val cliDoneFile = File(alphaWork, ".cli_sql_done").apply { delete() }
                     val cliTurns = ctx.services.sessionRepository.turnStore
                     val cliLease = TurnLeaseId("orchestration-cli-fixture")
                     cliTurns.startTurn(sessionId, cliLease)
-                    val alphaExecDeferred = async {
-                        gatewayAlpha.execCommand(
-                            operation = EnvironmentOperation.ExecCommand(
+                    val termStore = checkNotNull(ctx.handle.environmentHub.terminalStore)
+                    val alphaTermRef = io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef.random()
+                    val alphaShell = ctx.handle.environmentHub.resolveShell(envAlphaId)
+                    termStore.createPendingRunning(
+                        ref = alphaTermRef,
+                        environmentId = envAlphaId,
+                        environmentName = "Alpha Node",
+                        agentId = sessionId,
+                        name = "Verify injected CLI env",
+                        command = "verify-env",
+                        cwd = alphaWork.absolutePath,
+                        shell = alphaShell.name,
+                        notifyOnExit = false,
+                    )
+                    assertIs<RemoteExecutionResult.Success<io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.SpawnTerminalStarted>>(
+                        gatewayAlpha.spawnTerminal(
+                            operation = EnvironmentOperation.SpawnTerminal(
+                                terminalId = alphaTermRef,
                                 command = "printf 'URL=%s\\nID=%s\\nAGENT=%s\\nTOKEN=%s\\nPWD=%s\\n' " +
                                     "\"\$KODEX_BACKEND_URL\" \"\$KODEX_BACKEND_ID\" \"\$KODEX_AGENT_ID\" \"\$KODEX_BACKEND_TOKEN\" \"\$(pwd)\" " +
                                     "| tee .cli_env.tmp && mv .cli_env.tmp .cli_env && " +
                                     "while [ ! -f .cli_sql_done ]; do sleep 0.02; done",
                                 workingDirectory = alphaWork.absolutePath,
+                                shellSpec = alphaShell,
+                                login = false,
                                 tty = false,
-                                yieldTimeMillis = 15_000L,
                             ),
-                        )
-                    }
+                        ),
+                    )
                     lateinit var injectedCliToken: String
                     try {
                         withTimeout(10.seconds) {
@@ -1164,26 +1305,28 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         cliDoneFile.writeText("done")
                         withContext(NonCancellable) { cliTurns.releaseAndWake(sessionId, cliLease) }
                     }
-                    val alphaExec = assertIs<RemoteExecutionResult.Success<*>>(alphaExecDeferred.await())
-                        .value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.ShellOutput
-                    assertEquals(0, alphaExec.exitCode)
-                    assertFalse(alphaExec.running)
+                    val alphaSummary = withTimeout(10.seconds) {
+                        termStore.observe(alphaTermRef).first {
+                            it?.status == io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus.Exited
+                        }
+                    }
+                    assertEquals(0, alphaSummary?.exitCode)
                     assertNull(
                         ctx.handle.agentCliRegistry?.verify(injectedCliToken),
-                        "In-memory AgentCli credential must be revoked immediately once ExecCommand completes",
+                        "In-memory AgentCli credential must be revoked immediately once remote terminal exits",
                     )
 
-                    // ExecCommand on env-beta runs strictly in betaWork.
+                    // One-shot command on env-beta runs strictly in betaWork.
                     val betaExec = assertIs<RemoteExecutionResult.Success<*>>(
-                        gatewayBeta.execCommand(
-                            EnvironmentOperation.ExecCommand(
-                                command = "pwd",
+                        gatewayBeta.runOneShotCommand(
+                            EnvironmentOperation.RunOneShotCommand(
+                                executable = "/bin/sh",
+                                arguments = listOf("-c", "pwd"),
                                 workingDirectory = betaWork.absolutePath,
-                                tty = false,
-                                yieldTimeMillis = 5_000L,
+                                timeoutMillis = 5_000L,
                             ),
                         ),
-                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.ShellOutput
+                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.OneShotCommandOutput
                     assertEquals(0, betaExec.exitCode)
                     assertEquals(betaWork.canonicalPath, betaExec.output.trim())
 
@@ -1362,10 +1505,10 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                                 assertTrue(fe2.global.isRootAgent(sessionId))
                                 val fe2CatalogAfterDrop = fe2.global.listTaskSessions().entries
                                 assertTrue(fe2CatalogAfterDrop.any { it.rootAgentId == sessionId })
-                                fe2.global.archiveSession(sessionId)
+                                fe2.turns.completeAgent(sessionId, BusinessRequests.CompleteAgent())
                                 assertTrue(fe2.global.listTaskSessions().entries.none { it.rootAgentId == sessionId })
                                 assertTrue(fe2.global.listTaskSessions(UnifiedTasksQuery(includeArchived = true)).entries.any { it.rootAgentId == sessionId })
-                                fe2.global.unarchiveSession(sessionId)
+                                fe2.turns.reopenAgent(sessionId)
                                 assertTrue(fe2.global.listTaskSessions().entries.any { it.rootAgentId == sessionId })
 
                                 // 5. BOTH ClientAgentDaemons remain 100% Online and execute commands cleanly!
@@ -1376,23 +1519,23 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                                 val gwAlpha = RemoteEnvironmentExecutionGateway(ctx.handle.environmentHub, envAlphaId, sessionId)
                                 val gwBeta = RemoteEnvironmentExecutionGateway(ctx.handle.environmentHub, envBetaId, sessionId)
                                 val outAlpha = assertIs<RemoteExecutionResult.Success<*>>(
-                                    gwAlpha.execCommand(
-                                        EnvironmentOperation.ExecCommand(
-                                            command = "echo ALPHA_STILL_ALIVE",
+                                    gwAlpha.runOneShotCommand(
+                                        EnvironmentOperation.RunOneShotCommand(
+                                            executable = "/bin/sh",
+                                            arguments = listOf("-c", "echo ALPHA_STILL_ALIVE"),
                                             workingDirectory = alphaWork.absolutePath,
-                                            tty = false,
                                         ),
                                     ),
-                                ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.ShellOutput
+                                ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.OneShotCommandOutput
                                 val outBeta = assertIs<RemoteExecutionResult.Success<*>>(
-                                    gwBeta.execCommand(
-                                        EnvironmentOperation.ExecCommand(
-                                            command = "echo BETA_STILL_ALIVE",
+                                    gwBeta.runOneShotCommand(
+                                        EnvironmentOperation.RunOneShotCommand(
+                                            executable = "/bin/sh",
+                                            arguments = listOf("-c", "echo BETA_STILL_ALIVE"),
                                             workingDirectory = betaWork.absolutePath,
-                                            tty = false,
                                         ),
                                     ),
-                                ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.ShellOutput
+                                ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.OneShotCommandOutput
                                 assertEquals("ALPHA_STILL_ALIVE", outAlpha.output.trim())
                                 assertEquals("BETA_STILL_ALIVE", outBeta.output.trim())
                             }
@@ -1480,12 +1623,12 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     // A. Launch real long-running `sleep 30` on env-alpha, cancel from backend -> CancelCall terminates OS process cleanly!
                     val cancelPidFile = File(alphaWork, "cancel-sleep.pid")
                     val cancelJob = async {
-                        gwAlpha.execCommand(
-                            EnvironmentOperation.ExecCommand(
-                                command = "echo \$\$ > \"${cancelPidFile.absolutePath}\" && exec sleep 30",
+                        gwAlpha.runOneShotCommand(
+                            EnvironmentOperation.RunOneShotCommand(
+                                executable = "/bin/sh",
+                                arguments = listOf("-c", "echo \$\$ > \"${cancelPidFile.absolutePath}\" && exec sleep 30"),
                                 workingDirectory = alphaWork.absolutePath,
-                                tty = false,
-                                yieldTimeMillis = 25_000L,
+                                timeoutMillis = 25_000L,
                             ),
                         )
                     }
@@ -1509,15 +1652,15 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     )
                     // Confirm env-alpha itself confirms PID is dead and remains healthy on gen 1.
                     val verifyDead = assertIs<RemoteExecutionResult.Success<*>>(
-                        gwAlpha.execCommand(
-                            EnvironmentOperation.ExecCommand(
-                                command = "if kill -0 $cancelledPid 2>/dev/null; then echo ALIVE; else echo DEAD; fi",
+                        gwAlpha.runOneShotCommand(
+                            EnvironmentOperation.RunOneShotCommand(
+                                executable = "/bin/sh",
+                                arguments = listOf("-c", "if kill -0 $cancelledPid 2>/dev/null; then echo ALIVE; else echo DEAD; fi"),
                                 workingDirectory = alphaWork.absolutePath,
-                                tty = false,
-                                yieldTimeMillis = 5_000L,
+                                timeoutMillis = 5_000L,
                             ),
                         ),
-                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.ShellOutput
+                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.OneShotCommandOutput
                     assertEquals("DEAD", verifyDead.output.trim())
 
                     // B. Launch real `sleep 30` on env-alpha, abruptly close env-alpha -> FailedDisconnectedUnknownOutcome(sideEffectsPossible=true),
@@ -1525,13 +1668,16 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     val dropPidFile = File(alphaWork, "drop-sleep.pid")
                     val replayMarkerFile = File(alphaWork, "replay-marker.log")
                     val inFlightCall = async {
-                        gwAlpha.execCommand(
-                            EnvironmentOperation.ExecCommand(
-                                command = "echo \$\$ > \"${dropPidFile.absolutePath}\" && " +
-                                    "echo RUN >> \"${replayMarkerFile.absolutePath}\" && exec sleep 30",
+                        gwAlpha.runOneShotCommand(
+                            EnvironmentOperation.RunOneShotCommand(
+                                executable = "/bin/sh",
+                                arguments = listOf(
+                                    "-c",
+                                    "echo \$\$ > \"${dropPidFile.absolutePath}\" && " +
+                                        "echo RUN >> \"${replayMarkerFile.absolutePath}\" && exec sleep 30",
+                                ),
                                 workingDirectory = alphaWork.absolutePath,
-                                tty = false,
-                                yieldTimeMillis = 25_000L,
+                                timeoutMillis = 25_000L,
                             ),
                         )
                     }
@@ -1556,14 +1702,14 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     }
                     assertFalse(File(betaWork, "replay-marker.log").exists(), "Call must never fail over to env-beta")
                     val betaHealthyCheck = assertIs<RemoteExecutionResult.Success<*>>(
-                        gwBeta.execCommand(
-                            EnvironmentOperation.ExecCommand(
-                                command = "echo BETA_UNAFFECTED",
+                        gwBeta.runOneShotCommand(
+                            EnvironmentOperation.RunOneShotCommand(
+                                executable = "/bin/sh",
+                                arguments = listOf("-c", "echo BETA_UNAFFECTED"),
                                 workingDirectory = betaWork.absolutePath,
-                                tty = false,
                             ),
                         ),
-                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.ShellOutput
+                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.OneShotCommandOutput
                     assertEquals("BETA_UNAFFECTED", betaHealthyCheck.output.trim())
 
                     // Wait for daemonAlpha1 to finish closing, then reconnect env-alpha via a fresh daemon -> ConnectionGeneration(2)!
@@ -1595,14 +1741,14 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     assertEquals(listOf("RUN"), markerLines, "In-flight call must never auto-replay after reconnect")
 
                     val gen2Check = assertIs<RemoteExecutionResult.Success<*>>(
-                        gwAlpha.execCommand(
-                            EnvironmentOperation.ExecCommand(
-                                command = "echo ALPHA_GEN2_OK",
+                        gwAlpha.runOneShotCommand(
+                            EnvironmentOperation.RunOneShotCommand(
+                                executable = "/bin/sh",
+                                arguments = listOf("-c", "echo ALPHA_GEN2_OK"),
                                 workingDirectory = alphaWork.absolutePath,
-                                tty = false,
                             ),
                         ),
-                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.ShellOutput
+                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.OneShotCommandOutput
                     assertEquals("ALPHA_GEN2_OK", gen2Check.output.trim())
 
                     // C. Revoke env-beta via GlobalBusiness.revokeEnvironment ->
@@ -1628,11 +1774,11 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
 
                     // Dispatching to revoked env-beta fails immediately without dispatch.
                     val betaAfterRevoke = assertIs<RemoteExecutionResult.Failure>(
-                        gwBeta.execCommand(
-                            EnvironmentOperation.ExecCommand(
-                                command = "echo SHOULD_NOT_RUN",
+                        gwBeta.runOneShotCommand(
+                            EnvironmentOperation.RunOneShotCommand(
+                                executable = "/bin/sh",
+                                arguments = listOf("-c", "echo SHOULD_NOT_RUN"),
                                 workingDirectory = betaWork.absolutePath,
-                                tty = false,
                             ),
                         ),
                     )
@@ -1642,14 +1788,14 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
 
                     // env-alpha continues working 100% unaffected!
                     val alphaStillWorks = assertIs<RemoteExecutionResult.Success<*>>(
-                        gwAlpha.execCommand(
-                            EnvironmentOperation.ExecCommand(
-                                command = "echo ALPHA_UNAFFECTED_BY_BETA_REVOKE",
+                        gwAlpha.runOneShotCommand(
+                            EnvironmentOperation.RunOneShotCommand(
+                                executable = "/bin/sh",
+                                arguments = listOf("-c", "echo ALPHA_UNAFFECTED_BY_BETA_REVOKE"),
                                 workingDirectory = alphaWork.absolutePath,
-                                tty = false,
                             ),
                         ),
-                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.ShellOutput
+                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.OneShotCommandOutput
                     assertEquals("ALPHA_UNAFFECTED_BY_BETA_REVOKE", alphaStillWorks.output.trim())
                 } finally {
                     daemonAlpha1.shutdown("test-complete")

@@ -152,6 +152,7 @@ private enum class ObservedPhase {
     AwaitPending,
     ToolCompleted,
     AssistantFinal,
+    Error,
 }
 
 private enum class CancelPoint {
@@ -225,6 +226,7 @@ private class SafepointOracleModel(
     private enum class WatchdogState { None, QueuedWork, ExpiredTurnClaim }
 
     private var basePhase: ObservedPhase = ObservedPhase.Empty
+    private var hasReplayableHistory: Boolean = false
     private val pendingTools = mutableSetOf<String>()
     private var pendingAwait: String? = null
     private val queue = mutableListOf<QueuedCmd>()
@@ -241,19 +243,34 @@ private class SafepointOracleModel(
     private var lastOutcome: StepOutcome = StepOutcome.Ok
 
     fun effectivePhase(): ObservedPhase = when {
+        basePhase == ObservedPhase.Error -> ObservedPhase.Error
         pendingTools.isNotEmpty() -> ObservedPhase.ToolPending
         pendingAwait != null -> ObservedPhase.AwaitPending
         else -> basePhase
     }
 
     private fun canRequestLlm(phase: ObservedPhase): Boolean =
-        phase == ObservedPhase.UserMessage || phase == ObservedPhase.ToolCompleted
+        phase == ObservedPhase.UserMessage || phase == ObservedPhase.ToolCompleted || phase == ObservedPhase.Error
 
     private fun settleOrdinaryTools() {
         if (pendingTools.isNotEmpty()) {
             pendingTools.clear()
             basePhase = ObservedPhase.ToolCompleted
+            hasReplayableHistory = true
         }
+    }
+
+    private fun cancelActiveTurn() {
+        if (pendingTools.isNotEmpty() || pendingAwait != null) {
+            pendingTools.clear()
+            pendingAwait = null
+            hasReplayableHistory = true
+        }
+        basePhase = ObservedPhase.Error
+        errorCodes += "stop" to "CANCELLED"
+        leaseHeld = false
+        watchdogState = WatchdogState.None
+        lastOutcome = StepOutcome.Cancelled
     }
 
     fun apply(action: TurnRunnerAction) {
@@ -333,10 +350,7 @@ private class SafepointOracleModel(
             if (candidateIndex >= 0) {
                 if (cancelBeforeDequeueArmed) {
                     // Priority 1: Cancelling preempts before dequeue; queue stays untouched.
-                    settleOrdinaryTools()
-                    leaseHeld = false
-                    watchdogState = WatchdogState.None
-                    lastOutcome = StepOutcome.Cancelled
+                    cancelActiveTurn()
                     return
                 }
                 val cmd = queue.removeAt(candidateIndex)
@@ -347,6 +361,7 @@ private class SafepointOracleModel(
                             pendingAwait = null
                         }
                         basePhase = ObservedPhase.UserMessage
+                        hasReplayableHistory = true
                         inputs = listOf(cmd.id)
                         continuation = true
                     }
@@ -354,14 +369,20 @@ private class SafepointOracleModel(
                         if (phase == ObservedPhase.AwaitPending && pendingAwait == cmd.callId) {
                             pendingAwait = null
                             basePhase = ObservedPhase.ToolCompleted
+                            hasReplayableHistory = true
                             continuation = true
                         }
                         continue
                     }
                     is QueuedCmd.Resume -> {
+                        if (phase == ObservedPhase.Error && !hasReplayableHistory) {
+                            errorCodes += cmd.id to "PRECONDITION_FAILED"
+                            continue
+                        }
                         if (phase == ObservedPhase.ToolPending) {
                             pendingTools.clear()
                             basePhase = ObservedPhase.ToolCompleted
+                            hasReplayableHistory = true
                         }
                         continuation = phase != ObservedPhase.AwaitPending
                         continue
@@ -371,6 +392,7 @@ private class SafepointOracleModel(
                             pendingTools.clear()
                             pendingAwait = null
                             basePhase = ObservedPhase.ToolCompleted
+                            hasReplayableHistory = true
                         }
                         continuation = false
                         continue
@@ -390,15 +412,14 @@ private class SafepointOracleModel(
             if (inputs.isNotEmpty() || (continuation && canRequestLlm(phaseAfterCmd))) {
                 if (cancelDuringSampleArmed) {
                     // Priority 1: Cancelling preempts during sampling; remaining queue stays untouched.
-                    leaseHeld = false
-                    watchdogState = WatchdogState.None
-                    lastOutcome = StepOutcome.Cancelled
+                    cancelActiveTurn()
                     return
                 }
                 sampleInputs += inputs
                 when (val outcome = nextSampleOutcome) {
                     SampleOutcome.Finish -> {
                         basePhase = ObservedPhase.AssistantFinal
+                        hasReplayableHistory = true
                         continuation = false
                     }
                     is SampleOutcome.ParkAwait -> {
@@ -455,7 +476,8 @@ private class HookedTurnStore(
     }
 
     override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
-        recordedErrors += error.commandId to error.code
+        val id = if (error.kind == "stop") "stop" else error.commandId
+        recordedErrors += id to error.code
         delegate.publishTurnError(agentId, error)
     }
 }
@@ -659,6 +681,7 @@ private fun projectPhase(state: AgentState): ObservedPhase = when (state) {
     AgentState.AssistantFinal -> ObservedPhase.AssistantFinal
     AgentState.AssistantCommentary -> error("Unexpected AssistantCommentary in safepoint suite")
     AgentState.Compacted -> error("Unexpected Compacted in safepoint suite")
+    AgentState.Error -> ObservedPhase.Error
 }
 
 private fun pendingPlanForTest(id: String) = PendingPlanUpdate(

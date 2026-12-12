@@ -40,17 +40,13 @@ import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellSettings
-import io.github.stream29.kodex.utils.shellclient.ShellType
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalProcessSession
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.io.files.Path
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -92,19 +88,18 @@ internal fun runtimeForTest(
     clock: Clock = Clock.System,
     recoverInterrupted: Boolean = false,
     acpFactory: AcpProviderFactory? = null,
-    execClient: UnifiedExecClient = NoopUnifiedExecClient,
+    execClient: SpawnTerminalClient = NoopSpawnTerminalClient,
     reconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
+    loadAgentPath: (suspend (AgentId) -> List<Int>)? = null,
 ) = KodexAgentState(storage, { _, _ -> error("No AskUser answer expected.") }).buildMasterAgentRuntime(
     dependencies = KodexAgentDependencies(
         client = client,
         modelCatalog = catalog,
         contextSettings = TestAgentContextSettings,
-        shellSettings = MutableStateFlow(object : ShellSettings {
-            override val shell = Shell(ShellType.Sh, Path("/bin/sh"))
-        }),
         toolSetFactory = { _, _, _ -> tools to execClient },
         clock = clock,
         acpProviderFactory = acpFactory,
+        loadAgentPath = loadAgentPath,
     ),
     turnStore = store,
     responsesProvider = provider,
@@ -121,11 +116,12 @@ internal suspend fun <T> CoroutineScope.fixture(
     publisher: TurnStreamPublisher? = null,
     recoverInterrupted: Boolean = false,
     clock: Clock = Clock.System,
-    execClient: UnifiedExecClient = NoopUnifiedExecClient,
+    execClient: SpawnTerminalClient = NoopSpawnTerminalClient,
     reconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
     acpFactory: AcpProviderFactory? = null,
+    onWakeup: ((AgentId) -> Unit)? = null,
     block: suspend (RuntimeFixture) -> T,
-): T = InMemoryTurnStore(nowMs = nowMs).use { store ->
+): T = InMemoryTurnStore(nowMs = nowMs, onWakeup = onWakeup).use { store ->
     mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
         ownedOpenAiModelCatalog(client).use { catalog ->
             val errors = mutableListOf<TurnError>()
@@ -180,8 +176,8 @@ internal open class ScriptedProvider(
     ): Int = error("Unexpected pending cleanup.")
 }
 
-internal object NoopUnifiedExecClient : UnifiedExecClient {
-    override val activeSessions = MutableStateFlow<Map<EnvironmentTerminalRef, UnifiedExecProcessSession>>(emptyMap())
-    override suspend fun execCommand(arguments: ExecCommandArguments): UnifiedExecOutput = error("Unexpected terminal execution.")
+internal object NoopSpawnTerminalClient : SpawnTerminalClient {
+    override val activeSessions = MutableStateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>>(emptyMap())
+    override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart = error("Unexpected terminal execution.")
     override fun close() = Unit
 }

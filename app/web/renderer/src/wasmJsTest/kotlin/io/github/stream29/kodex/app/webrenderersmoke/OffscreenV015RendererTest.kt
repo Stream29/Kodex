@@ -17,13 +17,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStream
-import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlFeedback
-import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlKind
-import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlOutcome
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.application.contract.FrontendToastHost
 import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
@@ -107,21 +103,23 @@ val offscreenV015RendererTest by testSuite {
             scene.settle("all typed stream parts render") {
                 scene.hasText("Thinking") &&
                     scene.hasText("Inspecting files") &&
-                    scene.hasText("Commentary") &&
                     scene.hasText("Checking build status") &&
                     scene.hasText("Assistant") &&
                     scene.hasText("Done") &&
                     scene.hasDescription("History tool: Running a command")
             }
+            assertFalse(scene.hasText("Commentary"))
             val thinkingTop = scene.text("Thinking").boundsInWindow.top
-            val commentaryTop = scene.text("Commentary").boundsInWindow.top
             val assistantTop = scene.text("Assistant").boundsInWindow.top
+            val commentaryTop = scene.text("Checking build status").boundsInWindow.top
+            val doneTop = scene.text("Done").boundsInWindow.top
             val toolTop = scene.nodes().first {
                 it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("History tool: Running a command") == true
             }.boundsInWindow.top
-            assertTrue(thinkingTop < commentaryTop, "Reasoning must appear above Commentary: $thinkingTop vs $commentaryTop")
-            assertTrue(commentaryTop < assistantTop, "Commentary must appear above Final Answer: $commentaryTop vs $assistantTop")
-            assertTrue(assistantTop < toolTop, "Final Answer must appear above ToolCall: $assistantTop vs $toolTop")
+            assertTrue(thinkingTop < assistantTop, "Reasoning must appear above Assistant heading: $thinkingTop vs $assistantTop")
+            assertTrue(assistantTop < commentaryTop, "Assistant heading must appear above Commentary text: $assistantTop vs $commentaryTop")
+            assertTrue(commentaryTop < doneTop, "Commentary must appear above Final Answer: $commentaryTop vs $doneTop")
+            assertTrue(doneTop < toolTop, "Final Answer must appear above ToolCall: $doneTop vs $toolTop")
 
             // Expanding tool call reveals Input section with accumulated args.
             scene.clickDescription("History tool: Running a command")
@@ -181,7 +179,7 @@ val offscreenV015RendererTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("8-state session config panel, queued config label, and timelineControlFeedback render cleanly") { runtimeScene { _, runtime, owner ->
+    test("timeline actions stay in the header and are disabled during a timeline command") { runtimeScene { _, runtime, owner ->
         val base = pageAgent("eight-state", runtime, owner)
         val runtimeStateFlow = MutableStateFlow(
             RuntimeConfigurationState(
@@ -192,8 +190,6 @@ val offscreenV015RendererTest by testSuite {
                     tier = ServiceTier.Default,
                     requestUserInputMode = RequestUserInputMode.AskUser,
                 ),
-                executionConfigurationQueued = true,
-                configurationFeedback = "Configuration outcome unknown. Check the current configuration.",
             ),
         )
         val runtimeOverride = object : RuntimeConfigurationViewModel by runtime {
@@ -210,11 +206,24 @@ val offscreenV015RendererTest by testSuite {
         val scene = OffscreenScene.create(width = 420, height = 760) {
             UiTheme {
                 Column(Modifier.fillMaxSize()) {
+                    val graphical = rememberComposeAgentPageRenderer(
+                        remember { ComposeHistoryViewState() },
+                        runtimeConfiguration = runtimeStateFlow.value,
+                        agent = agent,
+                        sessionConfigExpanded = true,
+                    )
+                    val renderer = object : AgentPageRenderer by graphical {
+                        @Composable
+                        override fun Frame(inputs: AgentPageMeasureInputs, content: @Composable (AgentPageRenderScope) -> Unit) {
+                            graphical.Frame(inputs) { }
+                        }
+                    }
+                    AgentPageContent(agent, NewLineKey.ShiftEnter, renderer, {}, {})
                     ComposeBuiltInSessionConfigBody(
                         agent = agent,
+                        environments = null,
                         onBrowseWorkingDirectory = {},
                         onOpenSettings = {},
-                        onRetryWorkspaceSync = {},
                         onOperationFailure = { throw it },
                         isCurrent = { true },
                     )
@@ -225,12 +234,11 @@ val offscreenV015RendererTest by testSuite {
             // AssistantFinal -> Compact only
             base.state.value = AgentStateSnapshot.AssistantFinal
             scene.settle {
-                scene.hasText("Queued for a safe point…") &&
-                    scene.hasText("Configuration outcome unknown. Check the current configuration.") &&
-                    scene.hasText("Compact") &&
+                scene.hasText("Compact") &&
                     !scene.hasText("Resume") &&
                     !scene.hasText("Clear pending")
             }
+            scene.click("Compact")
 
             // ToolPending -> Resume + Clear pending (no Compact)
             base.state.value = AgentStateSnapshot.ToolPending(
@@ -239,7 +247,7 @@ val offscreenV015RendererTest by testSuite {
             scene.settle { scene.hasText("Resume") && scene.hasText("Clear pending") && !scene.hasText("Compact") }
             scene.click("Resume")
             scene.click("Clear pending")
-            assertEquals(listOf("resume", "clear"), commands)
+            assertEquals(listOf("compact", "resume", "clear"), commands)
 
             // AwaitPending -> Clear pending only
             base.state.value = AgentStateSnapshot.AwaitPending(
@@ -250,52 +258,38 @@ val offscreenV015RendererTest by testSuite {
             )
             scene.settle { scene.hasText("Clear pending") && !scene.hasText("Resume") }
 
-            // Timeline control feedback (Accepted -> Rejected -> Unknown)
-            base.timelineControlFeedback.value = AgentTimelineControlFeedback.Accepted(
-                AgentTimelineControlKind.Compact, "cmd-1",
-            )
-            scene.settle { scene.hasText("Compact submitted.") }
-            base.timelineControlFeedback.value = AgentTimelineControlFeedback.Settled(
-                AgentTimelineControlKind.Revert,
-                "cmd-2",
-                AgentTimelineControlOutcome.Rejected(TurnError("cmd-2", "revert", "INVALID_STATE", "Turn active")),
-            )
-            scene.settle { scene.hasText("Revert rejected: Turn active") }
-            base.timelineControlFeedback.value = AgentTimelineControlFeedback.Settled(
-                AgentTimelineControlKind.ClearPending,
-                "cmd-3",
-                AgentTimelineControlOutcome.Unknown,
-            )
-            scene.settle { scene.hasText("Clear pending outcome unknown.") }
+            base.timelineCommandInProgress.value = true
+            scene.settle {
+                generateSequence(scene.text("Clear pending")) { it.parent }
+                    .any { it.config.getOrNull(SemanticsProperties.Disabled) != null }
+            }
+            assertFalse(scene.hasText("Clear pending submitted."))
+            assertFalse(scene.hasText("Clear pending outcome unknown."))
+            base.timelineCommandInProgress.value = false
+            base.state.value = AgentStateSnapshot.Compacted
+            scene.settle { !scene.hasText("Clear pending") && !scene.hasText("Compact") }
 
             // Active turn -> Stop only
             base.turnState.value = activeTestTurnState(TurnPhase.ExecuteTool)
             scene.settle { scene.hasText("Stop") && !scene.hasText("Clear pending") }
             scene.click("Stop")
-            assertEquals(listOf("resume", "clear", "cancel"), commands)
+            assertEquals(listOf("compact", "resume", "clear", "cancel"), commands)
             scene.assertNoHistoryMiddleDot()
         } finally {
             try { scene.close() } finally { base.closeFixture() }
         }
     } }
 
-    test("AgentPage header surfaces timelineControlFeedback and queued runtime configuration") { runtimeScene { _, runtime, owner ->
+    test("AgentPage header keeps a collapsed summary and reports unavailability on its warning button") { runtimeScene { _, runtime, owner ->
         val agent = pageAgent("header-feedback", runtime, owner)
-        val runtimeState = RuntimeConfigurationState(
-            runner = RuntimeRunnerConfiguration.Responses(
-                providerId = "test-provider",
-                model = OpenAiModelId("test-model"),
-                reasoning = ReasoningEffort.Medium,
-                tier = ServiceTier.Default,
-                requestUserInputMode = RequestUserInputMode.AskUser,
-            ),
-            executionConfigurationQueued = true,
-        )
+        var expanded by mutableStateOf(false)
+        val unavailable = io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason.ProviderUnavailable("test-provider")
         val scene = OffscreenScene.create(width = 900, height = 500) {
             UiTheme {
                 val graphical = rememberComposeAgentPageRenderer(
                     remember(agent.history) { ComposeHistoryViewState() },
-                    runtimeConfiguration = runtimeState,
+                    sessionConfigExpanded = expanded,
+                    agent = agent,
                 )
                 val renderer = object : AgentPageRenderer by graphical {
                     @Composable
@@ -320,12 +314,23 @@ val offscreenV015RendererTest by testSuite {
             }
         }
         try {
-            agent.timelineControlFeedback.value = AgentTimelineControlFeedback.Accepted(
-                AgentTimelineControlKind.Revert, "cmd-r1",
-            )
+            scene.settle { scene.hasText("test-model medium") && scene.hasText("Unknown:header-feedback") }
+            agent.executionUnavailable.value = unavailable
             scene.settle {
-                scene.hasText("Queued for a safe point…") && scene.hasText("Revert submitted.")
+                scene.hasText("test-model medium") && scene.hasText("Unknown:header-feedback") &&
+                    scene.nodes().any {
+                        it.config.getOrNull(SemanticsProperties.StateDescription)?.contains("'test-provider'") == true
+                    }
             }
+            assertFalse(scene.hasText("Provider unavailable"))
+            agent.executionUnavailable.value = null
+            scene.settle {
+                scene.hasText("test-model medium") && scene.nodes().none {
+                    it.config.getOrNull(SemanticsProperties.StateDescription)?.contains("'test-provider'") == true
+                }
+            }
+            expanded = true
+            scene.settle { !scene.hasText("test-model medium") && !scene.hasText("Unknown:header-feedback") }
             scene.assertNoHistoryMiddleDot()
         } finally {
             try { scene.close() } finally { agent.closeFixture() }

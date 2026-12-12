@@ -16,7 +16,6 @@ internal const val UnboundEnvironmentTitle: String = "Unbound environment"
 internal fun SessionGroupsState.rows(
     focus: SessionGroupFocus?,
     environments: List<EnvironmentDescriptor> = emptyList(),
-    clientNames: Map<String, String> = emptyMap(),
 ): List<SessionGroupRow> {
     val groups = visibleGroups ?: return listOf(SessionGroupRow.Loading)
     val envById = environments.associateBy { it.environmentId.value }
@@ -70,7 +69,7 @@ internal fun SessionGroupsState.rows(
                 val entries = if (all) page.entries else page.entries.take(5)
                 entries.forEach { entry ->
                     add(SessionGroupRow.Entry(
-                        cwd, entry.withDisplayMetadata(descriptor, clientNames), focus?.rootAgentId == entry.rootAgentId, envId,
+                        cwd, entry.withDisplayMetadata(descriptor), focus?.rootAgentId == entry.rootAgentId, envId,
                     ))
                 }
                 val hidden = page.hiddenCount + (page.entries.size - entries.size)
@@ -84,15 +83,13 @@ internal fun SessionGroupsState.rows(
 internal fun TasksCatalogState.rows(
     selected: AgentId?,
     environments: List<EnvironmentDescriptor> = emptyList(),
-    clientNames: Map<String, String> = emptyMap(),
 ): List<SessionGroupRow> {
-    val taskGroups = groups ?: return listOf(SessionGroupRow.Loading)
+    val taskGroups = groups?.filter { it.rows.isNotEmpty() } ?: return listOf(SessionGroupRow.Loading)
+    if (taskGroups.isEmpty()) return listOf(SessionGroupRow.Empty)
     val envById = environments.associateBy { it.environmentId.value }
     return buildList {
-        if (taskGroups.all { it.rows.isEmpty() }) add(SessionGroupRow.Empty)
         for (group in taskGroups) {
             add(SessionGroupRow.TaskHeader(group.status, group.title, group.rows.size))
-            if (group.rows.isEmpty()) continue
             val rowsByEnv = group.rows.groupBy { it.environmentId }
             rowsByEnv.forEach envRows@{ (envId, envEntries) ->
                 val descriptor = envById[envId]
@@ -121,7 +118,7 @@ internal fun TasksCatalogState.rows(
                     add(
                         SessionGroupRow.Entry(
                             cwd = entry.cwd,
-                            entry = entry.withDisplayMetadata(descriptor, clientNames),
+                            entry = entry.withDisplayMetadata(descriptor),
                             selected = entry.rootAgentId == selected,
                             environmentId = entry.environmentId,
                             taskStatus = group.status,
@@ -138,9 +135,7 @@ internal data class SessionDirectoryLabel(val title: String, val subtitle: Strin
 
 private fun SessionCatalogRow.withDisplayMetadata(
     descriptor: EnvironmentDescriptor?,
-    clientNames: Map<String, String>,
 ): SessionCatalogRow = copy(
-    clientName = clientConfigId?.let(clientNames::get) ?: clientName,
     environmentDisplayName = descriptor?.displayName?.takeIf(String::isNotBlank) ?: environmentDisplayName,
 )
 

@@ -48,8 +48,6 @@ import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.default
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -306,7 +304,6 @@ internal suspend fun <R> withBackendServicesCore(
                 client = api,
                 modelCatalog = global.modelCatalog,
                 contextSettings = global.contextSettings,
-                shellSettings = global.contextSettings,
                 clock = clock,
                 turnStore = turnStore,
                 providerResolver = { providerId -> providerStore.resolveLlmExecutionTarget(providerId) },
@@ -334,7 +331,7 @@ internal suspend fun <R> withBackendServicesCore(
                     checkAdmission = activePersistence::ensureAdmission,
                 )
                 val titleGenerator = createTitleGenerator?.invoke(api, providerStore)
-                    ?: OpenAiSessionTitleGenerator(api) { providerStore.resolveSessionTitleTarget() }
+                    ?: OpenAiSessionTitleGenerator(api, requireTarget = true, targetResolver = providerStore::resolveSessionTitleTarget)
                 val creation = AgentCreationResolver(
                     defaults = { store.settings.value.newSession },
                     resolveResponsesProvider = providerStore::resolveCreationLlmProviderId,
@@ -357,6 +354,16 @@ internal suspend fun <R> withBackendServicesCore(
                     models = providerStore::modelsForProvider,
                     checkAdmission = activePersistence::ensureAdmission,
                 )
+                val sessionTitles = BackendSessionTitleService(
+                    backgroundScope = owner,
+                    readStorage = activePersistence.sessionRepository::getAgentStorage,
+                    isRootAgent = management::isRootAgent,
+                    getSessionName = activePersistence.sessionRepository::getSessionName,
+                    readControls = resolvedTurnStore::listControlsWithVersion,
+                    compareAndSetDefaultSessionName = activePersistence.sessionRepository::compareAndSetDefaultSessionName,
+                    settings = { store.settings.value.sessionTitle },
+                    generator = titleGenerator,
+                )
                 val agentService = BackendAgentService(
                     sessions = activePersistence.sessionRepository,
                     turnStore = resolvedTurnStore,
@@ -368,23 +375,10 @@ internal suspend fun <R> withBackendServicesCore(
                     subagents = subagents,
                     checkAdmission = activePersistence::ensureAdmission,
                     onNotification = { notificationBus.tryEmit(it) },
-                    markManuallyRenamed = activePersistence.sessionRepository::markManuallyRenamed,
+                    sessionTitles = sessionTitles,
                     clock = clock,
                     client = api,
                     providerStore = providerStore,
-                )
-                val sessionTitles = BackendSessionTitleService(
-                    readStorage = activePersistence.sessionRepository::getAgentStorage,
-                    isRootAgent = management::isRootAgent,
-                    isManuallyRenamed = activePersistence.sessionRepository::isManuallyRenamed,
-                    observeHead = agentService::observeHead,
-                    observeControls = agentService::observeControlsSnapshot,
-                    compareAndSetAutoTitle = { agentId, expect, update ->
-                        agentService.compareAndSetSettings(agentId, expect, update, markManualRename = false)
-                    },
-                    settings = { store.settings.value.sessionTitle },
-                    generator = titleGenerator,
-                    checkAdmission = activePersistence::ensureAdmission,
                 )
                 activePersistence.startScheduleRunner(eventBus)
                 val globalService = BackendGlobalService(
@@ -496,7 +490,6 @@ public class BackendServices internal constructor(
 /** Same baseline values as the original settings, without its frontend or control-Hook fields. */
 public fun defaultBackendSettings(): BackendSettings = BackendSettings(
     toolRouting = ToolRoutingSettings(),
-    shell = Shell.default,
     contextSources = AgentContextSourceSettings(),
     newSession = KodexNewSessionSettings(),
     sessionTitle = SessionTitleSettings(),

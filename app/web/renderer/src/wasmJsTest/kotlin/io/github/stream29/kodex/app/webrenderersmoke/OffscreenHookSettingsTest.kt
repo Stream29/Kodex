@@ -20,7 +20,6 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.AnnotatedString
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.hooksettings.*
-import io.github.stream29.kodex.app.settings.contract.SettingsWriteAdmission
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHookDialogRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSettingsRenderer
 import io.github.stream29.kodex.app.ui.UiText
@@ -39,7 +38,7 @@ val offscreenHookSettingsTest by testSuite {
         var deletes = 0
         val visible = mutableStateOf(true)
         val scene = OffscreenScene.create {
-            if (visible.value) rememberComposeHookDialogRenderer().Deleting(ports.hooks.value.single(), null,
+            if (visible.value) rememberComposeHookDialogRenderer().Deleting(ports.hooks.value.single(), null, false,
                 { dismissals++; visible.value = false }, { deletes++ })
         }
         try {
@@ -92,7 +91,7 @@ val offscreenHookSettingsTest by testSuite {
                 child.add()
                 val token = assertIs<HookSettingsDialog.Editing>(child.state.value.dialog).token
                 val rejection = "Synthetic Hook queue rejection with a complete explanation. ".repeat(12)
-                ports.admission = SettingsWriteAdmission.Rejected(rejection)
+                ports.failure = IllegalStateException(rejection)
                 val scene = OffscreenScene.create(width = width, height = height) {
                     CompositionLocalProvider(LocalDensity provides Density(1f, fontScale)) {
                         HookSettingsDialogHost(child, rememberComposeHookDialogRenderer())
@@ -108,7 +107,7 @@ val offscreenHookSettingsTest by testSuite {
                     scene.editHookField(1, "echo fixture-only")
                     scene.showHookText("Save")
                     scene.click("Save")
-                    scene.settle { scene.hasText(rejection) }
+                    scene.settle { scene.hasText("Save Hook: $rejection") }
                     val rejected = assertIs<HookSettingsDialog.Editing>(child.state.value.dialog)
                     assertSame(token, rejected.token)
                     assertEquals("synthetic-hook", rejected.draft.name)
@@ -125,7 +124,7 @@ val offscreenHookSettingsTest by testSuite {
                     child.details(longName)
                     scene.settle { scene.hasText(longName) }
                     assertTrue(scene.hookPaneHeight(longName) <= height)
-                    assertFalse(scene.hasText("private-command"), "Details keeps the original command-disclosure boundary.")
+                    assertTrue(scene.hasText("Command: private-command"))
                     scene.showHookText("Close")
                     assertTrue(scene.text("Close").boundsInWindow.bottom <= height)
                     scene.click("Close")
@@ -136,7 +135,7 @@ val offscreenHookSettingsTest by testSuite {
         }
     }
 
-    test("shared Hook details hide commands and same-frame edits preserve latest draft fields") { hookScene { ports, child ->
+    test("shared Hook details show commands and same-frame edits preserve latest draft fields") { hookScene { ports, child ->
         val scene = OffscreenScene.create {
             HookSettingsPage(child, rememberComposeSettingsRenderer())
             HookSettingsDialogHost(child, rememberComposeHookDialogRenderer())
@@ -146,7 +145,7 @@ val offscreenHookSettingsTest by testSuite {
             assertFalse(scene.hasText("notify-command"))
             scene.click("notify Assistant message")
             scene.settle { scene.hasText("Edit") }
-            assertFalse(scene.hasText("notify-command"))
+            assertTrue(scene.hasText("Command: notify-command"))
             scene.click("Edit")
             scene.settle { scene.hasText("Edit Hook") }
             scene.editHookField(0, " New name ")
@@ -197,11 +196,11 @@ val offscreenHookSettingsTest by testSuite {
                 staleDismiss(); staleSave(); staleDraft { error("Stale update must not run") }
                 assertSame(expected, (child.state.value.dialog as HookSettingsDialog.Editing).token)
                 assertTrue(ports.saved.isEmpty())
-                ports.admission = SettingsWriteAdmission.Rejected("Queue unavailable.")
+                ports.failure = IllegalStateException("Queue unavailable.")
                 scene.editHookField(0, "new-hook")
                 scene.editHookField(1, "echo queued")
                 scene.click("Save")
-                scene.settle { scene.hasText("Queue unavailable.") }
+                scene.settle { scene.hasText("Save Hook: Queue unavailable.") }
                 val rejected = child.state.value.dialog as HookSettingsDialog.Editing
                 assertSame(expected, rejected.token)
                 assertEquals("new-hook", rejected.draft.name)
@@ -213,7 +212,7 @@ val offscreenHookSettingsTest by testSuite {
             } finally { scene.close() }
         }
     }
-    test("Hook confirmation deletes the frozen original once and shared failure is acknowledged without execution") { hookScene { ports, child ->
+    test("Hook confirmation submits the frozen original once") { hookScene { ports, child ->
         val original = ports.hooks.value.single()
         child.details(original.name)
         child.requestDelete((child.state.value.dialog as HookSettingsDialog.Details).token)
@@ -231,7 +230,7 @@ val offscreenHookSettingsTest by testSuite {
             assertEquals(listOf(original), ports.deleted)
             assertEquals("changed-command", ports.hooks.value.single().command)
             child.close()
-            scene.settle { !scene.hasText("Hooks") }
+            scene.settle { !scene.hasText("Add") }
             assertFalse(scene.hasText("Add"))
             assertTrue(ports.saved.isEmpty())
         } finally { scene.close() }
@@ -285,22 +284,22 @@ internal class HookPorts(override val supportedTypes: Set<NotificationHookType>)
             status = io.github.stream29.kodex.env.protocol.EnvironmentStatus.Online,
         ),
     ))
-    override val operationFailure = MutableStateFlow(false)
-    var admission: SettingsWriteAdmission = SettingsWriteAdmission.Accepted
+    var failure: Exception? = null
     val saved = mutableListOf<NotificationHook>()
     val deleted = mutableListOf<NotificationHook>()
     var releases = 0
-    var dismissals = 0
     override fun captureEditor(name: String?): HookEditHandle = object : HookEditHandle {
         override val original = hooks.value.firstOrNull { it.name == name }
         private var released = false
-        override fun save(updated: NotificationHook): SettingsWriteAdmission {
-            if (admission == SettingsWriteAdmission.Accepted) saved += updated
-            return admission
+        override suspend fun save(updated: NotificationHook) {
+            failure?.let { throw it }
+            saved += updated
         }
         override fun release() { if (!released) { released = true; releases++ } }
     }
-    override fun delete(original: NotificationHook): SettingsWriteAdmission { deleted += original; return admission }
-    override fun reportFailure(failure: Throwable) { operationFailure.value = true }
-    override fun dismissFailure() { dismissals++; operationFailure.value = false }
+    override suspend fun delete(original: NotificationHook) {
+        failure?.let { throw it }
+        deleted += original
+    }
+    override fun reportFailure(failure: Throwable) { throw AssertionError("Unexpected global Hook failure", failure) }
 }

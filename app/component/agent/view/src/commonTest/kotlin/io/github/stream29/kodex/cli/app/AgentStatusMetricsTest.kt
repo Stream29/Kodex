@@ -54,13 +54,17 @@ val agentStatusMetricsTest by testSuite {
         assertEquals("2.5M", formatCompactTokenCount(2_500_000))
     }
 
-    test("switching models uses the effective window and retains the same response sample") {
+    test("switching models uses shared resolveModelInfo including prefix match and 272k fallback") {
         val first = ModelInfo(OpenAiModelId("first"), "First", contextWindow = 320_000, effectiveContextWindowPercent = 80)
         val second = first.copy(slug = OpenAiModelId("second"), contextWindow = 160_000)
         val models = listOf(first, second)
         assertEquals("64000t/256000t(25%) 20tps", agentPageStatusMetrics(64_000, first.slug, models, sample)?.fullLabel())
+        assertEquals("64000t/256000t(25%) 20tps", agentPageStatusMetrics(64_000, OpenAiModelId("first-preview"), models, sample)?.fullLabel())
         assertEquals("64000t/128000t(50%) 20tps", agentPageStatusMetrics(64_000, second.slug, models, sample)?.fullLabel())
-        assertEquals("64000t 20tps", agentPageStatusMetrics(64_000, OpenAiModelId("unknown"), models, sample)?.fullLabel())
+        // Unknown model in non-empty catalog resolves via shared 272k * 95% = 258,400 fallback
+        assertEquals("64000t/258400t(25%) 20tps", agentPageStatusMetrics(64_000, OpenAiModelId("unknown"), models, sample)?.fullLabel())
+        // Empty catalog (not loaded yet) leaves capacity unknown
+        assertEquals("64000t 20tps", agentPageStatusMetrics(64_000, OpenAiModelId("unknown"), emptyList(), sample)?.fullLabel())
     }
 
     test("tooltip explains effective capacity and client-observed estimated speed") {

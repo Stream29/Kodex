@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.rpc.client.http
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -62,9 +64,13 @@ private class HttpAgentBusinessAdapter(
     override fun observeControls(agentId: AgentId): Flow<ControlsSnapshot> =
         kernel.observeControlsSnapshot(agentId)
 
-    override suspend fun completeAgent(agentId: AgentId, expectedInvocationId: String?) {
-        kernel.completeAgent(agentId, B.CompleteAgent(expectedInvocationId))
+    override suspend fun completeAgent(
+        agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?, expectedInvocationId: String?,
+    ) {
+        kernel.completeAgent(agentId, B.CompleteAgent(outcome, reason, expectedInvocationId))
     }
+
+    override suspend fun reopenAgent(agentId: AgentId) = kernel.reopenAgent(agentId)
 
     override suspend fun getCacheNonce(agentId: AgentId) = kernel.getHead(agentId).revertClock.value
     override fun getCacheNonceFlow(agentId: AgentId) =
@@ -91,12 +97,12 @@ private class HttpAgentBusinessAdapter(
         client.unary(A.getWorkspace, P.Agent(agentId), Unit)
     override suspend fun renameSession(agentId: AgentId, name: String) =
         client.unary(A.renameSession, P.Agent(agentId), B.RenameSession(name))
+    override suspend fun getSessionName(agentId: AgentId): String? =
+        client.unary(A.getSessionName, P.Agent(agentId), Unit).name
     override suspend fun getAcpConfigOptions(agentId: AgentId): List<AcpConfigOption> =
         client.unary(A.getAcpConfigOptions, P.Agent(agentId), Unit)
     override fun getAcpConfigOptionsFlow(agentId: AgentId): Flow<List<AcpConfigOption>> =
         client.snapshots(A.getAcpConfigOptionsFlow, P.Agent(agentId), Unit)
-    override suspend fun setAcpConfigOption(agentId: AgentId, configId: String, value: String): List<AcpConfigOption> =
-        client.unary(A.setAcpConfigOption, P.Agent(agentId), B.SetAcpConfigOption(configId, value))
     override suspend fun getState(agentId: AgentId) = preview.getState(agentId)
     override fun getStateFlow(agentId: AgentId) = preview.getStateFlow(agentId)
     override fun followText(agentId: AgentId, nonce: Long, textKey: TextKey, offset: UInt) =

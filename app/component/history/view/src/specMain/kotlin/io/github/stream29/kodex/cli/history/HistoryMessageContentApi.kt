@@ -21,6 +21,13 @@ public expect fun rememberSubagentHistoryNavigation(
     enter: (index: Int, generation: Long, revision: Long) -> Unit,
 ): (() -> Unit)?
 
+/** Load the sparse Index creation row (preserving exact ordinal) if it is older than the current Index window. */
+@Composable
+public expect fun rememberSubagentHistoryRowNavigation(
+    owner: HistoryIndexViewModel, child: AgentId, creationIndex: Int?,
+    enter: (index: Int, ordinal: Int, generation: Long, revision: Long) -> Unit,
+): (() -> Unit)?
+
 /**
  * Shared message composition from its real typed event, without a flattened history cache.
  * Slots own only heading/body typography and measurement; supporting text marks developer content.

@@ -136,9 +136,14 @@ private class ComposeSessionSidebarRenderer(
         } else LazyColumn(Modifier.fillMaxSize()) { content(ComposeSidebarShellListScope(this)) }
     }
 
-    @Composable override fun ShellStatus(message: String) {
-        Text(message, Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
+    @Composable override fun ShellStatus(message: String, failed: Boolean, onRetry: (() -> Unit)?) {
+        Column(Modifier.fillMaxSize().padding(8.dp)) {
+            if (onRetry != null) TextButton(onClick = onRetry) { Text("Retry") }
+            SelectionContainer(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
+                Text(message, style = MaterialTheme.typography.bodySmall,
+                    color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
     }
 
     @Composable override fun Index(viewModel: HistoryIndexViewModel, side: HistoryIndexSide) {
@@ -183,7 +188,8 @@ private class ComposeSessionSidebarRenderer(
                     Text(preview.command, style = MaterialTheme.typography.bodySmall, fontFamily = mono)
                 }
             }
-            Text(terminalOutputStatus(state.phase, state.items.isNotEmpty()), style = MaterialTheme.typography.labelMedium)
+            val status = terminalOutputStatus(state.phase, state.items.isNotEmpty())
+            if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.labelMedium)
             ComposeTerminalReadDiagnostic(state)
             val list = rememberLazyListState()
             var follows by remember { mutableStateOf(true) }
@@ -244,8 +250,11 @@ private class ComposeSessionSidebarRenderer(
                 }
             },
         ) {
+            val intentName = opening.interaction.session.terminalIntentTitle().trim()
+            val fallbackTitle = "Terminal #$sessionId"
+            val menuTitle = if (intentName.isEmpty() || intentName == fallbackTitle) fallbackTitle else "$intentName (#$sessionId)"
             Text(
-                "Terminal #$sessionId", Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                menuTitle, Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
                 style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
@@ -265,7 +274,7 @@ private class ComposeSessionSidebarRenderer(
                 opening.agent.shellSessions.activeSessions.value[origin.session.sessionId] === origin.session
         }
         ComposeTerminalOutput(
-            placement, origin.session.terminalIntentTitle(), origin.session.arguments.command, output,
+            placement, origin.session.terminalIntentTitle(), origin.session.arguments.cmd, output,
             dismissLabel = if (opening.returnToMenu) "Back" else "Dismiss",
             onBack = onBack,
         )

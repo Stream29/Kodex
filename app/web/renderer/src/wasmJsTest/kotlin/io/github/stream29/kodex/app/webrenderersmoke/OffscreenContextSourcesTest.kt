@@ -74,9 +74,9 @@ val offscreenContextSourcesTest by testSuite {
             assertSame(next, (child.state.value.dialog as ContextSourceSettingsDialog.Adding).token)
             child.updateDraft(next, "/from-vm")
             scene.settle { scene.contextPath() == "/from-vm" }
-            ports.admission = SettingsWriteAdmission.Rejected("Queue unavailable.")
+            ports.replaceFailure = IllegalStateException("Queue unavailable.")
             scene.click("Add")
-            scene.settle { scene.hasText("Queue unavailable.") }
+            scene.settle { scene.nodes().any { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> "Queue unavailable." in text.text } == true } }
             assertSame(next, (child.state.value.dialog as ContextSourceSettingsDialog.Adding).token)
             assertEquals("/from-vm", scene.contextPath())
             assertEquals(1, ports.saved.size)
@@ -119,7 +119,7 @@ private suspend fun contextScene(block: suspend (ContextPorts, ContextSourceSett
 
 internal class ContextPorts : ContextSourceSettingsDependencies {
     override val sources = MutableStateFlow(AgentContextSourceSettings())
-    override val operationFailure = MutableStateFlow(false)
+    val operationFailure = MutableStateFlow(false)
     override val pathPolicy = object : ContextSourcePathPolicy {
         override suspend fun evaluate(candidate: String, originalPaths: List<String>): ContextPathEvaluation {
             fun compare(path: String): ContextPathComparison {
@@ -137,6 +137,7 @@ internal class ContextPorts : ContextSourceSettingsDependencies {
         }
     }
     var admission: SettingsWriteAdmission = SettingsWriteAdmission.Accepted
+    var replaceFailure: Exception? = null
     val builtIns = mutableListOf<Triple<BuiltInContextSource, Boolean, Boolean>>()
     val custom = mutableListOf<Pair<AgentContextCustomSource, Boolean>>()
     val removed = mutableListOf<AgentContextCustomSource>()
@@ -146,9 +147,9 @@ internal class ContextPorts : ContextSourceSettingsDependencies {
         builtIns += Triple(source, expected, enabled)
         return admission
     }
-    override fun replaceCustomSources(expected: List<AgentContextCustomSource>, updated: List<AgentContextCustomSource>): SettingsWriteAdmission {
-        if (admission == SettingsWriteAdmission.Accepted) saved += updated.toList()
-        return admission
+    override suspend fun replaceCustomSources(expected: List<AgentContextCustomSource>, updated: List<AgentContextCustomSource>) {
+        replaceFailure?.let { throw it }
+        saved += updated.toList()
     }
     override fun setCustomEnabled(original: AgentContextCustomSource, enabled: Boolean): SettingsWriteAdmission {
         custom += original to enabled

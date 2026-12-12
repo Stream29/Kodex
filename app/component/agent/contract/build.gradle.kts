@@ -22,7 +22,7 @@ kotlin {
             api(project(":env-control-protocol"))
             api(project(":openai-models"))
             api(project(":rpc-models"))
-            api(project(":tool-unified-exec-contract"))
+            api(project(":tool-spawn-terminal-contract"))
             api(project(":utils-rpc-exception"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.io.core)

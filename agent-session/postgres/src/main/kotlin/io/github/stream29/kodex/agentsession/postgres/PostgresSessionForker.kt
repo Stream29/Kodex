@@ -2,7 +2,9 @@ package io.github.stream29.kodex.agentsession.postgres
 
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createRoot
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.get
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgentCacheNonce
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readRootName
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -117,7 +119,12 @@ internal fun JdbcTransaction.executeAgentForkInTransaction(
         ?.get(maxIdxExpr) ?: 0
 
     val settings = AgentCommitType.SettingsSnapshot.decodePayloadJson(payload) as KodexAgentSettings
-    val targetAgent = createRoot(settings.cwd, settings.runner.providerConfig)
+    val sourceTitle = if (checkNotNull(get(sourceAgentId)).parentAgentId == null) {
+        readRootName(sourceAgentId)?.trim() ?: "Session $sourceAgentId"
+    } else {
+        settings.name.trim().ifEmpty { "Agent #$sourceAgentId" }
+    }
+    val targetAgent = createRoot(settings.cwd, settings.runner.providerConfig, sessionName = "[fork] $sourceTitle")
     val target = targetAgent.value
     val rangeFilter: Op<Boolean> = (AgentCommitsTable.agentId eq source) and
         ((AgentCommitsTable.commitIndex eq 0) or AgentCommitsTable.commitIndex.between(checkpoint, last))

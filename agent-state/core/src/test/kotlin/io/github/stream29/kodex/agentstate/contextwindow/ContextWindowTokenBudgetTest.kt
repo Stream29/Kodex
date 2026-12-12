@@ -11,10 +11,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.DefaultEffectiveContextWindowPercent
+import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.openai.compactionThreshold
 import io.github.stream29.kodex.openai.modelcatalog.OpenAiModelCatalogStore
 import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
 import io.github.stream29.kodex.openai.resolvedAutoCompactionTokenLimit
@@ -143,6 +145,42 @@ val contextWindowTokenBudgetTest by testSuite {
             assertNull(status.effectiveContextWindow)
             assertNull(status.autoCompactionTokenLimit)
             assertNull(status.tokensUntilCompaction)
+        }
+
+        test("tokensUntilCompaction matches compactionThreshold across pct < 90, session > model.auto, and auto > 0.9W") {
+            val model = ModelInfo(
+                slug = OpenAiModelId("budget-edge"),
+                displayName = "Budget Edge",
+                contextWindow = 200_000L,
+                effectiveContextWindowPercent = 80L,
+                autoCompactionTokenLimit = 100_000L,
+            )
+            val resolver: (String, OpenAiModelId) -> ModelInfo = { _, _ -> model }
+            val catalog = testCatalog()
+
+            // Default: model.auto = 100k < effective 160k -> threshold = 100k
+            val defaultStorage = InMemoryKodexAgentStorage(
+                KodexAgentSettings(
+                    cwd = AgentCwd("test-env", "."),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("p1", model.slug)),
+                    autoCompactionTokenLimit = null,
+                ),
+            )
+            defaultStorage.append(LlmRequestMeta.Usage(totalTokens = 90_000L))
+            assertEquals(10_000L, testState(defaultStorage).tokensUntilCompaction(catalog, resolver))
+            assertEquals(100_000L, model.compactionThreshold(null))
+
+            // Session limit raised to 190k (> model.auto 100k and > 0.9W 180k) -> capped by effective 160k
+            val raisedStorage = InMemoryKodexAgentStorage(
+                KodexAgentSettings(
+                    cwd = AgentCwd("test-env", "."),
+                    runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("p1", model.slug)),
+                    autoCompactionTokenLimit = 190_000L,
+                ),
+            )
+            raisedStorage.append(LlmRequestMeta.Usage(totalTokens = 90_000L))
+            assertEquals(70_000L, testState(raisedStorage).tokensUntilCompaction(catalog, resolver))
+            assertEquals(160_000L, model.compactionThreshold(190_000L))
         }
     }
 }

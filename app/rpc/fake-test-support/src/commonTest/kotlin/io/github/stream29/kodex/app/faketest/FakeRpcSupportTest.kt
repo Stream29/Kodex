@@ -6,8 +6,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
@@ -37,7 +36,7 @@ import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.streamingCursor
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -93,7 +92,7 @@ class FakeRpcSupportTest {
             val (_, frontier) = storage.beginTurn()
             val startedAt = Instant.fromEpochMilliseconds(1_000)
             val arguments = SpawnTerminalArguments("echo ready", "Run fixture", timeout = 5)
-            val spawn = PendingCommandExecution("spawn", action = PendingCommandExecutionAction.SpawnTerminal(arguments))
+            val spawn = PendingSpawnTerminal("spawn", arguments = arguments)
             storage.commitIfAt(
                 frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(UnstableSnapshot(listOf(spawn))),
             )
@@ -230,7 +229,8 @@ class FakeRpcSupportTest {
                 })
                 try {
                     val session = fixture.create("Renamed fixture")
-                    assertEquals("Renamed fixture", session.settings.value.name)
+                    assertEquals("Renamed fixture", session.name.value)
+                    assertEquals("", session.settings.value.name)
                     assertEquals(session.agentId, headRead.await())
                     val index = fixture.backend.agent.getHead(session.agentId).headIndex
                     assertEquals(index, fixture.agentBusiness.getHead(session.agentId).headIndex)

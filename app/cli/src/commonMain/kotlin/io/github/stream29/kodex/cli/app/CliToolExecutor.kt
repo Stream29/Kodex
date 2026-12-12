@@ -12,6 +12,7 @@ import io.ktor.client.request.accept
 import io.ktor.client.request.header
 import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
+import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
@@ -110,6 +111,8 @@ internal suspend fun postCli(
     var receiptDeadline: TimeMark? = null
     while (true) {
         val payload = CliWireProtocol.encodeRequest(segmentRequest)
+        var responseSummary: String? = null
+        var streaming = false
         val segment = try {
             suspend fun receive(): CliStreamFrame = http.preparePost(config.backendUrl + CliEndpointPath) {
                 expectSuccess = false
@@ -123,56 +126,72 @@ internal suspend fun postCli(
                 setBody(payload)
             }.execute { response ->
                 val status = response.status.value
-                if (status in 200..299 && response.contentType()?.withoutParameters() == ContentType.Text.EventStream) {
-                    readCliStream(response.bodyAsChannel(), output, writeFile)
-                } else {
-                    val redirected = status in 300..399
-                    val exitHeader = response.headers[CliWireProtocol.ExitCodeHeader]
-                    val code = exitHeader?.toIntOrNull()
-                    if (redirected || code == null) {
-                        val rejected = redirected || status == 401 || status == 403 || status == 404
-                        val headerIssue = if (exitHeader == null) "missing" else "invalid"
-                        val requestId = response.headers["X-Request-Id"]?.let { "; requestId=$it" }.orEmpty()
-                        val summary = if (redirected) {
-                            "Backend redirected POST $CliEndpointPath (HTTP $status$requestId); not followed."
-                        } else {
-                            "POST $CliEndpointPath returned HTTP $status ($headerIssue ${CliWireProtocol.ExitCodeHeader}$requestId)."
-                        }
-                        val safeSummary = summary.redactCliDiagnostic(listOf(config.token))
-                        val diagnostic = try {
-                            safeSummary.withCliResponseDetail(response.readCliDiagnosticBody(), config.token)
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (failure: Exception) {
-                            val message = "$safeSummary Could not read non-command response body."
-                            if (rejected) throw CliResponseRejected(message, failure, config.token)
-                            throw IllegalStateException(message, failure)
-                        }
-                        if (rejected) throw CliResponseRejected(diagnostic)
-                        error(diagnostic)
-                    }
-                    val rawBody = response.bodyAsText()
-                    val body = if (code == 0 && rawBody.isNotEmpty() && isMcpToolInvocation(segmentRequest.args)) {
-                        materializeMcpResult(segmentRequest.args[0], rawBody)
-                    } else {
-                        rawBody
-                    }
-                    if (body.isNotEmpty()) output(body, code != 0)
-                    CliStreamFrame.Exit(code)
+                val requestId = response.headers["X-Request-Id"]?.let { " (requestId=$it)" }.orEmpty()
+                val summary = "POST $CliEndpointPath returned HTTP $status$requestId."
+                    .redactCliDiagnostic(listOf(config.token))
+                responseSummary = summary
+                streaming = status in 200..299 && response.contentType()?.withoutParameters() == ContentType.Text.EventStream
+                if (streaming) return@execute readCliStream(response, summary, config.token, output, writeFile)
+
+                val exitHeader = response.headers[CliWireProtocol.ExitCodeHeader]
+                val code = exitHeader?.toIntOrNull()
+                val httpFailure = status !in 200..299
+                val problem = when {
+                    status in 300..399 -> "Backend redirected the request; redirect not followed."
+                    exitHeader == null -> "Missing ${CliWireProtocol.ExitCodeHeader}."
+                    code == null -> "Invalid ${CliWireProtocol.ExitCodeHeader}."
+                    httpFailure && code == 0 -> "An HTTP failure cannot carry a successful command exit."
+                    else -> null
                 }
+                if (httpFailure || problem != null) {
+                    val context = if (problem == null) summary else "$summary $problem"
+                    val failure = try {
+                        val detail = context.withCliResponseDetail(response.readCliDiagnosticBody(), config.token)
+                        CliCredentialFailure(detail, null, config.token)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        CliCredentialFailure("$context Could not read response body.", failure, config.token)
+                    }
+                    if (problem != null) throw failure
+                    // The backend can report a nonzero CLI exit with an HTTP error status.
+                    val diagnostic = failure.cliDiagnostic()
+                    output(if (diagnostic.endsWith('\n')) diagnostic else "$diagnostic\n", true)
+                    return@execute CliStreamFrame.Exit(checkNotNull(code))
+                }
+
+                val rawBody = response.bodyAsText()
+                val body = if (code == 0 && rawBody.isNotEmpty() && isMcpToolInvocation(segmentRequest.args)) {
+                    materializeMcpResult(segmentRequest.args[0], rawBody)
+                } else {
+                    rawBody
+                }
+                if (body.isNotEmpty()) output(body, code != 0)
+                CliStreamFrame.Exit(checkNotNull(code))
             }
             val deadline = receiptDeadline
             if (deadline == null) receive() else {
-                withTimeoutOrNull(-deadline.elapsedNow()) { receive() }
-                    ?: error("CLI resume did not return a receipt before its deadline")
+                withTimeoutOrNull(-deadline.elapsedNow()) { receive() } ?: run {
+                    val failure = IllegalStateException("CLI resume did not return a receipt before its deadline.")
+                    val summary = responseSummary
+                    // A resume deadline belongs to the already-started stream, even before the next segment's headers.
+                    if (streaming || summary == null) throw CliOutcomeUnknown(failure, config.token, summary)
+                    throw CliCredentialFailure(summary, failure, config.token)
+                }
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
-        } catch (rejected: CliResponseRejected) {
-            if (segmentRequest === request) throw rejected
-            throw CliOutcomeUnknown(rejected, config.token)
+        } catch (diagnosed: CliCredentialFailure) {
+            throw diagnosed
         } catch (failure: Exception) {
-            throw CliOutcomeUnknown(failure, config.token)
+            val summary = responseSummary
+            val message = when {
+                summary != null -> "$summary Could not complete the CLI response."
+                segmentRequest === request ->
+                    "POST $CliEndpointPath to ${config.backendUrl} failed before receiving HTTP response headers."
+                else -> "CLI resume POST $CliEndpointPath to ${config.backendUrl} failed before receiving HTTP response headers."
+            }
+            throw CliCredentialFailure(message, failure, config.token)
         }
         when (segment) {
             is CliStreamFrame.Exit -> return segment.code
@@ -221,37 +240,52 @@ private fun isMcpToolInvocation(args: List<String>): Boolean =
 
 private val ResumeReceiptGrace: Duration = 5.seconds
 
-private class CliResponseRejected(message: String, cause: Exception? = null, credential: String? = null) :
-    CliCredentialFailure(message, cause, credential)
+internal class CliOutcomeUnknown(cause: Exception, credential: String? = null, responseSummary: String? = null) :
+    CliCredentialFailure(
+        "CLI response interrupted; the command outcome is unknown. The command was not replayed." +
+            responseSummary?.let { " $it" }.orEmpty(),
+        cause,
+        credential,
+    )
 
-internal class CliOutcomeUnknown(cause: Exception, credential: String? = null) :
-    CliCredentialFailure("CLI response interrupted; the command outcome is unknown. The command was not replayed.", cause, credential)
+private inline fun <T> receiveCliStreamPart(summary: String, credential: String, read: () -> T): T = try {
+    read()
+} catch (cancelled: CancellationException) {
+    throw cancelled
+} catch (failure: Exception) {
+    throw CliOutcomeUnknown(failure, credential, summary)
+}
 
 // JSON encodes text line breaks. Still accept SSE comments, CRLF, and multi-line data fields.
 // A partial final event must not be accepted as a receipt.
 private suspend fun readCliStream(
-    channel: ByteReadChannel,
+    response: HttpResponse,
+    summary: String,
+    credential: String,
     output: (text: String, error: Boolean) -> Unit,
     writeFile: suspend (CliStreamFrame.FileOutput) -> Path,
 ): CliStreamFrame {
+    val channel = receiveCliStreamPart(summary, credential) { response.bodyAsChannel() }
+    while (true) {
+        when (val frame = receiveCliStreamPart(summary, credential) { channel.readCliFrame() }) {
+            is CliStreamFrame.Exit, is CliStreamFrame.Reconnect -> return frame
+            is CliStreamFrame.Stdout -> output(frame.text, false)
+            is CliStreamFrame.Stderr -> output(frame.text, true)
+            is CliStreamFrame.FileOutput -> output("${writeFile(frame)}\n", false)
+        }
+    }
+}
+
+private suspend fun ByteReadChannel.readCliFrame(): CliStreamFrame {
     var event = ""
     val data = StringBuilder()
     var hasData = false
     while (true) {
-        val line = channel.readLineStrict(CliWireProtocol.MaxRequestBytes.toLong())
+        val line = readLineStrict(CliWireProtocol.MaxRequestBytes.toLong())
             ?: error("CLI stream ended without an exit frame")
         if (line.isEmpty()) {
-            if (hasData) {
-                when (val frame = CliWireProtocol.decodeSseEvent(event, data.toString())) {
-                    is CliStreamFrame.Exit, is CliStreamFrame.Reconnect -> return frame
-                    is CliStreamFrame.Stdout -> output(frame.text, false)
-                    is CliStreamFrame.Stderr -> output(frame.text, true)
-                    is CliStreamFrame.FileOutput -> output("${writeFile(frame)}\n", false)
-                }
-            }
+            if (hasData) return CliWireProtocol.decodeSseEvent(event, data.toString())
             event = ""
-            data.clear()
-            hasData = false
         } else {
             val field = line.substringBefore(':')
             val value = line.substringAfter(':', "").removePrefix(" ")

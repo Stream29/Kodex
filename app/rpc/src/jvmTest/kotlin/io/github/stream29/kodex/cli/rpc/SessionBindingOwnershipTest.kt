@@ -228,7 +228,6 @@ private class SessionFrontendFixture(
         val session = views.open(services.global.spawnFixtureSession(home.toString()))
         session.rename(name)
         session.name.first { it == name }
-        session.settings.first { it.name == name }
         return session
     }
 }
@@ -251,7 +250,7 @@ private suspend fun sessionFrontend(
             home, Path(home, "codex"), Path(home, "agents"),
             defaults = defaultBackendSettings().let {
                 it.copy(
-                    sessionTitle = SessionTitleSettings(false),
+                    sessionTitle = SessionTitleSettings(),
                     newSession = it.newSession.copy(providerConfig = (it.newSession.providerConfig as AgentProviderSelection.Responses).copy(model = OpenAiModelId("test-model"))),
                 )
             },

@@ -8,7 +8,7 @@ package io.github.stream29.kodex.agentstorage.cleanmodels.stable
 public val AgentCommit.CompletedTool.callId: String?
     get() = when (this) {
         is StablePlanUpdate -> callId
-        is StableCommandExecution -> callId
+        is StableSpawnTerminal -> callId
         is StablePatch -> callId
         is StableReadMedia -> callId
         is StableAwait -> callId

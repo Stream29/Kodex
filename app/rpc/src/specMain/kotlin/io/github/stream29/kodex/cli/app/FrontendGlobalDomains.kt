@@ -28,12 +28,13 @@ public class FrontendGlobalDomains internal constructor(
     public val sidebarSettings: SidebarSettingsViewModel,
     public val recentEnvironment: String,
     private val catalog: (
-        suspend (AgentId, String?, String) -> PersistedSessionViewModel,
+        suspend (AgentId, String?, String, Boolean) -> PersistedSessionViewModel,
         suspend (AgentId, String) -> Unit,
     ) -> ApplicationSessionCatalog,
 ) {
+    /** Adapts catalog selection to an open operation; its final argument requests a reopen. */
     public fun sessionGroups(
-        open: suspend (AgentId, String?, String) -> PersistedSessionViewModel,
+        open: suspend (AgentId, String?, String, Boolean) -> PersistedSessionViewModel,
         rename: suspend (AgentId, String) -> Unit,
     ): ApplicationSessionCatalog = catalog(open, rename)
 }

@@ -2,17 +2,11 @@ package io.github.stream29.kodex.cli.agent
 
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
-import com.jakewharton.mosaic.focus.FocusRequester
-import com.jakewharton.mosaic.layout.height
-import com.jakewharton.mosaic.layout.width
-import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.terminal.AnsiLevel
 import com.jakewharton.mosaic.terminal.KeyboardEvent
+import com.jakewharton.mosaic.terminal.PasteEvent
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
-import com.jakewharton.mosaic.ui.Column
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputDraftAnswer
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputState
@@ -38,7 +32,7 @@ val requestUserInputOptionsTest by testSuite {
         val question = requestQuestion("scope", "Scope", "Alpha")
         val state = pendingState(listOf(question)).copy(
             answers = mapOf("scope" to RequestUserInputDraftAnswer.Option("Alpha")),
-            submission = RequestUserInputSubmissionState.Failed("completion failed"),
+            submission = RequestUserInputSubmissionState.Failed("Unable to submit: completion failed for question.scope"),
         )
         runMosaicTest {
             val snapshot = setContentAndSnapshot {
@@ -47,32 +41,41 @@ val requestUserInputOptionsTest by testSuite {
             }
             }
             assertTrue("[● Alpha]" in snapshot, snapshot)
-            assertTrue("Unable to submit: completion failed" in snapshot, snapshot)
+            assertTrue("Unable to submit: completion failed for question.scope" in snapshot, snapshot)
+            assertFalse("Unable to submit: Unable to submit:" in snapshot, snapshot)
             assertTrue("[Submit]" in snapshot, snapshot)
         }
     }
 
-    test("submittingRendersFrozenAnswersAndSubmittingLabel") {
-        val state = pendingState(listOf(requestQuestion("scope", "Scope", "Alpha"))).copy(
-            answers = mapOf("scope" to RequestUserInputDraftAnswer.Option("Alpha")),
-            submission = RequestUserInputSubmissionState.Submitting("answer"),
-        )
-        runMosaicTest {
-            val snapshot = setContentAndSnapshot {
-                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                RequestUserInputPanel(FakeRequestUserInputViewModel(state), state, 64, 8)
+    for ((submission, label) in listOf(
+        RequestUserInputSubmissionState.Submitting("answer") to "Submitting…",
+        RequestUserInputSubmissionState.Accepted("answer") to "Submitted",
+    )) {
+        test("$label renders frozen answers and disables Submit") {
+            val state = pendingState(listOf(requestQuestion("scope", "Scope", "Alpha"))).copy(
+                answers = mapOf("scope" to RequestUserInputDraftAnswer.Option("Alpha")),
+                submission = submission,
+            )
+            val viewModel = MutableRequestUserInputViewModel(state)
+            runMosaicTest {
+                val snapshot = setContentAndSnapshot {
+                    io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                        RequestUserInputPanel(viewModel, state, 64, 8)
+                    }
+                }
+                assertTrue("[● Alpha]" in snapshot, snapshot)
+                assertTrue("[$label]" in snapshot, snapshot)
+                sendKeyEvent(KeyboardEvent(codepoint = 13))
+                testScope.advanceUntilIdle()
+                assertFalse(viewModel.submitted)
+                assertEquals(state, viewModel.state.value)
             }
-            }
-            assertTrue("[● Alpha]" in snapshot, snapshot)
-            assertTrue("Submitting…" in snapshot, snapshot)
-            assertFalse(state.canSubmit)
         }
     }
 
     test("panelStartsWithTheQuestionWithoutARedundantTitle") {
         val state = RequestUserInputState.Pending(
             askId = AskId(1),
-            waitForAnswer = true,
             arguments = RequestUserInputArgs(
                 questions = listOf(
                     RequestUserInputQuestion(
@@ -110,78 +113,49 @@ val requestUserInputOptionsTest by testSuite {
         }
     }
 
-    test("optionsRemainButtonsAndOtherStillEnablesFreeFormInput") {
-        val question = RequestUserInputQuestion(
-            id = "scope",
-            header = "Scope",
-            question = "Which scope should be changed?",
+    test("multi-select uses checkboxes, keeps focus on a toggle and masks an Other answer") {
+        val question = requestQuestion("scope", "Scope", "Alpha").copy(
+            isMultiSelect = true,
+            isSecret = true,
             options = listOf(
-                RequestUserInputQuestionOption(
-                    label = "Alpha",
-                    description = "First option",
-                ),
-                RequestUserInputQuestionOption(
-                    label = "Beta",
-                    description = "Second option",
-                ),
+                RequestUserInputQuestionOption("Alpha", "First option"),
+                RequestUserInputQuestionOption("Beta", "Second option"),
             ),
         )
-        var answer by mutableStateOf<RequestUserInputDraftAnswer?>(null)
+        val viewModel = MutableRequestUserInputViewModel(pendingState(listOf(question)))
 
         runMosaicTest {
             val initial = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                val state = RequestUserInputState.Pending(
-                    askId = AskId(1),
-                    waitForAnswer = true,
-                    arguments = RequestUserInputArgs(listOf(question)),
-                    answers = answer?.let { mapOf(question.id to it) }.orEmpty(),
-                )
-                Column(modifier = Modifier.width(64).height(10)) {
-                    RequestUserInputQuestionContent(
-                        question = question,
-                        draft = state.answers[question.id],
-                        renderer = MosaicUserInputQuestionRenderer(
-                            state.askId.toString(), question.id, 64, FocusRequester(), FocusRequester(), false, {},
-                        ),
-                        autoFocus = true,
-                        enabled = true,
-                        onSelectOption = { label ->
-                            answer = RequestUserInputDraftAnswer.Option(label)
-                            true
-                        },
-                        onSelectOther = {
-                            answer = RequestUserInputDraftAnswer.FreeForm("")
-                            true
-                        },
-                        onFreeFormChanged = { text ->
-                            answer = RequestUserInputDraftAnswer.FreeForm(text)
-                            true
-                        },
-                        onFreeFormSubmitted = {},
-                    )
+                    val state by viewModel.state.collectAsState()
+                    RequestUserInputPanel(viewModel, state as RequestUserInputState.Pending, 64, 10)
                 }
             }
-            }
 
-            assertTrue("[○ Alpha]" in initial, initial)
-            assertTrue("[○ Beta]" in initial, initial)
-            assertTrue("[○ Other]" in initial, initial)
+            assertTrue("[☐ Alpha]" in initial, initial)
+            assertTrue("[☐ Beta]" in initial, initial)
+            assertTrue("[☐ Other]" in initial, initial)
             assertTrue("First option" in initial, initial)
             assertFalse("Choose an option" in initial, initial)
 
             sendKeyEvent(KeyboardEvent(codepoint = 13))
-            val selected = awaitSnapshotContaining("[● Alpha]")
-            assertEquals(RequestUserInputDraftAnswer.Option("Alpha"), answer)
-            assertTrue("First option" in selected, selected)
+            awaitSnapshotContaining("[☑ Alpha]")
+            sendKeyEvent(KeyboardEvent(codepoint = 13))
+            awaitSnapshotContaining("[☐ Alpha]")
+            assertFalse(viewModel.submitted)
 
             sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.Down))
             sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.Down))
             sendKeyEvent(KeyboardEvent(codepoint = 13))
-            val other = awaitSnapshotContaining("[● Other]")
+            awaitSnapshotContaining("[☑ Other]")
+            // The first draw mounts Other's editor; its deferred focus changes the terminal
+            // cursor on the next draw. Only awaitSnapshot drives Mosaic's test frame clock.
+            awaitSnapshotContaining(">")
 
-            assertTrue(other.lines().any { line -> line.trimStart() == ">" }, other)
-            assertIs<RequestUserInputDraftAnswer.FreeForm>(answer)
+            sendPasteEvent(PasteEvent("custom"))
+            val masked = awaitSnapshotContaining("******")
+            assertFalse("custom" in masked, masked)
+            assertEquals("custom", assertIs<RequestUserInputDraftAnswer.MultiSelect>(viewModel.pendingAnswer("scope")).otherText)
         }
     }
 
@@ -281,7 +255,6 @@ private fun pendingState(
     questions: List<RequestUserInputQuestion>,
 ): RequestUserInputState.Pending = RequestUserInputState.Pending(
     askId = AskId(1),
-    waitForAnswer = true,
     arguments = RequestUserInputArgs(questions),
 )
 
@@ -323,8 +296,13 @@ private class MutableRequestUserInputViewModel(
         questionId: String,
         label: String,
     ): Boolean = edit { current ->
+        val old = current.answers[questionId]
+        val answer = if (current.arguments.questions.single { it.id == questionId }.isMultiSelect) {
+            val multi = old as? RequestUserInputDraftAnswer.MultiSelect ?: RequestUserInputDraftAnswer.MultiSelect()
+            multi.copy(selectedLabels = if (label in multi.selectedLabels) multi.selectedLabels - label else multi.selectedLabels + label)
+        } else RequestUserInputDraftAnswer.Option(label)
         current.copy(
-            answers = current.answers + (questionId to RequestUserInputDraftAnswer.Option(label)),
+            answers = current.answers + (questionId to answer),
             revision = current.revision + 1,
             submission = RequestUserInputSubmissionState.Editing,
         )
@@ -334,8 +312,13 @@ private class MutableRequestUserInputViewModel(
         askId: AskId,
         questionId: String,
     ): Boolean = edit { current ->
+        val old = current.answers[questionId]
+        val answer = if (current.arguments.questions.single { it.id == questionId }.isMultiSelect) {
+            val multi = old as? RequestUserInputDraftAnswer.MultiSelect ?: RequestUserInputDraftAnswer.MultiSelect()
+            multi.copy(otherSelected = !multi.otherSelected)
+        } else old as? RequestUserInputDraftAnswer.FreeForm ?: RequestUserInputDraftAnswer.FreeForm("")
         current.copy(
-            answers = current.answers + (questionId to RequestUserInputDraftAnswer.FreeForm("")),
+            answers = current.answers + (questionId to answer),
             revision = current.revision + 1,
             submission = RequestUserInputSubmissionState.Editing,
         )
@@ -346,8 +329,11 @@ private class MutableRequestUserInputViewModel(
         questionId: String,
         text: String,
     ): Boolean = edit { current ->
+        val old = current.answers[questionId]
         current.copy(
-            answers = current.answers + (questionId to RequestUserInputDraftAnswer.FreeForm(text)),
+            answers = current.answers + (questionId to if (old is RequestUserInputDraftAnswer.MultiSelect) {
+                old.copy(otherText = text)
+            } else RequestUserInputDraftAnswer.FreeForm(text)),
             revision = current.revision + 1,
             submission = RequestUserInputSubmissionState.Editing,
         )

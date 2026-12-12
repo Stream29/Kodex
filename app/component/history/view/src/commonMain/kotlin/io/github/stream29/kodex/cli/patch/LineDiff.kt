@@ -16,47 +16,6 @@ internal fun diffPatchLines(
     )
 }
 
-internal fun List<PatchPresentationLine>.compactPatchContext(
-    contextLineCount: Int = 3,
-): List<PatchPresentationLine> {
-    require(contextLineCount >= 0)
-
-    val changedIndexes = indices.filter { index ->
-        this[index].kind == PatchPresentationLineKind.Addition ||
-            this[index].kind == PatchPresentationLineKind.Removal
-    }
-    if (changedIndexes.isEmpty()) return emptyList()
-
-    val retained = BooleanArray(size)
-    changedIndexes.forEach { changedIndex ->
-        val start = (changedIndex - contextLineCount).coerceAtLeast(0)
-        val end = (changedIndex + contextLineCount).coerceAtMost(lastIndex)
-        for (index in start..end) {
-            retained[index] = true
-        }
-    }
-
-    return buildList {
-        var index = 0
-        while (index < this@compactPatchContext.size) {
-            if (retained[index]) {
-                add(this@compactPatchContext[index])
-                index++
-            } else {
-                add(
-                    PatchPresentationLine(
-                        text = "  …",
-                        kind = PatchPresentationLineKind.Context,
-                    ),
-                )
-                while (index < this@compactPatchContext.size && !retained[index]) {
-                    index++
-                }
-            }
-        }
-    }
-}
-
 private fun MutableList<PatchPresentationLine>.appendLineDiff(
     oldLines: List<String>,
     oldStart: Int,

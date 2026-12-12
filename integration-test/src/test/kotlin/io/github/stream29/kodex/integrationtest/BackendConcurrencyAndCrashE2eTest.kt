@@ -51,7 +51,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     f.answer(agent, ask)
                     f.finished(agent, "shell-finished")
                     assertEquals(json(Answer), json(Files.readString(answerFile)))
-                    assertEquals(1, f.commits(agent, "tool_command_execution", "blue"))
+                    assertEquals(1, f.commits(agent, "tool_spawn_terminal", "blue"))
                     assertEquals(0, f.commits(agent, "turn_aborted"))
                 }
             }
@@ -168,7 +168,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     f.answer(askAgent, ask)
                     f.cli("schedule", "create", "--agent", "${schedule.agent}", "--delay-seconds", "1",
                         "--description", "durable-schedule-fired").ok()
-                    f.cli("agent", "complete", "--agent", "$child").ok()
+                    f.cli("agent", "complete", "--success", "--agent", "$child").ok()
                     f.woke(answer)
                     f.woke(schedule)
                     f.woke(childWait)
@@ -565,7 +565,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     assertTrue(pendingAsk["answer"].isAbsent())
                     assertTrue(pendingAsk["cancelled"] == null, "The legacy-compatible pending snapshot omits cancelled")
                     assertTrue(ask["cancelled"] == null, "The legacy-compatible pending CLI output omits cancelled")
-                    f.cli("agent", "complete", "--agent", "$child").ok()
+                    f.cli("agent", "complete", "--success", "--agent", "$child").ok()
                     f.finished(parent, "route-b-first-notice")
                     eventually("completed child has no pending record or timeout") {
                         true.takeIf { f.completed(child) && !f.hasLease(child) &&
@@ -610,7 +610,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     f.submit(child, "route-b-submit")
                     f.finished(child, "route-b-submitted")
                     assertFalse(f.completed(child))
-                    f.cli("agent", "complete", "--agent", "$child").ok()
+                    f.cli("agent", "complete", "--success", "--agent", "$child").ok()
                     f.finished(parent, "route-b-second-notice")
                     assertTrue(f.completed(child))
                     val finalIndex = f.sql(
@@ -625,7 +625,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     f.cli("agent", "resume", "--agent", "$child").ok()
                     f.finished(child, "route-b-resumed")
                     assertFalse(f.completed(child))
-                    f.cli("agent", "complete", "--agent", "$child").ok()
+                    f.cli("agent", "complete", "--success", "--agent", "$child").ok()
                     f.finished(parent, "route-b-third-notice")
                     assertEquals(3, f.commits(parent, "event_subagent_completed"))
                 }
@@ -637,7 +637,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
 private const val Question = """{"questions":[{"id":"color","header":"Fixture","question":"Pick a color"}]}"""
 private const val Answer = """{"answers":{"color":{"answers":["blue"]}}}"""
 private const val Model = "gpt-5.2"
-private const val CommandCommit = "tool_command_execution"
+private const val CommandCommit = "tool_spawn_terminal"
 private const val TerminalEvent = "event_terminal_exited"
 private const val SpawnGate = 210021L
 

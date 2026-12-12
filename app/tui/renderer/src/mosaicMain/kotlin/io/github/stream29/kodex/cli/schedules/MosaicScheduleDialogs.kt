@@ -5,6 +5,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.modifier.Modifier
@@ -39,18 +40,36 @@ internal fun BoxScope.EditScheduleDialog(
     val modes = rememberTuiDropdownState()
     val result = remember(record, draft) { runCatching { draft.changesFrom(record) } }
     val changes = result.getOrNull()
+    val latestChanges by rememberUpdatedState(changes)
+    val latestOnSave by rememberUpdatedState(onSave)
+    val submit: () -> Unit = {
+        latestChanges?.takeIf { it.changed }?.let { edit -> latestOnSave(edit.trigger, edit.description) }
+    }
     SettingsModalDialogFrame("Edit schedule", 60, onDismiss, scrollContent = true, content = {
-        UiTextInput(draft.description, { draft = draft.copy(description = it) }, "Description", autoFocus = true)
-        SettingsDropdownField("Trigger type", draft.mode.label(), modes)
-        key(draft.mode) {
-            when (draft.mode) {
-                ScheduleEditMode.At -> UiTextInput(draft.at, { draft = draft.copy(at = it) }, "ISO-8601 instant")
-                ScheduleEditMode.DelaySeconds -> UiTextInput(
-                    draft.delaySeconds, { draft = draft.copy(delaySeconds = it) }, "Seconds from save",
-                )
-                ScheduleEditMode.Cron -> {
-                    UiTextInput(draft.cron, { draft = draft.copy(cron = it) }, "Cron expression")
-                    WrappedHistoryText("5 fields, evaluated in the backend time zone.")
+        key(record) {
+            UiTextInput(
+                draft.description,
+                { draft = draft.copy(description = it) },
+                "Description",
+                autoFocus = true,
+                onSubmit = submit,
+            )
+            SettingsDropdownField("Trigger type", draft.mode.label(), modes)
+            key(draft.mode) {
+                when (draft.mode) {
+                    ScheduleEditMode.At -> UiTextInput(
+                        draft.at, { draft = draft.copy(at = it) }, "ISO-8601 instant", onSubmit = submit,
+                    )
+                    ScheduleEditMode.DelaySeconds -> UiTextInput(
+                        draft.delaySeconds, { draft = draft.copy(delaySeconds = it) }, "Seconds from save",
+                        onSubmit = submit,
+                    )
+                    ScheduleEditMode.Cron -> {
+                        UiTextInput(
+                            draft.cron, { draft = draft.copy(cron = it) }, "Cron expression", onSubmit = submit,
+                        )
+                        WrappedHistoryText("5 fields, evaluated in the backend time zone.")
+                    }
                 }
             }
         }

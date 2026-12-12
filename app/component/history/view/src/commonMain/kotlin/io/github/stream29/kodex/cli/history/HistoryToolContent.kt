@@ -2,21 +2,16 @@ package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.PlanCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionAction
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.openai.PlanItemArg
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
-import io.github.stream29.kodex.tool.unifiedexec.TerminalExecutionStatus
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecDefaultMaxOutputTokens
-import io.github.stream29.kodex.tool.unifiedexec.WriteStdinArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalDefaultMaxOutputTokens
+import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import kotlin.time.Duration
-
-internal const val UnnamedCommandHistoryTitle = "Run a command"
 
 @Composable
 public actual fun HistoryPlanContent(event: PlanCommit, renderer: HistoryContentRenderer) {
@@ -43,49 +38,34 @@ private fun PlanContent(
 }
 
 @Composable
-public actual fun HistoryCommandContent(event: StableCommandExecution, renderer: HistoryContentRenderer) {
-    val action = event.action
-    val summary = when (action) {
-        is StableCommandExecutionAction.ExecCommand -> action.arguments.name
-        is StableCommandExecutionAction.SpawnTerminal -> action.arguments.name
-        is StableCommandExecutionAction.WriteStdin -> if (action.arguments.chars.isEmpty()) "Poll terminal output" else "Write to terminal"
-    }
-    val firstLine = when (action) {
-        is StableCommandExecutionAction.ExecCommand -> action.arguments.expandedCommandContext()
-        is StableCommandExecutionAction.SpawnTerminal -> action.arguments.expandedCommandContext()
-        is StableCommandExecutionAction.WriteStdin -> action.arguments.expandedCommandContext()
-    }
+public actual fun HistorySpawnTerminalContent(event: StableSpawnTerminal, renderer: HistoryContentRenderer) {
+    val summary = event.arguments.name
+    val firstLine = event.arguments.expandedCommandContext()
     val outcome = event.result
     val status = when (outcome) {
-        is StableCommandExecutionResult.Failure -> "failed"
-        is StableCommandExecutionResult.Output -> when {
-            outcome.value.status == TerminalExecutionStatus.Disconnected -> "failed"
+        is StableSpawnTerminalResult.Failure -> "failed"
+        is StableSpawnTerminalResult.Output -> when {
+            outcome.value.status == TerminalExecutionStatus.Disconnected ||
+                outcome.value.status == TerminalExecutionStatus.Killed -> "failed"
             outcome.value.exitCode == null -> "completed"
             outcome.value.exitCode == 0 -> "succeeded"
             else -> "failed"
         }
     }
-    val rawName = "spawn_terminal".takeIf { action is StableCommandExecutionAction.SpawnTerminal }
-    renderer.Tool(summary, rawName, status, event.callId, HistoryTextStyle.Normal, summary) { details ->
+    renderer.Tool(summary, null, status, event.callId, HistoryTextStyle.Normal, summary) { details ->
         details.RecordedMetadata(firstLine, HistoryTextStyle.Normal)
-        if (action is StableCommandExecutionAction.ExecCommand) {
-            details.RecordedMetadata("cmd:", HistoryTextStyle.Normal)
-            details.Text(action.arguments.command, HistoryTextStyle.Normal)
-        }
-        if (action is StableCommandExecutionAction.SpawnTerminal) {
-            details.RecordedMetadata("cmd:", HistoryTextStyle.Normal)
-            details.Text(action.arguments.cmd, HistoryTextStyle.Normal)
-        }
-        if (action is StableCommandExecutionAction.WriteStdin && action.arguments.chars.isNotEmpty()) {
-            details.Text("chars: ${action.arguments.chars}", HistoryTextStyle.Normal)
-        }
+        details.RecordedMetadata("cmd:", HistoryTextStyle.Normal)
+        details.Text(event.arguments.cmd, HistoryTextStyle.Normal)
         when (outcome) {
-            is StableCommandExecutionResult.Failure -> details.Text("error: ${outcome.message}", HistoryTextStyle.Normal)
-            is StableCommandExecutionResult.Output -> {
+            is StableSpawnTerminalResult.Failure ->
+                renderer.RecordedError("error: ${outcome.message}", HistoryTextStyle.Normal)
+            is StableSpawnTerminalResult.Output -> {
                 val output = outcome.value
                 val metadata = buildList {
                     output.terminalId?.let { add("terminal_id=${it.value}") }
-                    output.status?.let { add("status=${it.name.lowercase()}") }
+                    output.shell?.takeIf(String::isNotEmpty)?.let { add("shell=$it") }
+                    output.status?.takeUnless { it == TerminalExecutionStatus.Exited && output.exitCode != null }
+                        ?.let { add("status=${it.name.lowercase()}") }
                     if (output.timedOut) add("timed_out=true")
                     output.exitCode?.let { add("exit_code=$it") }
                     add("wall_time=${output.wallTimeSeconds}s")
@@ -98,21 +78,11 @@ public actual fun HistoryCommandContent(event: StableCommandExecution, renderer:
     }
 }
 
-internal fun SpawnTerminalArguments.expandedCommandContext(): String = compactToolLine(
-    "spawn_terminal", "cwd" to workdir?.takeIf(String::isNotEmpty), "shell" to shell?.path?.toString(),
-    "timeout" to "$timeout seconds", "notify_on_exit" to notifyOnExit,
-    "max_output_tokens" to maxOutputTokens.takeUnless { it == UnifiedExecDefaultMaxOutputTokens },
-)
-
-public actual fun ExecCommandArguments.expandedCommandContext(): String = compactToolLine(
-    "exec_command", "cwd" to workdir?.takeIf(String::isNotEmpty), "shell" to shell?.path?.toString(),
-    "yield_time_ms" to yieldTimeMillis,
-    "max_output_tokens" to maxOutputTokens.takeUnless { it == UnifiedExecDefaultMaxOutputTokens },
-)
-
-public actual fun WriteStdinArguments.expandedCommandContext(): String = compactToolLine(
-    "write_stdin", "yield_time_ms" to yieldTimeMillis,
-    "max_output_tokens" to maxOutputTokens.takeUnless { it == UnifiedExecDefaultMaxOutputTokens },
+public actual fun SpawnTerminalArguments.expandedCommandContext(): String = compactToolLine(
+    "spawn_terminal", "cwd" to workdir?.takeIf(String::isNotEmpty), "shell" to shell?.takeIf(String::isNotEmpty),
+    "timeout" to "$timeout seconds",
+    "notify_on_exit" to notifyOnExit.takeUnless { it },
+    "max_output_tokens" to maxOutputTokens.takeUnless { it == SpawnTerminalDefaultMaxOutputTokens },
 )
 
 internal fun compactToolLine(name: String, vararg fields: Pair<String, Any?>): String = buildString {

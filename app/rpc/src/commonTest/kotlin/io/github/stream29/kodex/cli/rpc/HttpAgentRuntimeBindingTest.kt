@@ -14,9 +14,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlOutcomeUnknown
 import io.github.stream29.kodex.app.agent.contract.AgentTimelineControlRejected
 import io.github.stream29.kodex.openai.ContentItem
@@ -42,6 +44,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -93,11 +96,10 @@ class HttpAgentRuntimeBindingTest {
             http.errors.send(TurnError(request.commandId, "steer", "REJECTED", "Not applied"))
         }
         val failure = assertFailsWith<AgentTimelineControlRejected> {
-            binding.submit(listOf(ContentItem.InputText("hello")), "exact-invocation")
+            binding.submit(listOf(ContentItem.InputText("hello")))
         }
         val request = http.requests.single()
         assertEquals(request.commandId, failure.error.commandId)
-        assertEquals("exact-invocation", request.expectedInvocationId)
         assertEquals(RevertClock(7), request.targetEpoch)
         binding.close()
     }
@@ -114,6 +116,24 @@ class HttpAgentRuntimeBindingTest {
         assertEquals(http.requests.single().commandId, failure.commandId)
         binding.close()
     }
+
+    @Test fun resumeObservesStartEvenIfTheTurnStopsBeforeAdmissionReturnsWithoutACommit() = runTest {
+        val http = SessionKernelFixture()
+        http.registered.complete(Unit)
+        http.queueReady.complete(Unit)
+        val binding = backgroundScope.bindHttpAgentRuntime(AgentId(7), http, http.tap) { throw it }
+        http.onResume = {
+            http.turn.value = TurnState.Active(TurnLeaseId("resume"), TurnClock(1))
+            yield()
+            http.turn.value = TurnState.NotActive
+            http.queue.value = ControlsSnapshot(2, emptyList())
+            yield()
+        }
+        binding.resume()
+        assertEquals(TimelineHead(RevertClock(7), 0), binding.subscriptions.head.value)
+        assertEquals(TurnState.NotActive, binding.subscriptions.turnState.value)
+        binding.close()
+    }
 }
 
 private class SessionKernelFixture : BusinessHttpClient {
@@ -123,6 +143,7 @@ private class SessionKernelFixture : BusinessHttpClient {
     val errors = Channel<TurnError>()
     val requests = mutableListOf<TurnControlRequests.Submit>()
     var onSubmit: suspend (TurnControlRequests.Submit) -> Unit = {}
+    var onResume: suspend () -> Unit = {}
     val tap = TurnErrorSubscription { _, ready -> flow {
         registered.await()
         ready()
@@ -130,7 +151,7 @@ private class SessionKernelFixture : BusinessHttpClient {
     } }
     private val head = MutableStateFlow(TimelineHead(RevertClock(7), 0))
     private val asks = mutableListOf<IndexedAgentCommit>()
-    private val turn = MutableStateFlow<TurnState>(TurnState.NotActive)
+    val turn = MutableStateFlow<TurnState>(TurnState.NotActive)
     private val settings = KodexAgentSettings(
         cwd = AgentCwd("env", "/repo"),
         runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses("provider", OpenAiModelId("model"))),
@@ -161,6 +182,11 @@ private class SessionKernelFixture : BusinessHttpClient {
             val request = body as TurnControlRequests.Submit
             requests += request
             onSubmit(request)
+            TurnControlAccepted(request.commandId)
+        }
+        StatelessAgentRoutes.resume.id -> {
+            val request = body as TurnControlRequests.AtEpoch
+            onResume()
             TurnControlAccepted(request.commandId)
         }
         else -> error("Unexpected unary route ${route.id}")

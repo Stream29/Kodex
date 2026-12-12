@@ -30,6 +30,7 @@ public sealed interface TerminalOutputItem {
 public sealed interface TerminalOutputPhase {
     public data object Reading : TerminalOutputPhase
     public data class Complete(public val exitCode: Int) : TerminalOutputPhase
+    public data object Killed : TerminalOutputPhase
     public data object Removed : TerminalOutputPhase
     public data object SessionInactive : TerminalOutputPhase
     public data object ReadFailed : TerminalOutputPhase

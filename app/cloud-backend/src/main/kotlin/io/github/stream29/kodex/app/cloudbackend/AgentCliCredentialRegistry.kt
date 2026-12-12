@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.select
 import java.security.SecureRandom
@@ -25,13 +26,16 @@ import kotlin.time.Instant
 /**
  * Execution-host binding key for an in-memory [AgentCliCredentialRegistry] entry.
  *
- * [connectionGeneration] binds the credential to the exact live daemon WebSocket generation.
+ * Remote terminal credentials bind to [terminalId] (with [connectionGeneration] = `null`) so they
+ * survive short WebSocket disconnects and are revoked on terminal exit/kill/rollback/environment
+ * revocation/TTL. ACP bridge credentials bind to [connectionGeneration] (with [terminalId] = `null`).
  */
 public data class AgentCliHostKey(
     public val agentId: AgentId,
     public val invocationId: String,
     public val environmentId: EnvironmentId,
-    public val connectionGeneration: ConnectionGeneration,
+    public val connectionGeneration: ConnectionGeneration? = null,
+    public val terminalId: EnvironmentTerminalRef? = null,
 )
 
 internal data class AgentCliHostAgent(val completed: Boolean, val environmentId: String)
@@ -53,36 +57,45 @@ internal class AgentCliHostLiveness(
     ) : this(
         readAgent = { agentId ->
             database.suspendTransaction {
-                AgentsTable.select(AgentsTable.completed, AgentsTable.cwdEnvironment)
+                AgentsTable.select(AgentsTable.completionStatus, AgentsTable.cwdEnvironment)
                     .where { AgentsTable.agentId eq agentId.value }
                     .singleOrNull()
-                    ?.let { AgentCliHostAgent(it[AgentsTable.completed], it[AgentsTable.cwdEnvironment]) }
+                    ?.let { AgentCliHostAgent(it[AgentsTable.completionStatus] != null, it[AgentsTable.cwdEnvironment]) }
             }
         },
         activeGeneration = activeHub::activeGeneration,
         readTurnState = { agentId -> turnStore?.getTurnState(agentId) ?: TurnState.NotActive },
         hasLiveBridge = { host ->
-            acpBridges?.hasLiveBridge(
-                host.agentId, host.invocationId, host.environmentId.value, host.connectionGeneration.value,
+            val gen = host.connectionGeneration
+            gen != null && acpBridges?.hasLiveBridge(
+                host.agentId, host.invocationId, host.environmentId.value, gen.value,
             ) == true
         },
         hasLiveTerminal = { host ->
-            terminalStore?.hasLiveTerminalForHost(host.agentId, host.environmentId, host.connectionGeneration) == true
+            val tid = host.terminalId
+            tid != null && terminalStore?.isTerminalRunning(tid, host.environmentId, host.agentId) == true
         },
     )
 
     suspend fun isLiveHost(host: AgentCliHostKey): Boolean {
+        if (host.terminalId != null) {
+            val agent = readAgent(host.agentId) ?: return false
+            if (agent.environmentId != host.environmentId.value) return false
+            return hasLiveTerminal(host)
+        }
         if (!hasCurrentGeneration(host)) return false
         val agent = readAgent(host.agentId) ?: return false
         if (agent.environmentId != host.environmentId.value) return false
         val hasExecutionHost = readTurnState(host.agentId) is TurnState.Active ||
-            hasLiveBridge(host) || hasLiveTerminal(host)
+            hasLiveBridge(host)
         // A disconnect or replacement can occur while any of the source reads is suspended.
         return hasExecutionHost && hasCurrentGeneration(host)
     }
 
-    private fun hasCurrentGeneration(host: AgentCliHostKey): Boolean =
-        activeGeneration(host.environmentId) == host.connectionGeneration
+    private fun hasCurrentGeneration(host: AgentCliHostKey): Boolean {
+        val gen = host.connectionGeneration ?: return false
+        return activeGeneration(host.environmentId) == gen
+    }
 }
 
 /** Verified in-memory `AgentCli` credential bound to one active execution host. */
@@ -107,7 +120,7 @@ public data class IssuedAgentCliCredential(
 /**
  * Process-local in-memory registry for host-bound `AgentCli` credentials.
  *
- * Replaces PG token row churn on every `exec_command` with zero-DB-write issuance, expiry/rotation,
+ * Replaces PG token row churn on every `spawn_terminal` with zero-DB-write issuance, expiry/rotation,
  * and immediate revocation on host/session close, session delete, environment revocation, or remote
  * connection generation supersession.
  */
@@ -274,9 +287,28 @@ public class AgentCliCredentialRegistry(
         return revoked
     }
 
+    /** Immediately revokes all credentials bound to [terminalId]. */
+    public fun revokeByTerminal(terminalId: EnvironmentTerminalRef): Set<String> {
+        val revoked = mutableSetOf<String>()
+        synchronized(lock) {
+            for (entry in byId.values.toList()) {
+                if (entry.hostKey.terminalId == terminalId) {
+                    removeEntryLocked(entry)
+                    revoked.add(entry.credentialId)
+                }
+            }
+        }
+        if (revoked.isNotEmpty()) notifyRevoked(revoked)
+        return revoked
+    }
+
     /**
-     * Immediately revokes all credentials bound to [environmentId] (optionally narrowed to a
-     * specific [generation] on connection disconnect or generation supersession).
+     * Immediately revokes all credentials bound to [environmentId].
+     *
+     * When [generation] is non-null (WS disconnect / supersession), only credentials pinned to
+     * that exact [generation] are revoked; terminal-bound credentials (`connectionGeneration == null`)
+     * survive short WebSocket disconnects. When [generation] is null (environment revocation),
+     * every credential for [environmentId] is revoked.
      */
     public fun revokeByEnvironment(
         environmentId: EnvironmentId,

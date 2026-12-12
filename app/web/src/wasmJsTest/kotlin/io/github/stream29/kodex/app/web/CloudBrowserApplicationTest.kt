@@ -1,4 +1,4 @@
-@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
+@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class, kotlin.js.ExperimentalWasmJsInterop::class)
 
 package io.github.stream29.kodex.app.web
 
@@ -8,30 +8,150 @@ import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.window.ComposeViewport
+import de.infix.testBalloon.framework.core.TestConfig
+import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.application.contract.FrontendToast
 import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.ui.WithBrowserComponentRenderers
 import io.github.stream29.kodex.app.ui.compose.BrowserSessionDisplay
+import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.cli.app.KodexApplication
+import io.github.stream29.kodex.cli.app.httpFrontendServices
+import io.github.stream29.kodex.cli.app.withFrontendApplication
+import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.rpc.browser.CloudSessionStatus
-import io.github.stream29.kodex.rpc.local.BackendConnectionState
+import io.github.stream29.kodex.rpc.browser.withCloudBrowserBusinessClient
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.js.JsAny
+import kotlinx.browser.document
 import org.jetbrains.skiko.wasm.onWasmReady
+import org.w3c.dom.HTMLElement
+import org.w3c.dom.HTMLTextAreaElement
 import kotlin.test.*
 
 private val sceneLock = Mutex()
 
 internal val cloudBrowserApplicationTest by testSuite {
+    test("online wakes a temporary startup failure without pressing Retry") {
+        val host = HostFixture()
+        host.probe.complete(Unit)
+        host.connect.complete(Unit)
+        host.nextProbeFailure = TemporaryBrowserSessionFailure(
+            "GET /api/v1/auth/session: HTTP 503; requestId=proxy-1\nGateway unavailable", false,
+        )
+        hostScene(host) { scene ->
+            scene.await { scene.has("Cloud Connection Unavailable") && host.onlineWakeups.subscriptionCount.value > 0 }
+            assertTrue(scene.has("Retry"))
+            assertEquals(1, host.probeCalls)
+            host.onlineWakeups.emit(Unit)
+            scene.await { scene.has("Test workspace") }
+            assertEquals(2, host.probeCalls)
+            assertEquals(0, host.onlineWakeups.subscriptionCount.value)
+        }
+    }
+
+    test(
+        "shared SSE interruptions preserve the Web workspace and draft through quiet periods and automatic recovery",
+        testConfig = TestConfig.testScope(isEnabled = false),
+    ) {
+        val host = SubscriptionHost()
+        val wire = installSubscriptionFixture()
+        try {
+            subscriptionViewport(host) { surface ->
+                awaitFixture("mount HTTP workspace") { host.app != null || host.failure != null }
+                host.failure?.let { throw it }
+                val app = assertNotNull(host.app)
+                val tab = withTimeout(10_000) { app.viewModel.openSession(AgentId(37)) }
+                val agent = assertNotNull(tab.rootAgent.value)
+                val composer = agent.composer
+                val draft = "Unsent draft during a shared SSE outage"
+                val revision = composer.update(draft)
+                awaitFixture("render the opened session and register G12 and A54") {
+                    fixtureEditor(surface)?.value == draft && subscriptionFixtureCount(wire, "quiet") == 1 &&
+                        subscriptionFixtureCount(wire, "turnErrors") == 1
+                }
+
+                fun assertWorkspaceMounted() {
+                    assertSame(app, host.app)
+                    assertEquals(1, host.mounts)
+                    assertEquals(0, host.unmounts)
+                    assertSame(tab, app.viewModel.navigation.value.selectedSession)
+                }
+                fun assertDraftPreserved() {
+                    assertSame(composer, tab.rootAgent.value?.composer, "Active agent composer was detached")
+                    assertEquals(draft, fixtureEditor(surface)?.value)
+                    assertEquals(draft, composer.state.value.text)
+                    assertEquals(revision, composer.state.value.revision)
+                }
+
+                // Two real-clock windows exceed the old 45s per-subscription timeout.
+                // The fixture sends sibling catalog frames but no heartbeat or preferences frame.
+                repeat(2) {
+                    observeFixtureFor(46_000) {
+                        assertWorkspaceMounted()
+                        assertDraftPreserved()
+                    }
+                    assertEquals(1, subscriptionFixtureCount(wire, "opens"))
+                    assertEquals(1, subscriptionFixtureCount(wire, "quiet"))
+                }
+
+                // Lose the established body, then reject four consecutive physical G82 opens.
+                // Agent and global observers can retry at different speeds after the tear.
+                disconnectSubscriptionFixture(wire)
+                awaitFixture("show the A54 reconnect warning after the shared G82 tear", 25_000) {
+                    assertWorkspaceMounted()
+                    assertDraftPreserved()
+                    agent.coreSync.value == AgentCoreSyncState.Reconnecting &&
+                        app.toasts.value.any {
+                            "Reconnecting automatically" in it.message && "A54" in it.message &&
+                                "G82" in it.message && "ERR_NETWORK_CHANGED" in it.message
+                        }
+                }
+                assertFalse(app.toasts.value.any { it.message.contains("Business call failed", ignoreCase = true) })
+                awaitFixture("receive recovered preferences and resubscribe to turn errors", 35_000) {
+                    assertWorkspaceMounted()
+                    assertDraftPreserved()
+                    app.newLineKey.value != CliFixtureInitialKey &&
+                        app.toasts.value.none { "Reconnecting automatically" in it.message } &&
+                        agent.coreSync.value == AgentCoreSyncState.Ready &&
+                        subscriptionFixtureCount(wire, "turnErrors") > 1
+                }
+                val recoveredKey = app.newLineKey.value
+                assertTrue(app.toasts.value.none { it.message == "Backend updates resumed." })
+                // The reconnect snapshot is not the only evidence: deliver a distinct live
+                // frame after recovery through the newly registered quiet subscription.
+                publishFixturePreferences(wire)
+                awaitFixture("apply a live post-reconnect preferences frame") {
+                    assertWorkspaceMounted()
+                    app.newLineKey.value == CliFixtureInitialKey
+                }
+                assertNotEquals(CliFixtureInitialKey, recoveredKey)
+                assertTrue(subscriptionFixtureCount(wire, "rejected") >= 4)
+                assertEquals(0, subscriptionFixtureCount(wire, "unexpected"))
+                assertDraftPreserved()
+            }
+        } finally {
+            restoreSubscriptionFixture(wire)
+        }
+    }
+
     test("browser host deduplicates sign-out, keeps it beyond Settings, and closes RPC before login handoff") {
         val host = HostFixture()
         var renderAccess by mutableStateOf(true)
@@ -102,6 +222,8 @@ internal val cloudBrowserApplicationTest by testSuite {
                 if (desktop) {
                     scene.await { scene.has("Desktop Host Connection Unavailable") }
                     assertTrue(scene.has("Authentication expired. Sign in again.\n[settings] HTTP 401 UNAUTHENTICATED requestId=fixture"))
+                    assertTrue(scene.has("Close this window and run `kodex app` again to sign in through Desktop Connect."))
+                    assertFalse(scene.has("Retry"))
                     assertEquals(listOf("open", "close"), host.lifecycle)
                 } else {
                     scene.await { host.lifecycle.lastOrNull() == "login gate" }
@@ -112,7 +234,7 @@ internal val cloudBrowserApplicationTest by testSuite {
             }
         }
 
-        test("connected and failed workspaces keep host-specific recovery and no Connected chrome, desktop=$desktop") {
+        test("authenticated workspaces have host-specific sign-out and no connection chrome, desktop=$desktop") {
             val host = HostFixture(desktop)
             hostScene(host) { scene ->
                 scene.await { scene.has("Checking cloud session…") }
@@ -126,23 +248,7 @@ internal val cloudBrowserApplicationTest by testSuite {
                 assertEquals(!desktop, host.visibleSession?.signOut != null)
                 assertEquals(if (desktop) "Fixture host label" else "Fixture browser label", host.visibleSession?.label)
 
-                host.reason.value = "Simulated disconnection"
-                host.connection.value = BackendConnectionState.Failed
-                scene.await { scene.has("Simulated disconnection") && scene.has("网络已断开，点击刷新") }
-                assertTrue(scene.has("Test workspace"))
-                assertFalse(scene.has("Cloud Connection Unavailable") || scene.has("Desktop Host Connection Unavailable"))
-                if (desktop) {
-                    assertFalse(scene.has("刷新页面"))
-                    scene.click("Reconnect")
-                    scene.await { host.lifecycle == listOf("open", "close", "open") }
-                    host.connection.value = BackendConnectionState.Connected
-                    scene.await { scene.has("Test workspace") && !scene.has("Reconnect") }
-                } else {
-                    assertFalse(scene.has("Reconnect"))
-                    scene.click("刷新页面")
-                    assertEquals(1, host.reloads)
-                    assertEquals(listOf("open"), host.lifecycle)
-                }
+                assertFalse(scene.has("Retry") || scene.has("Reconnect"))
             }
         }
 
@@ -159,7 +265,7 @@ internal val cloudBrowserApplicationTest by testSuite {
                 scene.await { scene.has(title) && scene.has(diagnostic) }
                 scene.assertNoWorkspace()
                 assertTrue(scene.has("Retry"))
-                assertEquals(!desktop, scene.has("刷新页面"))
+                assertFalse(scene.has("Dismiss"))
                 assertFalse(scene.has("Reconnect"))
                 assertTrue(host.lifecycle.isEmpty())
                 host.connect = CompletableDeferred(Unit)
@@ -221,11 +327,12 @@ internal val cloudBrowserApplicationTest by testSuite {
 }
 
 private class HostFixture(private val desktop: Boolean = false) : CloudBrowserHost {
+    override val onlineWakeups = MutableSharedFlow<Unit>()
+    var nextProbeFailure: Throwable? = null
+    var probeCalls = 0
     val probe = CompletableDeferred<Unit>()
     var connect = CompletableDeferred<Unit>()
     val signIn = CompletableDeferred<Unit>()
-    val connection = MutableStateFlow(BackendConnectionState.Connected)
-    val reason = MutableStateFlow<String?>(null)
     val authenticationExpired = MutableStateFlow<String?>(null)
     val toasts = MutableStateFlow<List<FrontendToast>>(emptyList())
     var signInReason: String? = null
@@ -233,7 +340,6 @@ private class HostFixture(private val desktop: Boolean = false) : CloudBrowserHo
     var protocol: String = BackendBusinessProtocol
     val lifecycle = mutableListOf<String>()
     val logoutRequests = mutableListOf<CompletableDeferred<Unit>>()
-    var reloads = 0
     var visibleSession: BrowserSessionDisplay? = null
     var workspaceContent: @Composable (BrowserSessionDisplay) -> Unit = { display ->
         UiText("Test workspace")
@@ -243,6 +349,8 @@ private class HostFixture(private val desktop: Boolean = false) : CloudBrowserHo
     override fun isHostManaged() = desktop
     override suspend fun fetchSession(): CloudSessionStatus {
         probe.await()
+        probeCalls++
+        nextProbeFailure?.let { nextProbeFailure = null; throw it }
         return CloudSessionStatus(authenticated, protocol,
             tokenLabel = if (desktop) "Fixture host label" else "Fixture browser label", hostManagedAuth = desktop)
     }
@@ -250,7 +358,7 @@ private class HostFixture(private val desktop: Boolean = false) : CloudBrowserHo
         connect.await()
         lifecycle += "open"
         try {
-            show(CloudWorkspace(connection, reason, authenticationExpired, toasts, { id ->
+            show(CloudWorkspace(authenticationExpired, toasts, { id ->
                 toasts.value = toasts.value.filterNot { it.id == id }
             }) { _, session -> workspaceContent(session) })
         }
@@ -269,10 +377,9 @@ private class HostFixture(private val desktop: Boolean = false) : CloudBrowserHo
         lifecycle += "login gate"
         signIn.await()
     }
-    override fun reloadPage() { reloads++ }
 }
 
-private suspend fun hostScene(host: HostFixture, test: suspend (HostScene) -> Unit) = withContext(Dispatchers.Default) {
+private suspend fun hostScene(host: CloudBrowserHost, test: suspend (HostScene) -> Unit) = withContext(Dispatchers.Default) {
     sceneLock.withLock {
         val ready = CompletableDeferred<Unit>()
         onWasmReady { ready.complete(Unit) }
@@ -317,3 +424,259 @@ private class HostScene(private val scene: ImageComposeScene) {
         }
     }
 }
+
+private suspend fun awaitFixture(stage: String, timeoutMillis: Long = 10_000, predicate: () -> Boolean) {
+    val completed = withTimeoutOrNull(timeoutMillis) {
+        while (!predicate()) delay(20)
+        true
+    }
+    assertEquals(true, completed, "Timed out: $stage")
+}
+
+private suspend fun observeFixtureFor(milliseconds: Long, check: () -> Unit) {
+    val start = kotlin.time.TimeSource.Monotonic.markNow()
+    do {
+        check()
+        delay(250)
+    } while (start.elapsedNow().inWholeMilliseconds < milliseconds)
+}
+
+private suspend fun subscriptionViewport(host: SubscriptionHost, test: suspend (HTMLElement) -> Unit) =
+    withContext(Dispatchers.Default) {
+        sceneLock.withLock {
+            val ready = CompletableDeferred<Unit>()
+            onWasmReady { ready.complete(Unit) }
+            withTimeout(10_000) { ready.await() }
+            val surface = document.createElement("div") as HTMLElement
+            surface.style.cssText = "position:fixed;left:0;top:0;width:1100px;height:800px"
+            document.body!!.appendChild(surface)
+            var mounted by mutableStateOf(true)
+            try {
+                ComposeViewport(surface) {
+                    WithBrowserComponentRenderers {
+                        MaterialTheme { if (mounted) CloudBrowserApplication(host) }
+                    }
+                }
+                test(surface)
+            } finally {
+                withContext(NonCancellable) {
+                    mounted = false
+                    try {
+                        awaitFixture("dispose the fixture workspace") { host.app == null && fixtureEditor(surface) == null }
+                    } finally {
+                        surface.remove()
+                    }
+                }
+            }
+        }
+    }
+
+private fun fixtureEditor(host: HTMLElement): HTMLTextAreaElement? = js("""{
+    const find = root => {
+        const editor = root.querySelector('textarea.kodex-browser-editor');
+        if (editor) return editor;
+        for (const element of root.querySelectorAll('*')) {
+            if (element.shadowRoot) {
+                const nested = find(element.shadowRoot);
+                if (nested) return nested;
+            }
+        }
+        return null;
+    };
+    return find(host);
+}""")
+
+private val CliFixtureInitialKey = NewLineKey.Enter
+
+private class SubscriptionHost : CloudBrowserHost {
+    var app: KodexApplication? = null
+    var failure: Throwable? = null
+    var mounts = 0
+    var unmounts = 0
+
+    override fun isHostManaged() = false
+    override suspend fun fetchSession() = CloudSessionStatus(authenticated = true, businessProtocol = BackendBusinessProtocol)
+    override suspend fun withWorkspace(status: CloudSessionStatus, show: suspend (CloudWorkspace) -> Unit) {
+        try {
+            withCloudBrowserBusinessClient { http ->
+                withFrontendApplication(httpFrontendServices(http)) { application ->
+                    mounts++
+                    app = application
+                    try {
+                        show(CloudWorkspace(
+                            application.authenticationExpired,
+                            application.toasts, application::dismissToast,
+                    ) { capabilities, session ->
+                        DisposableEffect(Unit) { onDispose { unmounts++ } }
+                        ComposeApplicationScreen(
+                                application.viewModel, application.newLineKey, application.sidebarSettings,
+                                application.reportUnhandledError, openExternalUrl = { false },
+                                capabilities = capabilities, browserSession = session,
+                            )
+                        })
+                    } finally {
+                        app = null
+                    }
+                }
+            }
+        } catch (error: Throwable) {
+            failure = error
+            throw error
+        }
+    }
+    override suspend fun signOut(): Unit = error("Unexpected sign-out")
+    override suspend fun waitForSignIn(reason: String?): Unit = error("Unexpected login handoff: $reason")
+}
+
+@JsFun("""() => {
+    const original = globalThis.fetch;
+    const path = '/api/subscriptions/streams';
+    const ref = 'AAAAAAAAAAAAAAAAAAAAAA';
+    const state = { opens: 0, quiet: 0, turnErrors: 0, rejected: 0, unexpected: 0, fault: false, faultUntil: 0, generation: null };
+    const bytes = new TextEncoder();
+    const cwd = { environmentId: 'fixture', path: '/fixture' };
+    const settings = { contextSources: {}, newSession: {}, sessionTitle: {}, mcpServers: {} };
+    const environments = [{
+        environmentId: 'fixture', displayName: 'Fixture environment', osPlatform: 'Linux',
+        hostname: 'fixture', capabilities: {}, status: 'Online', connectionGeneration: '1',
+    }];
+    const commit = {
+        index: 0, commit: {
+            type: 'settings', cwd, name: 'Disconnect fixture session',
+            runner: { type: 'responses', providerConfig: { providerId: 'fixture', model: 'fixture-model' } },
+        },
+    };
+    const preferences = () => ({ newLineKey: state.fault ? 'shift_enter' : 'enter' });
+    const snapshots = {
+        G12: preferences, G15: () => settings, G87: () => '1',
+        G30: () => [], G36: () => environments, G39: () => '0', G71: () => [], G73: () => [], G89: () => [], G95: () => [],
+        A50: () => ({ revertClock: '0', headIndex: 0 }),
+        A51: () => ({ type: 'not_active' }), A52: () => ({ version: '0', commands: [] }),
+    };
+    const packet = (g, value) => g.controller.enqueue(bytes.encode('event: snapshot\ndata: ' + JSON.stringify(value) + '\n\n'));
+    const emit = (g, subId, value) => packet(g, { type: 'snapshot', subId, value });
+    const register = (g, items) => {
+        for (const { subId, target } of items) {
+            const route = target.routeId;
+            g.subs.set(subId, route);
+            if (route === 'A54') {
+                state.turnErrors++;
+                continue; // Live error tap: deliberately no initial value.
+            }
+            if (route === 'G12') state.quiet++;
+            if (!Object.hasOwn(snapshots, route)) {
+                state.unexpected++;
+                throw new Error('Unexpected subscription ' + route);
+            }
+            emit(g, subId, snapshots[route]());
+        }
+    };
+    const close = (g, error) => {
+        if (g.closed) return;
+        g.closed = true;
+        clearInterval(g.timer);
+        if (error) g.controller.error(error);
+        else g.controller.close();
+    };
+    const fetch = async (input, init) => {
+        const url = new URL(input instanceof Request ? input.url : input, location.origin);
+        if (url.origin !== location.origin) throw new Error('Unexpected external fixture request');
+        if (!url.pathname.startsWith('/api/')) return original.call(globalThis, input, init);
+        const target = url.pathname;
+        const headers = { 'X-Request-ID': new Headers(init.headers).get('x-request-id') };
+        const json = value => new Response(JSON.stringify(value), {
+            headers: { ...headers, 'Content-Type': 'application/json' },
+        });
+        const empty = () => new Response(null, { status: 204, headers });
+        if (target === path) {
+            state.opens++;
+            if (state.fault && (state.rejected < 4 || Date.now() < state.faultUntil)) {
+                state.rejected++;
+                throw new TypeError('Failed to fetch (net::ERR_NETWORK_CHANGED)');
+            }
+            const g = { subs: new Map(), closed: false };
+            state.generation = g;
+            const stream = new ReadableStream({
+                start(controller) {
+                    g.controller = controller;
+                    packet(g, { type: 'opened', streamRef: ref });
+                    register(g, JSON.parse(init.body).subscriptions);
+                },
+            });
+            let nonce = 1;
+            g.timer = setInterval(() => {
+                for (const [id, route] of g.subs) {
+                    if (route === 'G87') emit(g, id, String(++nonce));
+                    if (route === 'A50') emit(g, id, snapshots.A50());
+                }
+            }, 2000);
+            init.signal.addEventListener('abort', () => close(g), { once: true });
+            return new Response(stream, { headers: { ...headers, 'Content-Type': 'text/event-stream' } });
+        }
+        if (target === path + '/' + ref + '/update') {
+            const g = state.generation;
+            const { subscribe, unsubscribe } = JSON.parse(init.body);
+            if (!g.closed) {
+                for (const id of unsubscribe ?? []) g.subs.delete(id);
+                register(g, subscribe ?? []);
+            }
+            return empty();
+        }
+        switch (target) {
+            case '/api/settings/backend': return json(settings);
+            case '/api/settings/frontend': return json({ newLineKey: 'enter' });
+            case '/api/directories/validate': return json({ type: 'directory', path: '/fixture' });
+            case '/api/environments': return json(environments);
+            case '/api/providers':
+            case '/api/providers/catalogs':
+            case '/api/mcp/servers':
+            case '/api/acp/clients':
+            case '/api/schedules':
+            case '/api/session-catalog/groups':
+            case '/api/environments/terminals/list':
+            case '/api/agents/37/history/first': return json([]);
+            case '/api/agents/37/is-root': return json(true);
+            case '/api/agents/37/session-name': return json({ name: 'Disconnect fixture session' });
+            case '/api/session-catalog/agents/37/subagents': return json({ children: [], parent: null });
+            case '/api/frontend-errors': return json('admitted');
+            case '/api/sessions/37/unarchive': return empty();
+            case '/api/agents/37/reopen': return json({ agentId: 37, reopened: true });
+            case '/api/agents/37/workspace': return json(cwd);
+            case '/api/agents/37/history/state': return json({ type: 'empty' });
+            case '/api/agents/37/history/count': return json(0);
+            case '/api/agents/37/history/last': return json(JSON.parse(init.body).types.includes('settings_snapshot') ? [commit] : []);
+            default:
+                state.unexpected++;
+                throw new Error('Unexpected test request ' + target);
+        }
+    };
+    globalThis.fetch = fetch;
+    state.restore = () => {
+        if (state.generation) close(state.generation);
+        if (globalThis.fetch !== fetch) throw new Error('Fetch ownership changed');
+        globalThis.fetch = original;
+    };
+    state.disconnect = () => {
+        state.fault = true;
+        state.faultUntil = Date.now() + 6000;
+        close(state.generation, new TypeError('Failed to fetch (net::ERR_NETWORK_CHANGED)'));
+    };
+    state.publish = () => {
+        const g = state.generation;
+        for (const [id, route] of g.subs) if (route === 'G12') emit(g, id, { newLineKey: 'enter' });
+    };
+    return state;
+}""")
+private external fun installSubscriptionFixture(): JsAny
+
+@JsFun("(state, counter) => state[counter]")
+private external fun subscriptionFixtureCount(state: JsAny, counter: String): Int
+
+@JsFun("(state) => state.disconnect()")
+private external fun disconnectSubscriptionFixture(state: JsAny)
+
+@JsFun("(state) => state.publish()")
+private external fun publishFixturePreferences(state: JsAny)
+
+@JsFun("(state) => state.restore()")
+private external fun restoreSubscriptionFixture(state: JsAny)

@@ -6,6 +6,7 @@ import io.github.stream29.kodex.cli.settings.MinimumSidebarWidthColumns
 import io.github.stream29.kodex.cli.settings.SidebarSettings
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
+import io.github.stream29.kodex.rpc.models.CliSidebarSettings
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.*
 
@@ -15,21 +16,21 @@ internal fun createSidebarSettingsViewModel(
     initialized: Boolean,
 ): SidebarSettingsViewModel = SidebarSettingsViewModelImpl(global, scope, initialized)
 
-/** Contents persist locally; widths belong to this frontend invocation only. */
+/** The saved preferences seed this invocation; opening a panel is local UI state. */
 internal class SidebarSettingsViewModelImpl(
     private val global: RpcGlobalSettings,
     scope: CoroutineScope,
     private var initialized: Boolean,
 ) : SidebarSettingsViewModel {
-    private fun project(): SidebarSettings {
-        val values = global.frontend.settings.value.sidebars
-        val widths = global.sidebarWidths.value
+    private val selections = MutableStateFlow(global.frontend.settings.value.sidebars)
+
+    private fun project(values: CliSidebarSettings, widths: Pair<Int, Int>): SidebarSettings {
         return SidebarSettings(values.activeLeft, values.activeRight,
             widths.first.coerceAtLeast(MinimumSidebarWidthColumns),
             widths.second.coerceAtLeast(MinimumSidebarWidthColumns))
     }
-    override val state = combine(global.frontend.settings, global.sidebarWidths) { _, _ -> project() }
-        .stateIn(scope, SharingStarted.Eagerly, project())
+    override val state = combine(selections, global.sidebarWidths, ::project)
+        .stateIn(scope, SharingStarted.Eagerly, project(selections.value, global.sidebarWidths.value))
     override val requestedWidths = global.requestedSidebarWidths
     override fun resizeRequestedWidth(side: ToolWindowSide, columns: Double) {
         global.resizeSidebar(side, columns.coerceAtLeast(MinimumSidebarWidthColumns.toDouble()))
@@ -41,20 +42,27 @@ internal class SidebarSettingsViewModelImpl(
         global.resizeSidebars(columns / 4, columns / 4)
     }
     override suspend fun toggle(id: ToolWindowId) {
-        global.frontend.update { current ->
-            val sidebars = current.sidebars
-            current.copy(sidebars = when (id.side) {
+        selections.update { sidebars ->
+            when (id.side) {
                 ToolWindowSide.Left -> sidebars.copy(activeLeft = id.toggle(sidebars.activeLeft))
                 ToolWindowSide.Right -> sidebars.copy(activeRight = id.toggle(sidebars.activeRight))
-            })
+            }
+        }
+    }
+    override suspend fun select(id: ToolWindowId) {
+        selections.update { sidebars ->
+            when (id.side) {
+                ToolWindowSide.Left -> sidebars.copy(activeLeft = id)
+                ToolWindowSide.Right -> sidebars.copy(activeRight = id)
+            }
         }
     }
     override suspend fun collapse(side: ToolWindowSide) {
-        global.frontend.update { current ->
-            current.copy(sidebars = when (side) {
-                ToolWindowSide.Left -> current.sidebars.copy(activeLeft = null)
-                ToolWindowSide.Right -> current.sidebars.copy(activeRight = null)
-            })
+        selections.update { current ->
+            when (side) {
+                ToolWindowSide.Left -> current.copy(activeLeft = null)
+                ToolWindowSide.Right -> current.copy(activeRight = null)
+            }
         }
     }
     override suspend fun resizeLeft(columns: Int) { global.resizeSidebar(ToolWindowSide.Left, columns.toDouble()) }

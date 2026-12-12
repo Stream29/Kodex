@@ -114,11 +114,12 @@ private class StatePublicationStorage(
 ) : MutableKodexAgentStorage by delegate {
     var postCommitGate: Pair<CompletableDeferred<Unit>, CompletableDeferred<Unit>>? = null
 
-    override suspend fun commitIfAt(
-        revertClock: RevertClock, turnClock: TurnClock, mainTrackIndex: Int?, commits: List<AgentCommit>, timestamp: Instant,
-    ): Int {
-        val index = delegate.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp)
-        if (commits.any { it is KodexAgentSettings }) {
+    override suspend fun patchSettingsIfAt(
+        expectedRevertClock: RevertClock, expectedTurnClock: TurnClock?, trailingCommits: List<AgentCommit>,
+        timestamp: Instant, transform: (KodexAgentSettings) -> KodexAgentSettings?,
+    ): Int? {
+        val index = delegate.patchSettingsIfAt(expectedRevertClock, expectedTurnClock, trailingCommits, timestamp, transform)
+        if (index != null) {
             postCommitGate?.also {
                 postCommitGate = null
                 it.first.complete(Unit)

@@ -25,6 +25,7 @@ private const val RemoteProjectDocMaxBytes: Int = 32 * 1024
 public actual class AgentContextPrefixResolver actual constructor(
     private val contextSettings: StateFlow<AgentContextSettings>,
     private val remoteContextProvider: (suspend (agentId: AgentId?, cwd: String, sources: AgentContextSourceSettings) -> RemoteContextScan?)?,
+    private val agentPathProvider: (suspend (AgentId) -> List<Int>)?,
 ) {
     public actual suspend fun resolve(settings: KodexAgentSettings, agentId: AgentId?): AgentContextPrefix {
         val context = contextSettings.value
@@ -38,6 +39,7 @@ public actual class AgentContextPrefixResolver actual constructor(
             sessionMeta = AgentSessionMeta(agentId = agentId, name = settings.name),
             requestUserInputMode = settings.requestUserInputMode,
             scan = scan,
+            agentPath = agentId?.let { agentPathProvider?.invoke(it) }.orEmpty(),
         )
     }
 
@@ -47,6 +49,7 @@ public actual class AgentContextPrefixResolver actual constructor(
         sessionMeta: AgentSessionMeta,
         requestUserInputMode: RequestUserInputMode,
         scan: RemoteContextScan?,
+        agentPath: List<Int>,
     ): AgentContextPrefix {
         val globalInstructions = mutableListOf<AgentsMdInstruction>()
         val projectInstructions = mutableListOf<AgentsMdInstruction>()
@@ -54,7 +57,12 @@ public actual class AgentContextPrefixResolver actual constructor(
 
         val uniqueSkills = linkedMapOf<String, AvailableSkill>()
 
-        for (doc in (scan as? RemoteContextScan.Available)?.documents.orEmpty()) {
+        val documents = when (scan) {
+            is RemoteContextScan.Available -> scan.documents
+            is RemoteContextScan.WorkingDirectoryMissing -> scan.userDocuments.filter { it.scope == "user" }
+            is RemoteContextScan.Offline, null -> emptyList()
+        }
+        for (doc in documents) {
             when (doc.kind) {
                 "agents_md", "agents_override_md" -> {
                     if (doc.content.isBlank()) continue
@@ -110,7 +118,6 @@ public actual class AgentContextPrefixResolver actual constructor(
         )
         return AgentContextPrefix(
             cwd = scan?.qualifiedCwd?.path ?: cwd,
-            shell = context.shell,
             agentMd = AgentsMdInstructions(
                 globalInstructions = globalInstructions,
                 projectInstructions = projectInstructions,
@@ -120,6 +127,8 @@ public actual class AgentContextPrefixResolver actual constructor(
             requestUserInputMode = requestUserInputMode,
             offlineContext = scan as? RemoteContextScan.Offline,
             qualifiedCwd = scan?.qualifiedCwd,
+            workingDirectoryMissing = scan is RemoteContextScan.WorkingDirectoryMissing,
+            agentPath = agentPath,
         )
     }
 }

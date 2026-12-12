@@ -15,7 +15,7 @@ dependencies {
     implementation(project(":tool-await-event"))
     implementation(project(":tool-read-media"))
     implementation(project(":tool-plan"))
-    implementation(project(":tool-unified-exec"))
+    implementation(project(":tool-spawn-terminal"))
     implementation(project(":openai-json-codec"))
     implementation(project(":utils-coroutines"))
     testImplementation(project(":agent-context"))
@@ -25,4 +25,5 @@ dependencies {
     testImplementation(project(":openai-client-test"))
     testImplementation(project(":utils-kotlinx-io-coroutines"))
     testImplementation(project(":utils-test-model-dsl"))
+    testImplementation(libs.ktor.server.cio)
 }

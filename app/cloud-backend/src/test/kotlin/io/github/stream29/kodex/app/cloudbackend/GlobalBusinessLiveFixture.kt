@@ -90,14 +90,16 @@ internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = fals
                 val detachEnvTokens = hub.addEnvironmentTokenRevocationListener { ids ->
                     for (tokenId in ids) subscriptions.revokeDevice(tokenId)
                 }
+                val envTerminalStore = checkNotNull(hub.terminalStore)
                 // This listener checks residency; CLI requests use the production listener's host liveness checks.
                 val authentication = CloudBusinessAuthentication(config, proxies, database, tokens, registry) { host ->
                     val owner = services.sessionRepository.openSessions.value[host.agentId]
                     owner != null && owner.isActive && owner.runtime.invocationId == host.invocationId &&
-                        hub.activeGeneration(host.environmentId) == host.connectionGeneration &&
+                        (host.connectionGeneration == null || hub.activeGeneration(host.environmentId) == host.connectionGeneration) &&
+                        (host.terminalId == null || envTerminalStore.isTerminalRunning(host.terminalId, host.environmentId, host.agentId)) &&
                         services.sessionRepository.getAgentCwd(host.agentId)?.environmentId == host.environmentId.value &&
                         services.sessionRepository.openSessions.value[host.agentId] === owner && owner.isActive &&
-                        hub.activeGeneration(host.environmentId) == host.connectionGeneration
+                        (host.connectionGeneration == null || hub.activeGeneration(host.environmentId) == host.connectionGeneration)
                 }
                 val connectStore = CloudEnvironmentConnectStore(redis, tokens)
                 val access = CloudAccessOperationsImpl(
@@ -110,7 +112,6 @@ internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = fals
                 val eofCatalogChanges = AtomicBoolean(false)
                 val admission = CloudCommandAdmission(redis, "fhp04-${UUID.randomUUID()}")
                 val subscriptionMultiplexer = CloudSubscriptionMultiplexer(redis, "fhp04-mux-${UUID.randomUUID()}")
-                val envTerminalStore = checkNotNull(hub.terminalStore)
                 val notice = launch { listenForBrowserRevocations(database) { subscriptions.reverifyActive(browserOnly = true) } }
                 val jetty = embeddedServer(Jetty, configure = {
                     connector { host = "127.0.0.1"; port = 0 }
@@ -252,6 +253,8 @@ internal class GlobalLiveFixture(
     suspend fun <R> daemon(
         id: EnvironmentId,
         marker: String,
+        usageShell: (suspend (AgentId?, EnvironmentOperation, Map<String, String>) ->
+            io.github.stream29.kodex.env.protocol.EnvironmentOperationResult)? = null,
         block: suspend CoroutineScope.(DirectoryDaemon) -> R,
     ): R = coroutineScope {
         val directory = Files.createTempDirectory("fhp04-daemon-")
@@ -270,6 +273,9 @@ internal class GlobalLiveFixture(
                 override suspend fun execute(
                     callId: ExecutionCallId, agentId: AgentId?, operation: EnvironmentOperation, injectedEnv: Map<String, String>,
                 ): io.github.stream29.kodex.env.protocol.EnvironmentOperationResult {
+                    if (usageShell != null && operation is EnvironmentOperation.RunOneShotCommand) {
+                        return usageShell(agentId, operation, injectedEnv)
+                    }
                     if (operation is EnvironmentOperation.ListDirectories && observed.blockNextList.compareAndSet(true, false)) {
                         observed.listEntered.complete(Unit)
                         try { awaitCancellation() } finally { observed.listCancelled.complete(Unit) }

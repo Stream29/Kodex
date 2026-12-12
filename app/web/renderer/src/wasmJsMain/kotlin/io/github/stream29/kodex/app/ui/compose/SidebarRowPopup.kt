@@ -6,8 +6,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -30,12 +32,12 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
+import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.navigationevent.NavigationEventInfo
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
-import io.github.stream29.kodex.app.ui.compose.EditorPopup as Popup
 import kotlin.math.roundToInt
 
 internal interface ComposeSidebarMenuPlacement {
@@ -114,7 +116,7 @@ internal fun SidebarPopupRow(
                 .background(if (focused) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
                 .semantics {
                     contentDescription = rowDescription
-                    stateDescription = rowStateDescription
+                    if (rowStateDescription.isNotEmpty()) stateDescription = rowStateDescription
                 }
                 .onFocusChanged {
                     focused = it.isFocused
@@ -218,14 +220,15 @@ internal fun SidebarMenuPopup(
         PointerPopupPosition(bounds, origin.preferAfter, origin.point)
     }
     val actionFocus = remember(opening) { FocusRequester() }
-    Popup(
+    EditorPopup(
         popupPositionProvider = placement,
         onDismissRequest = onDismiss,
         properties = PopupProperties(focusable = true, dismissOnBackPress = false),
     ) {
         Surface(shape = RoundedCornerShape(4.dp), shadowElevation = 3.dp) {
             Column(
-                Modifier.widthIn(min = 160.dp, max = 480.dp).heightIn(max = 480.dp).padding(8.dp)
+                Modifier.widthIn(min = 160.dp, max = 480.dp).heightIn(max = 480.dp)
+                    .verticalScroll(rememberScrollState()).padding(8.dp)
                     .then(columnModifier),
                 verticalArrangement = verticalArrangement,
             ) {

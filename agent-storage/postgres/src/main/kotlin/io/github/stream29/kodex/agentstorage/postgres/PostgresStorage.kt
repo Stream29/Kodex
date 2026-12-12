@@ -2,6 +2,8 @@ package io.github.stream29.kodex.agentstorage.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -80,6 +82,7 @@ private data class WriteOutcome<T>(
     val head: TimelineHead?,
     val result: T,
     val catalogChanged: Boolean = false,
+    val changedTypes: Set<AgentCommitType>? = null,
 )
 private data class LockedAgentRow(
     val revertClock: RevertClock,
@@ -177,7 +180,12 @@ private fun <T> JdbcTransaction.appendBatch(
     val settings = commits.filterIsInstance<KodexAgentSettings>().singleOrNull()
     if (settings != null) syncAgentExecution(sqlAgentId, settings)
     if (locked.isRoot) appendSessionCatalog(sqlAgentId, commitIndex, timestamp, settings)
-    return WriteOutcome(TimelineHead(locked.revertClock, commitIndex), result, catalogChanged = locked.isRoot)
+    return WriteOutcome(
+        TimelineHead(locked.revertClock, commitIndex),
+        result,
+        catalogChanged = locked.isRoot,
+        changedTypes = commits.mapTo(mutableSetOf()) { it.commitType },
+    )
 }
 
 private fun JdbcTransaction.cancelPendingAskUsersLocked(
@@ -304,7 +312,6 @@ public class PostgresAgentStorage private constructor(
         }
 
     private suspend fun <T> writeTimeline(
-        changedTypes: Set<AgentCommitType>?,
         block: JdbcTransaction.(LockedAgentRow) -> WriteOutcome<T>,
     ): T {
         currentCoroutineContext().ensureActive()
@@ -314,7 +321,7 @@ public class PostgresAgentStorage private constructor(
                     requireAccess()
                     val (outcome, groups) = database.suspendTransaction(dispatcher) {
                         val locked = lockAgentRow(sqlAgentId)
-                        val notifyCatalog = locked.isRoot && onSessionGroupsChanged != null
+                        val notifyCatalog = onSessionGroupsChanged != null
                         val before = if (notifyCatalog) sessionCatalogGroup(agentId) else null
                         val outcome = block(locked)
                         val groups = if (outcome.catalogChanged && notifyCatalog) {
@@ -327,7 +334,7 @@ public class PostgresAgentStorage private constructor(
                     }
                     outcome.head?.let(::publishTimelineHead)
                     if (groups.isNotEmpty()) onSessionGroupsChanged?.invoke(groups)
-                    if (outcome.head != null) onHistoryChanged?.invoke(changedTypes)
+                    if (outcome.head != null) onHistoryChanged?.invoke(outcome.changedTypes)
                     outcome.result
                 }
             }
@@ -525,7 +532,7 @@ public class PostgresAgentStorage private constructor(
         commits: List<AgentCommit>,
         timestamp: Instant,
     ) {
-        writeTimeline(changedTypes(commits)) { locked ->
+        writeTimeline { locked ->
             checkRevertClock(expectedRevertClock, locked.revertClock)
             check(tailUnsafe(sqlAgentId) == -1) { "Agent timeline is not empty." }
             appendBatch(sqlAgentId, locked, 0, commits, timestamp, Unit)
@@ -538,14 +545,23 @@ public class PostgresAgentStorage private constructor(
         mainTrackIndex: MainTrackCommitIndex?,
         commits: List<AgentCommit>,
         timestamp: Instant,
-    ): Int = writeTimeline(changedTypes(commits)) { locked ->
+    ): Int = writeTimeline { locked ->
         checkWriteFrontier(locked, revertClock, turnClock, mainTrackIndex)
         val index = nextIndex(tailUnsafe(sqlAgentId))
         val outcome = appendBatch(sqlAgentId, locked, index, commits, timestamp, index)
-        commits.filterIsInstance<UnstableSnapshot>().forEach { snapshot ->
-            snapshot.events.filterIsInstance<PendingAwaitRecord>().forEach { enqueueAwaitTimeout(revertClock, it) }
+        enqueueSnapshotTimeouts(revertClock, commits)
+        val failure = commits.filterIsInstance<StableError>().lastOrNull()
+        if (failure == null) outcome else {
+            val completion = checkNotNull(markAgentCompletedInTransaction(
+                agentId, AgentCompletionOutcome.Failure, failure.message, timestamp,
+            ))
+            outcome.copy(
+                head = TimelineHead(revertClock, tailUnsafe(sqlAgentId)),
+                catalogChanged = true,
+                changedTypes = outcome.changedTypes.orEmpty() + if (completion.askUsersCancelled)
+                    setOf(AgentCommitType.AskUserSnapshot) else emptySet(),
+            )
         }
-        outcome
     }
 
     private fun checkWriteFrontier(
@@ -565,22 +581,37 @@ public class PostgresAgentStorage private constructor(
         }
     }
 
+    public override suspend fun addPendingIfAt(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        pending: PendingRecord,
+        timestamp: Instant,
+    ): Int = writeTimeline { locked ->
+        checkWriteFrontier(locked, revertClock, turnClock)
+        val index = nextIndex(tailUnsafe(sqlAgentId))
+        val snapshot = UnstableSnapshot(latestPending() + pending)
+        val outcome = appendBatch(sqlAgentId, locked, index, listOf(snapshot), timestamp, index)
+        if (pending is PendingAwaitRecord) enqueueAwaitTimeout(revertClock, pending)
+        outcome
+    }
+
     public override suspend fun settlePendingIfAt(
         revertClock: RevertClock,
         turnClock: TurnClock,
         pending: PendingRecord,
         completed: AgentCommit.CompletedTool?,
         timestamp: Instant,
-    ): Int {
-        val changedTypes = setOfNotNull(AgentCommitType.UnstableSnapshot, completed?.commitType)
-        return writeTimeline(changedTypes) { locked ->
-            checkWriteFrontier(locked, revertClock, turnClock)
-            val remaining = editLatestPending(pending) { removeAt(it) }
-            val index = nextIndex(tailUnsafe(sqlAgentId))
-            val outcome = appendBatch(sqlAgentId, locked, index, listOfNotNull(UnstableSnapshot(remaining), completed), timestamp, index)
-            if (pending is PendingAwaitRecord) deleteAwaitTimeout(revertClock, pending.callId)
-            outcome
-        }
+        trailingCommits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+    ): Int = writeTimeline { locked ->
+        checkWriteFrontier(locked, revertClock, turnClock)
+        val remaining = editLatestPending(pending) { removeAt(it) }
+        val settings = settingsPatch(patchSettings, trailingCommits)
+        val commits = listOfNotNull(UnstableSnapshot(remaining), completed, settings) + trailingCommits
+        val index = nextIndex(tailUnsafe(sqlAgentId))
+        val outcome = appendBatch(sqlAgentId, locked, index, commits, timestamp, index)
+        if (pending is PendingAwaitRecord) deleteAwaitTimeout(revertClock, pending.callId)
+        outcome
     }
 
     public override suspend fun replacePendingIfAt(
@@ -589,7 +620,7 @@ public class PostgresAgentStorage private constructor(
         oldPending: PendingRecord,
         newPending: PendingRecord,
         timestamp: Instant,
-    ): Int = writeTimeline(setOf(AgentCommitType.UnstableSnapshot)) { locked ->
+    ): Int = writeTimeline { locked ->
         checkWriteFrontier(locked, revertClock, turnClock)
         val records = editLatestPending(oldPending) { this[it] = newPending }
         val index = nextIndex(tailUnsafe(sqlAgentId))
@@ -603,15 +634,56 @@ public class PostgresAgentStorage private constructor(
         outcome
     }
 
+    private fun latestPending(): List<PendingRecord> =
+        (latestSnapshot(sqlAgentId, AgentCommitType.UnstableSnapshot) as? UnstableSnapshot)?.events.orEmpty()
+
     private fun editLatestPending(
         pending: PendingRecord,
         edit: MutableList<PendingRecord>.(Int) -> Unit,
     ): List<PendingRecord> {
-        val snapshot = latestSnapshot(sqlAgentId, AgentCommitType.UnstableSnapshot) as? UnstableSnapshot
-        val records = snapshot?.events.orEmpty().toMutableList()
+        val records = latestPending().toMutableList()
         val position = records.indexOf(pending)
         if (position < 0) throw PendingRecordMismatchException()
         return records.apply { edit(position) }
+    }
+
+    public override suspend fun patchSettingsIfAt(
+        expectedRevertClock: RevertClock,
+        expectedTurnClock: TurnClock?,
+        trailingCommits: List<AgentCommit>,
+        timestamp: Instant,
+        transform: (KodexAgentSettings) -> KodexAgentSettings?,
+    ): Int? = writeTimeline { locked ->
+        if (expectedTurnClock == null) checkRevertClock(expectedRevertClock, locked.revertClock)
+        else checkWriteFrontier(locked, expectedRevertClock, expectedTurnClock)
+        val commits = listOfNotNull(settingsPatch(transform, trailingCommits)) + trailingCommits
+        if (commits.isEmpty()) return@writeTimeline WriteOutcome(head = null, result = null)
+        val index = nextIndex(tailUnsafe(sqlAgentId))
+        val outcome = appendBatch<Int?>(sqlAgentId, locked, index, commits, timestamp, index)
+        enqueueSnapshotTimeouts(expectedRevertClock, commits)
+        outcome
+    }
+
+    private fun settingsPatch(
+        transform: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+        trailingCommits: List<AgentCommit>,
+    ): KodexAgentSettings? {
+        require(trailingCommits.none { it is KodexAgentSettings }) { "Settings must be changed through the patch." }
+        if (transform == null) return null
+        val current = checkNotNull(latestSnapshot(sqlAgentId, AgentCommitType.SettingsSnapshot) as? KodexAgentSettings) {
+            "No settings snapshot to patch."
+        }
+        val updated = transform(current) ?: return null
+        require(updated.cwd == current.cwd && updated.runner.providerConfig == current.runner.providerConfig) {
+            "Settings patch must not change the execution binding."
+        }
+        return updated.takeUnless { it == current }
+    }
+
+    private fun JdbcTransaction.enqueueSnapshotTimeouts(revertClock: RevertClock, commits: List<AgentCommit>) {
+        commits.filterIsInstance<UnstableSnapshot>().forEach { snapshot ->
+            snapshot.events.filterIsInstance<PendingAwaitRecord>().forEach { enqueueAwaitTimeout(revertClock, it) }
+        }
     }
 
     private fun JdbcTransaction.enqueueAwaitTimeout(revertClock: RevertClock, pending: PendingAwaitRecord) {
@@ -647,7 +719,7 @@ public class PostgresAgentStorage private constructor(
         message: String,
         timestamp: Instant,
         expectedRevertClock: RevertClock?,
-    ): IndexedAgentCommit = writeTimeline(AgentCommitType.MessageCommitTypes) { locked ->
+    ): IndexedAgentCommit = writeTimeline { locked ->
         expectedRevertClock?.let { checkRevertClock(it, locked.revertClock) }
         val index = nextIndex(tailUnsafe(sqlAgentId))
         val commit = StableMessageCommit(message)
@@ -659,7 +731,7 @@ public class PostgresAgentStorage private constructor(
         timestamp: Instant,
         deliveryMode: AskUserDeliveryMode,
         expectedRevertClock: RevertClock?,
-    ): AskUserEntry = writeTimeline(AgentCommitType.AskUserTypes) { locked ->
+    ): AskUserEntry = writeTimeline { locked ->
         expectedRevertClock?.let { checkRevertClock(it, locked.revertClock) }
         val entries = latestAskUserEntries(sqlAgentId)
         val maxAskId = entries.maxOfOrNull { it.askId.value } ?: 0
@@ -682,7 +754,7 @@ public class PostgresAgentStorage private constructor(
         timestamp: Instant,
         expectedRevertClock: RevertClock?,
         persistEffects: JdbcTransaction.(AskUserEntry, RevertClock) -> Unit,
-    ): AskUserEntry = writeTimeline(AgentCommitType.AskUserTypes) { locked ->
+    ): AskUserEntry = writeTimeline { locked ->
         expectedRevertClock?.let { checkRevertClock(it, locked.revertClock) }
         val entries = latestAskUserEntries(sqlAgentId).toMutableList()
         val position = entries.indexOfFirst { it.askId == askId }
@@ -702,7 +774,7 @@ public class PostgresAgentStorage private constructor(
         reason: AskUserCancellationReason,
         timestamp: Instant,
         expectedRevertClock: RevertClock?,
-    ): AskUserEntry? = writeTimeline(AgentCommitType.AskUserTypes) { locked ->
+    ): AskUserEntry? = writeTimeline { locked ->
         expectedRevertClock?.let { checkRevertClock(it, locked.revertClock) }
         val entries = latestAskUserEntries(sqlAgentId)
         val position = entries.indexOfFirst { it.askId == askId && it.isPending }
@@ -715,12 +787,9 @@ public class PostgresAgentStorage private constructor(
     public override suspend fun cancelPendingAskUsers(
         reason: AskUserCancellationReason,
         timestamp: Instant,
-    ): List<AskUserEntry> = writeTimeline(AgentCommitType.AskUserTypes) { locked ->
+    ): List<AskUserEntry> = writeTimeline { locked ->
         cancelPendingAskUsersLocked(sqlAgentId, locked, reason, timestamp)
     }
-
-    private fun changedTypes(commits: List<AgentCommit>): Set<AgentCommitType>? =
-        onHistoryChanged?.let { commits.mapTo(mutableSetOf()) { it.commitType } }
 
     public override suspend fun revertTo(
         expectedRevertClock: RevertClock,
@@ -728,7 +797,7 @@ public class PostgresAgentStorage private constructor(
         commitIndex: Int,
     ): TimelineHead {
         require(commitIndex >= -1) { "Revert boundary $commitIndex must be >= -1." }
-        return writeTimeline(changedTypes = null) { locked ->
+        return writeTimeline { locked ->
             checkWriteFrontier(locked, expectedRevertClock, expectedTurnClock)
             check(locked.revertClock.value < Long.MAX_VALUE) { "Agent storage revert clock is exhausted." }
             val deleted = AgentCommitsTable.deleteWhere {

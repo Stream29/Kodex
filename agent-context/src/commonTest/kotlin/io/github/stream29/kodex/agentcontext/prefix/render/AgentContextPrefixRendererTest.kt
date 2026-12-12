@@ -8,13 +8,12 @@ import io.github.stream29.kodex.agentcontext.prefix.contract.AgentSessionMeta
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.AvailableSkill
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillScope
 import io.github.stream29.kodex.agentcontext.prefix.skill.contract.SkillSource
+import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstructions
 import io.github.stream29.kodex.env.workspace.QualifiedCwd
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -57,7 +56,23 @@ val agentContextPrefixRendererTest by testSuite {
         assertContains(runtime, "`kodex ask (create | list | get)`")
         assertContains(runtime, "use `await_event(message, timeout)` to wait for the answer in your mailbox")
         assertContains(runtime, "`kodex ask create --wait`")
-        assertContains(renderToolCliInstructions(RequestUserInputMode.AskUser), "kodex agent complete [--agent ID]")
+        assertContains(runtime, "Match the user's conversation language in all user-visible text, even after English notices or tool outputs.")
+        assertContains(renderToolCliInstructions(RequestUserInputMode.AskUser), "kodex agent complete (--success | --failure")
+        assertContains(renderToolCliInstructions(RequestUserInputMode.AskUser), "Supply a self-contained task in the conversation's language.")
+    }
+
+    test("renders stored subagent instructions immediately after CLI guidance only in the Developer prefix") {
+        val prefix = contextPrefix(availableSkills = listOf(testSkill(1)))
+        val root = prefix.copy(agentPath = listOf(7)).render().filterIsInstance<ResponseItem.Message>()
+        val childPath = listOf(2, 5, 7)
+        val child = prefix.copy(agentPath = childPath).render().filterIsInstance<ResponseItem.Message>()
+        val hierarchy = ContentItem.InputText(subagentHierarchyInstructions(childPath))
+
+        val rootDeveloper = root.single { it.role == MessageRole.Developer }
+        val childDeveloper = child.single { it.role == MessageRole.Developer }
+        assertEquals(listOf(rootDeveloper.content[0], hierarchy, rootDeveloper.content[1]), childDeveloper.content)
+        assertEquals(2, rootDeveloper.content.size)
+        assertEquals(root.single { it.role == MessageRole.User }, child.single { it.role == MessageRole.User })
     }
 
     test("NoQuestion mode omits kodex ask and instructs autonomous execution") {
@@ -66,7 +81,7 @@ val agentContextPrefixRendererTest by testSuite {
         assertFalse("kodex ask" in noQuestionText)
         assertFalse(noQuestionText.contains("ask_user_answered"))
         assertContains(noQuestionText, "NoQuestion")
-        assertContains(noQuestionText, "kodex agent complete [--agent ID]")
+        assertContains(noQuestionText, "kodex agent complete (--success | --failure")
 
         val rendered = contextPrefix(requestUserInputMode = RequestUserInputMode.NoQuestion).render()
         assertEquals(
@@ -109,14 +124,14 @@ val agentContextPrefixRendererTest by testSuite {
             assertContains(spawn, "The only way to delegate a task to a direct child of the calling Agent in the current Session.")
             assertContains(spawn, "`--cwd <env_name>:<path>` with an absolute path or `~`")
             assertContains(spawn, "Omit `--request-user-input-mode` to inherit the parent's mode")
-            assertContains(instructions, "`kodex agent complete [--agent ID]`")
+            assertContains(instructions, "`kodex agent reopen [--agent ID]`")
             val sessionSpawn = instructions.lineSequence().single { it.startsWith("- `kodex session spawn ") }
             assertContains(sessionSpawn, "Create an independent Session only when the user explicitly requests")
             assertContains(sessionSpawn, "Never use this command to delegate a subtask.")
             assertContains(sessionSpawn, "archive it after accepting its result.")
             assertContains(
                 instructions,
-                "`kodex session (rename | archive | unarchive | delete) --agent <root_agent_id>`",
+                "`kodex session (rename | delete) --agent <root_agent_id>`",
                 message = mode.toString(),
             )
             assertFalse(
@@ -280,6 +295,26 @@ val agentContextPrefixRendererTest by testSuite {
         assertFalse("<cwd>" in rendered)
         assertFalse("/workspace" in rendered)
     }
+
+    test("environment context omits legacy shell tags while static CLI instructions advertise kodex shell") {
+        val shared = renderSharedKodexCliInstructions()
+        assertContains(shared, "`kodex shell (list | refresh | add | update | remove | set-default)`")
+        assertContains(shared, "--script-stdin")
+
+        val rendered = contextPrefix().render().filterIsInstance<ResponseItem.Message>()
+        val userText = rendered.single { it.role == MessageRole.User }
+            .content.filterIsInstance<ContentItem.InputText>().joinToString("\n") { it.text }
+        assertFalse("<shell>" in userText)
+        assertFalse("<shells>" in userText)
+        assertFalse("<os>" in userText)
+
+        // Developer message stays byte-identical across repeated renders (static KV-cache invariant).
+        val firstDev = contextPrefix().render().filterIsInstance<ResponseItem.Message>()
+            .single { it.role == MessageRole.Developer }
+        val secondDev = contextPrefix().render().filterIsInstance<ResponseItem.Message>()
+            .single { it.role == MessageRole.Developer }
+        assertEquals(firstDev, secondDev)
+    }
 }
 
 private val testSkillSource = SkillSource(
@@ -306,7 +341,6 @@ private fun contextPrefix(
     qualifiedCwd: QualifiedCwd? = QualifiedCwd("local", "/workspace"),
 ): AgentContextPrefix = AgentContextPrefix(
     cwd = "/workspace",
-    shell = Shell(ShellType.Bash, Path("/bin/bash")),
     agentMd = agentMd,
     availableSkills = availableSkills,
     sessionMeta = sessionMeta,
@@ -342,7 +376,6 @@ private fun environmentContext(): String {
     return """
     <environment_context>
       <cwd>local:/workspace</cwd>
-      <shell>bash</shell>
       <current_date>$currentDate</current_date>
       <timezone>$timeZone</timezone>
       <current_session>

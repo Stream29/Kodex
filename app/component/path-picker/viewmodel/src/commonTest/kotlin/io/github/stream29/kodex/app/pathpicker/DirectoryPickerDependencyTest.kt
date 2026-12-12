@@ -160,7 +160,8 @@ val directoryPickerDependencyTest by testSuite {
 
     test("transport and unrepresentable backend paths become recoverable failures") {
         runTest {
-            val transportFailure = BusinessCallException(BusinessCallFailure.Transient)
+            val cause = IllegalStateException("daemon read failed", IllegalArgumentException("permission denied"))
+            val transportFailure = BusinessCallException(BusinessCallFailure.Transient, cause = cause)
             var loads = 0
             val dependencies = object : DirectoryPickerDependencies {
                 override val browser = object : DirectoryPickerBrowser {
@@ -174,11 +175,13 @@ val directoryPickerDependencyTest by testSuite {
                         DirectoryValidationResult.Failure(DirectoryQueryFailure.NotDirectory, "\u0000")
                 }
             }
-            val picker = createDirectoryPickerViewModel("/picker", dependencies, this)
+            val picker = createDirectoryPickerViewModel("/picker", dependencies, this, environmentId = "raw-daemon-id")
             try {
                 runCurrent()
                 assertEquals(
-                    DirectoryPickerFailure.FileSystem("Directory service request failed: $transportFailure"),
+                    DirectoryPickerFailure.FileSystem(
+                        "Directory service request failed on raw-daemon-id: $transportFailure\nCaused by: $cause\nCaused by: ${cause.cause}",
+                    ),
                     assertIs<DirectoryPickerLoadState.Failed>(picker.state.value.loadState).failure,
                 )
                 picker.retry()

@@ -27,8 +27,16 @@ public data class StableSubagentCreatedEvent(
 @SerialName("event_subagent_completed")
 public data class StableSubagentCompletedEvent(
     @SerialName("child_agent_id") public val childAgentId: AgentId,
+    public val outcome: AgentCompletionOutcome = AgentCompletionOutcome.Success,
+    @SerialName("error_message") public val errorMessage: String? = null,
 ) : IndexCommit, AgentCommit.Steerable {
-    public val notice: String get() = "Subagent #$childAgentId completed"
+    public val notice: String get() = when (outcome) {
+        AgentCompletionOutcome.Success -> "Subagent #$childAgentId completed (success)"
+        AgentCompletionOutcome.Failure -> buildString {
+            append("Subagent #$childAgentId failed")
+            if (!errorMessage.isNullOrBlank()) append('\n').append(errorMessage)
+        }
+    }
 
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
         listOf(ResponseItem.Message(role = MessageRole.User, content = listOf(ContentItem.InputText(notice))))

@@ -14,11 +14,8 @@ public expect fun defaultAgentEnvironmentIdState(): StateFlow<String>
 /** Shared constant state flow carrying `null` when no live [EnvironmentDescriptor] is bound. */
 public expect fun defaultAgentEnvironmentDescriptorState(): StateFlow<EnvironmentDescriptor?>
 
-/** Shared constant state flow carrying `null` when no combined workspace snapshot is exposed. */
-public expect fun defaultAgentWorkspaceState(): StateFlow<AgentCwd?>
-
-/** Shared constant state flow carrying [AgentWorkspaceSyncState.Synced] for non-workspace-synced views. */
-public expect fun defaultAgentWorkspaceSyncState(): StateFlow<AgentWorkspaceSyncState>
+/** Shared constant state flow carrying `null` for Agents without a staged workspace. */
+public expect fun defaultAgentPendingWorkspaceState(): StateFlow<AgentCwd?>
 
 /** Shared constant state flow carrying `null` when no latest [LlmRequestMeta] is exposed. */
 public expect fun defaultAgentLlmRequestMetaState(): StateFlow<LlmRequestMeta?>

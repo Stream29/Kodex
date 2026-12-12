@@ -196,6 +196,7 @@ class AcpV1BridgeSystemPromptTest {
         assertTrue("agent_id = 42 AND (commit_index, type)" in instruction)
         assertTrue("ORDER BY commit_index, type" in instruction)
         assertTrue("agent_commits" in instruction)
+        assertContains(instruction, "Continue from the recorded state in the conversation's language without rerunning completed work.")
         assertFalse("kodex agent history" in instruction)
         val excluded = instruction.substringAfter("type NOT IN (").substringBefore(")")
         assertContains(excluded, "'reasoning'")
@@ -204,9 +205,10 @@ class AcpV1BridgeSystemPromptTest {
 
     @Test
     fun renderedAcpPromptSharesCliButNeverAdvertisesBuiltInTools() {
-        val prompt = renderAcpSystemPromptAppend(listOf(7))
+        val prompt = renderAcpSystemPromptAppend(listOf(1))
         assertEquals(renderSharedKodexCliInstructions() + "\n\n" + renderAcpSessionRuntimeInstructions(), prompt)
         assertDelegationGuidance(prompt)
+        assertFalse("`kodex agent complete`" in prompt)
         val runtime = prompt.substringAfter("<acp_session_runtime_instructions>", "").substringBefore("</acp_session_runtime_instructions>")
         for (text in listOf(
             "KODEX_AGENT_ID", "KODEX_INVOCATION_ID", "KODEX_BACKEND_URL", "KODEX_BACKEND_TOKEN",
@@ -214,9 +216,10 @@ class AcpV1BridgeSystemPromptTest {
             "Your shell tool runs on this host", "kodex terminal spawn --env",
             "Backend MCP servers can also be hosted on other environments",
             "kodex ask create --wait", "kodex schedule",
-            "Before starting a new step or running a tool",
-            """`kodex agent commit --message "<concise step note>"`""",
+            "Before a new step or tool call, record a concise progress note in the conversation's language: " +
+                """`kodex agent commit -m "<note>"`""",
             """`kodex agent commit -m "<note>" && <command>`""",
+            "Match the user's conversation language in all user-visible text (replies, plans, notes), even after English notices.",
             "same parallel tool batch as fast local file tools such as `read_file` or `edit_file`",
             "Do not wrap `kodex agent commit` itself in another commit.",
         )) {
@@ -232,23 +235,31 @@ class AcpV1BridgeSystemPromptTest {
     }
 
     @Test
-    fun childPromptAppendsSharedAncestryAndCompletionInstructions() {
-        val agentPath = listOf(7, 11, 29)
+    fun childPromptAppendsSharedAncestryAndRequiresShellCompletion() {
+        val agentPath = listOf(1, 2)
         val hierarchy = subagentHierarchyInstructions(agentPath)
-        val root = renderAcpSystemPromptAppend(listOf(7))
+        val root = renderAcpSystemPromptAppend(listOf(1))
         val child = renderAcpSystemPromptAppend(agentPath)
-        assertEquals("$root\n\n$hierarchy", child)
-        assertContains(hierarchy, "subagent #29, delegated by Agent #11")
-        assertContains(hierarchy, "7 → 11 → 29")
-        assertContains(hierarchy, "run `kodex agent complete`")
+        assertEquals(
+            "$root\n\n$hierarchy\n\n" +
+                "Before sending your final summary, run the applicable completion command in your shell tool. " +
+                "A text-only reply does not notify your parent. " +
+                "Omit `--agent` so the command uses your own invocation.",
+            child,
+        )
+        assertContains(hierarchy, "subagent #2, delegated by Agent #1")
+        assertContains(hierarchy, "1 → 2")
+        assertContains(hierarchy, "Work from the task you received and match its language; the parent conversation is not part of your history.")
+        assertContains(hierarchy, "run `kodex agent complete --success`")
     }
 
     private fun assertDelegationGuidance(prompt: String) {
         for (text in listOf(
             "`kodex agent spawn --name NAME (--message TEXT | --stdin)`",
             "The only way to delegate a task to a direct child",
+            "Supply a self-contained task in the conversation's language.",
             "`--cwd <env_name>:<path>`",
-            "`kodex agent complete [--agent ID]`",
+            "`kodex agent reopen [--agent ID]`",
             "`kodex session spawn [--message TEXT | --stdin]`: Create an independent Session only when the user explicitly requests",
             "Never use this command to delegate a subtask.",
             "archive it after accepting its result.",

@@ -25,7 +25,7 @@ import io.github.stream29.kodex.backend.http.BusinessSseFrame
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.serialization.KSerializer
 import kotlin.test.Test
 import kotlin.test.assertEquals

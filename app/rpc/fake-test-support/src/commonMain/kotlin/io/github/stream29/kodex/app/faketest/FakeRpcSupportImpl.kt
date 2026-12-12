@@ -50,10 +50,10 @@ import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessSessionBusiness
 import io.github.stream29.kodex.rpc.inmemory.InMemoryBusinessHttpTransport
 import io.github.stream29.kodex.rpc.models.BackendSettings
+import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
+import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -78,10 +78,9 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.random.Random
 
 public actual fun fakeDefaultBackendSettings(model: OpenAiModelId): BackendSettings = BackendSettings(
-    shell = Shell(ShellType.Bash, Path("/bin/bash")),
     contextSources = AgentContextSourceSettings(),
     newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = model)),
-    sessionTitle = SessionTitleSettings(enabled = false),
+    sessionTitle = SessionTitleSettings(),
     mcpServers = emptyMap(),
 )
 
@@ -143,6 +142,10 @@ public actual class FakeBackendServices internal constructor(
     public actual val session: StatelessSessionBusiness = httpStatelessSessionBusiness(client)
 
     public actual fun upsertEnvironment(descriptor: EnvironmentDescriptor): Unit = globals.upsertEnvironment(descriptor)
+    public actual fun seedWorkspaceEntries(environmentId: String, result: WorkspaceEntriesResult): Unit =
+        globals.seedWorkspaceEntries(environmentId, result)
+    public actual fun seedWorkspaceFile(environmentId: String, rootDirectory: String, result: WorkspaceFileReadResult): Unit =
+        globals.seedWorkspaceFile(environmentId, rootDirectory, result)
     public actual suspend fun seedHistory(cwd: Path, name: String, events: Map<Int, IndexCommit>, environmentId: String): AgentId =
         kernel.seedHistory(cwd, name, events, environmentId)
 
@@ -205,7 +208,7 @@ public actual class FakeRpcFrontendFixture internal constructor(
         }
         return sessions.open(id).also { session ->
             session.rename(name)
-            session.settings.first { it.name == name }
+            session.name.first { it == name.trim() }
         }
     }
 

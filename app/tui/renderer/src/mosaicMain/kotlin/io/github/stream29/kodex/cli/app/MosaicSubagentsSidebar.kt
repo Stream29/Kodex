@@ -8,6 +8,7 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
 import io.github.stream29.kodex.app.application.contract.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.cli.components.*
 import io.github.stream29.kodex.cli.sessioncatalog.relativeTimeFrom
 import io.github.stream29.kodex.cli.sessioncatalog.visiblePathText
@@ -36,22 +37,68 @@ public actual fun MosaicSubagentsSidebar(
         }
         val state by viewModel.state.collectAsState()
         val scope = rememberCoroutineScope()
-        val focus = remember { FocusRequester() }
+        val emptyFocus = remember { FocusRequester() }
+        val itemFocusRequesters = remember { mutableMapOf<Int, FocusRequester>() }
         val list = rememberLazyListState()
         val ready = state as? SubagentsSidebarState.Ready
         val items = remember(state, columns) { sidebarItems(state, columns) }
-        var keyboardIndex by remember(ready?.agentId) { mutableStateOf(0) }
-        var focused by remember { mutableStateOf(false) }
-        val actions = items.indices.filter { items[it] is SidebarItem.Agent || items[it] is SidebarItem.Retry }
-        val selected = actions.getOrNull(keyboardIndex.coerceAtMost(actions.lastIndex))
+        val actions = remember(items) {
+            items.indices.filter { items[it] is SidebarItem.Agent || items[it] is SidebarItem.Retry }
+        }
+        val currentActions by rememberUpdatedState(actions)
+        var focusedItemIndex by remember { mutableStateOf<Int?>(null) }
+        var pendingFocusIndex by remember { mutableStateOf<Int?>(null) }
         val runningFrame = rememberRunningIndicatorFrame(items.any { it is SidebarItem.Agent && !it.parent && it.row.running })
         val report by rememberUpdatedState(reportFailure)
         var focusAfterNavigation by remember { mutableStateOf(0) }
+        LaunchedEffect(actions) {
+            itemFocusRequesters.keys.retainAll(actions.toSet())
+            if (focusedItemIndex != null && focusedItemIndex !in actions) focusedItemIndex = null
+        }
+        LaunchedEffect(pendingFocusIndex, items) {
+            val target = pendingFocusIndex ?: return@LaunchedEffect
+            if (target !in items.indices) {
+                pendingFocusIndex = null
+                return@LaunchedEffect
+            }
+            if (list.layoutInfo.visibleItemsInfo.none { it.index == target }) {
+                list.scrollToItem(target)
+            }
+            repeat(4) {
+                withFrameNanos { }
+                if (itemFocusRequesters[target]?.requestFocus() == true) {
+                    focusedItemIndex = target
+                    pendingFocusIndex = null
+                    return@LaunchedEffect
+                }
+            }
+            pendingFocusIndex = null
+        }
         LaunchedEffect(focusAfterNavigation) {
             if (focusAfterNavigation > 0) {
                 list.scrollToItem(0)
-                withFrameNanos { }
-                focus.requestFocus()
+                repeat(4) {
+                    withFrameNanos { }
+                    val firstAction = currentActions.firstOrNull()
+                    val admitted = if (firstAction != null) {
+                        itemFocusRequesters[firstAction]?.requestFocus() == true
+                    } else {
+                        emptyFocus.requestFocus()
+                    }
+                    if (admitted) {
+                        focusedItemIndex = firstAction
+                        return@LaunchedEffect
+                    }
+                }
+            }
+        }
+        fun focusAction(target: Int) {
+            focusedItemIndex = target
+            val visible = list.layoutInfo.visibleItemsInfo.any { it.index == target }
+            if (visible && itemFocusRequesters[target]?.requestFocus() == true) {
+                pendingFocusIndex = null
+            } else {
+                pendingFocusIndex = target
             }
         }
         fun activate(item: SidebarItem) {
@@ -60,7 +107,7 @@ public actual fun MosaicSubagentsSidebar(
                 is SidebarItem.Agent -> if (ready != null) scope.launch {
                     try {
                         if (viewModel.activate(ready, item.row.agentId)) {
-                            keyboardIndex = 0
+                            pendingFocusIndex = null
                             focusAfterNavigation++
                         }
                     } catch (cancelled: CancellationException) {
@@ -76,27 +123,43 @@ public actual fun MosaicSubagentsSidebar(
             if (event.alt || event.ctrl || event.shift) return false
             when (event.key) {
                 "Escape" -> onCollapse()
-                "Enter", " " -> selected?.let { activate(items[it]) } ?: return false
+                "s", "f", "r" -> {
+                    val from = ready ?: return false
+                    val item = focusedItemIndex?.let(items::getOrNull) as? SidebarItem.Agent ?: return false
+                    if (item.parent) return false
+                    val outcome = when (event.key) {
+                        "s" -> AgentCompletionOutcome.Success
+                        "f" -> AgentCompletionOutcome.Failure
+                        else -> null
+                    }
+                    scope.launch {
+                        try {
+                            viewModel.setCompletion(from, item.row.agentId, outcome)
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (failure: Exception) {
+                            report(failure)
+                        }
+                    }
+                }
                 "ArrowUp", "ArrowDown", "Home", "End" -> {
                     if (actions.isEmpty()) return false
-                    val index = keyboardIndex.coerceIn(0, actions.lastIndex)
-                    keyboardIndex = when (event.key) {
-                        "ArrowUp" -> (index - 1).coerceAtLeast(0)
-                        "ArrowDown" -> (index + 1).coerceAtMost(actions.lastIndex)
+                    val currentPosition = actions.indexOf(focusedItemIndex)
+                    val nextPosition = when (event.key) {
+                        "ArrowUp" -> if (currentPosition <= 0) 0 else currentPosition - 1
+                        "ArrowDown" -> if (currentPosition < 0) 0 else (currentPosition + 1).coerceAtMost(actions.lastIndex)
                         "Home" -> 0
                         else -> actions.lastIndex
                     }
-                    val item = actions[keyboardIndex]
-                    if (list.layoutInfo.visibleItemsInfo.none { it.index == item }) list.scrollToItem(item)
-                    focus.requestFocus()
+                    focusAction(actions[nextPosition])
                 }
                 else -> return false
             }
             return true
         }
         LazyColumn(
-            Modifier.fillMaxWidth().weight(1f).focusRequester(focus)
-                .onFocusChanged { focused = it == FocusState.Active }.focusable().onKeyEvent(::handleKey),
+            Modifier.fillMaxWidth().weight(1f).focusRequester(emptyFocus)
+                .focusable(enabled = actions.isEmpty()).onKeyEvent(::handleKey),
             state = list,
         ) {
             items(items.size) { index ->
@@ -104,13 +167,35 @@ public actual fun MosaicSubagentsSidebar(
                     is SidebarItem.Heading -> EllipsizedText(item.label, textStyle = TuiTheme.typography.headline)
                     is SidebarItem.Notice -> EllipsizedText(item.label, color = TuiTheme.colorScheme.onSurfaceVariant)
                     is SidebarItem.Error -> Text(item.line, color = TuiTheme.colorScheme.error)
-                    SidebarItem.Retry -> MosaicSubagentRow("Retry", null, null, focused && selected == index) { activate(item) }
+                    SidebarItem.Retry -> {
+                        val requester = itemFocusRequesters.getOrPut(index) { FocusRequester() }
+                        MosaicSubagentRow(
+                            title = "Retry",
+                            trailing = null,
+                            cwd = null,
+                            focusRequester = requester,
+                            onFocusedChanged = { isFocused ->
+                                if (isFocused) focusedItemIndex = index
+                                else if (focusedItemIndex == index) focusedItemIndex = null
+                            },
+                        ) { activate(item) }
+                    }
                     is SidebarItem.Agent -> {
                         val row = item.row
                         val title = if (item.parent) "← ${row.title}" else if (row.running) runningFrame.value + row.title else row.title
                         val time = if (item.parent) null else row.updatedAt?.relativeTimeFrom(Clock.System.now())
-                        val trailing = if (!item.parent && row.completedBadge) listOfNotNull(time, "Completed").joinToString("  ") else time
-                        MosaicSubagentRow(title, trailing, row.cwd.takeUnless { item.parent }, focused && selected == index) { activate(item) }
+                        val trailing = row.completionLabel?.let { listOfNotNull(time, it).joinToString("  ") } ?: time
+                        val requester = itemFocusRequesters.getOrPut(index) { FocusRequester() }
+                        MosaicSubagentRow(
+                            title = title,
+                            trailing = trailing,
+                            cwd = row.cwd.takeUnless { item.parent },
+                            focusRequester = requester,
+                            onFocusedChanged = { isFocused ->
+                                if (isFocused) focusedItemIndex = index
+                                else if (focusedItemIndex == index) focusedItemIndex = null
+                            },
+                        ) { activate(item) }
                     }
                 }
             }
@@ -143,14 +228,31 @@ private fun sidebarItems(state: SubagentsSidebarState, columns: Int): List<Sideb
 }
 
 @Composable
-private fun MosaicSubagentRow(title: String, trailing: String?, cwd: String?, selected: Boolean, open: () -> Unit) {
+private fun MosaicSubagentRow(
+    title: String,
+    trailing: String?,
+    cwd: String?,
+    focusRequester: FocusRequester,
+    onFocusedChanged: (Boolean) -> Unit,
+    open: () -> Unit,
+) {
     val colors = TuiTheme.colorScheme
-    TuiPressable(onClick = open, modifier = Modifier.fillMaxWidth()) { focused, hovered, pressed ->
-        val highlighted = selected || focused
-        Column(Modifier.fillMaxWidth().background(if (highlighted) colors.secondaryContainer else colors.surfaceContainer)) {
+    TuiPressable(
+        onClick = open,
+        focusRequester = focusRequester,
+        modifier = Modifier.fillMaxWidth().onFocusChanged { onFocusedChanged(it == FocusState.Active) },
+    ) { focused, hovered, pressed ->
+        Column(Modifier.fillMaxWidth().background(if (focused) colors.secondaryContainer else colors.surfaceContainer)) {
             Row(Modifier.fillMaxWidth()) {
-                EllipsizedText(title.visiblePathText(), Modifier.weight(1f),
-                    textStyle = tuiInteractionTextStyle(hovered = hovered, pressed = pressed, selected = highlighted))
+                EllipsizedText(
+                    title.visiblePathText(),
+                    Modifier.weight(1f),
+                    textStyle = tuiInteractionTextStyle(
+                        hovered = hovered,
+                        pressed = pressed,
+                        focused = focused,
+                    ),
+                )
                 if (trailing != null) EllipsizedText(" $trailing", color = colors.onSurfaceVariant)
             }
             if (cwd != null) EllipsizedText("  ${cwd.visiblePathText()}", color = colors.onSurfaceVariant)

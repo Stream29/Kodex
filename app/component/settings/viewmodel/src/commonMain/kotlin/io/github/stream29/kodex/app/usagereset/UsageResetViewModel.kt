@@ -4,10 +4,10 @@ import io.github.stream29.kodex.app.settings.contract.SettingsAccountUsageState
 import io.github.stream29.kodex.app.settings.contract.UsageResetOption
 import io.github.stream29.kodex.app.settings.contract.UsageResetRequest
 import io.github.stream29.kodex.app.settings.contract.UsageResetState
+import io.github.stream29.kodex.app.settings.contract.settingsDiagnostic
 import io.github.stream29.kodex.app.settings.contract.snapshotOrNull
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetDependencies
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
-import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -78,36 +78,34 @@ private class DefaultUsageResetViewModel(
         operationActive = true
         mutable.value = UsageResetState.Consuming(expected.option)
         local.launch {
-            try {
-                val result = try {
-                    val outcome = dependencies.consume(creditId)
-                    currentCoroutineContext().ensureActive()
-                    if (!owner.isActive) return@launch
-                    UsageResetState.Completed(outcome)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Throwable) {
-                    currentCoroutineContext().ensureActive()
-                    if (!owner.isActive) return@launch
-                    UsageResetState.ConsumeFailed(expected.option, diagnostic = formatMcpDiagnostic(failure))
-                }
-                mutable.value = result
-                if (result !is UsageResetState.ConsumeFailed) return@launch
+            val result = try {
+                val outcome = dependencies.consume(creditId)
                 currentCoroutineContext().ensureActive()
                 if (!owner.isActive) return@launch
-                try {
-                    dependencies.refreshUsage()
-                    currentCoroutineContext().ensureActive()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Throwable) {
-                    currentCoroutineContext().ensureActive()
-                    if (owner.isActive && mutable.value === result) {
-                        mutable.value = result.copy(refreshDiagnostic = formatMcpDiagnostic(failure))
-                    }
-                }
+                UsageResetState.Completed(outcome)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                currentCoroutineContext().ensureActive()
+                if (!owner.isActive) return@launch
+                UsageResetState.ConsumeFailed(expected.option, diagnostic = failure.settingsDiagnostic("Use reset"))
             } finally {
                 operationActive = false
+            }
+            mutable.value = result
+            if (result !is UsageResetState.ConsumeFailed) return@launch
+            currentCoroutineContext().ensureActive()
+            if (!owner.isActive) return@launch
+            try {
+                dependencies.refreshUsage()
+                currentCoroutineContext().ensureActive()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Throwable) {
+                currentCoroutineContext().ensureActive()
+                if (owner.isActive && mutable.value === result) {
+                    mutable.value = result.copy(refreshDiagnostic = failure.settingsDiagnostic("Refresh usage"))
+                }
             }
         }
     }
@@ -139,7 +137,7 @@ private class DefaultUsageResetViewModel(
                 currentCoroutineContext().ensureActive()
                 if (owner.isActive && generation == expectedGeneration) {
                     mutable.value = UsageResetState.PreparationFailedWithDiagnostic(
-                        "Could not refresh usage: ${formatMcpDiagnostic(failure)}",
+                        failure.settingsDiagnostic("Refresh usage"),
                     )
                 }
             } finally {

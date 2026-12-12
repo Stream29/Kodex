@@ -19,25 +19,25 @@ import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionsLoadState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
-import io.github.stream29.kodex.app.agent.contract.AgentWorkspaceSyncState
 import io.github.stream29.kodex.app.agent.contract.ComposerFailureReporter
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexDependencies
+import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputDependencies
 import io.github.stream29.kodex.app.agent.contract.RequestUserInputViewModel
 import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
 import io.github.stream29.kodex.app.agent.contract.defaultAgentProviderCatalogState
-import io.github.stream29.kodex.app.agent.contract.defaultAgentWorkspaceState
-import io.github.stream29.kodex.app.agent.contract.defaultAgentWorkspaceSyncState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeConfigurationResult
+import io.github.stream29.kodex.app.runtimeconfiguration.configurationMessage
 import io.github.stream29.kodex.app.sessioncatalog.contract.defaultSessionCatalogEnvironmentsState
 import io.github.stream29.kodex.app.session.contract.SelectProviderToSend
 import io.github.stream29.kodex.app.settings.contract.ExecutionUnavailableReason
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
+import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.cli.agent.createHistoryIndexViewModel
@@ -47,7 +47,8 @@ import io.github.stream29.kodex.cli.history.HistoryStreamingSource
 import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
-import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.env.protocol.UnknownEnvironmentLabel
+import io.github.stream29.kodex.env.protocol.formatWorkspaceDirectory
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
@@ -57,18 +58,18 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
 import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
-import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
-import io.github.stream29.kodex.utils.shellclient.shellTypeOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -82,7 +83,6 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlinx.io.files.Path
 
 private val unloadedAcpClients: StateFlow<List<AcpClientConfig>?> = MutableStateFlow<List<AcpClientConfig>?>(null).asStateFlow()
 
@@ -94,12 +94,6 @@ internal fun createRpcAgentViewModel(
     environments: StateFlow<List<EnvironmentDescriptor>> = defaultSessionCatalogEnvironmentsState(),
     providerCatalog: StateFlow<List<ProviderCatalogEntry>> = defaultAgentProviderCatalogState(),
     acpClients: StateFlow<List<AcpClientConfig>?> = unloadedAcpClients,
-    initialWorkspace: AgentCwd? = null,
-    onWorkspaceUpdated: (AgentCwd) -> Unit = {},
-    workspaceSyncState: StateFlow<AgentWorkspaceSyncState> = defaultAgentWorkspaceSyncState(),
-    onRetryWorkspaceSync: () -> Unit = {},
-    onWorkspaceReadSuccess: suspend () -> Unit = {},
-    onWorkspaceReadFailure: suspend (Throwable, Long) -> Unit = { _, _ -> },
 ): RpcAgentViewModel = RpcAgentViewModel(
     binding = binding,
     scope = scope,
@@ -108,12 +102,6 @@ internal fun createRpcAgentViewModel(
     environments = environments,
     providerCatalog = providerCatalog,
     acpClients = acpClients,
-    initialWorkspace = initialWorkspace,
-    onWorkspaceUpdated = onWorkspaceUpdated,
-    workspaceSyncState = workspaceSyncState,
-    onRetryWorkspaceSync = onRetryWorkspaceSync,
-    onWorkspaceReadSuccess = onWorkspaceReadSuccess,
-    onWorkspaceReadFailure = onWorkspaceReadFailure,
 )
 
 /** Original Agent behavior and children share one disposable, binding-scoped owner. */
@@ -125,76 +113,31 @@ internal class RpcAgentViewModel(
     private val environments: StateFlow<List<EnvironmentDescriptor>> = defaultSessionCatalogEnvironmentsState(),
     override val providerCatalog: StateFlow<List<ProviderCatalogEntry>> = defaultAgentProviderCatalogState(),
     internal val acpClients: StateFlow<List<AcpClientConfig>?> = unloadedAcpClients,
-    initialWorkspace: AgentCwd? = null,
-    private val onWorkspaceUpdated: (AgentCwd) -> Unit = {},
-    override val workspaceSyncState: StateFlow<AgentWorkspaceSyncState> = defaultAgentWorkspaceSyncState(),
-    private val onRetryWorkspaceSync: () -> Unit = {},
-    private val onWorkspaceReadSuccess: suspend () -> Unit = {},
-    private val onWorkspaceReadFailure: suspend (Throwable, Long) -> Unit = { _, _ -> },
 ) : AgentViewModel {
     private val owner = Job(scope.coroutineContext[Job])
     private val local = CoroutineScope(scope.coroutineContext + owner)
-    private val workspaceMutex = Mutex()
-    private var workspaceGeneration: Long = 0L
     private data class PendingWorkspace(
         val target: AgentCwd,
-        val baselineCwd: AgentCwd,
         val baselineSettingsCwd: AgentCwd,
         val baselineProvider: AgentProviderConfig,
     )
     private val pending = MutableStateFlow<PendingWorkspace?>(null)
     override val pendingWorkspace = pending.projectState { it?.target }
-    private val mutableWorkspace = MutableStateFlow(initialWorkspace)
-    override val workspace: StateFlow<AgentCwd?> =
-        if (initialWorkspace != null) mutableWorkspace.asStateFlow() else defaultAgentWorkspaceState()
+    override val settings = binding.settings
     override val environment: StateFlow<EnvironmentDescriptor?> =
-        combine(workspace, environmentId, environments) { ws, id, list ->
-            val normalized = (ws?.environmentId ?: id).trim()
-            list.firstOrNull { it.environmentId.value == normalized }
+        combine(pendingWorkspace, settings, environments) { staged, current, list ->
+            val id = (staged ?: current.cwd).environmentId
+            list.firstOrNull { it.environmentId.value == id }
         }.stateIn(
             local,
             SharingStarted.Eagerly,
-            run {
-                val initialId = (initialWorkspace?.environmentId ?: environmentId.value).trim()
-                environments.value.firstOrNull { it.environmentId.value == initialId }
-            },
+            environments.value.firstOrNull { it.environmentId.value == settings.value.cwd.environmentId },
         )
 
-    override fun retryWorkspaceSync() {
-        if (owner.isActive) onRetryWorkspaceSync()
+    override fun cancelPendingWorkspace() {
+        pending.value = null
     }
 
-    internal suspend fun currentWorkspaceGeneration(): Long = workspaceMutex.withLock { workspaceGeneration }
-
-    internal suspend fun applyConfirmedWorkspaceUpdate(snapshot: AgentCwd) {
-        workspaceMutex.withLock {
-            if (!owner.isActive) return
-            workspaceGeneration += 1L
-            applyWorkspaceSnapshotUnlocked(snapshot)
-        }
-    }
-
-    internal suspend fun applyWorkspaceReadIfCurrent(
-        snapshot: AgentCwd,
-        startedGeneration: Long,
-    ): Boolean = workspaceMutex.withLock {
-        if (!owner.isActive || workspaceGeneration != startedGeneration) return false
-        workspaceGeneration += 1L
-        applyWorkspaceSnapshotUnlocked(snapshot)
-        true
-    }
-
-    private fun applyWorkspaceSnapshotUnlocked(snapshot: AgentCwd) {
-        if (mutableWorkspace.value != null || binding.hasWorkspaceApi) {
-            mutableWorkspace.value = snapshot
-        }
-        pending.value?.let {
-            if (it.baselineCwd != snapshot) pending.compareAndSet(it, null)
-        }
-        onWorkspaceUpdated(snapshot)
-    }
-
-    override val settings = binding.settings
     private val executionMutex = Mutex()
     internal val onlineAcpClients: StateFlow<List<AcpClientConfig>> =
         combine(acpClients, environments, ::projectAcpClients)
@@ -203,8 +146,7 @@ internal class RpcAgentViewModel(
     private fun validPending(): PendingWorkspace? {
         val staged = pending.value ?: return null
         val current = settings.value
-        if ((workspace.value ?: current.cwd) == staged.baselineCwd &&
-            current.cwd == staged.baselineSettingsCwd &&
+        if (current.cwd == staged.baselineSettingsCwd &&
             current.runner.providerConfig == staged.baselineProvider) return staged
         pending.compareAndSet(staged, null)
         return null
@@ -214,9 +156,10 @@ internal class RpcAgentViewModel(
     override val state = binding.state
     override val turnState = binding.turnState
     override val head = binding.head
-    override val timelineControlFeedback = binding.timelineControls.feedback
+    override val timelineCommandInProgress = binding.timelineControls.inProgress
     override val pendingSteer = binding.pendingSteer
     override val coreSync = binding.coreSync
+    private val coreReady = coreSync.projectState { it == AgentCoreSyncState.Ready }
     override val llmRequestMeta: StateFlow<LlmRequestMeta?> = binding.llmRequestMeta
     override val acpConfigOptions: StateFlow<List<AcpConfigOption>> = binding.acpConfigOptions
     override val executionUnavailable: StateFlow<ExecutionUnavailableReason?> =
@@ -227,7 +170,7 @@ internal class RpcAgentViewModel(
             SharingStarted.Eagerly,
             computeExecutionUnavailable(settings.value.runner.providerConfig, providerCatalog.value, acpClients.value),
         )
-    override val runtimeConfiguration = createBoundRuntimeConfigurationViewModel(this, local)
+    override val runtimeConfiguration = createBoundRuntimeConfigurationViewModel(this, local, ::report)
     override val tokenCount: StateFlow<Long?> = binding.tokenCount.projectState { it?.totalTokens }
     override val latestResponseTpsSample = binding.latestResponseTpsSample
     private val canRevertAndFork: StateFlow<Boolean> = MutableStateFlow(true)
@@ -255,17 +198,19 @@ internal class RpcAgentViewModel(
         override val activeSessions: StateFlow<Map<Int, AgentShellSession>> = mutableShells.asStateFlow()
         override val loadState: StateFlow<AgentShellSessionsLoadState> = binding.environmentTerminalsLoadState
     }
-    private val environmentNames: StateFlow<Map<String, String>> = environments.projectState { list ->
-        list.associate { it.environmentId.value to it.displayName }
-    }
     override val history: AgentHistoryViewModel = createAgentHistoryViewModel(
         AgentHistorySource(
             storage = binding.storage,
             latestIndex = binding.latestIndex,
             head = head,
+            recoverySignal = binding.recoveryEpoch,
+            coreReady = coreReady,
+            isRetryableFailure = Throwable::isRetryableRpcRead,
             streaming = HistoryStreamingSource(
                 turnState,
-                reportFailure = ::report,
+                reportFailure = {
+                    if (owner.isActive && !(it.isRetryableRpcRead() && !coreReady.value)) report(it)
+                },
                 isRetiredStreamFailure = {
                     it.businessErrorCode == io.github.stream29.kodex.backend.http.BusinessErrorCode.STREAM_NOT_CURRENT
                 },
@@ -274,7 +219,6 @@ internal class RpcAgentViewModel(
         ),
         CoroutineScope(local.coroutineContext + Job(owner)),
         binding.running,
-        environmentNames,
         canRevertAndFork = canRevertAndFork,
     )
     override val historyIndex: HistoryIndexViewModel = createHistoryIndexViewModel(
@@ -282,6 +226,9 @@ internal class RpcAgentViewModel(
             override val storage = binding.storage
             override val latestIndex = binding.latestIndex
             override val head = this@RpcAgentViewModel.head
+            override val recoverySignal = binding.recoveryEpoch
+            override val coreReady = this@RpcAgentViewModel.coreReady
+            override val isRetryableFailure = Throwable::isRetryableRpcRead
             override val cacheNonce = null
             override val externalWrite: StateFlow<Boolean> = notExternallyWriting
             override val canRevertAndFork: StateFlow<Boolean> = this@RpcAgentViewModel.canRevertAndFork
@@ -328,19 +275,14 @@ internal class RpcAgentViewModel(
         val previous = mutableShells.value
         mutableShells.value = snapshot.mapValues { (id, summary) ->
             val exitCodeValue = if (summary.status == EnvironmentTerminalStatus.Exited) (summary.exitCode ?: 0) else null
+            val completedValue = summary.status != EnvironmentTerminalStatus.Running
             val handle = (previous[id] as? ShellView)
-                ?.takeIf { it.registrationNonce == summary.registrationNonce && it.ref == summary.ref }
-                ?: ShellView(id, summary.toExecCommandArguments(), summary.ref, summary.registrationNonce, exitCodeValue)
+                ?.takeIf { it.ref == summary.ref }
+                ?: ShellView(id, summary.toSpawnTerminalArguments(), summary.ref, exitCodeValue, completedValue)
             handle.observedExit.value = exitCodeValue
+            handle.observedCompleted.value = completedValue
             handle
         }
-    }
-
-    /** Return values do not write any observed backend state or overwrite a later draft revision. */
-    override suspend fun submit(content: List<ContentItem>) {
-        owner.ensureActive()
-        check(validPending() == null) { SelectProviderToSend }
-        binding.submit(content)
     }
 
     override fun resume() {
@@ -348,8 +290,15 @@ internal class RpcAgentViewModel(
         operate { binding.resume() }
     }
     override fun cancel(): Unit = operate { binding.stop() }
-    override fun forceCompact(): Unit = operate { binding.timelineControls.compact() }
-    override fun clearPending(): Unit = operate { binding.timelineControls.clearPending() }
+    override fun forceCompact() {
+        if (state.value == AgentStateSnapshot.Compacted || timelineCommandInProgress.value) return
+        command(start = CoroutineStart.UNDISPATCHED) { binding.timelineControls.compact() }
+    }
+
+    override fun clearPending() {
+        if (timelineCommandInProgress.value) return
+        command(start = CoroutineStart.UNDISPATCHED) { binding.timelineControls.clearPending() }
+    }
 
     override fun requestHistoryRevert(untilExclusive: Int, expectedGeneration: Long): Long {
         validateHistory(untilExclusive, expectedGeneration)
@@ -394,7 +343,7 @@ internal class RpcAgentViewModel(
     private fun operate(requiresCore: Boolean = true, action: suspend () -> Unit) {
         if (!owner.isActive) return
         binding.ensureActive()
-        command(requiresCore, action)
+        command(requiresCore, action = action)
     }
 
     private fun report(error: Throwable) {
@@ -402,7 +351,11 @@ internal class RpcAgentViewModel(
         reportUnhandledError(error)
     }
 
-    private fun command(requiresCore: Boolean = true, action: suspend () -> Unit) {
+    private fun command(
+        requiresCore: Boolean = true,
+        start: CoroutineStart = CoroutineStart.DEFAULT,
+        action: suspend () -> Unit,
+    ) {
         if (!owner.isActive) return
         val epoch = try {
             if (requiresCore) binding.commandEpoch() else null
@@ -410,7 +363,7 @@ internal class RpcAgentViewModel(
             report(failure)
             return
         }
-        local.launch {
+        local.launch(start = start) {
             try {
                 if (requiresCore) binding.ensureCommandEpoch(epoch)
                 action()
@@ -456,11 +409,14 @@ internal class RpcAgentViewModel(
         target: (AgentProviderConfig) -> AgentProviderConfig,
     ): RuntimeConfigurationResult = executionMutex.withLock {
         owner.ensureActive()
-        binding.ensureActive()
+        binding.commandEpoch()
         val current = settings.value
         val staged = validPending()
-        val targetCwd = staged?.target ?: workspace.value ?: current.cwd
+        val targetCwd = staged?.target ?: current.cwd
         val configuration = target(current.runner.providerConfig)
+        if (staged == null && configuration is AgentProviderConfig.Responses &&
+            configuration == current.runner.providerConfig
+        ) return@withLock RuntimeConfigurationResult.Applied
         if (configuration is AgentProviderConfig.Acp) {
             check(projectAcpClients(acpClients.value, environments.value).any {
                 it.id == configuration.clientConfigId && it.environmentId == targetCwd.environmentId && it.online
@@ -483,19 +439,12 @@ internal class RpcAgentViewModel(
                 return@withLock applyExecutionPatch(it, targetCwd)
             }
         }
-        if (staged != null) {
-            check(workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
-                "Workspace is unsynced. Retry workspace sync before changing the working directory."
-            }
-        }
         when (val result = reconfigureExecutionResult(
             targetCwd = targetCwd,
             targetProviderConfig = configuration,
         )) {
-            is ReconfigureAgentExecutionResult.Updated -> {
-                if (staged != null) pending.compareAndSet(staged, null)
-                RuntimeConfigurationResult.Applied
-            }
+            // The settings collector clears staging when the committed binding is published.
+            is ReconfigureAgentExecutionResult.Updated -> RuntimeConfigurationResult.Applied
             is ReconfigureAgentExecutionResult.Rejected ->
                 RuntimeConfigurationResult.Rejected(result, rejectionMessage(result, targetCwd.environmentId, targetCwd.path))
         }
@@ -512,7 +461,7 @@ internal class RpcAgentViewModel(
             if (validPending() != null || current.runner !is AgentRunnerSettings.Acp) {
                 val reason = ReconfigureAgentExecutionRejection.BaselineMismatch
                 return@withLock RuntimeConfigurationResult.Rejected(
-                    ReconfigureAgentExecutionResult.Rejected(reason), reason.toUserMessage(current.cwd.path),
+                    ReconfigureAgentExecutionResult.Rejected(reason), reason.configurationMessage(),
                 )
             }
             applyExecutionPatch(ExecutionConfigurationIntent.Patch.AcpOption(configId, value), current.cwd)
@@ -537,12 +486,9 @@ internal class RpcAgentViewModel(
         reconfigureResponses { it.copy(model = model) }
 
     override suspend fun updateWorkingDirectory(workingDirectory: String): Unit = executionMutex.withLock {
-        check(workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
-            "Workspace is unsynced. Retry workspace sync before changing the working directory."
-        }
         owner.ensureActive()
-        binding.ensureActive()
-        val current = workspace.value ?: settings.value.cwd
+        binding.commandEpoch()
+        val current = settings.value.cwd
         if (workingDirectory == current.path) return@withLock
         updateWorkspaceThroughControl(
             ExecutionConfigurationIntent.Patch.WorkingDirectory(workingDirectory),
@@ -581,43 +527,17 @@ internal class RpcAgentViewModel(
             targetCwd = targetCwd,
             targetProviderConfig = targetProviderConfig,
         )
-        return observeWorkspaceWrite { binding.reconfigureExecution(request) }
+        return awaitExecutionCommit(binding.reconfigureExecution(request))
     }
 
-    private suspend fun observeWorkspaceWrite(
-        write: suspend () -> ReconfigureAgentExecutionResult,
+    private suspend fun awaitExecutionCommit(
+        result: ReconfigureAgentExecutionResult,
     ): ReconfigureAgentExecutionResult {
-        val result = try {
-            write()
-        } catch (failure: BusinessCallException) {
-            if (failure.failure is BusinessCallFailure.Unconfirmed && binding.hasWorkspaceApi) {
-                val refreshFailure = refreshWorkspaceAfterAmbiguousWrite()
-                val message = if (refreshFailure == null) {
-                    "Could not confirm the execution reconfiguration; refreshed the current workspace."
-                } else {
-                    "Could not confirm the execution reconfiguration; workspace refresh failed: ${refreshFailure.frontendDiagnostic()}"
-                }
-                throw IllegalStateException("$message ${failure.frontendDiagnostic()}", failure).also {
-                    if (refreshFailure != null && refreshFailure !== failure) it.addSuppressed(refreshFailure)
-                }
-            }
-            throw failure
-        }
         currentCoroutineContext().ensureActive()
         owner.ensureActive()
         binding.ensureActive()
-        when (result) {
-            is ReconfigureAgentExecutionResult.Updated -> {
-                if (binding.latestIndex.value < result.commitIndex) {
-                    binding.latestIndex.first { it >= result.commitIndex }
-                }
-                applyConfirmedWorkspaceUpdate(result.workspace)
-            }
-            is ReconfigureAgentExecutionResult.Rejected -> {
-                if (result.reason == ReconfigureAgentExecutionRejection.BaselineMismatch && binding.hasWorkspaceApi) {
-                    refreshWorkspaceAfterAmbiguousWrite()
-                }
-            }
+        if (result is ReconfigureAgentExecutionResult.Updated && binding.latestIndex.value < result.commitIndex) {
+            binding.latestIndex.first { it >= result.commitIndex }
         }
         return result
     }
@@ -631,13 +551,15 @@ internal class RpcAgentViewModel(
             .firstOrNull { it.environmentId.value == targetEnvironmentId }
             ?.displayName
             ?.takeIf(String::isNotBlank)
-        val targetLabel = displayName?.let { "$it:$targetCwd" } ?: targetCwd
-        return result.message?.takeIf(String::isNotBlank) ?: result.reason.toUserMessage(targetLabel)
-    }
-
-    override suspend fun setAcpConfigOption(configId: String, value: String) {
-        val result = applyAcpConfigOption(configId, value)
-        if (result is RuntimeConfigurationResult.Rejected) error(result.message)
+        val targetLabel = formatWorkspaceDirectory(displayName ?: UnknownEnvironmentLabel, targetCwd)
+        result.message?.takeIf(String::isNotBlank)?.let { return it }
+        val headline = result.reason.configurationMessage()
+        return when (result.reason) {
+            ReconfigureAgentExecutionRejection.InvalidPath,
+            ReconfigureAgentExecutionRejection.NotDirectory,
+            ReconfigureAgentExecutionRejection.DirectoryUnavailable -> "$headline $targetLabel"
+            else -> headline
+        }
     }
 
     override suspend fun updateWorkspace(
@@ -646,22 +568,18 @@ internal class RpcAgentViewModel(
         targetEnvironmentId: String,
         targetWorkingDirectory: String,
     ): AgentCwd = executionMutex.withLock {
-        check(workspaceSyncState.value is AgentWorkspaceSyncState.Synced) {
-            "Workspace is unsynced. Retry workspace sync before changing the working directory."
-        }
         owner.ensureActive()
-        binding.ensureActive()
+        binding.commandEpoch()
         val current = settings.value
-        val observed = workspace.value ?: current.cwd
+        val observed = current.cwd
         val staged = validPending()
         val displayed = staged?.target ?: observed
         if (displayed.environmentId != expectedEnvironmentId || displayed.path != expectedWorkingDirectory) {
-            if (binding.hasWorkspaceApi) refreshWorkspaceAfterAmbiguousWrite()
             error("The working directory changed. Open the picker again.")
         }
         val target = AgentCwd(targetEnvironmentId, targetWorkingDirectory)
         if (current.runner.providerConfig is AgentProviderConfig.Acp && target.environmentId != observed.environmentId) {
-            pending.value = PendingWorkspace(target, observed, current.cwd, current.runner.providerConfig)
+            pending.value = PendingWorkspace(target, observed, current.runner.providerConfig)
             return@withLock target
         }
         if (staged != null) pending.compareAndSet(staged, null)
@@ -672,27 +590,11 @@ internal class RpcAgentViewModel(
     private suspend fun updateWorkspaceThroughControl(
         patch: ExecutionConfigurationIntent.Patch,
         target: AgentCwd,
-    ): AgentCwd = when (val result = observeWorkspaceWrite {
-        binding.applyExecutionPatch(patch, checkOwner = owner::ensureActive)
-    }) {
+    ): AgentCwd = when (val result = awaitExecutionCommit(
+        binding.applyExecutionPatch(patch, checkOwner = owner::ensureActive),
+    )) {
         is ReconfigureAgentExecutionResult.Updated -> result.workspace
         is ReconfigureAgentExecutionResult.Rejected -> error(rejectionMessage(result, target.environmentId, target.path))
-    }
-
-    private suspend fun refreshWorkspaceAfterAmbiguousWrite(): Throwable? {
-        val startedGeneration = currentWorkspaceGeneration()
-        return try {
-            val refreshed = binding.getWorkspace()
-            applyWorkspaceReadIfCurrent(refreshed, startedGeneration)
-            onWorkspaceReadSuccess()
-            null
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (refreshFailure: Throwable) {
-            currentCoroutineContext().ensureActive()
-            onWorkspaceReadFailure(refreshFailure, startedGeneration)
-            refreshFailure
-        }
     }
 
     override suspend fun updateReasoningEffort(reasoningEffort: ReasoningEffort): Unit =
@@ -752,19 +654,18 @@ internal class RpcAgentViewModel(
 
     private inner class ShellView(
         override val sessionId: Int,
-        override val arguments: ExecCommandArguments,
+        override val arguments: SpawnTerminalArguments,
         val ref: EnvironmentTerminalRef,
-        val registrationNonce: String,
         initialExitCode: Int?,
+        initialCompleted: Boolean,
     ) : AgentShellSession {
         val observedExit = MutableStateFlow(initialExitCode)
+        val observedCompleted = MutableStateFlow(initialCompleted)
         override val exitCode: StateFlow<Int?> = observedExit.asStateFlow()
-        override val completed: StateFlow<Boolean> = exitCode.projectState { it != null }
+        override val completed: StateFlow<Boolean> = observedCompleted.asStateFlow()
 
         private fun isRegistered(): Boolean = mutableShells.value[sessionId] === this &&
-            binding.environmentTerminals.value[sessionId]?.let {
-                it.registrationNonce == registrationNonce && it.ref == ref
-            } == true
+            binding.environmentTerminals.value[sessionId]?.ref == ref
 
         private suspend fun requireRegistered() {
             currentCoroutineContext().ensureActive()
@@ -790,7 +691,7 @@ internal class RpcAgentViewModel(
         }
 
         override fun close() {
-            if (!isRegistered() || exitCode.value != null) return
+            if (!isRegistered() || completed.value) return
             operate(requiresCore = false) {
                 if (isRegistered() && binding.environmentTerminals.value[sessionId]?.status == EnvironmentTerminalStatus.Running) {
                     try {
@@ -846,36 +747,19 @@ private fun computeExecutionUnavailable(
     }
 }
 
-private fun EnvironmentTerminalSummary.toExecCommandArguments(): ExecCommandArguments {
+private fun EnvironmentTerminalSummary.toSpawnTerminalArguments(): SpawnTerminalArguments {
     val cleanName = buildString {
         for (ch in name.ifBlank { command }) {
             if (ch in '\u0000'..'\u001f' || ch in '\u007f'..'\u009f' || ch == '\u2028' || ch == '\u2029') append(' ')
             else append(ch)
         }
     }.trim().ifBlank { "Terminal" }
-    val parsedShell = shell?.let { raw -> raw.shellTypeOrNull()?.let { Shell(it, Path(raw)) } }
-    return ExecCommandArguments(
-        command = command,
+    return SpawnTerminalArguments(
+        cmd = command.ifBlank { cleanName },
         name = cleanName,
+        timeout = 0L,
+        notifyOnExit = false,
         workdir = cwd,
-        shell = parsedShell,
-        yieldTimeMillis = 0L,
+        shell = this.shell,
     )
-}
-
-private fun ReconfigureAgentExecutionRejection.toUserMessage(targetLabel: String): String = when (this) {
-    ReconfigureAgentExecutionRejection.BaselineMismatch -> "Session state changed before reconfiguration. Try again."
-    ReconfigureAgentExecutionRejection.AgentBusy -> "Cannot reconfigure execution while a turn or tool is active."
-    ReconfigureAgentExecutionRejection.PendingAskUnanswered -> "Answer pending user questions before reconfiguring execution."
-    ReconfigureAgentExecutionRejection.InvalidPath -> "Invalid directory: $targetLabel"
-    ReconfigureAgentExecutionRejection.NotDirectory -> "Not a directory: $targetLabel"
-    ReconfigureAgentExecutionRejection.DirectoryUnavailable -> "Could not validate directory: $targetLabel"
-    ReconfigureAgentExecutionRejection.UnknownEnvironment -> "The selected environment is unknown."
-    ReconfigureAgentExecutionRejection.EnvironmentOffline -> "The selected environment is offline."
-    ReconfigureAgentExecutionRejection.EnvironmentRevoked -> "The selected environment has been revoked."
-    ReconfigureAgentExecutionRejection.ProviderUnavailable -> "The selected LLM provider is unavailable."
-    ReconfigureAgentExecutionRejection.AcpClientUnavailable -> "The selected ACP client profile is unavailable."
-    ReconfigureAgentExecutionRejection.AcpEnvironmentMismatch -> "The selected ACP client belongs to a different environment."
-    ReconfigureAgentExecutionRejection.CompactionFailed -> "Could not compact session history for reconfiguration."
-    ReconfigureAgentExecutionRejection.Unsupported -> "Execution reconfiguration is not supported for this Agent."
 }

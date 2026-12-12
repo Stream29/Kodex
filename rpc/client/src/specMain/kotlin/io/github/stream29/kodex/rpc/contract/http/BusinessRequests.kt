@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.rpc.contract.http
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
@@ -32,6 +34,8 @@ public object BusinessParameters {
     @Serializable public data class SubscriptionStream(public val ref: SubscriptionStreamRef)
     @Serializable public data class Catalog(public val includeArchived: Boolean)
     @Serializable public data class Provider(public val providerId: String)
+    @Serializable public data class AcpClient(public val clientId: String)
+    @Serializable public data class Environment(public val environmentId: EnvironmentId)
     @Serializable public data class Output(
         public val agentId: AgentId, public val nonce: Long, public val textKey: TextKey, public val offset: UInt,
     )
@@ -46,6 +50,7 @@ public object BusinessRequests {
     @Serializable public data class StartOAuth(public val target: OAuthTarget)
     @Serializable public data class FrontendError(public val message: String?)
     @Serializable public data class ProviderId(public val providerId: String)
+    @Serializable public data class RefreshAcpClientUsage(public val maxAgeSeconds: Long? = null)
     @Serializable public data class McpServer(public val serverName: String)
     @Serializable public data class McpEnabled(public val serverName: String, public val enabled: Boolean)
     @Serializable public data class RevokeEnvironment(public val environmentId: EnvironmentId)
@@ -69,7 +74,14 @@ public object BusinessRequests {
         public val serverName: String, public val toolName: String, public val arguments: JsonObject = JsonObject(emptyMap()),
     )
     @Serializable public data class HistoryBoundary(public val untilExclusive: Int, public val expectedCacheNonce: Long)
-    @Serializable public data class CompleteAgent(public val expectedInvocationId: String? = null)
+    @Serializable public data class CompleteAgent(
+        public val outcome: AgentCompletionOutcome,
+        public val reason: String? = null,
+        public val expectedInvocationId: String? = null,
+    ) {
+        public constructor(expectedInvocationId: String? = null) :
+            this(AgentCompletionOutcome.Success, expectedInvocationId = expectedInvocationId)
+    }
     @Serializable public data class HistoryCount(
         public val cacheNonce: Long,
         public val fromInclusive: Int,
@@ -119,13 +131,10 @@ public object BusinessRequests {
         public val id: String,
         public val cwd: String? = null,
     )
-    @Serializable public data class SetAcpConfigOption(
-        public val configId: String,
-        public val value: String,
-    )
     @Serializable public data class RenameSession(
         public val name: String,
     )
+    @Serializable public data class SessionName(public val name: String?)
     @Serializable public data class ControlSubmission(
         public val command: TurnControl,
         /** Optional live invocation fence for child-originated Steer submissions. */

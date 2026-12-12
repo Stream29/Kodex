@@ -23,11 +23,11 @@ public interface WorkGroupHistoryItemViewModel : HistoryItemViewModel {
 
     public val state: StateFlow<WorkGroupHistoryItemState>
 
-    /** Requests `Collapsed -> Expanding -> Expanded`; all other states are unchanged. */
+    /** Requests `Collapsed|Failed -> Expanding -> Expanded`; all other states are unchanged. */
     public fun expand()
 
     /**
-     * Releases nested child ViewModels via `Expanding|Expanded -> Collapsed`. Collapsing
+     * Releases nested child ViewModels via `Expanding|Expanded|Failed -> Collapsed`. Collapsing
      * [WorkGroupHistoryItemState.Expanding] also cancels its loading Job.
      */
     public fun collapse()
@@ -79,8 +79,18 @@ public sealed interface WorkGroupHistoryItemState {
         }
     }
 
-    /** Nested-child loading failed; the View renders the red error fallback. */
-    public data class Failed(public val failure: HistoryReadFailure) : WorkGroupHistoryItemState
+    /**
+     * Nested-child loading failed; the View renders the error fallback with retry and collapse.
+     * @throws IllegalArgumentException if [elapsed] is negative or infinite.
+     */
+    public data class Failed(
+        public val failure: HistoryReadFailure,
+        public val elapsed: Duration = Duration.ZERO,
+    ) : WorkGroupHistoryItemState {
+        init {
+            requireHistoryItemElapsed(elapsed)
+        }
+    }
 }
 
 internal fun requireNewestFirstChildren(

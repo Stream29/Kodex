@@ -39,8 +39,6 @@ import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellType
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.io.files.Path
@@ -114,7 +112,6 @@ val agentContextProjectionTest by testSuite {
                 fixture.settings.value = ProjectionContextSettings(
                     agentsHome = fixture.agentsHome,
                     kodexHome = fixture.kodexHome,
-                    shell = Shell(ShellType.Zsh, Path("/bin/zsh")),
                 )
                 val current = storage.getSettingsAt(storage.latestIndex())
                 assertTrue(execution.state.compareAndSetSettings(current, current.copy(requestUserInputMode = RequestUserInputMode.NoQuestion)))
@@ -128,11 +125,11 @@ val agentContextProjectionTest by testSuite {
 
                 assertEquals(listOf(null, null), requests.map { it.previousResponseId })
                 assertTrue(requests[0].input.contextText().contains("first instructions"))
-                assertTrue(requests[0].input.contextText().contains("<shell>bash</shell>"))
+                assertFalse(requests[0].input.contextText().contains("<shell>"))
                 assertTrue(requests[0].input.developerText().contains("kodex ask (create | list | get)"))
                 assertTrue(requests[1].input.contextText().contains("second instructions"))
                 assertTrue(requests[1].input.contextText().contains("updated project instructions"))
-                assertTrue(requests[1].input.contextText().contains("<shell>zsh</shell>"))
+                assertFalse(requests[1].input.contextText().contains("<shell>"))
                 assertFalse(requests[1].input.developerText().contains("kodex ask (create | list | get)"))
                 assertEquals(visibleToolSpecs(), requests[0].tools)
                 assertEquals(visibleToolSpecs(), requests[1].tools)
@@ -284,7 +281,6 @@ private fun contextFixture(name: String): ContextFixture {
             ProjectionContextSettings(
                 agentsHome = agentsHome,
                 kodexHome = kodexHome,
-                shell = Shell(ShellType.Bash, Path("/bin/bash")),
             ),
         ),
     )
@@ -293,7 +289,6 @@ private fun contextFixture(name: String): ContextFixture {
 private data class ProjectionContextSettings(
     override val agentsHome: Path,
     override val kodexHome: Path,
-    override val shell: Shell,
     override val codexHome: Path = Path(kodexHome, "codex-home"),
     override val sources: AgentContextSourceSettings = AgentContextSourceSettings(),
 ) : AgentContextSettings

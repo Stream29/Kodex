@@ -12,7 +12,7 @@ import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabMenuPlacement
 import io.github.stream29.kodex.cli.historyindex.*
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.*
 import kotlin.test.*
@@ -144,7 +144,7 @@ private class OverlayShell : SidebarShellInteraction {
 
 private class OverlayProcess : AgentShellSession {
     override val sessionId = 1
-    override val arguments = ExecCommandArguments("test", name = "Inspect overlay fixture", yieldTimeMillis = 10_000)
+    override val arguments = SpawnTerminalArguments("test", name = "Inspect overlay fixture", timeout = 0, notifyOnExit = false)
     override val completed = MutableStateFlow(false)
     override val exitCode = MutableStateFlow<Int?>(null)
     override suspend fun readOutput(offset: ULong, limit: UInt): Nothing = error("Unexpected shell read")

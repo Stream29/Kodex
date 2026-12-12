@@ -108,7 +108,7 @@ val newSessionDefaultsViewModelTest by testSuite {
         }
     }
 
-    test("staged Automatic excludes every ACP client and persists only with a concrete Responses provider") {
+    test("staged Automatic excludes ACP clients and can switch to Automatic provider") {
         runTest {
             val ports = acpDefaultsPorts()
             val original = ports.defaults.value
@@ -124,11 +124,10 @@ val newSessionDefaultsViewModelTest by testSuite {
                 assertTrue(ports.executionAdmissions.isEmpty())
                 vm.selectAcpClient(staged.revision, "bound")
                 vm.selectAcpClient(staged.revision, "other")
-                vm.updateProvider(staged.revision, null)
                 vm.updateProvider(staged.revision, "non-llm")
                 assertTrue(ports.executionAdmissions.isEmpty())
-                vm.updateProvider(staged.revision, "responses")
-                val expected = AgentProviderSelection.Responses(providerId = "responses", model = OpenAiModelId("target"))
+                vm.updateProvider(staged.revision, null)
+                val expected = KodexNewSessionSettings().providerConfig
                 assertEquals(Triple(original, null, expected), ports.executionAdmissions.single())
                 assertNull(vm.state.value.pendingEnvironment)
                 assertEquals(original, ports.defaults.value)
@@ -162,9 +161,11 @@ val newSessionDefaultsViewModelTest by testSuite {
                 ports.environments.value = hosts
                 ports.result = false
                 vm.selectAcpClient(staged.revision, "other")
-                assertEquals(staged.pendingEnvironment, vm.state.value.pendingEnvironment)
+                assertNull(vm.state.value.pendingEnvironment)
+                assertEquals("Defaults writes are closed.", ports.failures.single().message)
                 ports.result = true
-                vm.selectAcpClient(staged.revision, "other")
+                vm.updateDefaultEnvironment(vm.state.value.revision, "env-2")
+                vm.selectAcpClient(vm.state.value.revision, "other")
                 val expected = AgentProviderConfig.Acp("other", mapOf("mode" to "default"))
                 assertEquals(Triple(original, "env-2", expected), ports.executionAdmissions.last())
                 assertEquals(1, ports.pending.size)
@@ -249,10 +250,9 @@ val newSessionDefaultsViewModelTest by testSuite {
                 ports.failure = expected
                 vm.updateModel(0, OpenAiModelId("failed"))
                 assertEquals(listOf<Throwable>(expected), ports.failures)
-                assertSame(ports.operationFailure, vm.operationFailure)
-                assertTrue(vm.operationFailure.value)
+                assertTrue(ports.operationFailure.value)
                 vm.dismissOperationFailure()
-                assertFalse(vm.operationFailure.value)
+                assertFalse(ports.operationFailure.value)
                 ports.failure = CancellationException("cancel")
                 assertFailsWith<CancellationException> { vm.updateServiceTier(0, ServiceTier.Fast) }
                 assertEquals(1, ports.failures.size)
@@ -297,14 +297,14 @@ private fun catalog(id: String, models: List<ModelInfo>) = ProviderCatalogEntry(
         baseUrl = "https://relay.example/v1",
         updatedAt = Instant.fromEpochMilliseconds(0L),
     ),
-    models = models,
+    baseModels = models,
     catalogStatus = ModelCatalogStatus(ModelCatalogSource.Remote, models.size),
 )
 
 private class DefaultsPorts : NewSessionDefaultsDependencies {
     override val defaults = MutableStateFlow(KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("current"))))
     override val providerCatalogs = MutableStateFlow<List<ProviderCatalogEntry>>(emptyList())
-    override val operationFailure = MutableStateFlow(false)
+    val operationFailure = MutableStateFlow(false)
     override val environments = MutableStateFlow<List<EnvironmentDescriptor>>(emptyList())
     override val acpClients = MutableStateFlow<List<AcpClientConfig>>(emptyList())
     val admissions = mutableListOf<Pair<String, Pair<Any?, Any?>>>()
@@ -319,11 +319,11 @@ private class DefaultsPorts : NewSessionDefaultsDependencies {
         expected: Any?,
         requested: Any?,
         apply: (KodexNewSessionSettings) -> KodexNewSessionSettings,
-    ): Boolean {
+    ) {
         failure?.let { throw it }
+        check(result) { "Defaults writes are closed." }
         admissions += field to (expected to requested)
-        if (result) pending += { defaults.value = apply(defaults.value) }
-        return result
+        pending += { defaults.value = apply(defaults.value) }
     }
 
     fun drain() {
@@ -335,16 +335,16 @@ private class DefaultsPorts : NewSessionDefaultsDependencies {
         expected: KodexNewSessionSettings,
         environmentId: String?,
         providerConfig: AgentProviderSelection,
-    ): Boolean {
+    ) {
         failure?.let { throw it }
+        check(result) { "Defaults writes are closed." }
         executionAdmissions += Triple(expected, environmentId, providerConfig)
-        if (result) pending += {
+        pending += {
             val current = defaults.value
             if (current.defaultEnvironmentId == expected.defaultEnvironmentId && current.providerConfig == expected.providerConfig) {
                 defaults.value = current.copy(defaultEnvironmentId = environmentId, providerConfig = providerConfig)
             }
         }
-        return result
     }
 
     override fun admitModel(expected: OpenAiModelId, requested: OpenAiModelId) =

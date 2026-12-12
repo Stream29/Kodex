@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.OutlinedTextField
@@ -10,12 +11,17 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.settings.contract.AccessPasskeyRegistrationException
 import io.github.stream29.kodex.app.ui.SettingsRenderer
 import io.github.stream29.kodex.app.ui.UiActionRole
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.settings.AccessSettingsRenderer
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
@@ -29,13 +35,10 @@ private class ComposeAccessSettingsRenderer(override val fields: SettingsRendere
     override val hasPasskeyRegistration: Boolean get() = hasNativePasskeyRegistration()
 
     @Composable
-    override fun PasswordField(label: String, value: String, onChange: (String) -> Unit) {
-        OutlinedTextField(
-            value = value, onValueChange = onChange, modifier = Modifier.fillMaxWidth(),
-            label = { UiText(label) }, singleLine = true,
-            visualTransformation = PasswordVisualTransformation(),
-            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
-        )
+    override fun PasswordField(
+        label: String, value: String, autoFocus: Boolean, readOnly: Boolean, onChange: (String) -> Unit,
+    ) {
+        BrowserPasswordField(label, value, autoFocus, readOnly, onChange)
     }
 
     @Composable
@@ -52,18 +55,44 @@ private class ComposeAccessSettingsRenderer(override val fields: SettingsRendere
 }
 
 @Composable
+internal fun BrowserPasswordField(
+    label: String, value: String, autoFocus: Boolean, readOnly: Boolean, onChange: (String) -> Unit,
+) {
+    OutlinedTextField(
+        value = value, onValueChange = onChange,
+        modifier = rememberInitialFocusModifier(autoFocus, enabled = true).fillMaxWidth(),
+        label = { UiText(label) }, singleLine = true, readOnly = readOnly,
+        shape = RoundedCornerShape(6.dp), visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+    )
+}
+
+@Composable
 internal fun ComposeCopyableText(
     fields: SettingsRenderer,
     value: String,
     copyLabel: String,
 ) {
-    val result = remember(value) { mutableStateOf<Boolean?>(null) }
-    SelectionContainer { UiText(value) }
-    fields.Action(copyLabel, { copyAccessText(value) { copied -> result.value = copied } }, true, false, UiActionRole.Normal)
-    when (result.value) {
-        true -> UiText("Copied.", UiTextRole.Supporting)
-        false -> UiText("Clipboard unavailable. Select and copy the text above.", UiTextRole.Supporting)
-        null -> Unit
+    key(value) {
+        val scope = rememberCoroutineScope()
+        var copyJob by remember { mutableStateOf<Job?>(null) }
+        var copied by remember { mutableStateOf<Boolean?>(null) }
+        SelectionContainer { UiText(value) }
+        fields.Action(copyLabel, {
+            copyJob?.cancel()
+            copyJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                copied = copyBrowserText(value)
+                if (copied == true) {
+                    delay(2_000)
+                    copied = null
+                }
+            }
+        }, true, false, UiActionRole.Normal)
+        when (copied) {
+            true -> UiText("Copied.", UiTextRole.Supporting)
+            false -> UiText("Clipboard unavailable. Select and copy the text above.", UiTextRole.Supporting)
+            null -> Unit
+        }
     }
 }
 
@@ -84,14 +113,3 @@ private external fun hasNativePasskeyRegistration(): Boolean
     }""",
 )
 private external fun registerNativePasskey(label: String, done: (String) -> Unit)
-
-@JsFun(
-    """(value, done) => {
-        try {
-            if (navigator.clipboard && navigator.clipboard.writeText) {
-                navigator.clipboard.writeText(value).then(() => done(true), () => done(false));
-            } else { done(false); }
-        } catch (_) { done(false); }
-    }""",
-)
-private external fun copyAccessText(value: String, done: (Boolean) -> Unit)

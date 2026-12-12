@@ -23,9 +23,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCurs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableCommandExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
@@ -51,14 +51,13 @@ import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalStart
-import io.github.stream29.kodex.tool.unifiedexec.TerminalExecutionStatus
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecClient
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecOutput
-import io.github.stream29.kodex.tool.unifiedexec.UnifiedExecProcessSession
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalClient
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalProcessSession
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalStart
+import io.github.stream29.kodex.tool.spawnterminal.TerminalExecutionStatus
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
@@ -131,7 +130,7 @@ val sessionAwaitEventTest by testSuite {
                 val pending = assertIs<PendingSpawnTerminalAwait>(parked().events.single())
                 assertEquals(terminal.id, pending.terminalId)
                 assertEquals(clock.now() + 5.seconds, pending.timeoutAt)
-                assertTrue(commits(AgentCommitType.ToolCommandExecution).isEmpty())
+                assertTrue(commits(AgentCommitType.ToolSpawnTerminal).isEmpty())
                 val followUp = userMessage("User interruption")
                 enqueue(TurnControl.Steer("interrupt", epoch(), listOf(followUp)))
                 drain()
@@ -500,8 +499,8 @@ private class SessionFixture(
 
     suspend fun commits(type: AgentCommitType) = storage.getCommitsIn(0..storage.latestIndex(), setOf(type)).map { it.commit }
 
-    suspend fun commandOutput() = assertIs<StableCommandExecutionResult.Output>(
-        assertIs<StableCommandExecution>(commits(AgentCommitType.ToolCommandExecution).single()).result,
+    suspend fun commandOutput() = assertIs<StableSpawnTerminalResult.Output>(
+        assertIs<StableSpawnTerminal>(commits(AgentCommitType.ToolSpawnTerminal).single()).result,
     ).value
 
     suspend fun awaitOutput() = assertIs<StableAwaitEventResult.Output>(
@@ -528,14 +527,13 @@ private class SessionFixture(
     }
 }
 
-private class FixtureTerminal : UnifiedExecClient {
+private class FixtureTerminal : SpawnTerminalClient {
     val id = EnvironmentTerminalRef.random()
     val starts = mutableListOf<SpawnTerminalArguments>()
     val snapshots = mutableListOf<Boolean>()
     var status = TerminalExecutionStatus.Running
     var start: suspend (SpawnTerminalArguments) -> SpawnTerminalStart = { SpawnTerminalStart(id, null) }
-    override val activeSessions = MutableStateFlow<Map<EnvironmentTerminalRef, UnifiedExecProcessSession>>(emptyMap())
-    override suspend fun execCommand(arguments: ExecCommandArguments): Nothing = error("Unexpected exec_command")
+    override val activeSessions = MutableStateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>>(emptyMap())
     override fun close() = Unit
 
     override suspend fun spawnTerminal(arguments: SpawnTerminalArguments): SpawnTerminalStart {
@@ -547,14 +545,14 @@ private class FixtureTerminal : UnifiedExecClient {
     fun exitEvent(args: SpawnTerminalArguments) =
         StableTerminalExitedEvent(terminalId = id, name = args.name, command = args.cmd, exitCode = 0)
 
-    fun output(timedOut: Boolean = false) = UnifiedExecOutput(
+    fun output(timedOut: Boolean = false) = SpawnTerminalOutput(
         chunkId = "fixture", wallTimeSeconds = 0.0, originalTokenCount = 1, output = "fixture",
         terminalId = id, status = status, exitCode = if (status == TerminalExecutionStatus.Exited) 0 else null, timedOut = timedOut,
     )
 
     override suspend fun snapshotTerminal(
         terminalId: EnvironmentTerminalRef, maxOutputTokens: Long, startedAt: Instant, timedOut: Boolean,
-    ): UnifiedExecOutput {
+    ): SpawnTerminalOutput {
         assertEquals(id, terminalId)
         assertEquals(starts.single().maxOutputTokens, maxOutputTokens)
         snapshots += timedOut

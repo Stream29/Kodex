@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.workingdirectory
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryDraft
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
+import io.github.stream29.kodex.app.workingdirectory.contract.isEnvironmentUnavailable
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.coroutines.CancellationException
@@ -51,7 +52,7 @@ private class DefaultWorkspaceDirectoryViewModel(
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
-            mutableDraft.value = previous.copy(error = failure.message ?: "Could not browse this environment.")
+            mutableDraft.value = previous.copy(error = "Could not browse environment $environmentId: ${failure.directoryDiagnostic()}")
             return
         }
         mutableDraft.value = WorkspaceDirectoryDraft(environmentId, next)
@@ -66,11 +67,8 @@ private class DefaultWorkspaceDirectoryViewModel(
     override suspend fun select(expectedPicker: DirectoryPickerViewModel, directory: String): Boolean {
         val previous = draft.value
         if (!isActive || previous.submitting || previous.picker !== expectedPicker) return false
-        // Some non-cloud callers have no environment inventory. A switch always needs one.
-        if (canChangeEnvironment && (previous.environmentId.isNotEmpty() || environments.value.isNotEmpty()) &&
-            !isOnline(previous.environmentId)
-        ) {
-            mutableDraft.value = previous.copy(error = "The selected environment is not online.")
+        if (isEnvironmentUnavailable(previous.environmentId, environments.value)) {
+            mutableDraft.value = previous.copy(error = "Environment ${previous.environmentId} is not online.")
             return false
         }
         mutableDraft.value = previous.copy(submitting = true, error = null)
@@ -84,9 +82,9 @@ private class DefaultWorkspaceDirectoryViewModel(
             throw cancelled
         } catch (failure: Exception) {
             if (isActive) {
-                val safeMessage = failure.message?.trim()?.takeIf(String::isNotEmpty)
-                    ?: "Could not change the working directory."
-                mutableDraft.value = previous.copy(error = safeMessage)
+                mutableDraft.value = previous.copy(
+                    error = "Could not change the working directory on ${previous.environmentId} to $directory: ${failure.directoryDiagnostic()}",
+                )
             }
             return false
         }

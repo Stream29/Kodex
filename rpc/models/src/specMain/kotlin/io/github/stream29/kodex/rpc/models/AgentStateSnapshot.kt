@@ -102,7 +102,7 @@ public object OutputPresentation {
     public data class UnknownDiagnostic(public val payload: JsonElement)
 }
 
-/** The eight durable phases at one history position. Live execution is reported by TurnState. */
+/** Durable phases at one history position. Live execution is reported by TurnState. */
 @Serializable
 public sealed interface AgentStateSnapshot {
     @Serializable @SerialName("empty")
@@ -116,6 +116,9 @@ public sealed interface AgentStateSnapshot {
 
     @Serializable @SerialName("assistant_final")
     public data object AssistantFinal : AgentStateSnapshot
+
+    @Serializable @SerialName("error")
+    public data object Error : AgentStateSnapshot
 
     @Serializable @SerialName("tool_pending")
     public data class ToolPending(public val events: List<PendingRecord>) : AgentStateSnapshot {

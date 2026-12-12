@@ -96,9 +96,14 @@ val wakeupOutboxWorkerTest by testSuite(compartment = { TestCompartment.RealTime
             db.transaction { exec("ALTER TABLE pg_wakeup_outbox ADD CONSTRAINT reject_original CHECK (command_id NOT LIKE '%:original')") }
             assertFailsWith<PostgresFailure> { recordSnapshot(original) }
             assertEquals(beforeCommit, storage.currentHead())
+            assertFailsWith<PostgresFailure> {
+                storage.addPendingIfAt(turn.revertClock, turn.turnClock, original, Clock.System.now())
+            }
+            assertEquals(beforeCommit, storage.currentHead())
             assertTrue(db.wakeups().isEmpty())
             db.transaction { exec("ALTER TABLE pg_wakeup_outbox DROP CONSTRAINT reject_original") }
-            recordSnapshot(original)
+            val added = storage.addPendingIfAt(turn.revertClock, turn.turnClock, original, Clock.System.now())
+            assertEquals(beforeCommit.headIndex + 1, added)
             val originalRow = db.wakeups().single()
             val originalId = awaitTimeoutCommandId(turn.revertClock, original.callId)
             assertEquals(StoredWakeup(agent, originalId, deadline, originalRow.payload), originalRow)

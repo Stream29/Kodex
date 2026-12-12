@@ -16,6 +16,10 @@ let view;
 let registering = false;
 
 class DisplayError extends Error {}
+class TemporarySessionError extends DisplayError {}
+
+const temporarySessionStatus = (status) => status === 502 || status === 503 || status === 504;
+const temporaryFetchError = (error) => ["TypeError", "TimeoutError", "AbortError"].includes(error?.name);
 
 const maxAuthResponseBytes = 65_536;
 const secretFields = /^(?:authorization|proxy[-_]?authorization|(?:set[-_])?cookie|kodex_(?:desktop_)?session|(?:[a-z]+[-_])*(?:password|token|secret)|(?:access|refresh|device|enrollment|client|id|bearer|api)token|(?:client|cookie)secret|api[-_]?key|(?:authorization|bootstrap|device|user)[-_]?code|(?:pkce[-_]?)?code[-_]?verifier|challenge|credential|rawId|clientDataJSON|attestationObject|authenticatorData|signature|userHandle)$/i;
@@ -82,7 +86,7 @@ function responseDiagnostic(value, secrets, depth = 0) {
     }).join("\n");
 }
 
-async function readAuthJson(response) {
+async function readAuthJson(response, sampleProxy = false) {
     const reader = response.body?.getReader();
     const decoder = new TextDecoder("utf-8", { fatal: true });
     let text = "";
@@ -111,13 +115,16 @@ async function readAuthJson(response) {
     try {
         return JSON.parse(text);
     } catch (error) {
+        const sample = sampleProxy && /^(text\/html|text\/plain)(?:;|$)/i.test(response.headers.get("Content-Type") || "") &&
+            !/\b(?:authorization|bearer|cookie|kodex_session|password|token|secret|verifier|api[_-]?key)\b|\bkdx_|\bsk-/i.test(text)
+            ? `\n${text.slice(0, 512)}` : "";
         // Some browser parsers include a verbatim source excerpt in SyntaxError.message.
         // Preserve grammar/position information, not the potentially credential-bearing excerpt.
         const reason = error.message.split(/,? (?:["'`]|.*? is not valid JSON)/)[0];
         const location = error.message.match(/\b(?:at position \d+(?: \(line \d+ column \d+\))?|(?:at )?line \d+ column \d+)\b/)?.[0];
         const grammar = /^(?:JSON\.parse:|Unexpected|Expected|Unterminated|No number|Bad|Missing|End of data)\b/i.test(reason)
             ? reason : "Invalid JSON";
-        throw new DisplayError(`${error.name}: ${grammar}${location && !grammar.includes(location) ? ` (${location})` : ""}`);
+        throw new DisplayError(`${error.name}: ${grammar}${location && !grammar.includes(location) ? ` (${location})` : ""}${sample}`);
     }
 }
 
@@ -139,10 +146,12 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
             headers: post ? { "Accept": "application/json", "Content-Type": "application/json" }
                 : { "Accept": "application/json" },
             body: post ? JSON.stringify(body) : undefined,
-            signal: AbortSignal.timeout?.(10_000),
+            signal: AbortSignal.timeout?.(sessionProbe ? 15_000 : 10_000),
         });
     } catch (error) {
-        throw withDiagnostic(`${failureMessage()}\n${url.pathname}: request failed`, error, secrets);
+        const diagnostic = withDiagnostic(`${failureMessage()}\n${url.pathname}: request failed`, error, secrets);
+        if (sessionProbe && temporaryFetchError(error)) throw new TemporarySessionError(diagnostic.message);
+        throw diagnostic;
     }
 
     if (response.ok && !readJson && !sessionProbe) {
@@ -158,10 +167,15 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
     };
     let result;
     try {
-        result = await readAuthJson(response);
+        result = await readAuthJson(response, sessionProbe && temporarySessionStatus(response.status));
     } catch (error) {
         const diagnostic = describe(error instanceof DisplayError ? error.message : errorDiagnostic(error, secrets));
-        if (sessionProbe && !hostManaged && response.status === 401) return { authenticated: false, diagnostic };
+        if (sessionProbe && response.status === 401) {
+            return { authenticated: false, hostAuthenticationRejected: hostManaged, diagnostic };
+        }
+        if (sessionProbe && (temporarySessionStatus(response.status) || (response.ok && temporaryFetchError(error)))) {
+            throw new TemporarySessionError(diagnostic);
+        }
         throw new DisplayError(diagnostic);
     }
     secretValues(result, secrets);
@@ -172,9 +186,15 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
         const desktop = result?.hostManagedAuth === true || result?.host_managed_auth === true;
         if (desktop) {
             hostManaged = true;
-            if (!workspace) return { hostManaged: true };
+            if (!workspace && response.ok) return { hostManaged: true };
         }
-        if (!hostManaged && response.status === 401) return { ...result, authenticated: false, diagnostic: describe(detail) };
+        if (response.status === 401) {
+            return {
+                ...result, authenticated: false,
+                hostAuthenticationRejected: hostManaged,
+                diagnostic: describe(detail),
+            };
+        }
         if (response.ok && typeof result?.authenticated === "boolean") {
             if (workspace && result.authenticated &&
                 (typeof result.business_protocol !== "string" || !result.business_protocol.trim())) {
@@ -183,7 +203,12 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
             if (workspace && result.authenticated && result.token_label != null && typeof result.token_label !== "string") {
                 throw new DisplayError(describe("Invalid session response: 'token_label' must be a string or null."));
             }
-            return result.authenticated ? result : { ...result, diagnostic: detail ? describe(detail) : undefined };
+            return {
+                ...result,
+                hostAuthenticationRejected: hostManaged && !result.authenticated,
+                diagnostic: result.authenticated ? result.diagnostic
+                    : hostManaged || detail ? describe(detail) : undefined,
+            };
         }
         if (response.ok) throw new DisplayError(describe("Invalid session response: 'authenticated' must be a boolean."));
     } else if (response.ok) {
@@ -193,6 +218,7 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
         }
         return result;
     }
+    if (sessionProbe && temporarySessionStatus(response.status)) throw new TemporarySessionError(describe(detail));
     throw new DisplayError(describe(detail));
 }
 
@@ -213,11 +239,18 @@ async function workspaceSession() {
             protocol: status.authenticated ? status.business_protocol : "",
             tokenLabel: status.authenticated ? (status.token_label ?? null) : null,
             hostManaged,
+            transientUnavailable: false,
+            hostAuthenticationRejected: status.hostAuthenticationRejected === true,
             backendUrl: hostManaged ? publicBackendUrl(status.backend_url) : null,
-            failure: hostManaged && !status.authenticated ? status.diagnostic ?? "Desktop host session is not authenticated." : null,
+            failure: hostManaged && !status.authenticated ? status.diagnostic : null,
         };
     } catch (error) {
-        return { hostManaged, failure: error instanceof DisplayError ? error.message : errorDiagnostic(error) };
+        return {
+            authenticated: false, protocol: "", tokenLabel: null, backendUrl: null,
+            hostManaged, hostAuthenticationRejected: false,
+            transientUnavailable: error instanceof TemporarySessionError,
+            failure: error instanceof DisplayError ? error.message : errorDiagnostic(error),
+        };
     }
 }
 
@@ -309,6 +342,7 @@ async function registerPasskey(label) {
 }
 
 function removeGate() {
+    view?.cancelSessionRetry?.();
     view?.conditional?.abort();
     view = undefined;
     shell.replaceChildren();
@@ -341,15 +375,22 @@ function openApp(status) {
     }).catch((error) => {
         app.hidden = true;
         app.replaceChildren();
-        renderGate(null, withDiagnostic("Could not start Kodex Web.", error).message, () => location.reload(), "Reload page");
+        renderGate(null, withDiagnostic("Could not start Kodex Web.", error).message, {
+            isError: true, retry: () => location.reload(), retryLabel: "Reload page",
+        });
     });
+}
+
+function setGateMessage(gate, text, isError = false) {
+    gate.message.setAttribute("role", isError ? "alert" : "status");
+    gate.message.textContent = text;
 }
 
 function submitWith(gate, operation) {
     if (gate.busy) return;
     gate.busy = true;
     gate.conditional?.abort();
-    gate.message.textContent = "";
+    setGateMessage(gate, "");
     const buttons = gate.card.querySelectorAll("button");
     buttons.forEach((button) => { button.disabled = true; });
     return (async () => {
@@ -357,8 +398,8 @@ function submitWith(gate, operation) {
             await operation();
         } catch (error) {
             if (gate === view) {
-                gate.message.textContent = error instanceof DisplayError ? error.message
-                    : withDiagnostic("Could not sign in. Try again.", error).message;
+                setGateMessage(gate, error instanceof DisplayError ? error.message
+                    : withDiagnostic("Could not sign in. Try again.", error).message, true);
             }
         } finally {
             gate.busy = false;
@@ -413,12 +454,12 @@ async function conditionalPasskey(loginView) {
     } catch (error) {
         // Show genuine failures without interrupting password sign-in or reporting our own cancellation.
         if (!abort.signal.aborted && loginView === view && !loginView.busy && !loginView.message.textContent) {
-            loginView.message.textContent = error instanceof DisplayError ? error.message : withDiagnostic(passkeyFailure(), error).message;
+            setGateMessage(loginView, error instanceof DisplayError ? error.message : withDiagnostic(passkeyFailure(), error).message, true);
         }
     }
 }
 
-function renderGate(status, message = "", retry = () => probe(true), retryLabel = "Check session again") {
+function renderGate(status, message = "", { isError = false, retry = () => probe(true), retryLabel = "Check session again" } = {}) {
     removeGate();
     browserAuthenticated = false;
     delete globalThis.kodexRegisterPasskey;
@@ -427,12 +468,15 @@ function renderGate(status, message = "", retry = () => probe(true), retryLabel 
     const find = (id) => card.querySelector(`#${id}`);
     const gate = view = { card, message: find("auth-message"), busy: false };
     if (!status || status.authenticated) find("auth-title").textContent = "Kodex Web";
-    gate.message.textContent = message;
+    setGateMessage(gate, message, isError);
     find("device-note").hidden = !deviceCode || !status || status.authenticated;
     const retryButton = find("auth-retry");
     retryButton.hidden = !retry;
     retryButton.textContent = retryLabel;
-    retryButton.addEventListener("click", () => submitWith(gate, retry));
+    retryButton.addEventListener("click", () => {
+        gate.cancelSessionRetry?.();
+        return submitWith(gate, retry);
+    });
 
     if (status && !status.authenticated) {
         const password = find("password-login");
@@ -468,7 +512,7 @@ function renderGate(status, message = "", retry = () => probe(true), retryLabel 
                 try {
                     await confirmedLogin(await post("login/password", { username, password }, passwordFailure));
                 } catch (error) {
-                    await probe(true, withDiagnostic("Setup completed. Sign in to continue.", error).message);
+                    await probe(true, withDiagnostic("Setup completed. Sign in to continue.", error).message, true);
                 }
             });
         });
@@ -489,17 +533,35 @@ function renderGate(status, message = "", retry = () => probe(true), retryLabel 
     shell.append(card);
     shell.hidden = false;
     if (!find("passkey-login").hidden) void conditionalPasskey(gate);
+    return gate;
 }
 
-async function probe(useExistingSession, notice) {
+async function probe(useExistingSession, notice, isError = false, retryDelay = 1_000) {
     try {
         const status = await session();
         if (status.hostManaged || (status.authenticated && useExistingSession)) openApp(status);
-        else if (status.authenticated) renderGate(status, notice || "A browser session is available.", () => probe(true), "Continue to Kodex");
-        else renderGate(status, [notice, status.diagnostic].filter(Boolean).join("\n"));
+        else if (status.authenticated) renderGate(status, notice || "A browser session is available.", {
+            isError, retryLabel: "Continue to Kodex",
+        });
+        else renderGate(status, [notice, status.diagnostic].filter(Boolean).join("\n"), { isError });
     } catch (error) {
-        renderGate(null, [notice, error instanceof DisplayError ? error.message
-            : withDiagnostic("Could not reach the Kodex backend.", error).message].filter(Boolean).join("\n"));
+        const gate = renderGate(null, [notice, error instanceof DisplayError ? error.message
+            : withDiagnostic("Could not reach the Kodex backend.", error).message].filter(Boolean).join("\n"), {
+            isError: true, retry: () => probe(true, notice, isError),
+        });
+        if (error instanceof TemporarySessionError) {
+            const wake = () => {
+                gate.cancelSessionRetry();
+                if (view === gate) void submitWith(gate, () =>
+                    probe(useExistingSession, notice, isError, Math.min(retryDelay * 2, 15_000)));
+            };
+            const timer = setTimeout(wake, retryDelay);
+            globalThis.addEventListener?.("online", wake);
+            gate.cancelSessionRetry = () => {
+                clearTimeout(timer);
+                globalThis.removeEventListener?.("online", wake);
+            };
+        }
     }
 }
 
@@ -528,8 +590,8 @@ globalThis.kodexBrowserAuth = {
             let resolve;
             const promise = new Promise((continueApp) => { resolve = continueApp; });
             signInWaiter = { resolve, promise };
-            renderGate(null, "Checking Kodex session…", null);
-            void probe(false, reason || "");
+            renderGate(null, "Checking Kodex session…", { retry: null });
+            void probe(false, reason || "", Boolean(reason));
         }
         return signInWaiter.promise;
     },

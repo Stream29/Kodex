@@ -5,6 +5,10 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -18,6 +22,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
@@ -63,6 +68,7 @@ import org.jetbrains.exposed.v1.jdbc.update
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
@@ -157,6 +163,45 @@ private suspend fun checkSparseFamily(
 }
 
 val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("settings patch updates catalog activity without overwriting the independent root title") {
+        withIsolatedPostgresDatabaseSuspend { db ->
+            db.seedRootZero()
+            val seen = mutableListOf<Set<AgentCommitType>?>()
+            val storage = PostgresAgentStorage.open(db, AgentId(0), onHistoryChanged = { seen += it })
+            val settings = pgSettings("initial")
+            storage.initialize(settings)
+            db.transaction {
+                SessionsTable.update({ SessionsTable.rootAgentId eq 0 }) { it[name] = "Persisted title" }
+            }
+            seen.clear()
+            val (before, turn) = storage.beginTurn()
+            val timestamp = Instant.parse("2026-12-12T00:00:00Z")
+            val trailing = listOf(StableMessageCommit("Note"))
+            val index = assertNotNull(storage.patchSettingsIfAt(
+                turn.revertClock, trailingCommits = trailing, timestamp = timestamp,
+            ) { it.copy(name = "New title") })
+            assertEquals(before.headIndex + 1, index)
+            assertEquals(index, storage.latestIndexFlow.value)
+            val (name, updatedAt) = db.transaction {
+                val row = SessionsTable.select(SessionsTable.name, SessionsTable.updatedAt)
+                    .where { SessionsTable.rootAgentId eq 0 }.single()
+                row[SessionsTable.name] to row[SessionsTable.updatedAt]
+            }
+            assertEquals("Persisted title", name)
+            assertEquals(timestamp, updatedAt)
+            assertEquals(settings.cwd, storage.getWorkspace())
+            assertNull(storage.patchSettingsIfAt(turn.revertClock, timestamp = timestamp) { null })
+            val trailingIndex = storage.patchSettingsIfAt(
+                turn.revertClock, trailingCommits = trailing, timestamp = timestamp,
+            ) { null }
+            assertEquals(index + 1, trailingIndex)
+            assertEquals(
+                listOf(setOf(AgentCommitType.SettingsSnapshot, AgentCommitType.MessageCommit), AgentCommitType.MessageCommitTypes),
+                seen.toList(),
+            )
+        }
+    }
+
     test("same-index settings invalidation and compaction continuation groups round-trip") {
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seedRootZero()
@@ -237,6 +282,36 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
+    test("a fenced child error commits failure, ask cancellation and one parent notification") {
+        withIsolatedPostgresDatabaseSuspend { db ->
+            db.seedRootZero()
+            val child = AgentId(1)
+            db.transaction { insertTestAgent(1, root = 0, parent = 0) }
+            val storage = PostgresAgentStorage.open(db, child)
+            storage.createAskUser(questions)
+            val (_, frontier) = storage.beginTurn()
+            val reason = "First diagnostic line\n" + "full failure detail ".repeat(250) + "\nLast line"
+            val index = storage.commitIfAt(
+                frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
+                listOf(StableError(reason)), Clock.System.now(),
+            )
+            assertEquals(StableError(reason), storage.getCommitExact(index).single().commit)
+            assertEquals(
+                AskUserCancellationReason.AgentCompleted,
+                storage.getAskUsersAt(storage.currentHead().headIndex).single().cancelled?.reason,
+            )
+            db.transaction {
+                val status = AgentsTable.select(AgentsTable.completionStatus).where { AgentsTable.agentId eq child.value }
+                    .single()[AgentsTable.completionStatus]
+                assertEquals("failure", status)
+                val payload = WakeupOutboxTable.select(WakeupOutboxTable.payloadJson)
+                    .where { WakeupOutboxTable.agentId eq 0 }.single()[WakeupOutboxTable.payloadJson]
+                val notification = TurnControlJson.decodeFromString(TurnControl.serializer(), payload) as TurnControl.Steer
+                assertEquals(listOf(StableSubagentCompletedEvent(child, AgentCompletionOutcome.Failure, reason)), notification.events)
+            }
+        }
+    }
+
     test("in-transaction AskUser cancellation rolls back or commits with the caller's child update") {
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seedRootZero()
@@ -253,7 +328,7 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
 
             val failure = assertFailsWith<IllegalStateException> {
                 db.transaction {
-                    AgentsTable.update({ AgentsTable.agentId eq childId.value }) { it[completed] = true }
+                    AgentsTable.update({ AgentsTable.agentId eq childId.value }) { it[completionStatus] = "success" }
                     assertEquals(listOf(cancelled), cancelPendingAskUsersInTransaction(childId, reason, timestamp))
                     error("injected child completion failure")
                 }
@@ -262,12 +337,12 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(before, storage.currentHead())
             assertEquals(listOf(pending), storage.getAskUsersAt(before.headIndex))
             assertFalse(db.transaction {
-                AgentsTable.select(AgentsTable.completed).where { AgentsTable.agentId eq childId.value }
-                    .single()[AgentsTable.completed]
+                AgentsTable.select(AgentsTable.completionStatus).where { AgentsTable.agentId eq childId.value }
+                    .single()[AgentsTable.completionStatus] != null
             })
 
             db.transaction {
-                AgentsTable.update({ AgentsTable.agentId eq childId.value }) { it[completed] = true }
+                AgentsTable.update({ AgentsTable.agentId eq childId.value }) { it[completionStatus] = "success" }
                 assertEquals(listOf(cancelled), cancelPendingAskUsersInTransaction(childId, reason, timestamp))
                 assertTrue(cancelPendingAskUsersInTransaction(childId, reason).isEmpty())
             }
@@ -275,8 +350,8 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(after, storage.currentHead())
             assertEquals(listOf(cancelled), storage.getAskUsersAt(after.headIndex))
             assertTrue(db.transaction {
-                AgentsTable.select(AgentsTable.completed).where { AgentsTable.agentId eq childId.value }
-                    .single()[AgentsTable.completed]
+                AgentsTable.select(AgentsTable.completionStatus).where { AgentsTable.agentId eq childId.value }
+                    .single()[AgentsTable.completionStatus] == "success"
             })
             assertEquals(before.headIndex, storage.latestIndexFlow.value)
             assertTrue(storage.cancelPendingAskUsers(reason).isEmpty())

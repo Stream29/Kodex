@@ -19,16 +19,9 @@ public actual fun SessionTitleSettingsContent(
     key(viewModel) {
         UiColumn {
             renderer.Section(title = "Title generation") {
-                renderer.Toggle(
-                    label = "Automatic session title",
-                    checked = state.enabled,
-                    onChange = viewModel::setEnabled,
-                    enabled = true,
-                    supportingText = null,
-                )
                 val selectedProviderId = state.providerId
                 val providerChoices = buildList {
-                    add(UiChoiceOption("", "Default (auto)"))
+                    add(UiChoiceOption("", "Disabled"))
                     state.providerOptions.forEach { provider ->
                         add(UiChoiceOption(provider.id, provider.choiceLabel()))
                     }
@@ -44,11 +37,11 @@ public actual fun SessionTitleSettingsContent(
                     onSelect = { selected ->
                         viewModel.setProviderId(selected.takeIf(String::isNotBlank))
                     },
-                    enabled = state.enabled,
-                    supportingText = when {
-                        !state.enabled -> "Available when automatic session titles are enabled."
-                        state.selectedProviderUnavailable -> "Selected provider is unavailable. Choose another provider."
-                        else -> "Provider used to generate automatic session titles."
+                    enabled = true,
+                    supportingText = if (state.selectedProviderUnavailable) {
+                        "The selected provider is unavailable. Choose another provider or disable title generation."
+                    } else {
+                        "Applies to all sessions, whether they use Responses or ACP."
                     },
                 )
                 renderer.Choice(
@@ -59,12 +52,8 @@ public actual fun SessionTitleSettingsContent(
                     onSelect = { selected ->
                         state.modelOptions.firstOrNull { it.value == selected }?.let(viewModel::setModel)
                     },
-                    enabled = state.enabled,
-                    supportingText = if (state.enabled) {
-                        null
-                    } else {
-                        "Available when automatic session titles are enabled."
-                    },
+                    enabled = selectedProviderId != null,
+                    supportingText = null,
                 )
                 renderer.Choice(
                     fieldKey = TitleChoiceField.Reasoning.name,
@@ -74,7 +63,7 @@ public actual fun SessionTitleSettingsContent(
                     onSelect = { selected ->
                         state.reasoningOptions.firstOrNull { it.wireName == selected }?.let(viewModel::setReasoningEffort)
                     },
-                    enabled = state.enabled,
+                    enabled = selectedProviderId != null,
                     supportingText = "Reasoning effort used to generate automatic session titles.",
                 )
             }

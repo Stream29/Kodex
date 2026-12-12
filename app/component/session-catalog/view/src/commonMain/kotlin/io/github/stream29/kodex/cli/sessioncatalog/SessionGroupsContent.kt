@@ -22,10 +22,9 @@ public actual fun SessionGroupsContent(
     val failure = rememberUpdatedState(onFailure)
     val state by viewModel.state.collectAsState()
     val environments by viewModel.environments.collectAsState()
-    val acpClientNames = viewModel.acpClientNames?.collectAsState()?.value.orEmpty()
     LaunchedEffect(viewModel) { viewModel.observeGroups(snapshotFlow { focused.value }) { failure.value(it) } }
     SessionCatalogPanel(
-        "Sessions", remember(state, focus, environments, acpClientNames) { state.rows(focus, environments, acpClientNames) },
+        "Sessions", remember(state, focus, environments) { state.rows(focus, environments) },
         state.showArchived, state.showScheduled, viewModel::setShowArchived, viewModel::setShowScheduled,
         renderer, viewModel, onFailure, viewModel::requestNewSession,
         onToggleGroup = { viewModel.toggleGroup(it, focused.value) },
@@ -73,12 +72,12 @@ internal fun SessionCatalogPanel(
         onToggleGroup, { key -> runCommand { newSession?.invoke(key.environmentId, key.cwd) } },
         onToggleLimit,
         { row -> runCommand { if (isCurrent(row)) { menu = null; actions.open(row.entry.rootAgentId) } } },
-        { row, origin -> if (origin.isPlaced && isCurrent(row)) menu = SessionGroupMenu(row, origin) },
+        { row, origin -> if (origin.isPlaced && isCurrent(row)) menu = SessionGroupMenu(row.entry.rootAgentId, origin) },
         onToggleEnvironment, { id -> runCommand { newSession?.invoke(id, null) } },
         onToggleTaskEnvironment,
     )
     menu?.let { captured ->
-        val row = rows.filterIsInstance<SessionGroupRow.Entry>().firstOrNull { it.entry.rootAgentId == captured.row.entry.rootAgentId }
+        val row = rows.firstNotNullOfOrNull { (it as? SessionGroupRow.Entry)?.takeIf { row -> row.entry.rootAgentId == captured.id } }
         val valid = row != null && captured.origin.isPlaced
         fun dismiss() { if (menu === captured) menu = null }
         LaunchedEffect(captured, valid) { if (!valid) dismiss() }
@@ -91,10 +90,11 @@ internal fun SessionCatalogPanel(
             renderer.ContextMenu(row, captured.origin, ::dismiss,
                 onRename = { consume(actions::rename) },
                 onToggleArchived = { consume { actions.setArchived(it, !row.entry.archived) } },
-                onDelete = if (row.entry.running) null else ({ consume(actions::requestDelete) }),
+                onCompleteFailed = { consume(actions::completeFailed) },
+                onDelete = if (canDeleteSession(row.entry.running)) ({ consume(actions::requestDelete) }) else null,
             )
         }
     }
 }
 
-private class SessionGroupMenu(val row: SessionGroupRow.Entry, val origin: SessionCatalogMenuOrigin)
+private class SessionGroupMenu(val id: AgentId, val origin: SessionCatalogMenuOrigin)

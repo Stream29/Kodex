@@ -95,7 +95,7 @@ val backendServicesPersistenceJvmTest by testSuite(compartment = { TestCompartme
                     codexHome = Path(root, "codex"),
                     agentsHome = Path(root, "agents"),
                     defaults = defaultBackendSettings().copy(
-                        sessionTitle = SessionTitleSettings(enabled = false),
+                        sessionTitle = SessionTitleSettings(),
                         newSession = KodexNewSessionSettings(providerConfig = FixtureProvider.toSelection().copy(providerId = null)),
                     ),
                     providerRepository = testLlmProviderRepository(),

@@ -45,7 +45,7 @@ val indexHistoryReadTest by testSuite {
         val retry = storage.commit(StableRetry(1, "retry"))
         val empty = storage.appendMessageCommit("empty").index
         val last = storage.appendMessageCommit("flat tail").index
-        val error = storage.commit(StableError("error"))
+        val error = storage.commit(StableRetry(2, "second retry"))
         val trailing = storage.commit(historyWork(3))
         val counted = CountingHistoryStorage(storage)
         val full = counted.readHistoryPage(trailing, trailing)

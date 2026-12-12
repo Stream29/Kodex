@@ -11,13 +11,19 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
+import io.github.stream29.kodex.app.settings.contract.settingsDiagnostic
+import io.github.stream29.kodex.app.ui.UiAction
+import io.github.stream29.kodex.app.ui.UiActionRole
+import io.github.stream29.kodex.app.ui.UiActions
 import io.github.stream29.kodex.app.ui.UiColumn
 import io.github.stream29.kodex.app.ui.UiEditor
+import io.github.stream29.kodex.app.ui.UiProse
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.UiTextRole
 import io.github.stream29.kodex.cli.sessionrename.SessionRenamePresentation
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 
 @Composable
@@ -26,6 +32,7 @@ public actual fun SessionRenameContent(
     onSubmitted: () -> Unit,
     presentation: SessionRenamePresentation,
     onFailure: (Throwable) -> Unit,
+    onDismissRequest: () -> Unit,
     frame: @Composable (content: @Composable () -> Unit) -> Unit,
 ) {
     val draft by viewModel.draftName.collectAsState()
@@ -37,29 +44,58 @@ public actual fun SessionRenameContent(
         UiColumn {
             UiText("Rename session", UiTextRole.Title)
             key(viewModel) {
-                var cursor by remember { mutableStateOf(draft.length) }
+                val cursor = remember { IntArray(1) { draft.length } }
+                var error by remember { mutableStateOf<String?>(null) }
+                var submitting by remember { mutableStateOf(false) }
+                val submit: () -> Unit = {
+                    if (viewModel.isActive && !submitting && viewModel.draftName.value.isNotBlank()) {
+                        submitting = true
+                        error = null
+                        scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            try {
+                                viewModel.rename()
+                                ensureActive()
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: Throwable) {
+                                ensureActive()
+                                if (viewModel.isActive) {
+                                    error = failure.settingsDiagnostic("Rename session")
+                                    reportFailure(failure)
+                                }
+                                return@launch
+                            } finally {
+                                submitting = false
+                            }
+                            if (viewModel.isActive) currentOnSubmitted()
+                        }
+                    }
+                }
                 UiEditor(
                     text = draft,
-                    cursorOffset = cursor.coerceIn(0, draft.length),
+                    cursorOffset = cursor[0].coerceIn(0, draft.length),
                     label = if (presentation == SessionRenamePresentation.Labeled) "Session name" else "",
                     autoFocus = true,
                     multiline = false,
+                    maximumLines = 1,
+                    readOnly = submitting,
                     onChange = { text, offset ->
-                        cursor = offset
+                        cursor[0] = offset
+                        error = null
                         viewModel.updateDraftName(text)
                         null
                     },
-                    onSubmit = { _, _ ->
-                        if (viewModel.draftName.value.isNotBlank()) {
-                            scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                                try { viewModel.rename() }
-                                catch (cancelled: CancellationException) { throw cancelled }
-                                catch (failure: Throwable) { reportFailure(failure); return@launch }
-                                if (viewModel.isActive) currentOnSubmitted()
-                            }
-                        }
+                    onSubmit = { text, _ ->
+                        if (viewModel.draftName.value != text) viewModel.updateDraftName(text)
+                        submit()
                     },
                 )
+                error?.let { UiProse(it, UiTextRole.Error) }
+                UiActions {
+                    UiAction("Cancel", onClick = onDismissRequest)
+                    UiAction(if (submitting) "Saving…" else "Save", onClick = submit,
+                        enabled = draft.isNotBlank() && !submitting, role = UiActionRole.Primary)
+                }
             }
         }
     }

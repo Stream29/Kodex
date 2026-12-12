@@ -19,4 +19,5 @@ public data class OpenAiResponseHeaders(
     public val requestId: String?,
     public val failure: OpenAiFailureDiagnostic? = null,
     public val httpStatus: Int? = null,
+    public val retryAfter: OpenAiRetryAfter? = null,
 )

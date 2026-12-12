@@ -123,9 +123,9 @@ public class PostgresAcpClientConfigStore(
                 // Check the live binding without enforcing a hard FK on historical Revert/Fork.
                 val hasActiveReference = conn.prepareStatement(
                     """
-                    SELECT 1 FROM agents a JOIN sessions s ON s.root_agent_id = a.root_agent_id
+                    SELECT 1 FROM agents a JOIN agents root ON root.agent_id = a.root_agent_id
                     WHERE a.provider_config->>'type' = 'acp' AND a.provider_config->>'clientConfigId' = ?
-                      AND NOT s.archived AND NOT a.completed
+                      AND root.completion_status IS NULL AND a.completion_status IS NULL
                     LIMIT 1
                     """.trimIndent(),
                 ).use { ps ->

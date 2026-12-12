@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import com.github.ajalt.clikt.core.BaseCliktCommand
 import com.github.ajalt.clikt.core.Context
+import com.github.ajalt.clikt.core.UsageError
 import com.github.ajalt.clikt.core.context
 import com.github.ajalt.clikt.core.subcommands
 import com.github.ajalt.clikt.parameters.groups.OptionGroup
@@ -102,6 +103,8 @@ public class WebCommand : KodexLeafCommand(
     "Serve the embedded Web UI on loopback and open the system browser against a Kodex Cloud Backend.",
 ) {
     public val backend: CloudBackendOptions by CloudBackendOptions()
+
+    override fun validate(): Unit = backend.requireDesktopTokenEndpoint()
 }
 
 public enum class CliAppEngine { Default, Chrome, System }
@@ -124,4 +127,10 @@ public class AppCommand : KodexLeafCommand(
     }.default(CliAppEngine.Default)
 
     public val backend: CloudBackendOptions by CloudBackendOptions()
+
+    override fun validate(): Unit = backend.requireDesktopTokenEndpoint()
+}
+
+private fun CloudBackendOptions.requireDesktopTokenEndpoint() {
+    if (token != null && backendUrl == null) throw UsageError("--token requires --backend-url.")
 }

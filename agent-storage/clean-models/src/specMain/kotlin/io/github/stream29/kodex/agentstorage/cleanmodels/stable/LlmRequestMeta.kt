@@ -70,9 +70,15 @@ public sealed interface LlmRequestMeta : AgentCommit {
         override val contextWindowTokens: Long? = null,
         @SerialName("timing_scope")
         public val timingScope: ResponseTimingScope = ResponseTimingScope.ModelResponse,
+        /** Time from sending the successful HTTP attempt to its first valid SSE event. */
+        @SerialName("ttft_ns")
+        public val ttftNanoseconds: Long? = null,
     ) : LlmRequestMeta {
         init {
             require(elapsedNanoseconds > 0) { "Response elapsed_ns must be positive." }
+            require(ttftNanoseconds == null || ttftNanoseconds > 0) {
+                "Response ttft_ns must be positive when present."
+            }
             require(outputTokens >= 0) { "Response output_tokens must be nonnegative." }
             require(contextWindowTokens == null || contextWindowTokens > 0) {
                 "Response context_window_tokens must be positive when present."

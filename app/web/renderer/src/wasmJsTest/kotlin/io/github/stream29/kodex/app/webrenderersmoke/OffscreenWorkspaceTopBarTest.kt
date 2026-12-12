@@ -231,13 +231,13 @@ val offscreenWorkspaceTopBarTest by testSuite {
                 assertFalse(sessionSettings().isFocused)
 
                 scene.contextText("Spare Agent")
-                scene.settle { scene.hasText("Close Agent tab") }
-                scene.click("Close Agent tab")
+                scene.settle { scene.hasText("Close tab") }
+                scene.click("Close tab")
                 scene.settle { !scene.hasText("Spare Agent") }
                 assertSame(spare, app.closed.single())
                 scene.contextText("Second session")
-                scene.settle { scene.hasText("Close Agent tab") }
-                scene.click("Close Agent tab")
+                scene.settle { scene.hasText("Close tab") }
+                scene.click("Close tab")
                 scene.settle { !scene.hasText("Second session") }
                 assertSame(second, app.closed.last())
                 assertSame(builtIn, app.navigation.value.selectedTab)

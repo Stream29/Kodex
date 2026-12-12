@@ -6,6 +6,9 @@ import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.redactMcpDiagnostic
 import io.github.stream29.kodex.openai.CallToolResult
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
+import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
@@ -84,6 +87,8 @@ public sealed interface EnvironmentControlFrame {
         public val osPlatform: OsPlatform,
         public val hostname: String,
         public val capabilities: EnvironmentCapabilities,
+        public val discoveredShells: List<AutoDetectedShell> = emptyList(),
+        public val hostDefaultShell: String? = null,
     ) : EnvironmentControlFrame
 
     /**
@@ -163,35 +168,6 @@ public sealed interface EnvironmentControlFrame {
         public val callId: ExecutionCallId,
         public val generation: ConnectionGeneration,
         public val outcome: EnvironmentCallOutcome,
-    ) : EnvironmentControlFrame
-
-    /**
-     * Asynchronous incremental stdout/stderr chunk emitted for a watched background terminal session.
-     */
-    @Serializable
-    @SerialName("terminal_output_push")
-    public data class TerminalOutputPush(
-        public val generation: ConnectionGeneration,
-        public val sessionId: Int,
-        public val registrationNonce: String,
-        public val offset: ULong,
-        public val dataBase64: String,
-        public val omittedByteCount: ULong = 0uL,
-    ) : EnvironmentControlFrame
-
-    /**
-     * Asynchronous push notification emitted when a background terminal session exits on the Agent.
-     */
-    @Serializable
-    @SerialName("terminal_exited_push")
-    public data class TerminalExitedPush(
-        public val generation: ConnectionGeneration,
-        public val agentId: AgentId? = null,
-        public val sessionId: Int,
-        public val registrationNonce: String,
-        public val commandName: String,
-        public val tailOutput: String,
-        public val exitCode: Int,
     ) : EnvironmentControlFrame
 
     /** Complete desired stdio server set for this connection generation. */
@@ -281,33 +257,44 @@ public sealed interface AcpBridgeState {
 @Serializable
 public sealed interface EnvironmentOperation {
     @Serializable
-    @SerialName("exec_command")
-    public data class ExecCommand(
+    @SerialName("spawn_terminal")
+    public data class SpawnTerminal(
+        public val terminalId: EnvironmentTerminalRef,
         public val command: String,
         public val workingDirectory: String,
-        public val shell: String? = null,
-        public val login: Boolean = false,
+        public val shellSpec: ResolvedShellSpec,
+        public val login: Boolean = true,
         public val tty: Boolean = true,
-        public val yieldTimeMillis: Long = 10_000L,
-        public val maxOutputTokens: Int? = null,
     ) : EnvironmentOperation
 
     @Serializable
-    @SerialName("write_stdin")
-    public data class WriteStdin(
-        public val sessionId: Int,
-        public val registrationNonce: String,
+    @SerialName("write_terminal")
+    public data class WriteTerminal(
+        public val terminalId: EnvironmentTerminalRef,
         public val chars: String = "",
-        public val yieldTimeMillis: Long = 250L,
-        public val maxOutputTokens: Int? = null,
         public val closeInput: Boolean = false,
     ) : EnvironmentOperation
 
     @Serializable
-    @SerialName("close_shell_session")
-    public data class CloseShellSession(
-        public val sessionId: Int,
-        public val registrationNonce: String,
+    @SerialName("kill_terminal")
+    public data class KillTerminal(
+        public val terminalId: EnvironmentTerminalRef,
+    ) : EnvironmentOperation
+
+    /**
+     * Credential-free non-terminal one-shot executable invocation (for probes such as `agy usage --json`).
+     *
+     * Runs directly via Layer 0 process execution with `tty = false`, stdin closed immediately,
+     * no Terminals store registration, and no AgentCli token injection.
+     */
+    @Serializable
+    @SerialName("run_one_shot_command")
+    public data class RunOneShotCommand(
+        public val executable: String,
+        public val arguments: List<String> = emptyList(),
+        public val workingDirectory: String = "~",
+        public val timeoutMillis: Long = 20_000L,
+        public val maxOutputBytes: Int = 262_144,
     ) : EnvironmentOperation
 
     @Serializable
@@ -335,6 +322,29 @@ public sealed interface EnvironmentOperation {
     @SerialName("list_directories")
     public data class ListDirectories(
         public val path: String? = null,
+    ) : EnvironmentOperation
+
+    @Serializable
+    @SerialName("list_workspace_entries")
+    public data class ListWorkspaceEntries(
+        public val rootDirectory: String,
+        public val directory: String,
+        public val maxEntries: Int = 500,
+    ) : EnvironmentOperation
+
+    @Serializable
+    @SerialName("read_workspace_file")
+    public data class ReadWorkspaceFile(
+        public val rootDirectory: String,
+        public val path: String,
+        public val maxBytes: Long = 2L * 1024 * 1024,
+    ) : EnvironmentOperation
+
+    @Serializable
+    @SerialName("open_workspace_file_locally")
+    public data class OpenWorkspaceFileLocally(
+        public val rootDirectory: String,
+        public val path: String,
     ) : EnvironmentOperation
 
     /**
@@ -368,6 +378,10 @@ public sealed interface EnvironmentOperation {
     public data class McpReconnect(
         public val serverName: String,
     ) : EnvironmentOperation
+
+    @Serializable
+    @SerialName("probe_shells")
+    public data object ProbeShells : EnvironmentOperation
 }
 
 /**
@@ -381,21 +395,37 @@ public data class DiscoveredContextFile(
     public val content: String,
 )
 
+/** Whether the requested directory was available for discovery of project context. */
+@Serializable
+public enum class ContextWorkingDirectoryStatus {
+    Available,
+    MissingOrNotDirectory,
+}
+
 /**
  * Successful operation payload returned inside [EnvironmentCallOutcome.Succeeded].
  */
 @Serializable
 public sealed interface EnvironmentOperationResult {
     @Serializable
-    @SerialName("shell_output")
-    public data class ShellOutput(
-        public val sessionId: Int?,
-        public val registrationNonce: String?,
-        public val output: String,
+    @SerialName("spawn_terminal_started")
+    public data object SpawnTerminalStarted : EnvironmentOperationResult
+
+    @Serializable
+    @SerialName("write_terminal_accepted")
+    public data object WriteTerminalAccepted : EnvironmentOperationResult
+
+    @Serializable
+    @SerialName("kill_terminal_accepted")
+    public data object KillTerminalAccepted : EnvironmentOperationResult
+
+    @Serializable
+    @SerialName("one_shot_command_output")
+    public data class OneShotCommandOutput(
         public val exitCode: Int?,
-        public val running: Boolean,
-        public val totalBytes: ULong = 0uL,
-        public val originalTokenCount: Long? = null,
+        public val output: String,
+        public val timedOut: Boolean,
+        public val outputTruncated: Boolean,
     ) : EnvironmentOperationResult
 
     @Serializable
@@ -431,10 +461,48 @@ public sealed interface EnvironmentOperationResult {
     ) : EnvironmentOperationResult
 
     @Serializable
+    @SerialName("workspace_directory_listing")
+    public data class WorkspaceDirectoryListing(
+        public val rootDirectory: String,
+        public val directory: String,
+        public val entries: List<WorkspaceEntryMetadata>,
+        public val truncated: Boolean,
+        public val totalCount: Int? = null,
+    ) : EnvironmentOperationResult
+
+    /** Text-based assets use [textContent]; supported web fonts use [dataBase64] with kind Text. */
+    @Serializable
+    @SerialName("workspace_file_content")
+    public data class WorkspaceFileContent(
+        public val canonicalPath: String,
+        public val mimeType: String,
+        public val kind: WorkspaceFilePreviewKind,
+        public val sizeBytes: Long,
+        public val textContent: String? = null,
+        public val dataBase64: String? = null,
+        public val imageWidth: Int? = null,
+        public val imageHeight: Int? = null,
+        public val reason: String? = null,
+    ) : EnvironmentOperationResult
+
+    /** A started launcher accepted the file; the destination application may not have loaded it. */
+    @Serializable
+    @SerialName("local_file_opened")
+    public data class LocalFileOpened(
+        public val started: Boolean,
+        public val message: String? = null,
+    ) : EnvironmentOperationResult
+
+    @Serializable
     @SerialName("environment_context_scanned")
+    @OptIn(ExperimentalSerializationApi::class)
     public data class EnvironmentContextScanned(
+        /** The canonical cwd when available, otherwise the normalized requested path. */
         public val canonicalWorkingDirectory: String,
+        /** Only user-scoped files are returned when the cwd is missing or not a directory. */
         public val files: List<DiscoveredContextFile>,
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        public val workingDirectoryStatus: ContextWorkingDirectoryStatus = ContextWorkingDirectoryStatus.Available,
     ) : EnvironmentOperationResult
 
     @Serializable
@@ -452,6 +520,13 @@ public sealed interface EnvironmentOperationResult {
     @Serializable
     @SerialName("mcp_reconnect_output")
     public data object McpReconnectOutput : EnvironmentOperationResult
+
+    @Serializable
+    @SerialName("shells_probed")
+    public data class ShellsProbed(
+        public val discoveredShells: List<AutoDetectedShell>,
+        public val hostDefaultShell: String? = null,
+    ) : EnvironmentOperationResult
 }
 
 /**

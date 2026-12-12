@@ -53,7 +53,13 @@ internal class CloudTurnStreaming(
             val commits = storage.getCommitExact(head.headIndex, expectedRevertClock = head.revertClock)
             val key = agentId to turn.leaseId
             val final = commits.lastOrNull { it.commit.commitType == AgentCommitType.AssistantMessageFinal }
-            if (final != null) {
+            if (commits.any { it.commit.commitType == AgentCommitType.Error } ||
+                commits.any { it.commit is AskUserSnapshot } &&
+                storage.getLastCommitsIn(0..head.headIndex, AgentCommitType.TurnTerminalTypes, 1, head.revertClock)
+                    .lastOrNull()?.commit?.commitType == AgentCommitType.Error
+            ) {
+                finalMessages.remove(key)
+            } else if (final != null) {
                 finalMessages[key] = CloudNotificationHookEvent.TurnCompleted(agentId, head.revertClock, head.headIndex, final.ordinal)
             } else if (commits.any { it.commit.commitType == AgentCommitType.UserMessage }) {
                 finalMessages.remove(key)
@@ -80,7 +86,10 @@ internal class CloudTurnStreaming(
 
     override suspend fun publishTurnError(agentId: AgentId, error: TurnError) {
         turns.publishTurnError(agentId, error)
+        if (error.kind !in setOf("turn", "stop", "fail_turn")) return
         observeHook {
+            val lease = turns.getTurnState(agentId) as? TurnState.Active
+            if (lease != null) finalMessages.remove(agentId to lease.leaseId)
             val head = PostgresAgentStorage.open(database, agentId).currentHead()
             hooks.tryEmit(CloudNotificationHookEvent.TurnFailed(agentId, head.revertClock, error))
         }

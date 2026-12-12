@@ -6,9 +6,7 @@ import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -94,8 +92,7 @@ val sessionSettingsCasTest by testSuite {
 
     test("equal update succeeds without settings or timestamp writes") {
         val backing = casStorage()
-        val guarded = interceptSettingsWrites(backing) { error("Unexpected settings write") }
-        val agent = settingsAgent(guarded)
+        val agent = settingsAgent(backing)
         val before = backing.getCommitExact(0, AgentCommitType.SettingsTypes).single()
         val current = backing.getSettingsAt(0)
 
@@ -106,24 +103,18 @@ val sessionSettingsCasTest by testSuite {
         assertEquals(0, backing.latestIndex())
     }
 
-    test("competing CAS calls compare the same value but only one appends at that frontier") {
+    test("competing CAS calls compare under the write lock and only one appends") {
         val backing = casStorage()
         val gates = (1..8).associate { "name-$it" to CompletableDeferred<Unit>() }
-        val reached = mutableListOf<String>()
-        val storage = interceptSettingsWrites(backing) { update ->
-            reached += update.name
-            gates.getValue(update.name).await()
-        }
-        val agent = settingsAgent(storage)
         val current = backing.getSettingsAt(0)
         coroutineScope {
             val calls = gates.keys.map { name ->
                 async(start = CoroutineStart.UNDISPATCHED) {
-                    agent.compareAndSetSettings(current, current.copy(name = name))
+                    settingsAgent(interceptSettingsWrites(backing) { gates.getValue(name).await() })
+                        .compareAndSetSettings(current, current.copy(name = name))
                 }
             }
             try {
-                assertEquals(gates.keys.toList(), reached)
                 assertTrue(calls.none { it.isCompleted })
                 assertEquals(0, backing.latestIndex())
 
@@ -185,7 +176,7 @@ val sessionSettingsCasTest by testSuite {
     }
 
     for (revert in listOf(false, true)) {
-        test("${if (revert) "revert" else "new turn"} invalidates a CAS before append even when settings are unchanged") {
+        test("${if (revert) "revert fences" else "new turn preserves"} a CAS when settings are unchanged") {
             val backing = casStorage()
             val release = CompletableDeferred<Unit>()
             val storage = interceptSettingsWrites(backing) { release.await() }
@@ -201,10 +192,9 @@ val sessionSettingsCasTest by testSuite {
                     if (revert) backing.revertTo(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex)
                     else backing.beginTurn()
                     release.complete(Unit)
-                    assertFalse(cas.await())
-                    assertEquals(0, backing.latestIndex())
-                    assertEquals(current, backing.getSettingsAt(0))
-                    assertTrue(agent.compareAndSetSettings(current, current.copy(name = "fresh")))
+                    assertEquals(!revert, cas.await())
+                    assertEquals(if (revert) 0 else 1, backing.latestIndex())
+                    assertEquals(if (revert) current else current.copy(name = "stale"), backing.getSettingsAt(backing.latestIndex()))
                 } finally {
                     cas.cancelAndJoin()
                 }
@@ -386,23 +376,23 @@ val sessionSettingsCasTest by testSuite {
                             completeResponse.complete(Unit)
                         } else {
                             completeResponse.complete(Unit)
-                            assertIs<MainTrackFrontierMismatchException>(running.await().exceptionOrNull())
+                            assertEquals(RequestFinish.Finish, running.await().getOrThrow())
                         }
-                        assertEquals(accepted, storage.currentHead())
-                        assertEquals(AgentState.UserMessage, storage.testState())
+                        assertEquals(accepted.headIndex + if (cancelled) 0 else 1, storage.latestIndex())
+                        assertEquals(if (cancelled) AgentState.UserMessage else AgentState.AssistantFinal, storage.testState())
                         assertEquals(current.responsesRunner.providerConfig.model, requests.single().model)
                         assertEquals(current.instructions, requests.single().instructions)
 
                         assertEquals(RequestFinish.Finish, execution.request())
                         val written = storage.currentHead()
-                        assertEquals(accepted.headIndex + 1, written.headIndex)
+                        assertEquals(accepted.headIndex + if (cancelled) 1 else 2, written.headIndex)
                         assertEquals(AgentState.AssistantFinal, storage.testState())
                         assertEquals(2, requests.size)
                         assertEquals(update.instructions, requests.last().instructions)
                         assertNull(requests.last().previousResponseId)
                         val continuation = storage.latestActiveContinuation(written.revertClock.value, written.headIndex)
                         val cursor = assertIs<ContinuationCursor.Responses>(continuation?.cursor)
-                        assertEquals("turn-state-2", cursor.turnState)
+                        assertEquals(if (cancelled) "turn-state-2" else "turn-state-1", cursor.turnState)
                         assertNull(cursor.previousResponseId)
                         assertEquals(update, storage.getSettingsAt(written.headIndex))
 
@@ -429,17 +419,17 @@ private fun settingsAgent(storage: MutableKodexAgentStorage, clock: Clock = Cloc
 
 private fun interceptSettingsWrites(
     backing: MutableKodexAgentStorage,
-    beforeWrite: suspend (KodexAgentSettings) -> Unit,
+    beforeWrite: suspend () -> Unit,
 ): MutableKodexAgentStorage = object : MutableKodexAgentStorage by backing {
-    override suspend fun commitIfAt(
-        revertClock: RevertClock,
-        turnClock: TurnClock,
-        mainTrackIndex: MainTrackCommitIndex?,
-        commits: List<AgentCommit>,
+    override suspend fun patchSettingsIfAt(
+        expectedRevertClock: RevertClock,
+        expectedTurnClock: TurnClock?,
+        trailingCommits: List<AgentCommit>,
         timestamp: Instant,
-    ): Int {
-        commits.filterIsInstance<KodexAgentSettings>().singleOrNull()?.let { beforeWrite(it) }
-        return backing.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp)
+        transform: (KodexAgentSettings) -> KodexAgentSettings?,
+    ): Int? {
+        beforeWrite()
+        return backing.patchSettingsIfAt(expectedRevertClock, expectedTurnClock, trailingCommits, timestamp, transform)
     }
 }
 
@@ -447,13 +437,8 @@ private fun interceptSettingsReads(
     backing: MutableKodexAgentStorage,
     beforeRead: suspend () -> Unit,
 ): MutableKodexAgentStorage = object : MutableKodexAgentStorage by backing {
-    override suspend fun getLastCommitsIn(
-        range: IntRange,
-        types: Set<AgentCommitType>,
-        limit: Int,
-        expectedRevertClock: RevertClock?,
-    ): List<IndexedAgentCommit> {
-        if (types == AgentCommitType.SettingsTypes) beforeRead()
-        return backing.getLastCommitsIn(range, types, limit, expectedRevertClock)
+    override suspend fun currentHead(): io.github.stream29.kodex.agentstorage.contract.TimelineHead {
+        beforeRead()
+        return backing.currentHead()
     }
 }

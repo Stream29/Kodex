@@ -3,6 +3,11 @@ package io.github.stream29.kodex.app.sessioncatalog
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.test.*
@@ -358,7 +363,7 @@ private val combinations = listOf(Triple(false, false, 1), Triple(true, false, 2
     Triple(false, true, 2), Triple(true, true, 4))
 
 private class CatalogReads : SessionGroupReads {
-    override val environments = defaultSessionCatalogEnvironmentsState()
+    override val environments = MutableStateFlow(listOf(onlineCatalogEnvironment("env")))
     val signal = MutableStateFlow(0L)
     var nonces: Flow<Long> = signal
     var subscriptions = 0
@@ -401,6 +406,15 @@ private class CatalogReads : SessionGroupReads {
     private fun visible(archive: Boolean, scheduled: Boolean) =
         entries.filter { (archive || !it.archived) && (scheduled || !it.hasSchedule) }
 }
+
+internal fun onlineCatalogEnvironment(id: String): EnvironmentDescriptor = EnvironmentDescriptor(
+    environmentId = EnvironmentId(id),
+    displayName = id,
+    osPlatform = OsPlatform.Linux,
+    hostname = id,
+    capabilities = EnvironmentCapabilities(),
+    status = EnvironmentStatus.Online,
+)
 
 private fun entry(
     rootAgentId: AgentId,

@@ -17,12 +17,16 @@ val openAiClientConfigTest by testSuite {
         assertEquals(90_000, config.requestTimeoutMillis)
         assertEquals(600_000, config.imageRequestTimeoutMillis)
         assertEquals(600_000, config.sseSocketTimeoutMillis)
+        assertEquals(75_000, config.sseIdleTimeoutMillis)
         assertEquals(20, config.remoteCompactionMaxRetries)
     }
 
     test("rejects invalid streaming timeout configuration") {
         assertFailsWith<IllegalArgumentException> {
             OpenAiClientConfig(sseSocketTimeoutMillis = 0)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            OpenAiClientConfig(sseIdleTimeoutMillis = 0)
         }
         assertFailsWith<IllegalArgumentException> {
             OpenAiClientConfig(remoteCompactionMaxRetries = -1)
@@ -34,6 +38,7 @@ val openAiClientConfigTest by testSuite {
         assertEquals(120_000, config.imageRequestTimeoutMillis)
         assertEquals(90_000, config.requestTimeoutMillis)
         assertEquals(600_000, config.sseSocketTimeoutMillis)
+        assertEquals(75_000, config.sseIdleTimeoutMillis)
         assertEquals(OpenAiClientRetryConfig(), config.retry)
     }
 

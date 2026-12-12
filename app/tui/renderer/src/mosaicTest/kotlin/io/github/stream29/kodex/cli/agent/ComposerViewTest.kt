@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.agent
 
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -10,14 +11,12 @@ import com.jakewharton.mosaic.terminal.KeyboardEvent
 import com.jakewharton.mosaic.terminal.PasteEvent
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Column
+import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.agent.contract.ComposerFailure
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
-import io.github.stream29.kodex.app.agent.contract.ComposerMode
-import io.github.stream29.kodex.app.agent.contract.ComposerOperation
 import io.github.stream29.kodex.app.agent.contract.ComposerOwnerId
-import io.github.stream29.kodex.app.agent.contract.ComposerRequestInputPresentation
 import io.github.stream29.kodex.app.agent.contract.ComposerState
 import io.github.stream29.kodex.app.agent.contract.ComposerSubmissionState
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
@@ -32,7 +31,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 val composerViewTest by testSuite {
-    test("shared empty and running branches render the input and exact steer hint") {
+    test("shared Composer renders the editor without redundant status") {
         runMosaicTest {
             val empty = RenderComposerModel(ComposerState(ComposerOwnerId("agent-a")))
             val emptySnapshot = setContentAndSnapshot {
@@ -48,7 +47,6 @@ val composerViewTest by testSuite {
                     ownerId = ComposerOwnerId("agent-a"),
                     text = "continue",
                     revision = 4,
-                    running = true,
                 ),
             )
             val runningSnapshot = setContentAndSnapshot {
@@ -56,8 +54,7 @@ val composerViewTest by testSuite {
                     ComposerView(running, columns = 32, rows = 3, newLineKey = NewLineKey.ShiftEnter)
                 }
             }
-            assertTrue("Submit to steer" in runningSnapshot, runningSnapshot)
-            assertEquals(ComposerMode.Running, running.state.value.mode)
+            assertFalse("Submit to steer" in runningSnapshot, runningSnapshot)
 
             val ready = RenderComposerModel(
                 ComposerState(
@@ -73,7 +70,6 @@ val composerViewTest by testSuite {
             }
             assertTrue("ready" in readySnapshot, readySnapshot)
             assertFalse("Submit to steer" in readySnapshot, readySnapshot)
-            assertEquals(ComposerMode.Ready, ready.state.value.mode)
         }
     }
 
@@ -84,7 +80,7 @@ val composerViewTest by testSuite {
                 text = "retry explicitly",
                 revision = 8,
                 submission = ComposerSubmissionState.Failed(
-                    ComposerFailure(ComposerOperation.Submit, "append failed"),
+                    ComposerFailure("append failed"),
                 ),
             ),
         )
@@ -97,14 +93,12 @@ val composerViewTest by testSuite {
             assertFalse("Unable to submit:" in errorSnapshot, errorSnapshot)
             assertTrue("append failed" in errorSnapshot, errorSnapshot)
             assertTrue("retry explicitly" in errorSnapshot, errorSnapshot)
-            assertEquals(ComposerMode.Error, error.state.value.mode)
         }
     }
 
-    test("composer can be focused, edited, and submitted while a question is pending") {
-        val pending = ComposerRequestInputPresentation.Pending(title = "Answer required", questionCount = 3)
+    test("composer can be focused manually, edited and submitted") {
         val model = RenderComposerModel(
-            ComposerState(ownerId = ComposerOwnerId("agent-a"), text = "Follow-u", revision = 9, requestInput = pending),
+            ComposerState(ownerId = ComposerOwnerId("agent-a"), text = "Follow-u", revision = 9),
         )
         runMosaicTest {
             val focusRequester = FocusRequester()
@@ -113,7 +107,7 @@ val composerViewTest by testSuite {
                     ComposerView(model, 48, 4, NewLineKey.ShiftEnter, autoFocus = false, focusRequester = focusRequester)
                 }
             }
-            assertTrue("Input requested: Answer required (3)" in requestSnapshot, requestSnapshot)
+            assertFalse("Input requested:" in requestSnapshot, requestSnapshot)
             assertTrue(focusRequester.requestFocus())
 
             sendKeyEvent(KeyboardEvent('p'.code))
@@ -125,7 +119,6 @@ val composerViewTest by testSuite {
             repeat(4) { if (model.submittedRevisions.isEmpty()) awaitSnapshot() }
             assertEquals(listOf(10L), model.submittedRevisions)
             assertEquals("", model.state.value.text)
-            assertEquals(pending, model.state.value.requestInput)
         }
     }
 
@@ -144,10 +137,11 @@ val composerViewTest by testSuite {
         )
     }
 
-    test("viewport sizing keeps at least one input row and never exceeds available rows") {
+    test("viewport sizing keeps at least one input row, caps at maximum rows, and never exceeds available rows") {
         assertEquals(2, boundedComposerRows(availableRows = 10, desiredRows = 2))
         assertEquals(3, boundedComposerRows(availableRows = 3, desiredRows = 20))
         assertEquals(1, boundedComposerRows(availableRows = 0, desiredRows = 20))
+        assertEquals(ActiveComposerMaximumRows, boundedComposerRows(availableRows = 20, desiredRows = 20))
 
         runMosaicTest {
             val model = RenderComposerModel(
@@ -181,13 +175,11 @@ val composerViewTest by testSuite {
         }
     }
 
-    test("composer omits pending steer preview and inline failure while preserving editing steer hint") {
+    test("composer omits the pending steer preview and redundant hints") {
         val model = RenderComposerModel(
             ComposerState(
                 ownerId = ComposerOwnerId("agent-a"),
                 text = "retained steer",
-                running = true,
-                pendingSteer = listOf(StableUserMessage(listOf(ContentItem.InputText("queued")))),
                 submission = ComposerSubmissionState.Editing,
             ),
         )
@@ -197,7 +189,7 @@ val composerViewTest by testSuite {
                     ComposerView(model, 48, 4, NewLineKey.ShiftEnter)
                 }
             }
-            assertTrue("Submit to steer" in editingSteer, editingSteer)
+            assertFalse("Submit to steer" in editingSteer, editingSteer)
             assertTrue("retained steer" in editingSteer, editingSteer)
             assertFalse("Pending steer (" in editingSteer, editingSteer)
         }
@@ -256,6 +248,8 @@ val composerViewTest by testSuite {
                 setContentAndSnapshot {
                     WithMosaicComponentRenderers {
                         Column {
+                            val state by model.state.collectAsState()
+                            Text(if (state.submission is ComposerSubmissionState.Submitting) "Test: locked" else "Test: unlocked")
                             TuiButton(
                                 label = "Sessions",
                                 modifier = Modifier.onFocusChanged { sessionsFocused = it.isFocused },
@@ -270,7 +264,13 @@ val composerViewTest by testSuite {
                 }
                 assertTrue(requester.requestFocus())
                 model.state.value = model.state.value.copy(submission = ComposerSubmissionState.Submitting("submit"))
-                while ("Submitting…" !in awaitSnapshot()) {}
+                while (true) {
+                    val snapshot = awaitSnapshot()
+                    if ("Test: locked" in snapshot) {
+                        assertFalse("Submitting…" in snapshot)
+                        break
+                    }
+                }
                 assertFalse(sessionsFocused, "Submitting must not move focus to Sessions")
                 sendKeyEvent(KeyboardEvent('x'.code))
                 sendKeyEvent(KeyboardEvent(127))
@@ -279,10 +279,10 @@ val composerViewTest by testSuite {
                 sendPasteEvent(PasteEvent("pasted"))
                 model.state.value = model.state.value.copy(
                     submission = if (failed) ComposerSubmissionState.Failed(
-                        ComposerFailure(ComposerOperation.Submit, "failed"),
+                        ComposerFailure("failed"),
                     ) else ComposerSubmissionState.Editing,
                 )
-                while ("Submitting…" in awaitSnapshot()) {}
+                while ("Test: unlocked" !in awaitSnapshot()) {}
                 assertEquals(emptyList(), model.updatedTexts)
                 assertEquals(emptyList(), model.submittedRevisions)
                 assertEquals("draft", model.state.value.text)

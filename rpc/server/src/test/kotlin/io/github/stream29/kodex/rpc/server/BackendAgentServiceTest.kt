@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.agentsession.contract.AgentCompletionResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
@@ -81,6 +84,7 @@ import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
+import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.emitAll
@@ -164,13 +168,15 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             val created = assertIs<SessionSpawnResult.Created>(f.sessions.spawnSession(inherited))
             assertTrue(created.invocationId.isEmpty())
             val settings = f.repository.storage(created.rootAgentId).getSettingsAt(0)
-            assertEquals("Session ${created.rootAgentId}", settings.name)
+            assertEquals("", settings.name)
+            assertNull(f.agent.getSessionName(created.rootAgentId))
             assertEquals(f.repository.initial.cwd, settings.cwd)
             assertTrue(settings.threadId.isNotBlank())
             val epoch = f.agent.getHead(f.root).revertClock
             val fork = f.sessions.forkAgentHistory(f.root, BusinessRequests.HistoryBoundary(1, epoch.value))
             val forked = f.repository.storage(fork).getSettingsAt(Int.MAX_VALUE)
-            assertEquals("[fork] Root", forked.name)
+            assertEquals("", forked.name)
+            assertEquals("[fork] Root", f.agent.getSessionName(fork))
             assertNotEquals(f.repository.initial.threadId, forked.threadId)
             assertNotEquals(fork, f.sessions.forkAgent(f.root))
             assertEquals(BusinessErrorCode.CACHE_NONCE_MISMATCH, assertFailsWith<AgentOperationRejected> {
@@ -180,6 +186,51 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
                 f.sessions.forkAgentHistory(f.root, BusinessRequests.HistoryBoundary(2, epoch.value))
             }.code)
             assertTrue(f.store.listControlsWithVersion(f.root).commands.isEmpty())
+        }
+    } }
+
+    test("root title changes during an active Turn without writing history and survives revert") { runTest {
+        withAgentServices { f ->
+            f.agent.appendMessageCommit(f.root, "History to revert")
+            val storage = f.repository.storage(f.root)
+            val before = storage.currentHead()
+            val published = f.publishedHeads.toList()
+            f.store.startTurn(f.root, TurnLeaseId("active"))
+
+            f.agent.renameSession(f.root, "  Session 42  ")
+            assertEquals("Session 42", f.agent.getSessionName(f.root))
+            assertEquals("Session 42", f.repository.getEntry(f.root).name)
+            assertFalse(f.repository.compareAndSetDefaultSessionName(f.root, "Generated title"))
+            assertEquals(before, storage.currentHead())
+            assertEquals(published, f.publishedHeads)
+
+            val settings = storage.getSettingsAt(Int.MAX_VALUE)
+            assertEquals("", settings.name)
+            val rejected = assertFailsWith<IllegalArgumentException> {
+                f.agent.compareAndSetSettings(f.root, settings, settings.copy(name = "Wrong authority"))
+            }
+            assertEquals("Use renameSession to rename a Session.", rejected.message)
+            assertEquals(before, storage.currentHead())
+
+            val frontier = storage.currentMainTrackFrontier()
+            val reverted = storage.revertTo(frontier.revertClock, frontier.turnClock, 0)
+            assertEquals(0, reverted.headIndex)
+            assertEquals("Session 42", f.agent.getSessionName(f.root))
+        }
+    } }
+
+    test("session title operations address root Sessions only") { runTest {
+        withAgentServices { f ->
+            val child = f.repository.spawnSubagent(
+                f.root, f.repository.initial.copy(name = "worker"), StableUserMessage(emptyList()),
+            ).agentId
+            assertFailsWith<SessionNotFound> { f.agent.getSessionName(child) }
+            assertFailsWith<SessionNotFound> { f.agent.renameSession(child, "new worker") }
+            assertFailsWith<AgentNotFound> { f.agent.getSessionName(AgentId(Int.MAX_VALUE)) }
+            assertEquals(BusinessErrorCode.INVALID_REQUEST, assertFailsWith<AgentOperationRejected> {
+                f.agent.renameSession(f.root, " \t ")
+            }.code)
+            assertEquals("worker", f.repository.storage(child).getSettingsAt(0).name)
         }
     } }
 
@@ -210,6 +261,17 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             val notices = f.store.listControlsWithVersion(f.root).commands.map { assertIs<TurnControl.Steer>(it) }
             assertEquals(3, notices.map { it.commandId }.distinct().size)
             assertTrue(notices.all { it.events == listOf(StableSubagentCompletedEvent(child)) })
+        }
+    } }
+
+    test("a new child does not inherit a parent's explicit top-level instructions") { runTest {
+        val parentInstructions = "An explicit override for the parent only."
+        withAgentServices(instructions = parentInstructions) { f ->
+            val child = assertIs<SubagentSpawnResult.Created>(f.agent.spawnSubagent(
+                SubagentSpawnRequest(SessionSpawnSource(f.root, "live"), "worker", "do work"),
+            ))
+            assertEquals("", f.repository.storage(child.agentId).getSettingsAt(0).instructions)
+            assertEquals(parentInstructions, f.repository.storage(f.root).getSettingsAt(0).instructions)
         }
     } }
 
@@ -288,7 +350,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             assertTrue(f.acp.retired.isEmpty())
             assertEquals(listOf(StableSubagentCompletedEvent(child)),
                 assertIs<TurnControl.Steer>(f.store.listControlsWithVersion(f.root).commands.single()).events)
-            assertEquals("new", f.agent.setAcpConfigOption(child, "mode", "new").single().currentValue)
+            assertEquals("old", f.agent.getAcpConfigOptions(child).single().currentValue)
             assertTrue(f.repository.records.getValue(child).completed)
             assertTrue(f.store.finishTurnIfIdle(child, lease))
         }
@@ -500,26 +562,25 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     } }
 
-    test("ACP reads and writes use the persisted binding key and completion retires that Agent") { runTest {
+    test("ACP observation uses the persisted binding key and completion retires the child bridge") { runTest {
         val runner = AgentRunnerSettings.fresh(AgentProviderConfig.Acp("profile"))
         withAgentServices(runner = runner) { f ->
             val key = AcpBridgeKey(f.root, f.repository.initial.cwd, "profile")
             assertEquals(listOf(AcpConfigOption("mode", "Mode", currentValue = "old")),
                 f.agent.observeAcpConfigOptions(f.root).first())
             assertEquals(listOf(key), f.acp.observed)
-            assertEquals("new", f.agent.setAcpConfigOption(f.root, "mode", "new").single().currentValue)
-            assertEquals(listOf(Triple(key, "mode", "new")), f.acp.set)
             assertTrue(f.store.listControlsWithVersion(f.root).commands.isEmpty())
             assertEquals(AgentCompletionReceipt(f.root), f.agent.completeAgent(f.root, BusinessRequests.CompleteAgent("live")))
             assertTrue(f.repository.getEntry(f.root).archived)
-            assertTrue(f.acp.retired.isEmpty())
+            assertEquals(listOf(f.root), f.acp.retired)
+            f.agent.reopenAgent(f.root)
             val child = assertIs<SubagentSpawnResult.Created>(f.agent.spawnSubagent(SubagentSpawnRequest(
                 SessionSpawnSource(f.root, "live"), "worker", "task", providerConfig = TestResponses.providerConfig.let {
                     (it as AgentProviderConfig.Responses).toSelection()
                 },
             )))
             f.agent.completeAgent(child.agentId, BusinessRequests.CompleteAgent())
-            assertEquals(listOf(child.agentId), f.acp.retired)
+            assertEquals(listOf(f.root, child.agentId), f.acp.retired)
         }
     } }
 
@@ -546,19 +607,21 @@ private suspend fun withAgentServices(
     runner: AgentRunnerSettings = TestResponses,
     mode: RequestUserInputMode = RequestUserInputMode.AskUser,
     childMode: SubagentCreationMode = SubagentCreationMode.AutoApprove,
+    instructions: String = "",
     test: suspend (AgentServicesFixture) -> Unit,
 ) {
-    val fixture = AgentServicesFixture(runner, mode, childMode)
+    val fixture = AgentServicesFixture(runner, mode, childMode, instructions)
     fixture.use { test(fixture) }
 }
 
 private class AgentServicesFixture(
-    runner: AgentRunnerSettings, mode: RequestUserInputMode, childMode: SubagentCreationMode,
+    runner: AgentRunnerSettings, mode: RequestUserInputMode, childMode: SubagentCreationMode, instructions: String,
 ) : AutoCloseable {
     val root = AgentId(1)
     private val inMemoryStore = InMemoryTurnStore()
     val repository = LifecycleFixture(root, inMemoryStore, KodexAgentSettings(
-        AgentCwd("env", "/root"), name = "Root", runner = runner,
+        AgentCwd("env", "/root"), name = "", runner = runner,
+        instructions = instructions,
         threadId = "source-thread", requestUserInputMode = mode, subagentCreationMode = childMode,
     ))
     val now = Instant.parse("2026-12-11T12:00:00Z")
@@ -597,7 +660,7 @@ private class AgentServicesFixture(
         repository, store, bus.controlSubmission, transaction,
         StreamingContentReader { _, cursor -> flowOf(StreamingContentFrame.Snapshot(cursor, cursor.offset)) },
         invocations, acp, BackendSubagentSpawner(repository, invocations, creation, { emptyList() }, {}),
-        {}, { notifications += it }, {}, clock = object : Clock {
+        {}, { notifications += it }, clock = object : Clock {
             override fun now(): Instant = now
         },
     )
@@ -606,6 +669,7 @@ private class AgentServicesFixture(
 private class LifecycleFixture(root: AgentId, private val store: TurnStore, val initial: KodexAgentSettings) : SessionApplicationService {
     private val storages = mutableMapOf(root to InMemoryKodexAgentStorage(initial, root))
     val records = mutableMapOf(root to StoredAgent(root, root, null, false))
+    private val sessionNames = mutableMapOf(root to "Root")
     private val archived = mutableSetOf<AgentId>()
     val childInputs = mutableMapOf<AgentId, StableUserMessage>()
     val completedChildren = mutableListOf<AgentId>()
@@ -615,6 +679,16 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
     override suspend fun getAgentRecord(agentId: AgentId) = records[agentId]
     override suspend fun getAgentCwd(agentId: AgentId) = storages[agentId]?.getSettingsAt(Int.MAX_VALUE)?.cwd
     override suspend fun getAgentStorage(agentId: AgentId) = storages[agentId]
+    override suspend fun getSessionName(rootAgentId: AgentId) = sessionNames[rootAgentId]
+    override suspend fun renameSession(rootAgentId: AgentId, name: String) {
+        if (records[rootAgentId]?.let { it.parentAgentId == null } != true) throw SessionNotFound()
+        sessionNames[rootAgentId] = name
+    }
+    override suspend fun compareAndSetDefaultSessionName(rootAgentId: AgentId, name: String): Boolean {
+        if (records[rootAgentId]?.let { it.parentAgentId == null } != true || rootAgentId in sessionNames) return false
+        sessionNames[rootAgentId] = name
+        return true
+    }
     override suspend fun create(cwd: AgentCwd, providerConfig: AgentProviderConfig): AgentId {
         val id = AgentId(next++)
         storages[id] = InMemoryKodexAgentStorage.empty(id, cwd, providerConfig)
@@ -624,6 +698,7 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
     override suspend fun delete(rootAgentId: AgentId) {
         records.remove(rootAgentId)
         storages.remove(rootAgentId)
+        sessionNames.remove(rootAgentId)
     }
     override suspend fun spawnSubagent(parentAgentId: AgentId, settings: KodexAgentSettings, initialMessage: StableUserMessage): StoredAgent {
         val id = AgentId(next++)
@@ -631,35 +706,27 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
         childInputs[id] = initialMessage
         return StoredAgent(id, records.getValue(parentAgentId).rootAgentId, parentAgentId, false).also { records[id] = it }
     }
-    override suspend fun completeAgent(agentId: AgentId): StoredAgent {
+    override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?): AgentCompletionResult {
         val record = records.getValue(agentId)
-        if (record.parentAgentId == null) {
-            archived += agentId
-            return record
-        }
-        markChildCompleted(agentId)
-        return records.getValue(agentId)
-    }
-    override suspend fun markChildCompleted(agentId: AgentId): ChildCompletionResult {
-        val child = records[agentId]
-        val parentId = child?.parentAgentId ?: return ChildCompletionResult(false, false)
-        val transitioned = !child.completed
+        val parentId = record.parentAgentId
+        val transitioned = !record.completed
         if (transitioned) {
-            completedChildren += agentId
-            records[agentId] = child.copy(completed = true)
-            if (!records.getValue(parentId).completed) {
+            if (parentId == null) archived += agentId else completedChildren += agentId
+            records[agentId] = record.copy(completionStatus = outcome)
+            if (parentId != null && !records.getValue(parentId).completed) {
                 store.enqueueControl(parentId, TurnControl.Steer(
                     "agent:${agentId.value}:completed:${Uuid.random()}", storage(parentId).currentHead().revertClock,
-                    listOf(StableSubagentCompletedEvent(agentId)),
+                    listOf(StableSubagentCompletedEvent(agentId, outcome, reason)),
                 ))
             }
         }
         val cancelled = storage(agentId).cancelPendingAskUsers(AskUserCancellationReason.AgentCompleted)
-        return ChildCompletionResult(transitioned, cancelled.isNotEmpty())
+        return AgentCompletionResult(record.completionStatus ?: outcome, transitioned, cancelled.isNotEmpty())
     }
-    override suspend fun reopenChildIfCompleted(agentId: AgentId): Boolean {
-        val record = records[agentId]?.takeIf { it.parentAgentId != null && it.completed } ?: return false
-        records[agentId] = record.copy(completed = false)
+    override suspend fun reopenAgent(agentId: AgentId): Boolean {
+        val record = records[agentId]?.takeIf { it.completed } ?: return false
+        records[agentId] = record.copy(completionStatus = null)
+        archived -= agentId
         return true
     }
     override suspend fun createAgentFork(sourceAgentId: AgentId, untilExclusive: Int?, expectedRevertClock: RevertClock?): AgentForkCopy? {
@@ -671,6 +738,12 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
         if (untilExclusive != null && (untilExclusive < 1 || untilExclusive - 1 > head.headIndex)) throw AgentForkRejected.Boundary()
         val settings = source.getSettingsAt(untilExclusive?.minus(1) ?: head.headIndex)
         val id = create(settings.cwd, settings.runner.providerConfig)
+        val sourceTitle = if (records.getValue(sourceAgentId).parentAgentId == null) {
+            sessionNames[sourceAgentId] ?: "Session $sourceAgentId"
+        } else {
+            settings.name.trim().ifEmpty { "Agent #$sourceAgentId" }
+        }
+        sessionNames[id] = "[fork] $sourceTitle"
         storage(id).initialize(settings)
         return AgentForkCopy(id, settings)
     }
@@ -679,12 +752,13 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
 
     override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry {
         val settings = storage(rootAgentId).getSettingsAt(Int.MAX_VALUE)
+        val title = sessionNames[rootAgentId]
         return object : KodexSessionEntry {
             override val rootAgentId = rootAgentId
-            override val name = settings.name
+            override val name = title
             override val createdAt = null
             override val lastActivityAt = null
-            override val archived = rootAgentId in this@LifecycleFixture.archived
+            override val completionStatus = records[rootAgentId]?.completionStatus
             override val running = false
             override val cwd = settings.cwd
             override val providerConfig = settings.runner.providerConfig
@@ -696,15 +770,10 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
 
 private class RecordingAcp : AcpBridgeRegistry {
     val observed = mutableListOf<AcpBridgeKey>()
-    val set = mutableListOf<Triple<AcpBridgeKey, String, String>>()
     val retired = mutableListOf<AgentId>()
     override suspend fun hasLiveBridge(agentId: AgentId, invocationId: String, envId: String, generation: Long) = false
     override fun observeConfigOptions(key: AcpBridgeKey) =
         flowOf(listOf(AcpConfigOption("mode", "Mode", currentValue = "old"))).also { observed += key }
-    override suspend fun setConfigOption(key: AcpBridgeKey, configId: String, value: String): List<AcpConfigOption> {
-        set += Triple(key, configId, value)
-        return listOf(AcpConfigOption(configId, "Mode", currentValue = value))
-    }
     override suspend fun onEnvironmentDisconnected(envId: String, generation: Long) = Unit
     override suspend fun closeAgent(agentId: AgentId) { retired += agentId }
     override suspend fun close() = Unit

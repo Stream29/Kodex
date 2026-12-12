@@ -119,7 +119,7 @@ public class SessionResidencyTable(
                     val activeTurn = turnStore.getTurnState(agentId) is TurnState.Active
                     val expired = mutex.withLock {
                         if (openRoots[agentId] !== handle) return@launch
-                        if (activeTurn || session.runtime.unifiedExecToolClient.hasActiveResidencyClaim) {
+                        if (activeTurn || session.runtime.spawnTerminalClient.hasActiveResidencyClaim) {
                             renewLocked(handle)
                             false
                         } else if (handle.deadline > origin.elapsedNow()) {

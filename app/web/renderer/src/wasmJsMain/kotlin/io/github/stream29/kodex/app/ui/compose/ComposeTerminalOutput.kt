@@ -67,8 +67,12 @@ internal fun ComposeTerminalOutput(
         val gestures = remember(list) {
             object : NestedScrollConnection {
                 override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                    // Positive consumed Y moved away from the newest edge in this reversed list.
-                    if (source == NestedScrollSource.UserInput && consumed.y > 0f) follows = false
+                    if (source == NestedScrollSource.UserInput && consumed.y != 0f) {
+                        // Positive consumed Y moved away from the newest edge in this reversed list;
+                        // negative consumed Y moved back toward the newest edge.
+                        if (consumed.y > 0f) follows = false
+                        else if (!list.canScrollBackward) follows = true
+                    }
                     return Offset.Zero
                 }
             }
@@ -97,6 +101,7 @@ internal fun ComposeTerminalOutput(
                                 val older = event.key == Key.PageUp
                                 val consumed = list.dispatchRawDelta((if (older) viewport else -viewport).toFloat())
                                 if (older && consumed != 0f) follows = false
+                                else if (!older && !list.canScrollBackward) follows = true
                                 true
                             }
                             else -> false

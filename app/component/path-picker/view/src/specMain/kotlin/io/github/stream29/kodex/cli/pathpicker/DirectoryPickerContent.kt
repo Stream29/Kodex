@@ -2,8 +2,9 @@ package io.github.stream29.kodex.cli.pathpicker
 
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 
-public enum class DirectoryPickerRowRole { Parent, Directory, Text, Error }
+public enum class DirectoryPickerRowRole { Parent, Directory, Text, Error, Action }
 
 /** Ephemeral rendering parameters, never a second directory/selection authority or a storage cache. */
 public data class DirectoryPickerRow(
@@ -22,25 +23,41 @@ public data class DirectoryPickerPresentation(
     public val rows: List<DirectoryPickerRow>,
     public val selectLabel: String,
     public val cancelLabel: String,
-    public val environmentId: String = "",
     public val environmentLabel: String? = null,
     public val environmentChoices: List<DirectoryPickerEnvironmentOption> = emptyList(),
     public val onChooseEnvironment: ((String) -> Unit)? = null,
     public val selectionEnabled: Boolean = true,
+    public val currentEnvironmentUnavailable: Boolean = false,
+    public val currentEnvironmentStatusLabel: String? = null,
 )
+
+public val DirectoryPickerPresentation.onlineEnvironmentChoices: List<DirectoryPickerEnvironmentOption>
+    get() = environmentChoices.filter { it.status == EnvironmentStatus.Online }
 
 public data class DirectoryPickerEnvironmentOption(
     public val id: String,
     public val label: String,
     public val selected: Boolean,
     public val enabled: Boolean,
+    public val supportingLabel: String? = null,
+    public val status: EnvironmentStatus? = null,
 )
+
+/** Prefer the abnormal status to platform metadata; healthy entries need no status text. */
+public val DirectoryPickerEnvironmentOption.detailLabel: String?
+    get() = when (status) {
+        EnvironmentStatus.Offline -> "Offline"
+        EnvironmentStatus.Revoked -> "Revoked"
+        else -> supportingLabel
+    }
 
 public data class DirectoryPickerWorkspacePresentation(
     public val choices: List<DirectoryPickerEnvironmentOption>,
     public val onChooseEnvironment: ((String) -> Unit)?,
     public val selectionEnabled: Boolean,
     public val error: String?,
+    public val currentEnvironmentUnavailable: Boolean = false,
+    public val currentEnvironmentStatusLabel: String? = null,
 )
 
 /** Owns list geometry, selection/focus, filter input and modal mounting, not the browser capability. */

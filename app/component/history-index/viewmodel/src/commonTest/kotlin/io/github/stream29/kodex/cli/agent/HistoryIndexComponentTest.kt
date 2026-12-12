@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.agent
 
 import de.infix.testBalloon.framework.core.testSuite
 import de.infix.testBalloon.framework.core.TestCompartment
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
@@ -11,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEve
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -34,11 +36,15 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -198,22 +204,83 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
         }
     }
 
-    test("ordinary scan failure reaches owner handler rather than publishing success") {
+    test("scan failure publishes recoverable loadFailure, preserves live subscription, and recovers on retry") {
         val deps = IndexPorts(production = false)
         val failure = IllegalStateException("scan failed")
+        deps.timeline.values[3] = message("recovered")
         deps.latestIndex.value = 3
         deps.timeline.rangeRead = { throw failure }
-        val reported = CompletableDeferred<Throwable>()
+        val uncaught = mutableListOf<Throwable>()
         val owner = SupervisorJob()
         val vm = createHistoryIndexViewModel(deps, CoroutineScope(
-            Dispatchers.Unconfined + owner + CoroutineExceptionHandler { _, error -> reported.complete(error) },
+            Dispatchers.Unconfined + owner + CoroutineExceptionHandler { _, error -> uncaught += error },
         ))
         try {
-            val reportedFailure = withTimeout(5_000) { reported.await() }
-            assertSame(failure, generateSequence(reportedFailure) { it.cause }.last())
+            val initialFailure = withTimeout(5_000) { checkNotNull(vm.loadFailure.first { it != null }) }
+            assertEquals("scan failed", initialFailure.message)
+            assertIs<IllegalStateException>(initialFailure.cause)
+            assertEquals("scan failed", initialFailure.cause.message)
+            assertFalse(initialFailure.isOlderPage)
+            assertTrue(uncaught.isEmpty())
             assertEquals(emptyList(), vm.window.value.indexes)
             assertFalse(vm.contains(vm.window.value.generation, 3))
+
+            // Retry recovers cleanly once storage is readable again.
+            deps.timeline.rangeRead = null
+            vm.retry()
+            val recovered = vm.awaitWindow { it.indexes == listOf(3) }
+            assertEquals("recovered", assertNotNull(recovered.entryAtOrNull(3)).summary)
+            assertNull(vm.loadFailure.value)
+
+            // Live subscription stays alive after a failure when new commits arrive.
+            deps.timeline.values[5] = message("after live update")
+            deps.timeline.rangeRead = { throw IllegalStateException("transient append error") }
+            deps.latestIndex.value = 5
+            val appendFailure = withTimeout(5_000) { checkNotNull(vm.loadFailure.first { it != null }) }
+            assertEquals("transient append error", appendFailure.message)
+            deps.timeline.rangeRead = null
+            deps.timeline.values[6] = message("latest")
+            deps.latestIndex.value = 6
+            val live = vm.awaitWindow { it.indexes == listOf(3, 5, 6) }
+            assertEquals("latest", assertNotNull(live.entryAtOrNull(6)).summary)
+            assertNull(vm.loadFailure.value)
         } finally { vm.close(); owner.cancelAndJoin() }
+    }
+
+    test("older-page scan failure stops visibility spam and recovers on retry") {
+        val deps = IndexPorts(production = false)
+        for (i in 1..100) {
+            deps.timeline.values[i] = message("msg $i")
+        }
+        deps.latestIndex.value = 100
+        withIndex(deps, dispatcher = Dispatchers.Default) { vm ->
+            val firstPage = vm.awaitWindow { it.indexes == (37..100).toList() }
+            val olderFailure = IllegalStateException("older page unavailable")
+            var olderAttempts = 0
+            deps.timeline.rangeRead = { range ->
+                if (range.last < 37) {
+                    olderAttempts++
+                    throw olderFailure
+                }
+                deps.timeline.values.keys.filter { it in range }.sorted()
+            }
+            vm.onRowVisible(firstPage.generation, 37)
+            val failure = withTimeout(5_000) { checkNotNull(vm.loadFailure.first { it != null }) }
+            assertTrue(failure.isOlderPage)
+            assertIs<IllegalStateException>(failure.cause)
+            assertEquals("older page unavailable", failure.cause.message)
+            assertEquals(1, olderAttempts)
+
+            // Repeated visibility notifications do not spam reads while failed.
+            vm.onRowVisible(firstPage.generation, 37)
+            assertEquals(1, olderAttempts)
+
+            deps.timeline.rangeRead = null
+            vm.retry()
+            val full = vm.awaitWindow { it.indexes == (1..100).toList() }
+            assertEquals("msg 1", assertNotNull(full.entryAtOrNull(1)).summary)
+            assertNull(vm.loadFailure.value)
+        }
     }
 
     test("detail mapping keeps image encrypted placeholders complete plans and hidden secrets") {
@@ -260,17 +327,24 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
             deps.timeline.values[i] = message("msg $i")
         }
         deps.latestIndex.value = 150
-        withIndex(deps) { vm ->
+        withIndex(deps, dispatcher = Dispatchers.Default) { vm ->
             val firstPage = vm.awaitWindow { it.indexes == (87..150).toList() }
             assertEquals(listOf(0..150), deps.timeline.ranges.value)
             assertEquals("msg 90", assertNotNull(firstPage.entryAtOrNull(90)).summary)
-            vm.onRowVisible(firstPage.generation, 90)
-            val secondPage = vm.awaitWindow { it.indexes == (23..150).toList() }
-            assertEquals(firstPage.generation, secondPage.generation)
-            assertEquals(firstPage.revision, secondPage.revision)
-            assertEquals("msg 25", assertNotNull(secondPage.entryAtOrNull(25)).summary)
-            vm.onRowVisible(secondPage.generation, 25)
-            val fullWindow = vm.awaitWindow { it.indexes == (1..150).toList() }
+            val fullWindow = coroutineScope {
+                // Subscribe before triggering the scan. Resume inline on the publishing dispatcher
+                // so the next visibility hint arrives before the previous scan can finish.
+                val paging = async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                    val secondPage = vm.awaitWindow { it.indexes == (23..150).toList() }
+                    assertEquals(firstPage.generation, secondPage.generation)
+                    assertEquals(firstPage.revision, secondPage.revision)
+                    assertEquals("msg 25", assertNotNull(secondPage.entryAtOrNull(25)).summary)
+                    vm.onRowVisible(secondPage.generation, 25)
+                    vm.awaitWindow { it.indexes == (1..150).toList() }
+                }
+                vm.onRowVisible(firstPage.generation, 90)
+                paging.await()
+            }
             assertEquals(listOf(0..150, 0..86, 0..22), deps.timeline.ranges.value)
             assertEquals("msg 1", assertNotNull(fullWindow.entryAtOrNull(1)).summary)
         }
@@ -307,7 +381,43 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
             val aborted = assertNotNull(window.entryAtOrNull(3))
             assertEquals(HistoryIndexEntryKind.TurnAborted, aborted.kind)
             assertEquals("Turn failed: Upstream timeout", aborted.summary)
+            assertEquals("Turn failed", aborted.detail.titleOverride)
             assertEquals("Turn failed\n\nUpstream timeout", aborted.detail.content)
+        }
+    }
+
+    test("schedule events, subagent-authored messages, and cancelled turns project aligned index metadata") {
+        val deps = IndexPorts(production = false)
+        deps.timeline.values.putAll(mapOf(
+            1 to StableScheduleEvent(scheduleId = 7L, description = "Run nightly verification"),
+            2 to StableUserMessage(
+                content = listOf(ContentItem.InputText("Forwarded update")),
+                authorAgentId = AgentId(42),
+                authorName = "Worker",
+            ),
+            3 to StableTurnAborted(reason = TurnAbortReason.Failed, message = "Job was cancelled."),
+            4 to StableTurnAborted(reason = TurnAbortReason.Cancelled, message = "ACP turn cancelled"),
+        ))
+        deps.latestIndex.value = 4
+        withIndex(deps) { vm ->
+            val window = vm.awaitWindow { it.indexes == listOf(1, 2, 3, 4) }
+            val schedule = assertNotNull(window.entryAtOrNull(1))
+            assertEquals(HistoryIndexEntryKind.ScheduleEvent, schedule.kind)
+            assertEquals("Schedule #7: Run nightly verification", schedule.summary)
+            assertEquals("Schedule #7\n\nRun nightly verification", schedule.detail.content)
+
+            val subagentMessage = assertNotNull(window.entryAtOrNull(2))
+            assertEquals(HistoryIndexEntryKind.UserMessage, subagentMessage.kind)
+            assertEquals("Subagent Worker (#42)", subagentMessage.detail.titleOverride)
+
+            val jobCancelled = assertNotNull(window.entryAtOrNull(3))
+            assertEquals("Turn cancelled", jobCancelled.summary)
+            assertEquals("Turn cancelled", jobCancelled.detail.titleOverride)
+            assertEquals("Turn cancelled", jobCancelled.detail.content)
+
+            val acpCancelled = assertNotNull(window.entryAtOrNull(4))
+            assertEquals("Turn cancelled", acpCancelled.summary)
+            assertEquals("Turn cancelled", acpCancelled.detail.content)
         }
     }
 }
@@ -365,9 +475,13 @@ private class FakeTimeline<T> {
     }
 }
 
-private suspend fun withIndex(deps: IndexPorts, block: suspend (HistoryIndexViewModel) -> Unit) {
+private suspend fun withIndex(
+    deps: IndexPorts,
+    dispatcher: CoroutineDispatcher = Dispatchers.Unconfined,
+    block: suspend (HistoryIndexViewModel) -> Unit,
+) {
     val owner = SupervisorJob()
-    val vm = createHistoryIndexViewModel(deps, CoroutineScope(Dispatchers.Unconfined + owner))
+    val vm = createHistoryIndexViewModel(deps, CoroutineScope(dispatcher + owner))
     try { block(vm) } finally { vm.close(); withTimeout(5_000) { owner.cancelAndJoin() } }
 }
 

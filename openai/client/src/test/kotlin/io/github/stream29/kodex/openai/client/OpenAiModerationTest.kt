@@ -118,6 +118,11 @@ val openAiModerationTest by testSuite {
             OpenAiFailureReason.ContentPolicyViolation,
             """{"error":{"code":"server_error","type":"content_policy_violation"}}""".httpFailureDiagnostic().reason,
         )
+        assertEquals(
+            OpenAiFailureReason.InvalidEncryptedContent,
+            """{"error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"Encrypted content could not be verified."}}"""
+                .httpFailureDiagnostic().reason,
+        )
         for (body in listOf(
             """{"error":{"code":"rate_limit_exceeded private prompt"}}""",
             """{"error":{"code":true}}""",

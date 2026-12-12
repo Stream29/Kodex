@@ -31,10 +31,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalEx
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecution
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingCommandExecutionAction
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.tool.unifiedexec.ExecCommandArguments
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
@@ -203,6 +202,8 @@ internal suspend fun withDualCloudBackend(
     beforeStartTurnB: (suspend (AgentId) -> Unit)? = null,
     decorateWakeupSourceB: (TurnWakeupSource) -> TurnWakeupSource = { it },
     beforeDrainSessionsB: suspend () -> Unit = {},
+    daemonExecutorB: (CoroutineScope.() -> io.github.stream29.kodex.clientagent.ClientAgentExecutor)? = null,
+    enableSessionTitles: Boolean = false,
     block: suspend CoroutineScope.(DualCloudContext) -> Unit,
 ) {
     val tempRoot = Files.createTempDirectory("kodex-turn-505-").toFile()
@@ -268,8 +269,15 @@ internal suspend fun withDualCloudBackend(
                                 RedisTurnWakeups(sharedClient = redisB, streamKey = wakeupStreamKey).use { wakeupsB ->
                                     val oauthA = CloudOAuthCallbackHub()
                                     val oauthB = CloudOAuthCallbackHub()
-                                    val bridgeA = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
-                                    val bridgeB = CloudEnvironmentRuntimeBridge(dispatcher = database.ioDispatcher)
+                                    val bridgeA = CloudEnvironmentRuntimeBridge(
+                                        dispatcher = database.ioDispatcher,
+                                        sharedRedis = redisA.takeIf { enableSessionTitles },
+                                    )
+                                    val bridgeB = CloudEnvironmentRuntimeBridge(
+                                        dispatcher = database.ioDispatcher,
+                                        sharedRedis = redisB.takeIf { enableSessionTitles },
+                                    )
+                                    val titleSettings = SessionTitleSettings(providerId = provider.id.takeIf { enableSessionTitles })
                                     var acpBridgesA: AcpBridgeRegistry? = null
                                     var acpBridgesB: AcpBridgeRegistry? = null
                                     withBackendServicesWithPersistence(
@@ -277,7 +285,7 @@ internal suspend fun withDualCloudBackend(
                                         codexHome = Path(File(tempRoot, "codex-a").absolutePath),
                                         agentsHome = Path(File(tempRoot, "agents-a").absolutePath),
                                         defaults = defaultBackendSettings().copy(
-                                            sessionTitle = SessionTitleSettings(enabled = false),
+                                            sessionTitle = titleSettings,
                                             newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(provider.id, OpenAiModelId("test-model"))),
                                         ),
                                         createLoginClient = { TurnTestLoginClient },
@@ -302,7 +310,7 @@ internal suspend fun withDualCloudBackend(
                                             codexHome = Path(File(tempRoot, "codex-b").absolutePath),
                                             agentsHome = Path(File(tempRoot, "agents-b").absolutePath),
                                             defaults = defaultBackendSettings().copy(
-                                                sessionTitle = SessionTitleSettings(enabled = false),
+                                                sessionTitle = titleSettings,
                                                 newSession = KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(provider.id, OpenAiModelId("test-model"))),
                                             ),
                                             createLoginClient = { TurnTestLoginClient },
@@ -389,7 +397,10 @@ internal suspend fun withDualCloudBackend(
                                                         if (acpPeer != null) {
                                                             acpPeer.connected(handleB, TurnControlDaemonId, daemonToken) { block(context) }
                                                         } else {
-                                                            withTrackOneCloudTestDaemon("http://127.0.0.1:${handleB.boundPort}", handleB, TurnControlDaemonId, daemonToken) {
+                                                            withTrackOneCloudTestDaemon(
+                                                                "http://127.0.0.1:${handleB.boundPort}", handleB,
+                                                                TurnControlDaemonId, daemonToken, executorFactory = daemonExecutorB,
+                                                            ) {
                                                                 block(context)
                                                             }
                                                         }
@@ -809,7 +820,7 @@ private suspend fun countSteerSnapshotRows(database: PostgresDatabase): Int = wi
     }
 }
 
-private fun assistantFinalFlow(text: String) = flow {
+internal fun assistantFinalFlow(text: String) = flow {
     val msg = ResponseItem.Message(
         id = ResponseItemId("msg-${UUID.randomUUID()}"),
         role = MessageRole.Assistant,
@@ -1418,11 +1429,9 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
 
                 // Seed a crash-leftover non-await PendingToolCall directly in PG.
                 val directStorage = io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage(ctx.database, agentId)
-                val staleCall = PendingCommandExecution(
+                val staleCall = PendingSpawnTerminal(
                     callId = "stale-crash-call-1",
-                    action = PendingCommandExecutionAction.ExecCommand(
-                        ExecCommandArguments(command = "echo never-replay", name = "stale", yieldTimeMillis = 1000),
-                    ),
+                    arguments = SpawnTerminalArguments(cmd = "echo never-replay", name = "stale", timeout = 1),
                 )
                 directStorage.seedCommits(StableUserMessage(listOf(ContentItem.InputText("run tool before crash"))))
                 directStorage.seedCommits(

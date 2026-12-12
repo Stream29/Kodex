@@ -29,8 +29,8 @@ import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -43,6 +43,7 @@ import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -187,7 +188,11 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
             val next = nextWire.prompts.receive()
             assertEquals("ext-reconfigured", next.sid)
             assertEquals(JsonPrimitive("/next"), nextWire.newSessionParams.single()["cwd"])
-            assertTrue(next.texts.any { "execution configuration was updated mid-turn" in it && "Continue the task under the new configuration" in it })
+            assertContains(
+                next.texts,
+                "The execution configuration was updated mid-turn (for example, the working directory, runner, " +
+                    "or ACP options). Continue the task under the new configuration in the conversation's language.",
+            )
             assertFalse(next.texts.any { "Connection was briefly interrupted" in it })
             nextWire.answer(next, "Build complete")
             assertEquals(RequestFinish.Finish, resumed.await())
@@ -197,6 +202,7 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
     @Test
     fun clearingPendingWithoutAwaitsLeavesSpawnedTerminalPending() = runTest {
         val host = seededHost("ext-live")
+        host.accept()
         val started = Instant.parse("2026-12-11T12:00:00Z")
         val awaiting = PendingSpawnTerminalAwait(
             callId = "spawn", arguments = SpawnTerminalArguments("gradle test", "build", timeout = 30),
@@ -213,6 +219,7 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
     @Test
     fun offlineCheckLeavesInputForTheRuntimeToConsumeAfterReconnect() = runTest {
         val host = seededHost("ext-offline")
+        host.accept()
         val queued = user("Queued while offline")
         host.leading = queued
         withProvider(host, { error("Should not open a transport while offline") }, online = { false }) { provider ->
@@ -256,7 +263,10 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
             val resumed = async { request(provider, host, host.accept()) }
             val next = resumedWire.prompts.receive()
             assertEquals(first.sid, next.sid)
-            assertEquals(listOf(AcpRecoveryContinuationPrompt), next.texts)
+            assertEquals(
+                listOf("Connection was briefly interrupted; continue your previous task in the conversation's language."),
+                next.texts,
+            )
             resumedWire.answer(next, "Resumed")
             assertEquals(RequestFinish.Finish, resumed.await())
         }
@@ -406,9 +416,8 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
         withProvider(host, { wire }) { provider ->
             val failure = assertFailsWith<AcpRpcException> { request(provider, host, host.accept(user("Error case"))) }
             assertEquals(JsonPrimitive("Unexpected content type"), failure.data)
-            val message = host.history().filterIsInstance<StableError>().single().message
-            assertTrue("Invalid prompt arguments" in message)
-            assertTrue("Unexpected content type" in message)
+            assertTrue("Invalid prompt arguments" in failure.message.orEmpty())
+            assertTrue(host.history().none { it is StableError })
         }
     }
 

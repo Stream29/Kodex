@@ -1,0 +1,314 @@
+package io.github.stream29.kodex.app.ui.compose
+
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.decodeToImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.app.application.contract.*
+import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
+import kotlin.io.encoding.Base64
+
+@Composable
+internal fun WorkspacePreviewPane(
+    state: WorkspacePreviewState,
+    viewModel: WorkspacePreviewViewModel,
+    htmlPlacement: WorkspaceHtmlPlacement,
+    environmentName: String?,
+    onCollapse: () -> Unit,
+) {
+    val file = state as? WorkspacePreviewState.File
+    val review = state as? WorkspacePreviewState.Review
+    val payload = (file?.loadState as? WorkspaceFileLoadState.Loaded)?.payload
+    val patch = review?.patches?.getOrNull(review.selectedIndex)
+    val title = when (state) {
+        WorkspacePreviewState.Empty -> "Preview"
+        is WorkspacePreviewState.File -> workspaceFileName(state.target.path)
+        is WorkspacePreviewState.Review -> "Review"
+    }
+    val owner = file?.target ?: review?.let { it.sourceAgentId to it.turnLabel }
+    var detailsOpen by remember(owner) { mutableStateOf(false) }
+    val location = file?.let {
+        val device = environmentName?.takeIf(String::isNotBlank)
+            ?: it.target.environmentName?.takeIf(String::isNotBlank) ?: "Unknown device"
+        "$device:${payload?.canonicalPath ?: it.target.path}"
+    }
+    val html = payload?.kind == WorkspaceFileKind.Html
+    val bundle = (file?.htmlBundleState as? WorkspaceHtmlBundleState.Loaded)?.bundle
+    val canEnlarge = html && bundle != null && file.documentMode == DocumentPreviewMode.Render
+
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer)) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 8.dp, end = 4.dp).heightIn(min = 38.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                style = MaterialTheme.typography.titleSmall,
+            )
+            if (review != null && patch != null) {
+                WorkspaceReviewSelector(review, patch, viewModel::selectReviewPatch, Modifier.weight(1.35f))
+            }
+            if (file != null && (html || payload?.kind == WorkspaceFileKind.Markdown)) {
+                WorkspaceModeControl(file.documentMode, viewModel::setMode)
+            }
+            if (file != null && canEnlarge) {
+                ToolWindowIconButton(
+                    if (file.expandedInApp) "Restore preview to sidebar" else "Enlarge preview",
+                    if (file.expandedInApp) ToolWindowIcon.Restore else ToolWindowIcon.Enlarge,
+                    viewModel::toggleExpanded, size = 26.dp,
+                )
+            }
+            if (file != null && html) {
+                val device = environmentName?.takeIf(String::isNotBlank)
+                    ?: file.target.environmentName?.takeIf(String::isNotBlank)
+                val label = device?.let { "Open at $it" } ?: "Open on device"
+                CompactTextButton(
+                    viewModel::openHtmlLocally,
+                    modifier = Modifier.widthIn(max = 112.dp).semantics { contentDescription = label },
+                    enabled = file.openLocalState != WorkspaceOpenLocalState.Opening,
+                    contentPadding = PaddingValues(horizontal = 4.dp),
+                ) {
+                    Text(label, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.labelSmall)
+                }
+            }
+            if (location != null || review != null) {
+                ToolWindowIconButton(
+                    "Preview details", ToolWindowIcon.Details, { detailsOpen = true }, size = 26.dp,
+                )
+            }
+            ToolWindowIconButton(
+                if (file?.expandedInApp == true) "Collapse preview" else "Collapse right sidebar",
+                ToolWindowIcon.Collapse, onCollapse, size = 26.dp,
+            )
+        }
+        HorizontalDivider()
+        if (file != null && html) {
+                val result = file.openLocalState
+                val message = when (result) {
+                    WorkspaceOpenLocalState.Idle -> null
+                    WorkspaceOpenLocalState.Opening -> "Opening…"
+                    is WorkspaceOpenLocalState.Finished -> result.result.message
+                        ?: if (result.result.started) "Device launcher accepted the request." else "The device could not open the file."
+                    is WorkspaceOpenLocalState.Failed -> result.message
+                }
+                if (message != null) {
+                    Text(
+                        message, Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = when (result) {
+                            is WorkspaceOpenLocalState.Failed -> MaterialTheme.colorScheme.error
+                            is WorkspaceOpenLocalState.Finished -> if (!result.result.started) MaterialTheme.colorScheme.error
+                                else MaterialTheme.colorScheme.onSurfaceVariant
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                    )
+                }
+            if (bundle != null && file.documentMode == DocumentPreviewMode.Render && bundle.warnings.isNotEmpty()) {
+                WorkspacePaneMessage(
+                    "${bundle.warnings.size} HTML resource or reference warnings. See Preview details.",
+                )
+            }
+        }
+        when (state) {
+            WorkspacePreviewState.Empty ->
+                WorkspacePaneMessage("Open a file or recorded change from Files or a conversation.")
+            is WorkspacePreviewState.File ->
+                key(state.target, state.documentMode) {
+                    WorkspaceFileBody(state, viewModel::retryFile, htmlPlacement)
+                }
+            is WorkspacePreviewState.Review -> if (patch == null) {
+                WorkspacePaneMessage("No recorded file changes.")
+            } else {
+                key(state.sourceAgentId, state.turnLabel, state.selectedIndex, patch.path) {
+                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                        WorkspacePatchDiff(patch.patches, patch.path)
+                    }
+                }
+            }
+        }
+    }
+    if (detailsOpen) {
+        EditorDialog(onDismissRequest = { detailsOpen = false }) {
+            Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.surfaceContainerHigh) {
+                Column(
+                    Modifier.widthIn(max = 440.dp).heightIn(max = 420.dp).verticalScroll(rememberScrollState()).padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    Text(if (review != null) "Review details" else "Preview details", style = MaterialTheme.typography.titleSmall)
+                    SelectionContainer {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (location != null) Text(location)
+                            if (payload != null) {
+                                Text(workspaceSize(payload.sizeBytes))
+                                payload.mimeType?.let { Text(it) }
+                                val width = payload.imageWidth
+                                val height = payload.imageHeight
+                                if (width != null && height != null) Text("$width × $height pixels")
+                            }
+                            if (review != null) {
+                                Text(review.sourceTitle)
+                                Text(listOfNotNull(review.environmentName, review.turnLabel).joinToString(" / "))
+                                patch?.path?.let { Text(it) }
+                            }
+                            if (bundle != null && bundle.warnings.isNotEmpty()) {
+                                Text("HTML warnings", style = MaterialTheme.typography.titleSmall)
+                                bundle.warnings.forEach { Text(it, style = MaterialTheme.typography.bodySmall) }
+                            }
+                        }
+                    }
+                    CompactTextButton({ detailsOpen = false }, Modifier.align(Alignment.End)) { Text("Close") }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceModeControl(current: DocumentPreviewMode, onSelect: (DocumentPreviewMode) -> Unit) {
+    val colors = MaterialTheme.colorScheme
+    Surface(shape = MaterialTheme.shapes.small, color = colors.surfaceContainerLow) {
+        Row {
+            for (mode in DocumentPreviewMode.entries) {
+                val selectedMode = current == mode
+                CompactTextButton(
+                    onClick = { onSelect(mode) },
+                    modifier = Modifier.semantics { selected = selectedMode },
+                    colors = ButtonDefaults.textButtonColors(
+                        containerColor = if (selectedMode) colors.secondaryContainer else colors.surfaceContainerLow,
+                        contentColor = if (selectedMode) colors.onSecondaryContainer else colors.onSurfaceVariant,
+                    ),
+                    contentPadding = PaddingValues(horizontal = 5.dp),
+                ) { Text(mode.name, style = MaterialTheme.typography.labelSmall) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceReviewSelector(
+    review: WorkspacePreviewState.Review,
+    selected: WorkspaceReviewPatch,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val duplicateNames = remember(review.patches) {
+        review.patches.groupingBy { workspaceFileName(it.path) }.eachCount()
+    }
+    val name = workspaceFileName(selected.path)
+    if (review.patches.size == 1) {
+        Text(
+            name, modifier.padding(horizontal = 4.dp), style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis,
+        )
+    } else {
+        var expanded by remember(review.sourceAgentId, review.turnLabel, review.patches) { mutableStateOf(false) }
+        Box(modifier) {
+            CompactTextButton(
+                { expanded = true },
+                Modifier.semantics { contentDescription = "Changed files: ${selected.path}" },
+                contentPadding = PaddingValues(horizontal = 4.dp),
+            ) {
+                Text(name, Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.bodySmall)
+                Icon(ToolWindowIcon.ChevronDown.vector, contentDescription = null, modifier = Modifier.size(16.dp))
+            }
+            EditorDropdownMenu(expanded, onDismissRequest = { expanded = false }, Modifier.widthIn(max = 300.dp)) {
+                review.patches.forEachIndexed { index, patch ->
+                    val shortName = workspaceFileName(patch.path)
+                    val label = if (duplicateNames[shortName] == 1) shortName else patch.path
+                    DropdownMenuItem(
+                        text = { Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                        onClick = { expanded = false; onSelect(index) },
+                        modifier = Modifier.semantics { this.selected = index == review.selectedIndex },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceFileBody(
+    file: WorkspacePreviewState.File,
+    retry: () -> Unit,
+    htmlPlacement: WorkspaceHtmlPlacement,
+) {
+    when (val load = file.loadState) {
+        WorkspaceFileLoadState.Loading -> WorkspacePaneMessage("Loading file…")
+        is WorkspaceFileLoadState.Failed -> WorkspacePaneMessage(load.message, onRetry = retry, error = true)
+        is WorkspaceFileLoadState.Loaded -> {
+            val payload = load.payload
+            when (payload.kind) {
+                WorkspaceFileKind.Text -> WorkspaceTextPreview(payload.textContent)
+                WorkspaceFileKind.Markdown -> if (file.documentMode == DocumentPreviewMode.Raw) {
+                    WorkspaceTextPreview(payload.textContent)
+                } else {
+                    val text = payload.textContent
+                    if (text == null) WorkspacePaneMessage("Text is unavailable.")
+                    else Box(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(10.dp)) {
+                        CompositionLocalProvider(LocalAssistantMarkdownRaw provides false) { AssistantMarkdownText(text) }
+                    }
+                }
+                WorkspaceFileKind.Html -> if (file.documentMode == DocumentPreviewMode.Raw) {
+                    WorkspaceTextPreview(payload.textContent)
+                } else {
+                    when (val bundle = file.htmlBundleState) {
+                        WorkspaceHtmlBundleState.Idle, WorkspaceHtmlBundleState.Loading ->
+                            WorkspacePaneMessage("Preparing HTML preview…")
+                        is WorkspaceHtmlBundleState.Failed -> WorkspacePaneMessage(bundle.message, onRetry = retry, error = true)
+                        is WorkspaceHtmlBundleState.Loaded -> WorkspaceHtmlPlaceholder(htmlPlacement, Modifier.fillMaxSize())
+                    }
+                }
+                WorkspaceFileKind.Image -> WorkspaceImagePreview(payload, workspaceFileName(file.target.path))
+                WorkspaceFileKind.TooLarge -> WorkspacePaneMessage(payload.reason ?: "This file is too large to preview.")
+                WorkspaceFileKind.UnsupportedBinary ->
+                    WorkspacePaneMessage(payload.reason ?: "Preview is not supported for this file type.")
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceTextPreview(text: String?) {
+    if (text == null) WorkspacePaneMessage("Text is unavailable.")
+    else if (text.isEmpty()) WorkspacePaneMessage("Empty file")
+    else {
+        val numbers = remember(text) { (1..(1 + text.count { it == '\n' })).joinToString("\n") }
+        val style = MaterialTheme.typography.bodySmall.copy(fontFamily = browserMonospaceFontFamily())
+        Row(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(10.dp)) {
+            Text(numbers, Modifier.padding(end = 10.dp), style = style, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Box(Modifier.weight(1f).horizontalScroll(rememberScrollState())) {
+                SelectionContainer { Text(text, style = style, softWrap = false) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun WorkspaceImagePreview(payload: WorkspaceFilePayload, title: String) {
+    val bitmap = remember(payload.dataBase64) {
+        payload.dataBase64?.let { encoded -> runCatching { Base64.decode(encoded).decodeToImageBitmap() }.getOrNull() }
+    }
+    if (bitmap == null) WorkspacePaneMessage("This image could not be displayed.", error = true)
+    else Image(
+        bitmap, contentDescription = title, modifier = Modifier.fillMaxSize().padding(10.dp),
+        contentScale = ContentScale.Inside,
+    )
+}
+
+internal fun workspaceFileName(path: String): String =
+    path.trimEnd('/', '\\').substringAfterLast('/').substringAfterLast('\\').ifBlank { path }

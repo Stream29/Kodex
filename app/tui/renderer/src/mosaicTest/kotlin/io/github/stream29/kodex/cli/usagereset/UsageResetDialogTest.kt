@@ -23,6 +23,7 @@ import io.github.stream29.kodex.app.usagereset.contract.UsageResetDependencies
 import io.github.stream29.kodex.app.usagereset.contract.UsageResetViewModel
 import io.github.stream29.kodex.app.usagereset.createUsageResetViewModel
 import io.github.stream29.kodex.cli.components.TuiPopupHost
+import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.settings.SettingsModalDialogFrame
 import io.github.stream29.kodex.openai.accountusage.CodexAccountUsageSnapshot
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetCredit
@@ -34,6 +35,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.datetime.TimeZone
 import kotlin.test.*
 import kotlin.time.Instant
 
@@ -73,7 +75,7 @@ val usageResetDialogTest by testSuite {
             assertTrue("Reset current usage limits." in snapshot, snapshot)
             assertTrue("Dated description" in snapshot, snapshot)
             assertTrue("Expiry unknown" in snapshot, snapshot)
-            assertTrue("Expires 2026-11-01T01:02:03Z" in snapshot, snapshot)
+            assertTrue("Expires ${Instant.parse("2026-11-01T01:02:03Z").localTimestamp()}" in snapshot, snapshot)
             sendKeyEvent(KeyboardEvent(codepoint = 13))
             awaitSnapshot()
             assertEquals(1, vm.dismissals)
@@ -110,7 +112,7 @@ val usageResetDialogTest by testSuite {
                 assertTrue(option.title in snapshot, snapshot)
                 assertTrue(option.description in snapshot, snapshot)
                 assertTrue(
-                    (option.expiresAt?.let { "Expires $it" } ?: "Expiry unknown") in snapshot,
+                    (option.expiresAt?.let { "Expires ${it.localTimestamp()}" } ?: "Expiry unknown") in snapshot,
                     snapshot,
                 )
                 assertTrue("[Go back] [Use reset]" in snapshot, snapshot)
@@ -199,7 +201,7 @@ val usageResetDialogTest by testSuite {
                 WithMosaicComponentRenderers { RenderRecording(vm) }
             }
             assertTrue("The reset may have been used." in snapshot, snapshot)
-            assertTrue("it may not be up to date" in snapshot, snapshot)
+            assertTrue("Usage may not be up to date" in snapshot, snapshot)
             assertTrue("[Close] [Try again]" in snapshot, snapshot)
             sendKeyEvent(KeyboardEvent(codepoint = 13))
             awaitSnapshot()
@@ -447,9 +449,9 @@ val usageResetDialogTest by testSuite {
                 }
                 sendKeyEvent(KeyboardEvent(codepoint = 9))
                 sendKeyEvent(KeyboardEvent(codepoint = 13))
-                val failure = awaitResetSnapshot("The reset may have been used.")
-                assertTrue("IllegalStateException: reply lost" in failure, failure)
-                assertTrue("Could not refresh usage: IllegalStateException: refresh response lost" in failure, failure)
+                val failure = awaitResetSnapshot("Refresh usage: refresh response lost")
+                assertTrue("The reset may have been used." in failure, failure)
+                assertTrue("Use reset: reply lost" in failure, failure)
                 assertEquals(listOf("credit"), consumed)
                 assertEquals(1, refreshes)
                 sendKeyEvent(KeyboardEvent(codepoint = 9))
@@ -468,6 +470,8 @@ val usageResetDialogTest by testSuite {
         } finally { vm.close(); owner.cancel() }
     }
 }
+
+private fun Instant.localTimestamp(): String = formatPopupTimestamp(this, TimeZone.currentSystemDefault())
 
 private val unknown = UsageResetOption("credit", "Full reset", "Reset current usage limits.", null)
 private val dated = UsageResetOption(

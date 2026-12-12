@@ -308,7 +308,7 @@ private suspend fun assertEightStatePartitionAndTrackErasureInvariance(model: Xa
         val afterErasure = stripped.getStateAt(strippedClock, pos)
         assertEquals(expected, actual, "getStateAt($pos) diverged from independent 8-state oracle")
         assertEquals(actual, afterErasure, "getStateAt($pos) was NOT invariant to H_meta/O/A track removal")
-        // Verify exact 8-state partition membership.
+        // Verify exact 9-state partition membership.
         val partitionTag = when (actual) {
             AgentState.Empty -> 1
             AgentState.UserMessage -> 2
@@ -318,8 +318,9 @@ private suspend fun assertEightStatePartitionAndTrackErasureInvariance(model: Xa
             is AgentState.AwaitPending -> 6
             AgentState.ToolCompleted -> 7
             AgentState.Compacted -> 8
+            AgentState.Error -> 9
         }
-        assertTrue(partitionTag in 1..8)
+        assertTrue(partitionTag in 1..9)
     }
 }
 
@@ -346,12 +347,12 @@ private suspend fun assertStaleTurnClockFenceEvenWhenMainTrackUnchanged(model: X
 private suspend fun assertSwitchLlmPreservesWindowAndNeverCompacts(model: XaOracleModel, sut: XaSut) {
     val head = sut.storage.currentHead()
     val frontier = sut.storage.currentMainTrackFrontier()
-    val actualWindow = if (frontier.mainTrackIndex >= 0) {
-        sut.storage.activeMessageWindowAt(frontier.mainTrackIndex, head.revertClock)
+    val actualWindow = if (head.headIndex >= 0) {
+        sut.storage.activeMessageWindowAt(head.headIndex, head.revertClock)
     } else {
         emptyList()
     }
-    assertEquals(model.activeWindowAt(model.mainTrackIndex), actualWindow, "Active window W diverged from oracle")
+    assertEquals(model.activeWindowAt(model.headIndex), actualWindow, "Active window W diverged from oracle")
 
     val action = model.lastAction as? XaAction.SwitchLlm ?: return
     // Explicit switchLlm MUST NEVER mutate active window W or write any compaction checkpoint.

@@ -2,13 +2,6 @@ package io.github.stream29.kodex.app.ui
 
 import androidx.compose.runtime.*
 
-private val LocalTextInputRenderer = staticCompositionLocalOf<UiTextInputRenderer?> { null }
-
-@Composable
-public actual fun WithUiTextInputRenderer(renderer: UiTextInputRenderer, content: @Composable () -> Unit) {
-    CompositionLocalProvider(LocalTextInputRenderer provides renderer, content = content)
-}
-
 @Composable
 public actual fun UiTextInput(
     text: String,
@@ -18,28 +11,43 @@ public actual fun UiTextInput(
     autoFocus: Boolean,
     onSubmit: () -> Unit,
 ) {
-    val renderer = LocalTextInputRenderer.current
-    if (renderer != null) {
-        renderer.Field(text, onChange, label, enabled, autoFocus, onSubmit)
-        return
-    }
     val input = remember { TextInputCursorState(text) }
     val cursor = input.project(text, enabled)
-    TextInputFrame(label) {
-        UiEditor(
-            text = text,
-            cursorOffset = cursor,
-            onChange = { value, offset ->
-                if (input.observe(value, offset)) onChange(value)
-                null
-            },
-            onSubmit = { _, _ -> onSubmit() },
-            label = label,
-            enabled = enabled,
-            autoFocus = autoFocus,
-            multiline = false,
-            maximumLines = 1,
-        )
+    UiEditor(
+        text = text,
+        cursorOffset = cursor,
+        onChange = { value, offset ->
+            val singleLine = collapseSingleLineBreaks(value)
+            val safeOffset = offset.coerceIn(0, singleLine.length)
+            if (input.observe(singleLine, safeOffset)) onChange(singleLine)
+            null
+        },
+        onSubmit = { _, _ -> onSubmit() },
+        label = label,
+        enabled = enabled,
+        autoFocus = autoFocus,
+        multiline = false,
+        maximumLines = 1,
+    )
+}
+
+internal fun collapseSingleLineBreaks(text: String): String {
+    if ('\n' !in text && '\r' !in text) return text
+    val trimmed = text.trim { it == '\n' || it == '\r' }
+    if (trimmed.isEmpty()) return ""
+    return buildString(trimmed.length) {
+        var pendingBreak = false
+        for (character in trimmed) {
+            if (character == '\n' || character == '\r') {
+                pendingBreak = true
+            } else {
+                if (pendingBreak) {
+                    append(' ')
+                    pendingBreak = false
+                }
+                append(character)
+            }
+        }
     }
 }
 

@@ -4,6 +4,7 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createRoot
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readRootName
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
@@ -39,8 +40,8 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.unifiedexec.SpawnTerminalArguments
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
@@ -72,8 +73,8 @@ private fun forkSettings(provider: AgentProviderConfig, name: String) =
 
 private fun forkMessage(text: String) = StableUserMessage(listOf(ContentItem.InputText(text)))
 
-private suspend fun PostgresDatabase.seedForkSource(settings: KodexAgentSettings): PostgresAgentStorage {
-    val id = transaction { createRoot(settings.cwd, settings.runner.providerConfig) }
+private suspend fun PostgresDatabase.seedForkSource(settings: KodexAgentSettings, sessionName: String? = null): PostgresAgentStorage {
+    val id = transaction { createRoot(settings.cwd, settings.runner.providerConfig, sessionName) }
     return PostgresAgentStorage.open(this, id).also { it.initialize(settings) }
 }
 
@@ -129,8 +130,8 @@ val postgresSessionForkerTest by testSuite(compartment = { TestCompartment.RealT
                 ),
             )
             for ((provider, cursor) in cases) {
-                val source = db.seedForkSource(forkSettings(provider, "initial"))
-                val boundarySettings = source.getSettingsAt(0).copy(name = "boundary")
+                val source = db.seedForkSource(forkSettings(provider, ""), sessionName = "Source title")
+                val boundarySettings = source.getSettingsAt(0).copy(instructions = "boundary")
                 val sourceCursor = StableContinuation(cursor, source.cacheNonce.value)
                 val t1 = Instant.fromEpochSeconds(100)
                 val t2 = Instant.fromEpochSeconds(101)
@@ -152,6 +153,7 @@ val postgresSessionForkerTest by testSuite(compartment = { TestCompartment.RealT
                 for ((exclusive, expectedTail) in listOf(2 to 1, 7 to 2, 9 to 8, null to 8)) {
                     val fork = db.transaction { assertNotNull(fork(source.agentId, untilExclusive = exclusive)) }
                     assertEquals(boundarySettings, fork.settings)
+                    assertEquals("[fork] Source title", db.transaction { readRootName(fork.targetAgent) })
                     val targetRows = db.transaction { forkRows(fork.targetAgent) }
                     val expectedHistory = sourceRows.filter {
                         it.index <= expectedTail && it.type !in AgentCommitType.ContinuationTypes
@@ -175,9 +177,9 @@ val postgresSessionForkerTest by testSuite(compartment = { TestCompartment.RealT
 
     test("fork sanitizes every snapshot and carries only read-only ask history across compaction") {
         withIsolatedSessionPostgres { db ->
-            val source = db.seedForkSource(forkSettings(ForkResponses, "initial"))
+            val source = db.seedForkSource(forkSettings(ForkResponses, ""))
             val sourceId = source.agentId
-            val settings = source.getSettingsAt(0).copy(name = "carried settings")
+            val settings = source.getSettingsAt(0).copy(instructions = "carried settings")
             val timestamp = Instant.fromEpochSeconds(200)
             val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q1", "Question", "Proceed?")))
             val response = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
@@ -204,6 +206,10 @@ val postgresSessionForkerTest by testSuite(compartment = { TestCompartment.RealT
 
             val (historical, compacted) = db.transaction {
                 assertNotNull(fork(sourceId, untilExclusive = checkpointIndex)) to assertNotNull(fork(sourceId))
+            }
+            db.transaction {
+                assertEquals("[fork] Session $sourceId", readRootName(historical.targetAgent))
+                assertEquals("[fork] Session $sourceId", readRootName(compacted.targetAgent))
             }
 
             val historicStorage = PostgresAgentStorage.open(db, historical.targetAgent)

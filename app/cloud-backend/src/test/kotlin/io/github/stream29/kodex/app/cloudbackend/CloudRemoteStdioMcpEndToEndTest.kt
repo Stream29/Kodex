@@ -149,19 +149,29 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
         check(executable.canExecute()) { "KODEX_TEST_CLOUD_CLI must point to a built native kodex executable" }
         withMcpFixture(pg) { fixture ->
             fixture.withEnvironmentB { _, _ ->
+                val terminalOps = CloudTerminalOperations(
+                    fixture.handle.environmentHub,
+                    checkNotNull(fixture.handle.environmentHub.terminalStore),
+                )
+                val callerHost = AgentCliHostKey(
+                    agentId = checkNotNull(fixture.gateway.agentId),
+                    invocationId = fixture.gateway.invocationId.orEmpty(),
+                    environmentId = EnvironmentA,
+                )
                 suspend fun runCli(args: String): String {
-                    val output = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.ShellOutput>>(
-                        fixture.gateway.execCommand(
-                            EnvironmentOperation.ExecCommand(
-                                // The CLI reads non-TTY stdin to EOF. These invocations have no stdin input.
-                                command = "KODEX_HOME=\"\$PWD\" exec ${shellQuote(executable.path)} $args </dev/null",
-                                workingDirectory = fixture.aHome.absolutePath,
-                                tty = false,
-                                yieldTimeMillis = 10_000L,
-                            ),
+                    val output = terminalOps.spawn(
+                        host = callerHost,
+                        body = io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest(
+                            environmentName = EnvironmentA.value,
+                            // The CLI reads non-TTY stdin to EOF. These invocations have no stdin input.
+                            command = "KODEX_HOME=\"\$PWD\" exec ${shellQuote(executable.path)} $args </dev/null",
+                            cwd = fixture.aHome.absolutePath,
+                            timeoutSeconds = 10L,
+                            tty = false,
+                            login = false,
                         ),
-                    ).value
-                    assertFalse(output.running, "Native CLI did not exit")
+                    )
+                    assertEquals(io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus.Exited, output.status, "Native CLI did not exit: ${output.output}")
                     assertEquals(0, output.exitCode, output.output)
                     return output.output.trim()
                 }

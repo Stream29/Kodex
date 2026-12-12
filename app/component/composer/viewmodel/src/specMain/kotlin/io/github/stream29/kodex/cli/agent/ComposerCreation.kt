@@ -11,3 +11,6 @@ public expect fun createComposerViewModel(
     dependencies: ComposerDependencies,
     ownerScope: CoroutineScope,
 ): ComposerViewModel
+
+/** Creates an editable New Session draft without an Agent submission port. */
+public expect fun createComposerDraft(ownerId: ComposerOwnerId, ownerScope: CoroutineScope): ComposerViewModel

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.rpc.server
 
+import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
 import io.github.stream29.kodex.acp.backend.AcpClientConfigService
 import io.github.stream29.kodex.agenteventbus.AgentEventBus
 import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
@@ -60,6 +61,7 @@ public interface BackendPersistence {
 
     /** Stable for this persistence lifetime. Null denotes a host without ACP support. */
     public val acpClientConfigService: AcpClientConfigService? get() = null
+    public val acpAccountUsageStore: AcpAccountUsageStore? get() = null
 
     /** Optional ACP bridge registry for live configOptions and child retirement. */
     public val acpBridgeRegistry: AcpBridgeRegistry? get() = null
@@ -120,6 +122,12 @@ public interface BackendPersistence {
         environmentId: String,
         query: DirectoryQuery,
     ): DirectoryListResult? = null
+
+    /** Live daemon operations supplied by the hosting backend; no local filesystem fallback. */
+    public val workspaceFiles: BackendWorkspaceFiles? get() = null
+
+    /** Per-environment shell catalog operations supplied by the hosting backend. */
+    public val environmentShells: BackendEnvironmentShells? get() = null
 
     public suspend fun shutdownSessions(): Unit
     public suspend fun closeAndDrain(): Unit

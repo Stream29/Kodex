@@ -61,7 +61,7 @@ internal suspend fun testResponsesExecution(
     clock: Clock = Clock.System,
     providerResolver: (suspend (String) -> ProviderExecutionTarget?)? = null,
     toolSpecs: List<ToolSpec> = visibleToolSpecs(),
-    contextBudgetTokens: (AgentProviderConfig.Responses) -> Long? = { null },
+    contextBudgetTokens: (AgentProviderConfig.Responses, Long?) -> Long? = { _, sessionLimit -> sessionLimit },
     storeResponses: Boolean = false,
 ): TestResponsesExecution {
     val host = TestProviderHost(storage, clock).also { it.acquire() }
@@ -115,10 +115,9 @@ internal class TestProviderHost(
     override suspend fun hasValidPreemptingControl() = false
 
     override suspend fun <T> withStreamingOutput(
-        expected: MainTrackFrontier, block: suspend ProviderStreamSink.() -> T,
+        block: suspend ProviderStreamSink.() -> T,
     ): T {
         requireActiveTurn()
-        check(currentFrontier() == expected)
         val events = mutableListOf<AgentStreamEvent>()
         streams += events
         return ProviderStreamSink { events += it }.block()
@@ -129,9 +128,24 @@ internal class TestProviderHost(
         return storage.commitIfAt(expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits, clock.now())
     }
 
-    override suspend fun settlePending(pending: PendingRecord, completed: AgentCommit.CompletedTool?): Int {
+    override suspend fun append(commits: List<AgentCommit>, patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?): Int {
         requireActiveTurn()
-        return storage.settlePendingIfAt(owner.revertClock, owner.turnClock, pending, completed, clock.now())
+        return if (patchSettings == null) storage.commitIfAt(owner.revertClock, owner.turnClock, null, commits, clock.now())
+        else storage.patchSettingsIfAt(owner.revertClock, owner.turnClock, commits, clock.now(), patchSettings)
+            ?: currentFrontier().mainTrackIndex
+    }
+
+    override suspend fun addPending(pending: PendingRecord): Int {
+        requireActiveTurn()
+        return storage.addPendingIfAt(owner.revertClock, owner.turnClock, pending, clock.now())
+    }
+
+    override suspend fun settlePending(
+        pending: PendingRecord, completed: AgentCommit.CompletedTool?, trailingCommits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+    ): Int {
+        requireActiveTurn()
+        return storage.settlePendingIfAt(owner.revertClock, owner.turnClock, pending, completed, clock.now(), trailingCommits, patchSettings)
     }
 
     override suspend fun replacePending(oldPending: PendingRecord, newPending: PendingRecord): Int {

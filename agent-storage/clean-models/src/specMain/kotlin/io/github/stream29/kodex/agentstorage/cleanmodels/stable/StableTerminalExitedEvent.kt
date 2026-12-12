@@ -4,7 +4,7 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.tool.intentname.isValidIntentName
-import io.github.stream29.kodex.tool.unifiedexec.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -43,6 +43,9 @@ public data class StableTerminalExitedEvent(
         @SerialName("exited")
         Exited,
 
+        @SerialName("killed")
+        Killed,
+
         @SerialName("disconnected")
         Disconnected,
     }
@@ -52,6 +55,7 @@ public data class StableTerminalExitedEvent(
             val id = terminalId?.value ?: "#$sessionId"
             val outcome = when (status) {
                 Status.Exited -> "exited with code $exitCode"
+                Status.Killed -> "was killed"
                 Status.Disconnected -> "disconnected (exit code unknown)"
             }
             return "terminal $id ($name) $outcome: $command"

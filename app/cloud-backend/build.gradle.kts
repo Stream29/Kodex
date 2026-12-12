@@ -9,6 +9,7 @@ import org.gradle.api.file.DirectoryProperty
 import org.gradle.api.file.DuplicatesStrategy
 import org.gradle.api.file.FileSystemOperations
 import org.gradle.api.provider.Property
+import org.gradle.api.provider.Provider
 import org.gradle.api.tasks.Input
 import org.gradle.api.tasks.Classpath
 import org.gradle.api.tasks.InputFiles
@@ -87,13 +88,14 @@ private val cliTargets = mapOf(
     "mingwX64" to "windows-x64",
 )
 val cliDistributionDir = layout.buildDirectory.dir("generated/cli-distribution")
+val releaseVersion = kodexReleaseVersion
 val assembleCliDistribution = tasks.register<JavaExec>("assembleCliDistribution") {
     group = "distribution"
     description = "Assembles all-platform launcher archives, compressed cores, checksums, and the CLI manifest."
     classpath = cliPackaging.runtimeClasspath
     mainClass.set("io.github.stream29.kodex.app.cloudbackend.AssembleCliDistributionKt")
     javaLauncher.set(javaToolchains.launcherFor { languageVersion.set(JavaLanguageVersion.of(25)) })
-    args(project.version.toString(), cliDistributionDir.get().asFile.absolutePath)
+    args(releaseVersion.get(), cliDistributionDir.get().asFile.absolutePath)
     outputs.dir(cliDistributionDir)
 }
 
@@ -101,7 +103,7 @@ for ((target, label) in cliTargets) {
     val launcher = project.nativeRelease("launcher", target, ":app-launcher")
     val core = project.nativeRelease("core", target, ":app-cli")
     val windows = target == "mingwX64"
-    val archiveName = "kodex-${project.version}-$label." + if (windows) "zip" else "tar.gz"
+    val archiveName = releaseVersion.map { "kodex-$it-$label." + if (windows) "zip" else "tar.gz" }
     val taskName = "packageLauncher${target.replaceFirstChar { it.uppercase() }}Archive"
     fun AbstractArchiveTask.configureLauncherArchive() {
         from(launcher) {
@@ -145,7 +147,7 @@ abstract class GenerateCloudVersionTask : DefaultTask() {
 }
 
 val generateCloudVersion = tasks.register<GenerateCloudVersionTask>("generateCloudVersion") {
-    applicationVersion.set(project.version.toString())
+    applicationVersion.set(releaseVersion)
     outputDirectory.set(layout.buildDirectory.dir("generated/cloud-version"))
 }
 
@@ -246,13 +248,19 @@ val cloudStorageSuites = listOf(
     "*cloudRemoteDispatchIntegrationTest*",
     "*cloudRemoteStdioMcpEndToEndTest*",
     "*cloudRemoteToolExecutionEndToEndTest*",
+    "*cloudMissingWorkingDirectoryTest*",
     "*cloudSubscriptionMultiplexerRedisLiveTest*",
     "*cloudTelemetryProcessTest*",
     "*cloudTurnControlEndToEndTest*",
+    "*cloudSessionTitleEndToEndTest*",
+    "*cloudProvidersMigrationTest*",
     "*acpSteerHandoffEndToEndTest*",
     "*environmentAcpBurstTest*",
     "*environmentAcpLifecycleTest*",
+    "*environmentShellRepositoryAndResolverTest*",
     "*environmentTerminalEndToEndTest*",
+    "*hubAcpEnvironmentUsagePortTest*",
+    "*environmentTerminalStoreBufferTest*",
     "*environmentTerminalStoreUnitTest*",
     "*frontendHttpFoundationTest*",
     "*globalBusinessLiveTest*",
@@ -328,8 +336,8 @@ dependencies {
     implementation(project(":tool-plan"))
     implementation(project(":tool-read-media"))
     implementation(project(":tool-read-media-contract"))
-    implementation(project(":tool-unified-exec"))
-    implementation(project(":tool-unified-exec-contract"))
+    implementation(project(":tool-spawn-terminal"))
+    implementation(project(":tool-spawn-terminal-contract"))
     implementation(project(":utils-coroutines"))
     implementation(project(":utils-images"))
     implementation(project(":utils-kotlinx-io-coroutines"))
@@ -374,6 +382,7 @@ dependencies {
     testImplementation(project(":agent-state-test"))
     testImplementation(project(":agent-turn-in-memory"))
     testImplementation(project(":app-client-agent"))
+    testImplementation(project(":app-rpc-test-support"))
     testImplementation(project(":openai-client-test"))
     testImplementation(project(":rpc-in-memory"))
     testImplementation(libs.kotlinx.coroutines.test)
@@ -442,8 +451,9 @@ tasks.register<JavaExec>("localSseCapacity") {
     jvmArgs("-Xmx384m", "-XX:MaxDirectMemorySize=128m", "-XX:ActiveProcessorCount=4")
 }
 
-private fun ShadowJar.configureCloudBackendFatJar(classifier: String) {
+private fun ShadowJar.configureCloudBackendFatJar(classifier: String, releaseVersion: Provider<String>) {
     archiveBaseName.set("kodex-cloud-backend")
+    archiveVersion.set(releaseVersion)
     archiveClassifier.set(classifier)
     isZip64 = true
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
@@ -462,13 +472,13 @@ private fun ShadowJar.configureCloudBackendFatJar(classifier: String) {
         attributes(
             "Main-Class" to "io.github.stream29.kodex.app.cloudbackend.CloudBackendMainKt",
             "Implementation-Title" to "kodex-cloud-backend",
-            "Implementation-Version" to project.version.toString(),
+            "Implementation-Version" to releaseVersion.get(),
         )
     }
 }
 
 tasks.shadowJar {
-    configureCloudBackendFatJar(classifier = "dev")
+    configureCloudBackendFatJar(classifier = "dev", releaseVersion)
 }
 
 tasks.register("cloudBackendDevFatJar") {
@@ -480,7 +490,7 @@ tasks.register("cloudBackendDevFatJar") {
 tasks.register<ShadowJar>("cloudBackendFatJar") {
     group = "distribution"
     description = "Builds the complete production Fat JAR for kodex-cloud-backend with embedded Wasm UI and all-platform CLI assets."
-    configureCloudBackendFatJar(classifier = "all")
+    configureCloudBackendFatJar(classifier = "all", releaseVersion)
     from(sourceSets.main.get().output)
     configurations.set(listOf(project.configurations.runtimeClasspath.get()))
     from(precompressWebResources)
