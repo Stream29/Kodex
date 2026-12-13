@@ -222,8 +222,7 @@ public class AcpLlmProvider(
             }
 
             val key = settings.bridgeKey()
-            val client = registry.resolveClient(key)
-            return registry.withBridge(key) { handle ->
+            return registry.withBridge(key) { handle, client ->
                 host.requireActiveTurn()
                 if (host.hasValidPreemptingControl()) return@withBridge RequestFinish.Deferred
 
@@ -945,7 +944,7 @@ public class AcpLlmProvider(
         }
 
         private fun observedConfigPatch(): SettingsPatch? {
-            val options = handle.currentSessionConfig(cursor.clientConfigId, cursor.cwd)
+            val options = handle.currentSessionConfig(cursor.clientConfigId, cursor.cwd, client.launchKey())
                 ?.takeIf { it.matchesContinuation(cursor) }?.options ?: return null
             return { current -> current.copy(runner = current.acpRunner.copy(lastKnownConfigOptions = options)) }
         }
@@ -1014,8 +1013,7 @@ public class AcpLlmProvider(
 
             if (active == null) return commitCheckpoint(null)
             val key = settings.bridgeKey()
-            val client = registry.resolveClient(key)
-            return registry.withBridge(key) { handle ->
+            return registry.withBridge(key) { handle, client ->
                 try {
                     host.requireActiveTurn()
                     val attached = handle.attach(settings, client, active.externalSessionId)

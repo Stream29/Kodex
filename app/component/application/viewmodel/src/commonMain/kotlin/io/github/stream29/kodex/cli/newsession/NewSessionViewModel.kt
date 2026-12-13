@@ -60,7 +60,11 @@ private class DefaultNewSessionViewModel(
     private val menuClients = combine(onlineClients, settings, probe) { configs, settings, probe ->
         val result = probe?.takeIf { it.target == probeTarget(settings) }?.result?.getOrNull()
         if (result == null) configs else configs?.map { client ->
-            if (client.id == result.id && client.environmentId == result.environmentId) {
+            if (client.id == result.id &&
+                client.environmentId == result.environmentId &&
+                client.command == result.command &&
+                client.args == result.args
+            ) {
                 client.copy(cachedConfigOptions = result.cachedConfigOptions, defaults = result.defaults)
             } else client
         }

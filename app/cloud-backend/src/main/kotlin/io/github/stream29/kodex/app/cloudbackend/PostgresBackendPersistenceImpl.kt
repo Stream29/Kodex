@@ -83,7 +83,7 @@ public suspend fun createPostgresBackendPersistence(
     )
     val acpEnvironments = HubAcpEnvironmentBridgeProvider(activeBridge)
     val acpUsage = AcpAccountUsageStore(persistenceScope, acpConfigStore::getClientConfig, HubAcpEnvironmentUsagePort(activeBridge))
-    val acpClientConfigService = AcpClientConfigService(persistenceScope, acpConfigStore, acpEnvironments, acpUsage::deleteAndEvict)
+    val acpClientConfigService = AcpClientConfigService(persistenceScope, acpConfigStore, acpEnvironments, acpUsage)
     val storageForAgent: suspend (AgentId) -> PostgresAgentStorage = { agentId ->
         sessions.openAgentStorage(agentId) {} ?: throw NoSuchElementException("Agent $agentId does not exist.")
     }

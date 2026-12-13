@@ -4,6 +4,7 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpConfigChoice
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentcontext.contract.AgentContextSourceSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -36,12 +37,18 @@ import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessSseContentType
 import io.github.stream29.kodex.cli.rpc.RpcAgentViewModel
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningContext
@@ -120,7 +127,22 @@ val httpFrontendAcpTest by testSuite {
                 Global.upsertAcpClientConfig -> {
                     val update = body as BusinessRequests.UpsertAcpClientConfig
                     assertEquals(profile.id, update.id)
-                    profile.copy(defaults = update.defaults).also { profile = it }
+                    if (update.environmentId != profile.environmentId) {
+                        throw BusinessCallException(
+                            BusinessCallFailure.Reported(
+                                BusinessError(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, "conflict", BusinessEffect.NotApplied),
+                            ),
+                            route.id,
+                        )
+                    }
+                    val sameLaunchKey = update.command == profile.command && update.args == profile.args
+                    profile.copy(
+                        name = update.name,
+                        command = update.command,
+                        args = update.args,
+                        defaults = update.defaults,
+                        cachedConfigOptions = if (sameLaunchKey) profile.cachedConfigOptions else emptyList(),
+                    ).also { profile = it }
                 }
                 else -> error("Unexpected call ${route.id}")
             } as R
@@ -168,6 +190,181 @@ val httpFrontendAcpTest by testSuite {
             child.saveAcpClientDraft(editing.token)
             child.state.first { it.acpClients.singleOrNull()?.defaults?.get("model") == "updated" }
             assertEquals(mapOf("model" to "updated"), profile.defaults)
+            assertTrue(root.dismissPopup(popup))
+        }
+    }
+
+    test("shared acpClients state syncs immediately across Providers and NewSession while epoch fencing discards stale list responses") {
+        val desktopEnv = EnvironmentDescriptor(
+            environmentId = EnvironmentId("desktop"),
+            displayName = "Desktop",
+            hostname = "desktop",
+            osPlatform = OsPlatform.Linux,
+            status = EnvironmentStatus.Online,
+            capabilities = EnvironmentCapabilities(),
+        )
+        val cachedOption = AcpConfigOption(
+            id = "model",
+            name = "Model",
+            currentValue = "m1",
+            options = listOf(AcpConfigChoice("m1", "M1")),
+        )
+        val profiles = linkedMapOf(
+            "test-client" to AcpClientConfig(
+                id = "test-client",
+                name = "Test client",
+                environmentId = "desktop",
+                environmentName = "Desktop",
+                command = "fixture-acp",
+                args = listOf("--v1"),
+                defaults = mapOf("model" to "m1"),
+                cachedConfigOptions = listOf(cachedOption),
+                online = true,
+                updatedAt = Instant.fromEpochMilliseconds(0),
+            ),
+        )
+        val referencedIds = mutableSetOf<String>()
+        var nextListGate: Pair<CompletableDeferred<Unit>, CompletableDeferred<List<AcpClientConfig>>>? = null
+        val client = object : BusinessHttpClient {
+            @Suppress("UNCHECKED_CAST")
+            override suspend fun <P, B, R> unary(
+                route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
+            ): R = when (route) {
+                Global.getFrontendSettings -> CliFrontendSettings()
+                Global.getSettings -> testBackendSettings().copy(
+                    newSession = KodexNewSessionSettings(defaultEnvironmentId = "desktop"),
+                )
+                Global.listProviders, Global.getProviderCatalogs, Global.getMcpServers -> emptyList<Nothing>()
+                Global.getEnvironments -> listOf(desktopEnv)
+                Global.listDirectories -> DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
+                Global.listSessionGroupHeads -> emptyList<Nothing>()
+                Global.listTaskSessions -> UnifiedTasksSnapshot(emptyList())
+                Global.listAcpClientConfigs -> {
+                    val gate = nextListGate
+                    if (gate != null) {
+                        nextListGate = null
+                        gate.first.complete(Unit)
+                        gate.second.await()
+                    } else {
+                        profiles.values.toList()
+                    }
+                }
+                Global.upsertAcpClientConfig -> {
+                    val update = body as BusinessRequests.UpsertAcpClientConfig
+                    val id = update.id ?: "generated"
+                    val existing = profiles[id]
+                    if (existing != null && existing.environmentId != update.environmentId) {
+                        throw BusinessCallException(
+                            BusinessCallFailure.Reported(
+                                BusinessError(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, "env-conflict", BusinessEffect.NotApplied),
+                            ),
+                            route.id,
+                        )
+                    }
+                    val sameLaunch = existing != null &&
+                        existing.command == update.command &&
+                        existing.args == update.args
+                    val saved = AcpClientConfig(
+                        id = id,
+                        name = update.name,
+                        environmentId = update.environmentId,
+                        environmentName = "Desktop",
+                        command = update.command,
+                        args = update.args,
+                        defaults = update.defaults,
+                        cachedConfigOptions = if (sameLaunch) existing.cachedConfigOptions else emptyList(),
+                        online = true,
+                        updatedAt = Instant.fromEpochMilliseconds(1),
+                    )
+                    profiles[id] = saved
+                    saved
+                }
+                Global.probeAcpClientConfigOptions -> {
+                    val req = body as BusinessRequests.ProbeAcpClientConfig
+                    val current = profiles.getValue(req.id)
+                    val probed = current.copy(cachedConfigOptions = listOf(cachedOption.copy(currentValue = "m2")))
+                    profiles[req.id] = probed
+                    probed
+                }
+                Global.deleteAcpClientConfig -> {
+                    val req = body as BusinessRequests.DeleteAcpClientConfig
+                    if (req.id in referencedIds) {
+                        throw BusinessCallException(
+                            BusinessCallFailure.Reported(
+                                BusinessError(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, "ref-conflict", BusinessEffect.NotApplied),
+                            ),
+                            route.id,
+                        )
+                    }
+                    profiles.remove(req.id) != null
+                }
+                else -> error("Unexpected call ${route.id}")
+            } as R
+
+            @Suppress("UNCHECKED_CAST")
+            override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> = flow {
+                when (route) {
+                    Global.getEnvironmentsFlow -> emit(listOf(desktopEnv) as R)
+                    Global.unifiedSessionCatalogNonce -> emit(0L as R)
+                    else -> {}
+                }
+                awaitCancellation()
+            }
+
+            override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = emptyFlow()
+            override suspend fun followText(start: BusinessParameters.Output, isCurrent: () -> Boolean, apply: (UInt, String) -> Unit) =
+                error("Unexpected output request")
+        }
+
+        withFrontendApplication(httpFrontendServices(client), workingDirectory = "/workspace") { app ->
+            val root = app.viewModel
+            val popup = root.openSettingsPopup(null, SettingsPage.Providers)
+            val providers = popup.viewModel.global.providersSettings
+            val newSessionSettings = popup.viewModel.newSession
+            providers.state.first { !it.acpClientsLoading && it.acpClients.size == 1 }
+            newSessionSettings.state.first { it.acpClients.singleOrNull()?.args == listOf("--v1") }
+
+            // Start a slow list refresh capturing the stale snapshot before editing launch args.
+            val staleSnapshot = profiles.values.toList()
+            val staleListEntered = CompletableDeferred<Unit>()
+            val staleListGate = CompletableDeferred<List<AcpClientConfig>>()
+            nextListGate = staleListEntered to staleListGate
+            providers.refreshAcpClients()
+            staleListEntered.await()
+
+            // Edit launch args while the stale refresh is in flight -> shared state updates immediately.
+            providers.openEditAcpClient("test-client")
+            val editing = assertIs<ProvidersDialog.EditAcpClient>(providers.state.value.dialog)
+            providers.updateAcpClientDraft(editing.token) { it.copy(argsText = "--v2") }
+            providers.saveAcpClientDraft(editing.token)
+            val afterSave = newSessionSettings.state.first { it.acpClients.singleOrNull()?.args == listOf("--v2") }
+            assertTrue(afterSave.acpClients.single().cachedConfigOptions.isEmpty())
+
+            // Completing the stale list refresh must NOT overwrite the newer saved profile.
+            staleListGate.complete(staleSnapshot)
+            providers.state.first { !it.acpClientsLoading }
+            assertEquals(listOf("--v2"), newSessionSettings.state.value.acpClients.single().args)
+
+            // Probe updates shared state immediately.
+            providers.probeAcpClientOptions("test-client")
+            val afterProbe = newSessionSettings.state.first {
+                it.acpClients.singleOrNull()?.cachedConfigOptions?.singleOrNull()?.currentValue == "m2"
+            }
+            assertEquals(listOf("--v2"), afterProbe.acpClients.single().args)
+
+            // Delete removes from shared state immediately and stale list response cannot resurrect it.
+            val resurrectEntered = CompletableDeferred<Unit>()
+            val resurrectGate = CompletableDeferred<List<AcpClientConfig>>()
+            nextListGate = resurrectEntered to resurrectGate
+            providers.refreshAcpClients()
+            resurrectEntered.await()
+            providers.requestDeleteAcpClient("test-client")
+            val del = assertIs<ProvidersDialog.DeleteAcpClient>(providers.state.value.dialog)
+            providers.confirmDeleteAcpClient(del.token)
+            newSessionSettings.state.first { it.acpClients.isEmpty() }
+            resurrectGate.complete(staleSnapshot)
+            providers.state.first { !it.acpClientsLoading }
+            assertTrue(newSessionSettings.state.value.acpClients.isEmpty())
             assertTrue(root.dismissPopup(popup))
         }
     }

@@ -24,6 +24,8 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.buildJsonObject
@@ -37,6 +39,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
+import kotlin.time.Duration.Companion.seconds
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class AcpLlmProviderLiveConfigOptionsTest {
@@ -320,6 +323,132 @@ class AcpLlmProviderLiveConfigOptionsTest {
                 assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Run with optional default"))))
                 assertEquals(listOf("Run with optional default"), wire.prompts.receive().texts)
             }
+        }
+    }
+
+    @Test
+    fun launchKeyChangeLeavesInFlightPromptIntactFiltersReadOnlyObservationClosesStaleReconcileAndSwitchesQueuedTurn() = runTest {
+        val host = seededHost("ext-live")
+        val initialPersisted = listOf(
+            AcpConfigOption(id = "mode", name = "Mode", currentValue = "review"),
+            AcpConfigOption(id = "model", name = "Model", currentValue = "persisted-m"),
+        )
+        host.storage.commit(listOf(host.settings().copy(
+            runner = (host.settings().runner as AgentRunnerSettings.Acp).copy(lastKnownConfigOptions = initialPersisted),
+        )))
+        val opened = mutableListOf<Pair<String, List<String>>>()
+        val wireA = ProviderWire(
+            openConfigOptionsJson = """
+                {"configOptions":[
+                  {"id":"mode","currentValue":"review","options":[]},
+                  {"id":"model","currentValue":"live-a","options":[]}
+                ]}
+            """.trimIndent(),
+        )
+        val wireB = ProviderWire(
+            openConfigOptionsJson = """
+                {"configOptions":[
+                  {"id":"mode","currentValue":"review","options":[]},
+                  {"id":"model","currentValue":"live-b","options":[]}
+                ]}
+            """.trimIndent(),
+        )
+        val wires = ArrayDeque(listOf(wireA, wireB))
+        lateinit var configService: AcpClientConfigService
+        withProvider(
+            host,
+            wires::removeFirst,
+            command = "codex",
+            args = listOf("--v1"),
+            onOpenTransport = { cmd, args -> opened += cmd to args },
+            onServiceReady = { configService = it },
+        ) { provider ->
+            val key = host.bridgeKey()
+            val liveObserved = mutableListOf<List<AcpConfigOption>>()
+            val observerJob = launch { observeConfigOptions(key).collect { liveObserved += it } }
+            try {
+                val turn1 = async { request(provider, host, host.accept(user("Turn on A"))) }
+                val prompt1 = wireA.prompts.receive()
+                runCurrent()
+                assertEquals(listOf("mode", "model"), liveObserved.last().map { it.id })
+                assertEquals("live-a", liveObserved.last().single { it.id == "model" }.currentValue)
+
+                // Edit launch key to agy while Turn 1 is still running on wireA.
+                configService.upsertClientConfig("acp", "Agy", "env-1", "agy", listOf("acp", "--v2"), emptyMap())
+                runCurrent()
+                // In-flight Turn 1 is NOT interrupted or cancelled.
+                assertTrue(wireA.cancellations.isEmpty())
+                assertTrue(wireA.isOpen)
+                assertFalse(turn1.isCompleted)
+
+                // Active read-only observer reacts to streamCatalogNonce(), filters `mode` for agy without
+                // rewriting Agent history or cache.
+                assertEquals(listOf("model"), liveObserved.last().map { it.id })
+                assertEquals("live-a", liveObserved.last().single().currentValue)
+                assertEquals(listOf("model"), observeConfigOptions(key).first().map { it.id })
+                assertTrue(configService.getClientConfig("acp")!!.cachedConfigOptions.isEmpty())
+                assertEquals(listOf("mode", "model"), assertIs<AgentRunnerSettings.Acp>(host.settings().runner).lastKnownConfigOptions.map { it.id })
+
+                // Finish Turn 1 cleanly on A, then verify an idle old bridge's late unpersisted config update
+                // is dropped by launch-key filtering and read-only observation falls back to persisted `live-a`.
+                wireA.answer(prompt1, "Finished A")
+                assertEquals(RequestFinish.Finish, turn1.await())
+                wireA.update(
+                    prompt1.sid,
+                    """{"sessionUpdate":"config_option_update","configOptions":[{"id":"mode","currentValue":"review","options":[]},{"id":"model","currentValue":"late-idle-a","options":[]}]}""",
+                )
+                runCurrent()
+                assertEquals(listOf("model"), liveObserved.last().map { it.id })
+                assertEquals("live-a", liveObserved.last().single().currentValue)
+                assertEquals("live-a", observeConfigOptions(key).first().single().currentValue)
+
+                // Reconciling overrides against stale live attachment A closes A, sends zero set_config_option to A, and returns null.
+                val beforeReconcile = host.currentFrontier()
+                assertNull(reconcileLiveConfigOptions(key, "ext-live", mapOf("model" to "wanted")))
+                assertFalse(wireA.isOpen)
+                assertEquals(0, wireA.methods.count { it == "session/set_config_option" })
+                assertEquals(1, opened.size)
+                assertEquals(beforeReconcile, host.currentFrontier())
+
+                // Next turn reads K_B inside promptMutex and opens wireB with new command & args.
+                val turn2 = async { request(provider, host, host.accept(user("Turn on B"))) }
+                val prompt2 = wireB.prompts.receive()
+                assertEquals(listOf("codex" to listOf("--v1"), "agy" to listOf("acp", "--v2")), opened)
+                assertEquals("ext-live", prompt2.sid)
+                assertTrue("session/set_config_option" in wireB.methods)
+                wireB.answer(prompt2, "Finished B")
+                assertEquals(RequestFinish.Finish, turn2.await())
+            } finally {
+                observerJob.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun idleOldAttachmentExpiresAtVirtualIdleTtlAfterLaunchKeyChangeWithoutOpeningNewBridge() = runTest {
+        val host = seededHost("ext-live")
+        val wireA = ProviderWire(onPrompt = { answer(it, "Done A") })
+        val opened = mutableListOf<Pair<String, List<String>>>()
+        lateinit var configService: AcpClientConfigService
+        withProvider(
+            host,
+            { wireA },
+            command = "codex",
+            args = listOf("--v1"),
+            idleTtl = 60.seconds,
+            onOpenTransport = { cmd, args -> opened += cmd to args },
+            onServiceReady = { configService = it },
+        ) { provider ->
+            assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Initial"))))
+            assertTrue(wireA.isOpen)
+            configService.upsertClientConfig("acp", "Codex v2", "env-1", "codex", listOf("--v2"), emptyMap())
+            runCurrent()
+            // Saving does not forcibly terminate an idle attachment before TTL.
+            assertTrue(wireA.isOpen)
+            advanceTimeBy(60.seconds)
+            runCurrent()
+            assertFalse(wireA.isOpen)
+            assertEquals(listOf("codex" to listOf("--v1")), opened)
         }
     }
 }

@@ -1251,6 +1251,7 @@ internal suspend fun <R> withInMemoryBackendServices(
         error("OAuth listener not configured in test.")
     },
     turnStore: TurnStore? = null,
+    acpClientConfigService: AcpClientConfigService? = null,
     invocationVerifier: AgentInvocationVerifier = AgentInvocationVerifier { _, _ -> true },
     onPersistenceCreated: suspend (InMemoryBackendPersistence) -> Unit = {},
     block: suspend CoroutineScope.(BackendServices) -> R,
@@ -1273,6 +1274,7 @@ internal suspend fun <R> withInMemoryBackendServices(
             dependencies = dependencies,
             checkAdmission = admission,
             turnStore = turnStore ?: InMemoryTurnStore(),
+            acpClientConfigService = acpClientConfigService,
             invocationVerifier = invocationVerifier,
         ).also { onPersistenceCreated(it) }
     },

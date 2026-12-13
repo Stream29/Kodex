@@ -65,13 +65,17 @@ public class DefaultAcpBridgeRegistry(
     private var closed = false
     private val ownerCompletion = scope.coroutineContext[Job]?.invokeOnCompletion { shutdown() }
 
-    internal suspend fun <T> withBridge(key: AcpBridgeKey, block: suspend (AcpBridgeHandle) -> T): T =
-        withEntry(key) { entry ->
-            entry.promptMutex.withLock {
-                requireCurrent(key, entry)
-                block(entry.handle)
-            }
+    internal suspend fun <T> withBridge(
+        key: AcpBridgeKey,
+        block: suspend (AcpBridgeHandle, AcpClientConfig) -> T,
+    ): T = withEntry(key) { entry ->
+        entry.promptMutex.withLock {
+            requireCurrent(key, entry)
+            val client = resolveClient(key)
+            requireCurrent(key, entry)
+            block(entry.handle, client)
         }
+    }
 
     internal suspend fun resolveClient(key: AcpBridgeKey): AcpClientConfig {
         val id = key.clientConfigId
@@ -104,19 +108,34 @@ public class DefaultAcpBridgeRegistry(
     override fun observeConfigOptions(key: AcpBridgeKey): Flow<List<AcpConfigOption>> = flow {
         val storage = storageForAgent(key.agentId)
         val initial = storage.readBindingForObservation(key)
-        emit(initial?.runner?.lastKnownConfigOptions.orEmpty())
-        entries.map { it[key] }.distinctUntilChanged().flatMapLatest { entry ->
+        val initialLaunchKey = configService.getClientConfig(key.clientConfigId)
+            ?.takeIf { it.environmentId == key.cwd.environmentId }
+            ?.launchKey()
+        emit(filterObservedOptions(initial?.runner?.lastKnownConfigOptions.orEmpty(), initialLaunchKey))
+        val entryUpdates = entries.map { it[key] }.distinctUntilChanged().flatMapLatest { entry ->
             if (entry == null) flowOf(null)
             else combine(entry.handle.sessionConfig, entry.settledOperations) { _, _ -> entry }
-        }.collect { entry ->
+        }
+        val launchKeys = configService.streamCatalogNonce().map {
+            configService.getClientConfig(key.clientConfigId)
+                ?.takeIf { it.environmentId == key.cwd.environmentId }
+                ?.launchKey()
+        }.distinctUntilChanged()
+        combine(entryUpdates, launchKeys) { entry, launchKey -> entry to launchKey }.collect { (entry, launchKey) ->
             val binding = storage.readBindingForObservation(key)
-            val snapshot = entry?.handle?.currentSessionConfig(key.clientConfigId, key.cwd)
-            emit(
-                snapshot?.takeIf { entries.value[key] === entry && it.matchesContinuation(binding?.cursor) }?.options
-                    ?: binding?.runner?.lastKnownConfigOptions.orEmpty(),
-            )
+            val snapshot = launchKey?.let { entry?.handle?.currentSessionConfig(key.clientConfigId, key.cwd, it) }
+            val options = snapshot?.takeIf { entries.value[key] === entry && it.matchesContinuation(binding?.cursor) }?.options
+                ?: binding?.runner?.lastKnownConfigOptions.orEmpty()
+            emit(filterObservedOptions(options, launchKey))
         }
     }.distinctUntilChanged()
+
+    private fun filterObservedOptions(
+        options: List<AcpConfigOption>,
+        launchKey: AcpLaunchKey?,
+    ): List<AcpConfigOption> =
+        if (launchKey != null && isAgyCommand(launchKey.command)) filterVisibleAcpConfigOptions(options, isAgy = true)
+        else options
 
     /**
      * Reconciles desired overrides on a reusable live session at a Turn safe point.
@@ -133,9 +152,19 @@ public class DefaultAcpBridgeRegistry(
         try {
             return entry.promptMutex.withLock {
                 requireCurrent(key, entry)
+                val client = try {
+                    resolveClient(key)
+                } catch (unavailable: AcpClientUnavailableException) {
+                    entry.handle.closeBridge()
+                    throw unavailable
+                }
+                requireCurrent(key, entry)
                 val handle = entry.handle
-                if (!handle.isAttachedTo(key.clientConfigId, key.cwd, externalSessionId)) return null
-                handle.reconcileConfigOverrides(key.clientConfigId, key.cwd.path, externalSessionId, overrides) {
+                if (!handle.isAttachedTo(client, key.cwd, externalSessionId)) {
+                    handle.closeIfLaunchKeyMismatched(client)
+                    return@withLock null
+                }
+                handle.reconcileConfigOverrides(client, key.cwd, externalSessionId, overrides) {
                     requireCurrent(key, entry)
                 }
             }

@@ -1146,7 +1146,7 @@ private suspend fun executeSessionAgentEnvelope(
         }
         operationFailure(
             business.code.name.lowercase(),
-            "Operation rejected (${business.code.name}).",
+            formatCliBusinessDiagnostic(business) ?: "Operation rejected (${business.code.name}).",
             phase,
             CliOperationOutcome.Rejected,
             agentId,

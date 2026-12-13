@@ -674,6 +674,15 @@ internal class LocalMultiplexedSession(
         } catch (failure: Exception) {
             naturalCompletion = true
             val error = classifyBusinessException(failure, item.requestId)
+            logInternalBusinessFailure(
+                operation = item.target.routeId,
+                route = lookupStreamById(item.target.routeId)?.spec?.pathTemplate ?: item.target.routeId,
+                requestId = item.requestId,
+                status = error.code.status,
+                error = error,
+                failure = failure,
+                subId = item.subId,
+            )
             runCatching { sendFrame(SubscriptionStreamFrame.SubError(item.subId, error)) }
         } finally {
             if (naturalCompletion) {

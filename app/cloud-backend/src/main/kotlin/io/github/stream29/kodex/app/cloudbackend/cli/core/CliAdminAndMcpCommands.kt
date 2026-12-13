@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.contract.CliContract
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
@@ -9,6 +10,8 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
+import io.github.stream29.kodex.app.cloudbackend.businessDiagnostic
+import io.github.stream29.kodex.app.cloudbackend.forDiagnosticLog
 import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
@@ -41,12 +44,16 @@ import io.github.stream29.kodex.openai.validateModelOverrideRules
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
+import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNamingStrategy
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.time.Duration
+
+private val acpCliCommandLogger = KotlinLogging.logger {}
 
 private val AcpCliJson = Json(CliJson) {
     encodeDefaults = true
@@ -114,7 +121,30 @@ private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
             args = execArgs,
             defaults = defaults,
         )
-        val profile = if (args.flag("--probe")) backend.probeAcpClientConfigOptions(created.id) else created
+        val profile = if (args.flag("--probe")) {
+            try {
+                backend.probeAcpClientConfigOptions(created.id)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: BusinessRejected) {
+                val detail = formatCliBusinessDiagnostic(failure)
+                val suffix = detail?.let { ": $it" }.orEmpty()
+                return@command CliResult.Text(
+                    body = "${failure.code.name} (HTTP ${failure.code.status}): ACP client '${created.id}' was saved, but probing failed$suffix\n",
+                    exitCode = 1,
+                    status = HttpStatusCode.fromValue(failure.code.status),
+                )
+            } catch (failure: Exception) {
+                acpCliCommandLogger.error(failure.forDiagnosticLog()) {
+                    "Unexpected ACP client probe failure after saving client '${created.id}'."
+                }
+                return@command CliResult.Text(
+                    body = "${BusinessErrorCode.INTERNAL.name} (HTTP ${BusinessErrorCode.INTERNAL.status}): ACP client '${created.id}' was saved, but probing failed: ${failure.businessDiagnostic()}\n",
+                    exitCode = 1,
+                    status = HttpStatusCode.InternalServerError,
+                )
+            }
+        } else created
         CliResult.Text(AcpCliJson.encodeToString(AcpClientConfig.serializer(), profile) + "\n")
     }
 
@@ -142,10 +172,7 @@ private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
             backend.getAcpClientAccountUsage(id)
         } catch (failure: BusinessRejected) {
             if (failure.code != BusinessErrorCode.ACP_CLIENT_NOT_FOUND) throw failure
-            val diagnostic = failure.cause?.message ?: failure.message ?: "ACP client profile '$id' was not found."
-            return@command cliBusinessFailure(failure.code).copy(
-                body = "${failure.code.name} (HTTP ${failure.code.status}): $diagnostic\n",
-            )
+            return@command cliBusinessFailure(failure, fallbackDiagnostic = "ACP client profile '$id' was not found.")
         }
         val ok = state is AcpAccountUsageState.Available || (cached && state == AcpAccountUsageState.Idle)
         cliJson(AcpAccountUsageState.serializer(), state, exitCode = if (ok) 0 else 1)

@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
+import io.github.stream29.kodex.acp.backend.AcpClientConfigConflict
 import io.github.stream29.kodex.acp.backend.AcpClientNotFoundException
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
@@ -368,8 +369,20 @@ public class BackendGlobalService internal constructor(
         val service = persistence.acpClientConfigService.requireAcpClientConfigService()
         try {
             service.upsertClientConfig(id, name, environmentId, command, args, defaults)
+        } catch (failure: AcpClientConfigConflict) {
+            throw globalRejection(
+                BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT,
+                failure.message?.takeIf(String::isNotBlank) ?: "ACP client configuration conflict.",
+                BusinessEffect.NotApplied,
+                cause = failure,
+            )
         } catch (failure: IllegalArgumentException) {
-            throw globalRejection(BusinessErrorCode.INVALID_REQUEST, failure.message ?: "Invalid ACP client profile.")
+            throw globalRejection(
+                BusinessErrorCode.INVALID_REQUEST,
+                failure.message?.takeIf(String::isNotBlank) ?: "Invalid ACP client profile.",
+                BusinessEffect.NotApplied,
+                cause = failure,
+            )
         }
     }
 
@@ -377,8 +390,13 @@ public class BackendGlobalService internal constructor(
         val service = persistence.acpClientConfigService.requireAcpClientConfigService()
         try {
             service.deleteClientConfig(id)
-        } catch (failure: IllegalStateException) {
-            throw globalRejection(BusinessErrorCode.INVALID_REQUEST, failure.message ?: "ACP client profile cannot be deleted.")
+        } catch (failure: AcpClientConfigConflict) {
+            throw globalRejection(
+                BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT,
+                failure.message?.takeIf(String::isNotBlank) ?: "ACP client profile cannot be deleted.",
+                BusinessEffect.NotApplied,
+                cause = failure,
+            )
         }
     }
 

@@ -11,6 +11,7 @@ import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.backend.AcpClientConfigConflict
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
@@ -34,9 +35,13 @@ import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.app.cloudbackend.AgentCliHostKey
 import io.github.stream29.kodex.app.cloudbackend.BusinessCredential
 import io.github.stream29.kodex.app.cloudbackend.BusinessCredentialKey
+import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.CallerIdentity
 import io.github.stream29.kodex.app.cloudbackend.EnvironmentShellResolver
 import io.github.stream29.kodex.app.cloudbackend.EnvironmentShellState
+import io.github.stream29.kodex.app.cloudbackend.InvalidEnvironmentConnectRequest
+import io.github.stream29.kodex.app.cloudbackend.globalMarkerOutcome
+import io.github.stream29.kodex.app.cloudbackend.globalOutcome
 import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
@@ -48,7 +53,11 @@ import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResu
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.backend.http.BusinessEffect
+import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.backend.http.BusinessWireException
 import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
@@ -121,6 +130,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
@@ -656,6 +666,152 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
             engine.execute(operatorContext(listOf("terminal", "read", "-f", "--", FakeCliCoreBackend.SampleTerminalRef.value))),
         )
         assertEquals(listOf(CliStreamFrame.Stdout("chunk\n"), CliStreamFrame.Exit(0)), stream.frames.toList())
+    }
+
+    test("cliBusinessFailure keeps bare codes when diagnostic is absent, redacts credentials, and reports acp add --probe partial success") {
+        // 1) Bare-code contract remains exact when no diagnostic is present.
+        val bare = cliBusinessFailure(BusinessRejected(BusinessErrorCode.FORBIDDEN))
+        assertEquals(HttpStatusCode.Forbidden, bare.status)
+        assertEquals(1, bare.exitCode)
+        assertEquals("FORBIDDEN\n", bare.body)
+
+        // 2) Diagnostic carries HTTP status and redacts embedded credentials.
+        val conflict = cliBusinessFailure(
+            BusinessRejected(
+                code = BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT,
+                effect = BusinessEffect.NotApplied,
+                message = "Cannot move profile; token=secret-cli-value",
+                cause = AcpClientConfigConflict("Cannot move profile; token=secret-cli-value"),
+            ),
+        )
+        assertEquals(HttpStatusCode.Conflict, conflict.status)
+        assertEquals(1, conflict.exitCode)
+        assertEquals("ACP_CLIENT_CONFIG_CONFLICT (HTTP 409): Cannot move profile; token=[redacted]\n", conflict.body)
+
+        // 3) Safe BusinessWireException message is preserved cleanly.
+        val wireFailure = assertFailsWith<BusinessWireException> {
+            BusinessJson.decode(BusinessError.serializer(), """{"code":123}""")
+        }
+        val wireResult = cliBusinessFailure(
+            BusinessRejected(BusinessErrorCode.INVALID_REQUEST, BusinessEffect.NotApplied, cause = wireFailure),
+        )
+        assertEquals(HttpStatusCode.BadRequest, wireResult.status)
+        assertContains(wireResult.body, "INVALID_REQUEST (HTTP 400): ")
+        assertContains(wireResult.body, wireFailure.message.orEmpty())
+
+        // 4) globalOutcome vs globalMarkerOutcome preserve structured session/agent domain exceptions.
+        val translatedMarker = assertFailsWith<BusinessRejected> {
+            globalMarkerOutcome {
+                throw IllegalArgumentException("bad connect request", InvalidEnvironmentConnectRequest())
+            }
+        }
+        assertEquals(BusinessErrorCode.INVALID_REQUEST, translatedMarker.code)
+        assertEquals("bad connect request", translatedMarker.message)
+        assertFailsWith<SessionHasSchedules> {
+            globalMarkerOutcome { throw SessionHasSchedules() }
+        }
+        val translatedSession = assertFailsWith<BusinessRejected> {
+            globalOutcome { throw SessionHasSchedules() }
+        }
+        assertEquals(BusinessErrorCode.SESSION_HAS_SCHEDULES, translatedSession.code)
+
+        // 5) `acp client add --id ... --arg ... --probe` reports partial success when probe fails.
+        var savedArgs: List<String>? = null
+        var probeMode = "rejected"
+        val delegateBackend = FakeCliCoreBackend()
+        val partialBackend = object : CliCoreBackend by delegateBackend {
+            override suspend fun upsertAcpClientConfig(
+                id: String?,
+                name: String,
+                environmentId: String,
+                command: String,
+                args: List<String>,
+                defaults: Map<String, String>,
+            ): AcpClientConfig {
+                if (name == "Conflict") {
+                    throw BusinessRejected(
+                        BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT,
+                        BusinessEffect.NotApplied,
+                        message = "Changing the environment of ACP client '$id' requires creating a new ACP client configuration.",
+                    )
+                }
+                savedArgs = args
+                return delegateBackend.upsertAcpClientConfig(id, name, environmentId, command, args, defaults)
+            }
+
+            override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?): AcpClientConfig = when (probeMode) {
+                "rejected" -> throw BusinessRejected(
+                    BusinessErrorCode.UNAVAILABLE,
+                    BusinessEffect.NotApplied,
+                    message = "Environment 'workstation' is offline.",
+                )
+                else -> throw IllegalStateException("bridge transport crash; token=never-leak-probe")
+            }
+        }
+        val engine = createCliCoreEngine(partialBackend)
+
+        val partialRejected = assertIs<CliResult.Text>(
+            engine.execute(
+                operatorContext(
+                    listOf(
+                        "acp", "client", "add",
+                        "--id", "acp-edit",
+                        "--name", "Edited",
+                        "--env", "workstation",
+                        "--command", "agy",
+                        "--arg", "acp",
+                        "--arg", "two words",
+                        "--probe",
+                    ),
+                ),
+            ),
+        )
+        assertEquals(listOf("acp", "two words"), savedArgs)
+        assertEquals(1, partialRejected.exitCode)
+        assertEquals(HttpStatusCode.ServiceUnavailable, partialRejected.status)
+        assertEquals(
+            "UNAVAILABLE (HTTP 503): ACP client 'acp-edit' was saved, but probing failed: Environment 'workstation' is offline.\n",
+            partialRejected.body,
+        )
+
+        probeMode = "unexpected"
+        val partialUnexpected = assertIs<CliResult.Text>(
+            engine.execute(
+                operatorContext(
+                    listOf(
+                        "acp", "client", "add",
+                        "--id", "acp-edit",
+                        "--name", "Edited",
+                        "--env", "workstation",
+                        "--command", "agy",
+                        "--probe",
+                    ),
+                ),
+            ),
+        )
+        assertEquals(1, partialUnexpected.exitCode)
+        assertEquals(HttpStatusCode.InternalServerError, partialUnexpected.status)
+        assertContains(partialUnexpected.body, "INTERNAL (HTTP 500): ACP client 'acp-edit' was saved, but probing failed:")
+        assertContains(partialUnexpected.body, "bridge transport crash")
+        assertFalse("never-leak-probe" in partialUnexpected.body, partialUnexpected.body)
+
+        val formattedConflict = assertIs<CliResult.Text>(
+            engine.execute(
+                operatorContext(
+                    listOf(
+                        "acp", "client", "add",
+                        "--id", "acp-edit",
+                        "--name", "Conflict",
+                        "--env", "workstation",
+                        "--command", "agy",
+                    ),
+                ),
+            ),
+        )
+        assertEquals(1, formattedConflict.exitCode)
+        assertEquals(HttpStatusCode.Conflict, formattedConflict.status)
+        assertContains(formattedConflict.body, "ACP_CLIENT_CONFIG_CONFLICT (HTTP 409): ")
+        assertContains(formattedConflict.body, "acp-edit")
     }
 }
 

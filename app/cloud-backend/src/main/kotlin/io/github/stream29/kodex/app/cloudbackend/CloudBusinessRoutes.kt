@@ -621,6 +621,17 @@ internal class BusinessObservation(
     }
 
     fun finishFailure(failure: Exception, error: BusinessError, status: Int?) {
+        val firstTerminal = !terminal
+        if (firstTerminal) {
+            logInternalBusinessFailure(
+                operation = operation,
+                route = pathTemplate,
+                requestId = requestId,
+                status = status,
+                error = error,
+                failure = failure,
+            )
+        }
         finish(
             outcome(failure, error.code),
             status,
@@ -689,6 +700,22 @@ internal class BusinessObservation(
 }
 
 private val businessFailureLogger = io.github.oshai.kotlinlogging.KotlinLogging.logger {}
+
+internal fun logInternalBusinessFailure(
+    operation: String,
+    route: String,
+    requestId: String,
+    status: Int?,
+    error: BusinessError,
+    failure: Throwable,
+    subId: Long? = null,
+) {
+    if (error.code != BusinessErrorCode.INTERNAL) return
+    val subSuffix = subId?.let { " subId=$it" }.orEmpty()
+    businessFailureLogger.error(failure.forDiagnosticLog()) {
+        "business internal failure operation=$operation route=$route requestId=$requestId$subSuffix status=$status code=${error.code}"
+    }
+}
 
 internal fun classifyBusinessException(
     failure: Exception,

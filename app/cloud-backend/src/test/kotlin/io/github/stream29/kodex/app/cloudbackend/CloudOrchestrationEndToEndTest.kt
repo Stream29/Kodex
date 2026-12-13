@@ -46,6 +46,7 @@ import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
 import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
@@ -870,6 +871,190 @@ val cloudAcpNewSessionTest by testSuite(
                             assertEquals(AgentProviderConfig.Acp(configured.id, mapOf("shared" to "default", "switch" to "only")), ctx.readRunner(builtIn).providerConfig)
                             assertTrue(api.global.deleteAcpClientConfig(wrong.id))
                             assertEquals(configured.id, api.global.listAcpClientConfigs().single().id)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    test("in-place ACP client launch edit, cross-env 409, referenced-delete 409, mid-probe launch change, and CLI diagnostics work end-to-end") {
+        withTimeout(60.seconds) {
+            withLiveTlsCloudBackend(services()) { ctx ->
+                val envA = EnvironmentId("acp-edit-env-a")
+                val envB = EnvironmentId("acp-edit-env-b")
+                val daemonA = ctx.tokenStore.createToken("edit daemon a", TokenRole.EnvironmentAgent, envA)
+                val daemonB = ctx.tokenStore.createToken("edit daemon b", TokenRole.EnvironmentAgent, envB)
+                val operator = ctx.tokenStore.createToken("edit operator", TokenRole.FrontendClient).plaintextToken
+                var probeGate: CompletableDeferred<Unit>? = null
+                val peerA = ControlledAcpPeer(
+                    trustCertFile = ctx.certFile,
+                    beforeBridgeReady = { probeGate?.await() },
+                )
+                val peerB = ControlledAcpPeer(ctx.certFile)
+                val cli = TestCloudCliCommands(ctx.httpClient, ctx.baseHttps, operator)
+
+                peerA.connected(ctx.handle, envA, daemonA.plaintextToken) {
+                    peerB.connected(ctx.handle, envB, daemonB.plaintextToken) {
+                        withTestBearerBusiness(ctx.baseHttps, operator, ctx.certFile) { api ->
+                            // 1) Create profile, probe to populate cache, then rename-only edit preserves cache.
+                            val created = api.global.upsertAcpClientConfig(
+                                id = "acp-edit-1",
+                                name = "Initial ACP",
+                                environmentId = envA.value,
+                                command = "fixture-acp",
+                                args = listOf("--v1"),
+                                defaults = mapOf("model" to "m1"),
+                            )
+                            val probed = api.global.probeAcpClientConfigOptions(created.id, "/fixture")
+                            assertEquals("fixture-option", probed.cachedConfigOptions.single().id)
+                            val firstProbeOpen = peerA.bridgeOpens.receive()
+                            assertEquals(firstProbeOpen.bridgeId, peerA.bridgeCloses.receive().bridgeId)
+
+                            val renamed = api.global.upsertAcpClientConfig(
+                                id = "acp-edit-1",
+                                name = "Renamed ACP",
+                                environmentId = envA.value,
+                                command = "fixture-acp",
+                                args = listOf("--v1"),
+                                defaults = mapOf("model" to "m2"),
+                            )
+                            assertEquals(probed.cachedConfigOptions, renamed.cachedConfigOptions)
+
+                            // 2) Same-ID in-place command/args edit via CLI updates profile and clears stale cache.
+                            val cliEditedJson = cli.run(
+                                "acp", "client", "add",
+                                "--id", "acp-edit-1",
+                                "--name", "Edited ACP",
+                                "--env", envA.value,
+                                "--command", "fixture-acp",
+                                "--arg", "--v2",
+                                "--arg", "with space",
+                                "--default", "model=m3",
+                            ).requireSuccess()
+                            val cliEdited = AcpCliOutputJson.decodeFromString(AcpClientConfig.serializer(), cliEditedJson)
+                            assertEquals("acp-edit-1", cliEdited.id)
+                            assertEquals(envA.value, cliEdited.environmentId)
+                            assertEquals(listOf("--v2", "with space"), cliEdited.args)
+                            assertEquals(mapOf("model" to "m3"), cliEdited.defaults)
+                            assertTrue(cliEdited.cachedConfigOptions.isEmpty())
+
+                            // 3) G103 cross-environment conflict via HTTP returns 409 + details + requestId + NotApplied + zero side effects.
+                            val crossEnvHttp = ctx.postAcpCommand(
+                                operator,
+                                "acp/clients",
+                                BusinessRequests.UpsertAcpClientConfig(
+                                    id = "acp-edit-1",
+                                    name = "Moved",
+                                    environmentId = envB.value,
+                                    command = "fixture-acp",
+                                    args = listOf("--v2"),
+                                    defaults = emptyMap(),
+                                ),
+                            )
+                            val crossEnvBody = crossEnvHttp.bodyAsText()
+                            assertEquals(HttpStatusCode.Conflict.value, crossEnvHttp.status.value, crossEnvBody)
+                            val crossEnvError = OrchestrationJson.decodeFromString<BusinessError>(crossEnvBody)
+                            assertEquals(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, crossEnvError.code)
+                            assertEquals(BusinessEffect.NotApplied, crossEnvError.effect)
+                            assertTrue(crossEnvError.requestId.isNotBlank())
+                            val crossDetails = assertNotNull(crossEnvError.details).jsonObject
+                            assertTrue("acp-edit-1" in crossDetails["message"]?.jsonPrimitive?.content.orEmpty(), crossEnvBody)
+                            assertTrue(crossDetails["cause"]?.jsonPrimitive?.content.orEmpty().isNotBlank(), crossEnvBody)
+
+                            // 4) Cross-environment conflict via real /api/cli returns 409 diagnostic (not 500 INTERNAL).
+                            val crossEnvCli = cli.run(
+                                "acp", "client", "add",
+                                "--id", "acp-edit-1",
+                                "--name", "Moved CLI",
+                                "--env", envB.value,
+                                "--command", "fixture-acp",
+                            )
+                            assertEquals(HttpStatusCode.Conflict, crossEnvCli.status, crossEnvCli.body)
+                            assertEquals(1, crossEnvCli.exitCode, crossEnvCli.body)
+                            assertTrue(crossEnvCli.body.startsWith("ACP_CLIENT_CONFIG_CONFLICT (HTTP 409): "), crossEnvCli.body)
+                            assertTrue("acp-edit-1" in crossEnvCli.body, crossEnvCli.body)
+
+                            // Existing ID -> unknown env is 409 conflict; new ID -> unknown env is 400 INVALID_REQUEST.
+                            ctx.postAcpCommand(
+                                operator,
+                                "acp/clients",
+                                BusinessRequests.UpsertAcpClientConfig(
+                                    id = "acp-edit-1",
+                                    name = "Unknown Env Move",
+                                    environmentId = "does-not-exist",
+                                    command = "fixture-acp",
+                                ),
+                            ).assertAcpRejection(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT)
+                            ctx.postAcpCommand(
+                                operator,
+                                "acp/clients",
+                                BusinessRequests.UpsertAcpClientConfig(
+                                    id = "brand-new-acp",
+                                    name = "Unknown Env New",
+                                    environmentId = "does-not-exist",
+                                    command = "fixture-acp",
+                                ),
+                            ).assertAcpRejection(BusinessErrorCode.INVALID_REQUEST)
+                            assertEquals(cliEdited, api.global.listAcpClientConfigs().single())
+
+                            // 5) G105 mid-probe launch change rejects with UNAVAILABLE and does not write stale cache.
+                            val gate = CompletableDeferred<Unit>()
+                            probeGate = gate
+                            val staleProbe = async {
+                                ctx.postAcpCommand(
+                                    operator,
+                                    "acp/clients/probe",
+                                    BusinessRequests.ProbeAcpClientConfig("acp-edit-1", "/fixture"),
+                                )
+                            }
+                            val midProbeOpen = peerA.bridgeOpens.receive()
+                            val bumped = api.global.upsertAcpClientConfig(
+                                id = "acp-edit-1",
+                                name = "Edited ACP",
+                                environmentId = envA.value,
+                                command = "fixture-acp",
+                                args = listOf("--v3"),
+                                defaults = mapOf("model" to "m3"),
+                            )
+                            assertEquals(listOf("--v3"), bumped.args)
+                            gate.complete(Unit)
+                            probeGate = null
+                            val staleProbeResp = staleProbe.await()
+                            staleProbeResp.assertAcpRejection(BusinessErrorCode.UNAVAILABLE)
+                            assertEquals(midProbeOpen.bridgeId, peerA.bridgeCloses.receive().bridgeId)
+                            assertTrue(api.global.listAcpClientConfigs().single().cachedConfigOptions.isEmpty())
+
+                            // 6) G104 referenced-delete 409 over HTTP and CLI, then clean delete after session deletion.
+                            val referencingRoot = api.global.spawnTestSession(
+                                cwd = "/fixture",
+                                environmentId = envA.value,
+                                providerConfig = AgentProviderConfig.Acp("acp-edit-1"),
+                            )
+                            val deleteConflictHttp = ctx.postAcpCommand(
+                                operator,
+                                "acp/clients/delete",
+                                BusinessRequests.DeleteAcpClientConfig("acp-edit-1"),
+                            )
+                            val deleteConflictBody = deleteConflictHttp.bodyAsText()
+                            assertEquals(HttpStatusCode.Conflict.value, deleteConflictHttp.status.value, deleteConflictBody)
+                            val deleteConflictErr = OrchestrationJson.decodeFromString<BusinessError>(deleteConflictBody)
+                            assertEquals(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, deleteConflictErr.code)
+                            assertEquals(BusinessEffect.NotApplied, deleteConflictErr.effect)
+                            assertTrue(deleteConflictErr.requestId.isNotBlank())
+                            val deleteDetails = assertNotNull(deleteConflictErr.details).jsonObject
+                            assertTrue(deleteDetails["message"]?.jsonPrimitive?.content.orEmpty().isNotBlank(), deleteConflictBody)
+                            assertTrue(deleteDetails["cause"]?.jsonPrimitive?.content.orEmpty().isNotBlank(), deleteConflictBody)
+
+                            val deleteConflictCli = cli.run("acp", "client", "delete", "--id", "acp-edit-1")
+                            assertEquals(HttpStatusCode.Conflict, deleteConflictCli.status, deleteConflictCli.body)
+                            assertEquals(1, deleteConflictCli.exitCode, deleteConflictCli.body)
+                            assertTrue(deleteConflictCli.body.startsWith("ACP_CLIENT_CONFIG_CONFLICT (HTTP 409): "), deleteConflictCli.body)
+                            assertEquals(1, api.global.listAcpClientConfigs().size)
+
+                            assertTrue(api.global.deleteSession(referencingRoot))
+                            assertTrue(api.global.deleteAcpClientConfig("acp-edit-1"))
+                            assertTrue(api.global.listAcpClientConfigs().isEmpty())
                         }
                     }
                 }

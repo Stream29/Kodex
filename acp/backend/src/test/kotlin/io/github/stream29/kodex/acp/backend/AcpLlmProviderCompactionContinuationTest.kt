@@ -29,9 +29,11 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -461,6 +463,106 @@ class AcpLlmProviderCompactionContinuationTest {
             assertEquals(AcpRecoveryContinuationPrompt, AcpLlmProvider.continuationPrompt())
             request(provider, host, host.accept(user("New task")).copy(resumeReason = ResumeReason.UserRequested))
             assertEquals(listOf("New task"), wire.prompts.receive().texts)
+        }
+    }
+
+    @Test
+    fun queuedCompactionUsesUpdatedLaunchConfigAndPreservesExternalMissingVersusOrdinaryResumeFailure() = runTest {
+        // 1) Queued compaction waits behind promptMutex, reads K_B inside the lock (after K edit), and switches transport.
+        run {
+            val host = seededHost("ext-live")
+            val opened = mutableListOf<Pair<String, List<String>>>()
+            val wireA = ProviderWire(advertiseCompact = true, onPrompt = { answer(it, "Done A") })
+            val wireB = ProviderWire(advertiseCompact = true, onPrompt = { prompt ->
+                if (prompt.texts == listOf("/compact")) complete(prompt, "end_turn")
+            })
+            val wires = ArrayDeque(listOf(wireA, wireB))
+            lateinit var configService: AcpClientConfigService
+            withProvider(
+                host,
+                wires::removeFirst,
+                command = "cmd-a",
+                args = listOf("--a"),
+                onOpenTransport = { cmd, args -> opened += cmd to args },
+                onServiceReady = { configService = it },
+            ) { provider ->
+                // Attach wireA cleanly first.
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Work on A"))))
+                assertEquals(listOf("cmd-a" to listOf("--a")), opened)
+                assertTrue(wireA.isOpen)
+
+                // Hold promptMutex, queue compaction while K_A is still active, then edit K to K_B before releasing lock.
+                val lockHeld = CompletableDeferred<Unit>()
+                val releaseLock = CompletableDeferred<Unit>()
+                val holder = async {
+                    withBridge(host.bridgeKey()) { _, _ ->
+                        lockHeld.complete(Unit)
+                        releaseLock.await()
+                    }
+                }
+                lockHeld.await()
+                val queuedCompact = async { compact(provider, host) }
+                runCurrent()
+                assertFalse(queuedCompact.isCompleted)
+                configService.upsertClientConfig("acp", "B", "env-1", "cmd-b", listOf("--b"), emptyMap())
+                assertEquals(listOf("cmd-a" to listOf("--a")), opened)
+
+                releaseLock.complete(Unit)
+                holder.await()
+                queuedCompact.await()
+                assertFalse(wireA.isOpen)
+                assertTrue(wireB.isOpen)
+                assertEquals(listOf("cmd-a" to listOf("--a"), "cmd-b" to listOf("--b")), opened)
+                assertEquals("ext-live", host.externalId())
+            }
+        }
+
+        // 2) ExternalMissing on new launch config invalidates cursor and rebuilds with history instruction + new defaults.
+        run {
+            val host = seededHost("ext-stale")
+            val firstWire = ProviderWire(resumeMissing = true)
+            val rebuiltWire = ProviderWire(
+                createdSessionId = "ext-rebuilt",
+                openConfigValue = "initial",
+                onPrompt = { answer(it, "Rebuilt") },
+            )
+            val wires = ArrayDeque(listOf(firstWire, rebuiltWire))
+            lateinit var configService: AcpClientConfigService
+            withProvider(
+                host,
+                wires::removeFirst,
+                command = "cmd-a",
+                onServiceReady = { configService = it },
+            ) { provider ->
+                configService.upsertClientConfig("acp", "B", "env-1", "cmd-b", listOf("--new"), mapOf("model" to "confirmed"))
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Continue after edit"))))
+                assertEquals("ext-rebuilt", host.externalId())
+                assertTrue(host.history().any { it is StableContinuationInvalid && it.reason == "external_session_missing" })
+                assertEquals(listOf("initialize", "session/resume", "session/load"), firstWire.methods)
+                assertTrue("session/new" in rebuiltWire.methods)
+                assertTrue("session/set_config_option" in rebuiltWire.methods)
+            }
+        }
+
+        // 3) Ordinary non-missing resume failure on new launch config propagates without dropping cursor or sending prompt.
+        run {
+            val host = seededHost("ext-keep")
+            val wireDenied = ProviderWire(resumeErrorMessage = "Permission denied")
+            lateinit var configService: AcpClientConfigService
+            withProvider(
+                host,
+                { wireDenied },
+                command = "cmd-a",
+                onServiceReady = { configService = it },
+            ) { provider ->
+                configService.upsertClientConfig("acp", "B", "env-1", "cmd-b", listOf("--strict"), emptyMap())
+                assertFailsWith<AcpRpcException> {
+                    request(provider, host, host.accept(user("Should not drop cursor")))
+                }
+                assertEquals("ext-keep", host.externalId())
+                assertTrue(wireDenied.prompts.tryReceive().isFailure)
+                assertTrue(host.history().none { it is StableContinuationInvalid })
+            }
         }
     }
 }

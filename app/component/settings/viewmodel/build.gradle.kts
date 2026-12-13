@@ -22,6 +22,8 @@ kotlin {
             api(project(":rpc-models"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.io.core)
+            implementation(libs.kotlinx.serialization.core)
+            implementation(libs.kotlinx.serialization.json)
         }
         commonMain.dependencies {
             implementation(project(":utils-coroutines"))

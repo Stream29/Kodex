@@ -24,18 +24,28 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.transformWhile
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlin.time.Clock
 import kotlin.time.Duration
 
 public class AcpClientNotFoundException(public val clientId: String) :
     NoSuchElementException("ACP client profile '$clientId' was not found.")
+
+/** Coordinates persistent ACP client profile writes with in-memory usage slot eviction. */
+public interface AcpClientConfigUsageCoordinator {
+    public suspend fun upsertAndEvict(write: suspend () -> AcpClientConfig): AcpClientConfig
+    public suspend fun deleteAndEvict(clientId: String, delete: suspend () -> Boolean): Boolean
+}
 
 /** Lazily allocated usage projections, owned by the backend rather than any request. */
 public class AcpAccountUsageStore(
@@ -43,19 +53,21 @@ public class AcpAccountUsageStore(
     private val getClientConfig: suspend (String) -> AcpClientConfig?,
     private val environments: AcpEnvironmentUsagePort,
     private val clock: Clock = Clock.System,
-) {
+) : AcpClientConfigUsageCoordinator {
     private val lifetime = SupervisorJob(owner.coroutineContext[Job])
     private val scope = CoroutineScope(owner.coroutineContext + lifetime)
-    // Serialize existence checks with eviction; an earlier DB read cannot recreate a removed slot.
+    // Lock order is strictly catalog.withLock -> synchronized(slot); never acquire in reverse.
     private val catalog = Mutex()
     private val slots = mutableMapOf<String, Slot>()
 
     init {
         scope.launch {
             environments.observeEnvironments().collect {
-                val existing = catalog.withLock { slots.values.toList() }
-                existing.forEach { slot ->
-                    synchronized(slot) { slot.reconcileAvailability() }
+                catalog.withLock {
+                    if (!lifetime.isActive) return@withLock
+                    slots.values.forEach { slot ->
+                        synchronized(slot) { slot.reconcileAvailability() }
+                    }
                 }
             }
         }
@@ -83,17 +95,46 @@ public class AcpAccountUsageStore(
             val inFlight = slot.inFlight ?: if (shouldStart(current, maxAge)) slot.startProbe(current) else null
             current to inFlight
         }
-        probe?.job?.start()
-        return probe?.result?.await() ?: state
+        if (probe == null) return state
+        probe.job.start()
+        return try {
+            probe.result.await()
+        } catch (_: SlotReplacedCancellationException) {
+            currentCoroutineContext().ensureActive()
+            getUsage(clientId)
+        }
+    }
+
+    /** Store upsert and launch-key slot retirement share the same fence as existence checks and probe publication. */
+    override suspend fun upsertAndEvict(write: suspend () -> AcpClientConfig): AcpClientConfig {
+        currentCoroutineContext().ensureActive()
+        return catalog.withLock {
+            currentCoroutineContext().ensureActive()
+            withContext(NonCancellable) {
+                val saved = write()
+                evictIfStaleLocked(saved.id, saved)
+                saved
+            }
+        }
     }
 
     /** Store deletion and slot retirement share the same fence as existence checks. */
-    public suspend fun deleteAndEvict(clientId: String, delete: suspend () -> Boolean): Boolean = catalog.withLock {
-        delete().also { if (it) slots.remove(clientId)?.retire() }
+    override suspend fun deleteAndEvict(clientId: String, delete: suspend () -> Boolean): Boolean {
+        currentCoroutineContext().ensureActive()
+        return catalog.withLock {
+            currentCoroutineContext().ensureActive()
+            withContext(NonCancellable) {
+                delete().also { deleted ->
+                    if (deleted) {
+                        slots.remove(clientId)?.retire(SlotRetirementReason.Deleted)
+                    }
+                }
+            }
+        }
     }
 
     public suspend fun close(): Unit = catalog.withLock {
-        slots.values.forEach { it.retire() }
+        slots.values.forEach { it.retire(SlotRetirementReason.Closed) }
         slots.clear()
         lifetime.cancel()
     }
@@ -103,9 +144,28 @@ public class AcpAccountUsageStore(
         action: (Slot, AcpAccountUsageState) -> T,
     ): T = catalog.withLock {
         check(lifetime.isActive) { "ACP account usage store is closed." }
-        val client = getClientConfig(clientId) ?: throw AcpClientNotFoundException(clientId)
-        val slot = slots.getOrPut(clientId) { Slot(client, initialState(client)) }
+        val client = getClientConfig(clientId)
+        val existing = evictIfStaleLocked(clientId, client)
+        if (client == null) throw AcpClientNotFoundException(clientId)
+        val slot = existing ?: Slot(client, initialState(client)).also { slots[clientId] = it }
         synchronized(slot) { action(slot, checkNotNull(slot.state.value)) }
+    }
+
+    private fun evictIfStaleLocked(clientId: String, current: AcpClientConfig?): Slot? {
+        val existing = slots[clientId] ?: return null
+        return when {
+            current == null -> {
+                slots.remove(clientId)
+                existing.retire(SlotRetirementReason.Deleted)
+                null
+            }
+            existing.launchKey != current.launchKey() -> {
+                slots.remove(clientId)
+                existing.retire(SlotRetirementReason.Replaced)
+                null
+            }
+            else -> existing
+        }
     }
 
     private fun initialState(client: AcpClientConfig): AcpAccountUsageState =
@@ -133,32 +193,56 @@ public class AcpAccountUsageStore(
     private fun Slot.startProbe(current: AcpAccountUsageState): Probe {
         val previous = current.snapshotOrNull()
         val result = CompletableDeferred<AcpAccountUsageState>()
+        val slot = this
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val refresh = try {
-                probe(client, previous)
+                probe(slot.client, previous)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 ProbeOutcome(Failed(usageDiagnostic(formatMcpDiagnostic(failure)), previous))
             }
-            synchronized(this@startProbe) {
-                // The probe handle and live slot, not just the client ID, fence late results.
-                if (state.value != null && inFlight?.result === result) {
-                    val next = if (environments.isOnline(client.environmentId)) {
-                        if (refresh.disconnected) Failed(
-                            "Environment disconnected during usage refresh.\n${(refresh.state as Unavailable).message}",
-                            previous,
-                        ) else refresh.state
-                    } else {
-                        Unavailable(
-                            EnvironmentOffline,
-                            (refresh.state as? Unavailable)?.takeIf { refresh.disconnected }?.message,
-                            refresh.state.snapshotOrNull(),
-                        )
+            catalog.withLock {
+                if (!lifetime.isActive || slots[slot.client.id] !== slot) return@withLock
+                val activeBeforeRead = synchronized(slot) {
+                    slot.state.value != null && slot.inFlight?.result === result
+                }
+                if (!activeBeforeRead) return@withLock
+                val latest = try {
+                    getClientConfig(slot.client.id)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    synchronized(slot) {
+                        if (slots[slot.client.id] === slot && slot.state.value != null && slot.inFlight?.result === result) {
+                            val failed = Failed(usageDiagnostic(formatMcpDiagnostic(failure)), previous)
+                            slot.inFlight = null
+                            slot.state.value = failed
+                            result.complete(failed)
+                        }
                     }
-                    inFlight = null
-                    state.value = next
-                    result.complete(next)
+                    return@withLock
+                }
+                if (evictIfStaleLocked(slot.client.id, latest) !== slot) return@withLock
+                synchronized(slot) {
+                    // The catalog fence, slot identity, launch key, and probe handle all guard publication.
+                    if (slots[slot.client.id] === slot && slot.state.value != null && slot.inFlight?.result === result) {
+                        val next = if (environments.isOnline(slot.client.environmentId)) {
+                            if (refresh.disconnected) Failed(
+                                "Environment disconnected during usage refresh.\n${(refresh.state as Unavailable).message}",
+                                previous,
+                            ) else refresh.state
+                        } else {
+                            Unavailable(
+                                EnvironmentOffline,
+                                (refresh.state as? Unavailable)?.takeIf { refresh.disconnected }?.message,
+                                refresh.state.snapshotOrNull(),
+                            )
+                        }
+                        slot.inFlight = null
+                        slot.state.value = next
+                        result.complete(next)
+                    }
                 }
             }
         }
@@ -187,15 +271,30 @@ public class AcpAccountUsageStore(
             is AcpShellExecutionResult.Failed -> ProbeOutcome(Failed(usageDiagnostic(output.diagnostic), previous))
         }
 
+    private enum class SlotRetirementReason {
+        Replaced,
+        Deleted,
+        Closed,
+    }
+
+    private class SlotReplacedCancellationException(clientId: String) :
+        CancellationException("Usage slot for ACP client '$clientId' was replaced.")
+
     private class Slot(val client: AcpClientConfig, initial: AcpAccountUsageState) {
+        val launchKey: AcpLaunchKey = client.launchKey()
         val state = MutableStateFlow<AcpAccountUsageState?>(initial)
         var inFlight: Probe? = null
 
-        fun retire() = synchronized(this) {
+        fun retire(reason: SlotRetirementReason) = synchronized(this) {
             state.value = null
             inFlight?.let {
-                it.result.cancel(CancellationException("Usage slot for ACP client '${client.id}' was removed."))
-                it.job.cancel()
+                val cause = when (reason) {
+                    SlotRetirementReason.Replaced -> SlotReplacedCancellationException(client.id)
+                    SlotRetirementReason.Deleted -> CancellationException("Usage slot for ACP client '${client.id}' was removed.")
+                    SlotRetirementReason.Closed -> CancellationException("ACP account usage store was closed.")
+                }
+                it.result.cancel(cause)
+                it.job.cancel(cause)
             }
             inFlight = null
         }

@@ -7,6 +7,8 @@ import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -60,7 +62,7 @@ public class AcpClientConfigService(
     private val scope: CoroutineScope,
     private val store: AcpClientConfigStore,
     private val envProvider: AcpEnvironmentBridgeProvider,
-    private val deleteAndEvict: suspend (String, suspend () -> Boolean) -> Boolean = { _, delete -> delete() },
+    private val usageCoordinator: AcpClientConfigUsageCoordinator? = null,
 ) {
     private val catalogNonce = MutableStateFlow(1L)
 
@@ -92,14 +94,49 @@ public class AcpClientConfigService(
         require(name.isNotBlank() && command.isNotBlank()) { "ACP client name and command must not be blank." }
         require('\u0000' !in command && args.none { '\u0000' in it }) { "ACP command and args must not contain NUL." }
         val env = envProvider.resolveEnvironmentById(environmentId)
-            ?: throw IllegalArgumentException("Unknown environment '$environmentId'.")
-        return store.upsertClientConfig(id, name.trim(), environmentId, command, args, defaults)
-            .withEnvironment(env)
-            .also { notifyCatalogChanged() }
+        if (env == null) {
+            val existingId = id?.takeIf(String::isNotBlank)
+            if (existingId != null) {
+                val existing = store.getClientConfig(existingId)
+                if (existing != null && existing.environmentId != environmentId) {
+                    throw acpEnvironmentChangeConflict(existingId)
+                }
+            }
+            throw IllegalArgumentException("Unknown environment '$environmentId'.")
+        }
+        currentCoroutineContext().ensureActive()
+        var wrote = false
+        val saved = try {
+            val write: suspend () -> AcpClientConfig = {
+                store.upsertClientConfig(id, name.trim(), environmentId, command, args, defaults)
+                    .also { wrote = true }
+            }
+            if (usageCoordinator != null) {
+                usageCoordinator.upsertAndEvict(write)
+            } else {
+                withContext(NonCancellable) { write() }
+            }
+        } finally {
+            if (wrote) notifyCatalogChanged()
+        }
+        return saved.withEnvironment(env)
     }
 
-    public suspend fun deleteClientConfig(id: String): Boolean = withContext(NonCancellable) {
-        deleteAndEvict(id) { store.deleteClientConfig(id) }.also { if (it) notifyCatalogChanged() }
+    public suspend fun deleteClientConfig(id: String): Boolean {
+        currentCoroutineContext().ensureActive()
+        var deleted = false
+        return try {
+            val delete: suspend () -> Boolean = {
+                store.deleteClientConfig(id).also { deleted = it }
+            }
+            if (usageCoordinator != null) {
+                usageCoordinator.deleteAndEvict(id, delete)
+            } else {
+                withContext(NonCancellable) { delete() }
+            }
+        } finally {
+            if (deleted) notifyCatalogChanged()
+        }
     }
 
     public suspend fun probeClientConfigOptions(id: String, cwd: String? = null): AcpClientConfig {

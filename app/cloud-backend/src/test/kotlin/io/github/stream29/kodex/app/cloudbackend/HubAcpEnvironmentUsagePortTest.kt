@@ -139,4 +139,128 @@ val hubAcpEnvironmentUsagePortTest by testSuite(compartment = { TestCompartment.
             }
         }
     }
+
+    test("G115-G117 evict usage slot, end multiplexed flow on in-place launch key edit, and resolve live waiter cleanly") {
+        withTimeout(60_000L) {
+            withGlobalBusinessLiveFixture {
+                val id = EnvironmentId("agy-usage-edit")
+                val probes = Channel<Pair<String, CompletableDeferred<OneShotCommandOutput>>>(Channel.UNLIMITED)
+                daemon(id, "agy usage edit", usageShell = { agentId, operation, injected ->
+                    assertNull(agentId)
+                    assertTrue(injected.isEmpty())
+                    val oneShot = assertIs<EnvironmentOperation.RunOneShotCommand>(operation)
+                    val deferred = CompletableDeferred<OneShotCommandOutput>()
+                    probes.send(oneShot.executable to deferred)
+                    deferred.await()
+                }) {
+                    business(multiplexSubscriptions = true) { global ->
+                        val clientId = global.upsertAcpClientConfig(
+                            id = "agy-edit-client",
+                            name = "AGY v1",
+                            environmentId = id.value,
+                            command = "/opt/agy-v1/agy",
+                            args = listOf("acp"),
+                            defaults = emptyMap(),
+                        ).id
+                        val oldStates = global.getAcpClientAccountUsageFlow(clientId).produceIn(this)
+                        try {
+                            assertEquals(AcpAccountUsageState.Idle, oldStates.receive())
+
+                            val liveRefresh = async { global.refreshAcpClientAccountUsage(clientId, null) }
+                            val (exec1, reply1) = probes.receive()
+                            assertEquals("/opt/agy-v1/agy", exec1)
+                            assertIs<AcpAccountUsageState.Loading>(oldStates.receive())
+
+                            // Edit launch key in place while refresh is in flight.
+                            global.upsertAcpClientConfig(
+                                id = clientId,
+                                name = "AGY v2",
+                                environmentId = id.value,
+                                command = "/opt/agy-v2/agy",
+                                args = listOf("acp", "--beta"),
+                                defaults = emptyMap(),
+                            )
+
+                            // Old G116 subscription terminates cleanly at EOF.
+                            var oldClosed = false
+                            repeat(4) {
+                                if (!oldClosed && oldStates.receiveCatching().isClosed) oldClosed = true
+                            }
+                            assertTrue(oldClosed, "Expected G116 usage stream to reach EOF after launch key change")
+
+                            // Live G117 waiter resolves cleanly without throwing or auto-starting a v2 probe.
+                            liveRefresh.await()
+                            assertTrue(probes.tryReceive().isFailure)
+                            assertEquals(AcpAccountUsageState.Idle, global.getAcpClientAccountUsage(clientId))
+
+                            // Late v1 probe completion cannot pollute v2 state.
+                            reply1.complete(
+                                OneShotCommandOutput(
+                                    exitCode = 0,
+                                    output = """{"command":{"name":"usage","data":{"groups":[]}}}""",
+                                    timedOut = false,
+                                    outputTruncated = false,
+                                ),
+                            )
+                            assertEquals(AcpAccountUsageState.Idle, global.getAcpClientAccountUsage(clientId))
+                        } finally {
+                            oldStates.cancel()
+                        }
+
+                        // Resubscribing G116 observes the new launch key and runs v2 executable.
+                        val v2States = global.getAcpClientAccountUsageFlow(clientId).produceIn(this)
+                        try {
+                            assertEquals(AcpAccountUsageState.Idle, v2States.receive())
+                            val refreshV2 = async { global.refreshAcpClientAccountUsage(clientId, null) }
+                            val (exec2, reply2) = probes.receive()
+                            assertEquals("/opt/agy-v2/agy", exec2)
+                            assertIs<AcpAccountUsageState.Loading>(v2States.receive())
+                            reply2.complete(
+                                OneShotCommandOutput(
+                                    exitCode = 0,
+                                    output = """{"command":{"name":"usage","data":{"groups":[]}}}""",
+                                    timedOut = false,
+                                    outputTruncated = false,
+                                ),
+                            )
+                            refreshV2.await()
+                            assertIs<AcpAccountUsageState.Available>(v2States.receive())
+
+                            // Switching to a non-agy command ends G116 and transitions G115 to UnsupportedClient.
+                            global.upsertAcpClientConfig(
+                                id = clientId,
+                                name = "Codex",
+                                environmentId = id.value,
+                                command = "codex-acp",
+                                args = emptyList(),
+                                defaults = emptyMap(),
+                            )
+                            var v2Closed = false
+                            repeat(4) {
+                                if (!v2Closed && v2States.receiveCatching().isClosed) v2Closed = true
+                            }
+                            assertTrue(v2Closed, "Expected G116 stream to reach EOF after eligibility loss")
+                            assertEquals(
+                                AcpAccountUsageState.Unavailable(AcpAccountUsageUnavailableReason.UnsupportedClient),
+                                global.getAcpClientAccountUsage(clientId),
+                            )
+
+                            // Switching back to agy restores eligibility cleanly.
+                            global.upsertAcpClientConfig(
+                                id = clientId,
+                                name = "AGY Restored",
+                                environmentId = id.value,
+                                command = "/opt/agy-v2/agy",
+                                args = listOf("acp"),
+                                defaults = emptyMap(),
+                            )
+                            assertEquals(AcpAccountUsageState.Idle, global.getAcpClientAccountUsage(clientId))
+                        } finally {
+                            v2States.cancel()
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

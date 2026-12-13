@@ -435,19 +435,21 @@ internal class FakeGlobalBackend(
 
         unary(G.listAcpClientConfigs) { _, _ -> acpClientsFlow.value }
         unary(G.upsertAcpClientConfig) { _, b -> upsertAcpClientConfig(b) }
-        unary(G.deleteAcpClientConfig) { _, b ->
-            acpClientsFlow.getAndUpdate { list -> list.filterNot { it.id == b.id } }.any { it.id == b.id }
-        }
+        unary(G.deleteAcpClientConfig) { _, b -> deleteAcpClientConfig(b.id, kernel) }
         unary(G.probeAcpClientConfigOptions) { _, b ->
-            acpClientsFlow.value.firstOrNull { it.id == b.id } ?: rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+            registryMutex.withLock {
+                acpClientsFlow.value.firstOrNull { it.id == b.id } ?: rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+            }
         }
         unary(G.getAcpClientAccountUsage) { p, _ -> fakeUsage(requireAcpClient(p.clientId)) }
         stream(G.getAcpClientAccountUsageFlow) { p, _ ->
-            requireAcpClient(p.clientId)
+            val initial = requireAcpClient(p.clientId)
+            val initialKey = Triple(initial.environmentId, initial.command, initial.args)
             acpClientsFlow.transformWhile { clients ->
                 val client = clients.firstOrNull { it.id == p.clientId }
-                if (client != null) emit(fakeUsage(client))
-                client != null
+                val matches = client != null && Triple(client.environmentId, client.command, client.args) == initialKey
+                if (matches) emit(fakeUsage(client))
+                matches
             }.distinctUntilChanged()
         }
         unary(G.refreshAcpClientAccountUsage) { p, b ->
@@ -619,21 +621,45 @@ internal class FakeGlobalBackend(
 
     private suspend fun upsertAcpClientConfig(request: BusinessRequests.UpsertAcpClientConfig): AcpClientConfig =
         registryMutex.withLock {
-            val id = request.id ?: "fixture-acp-${nextAcpClientSeq++}"
-            val env = environmentsFlow.value.firstOrNull { it.environmentId.value == request.environmentId }
+            if (request.name.isBlank() || request.command.isBlank() ||
+                '\u0000' in request.command || request.args.any { '\u0000' in it }
+            ) {
+                rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+            }
+            val id = request.id?.takeIf(String::isNotBlank) ?: "fixture-acp-${nextAcpClientSeq++}"
+            val existing = acpClientsFlow.value.firstOrNull { it.id == id }
+            if (existing != null && existing.environmentId != request.environmentId) {
+                rejectFakeRoute(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT)
+            }
+            val env = environmentsFlow.value.firstOrNull {
+                it.environmentId.value == request.environmentId && it.status != EnvironmentStatus.Revoked
+            } ?: rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+            val sameLaunchKey = existing != null &&
+                existing.environmentId == request.environmentId &&
+                existing.command == request.command &&
+                existing.args == request.args
             val config = AcpClientConfig(
                 id = id,
-                name = request.name,
+                name = request.name.trim(),
                 environmentId = request.environmentId,
-                environmentName = env?.displayName ?: request.environmentId,
+                environmentName = env.displayName.ifBlank { request.environmentId },
                 command = request.command,
-                args = request.args,
-                defaults = request.defaults,
-                online = env?.status == EnvironmentStatus.Online,
+                args = request.args.toList(),
+                defaults = request.defaults.toMap(),
+                cachedConfigOptions = if (sameLaunchKey) existing.cachedConfigOptions.toList() else emptyList(),
+                online = env.status == EnvironmentStatus.Online,
                 updatedAt = Clock.System.now(),
             )
             acpClientsFlow.update { list -> list.filterNot { it.id == id } + config }
             config
+        }
+
+    private suspend fun deleteAcpClientConfig(id: String, kernel: FakeAgentBackend): Boolean =
+        registryMutex.withLock {
+            if (kernel.hasAcpClientReference(id)) {
+                rejectFakeRoute(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT)
+            }
+            acpClientsFlow.getAndUpdate { list -> list.filterNot { it.id == id } }.any { it.id == id }
         }
 
     private fun revokeEnvironment(id: EnvironmentId): Boolean = environmentsFlow.getAndUpdate { current ->

@@ -92,10 +92,11 @@ public actual fun httpFrontendServices(
         )
         context.onClose { views.close() }
         val acpClientsPort = object : NewSessionAcpClientsPort {
-            override suspend fun listClientConfigs() =
-                global.listAcpClientConfigs().also { domains.settings.updateAcpClients(it) }
+            override suspend fun listClientConfigs() = domains.settings.listAcpClientConfigs(global)
             override suspend fun probeClientConfigOptions(clientConfigId: String, cwd: String) =
-                global.probeAcpClientConfigOptions(clientConfigId, cwd)
+                global.probeAcpClientConfigOptions(clientConfigId, cwd).also { probed ->
+                    domains.settings.applyProbedAcpClient(probed)
+                }
             override fun reportFailure(failure: Throwable) = context.reportUnhandledError(failure)
         }
         val draftFactory = DefaultNewSessionViewModelFactory(views, views, domains.settings, frontendScope, acpClientsPort)

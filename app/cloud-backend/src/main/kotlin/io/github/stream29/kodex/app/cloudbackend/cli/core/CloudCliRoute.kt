@@ -7,6 +7,7 @@ import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.CallerIdentity
 import io.github.stream29.kodex.app.cloudbackend.CloudBusinessAuthentication
 import io.github.stream29.kodex.app.cloudbackend.RpcProtocolVersionPlugin
+import io.github.stream29.kodex.app.cloudbackend.forDiagnosticLog
 import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
 import io.github.stream29.kodex.app.cloudbackend.withClientDisconnectCancellation
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -20,6 +21,7 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
 import io.ktor.server.application.isHandled
 import io.ktor.server.http.HttpRequestLifecycle
+import io.ktor.server.plugins.callid.callId
 import io.ktor.server.request.contentType
 import io.ktor.server.request.receiveChannel
 import io.ktor.server.response.header
@@ -150,13 +152,15 @@ internal fun Route.installCloudCliRoute(
                 }
             }
         } catch (failure: BusinessRejected) {
-            cliBusinessFailure(failure.code)
+            cliBusinessFailure(failure)
         } catch (failure: CancellationException) {
             withContext(NonCancellable) { stream?.onDisconnect?.invoke(false) }
             throw failure
         } catch (failure: Exception) {
             // Do not echo request bodies, authentication material or upstream exception strings.
-            cliRouteLogger.warn(failure) { "Unhandled /api/cli failure." }
+            cliRouteLogger.error(failure.forDiagnosticLog()) {
+                "Unhandled /api/cli failure (requestId=${call.callId ?: "none"})."
+            }
             cliBusinessFailure(BusinessErrorCode.INTERNAL)
         }
         when (result) {

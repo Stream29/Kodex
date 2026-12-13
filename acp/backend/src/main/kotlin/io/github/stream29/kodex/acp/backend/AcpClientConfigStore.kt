@@ -24,6 +24,19 @@ public class AcpClientConfigConflict(
     cause: Throwable? = null,
 ) : IllegalStateException(message, cause)
 
+internal data class AcpLaunchKey(
+    val environmentId: String,
+    val command: String,
+    val args: List<String>,
+)
+
+internal fun AcpClientConfig.launchKey(): AcpLaunchKey = AcpLaunchKey(environmentId, command, args)
+
+internal fun acpEnvironmentChangeConflict(configId: String): AcpClientConfigConflict =
+    AcpClientConfigConflict(
+        "Changing the environment of ACP client '$configId' requires creating a new ACP client configuration.",
+    )
+
 /** Persistent catalog of registered ACP client executables and their cached options. */
 public interface AcpClientConfigStore {
     public suspend fun listClientConfigs(): List<AcpClientConfig>
@@ -86,19 +99,27 @@ public class PostgresAcpClientConfigStore(
         args: List<String>,
         defaults: Map<String, String>,
     ): AcpClientConfig = withContext(Dispatchers.IO) {
+        val resolvedId = clientConfigIdOrNew(id)
         dataSource.connection.use { conn ->
             conn.prepareStatement(
                 """
                 INSERT INTO acp_client_configs(config_id, name, environment_id, command, args_json, defaults_json, updated_at)
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT (config_id) DO UPDATE
-                SET name = EXCLUDED.name, defaults_json = EXCLUDED.defaults_json, updated_at = EXCLUDED.updated_at
-                WHERE (acp_client_configs.environment_id, acp_client_configs.command, acp_client_configs.args_json::jsonb)
-                    = (EXCLUDED.environment_id, EXCLUDED.command, EXCLUDED.args_json::jsonb)
+                SET name = EXCLUDED.name,
+                    command = EXCLUDED.command,
+                    args_json = EXCLUDED.args_json,
+                    defaults_json = EXCLUDED.defaults_json,
+                    cached_config_options_json = CASE
+                        WHEN acp_client_configs.command = EXCLUDED.command
+                         AND acp_client_configs.args_json::jsonb = EXCLUDED.args_json::jsonb
+                        THEN acp_client_configs.cached_config_options_json ELSE '[]' END,
+                    updated_at = EXCLUDED.updated_at
+                WHERE acp_client_configs.environment_id = EXCLUDED.environment_id
                 RETURNING *
                 """.trimIndent(),
             ).use { ps ->
-                ps.setString(1, clientConfigIdOrNew(id))
+                ps.setString(1, resolvedId)
                 ps.setString(2, name)
                 ps.setString(3, environmentId)
                 ps.setString(4, command)
@@ -107,7 +128,7 @@ public class PostgresAcpClientConfigStore(
                 ps.setTimestamp(7, Timestamp(Clock.System.now().toEpochMilliseconds()))
                 ps.executeQuery().use { rs ->
                     if (!rs.next()) {
-                        throw AcpClientConfigConflict("Changing the launch identity requires a new ACP client configuration.")
+                        throw acpEnvironmentChangeConflict(resolvedId)
                     }
                     readClientConfig(rs)
                 }
@@ -212,19 +233,19 @@ public class InMemoryAcpClientConfigStore(
     ): AcpClientConfig = mutex.withLock {
         val resolvedId = clientConfigIdOrNew(id)
         val existing = configs[resolvedId]
-        if (existing != null &&
-            (existing.environmentId != environmentId || existing.command != command || existing.args != args)
-        ) {
-            throw AcpClientConfigConflict("Changing the launch identity requires a new ACP client configuration.")
+        if (existing != null && existing.environmentId != environmentId) {
+            throw acpEnvironmentChangeConflict(resolvedId)
         }
+        val nextArgs = args.toList()
+        val sameLaunchKey = existing != null && existing.launchKey() == AcpLaunchKey(environmentId, command, nextArgs)
         val next = AcpClientConfig(
             id = resolvedId,
             name = name,
             environmentId = environmentId,
             command = command,
-            args = args.toList(),
+            args = nextArgs,
             defaults = defaults.toMap(),
-            cachedConfigOptions = existing?.cachedConfigOptions.orEmpty(),
+            cachedConfigOptions = if (sameLaunchKey) existing.cachedConfigOptions.toList() else emptyList(),
             updatedAt = Clock.System.now(),
         )
         configs[resolvedId] = next
@@ -245,10 +266,7 @@ public class InMemoryAcpClientConfigStore(
         options: List<AcpConfigOption>,
     ): AcpClientConfig? = mutex.withLock {
         val existing = configs[observed.id] ?: return@withLock null
-        if (existing.environmentId != observed.environmentId ||
-            existing.command != observed.command ||
-            existing.args != observed.args
-        ) {
+        if (existing.launchKey() != observed.launchKey()) {
             return@withLock null
         }
         val updated = existing.copy(

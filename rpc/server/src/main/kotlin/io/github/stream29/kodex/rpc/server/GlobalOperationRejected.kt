@@ -10,10 +10,12 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 public class GlobalOperationRejected internal constructor(
     public val code: BusinessErrorCode,
     public val effect: BusinessEffect,
-) : Exception()
+    cause: Throwable? = null,
+) : Exception(null, cause)
 
 internal fun globalRejection(
     code: BusinessErrorCode,
     message: String,
     effect: BusinessEffect = BusinessEffect.NotApplied,
-): IllegalArgumentException = IllegalArgumentException(message, GlobalOperationRejected(code, effect))
+    cause: Throwable? = null,
+): IllegalArgumentException = IllegalArgumentException(message, GlobalOperationRejected(code, effect, cause))

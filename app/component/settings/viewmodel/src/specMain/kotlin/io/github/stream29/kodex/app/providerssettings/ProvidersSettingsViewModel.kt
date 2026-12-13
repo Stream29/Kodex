@@ -5,6 +5,7 @@ package io.github.stream29.kodex.app.providerssettings
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.ProviderCompactionStrategy
@@ -24,6 +25,10 @@ import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.time.Instant
 
 /** Standard message displayed when an optimistic CAS update hits a provider generation conflict. */
@@ -155,6 +160,68 @@ public data class RuleDraft(
     public val autoCompactionLimitText: String = "",
 )
 
+/** Result of parsing an ACP client argument string in plain or JSON string-array mode. */
+public sealed interface AcpClientArgsParseResult {
+    public data class Valid(public val args: List<String>) : AcpClientArgsParseResult
+    public data class Invalid(public val message: String) : AcpClientArgsParseResult
+}
+
+private val acpArgsListSerializer = ListSerializer(String.serializer())
+private val acpArgsWhitespaceRegex = Regex("\\s+")
+
+/**
+ * Lossless projection of ACP client launch arguments.
+ * Plain space-separated tokens are used when unambiguous; values containing whitespace, control
+ * characters, empty strings, or a leading `[` are encoded as a JSON string array.
+ */
+public fun formatAcpClientArgs(args: List<String>): String {
+    if (args.isEmpty()) return ""
+    val canUsePlain = !args.first().startsWith('[') &&
+        args.all { arg -> arg.isNotEmpty() && arg.none { ch -> ch.isWhitespace() || ch.isISOControl() } }
+    return if (canUsePlain) {
+        args.joinToString(" ")
+    } else {
+        AcpContractJson.encodeToString(acpArgsListSerializer, args)
+    }
+}
+
+/**
+ * Parses ACP client launch arguments without shell interpretation.
+ * Blank input yields an empty list; input whose first non-whitespace character is `[` enters
+ * strict JSON string-array mode; otherwise tokens are split on whitespace verbatim.
+ */
+public fun parseAcpClientArgs(raw: String): AcpClientArgsParseResult {
+    if ('\u0000' in raw) {
+        return AcpClientArgsParseResult.Invalid("Arguments must not contain NUL bytes.")
+    }
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return AcpClientArgsParseResult.Valid(emptyList())
+    if (trimmed.startsWith('[')) {
+        val parsed = try {
+            val element = AcpContractJson.parseToJsonElement(trimmed)
+            val array = element as? JsonArray
+                ?: return AcpClientArgsParseResult.Invalid(
+                    "Arguments starting with '[' must be a valid JSON array of strings.",
+                )
+            if (array.any { it !is JsonPrimitive || !it.isString }) {
+                return AcpClientArgsParseResult.Invalid(
+                    "Arguments JSON array must contain only strings (for example: [\"--flag\", \"hello world\"]).",
+                )
+            }
+            AcpContractJson.decodeFromString(acpArgsListSerializer, trimmed)
+        } catch (_: IllegalArgumentException) {
+            return AcpClientArgsParseResult.Invalid(
+                "Invalid JSON string array for arguments. Use a valid JSON array such as [\"--flag\", \"hello world\"].",
+            )
+        }
+        if (parsed.any { '\u0000' in it }) {
+            return AcpClientArgsParseResult.Invalid("Arguments must not contain NUL bytes.")
+        }
+        return AcpClientArgsParseResult.Valid(parsed)
+    }
+    return AcpClientArgsParseResult.Valid(trimmed.split(acpArgsWhitespaceRegex).filter(String::isNotEmpty))
+}
+
 /** Mutable modal draft for adding or editing an ACP client profile. */
 public data class AcpClientEditorDraft(
     public val clientId: String? = null,
@@ -166,6 +233,26 @@ public data class AcpClientEditorDraft(
     public val cachedConfigOptions: List<AcpConfigOption> = emptyList(),
 ) {
     public val isNew: Boolean get() = clientId == null
+
+    public val parsedArgsResult: AcpClientArgsParseResult
+        get() = parseAcpClientArgs(argsText)
+
+    public val parsedArgs: List<String>?
+        get() = (parsedArgsResult as? AcpClientArgsParseResult.Valid)?.args
+
+    public val argsError: String?
+        get() = (parsedArgsResult as? AcpClientArgsParseResult.Invalid)?.message
+
+    public fun hasUnsavedLaunchChanges(saved: AcpClientConfig?): Boolean {
+        if (saved == null) return false
+        val currentArgs = parsedArgs ?: return true
+        return environmentId != saved.environmentId ||
+            command != saved.command ||
+            currentArgs != saved.args
+    }
+
+    public fun visibleCachedConfigOptions(saved: AcpClientConfig?): List<AcpConfigOption> =
+        if (saved != null && hasUnsavedLaunchChanges(saved)) emptyList() else cachedConfigOptions
 }
 
 /** Primary route axis for `Settings > Providers` (L1 Overview vs L2 in-place ProviderDetail). */

@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.cli.settings
 
+import androidx.compose.runtime.Composable
 import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
@@ -11,6 +12,8 @@ import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Box
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpConfigChoice
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDependencies
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentSettingsDialog
 import io.github.stream29.kodex.app.environmentsettings.EnvironmentShellFormMode
@@ -30,6 +33,7 @@ import io.github.stream29.kodex.app.settings.contract.TestProviderConnectionResu
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.app.ui.UiChoiceOption
 import io.github.stream29.kodex.cli.components.TuiDialog
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
@@ -627,6 +631,215 @@ val settingsPageTest by testSuite {
                     if ("ml-py (python, Registered)" !in snapshot && "py-tui (python, Registered)" in snapshot) return@repeat
                 }
                 assertFalse("ml-py (python, Registered)" in snapshot, snapshot)
+                assertFalse(0x00B7.toChar() in snapshot, snapshot)
+            } finally {
+                viewModel.close()
+            }
+        }
+    }
+
+    test("ProvidersSettingsPage EditAcpClient locks Environment Choice on edit, enables it on add, edits launch fields, and shows save feedback") {
+        runMosaicTest {
+            state.size.value = Terminal.Size(96, 56)
+            val scope = CoroutineScope(currentCoroutineContext())
+            val envs = MutableStateFlow(
+                listOf(
+                    EnvironmentDescriptor(
+                        EnvironmentId("env-1"), "MacBook", OsPlatform.Macos, "mac.local",
+                        EnvironmentCapabilities(), EnvironmentStatus.Online,
+                    ),
+                    EnvironmentDescriptor(
+                        EnvironmentId("env-2"), "Linux Box", OsPlatform.Linux, "linux.local",
+                        EnvironmentCapabilities(), EnvironmentStatus.Online,
+                    ),
+                ),
+            )
+            val cachedOption = AcpConfigOption(
+                id = "model",
+                name = "Model",
+                currentValue = "m1",
+                options = listOf(AcpConfigChoice("m1", "M1")),
+            )
+            val clients = mutableListOf(
+                AcpClientConfig(
+                    id = "acp-1",
+                    name = "Local AGY",
+                    environmentId = "env-1",
+                    environmentName = "MacBook",
+                    command = "agy",
+                    args = listOf("acp"),
+                    defaults = mapOf("model" to "m1"),
+                    cachedConfigOptions = listOf(cachedOption),
+                    online = true,
+                    updatedAt = kotlin.time.Instant.fromEpochMilliseconds(0),
+                ),
+            )
+            val viewModel = createProvidersSettingsViewModel(
+                object : ProvidersSettingsDataSource {
+                    override val providerCatalogs = MutableStateFlow<List<ProviderCatalogEntry>>(emptyList())
+                    override val toolRouting = MutableStateFlow(ToolRoutingSettings())
+                    override val environments = envs
+                    override fun openChatGptOAuthLogin(target: OpenAiOAuthTarget) = Unit
+                    override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest): ProviderSummary = error("unused")
+                    override suspend fun updateProvider(request: UpdateProviderRequest): ProviderSummary = error("unused")
+                    override suspend fun deleteProvider(providerId: String): Boolean = true
+                    override suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult = error("unused")
+                    override suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult = error("unused")
+                    override fun observeProviderAccountUsage(providerId: String): Flow<SettingsAccountUsageState> = emptyFlow()
+                    override suspend fun refreshProviderAccountUsage(providerId: String) = Unit
+                    override suspend fun consumeProviderUsageReset(providerId: String, creditId: String): CodexRateLimitResetOutcome = error("unused")
+                    override suspend fun listAcpClientConfigs(): List<AcpClientConfig> = clients.toList()
+                    override fun observeAcpClientAccountUsage(clientId: String) =
+                        emptyFlow<io.github.stream29.kodex.acp.contract.AcpAccountUsageState>()
+                    override suspend fun refreshAcpClientAccountUsage(clientId: String, maxAgeSeconds: Long?) = Unit
+                    override suspend fun upsertAcpClientConfig(
+                        id: String?, name: String, environmentId: String, command: String,
+                        args: List<String>, defaults: Map<String, String>,
+                    ): AcpClientConfig {
+                        val existing = id?.let { target -> clients.firstOrNull { it.id == target } }
+                        val sameLaunch = existing != null &&
+                            existing.environmentId == environmentId &&
+                            existing.command == command &&
+                            existing.args == args
+                        val envName = envs.value.firstOrNull { it.environmentId.value == environmentId }?.displayName ?: environmentId
+                        val saved = AcpClientConfig(
+                            id = id ?: "acp-new",
+                            name = name,
+                            environmentId = environmentId,
+                            environmentName = envName,
+                            command = command,
+                            args = args,
+                            defaults = defaults,
+                            cachedConfigOptions = if (sameLaunch) existing.cachedConfigOptions else emptyList(),
+                            online = true,
+                            updatedAt = kotlin.time.Instant.fromEpochMilliseconds(1),
+                        )
+                        clients.removeAll { it.id == saved.id }
+                        clients += saved
+                        return saved
+                    }
+                    override suspend fun deleteAcpClientConfig(id: String): Boolean = true
+                    override suspend fun probeAcpClientConfigOptions(id: String): AcpClientConfig = clients.first { it.id == id }
+                    override fun admitToolRouting(expected: ToolRoutingSettings, requested: ToolRoutingSettings) = Unit
+                    override fun reportFailure(failure: Throwable) { throw AssertionError(failure) }
+                },
+                scope,
+            )
+            var lastEnvChoiceEnabled: Boolean? = null
+            try {
+                var snapshot = setContentAndSnapshot {
+                    io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                        TuiPopupHost(Modifier.width(96).height(56)) {
+                            Box(Modifier.width(96).height(56)) {
+                                val mosaic = androidx.compose.runtime.remember { MosaicSettingsRenderer() }
+                                val renderer = androidx.compose.runtime.remember(mosaic) {
+                                    object : PasswordSettingsRenderer by mosaic {
+                                        @Composable
+                                        override fun Choice(
+                                            fieldKey: String,
+                                            label: String,
+                                            options: List<UiChoiceOption>,
+                                            selectedKey: String,
+                                            onSelect: (String) -> Unit,
+                                            enabled: Boolean,
+                                            supportingText: String?,
+                                        ) {
+                                            if (label == "Environment") lastEnvChoiceEnabled = enabled
+                                            mosaic.Choice(fieldKey, label, options, selectedKey, onSelect, enabled, supportingText)
+                                        }
+                                    }
+                                }
+                                TuiDialog(
+                                    onDismissRequest = {},
+                                    onEscapeRequest = { viewModel.handleEscape() },
+                                    modifier = Modifier.width(92).height(52),
+                                ) {
+                                    ProvidersSettingsPage(viewModel, renderer)
+                                }
+                                ProvidersSettingsDialogHost(
+                                    viewModel = viewModel,
+                                    renderer = renderer,
+                                    frame = { title, dismiss, content ->
+                                        SettingsModalDialogFrame(title, 82, dismiss, content, scrollContent = true)
+                                    },
+                                    usageResetFrame = { title, dismiss, content ->
+                                        SettingsModalDialogFrame(title, 82, dismiss, content)
+                                    },
+                                )
+                                with(mosaic) { Menus() }
+                            }
+                        }
+                    }
+                }
+                viewModel.showPage()
+                repeat(5) {
+                    snapshot = try { awaitSnapshot() } catch (_: TimeoutCancellationException) {
+                        draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
+                    }
+                    if ("Local AGY" in snapshot) return@repeat
+                }
+                assertTrue("Local AGY" in snapshot, snapshot)
+                assertFalse(0x00B7.toChar() in snapshot, snapshot)
+
+                // 1) Add mode enables the real Environment Choice.
+                viewModel.openAddAcpClient()
+                repeat(5) {
+                    snapshot = try { awaitSnapshot() } catch (_: TimeoutCancellationException) {
+                        draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
+                    }
+                    if ("Add ACP client" in snapshot && lastEnvChoiceEnabled == true) return@repeat
+                }
+                assertEquals(true, lastEnvChoiceEnabled)
+                assertFalse("To change the environment, add a new ACP client." in snapshot, snapshot)
+                assertTrue(viewModel.handleEscape())
+
+                // 2) Edit mode disables Environment Choice, renders clear notes, allows editing Name/Command/Arguments/Defaults & saving.
+                viewModel.openEditAcpClient("acp-1")
+                repeat(5) {
+                    snapshot = try { awaitSnapshot() } catch (_: TimeoutCancellationException) {
+                        draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
+                    }
+                    if ("Edit ACP client" in snapshot && lastEnvChoiceEnabled == false) return@repeat
+                }
+                assertEquals(false, lastEnvChoiceEnabled)
+                assertTrue("To change the environment, add a new ACP client." in snapshot, snapshot)
+                assertTrue("Command and argument changes apply on the next connection." in snapshot, snapshot)
+                assertFalse(0x00B7.toChar() in snapshot, snapshot)
+
+                // Keyboard traversal does not trap focus on disabled Environment control.
+                sendKeyEvent(KeyboardEvent(codepoint = 9))
+                try { awaitSnapshot() } catch (_: TimeoutCancellationException) { }
+                val editing = assertIs<ProvidersDialog.EditAcpClient>(viewModel.state.value.dialog)
+                assertEquals("env-1", editing.draft.environmentId)
+
+                viewModel.updateAcpClientDraft(editing.token) {
+                    it.copy(
+                        name = "Local AGY v2",
+                        command = "/usr/local/bin/agy",
+                        argsText = "acp --v2",
+                        defaults = mapOf("model" to "m2"),
+                    )
+                }
+                repeat(5) {
+                    snapshot = try { awaitSnapshot() } catch (_: TimeoutCancellationException) {
+                        draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
+                    }
+                    if ("Save command and argument changes before probing options." in snapshot) return@repeat
+                }
+                assertTrue("Save command and argument changes before probing options." in snapshot, snapshot)
+
+                viewModel.saveAcpClientDraft(editing.token)
+                repeat(5) {
+                    snapshot = try { awaitSnapshot() } catch (_: TimeoutCancellationException) {
+                        draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
+                    }
+                    if ("Local AGY v2" in snapshot && viewModel.state.value.dialog == ProvidersDialog.Hidden) return@repeat
+                }
+                assertEquals(ProvidersDialog.Hidden, viewModel.state.value.dialog)
+                assertTrue("Local AGY v2" in snapshot, snapshot)
+                assertEquals(listOf("acp", "--v2"), clients.single().args)
+                assertEquals("/usr/local/bin/agy", clients.single().command)
+                assertEquals(mapOf("model" to "m2"), clients.single().defaults)
                 assertFalse(0x00B7.toChar() in snapshot, snapshot)
             } finally {
                 viewModel.close()

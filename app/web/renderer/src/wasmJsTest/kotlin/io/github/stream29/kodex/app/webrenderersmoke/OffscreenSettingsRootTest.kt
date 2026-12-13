@@ -18,6 +18,8 @@ import androidx.compose.ui.semantics.getOrNull
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpConfigChoice
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.app.applicationpreferences.createApplicationPreferencesViewModel
 import io.github.stream29.kodex.app.contextsourcesettings.*
 import io.github.stream29.kodex.app.environmentsettings.*
@@ -783,6 +785,123 @@ val offscreenSettingsRootTest by testSuite {
         } finally { scene.close() }
     } }
 
+    test("EditAcpClient disables Environment Choice on edit, enables it on add, edits launch fields, and shows save feedback") { settingsRootScene { fixture ->
+        val cachedOption = AcpConfigOption(
+            id = "model",
+            name = "Model",
+            currentValue = "m1",
+            options = listOf(AcpConfigChoice("m1", "M1")),
+        )
+        fixture.global.environmentsState.value = listOf(
+            EnvironmentDescriptor(
+                EnvironmentId("env-a"), "Workstation A", OsPlatform.Linux, "box-a",
+                EnvironmentCapabilities(), EnvironmentStatus.Online,
+            ),
+            EnvironmentDescriptor(
+                EnvironmentId("env-b"), "Workstation B", OsPlatform.Macos, "box-b",
+                EnvironmentCapabilities(), EnvironmentStatus.Online,
+            ),
+        )
+        fixture.global.acpClients = listOf(
+            AcpClientConfig(
+                id = "agy-1",
+                name = "Local agy",
+                environmentId = "env-a",
+                environmentName = "Workstation A",
+                command = "agy",
+                args = listOf("acp"),
+                defaults = mapOf("model" to "m1"),
+                cachedConfigOptions = listOf(cachedOption),
+                online = true,
+                updatedAt = Instant.fromEpochMilliseconds(0),
+            ),
+        )
+        val scene = OffscreenScene.create(width = 960, height = 820) {
+            SettingsContent(fixture.root, rememberComposeSettingsRootRenderer(), { fixture.dismissals++ }, {})
+        }
+        fun assertNoMiddleDot() {
+            val allText = scene.nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }.joinToString("\n") { it.text }
+            assertFalse(0x00B7.toChar() in allText, allText)
+        }
+        try {
+            scene.settle { scene.hasText("Input") }
+            scene.selectSettingsPage(SettingsPage.Providers)
+            scene.settle { scene.hasText("Local agy") && scene.hasText("+ Add ACP client") }
+            assertNoMiddleDot()
+
+            // 1) Add mode enables real Environment Choice and allows selecting Workstation B.
+            scene.click("+ Add ACP client")
+            scene.settle {
+                scene.hasText("Add ACP client") && scene.hasDescription("Environment: Workstation A")
+            }
+            val addEnvChoice = scene.nodes().first {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Environment: Workstation A") == true
+            }
+            assertFalse(SemanticsProperties.Disabled in addEnvChoice.config, "Environment Choice must be enabled in add mode")
+            assertFalse(scene.hasText("To change the environment, add a new ACP client."))
+            scene.clickDescription("Environment: Workstation A")
+            scene.settle { scene.hasDescription("Environment: Workstation B") }
+            scene.clickDescription("Environment: Workstation B")
+            scene.settle {
+                (fixture.global.providersSettings.state.value.dialog as? ProvidersDialog.EditAcpClient)
+                    ?.draft?.environmentId == "env-b"
+            }
+            scene.click("Cancel")
+            scene.settle { fixture.global.providersSettings.state.value.dialog == ProvidersDialog.Hidden }
+
+            // 2) Edit mode disables real Environment Choice, renders clear notes, allows editing Name/Command/Args/Defaults & saving.
+            scene.click("Local agy")
+            scene.settle { scene.hasText("Edit…") && scene.hasText("Connection") }
+            scene.click("Edit…")
+            scene.settle {
+                scene.hasText("ACP client: Local agy") &&
+                    scene.hasDescription("Environment: Workstation A") &&
+                    scene.hasText("To change the environment, add a new ACP client.") &&
+                    scene.hasText("Command and argument changes apply on the next connection.")
+            }
+            val editEnvChoice = scene.nodes().first {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Environment: Workstation A") == true
+            }
+            assertTrue(SemanticsProperties.Disabled in editEnvChoice.config, "Environment Choice must be disabled in edit mode")
+            assertNoMiddleDot()
+
+            // Keyboard Tab traverses cleanly without trapping on disabled Environment Choice.
+            scene.key(Key.Tab)
+            scene.settle { true }
+            val editDlg = assertIs<ProvidersDialog.EditAcpClient>(fixture.global.providersSettings.state.value.dialog)
+            assertEquals("env-a", editDlg.draft.environmentId)
+
+            fixture.global.providersSettings.updateAcpClientDraft(editDlg.token) {
+                it.copy(
+                    name = "Local agy v2",
+                    command = "/opt/agy/agy",
+                    argsText = "acp --v2",
+                    defaults = mapOf("model" to "m2"),
+                )
+            }
+            scene.settle {
+                scene.hasText("Save command and argument changes before probing options.")
+            }
+            val disabledProbe = scene.nodes().any { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any { t -> t.text == "Probe options" } == true &&
+                    generateSequence(node) { it.parent }.any { SemanticsProperties.Disabled in it.config }
+            }
+            assertTrue(disabledProbe, "Probe options action must be disabled while launch changes are unsaved")
+
+            scene.scrollToVisibleText("Save")
+            scene.click("Save")
+            scene.settle {
+                fixture.global.providersSettings.state.value.dialog == ProvidersDialog.Hidden &&
+                    scene.hasText("Local agy v2") &&
+                    scene.hasText("Command: /opt/agy/agy") &&
+                    scene.hasText("Arguments: acp --v2")
+            }
+            assertEquals(listOf("acp", "--v2"), fixture.global.acpClients.single().args)
+            assertEquals(mapOf("model" to "m2"), fixture.global.acpClients.single().defaults)
+            assertNoMiddleDot()
+        } finally { scene.close() }
+    } }
+
     test("SettingsPage.Providers U2 supports L1 overview, L2 detail drilldown, live rule preview, and layered Escape") { settingsRootScene { fixture ->
         val relay = ProviderSummary(
             id = "relay-1",
@@ -1194,7 +1313,29 @@ internal class RootGlobalFixture(owner: CoroutineScope) : GlobalSettingsViewMode
         override suspend fun upsertAcpClientConfig(
             id: String?, name: String, environmentId: String, command: String,
             args: List<String>, defaults: Map<String, String>,
-        ): AcpClientConfig = error("Not used in root fixture")
+        ): AcpClientConfig {
+            val existing = id?.let { target -> acpClients.firstOrNull { it.id == target } }
+            val sameLaunch = existing != null &&
+                existing.environmentId == environmentId &&
+                existing.command == command &&
+                existing.args == args
+            val envName = environmentsState.value.firstOrNull { it.environmentId.value == environmentId }
+                ?.displayName ?: environmentId
+            val saved = AcpClientConfig(
+                id = id ?: "acp-new-${acpClients.size + 1}",
+                name = name,
+                environmentId = environmentId,
+                environmentName = envName,
+                command = command,
+                args = args,
+                defaults = defaults,
+                cachedConfigOptions = if (sameLaunch) existing.cachedConfigOptions else emptyList(),
+                online = environmentsState.value.firstOrNull { it.environmentId.value == environmentId }?.status == EnvironmentStatus.Online,
+                updatedAt = Instant.fromEpochMilliseconds(1),
+            )
+            acpClients = acpClients.filterNot { it.id == saved.id } + saved
+            return saved
+        }
         override suspend fun deleteAcpClientConfig(id: String): Boolean = true
         override suspend fun probeAcpClientConfigOptions(id: String): AcpClientConfig =
             error("Not used in root fixture")

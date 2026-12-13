@@ -1,7 +1,12 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import ch.qos.logback.classic.Level
+import ch.qos.logback.classic.LoggerContext
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import org.slf4j.LoggerFactory
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
@@ -682,6 +687,87 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                 multiplexer.close()
                 bgScope.cancel()
                 server.stop(100, 1_000)
+            }
+        }
+    }
+
+    test("unexpected mux SubError logs INTERNAL once with item requestId and subId without disturbing sibling streams") {
+        coroutineScope {
+            val logger = (LoggerFactory.getILoggerFactory() as LoggerContext)
+                .getLogger("io.github.stream29.kodex.app.cloudbackend")
+            val capture = ListAppender<ILoggingEvent>().apply { start() }
+            logger.addAppender(capture)
+            val catalogUpdates = MutableStateFlow(10L)
+            val failingRoute = GlobalBusinessRoutes.getProvidersFlow
+            val conflictRoute = GlobalBusinessRoutes.getEnvironmentsFlow
+            val siblingRoute = GlobalBusinessRoutes.unifiedSessionCatalogNonce
+            val streams = listOf<RegisteredBusinessStream<*, *, *>>(
+                RegisteredBusinessStream(failingRoute) { _, _ ->
+                    flow {
+                        emit(emptyList())
+                        throw IllegalStateException("mux unexpected boom; token=secret-mux-token")
+                    }
+                },
+                RegisteredBusinessStream(conflictRoute) { _, _ ->
+                    flow {
+                        rejectBusiness(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, "expected conflict")
+                    }
+                },
+                RegisteredBusinessStream(siblingRoute) { _, _ -> catalogUpdates },
+            ).associateBy { it.spec.id }
+            val outbound = Channel<SubscriptionStreamFrame>(Channel.UNLIMITED)
+            val context = CloudBusinessCall(
+                BusinessObservation(GlobalBusinessRoutes.openSubscriptionStream, "req-outer-stream") {},
+                CloudBusinessIdentity(BusinessCaller.OperatorBearer, sseTestCredential("mux-log")),
+            ) { error("Unused legacy services") }
+            val session = LocalMultiplexedSession(
+                ref = SubscriptionStreamRef("AAAAAAAAAAAAAAAAAAAAAA"),
+                credentialDigest = "device:mux-log",
+                streamScope = this,
+                context = context,
+                lookupStreamById = streams::get,
+                sendFrame = outbound::send,
+                onSubCompletedInRedis = null,
+            )
+            try {
+                withTimeout(5.seconds) {
+                    session.initializeInMemory(
+                        listOf(
+                            BusinessSubscriptionItem(11L, "req-sub-internal", BusinessSubscriptionTarget(failingRoute.id)),
+                            BusinessSubscriptionItem(12L, "req-sub-conflict", BusinessSubscriptionTarget(conflictRoute.id)),
+                            BusinessSubscriptionItem(13L, "req-sub-sibling", BusinessSubscriptionTarget(siblingRoute.id)),
+                        ),
+                    )
+                    val initial = List(4) { outbound.receive() }
+                    val subErrors = initial.filterIsInstance<SubscriptionStreamFrame.SubError>().associateBy { it.subId }
+                    assertEquals(BusinessErrorCode.INTERNAL, subErrors.getValue(11L).error.code)
+                    assertEquals("req-sub-internal", subErrors.getValue(11L).error.requestId)
+                    assertEquals(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, subErrors.getValue(12L).error.code)
+                    assertEquals("req-sub-conflict", subErrors.getValue(12L).error.requestId)
+
+                    // Sibling subscription stays alive and continues delivering snapshots.
+                    catalogUpdates.value = 11L
+                    val nextSibling = assertIs<SubscriptionStreamFrame.Snapshot>(outbound.receive())
+                    assertEquals(13L, nextSibling.subId)
+                    assertEquals(BusinessJson.encodeToElement(siblingRoute.responseSerializer, 11L), nextSibling.value)
+
+                    val internalLogs = capture.list.filter {
+                        it.level == Level.ERROR && "business internal failure" in it.formattedMessage
+                    }
+                    assertEquals(1, internalLogs.size, internalLogs.map { it.formattedMessage }.toString())
+                    val event = internalLogs.single()
+                    assertTrue("requestId=req-sub-internal" in event.formattedMessage, event.formattedMessage)
+                    assertTrue("subId=11" in event.formattedMessage, event.formattedMessage)
+                    assertTrue("code=INTERNAL" in event.formattedMessage, event.formattedMessage)
+                    val chain = generateSequence(event.throwableProxy) { it.cause }.toList()
+                    assertTrue(chain.any { "mux unexpected boom" in it.message.orEmpty() })
+                    assertTrue(chain.none { "secret-mux-token" in it.message.orEmpty() })
+                }
+            } finally {
+                session.closeAll()
+                outbound.close()
+                logger.detachAppender(capture)
+                capture.stop()
             }
         }
     }

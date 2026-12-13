@@ -16,6 +16,7 @@ import io.github.stream29.kodex.app.providerssettings.ProvidersRoute
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsState
 import io.github.stream29.kodex.app.providerssettings.ProvidersSettingsViewModel
 import io.github.stream29.kodex.app.providerssettings.RuleDraft
+import io.github.stream29.kodex.app.providerssettings.formatAcpClientArgs
 import io.github.stream29.kodex.app.runtimeconfiguration.displayValue
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
@@ -245,7 +246,7 @@ private fun AcpClientDetailContent(
             val environment = client.environmentName.ifBlank { client.environmentId }
             UiProse("Environment: $environment (${if (client.online) "Online" else "Offline"})")
             UiProse("Command: ${client.command}")
-            UiProse("Arguments: ${client.args.joinToString(" ").ifEmpty { "none" }}")
+            UiProse("Arguments: ${formatAcpClientArgs(client.args).ifEmpty { "none" }}")
             AcpPrivilegeWarning(client.args)
             UiActions {
                 UiAction("Edit…", onClick = { viewModel.openEditAcpClient(client.id) })
@@ -1265,9 +1266,9 @@ private fun EditAcpClientModal(
                 onSelect = { envId ->
                     viewModel.updateAcpClientDraft(dialog.token) { it.copy(environmentId = envId) }
                 },
-                enabled = editable && envOptions.isNotEmpty(),
+                enabled = editable && draft.isNew && envOptions.isNotEmpty(),
                 supportingText = when {
-                    !draft.isNew -> "Add a new ACP client to use a different environment, command, or arguments."
+                    !draft.isNew -> "To change the environment, add a new ACP client."
                     envOptions.isEmpty() -> "Connect an execution environment in Settings first."
                     else -> null
                 },
@@ -1281,37 +1282,53 @@ private fun EditAcpClientModal(
                     viewModel.updateAcpClientDraft(dialog.token) { it.copy(command = value) }
                 },
             )
+            if (!draft.isNew) {
+                UiText("Command and argument changes apply on the next connection.", UiTextRole.Supporting)
+            }
             renderer.TextField(
                 token = "acp-args-${dialog.token}",
-                label = "Arguments (space-separated)",
+                label = "Arguments (space-separated or JSON array)",
                 value = draft.argsText,
                 autoFocus = false,
                 onChange = { value ->
                     viewModel.updateAcpClientDraft(dialog.token) { it.copy(argsText = value) }
                 },
             )
-            val parsedArgs = draft.argsText.trim().split(Regex("\\s+")).filter(String::isNotEmpty)
-            AcpPrivilegeWarning(parsedArgs)
+            draft.argsError?.let { UiProse(it, UiTextRole.Error) }
+            UiText(
+                "Use space-separated args, or a JSON string array such as [\"--flag\", \"hello world\"] for spaces, empty strings, or values starting with '['.",
+                UiTextRole.Supporting,
+            )
+            AcpPrivilegeWarning(draft.parsedArgs.orEmpty())
 
+            val launchChanged = draft.hasUnsavedLaunchChanges(existingClient)
+            val visibleCachedOptions = draft.visibleCachedConfigOptions(existingClient)
             if (existingClient != null) {
                 renderer.SectionHeader("Probed options") {
                     renderer.Action(
                         label = if (dialog.probing) "Probing…" else "Probe options",
                         onClick = { viewModel.probeAcpClientOptions(existingClient.id) },
-                        enabled = editable && existingClient.online,
+                        enabled = editable && existingClient.online && !launchChanged,
                         autoFocus = false,
                         role = UiActionRole.Normal,
                     )
                 }
-                if (!existingClient.online) {
-                    UiText("Environment is offline; connect it to probe live options.", UiTextRole.Supporting)
+                when {
+                    launchChanged -> UiText(
+                        "Save command and argument changes before probing options.",
+                        UiTextRole.Supporting,
+                    )
+                    !existingClient.online -> UiText(
+                        "Environment is offline; connect it to probe live options.",
+                        UiTextRole.Supporting,
+                    )
                 }
                 dialog.probeError?.let { UiProse(it, UiTextRole.Error) }
             }
 
             UiText("Default config options", UiTextRole.Title)
-            val cachedIds = draft.cachedConfigOptions.map { it.id }.toSet()
-            for (option in draft.cachedConfigOptions) {
+            val cachedIds = visibleCachedOptions.map { it.id }.toSet()
+            for (option in visibleCachedOptions) {
                 key(option.id) {
                     val savedValue = draft.defaults[option.id]
                     val choiceOptions = buildList {

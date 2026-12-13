@@ -46,6 +46,7 @@ internal class ControlledAcpPeer(
     private val supportsSystemPromptAppend: Boolean = false,
     private val confirmConfigWrites: Boolean = false,
     private val rejectConfigWriteOnce: String? = null,
+    private val beforeBridgeReady: (suspend (EnvironmentControlFrame.AcpBridgeOpen) -> Unit)? = null,
 ) {
     data class Request(val bridgeId: String, val message: JsonObject) {
         val method get() = message.getValue("method").jsonPrimitive.content
@@ -103,6 +104,7 @@ internal class ControlledAcpPeer(
                                 when (val frame = EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(raw.readText())) {
                                     is EnvironmentControlFrame.AcpBridgeOpen -> {
                                         bridgeOpens.send(frame)
+                                        beforeBridgeReady?.invoke(frame)
                                         sendControl(EnvironmentControlFrame.AcpBridgeStatePush(generation, frame.bridgeId, AcpBridgeState.Ready))
                                     }
                                     is EnvironmentControlFrame.DispatchCall -> {

@@ -207,6 +207,14 @@ internal class FakeAgentBackend(
             it.id == provider.clientConfigId && it.environmentId == cwd.environmentId
         }
 
+    internal suspend fun hasAcpClientReference(clientConfigId: String): Boolean = mutex.withLock {
+        agents.values.any { agent ->
+            !agent.deleted &&
+                (agent.storage.getSettingsAtOrNull(agent.storage.latestIndex())?.runner?.providerConfig as? AgentProviderConfig.Acp)
+                    ?.clientConfigId == clientConfigId
+        }
+    }
+
     internal suspend fun catalogEntry(agent: FakeAgent): SessionCatalogEntry {
         val (cwd, provider) = agent.storage.getExecutionBinding()
         val hasError = agent.storage.currentFrontierKind().isError

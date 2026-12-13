@@ -20,6 +20,7 @@ val cliAcpUsageTest by testSuite {
         var state: AcpAccountUsageState = AcpAccountUsageState.Idle
         val backend = object : CliCoreBackend by FakeCliCoreBackend() {
             override suspend fun getAcpClientAccountUsage(id: String): AcpAccountUsageState {
+                if (id == "missing-bare") rejectBusiness(BusinessErrorCode.ACP_CLIENT_NOT_FOUND)
                 if (id != "agy-1") rejectBusiness(BusinessErrorCode.ACP_CLIENT_NOT_FOUND, "Profile '$id' is missing.")
                 calls += "read:$id"
                 return state
@@ -64,7 +65,12 @@ val cliAcpUsageTest by testSuite {
         assertEquals(2, usage(" ").exitCode)
         val missing = usage("missing", "--cached")
         assertEquals(HttpStatusCode.NotFound, missing.status)
-        assertTrue("ACP_CLIENT_NOT_FOUND" in missing.body && "'missing'" in missing.body)
+        assertEquals(1, missing.exitCode)
+        assertTrue("ACP_CLIENT_NOT_FOUND (HTTP 404)" in missing.body && "'missing'" in missing.body, missing.body)
+        val missingBare = usage("missing-bare", "--cached")
+        assertEquals(HttpStatusCode.NotFound, missingBare.status)
+        assertEquals(1, missingBare.exitCode)
+        assertTrue("ACP_CLIENT_NOT_FOUND (HTTP 404)" in missingBare.body && "'missing-bare'" in missingBare.body, missingBare.body)
         assertTrue(calls.isEmpty())
     }
 }

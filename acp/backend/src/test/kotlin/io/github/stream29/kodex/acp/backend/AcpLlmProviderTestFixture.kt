@@ -92,10 +92,13 @@ internal suspend fun TestScope.withProvider(
     transport: () -> ProviderWire,
     online: () -> Boolean = { true },
     command: String = "test-acp",
+    args: List<String> = emptyList(),
     generation: () -> Long = { 1L },
     idleTtl: Duration = 60.seconds,
     profileDefaults: Map<String, String> = emptyMap(),
     monotonicTimeMs: () -> Long = { testScheduler.currentTime },
+    onOpenTransport: (String, List<String>) -> Unit = { _, _ -> },
+    onServiceReady: (AcpClientConfigService) -> Unit = {},
     block: suspend DefaultAcpBridgeRegistry.(AcpLlmProvider) -> Unit,
 ) {
     val env = object : AcpEnvironmentBridgeProvider {
@@ -103,18 +106,24 @@ internal suspend fun TestScope.withProvider(
         override fun listAcpEnvironments() = listOf(descriptor())
         override fun resolveEnvironmentByName(name: String) = descriptor().takeIf { it.displayName == name }
         override fun resolveEnvironmentById(environmentId: String) = descriptor().takeIf { it.environmentId == environmentId }
-        override suspend fun openTransport(environmentId: String, command: String, args: List<String>, agentId: AgentId?) =
-            generation() to transport()
+        override suspend fun openTransport(environmentId: String, command: String, args: List<String>, agentId: AgentId?): Pair<Long, AcpTransport> {
+            onOpenTransport(command, args)
+            return generation() to transport()
+        }
         override suspend fun openTransport(
             environmentId: String,
             command: String,
             args: List<String>,
             agentId: AgentId,
             invocationId: String,
-        ) = generation() to transport().also { it.invocationId = invocationId }
+        ): Pair<Long, AcpTransport> {
+            onOpenTransport(command, args)
+            return generation() to transport().also { it.invocationId = invocationId }
+        }
     }
     val service = AcpClientConfigService(backgroundScope, InMemoryAcpClientConfigStore(), env)
-    service.upsertClientConfig("acp", "ACP", "env-1", command, emptyList(), profileDefaults)
+    service.upsertClientConfig("acp", "ACP", "env-1", command, args, profileDefaults)
+    onServiceReady(service)
     val registry = DefaultAcpBridgeRegistry(
         backgroundScope, service, env, storageForAgent = { host.storage },
         injectKodexSystemPrompt = false, idleTtl = idleTtl, monotonicTimeMs = monotonicTimeMs,
@@ -321,6 +330,7 @@ internal class ProviderWire(
     private val createdSessionId: String = "ext-created",
     private val advertiseCompact: Boolean = false,
     private val resumeMissing: Boolean = false,
+    private val resumeErrorMessage: String? = null,
     private val supportsAppend: Boolean = false,
     private val openConfigValue: String? = null,
     private val openConfigOptionsJson: String? = null,
@@ -361,7 +371,11 @@ internal class ProviderWire(
                 if (method == "session/new") {
                     newSessionParams += params
                     beforeNew()
-                } else if (resumeMissing) return fail(id, "Session not found")
+                } else if (resumeMissing) {
+                    return fail(id, "Session not found")
+                } else if (resumeErrorMessage != null) {
+                    return fail(id, resumeErrorMessage)
+                }
                 if (advertiseCompact) {
                     update(sid, """{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact"}]}""")
                 }

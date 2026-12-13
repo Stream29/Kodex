@@ -164,18 +164,57 @@ internal suspend inline fun <T> globalOutcome(call: () -> T): T = try {
 } catch (failure: AgentOperationRejected) {
     rejectBusiness(failure.code, cause = failure)
 } catch (failure: IllegalArgumentException) {
+    throw classifyGlobalIllegalArgument(failure)
+}
+
+/**
+ * Translates marked [IllegalArgumentException] rejections (such as [GlobalOperationRejected]) while
+ * allowing dedicated session/agent domain exceptions to reach structured CLI envelope handlers.
+ */
+internal suspend inline fun <T> globalMarkerOutcome(call: () -> T): T = try {
+    call()
+} catch (failure: IllegalArgumentException) {
+    throw classifyGlobalIllegalArgument(failure)
+}
+
+internal fun classifyGlobalIllegalArgument(failure: IllegalArgumentException): Throwable {
     val original = generateSequence(failure) { it.cause as? IllegalArgumentException }.last()
-    when (val classified = original.cause) {
-        is InvalidFrontendSettings -> rejectBusiness(BusinessErrorCode.INVALID_SETTINGS, cause = failure)
-        is InvalidAccessDeviceTarget -> rejectBusiness(BusinessErrorCode.INVALID_ACCESS_TARGET, cause = failure)
-        is InvalidEnvironmentConnectRequest -> rejectBusiness(BusinessErrorCode.INVALID_REQUEST, cause = failure)
-        is GlobalOperationRejected -> throw BusinessRejected(classified.code, classified.effect, cause = failure)
-        is McpOperationRejected -> rejectBusiness(when (classified.reason) {
-            McpOperationRejected.Reason.MissingServer -> BusinessErrorCode.MCP_SERVER_NOT_FOUND
-            McpOperationRejected.Reason.DisabledServer -> BusinessErrorCode.MCP_SERVER_DISABLED
-            McpOperationRejected.Reason.ClientUnavailable -> BusinessErrorCode.UNAVAILABLE
-            McpOperationRejected.Reason.OAuthBusy -> BusinessErrorCode.OAUTH_BUSY
-        }, cause = failure)
-        else -> throw failure
+    return when (val classified = original.cause) {
+        is InvalidFrontendSettings -> BusinessRejected(
+            BusinessErrorCode.INVALID_SETTINGS,
+            BusinessEffect.NotApplied,
+            message = failure.message,
+            cause = failure,
+        )
+        is InvalidAccessDeviceTarget -> BusinessRejected(
+            BusinessErrorCode.INVALID_ACCESS_TARGET,
+            BusinessEffect.NotApplied,
+            message = failure.message,
+            cause = failure,
+        )
+        is InvalidEnvironmentConnectRequest -> BusinessRejected(
+            BusinessErrorCode.INVALID_REQUEST,
+            BusinessEffect.NotApplied,
+            message = failure.message,
+            cause = failure,
+        )
+        is GlobalOperationRejected -> BusinessRejected(
+            classified.code,
+            classified.effect,
+            message = failure.message,
+            cause = failure,
+        )
+        is McpOperationRejected -> BusinessRejected(
+            when (classified.reason) {
+                McpOperationRejected.Reason.MissingServer -> BusinessErrorCode.MCP_SERVER_NOT_FOUND
+                McpOperationRejected.Reason.DisabledServer -> BusinessErrorCode.MCP_SERVER_DISABLED
+                McpOperationRejected.Reason.ClientUnavailable -> BusinessErrorCode.UNAVAILABLE
+                McpOperationRejected.Reason.OAuthBusy -> BusinessErrorCode.OAUTH_BUSY
+            },
+            BusinessEffect.NotApplied,
+            message = failure.message,
+            cause = failure,
+        )
+        else -> failure
     }
 }

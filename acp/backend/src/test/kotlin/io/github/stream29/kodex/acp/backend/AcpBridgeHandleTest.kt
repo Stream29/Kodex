@@ -407,6 +407,110 @@ class AcpBridgeHandleTest {
             monotonicTimeMs = monotonicTimeMs,
         ) to config
     }
+
+    @Test
+    fun ensureAttachedReusesMatchingLaunchKeyReopensOnLaunchChangeTogglesAgyAndIgnoresLateOldCallbacks() = runTest {
+        val opened = mutableListOf<Pair<String, List<String>>>()
+        val invocations = mutableListOf<String>()
+        val t1 = HandleCompactTransport(
+            advertiseCompact = false,
+            openConfig = mapOf("mode" to "review", "model" to "m1"),
+            closeIncomingOnClose = false,
+        )
+        val t2 = HandleCompactTransport(
+            advertiseCompact = false,
+            openConfig = mapOf("mode" to "review", "model" to "m2"),
+        )
+        val t3 = HandleCompactTransport(
+            advertiseCompact = false,
+            openConfig = mapOf("mode" to "plan", "model" to "m3"),
+        )
+        val queue = ArrayDeque(listOf(t1, t2, t3))
+        val provider = object : AcpEnvironmentBridgeProvider {
+            override fun listAcpEnvironments() = listOf(AcpEnvironmentDescriptor("env", "Test", online = true, generation = 1L))
+            override fun resolveEnvironmentByName(name: String) = listAcpEnvironments().firstOrNull { it.displayName == name }
+            override fun resolveEnvironmentById(environmentId: String) = listAcpEnvironments().firstOrNull { it.environmentId == environmentId }
+            override suspend fun openTransport(environmentId: String, command: String, args: List<String>, agentId: AgentId?) =
+                error("Expected invocation-bound launch")
+            override suspend fun openTransport(
+                environmentId: String,
+                command: String,
+                args: List<String>,
+                agentId: AgentId,
+                invocationId: String,
+            ): Pair<Long, AcpTransport> {
+                opened += command to args
+                invocations += invocationId
+                return 1L to queue.removeFirst()
+            }
+        }
+        val service = AcpClientConfigService(backgroundScope, InMemoryAcpClientConfigStore(), provider)
+        val handle = AcpBridgeHandle(
+            scope = backgroundScope,
+            agentId = AgentId(7),
+            configService = service,
+            envProvider = provider,
+            injectKodexSystemPrompt = false,
+            registryManaged = true,
+            expectedGeneration = 1L,
+        )
+        handle.use {
+            val baseA = AcpClientConfig(
+                id = "cfg-1",
+                name = "Codex",
+                environmentId = "env",
+                command = "codex",
+                args = listOf("--stdio"),
+                updatedAt = kotlin.time.Clock.System.now(),
+            )
+            val first = assertIs<AcpAttachResult.Resumed>(handle.ensureAttached(baseA, "/repo", "external", emptyMap()))
+            assertEquals(listOf("mode", "model"), first.configOptions.map { it.id })
+            assertEquals(listOf("codex" to listOf("--stdio")), opened)
+            assertTrue(handle.hasLiveProcess(invocations[0], "env", 1L))
+
+            // Same K with updated name/defaults reuses existing transport without reopening.
+            val sameK = baseA.copy(name = "Codex Renamed", defaults = mapOf("model" to "other"))
+            assertIs<AcpAttachResult.Reused>(handle.ensureAttached(sameK, "/repo", "external", emptyMap()))
+            assertEquals(1, opened.size)
+            assertTrue(t1.isOpen)
+
+            // Switching to agy (new command & args) closes old attachment, opens new process, forces mode=accept-edits, and hides mode.
+            val agyB = baseA.copy(command = "/usr/local/bin/agy", args = listOf("acp", "--dangerously-skip-permissions"))
+            val second = assertIs<AcpAttachResult.Resumed>(handle.ensureAttached(agyB, "/repo", "external", emptyMap()))
+            assertFalse(t1.isOpen)
+            assertTrue(t2.isOpen)
+            assertEquals(listOf("model"), second.configOptions.map { it.id })
+            assertEquals("m2", second.configOptions.single().currentValue)
+            assertTrue(
+                t2.calls.any { (m, p) ->
+                    m == "session/set_config_option" &&
+                        p["configId"]?.jsonPrimitive?.content == "mode" &&
+                        p["value"]?.jsonPrimitive?.content == "accept-edits"
+                },
+            )
+            assertFalse(handle.hasLiveProcess(invocations[0], "env", 1L))
+            assertTrue(handle.hasLiveProcess(invocations[1], "env", 1L))
+            assertEquals(
+                listOf("codex" to listOf("--stdio"), "/usr/local/bin/agy" to listOf("acp", "--dangerously-skip-permissions")),
+                opened,
+            )
+
+            // Late config notification & reader end on old transport t1 must not overwrite or clear t2's attachment.
+            t1.emitConfigUpdate("external", mapOf("model" to "stale-from-t1"))
+            t1.finishIncoming()
+            runCurrent()
+            assertTrue(handle.isAttached)
+            assertEquals("m2", handle.sessionConfig.value?.options?.single()?.currentValue)
+
+            // Switching back from agy -> codex restores mode visibility and does not force accept-edits.
+            val codexC = baseA.copy(command = "codex", args = listOf("--stdio", "--v2"))
+            val third = assertIs<AcpAttachResult.Resumed>(handle.ensureAttached(codexC, "/repo", "external", emptyMap()))
+            assertFalse(t2.isOpen)
+            assertTrue(t3.isOpen)
+            assertEquals(listOf("mode", "model"), third.configOptions.map { it.id })
+            assertFalse(t3.calls.any { it.first == "session/set_config_option" })
+        }
+    }
 }
 
 private class HandleCompactTransport(
@@ -416,6 +520,7 @@ private class HandleCompactTransport(
     private val hangPrompt: Boolean = false,
     private val openConfig: Map<String, String> = emptyMap(),
     private val manualConfig: Boolean = false,
+    private val closeIncomingOnClose: Boolean = true,
 ) : AcpTransport {
     data class ConfigCall(val id: kotlinx.serialization.json.JsonElement, val params: JsonObject)
     private val incoming = kotlinx.coroutines.channels.Channel<String>(kotlinx.coroutines.channels.Channel.UNLIMITED)
@@ -492,8 +597,26 @@ private class HandleCompactTransport(
         }.toString())
     }
 
+    suspend fun emitConfigUpdate(sessionId: String, values: Map<String, String>) {
+        incoming.send(buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("method", "session/update")
+            put("params", buildJsonObject {
+                put("sessionId", sessionId)
+                put("update", buildJsonObject {
+                    put("sessionUpdate", "config_option_update")
+                    put("configOptions", options(values))
+                })
+            })
+        }.toString())
+    }
+
+    fun finishIncoming() {
+        incoming.close()
+    }
+
     override fun close() {
         isOpen = false
-        incoming.close()
+        if (closeIncomingOnClose) incoming.close()
     }
 }

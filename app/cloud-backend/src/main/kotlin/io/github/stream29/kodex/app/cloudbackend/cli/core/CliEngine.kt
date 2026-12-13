@@ -1,7 +1,12 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
+import io.github.stream29.kodex.app.cloudbackend.boundDiagnostic
+import io.github.stream29.kodex.app.cloudbackend.businessDiagnostic
+import io.github.stream29.kodex.app.cloudbackend.protectDiagnosticCredentials
+import io.github.stream29.kodex.app.cloudbackend.singleLineDiagnostic
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessWireException
 import io.github.stream29.kodex.backend.http.CliDynamicCommand
 import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliResumeCursor
@@ -13,6 +18,7 @@ import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.cli.contract.CliContract
 import io.github.stream29.kodex.cli.contract.CliNamespace
 import io.github.stream29.kodex.cli.contract.CliParseResult
+import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.serialization.SerializationStrategy
@@ -143,7 +149,7 @@ internal class CliEngine(
     } catch (failure: CliMediaFailure) {
         failure.toResult()
     } catch (failure: BusinessRejected) {
-        cliBusinessFailure(failure.code)
+        cliBusinessFailure(failure)
     }
 
     private suspend fun executeCommand(context: CliContext, invocation: CliInvocation.Command): CliResult {
@@ -189,3 +195,68 @@ internal fun cliBusinessFailure(code: BusinessErrorCode): CliResult.Text = CliRe
     exitCode = 1,
     status = HttpStatusCode.fromValue(code.status),
 )
+
+internal fun cliBusinessFailure(
+    failure: BusinessRejected,
+    fallbackDiagnostic: String? = null,
+): CliResult.Text {
+    val diagnostic = formatCliBusinessDiagnostic(failure, fallbackDiagnostic)
+        ?: return cliBusinessFailure(failure.code)
+    return CliResult.Text(
+        body = "${failure.code.name} (HTTP ${failure.code.status}): $diagnostic\n",
+        exitCode = 1,
+        status = HttpStatusCode.fromValue(failure.code.status),
+    )
+}
+
+internal fun formatCliBusinessDiagnostic(
+    failure: BusinessRejected,
+    fallbackDiagnostic: String? = null,
+): String? {
+    val parts = mutableListOf<String>()
+    fun addPart(raw: String?) {
+        val clean = raw?.trim()?.takeIf(String::isNotEmpty)
+            ?.protectDiagnosticCredentials()
+            ?.singleLineDiagnostic()
+            ?.trim()
+            ?.takeIf(String::isNotEmpty)
+            ?: return
+        if (parts.any { existing -> existing == clean || clean in existing }) return
+        parts.removeAll { existing -> existing in clean }
+        parts += clean
+    }
+
+    val wireFailure = failure.cause as? BusinessWireException
+    if (wireFailure != null) {
+        addPart(failure.details)
+        addPart(failure.message)
+        addPart(wireFailure.message)
+    } else {
+        addPart(failure.details)
+        addPart(failure.message)
+        failure.cause?.let { cause ->
+            val unwrapped = unwrapGlobalRejectionCause(cause)
+            if (unwrapped != null) {
+                val sameMessageOnly = unwrapped.cause == null &&
+                    unwrapped.suppressed.isEmpty() &&
+                    unwrapped.message?.trim()?.protectDiagnosticCredentials()?.singleLineDiagnostic() in parts
+                if (!sameMessageOnly) {
+                    addPart(unwrapped.businessDiagnostic())
+                }
+            }
+        }
+    }
+    if (parts.isEmpty()) addPart(fallbackDiagnostic)
+    return parts.takeIf { it.isNotEmpty() }?.joinToString("; ")?.boundDiagnostic(2048)
+}
+
+private fun unwrapGlobalRejectionCause(cause: Throwable): Throwable? {
+    if (cause is IllegalArgumentException) {
+        val original = generateSequence(cause) { it.cause as? IllegalArgumentException }.last()
+        val marker = original.cause as? GlobalOperationRejected
+        if (marker != null) {
+            return marker.cause ?: original.suppressed.firstOrNull()
+        }
+    }
+    return cause
+}

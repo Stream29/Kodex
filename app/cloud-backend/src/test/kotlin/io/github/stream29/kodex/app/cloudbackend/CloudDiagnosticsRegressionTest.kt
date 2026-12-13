@@ -1,39 +1,54 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.scheduler.contract.CronExpression
+import ch.qos.logback.classic.Level
+import ch.qos.logback.classic.LoggerContext
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliEngine
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
+import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
 import io.github.stream29.kodex.backend.http.BusinessJson
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
+import io.github.stream29.kodex.backend.http.CliInvocation
+import io.github.stream29.kodex.backend.http.CliWireProtocol
+import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionItem
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionTarget
 import io.github.stream29.kodex.rpc.models.OpenSubscriptionStreamRequest
 import io.github.stream29.kodex.rpc.models.SubscriptionStreamFrame
+import io.github.stream29.kodex.scheduler.contract.CronExpression
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.cio.CIO
 import io.ktor.client.request.get
+import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
-import io.ktor.server.request.receive
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.jetty.jakarta.Jetty
+import io.ktor.server.request.receive
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
 import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import io.ktor.utils.io.readLine
 import io.opentelemetry.api.trace.SpanContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -42,6 +57,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import org.slf4j.LoggerFactory
 import java.io.IOException
 import java.nio.file.Files
 import kotlin.test.Test
@@ -91,9 +107,16 @@ class CloudDiagnosticsRegressionTest {
         val identity = CloudBusinessIdentity(BusinessCaller.OperatorBearer,
             BusinessCredential(BusinessCredentialKey.Device("fixture"), "fixture", null) { true })
         val unary = GlobalBusinessRoutes.getSettings
+        val unaryInternal = GlobalBusinessRoutes.getFrontendSettings
+        val unaryConflict = GlobalBusinessRoutes.listAcpClientConfigs
+        val unaryCancelled = GlobalBusinessRoutes.getEnvironments
         val stream = GlobalBusinessRoutes.getProvidersFlow
         val open = GlobalBusinessRoutes.openSubscriptionStream
         fun failure() = IOException("upstream stream stopped", IOException("storage link reset; token=never-print-this"))
+        val logger = (LoggerFactory.getILoggerFactory() as LoggerContext)
+            .getLogger("io.github.stream29.kodex.app.cloudbackend")
+        val capture = ListAppender<ILoggingEvent>().apply { start() }
+        logger.addAppender(capture)
         val server = embeddedServer(Jetty, host = "127.0.0.1", port = 0) {
             installCloudJsonAndStatusPages()
             routing {
@@ -104,6 +127,16 @@ class CloudDiagnosticsRegressionTest {
                     unary(unary) { _, _ ->
                         throw BusinessRejected(BusinessErrorCode.INVALID_SETTINGS, BusinessEffect.NotApplied,
                             message = "Cannot load settings", cause = failure())
+                    }
+                    unary(unaryInternal) { _, _ ->
+                        throw IllegalStateException("unexpected storage failure", failure())
+                    }
+                    unary(unaryConflict) { _, _ ->
+                        throw BusinessRejected(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, BusinessEffect.NotApplied,
+                            message = "Cannot change environment")
+                    }
+                    unary(unaryCancelled) { _, _ ->
+                        throw CancellationException("client disconnected")
                     }
                     stream(stream) { _, _ ->
                         flow {
@@ -125,12 +158,39 @@ class CloudDiagnosticsRegressionTest {
                 assertEquals(BusinessEffect.NotApplied, httpError.effect)
                 httpError.assertDiagnostic()
 
+                // Expected 409 conflict and cancellation must emit zero INTERNAL error logs.
+                val conflictResp = client.get(base + unaryConflict.relativePath)
+                assertEquals(HttpStatusCode.Conflict, conflictResp.status)
+                runCatching { client.get(base + unaryCancelled.relativePath) }
+                assertTrue(
+                    capture.list.none { it.level == Level.ERROR && "business internal failure" in it.formattedMessage },
+                    capture.list.map { it.formattedMessage }.toString(),
+                )
+
+                // Unary 500 INTERNAL logs once with route, requestId, status, code, stack, and redacted cause.
+                val internalResp = client.get(base + unaryInternal.relativePath)
+                assertEquals(HttpStatusCode.InternalServerError, internalResp.status)
+                val internalErr = BusinessJson.decode(BusinessError.serializer(), internalResp.bodyAsText())
+                assertEquals(BusinessErrorCode.INTERNAL, internalErr.code)
+                internalErr.assertDiagnostic()
+                val unaryLogs = capture.list.filter {
+                    it.level == Level.ERROR && "business internal failure" in it.formattedMessage && internalErr.requestId in it.formattedMessage
+                }
+                assertEquals(1, unaryLogs.size, unaryLogs.map { it.formattedMessage }.toString())
+                assertInternalLogEvent(unaryLogs.single(), unaryInternal.relativePath, internalErr.requestId, expectedStatus = 500)
+
                 val sse = client.get(base + stream.relativePath)
                 assertEquals(HttpStatusCode.OK, sse.status)
                 val sseText = sse.bodyAsText()
                 assertTrue("event: error" in sseText, sseText)
-                BusinessJson.decode(BusinessError.serializer(), sseText.lineSequence().filter { it.startsWith("data:") }
-                    .last().substringAfter("data:").trim()).assertDiagnostic()
+                val sseErr = BusinessJson.decode(BusinessError.serializer(), sseText.lineSequence().filter { it.startsWith("data:") }
+                    .last().substringAfter("data:").trim())
+                sseErr.assertDiagnostic()
+                val sseLogs = capture.list.filter {
+                    it.level == Level.ERROR && "business internal failure" in it.formattedMessage && sseErr.requestId in it.formattedMessage
+                }
+                assertEquals(1, sseLogs.size, sseLogs.map { it.formattedMessage }.toString())
+                assertInternalLogEvent(sseLogs.single(), stream.relativePath, sseErr.requestId, expectedStatus = 200)
 
                 val item = BusinessSubscriptionItem(1L, "mux-request", BusinessSubscriptionTarget(stream.id))
                 client.preparePost(base + open.relativePath) {
@@ -149,14 +209,85 @@ class CloudDiagnosticsRegressionTest {
                         }
                         assertEquals(item.requestId, reported.requestId)
                         reported.assertDiagnostic()
+                        val muxLogs = capture.list.filter {
+                            it.level == Level.ERROR && "business internal failure" in it.formattedMessage && item.requestId in it.formattedMessage
+                        }
+                        assertEquals(1, muxLogs.size, muxLogs.map { it.formattedMessage }.toString())
+                        assertTrue("subId=1" in muxLogs.single().formattedMessage, muxLogs.single().formattedMessage)
+                        assertInternalLogEvent(muxLogs.single(), stream.relativePath, item.requestId, expectedStatus = 500)
                     }
                 }
             }
         } finally {
+            logger.detachAppender(capture)
+            capture.stop()
             server.stop(100, 1_000)
             subscriptions.stop()
             mux.close()
             owner.cancel()
+        }
+    }
+
+    @Test
+    fun cliRouteUnexpectedFailureRedactsCredentialsInErrorLog() = testApplication {
+        val logger = (LoggerFactory.getILoggerFactory() as LoggerContext)
+            .getLogger("io.github.stream29.kodex.app.cloudbackend.cli.core")
+        val capture = ListAppender<ILoggingEvent>().apply { start() }
+        logger.addAppender(capture)
+        try {
+            val handlers = CliHandlers().apply {
+                command(CliCommandId.AcpClientList) {
+                    throw IllegalStateException(
+                        "unexpected CLI fault",
+                        IOException("backend link failed; token=cli-secret-never-log"),
+                    )
+                }
+            }
+            val engine = CliEngine(handlers)
+            val config = CloudBackendServerConfig(insecureHttp = true)
+            val auth = CloudBusinessAuthentication(
+                protocolVersion = TestBusinessProtocolVersion,
+                config = config,
+                proxies = validateTransportConfig(config),
+                agentCli = AgentCliCredentialRegistry(),
+                resolvePrincipal = {
+                    AuthenticatedPrincipal(
+                        tokenId = "op-token-id",
+                        label = "Operator",
+                        role = TokenRole.FrontendClient,
+                        boundEnvironmentId = null,
+                        viaCookie = false,
+                    )
+                },
+                isBrowserActive = { false },
+                isTokenActive = { it == "op-token-id" },
+                isLiveHost = { false },
+            )
+            application {
+                installCloudJsonAndStatusPages()
+                routing {
+                    installCloudCliRoute(auth, engine, TestBusinessProtocolVersion)
+                }
+            }
+            val response = client.post(CliWireProtocol.Path) {
+                header(HttpHeaders.Authorization, "Bearer test-operator-token")
+                header(BusinessProtocolHeader, TestBusinessProtocolVersion)
+                contentType(ContentType.Application.Json)
+                setBody(CliWireProtocol.encodeRequest(CliInvocation.Command(listOf("acp", "client", "list"), tty = false)))
+            }
+            assertEquals(HttpStatusCode.InternalServerError, response.status)
+            assertEquals("INTERNAL\n", response.bodyAsText())
+            val cliLogs = capture.list.filter {
+                it.level == Level.ERROR && "Unhandled /api/cli failure" in it.formattedMessage
+            }
+            assertEquals(1, cliLogs.size, cliLogs.map { it.formattedMessage }.toString())
+            val chain = generateSequence(cliLogs.single().throwableProxy) { it.cause }.toList()
+            assertTrue(chain.any { it.stackTraceElementProxyArray.isNotEmpty() })
+            assertTrue(chain.any { "backend link failed" in it.message.orEmpty() })
+            assertTrue(chain.none { "cli-secret-never-log" in it.message.orEmpty() })
+        } finally {
+            logger.detachAppender(capture)
+            capture.stop()
         }
     }
 
@@ -227,5 +358,23 @@ class CloudDiagnosticsRegressionTest {
         val diagnostic = assertNotNull(details).toString()
         assertTrue("storage link reset" in diagnostic, diagnostic)
         assertFalse("never-print-this" in diagnostic)
+    }
+
+    private fun assertInternalLogEvent(
+        event: ILoggingEvent,
+        expectedRouteFragment: String,
+        expectedRequestId: String,
+        expectedStatus: Int,
+    ) {
+        val msg = event.formattedMessage
+        assertTrue(expectedRouteFragment in msg, msg)
+        assertTrue("requestId=$expectedRequestId" in msg, msg)
+        assertTrue("status=$expectedStatus" in msg, msg)
+        assertTrue("code=INTERNAL" in msg, msg)
+        val proxy = assertNotNull(event.throwableProxy, "INTERNAL log must attach Throwable")
+        val chain = generateSequence(proxy) { it.cause }.toList()
+        assertTrue(chain.any { it.stackTraceElementProxyArray.isNotEmpty() })
+        assertTrue(chain.any { "storage link reset" in it.message.orEmpty() })
+        assertTrue(chain.none { "never-print-this" in it.message.orEmpty() })
     }
 }

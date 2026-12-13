@@ -142,7 +142,7 @@ public actual class RpcGlobalEditor actual constructor(
             ): CodexRateLimitResetOutcome = rpc.consumeProviderUsageReset(providerId, creditId)
 
             override suspend fun listAcpClientConfigs(): List<AcpClientConfig> =
-                rpc.listAcpClientConfigs().also { global.updateAcpClients(it) }
+                global.listAcpClientConfigs(rpc)
 
             override fun observeAcpClientAccountUsage(clientId: String) = rpc.getAcpClientAccountUsageFlow(clientId)
 
@@ -156,15 +156,23 @@ public actual class RpcGlobalEditor actual constructor(
                 command: String,
                 args: List<String>,
                 defaults: Map<String, String>,
-            ): AcpClientConfig = rpc.upsertAcpClientConfig(id, name, environmentId, command, args, defaults).also {
+            ): AcpClientConfig = rpc.upsertAcpClientConfig(id, name, environmentId, command, args, defaults).also { saved ->
+                global.applySavedAcpClient(saved)
                 global.refreshAcpClientsAsync(rpc)
             }
 
             override suspend fun deleteAcpClientConfig(id: String): Boolean =
-                rpc.deleteAcpClientConfig(id).also { global.refreshAcpClientsAsync(rpc) }
+                rpc.deleteAcpClientConfig(id).also { deleted ->
+                    if (deleted) {
+                        global.applyDeletedAcpClient(id)
+                        global.refreshAcpClientsAsync(rpc)
+                    }
+                }
 
             override suspend fun probeAcpClientConfigOptions(id: String): AcpClientConfig =
-                rpc.probeAcpClientConfigOptions(id).also { global.refreshAcpClientsAsync(rpc) }
+                rpc.probeAcpClientConfigOptions(id).also { probed ->
+                    global.applyProbedAcpClient(probed)
+                }
 
             override fun admitToolRouting(
                 expected: ToolRoutingSettings,

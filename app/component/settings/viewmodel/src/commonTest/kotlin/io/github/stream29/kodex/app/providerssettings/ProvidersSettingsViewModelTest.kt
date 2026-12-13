@@ -23,6 +23,7 @@ import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequ
 import io.github.stream29.kodex.app.settings.contract.UsageResetState
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
@@ -45,11 +46,14 @@ import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlin.test.*
 import kotlin.time.Instant
 
@@ -563,6 +567,309 @@ val providersSettingsViewModelTest by testSuite {
             }
         }
     }
+
+    test("lossless ACP args codec round-trips complex arguments, preserves untrimmed command, and pins existing client environment") {
+        // Direct codec coverage: empty, plain tokens, spaces, empty string, duplicates, leading '[', invalid JSON, NUL.
+        assertEquals("", formatAcpClientArgs(emptyList()))
+        assertEquals(AcpClientArgsParseResult.Valid(emptyList()), parseAcpClientArgs("   "))
+        assertEquals("acp --fast", formatAcpClientArgs(listOf("acp", "--fast")))
+        assertEquals(AcpClientArgsParseResult.Valid(listOf("acp", "--fast")), parseAcpClientArgs("  acp\t--fast  "))
+        assertEquals("-v -v", formatAcpClientArgs(listOf("-v", "-v")))
+        assertEquals(AcpClientArgsParseResult.Valid(listOf("-v", "-v")), parseAcpClientArgs("-v -v"))
+        for (complex in listOf(
+            listOf("--dir", "/my path/with spaces"),
+            listOf(""),
+            listOf(" "),
+            listOf("[literal-bracket]"),
+            listOf("plain", "--flag=a b", ""),
+        )) {
+            val formatted = formatAcpClientArgs(complex)
+            assertTrue(formatted.startsWith("["), "Expected JSON array encoding for $complex, got $formatted")
+            assertEquals(AcpClientArgsParseResult.Valid(complex), parseAcpClientArgs(formatted))
+        }
+        assertIs<AcpClientArgsParseResult.Invalid>(parseAcpClientArgs("[unclosed"))
+        assertIs<AcpClientArgsParseResult.Invalid>(parseAcpClientArgs("[1, 2]"))
+        assertIs<AcpClientArgsParseResult.Invalid>(parseAcpClientArgs("""["ok", null]"""))
+        assertIs<AcpClientArgsParseResult.Invalid>(parseAcpClientArgs("a\u0000b"))
+        assertIs<AcpClientArgsParseResult.Invalid>(parseAcpClientArgs("""["a\u0000b"]"""))
+
+        runTest {
+            val ds = FakeProvidersDataSource()
+            ds.environments.value = listOf(
+                env("env-1", "Env One", EnvironmentStatus.Online),
+                env("env-2", "Env Two", EnvironmentStatus.Online),
+            )
+            val cached = listOf(
+                AcpConfigOption("model", "Model", currentValue = "m1", options = listOf(AcpConfigChoice("m1", "M1"))),
+            )
+            val originalCommand = "  /opt/my cli/agy  "
+            val originalArgs = listOf("--path", "a b", "")
+            ds.acpClientsData += AcpClientConfig(
+                id = "acp-complex",
+                name = "Complex",
+                environmentId = "env-1",
+                environmentName = "Env One",
+                command = originalCommand,
+                args = originalArgs,
+                defaults = mapOf("model" to "m1"),
+                cachedConfigOptions = cached,
+                online = true,
+                updatedAt = Instant.fromEpochMilliseconds(0L),
+            )
+            val vm = createProvidersSettingsViewModel(ds, this)
+            try {
+                vm.showPage()
+                runCurrent()
+                vm.openEditAcpClient("acp-complex")
+                val edit = assertIs<ProvidersDialog.EditAcpClient>(vm.state.value.dialog)
+                assertFalse(edit.draft.isNew)
+                assertEquals(originalCommand, edit.draft.command)
+                assertEquals(originalArgs, edit.draft.parsedArgs)
+                assertEquals(cached, edit.draft.visibleCachedConfigOptions(ds.acpClientsData.single()))
+
+                // Attempt to mutate clientId / environmentId on an existing client must be ignored by ViewModel.
+                vm.updateAcpClientDraft(edit.token) {
+                    it.copy(clientId = "hijacked", environmentId = "env-2", name = "Complex Renamed")
+                }
+                val afterRenameDraft = assertIs<ProvidersDialog.EditAcpClient>(vm.state.value.dialog).draft
+                assertEquals("acp-complex", afterRenameDraft.clientId)
+                assertEquals("env-1", afterRenameDraft.environmentId)
+                assertFalse(afterRenameDraft.hasUnsavedLaunchChanges(ds.acpClientsData.single()))
+
+                // Save rename-only: untrimmed command, complex args, and cached options remain intact.
+                vm.saveAcpClientDraft(edit.token)
+                runCurrent()
+                assertEquals(ProvidersDialog.Hidden, vm.state.value.dialog)
+                val saved = vm.state.value.acpClients.single()
+                assertEquals("Complex Renamed", saved.name)
+                assertEquals("env-1", saved.environmentId)
+                assertEquals(originalCommand, saved.command)
+                assertEquals(originalArgs, saved.args)
+                assertEquals(cached, saved.cachedConfigOptions)
+            } finally {
+                vm.close()
+            }
+        }
+    }
+
+    test("unsaved ACP launch edits hide old probed options, disable probe, keep defaults, restore on revert, and preserve draft on save conflict") {
+        runTest {
+            val ds = FakeProvidersDataSource()
+            ds.environments.value = listOf(env("env-1", "Env One", EnvironmentStatus.Online))
+            val cached = listOf(
+                AcpConfigOption("model", "Model", currentValue = "m1", options = listOf(AcpConfigChoice("m1", "M1"))),
+            )
+            ds.acpClientsData += AcpClientConfig(
+                id = "acp-1",
+                name = "AGY",
+                environmentId = "env-1",
+                environmentName = "Env One",
+                command = "agy",
+                args = listOf("acp"),
+                defaults = mapOf("model" to "m1"),
+                cachedConfigOptions = cached,
+                online = true,
+                updatedAt = Instant.fromEpochMilliseconds(0L),
+            )
+            var probeCalls = 0
+            ds.probeAcpClientHook = { id ->
+                probeCalls++
+                ds.defaultProbeAcpClientConfigOptions(id)
+            }
+            val vm = createProvidersSettingsViewModel(ds, this)
+            try {
+                vm.showPage()
+                runCurrent()
+                vm.openEditAcpClient("acp-1")
+                val edit = assertIs<ProvidersDialog.EditAcpClient>(vm.state.value.dialog)
+                val savedBefore = vm.state.value.acpClients.single()
+                assertFalse(edit.draft.hasUnsavedLaunchChanges(savedBefore))
+                assertEquals(cached, edit.draft.visibleCachedConfigOptions(savedBefore))
+
+                // Modify args in draft -> unsaved launch change hides stale probed options, keeps manual defaults, blocks probe.
+                vm.updateAcpClientDraft(edit.token) { it.copy(argsText = "acp --beta") }
+                val dirty = assertIs<ProvidersDialog.EditAcpClient>(vm.state.value.dialog)
+                assertTrue(dirty.draft.hasUnsavedLaunchChanges(savedBefore))
+                assertTrue(dirty.draft.visibleCachedConfigOptions(savedBefore).isEmpty())
+                assertEquals(mapOf("model" to "m1"), dirty.draft.defaults)
+                vm.probeAcpClientOptions("acp-1")
+                runCurrent()
+                assertEquals(0, probeCalls)
+                assertFalse(assertIs<ProvidersDialog.EditAcpClient>(vm.state.value.dialog).probing)
+
+                // Revert args back -> cached options become visible again.
+                vm.updateAcpClientDraft(edit.token) { it.copy(argsText = "acp") }
+                val reverted = assertIs<ProvidersDialog.EditAcpClient>(vm.state.value.dialog)
+                assertFalse(reverted.draft.hasUnsavedLaunchChanges(savedBefore))
+                assertEquals(cached, reverted.draft.visibleCachedConfigOptions(savedBefore))
+
+                // Invalid JSON args -> validation error prevents save and keeps draft open.
+                vm.updateAcpClientDraft(edit.token) { it.copy(argsText = "[broken") }
+                vm.saveAcpClientDraft(edit.token)
+                runCurrent()
+                val invalidDlg = assertIs<ProvidersDialog.EditAcpClient>(vm.state.value.dialog)
+                assertNotNull(invalidDlg.error)
+                assertEquals("[broken", invalidDlg.draft.argsText)
+
+                // Server failure during save keeps draft edits and surfaces diagnostic.
+                vm.updateAcpClientDraft(edit.token) { it.copy(argsText = "acp --beta") }
+                ds.upsertAcpClientHook = { _, _, _, _, _, _ ->
+                    throw BusinessCallException(
+                        BusinessCallFailure.Reported(
+                            BusinessError(
+                                BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT,
+                                "req-conflict",
+                                BusinessEffect.NotApplied,
+                                details = buildJsonObject { put("message", "Changing the environment is rejected.") },
+                            ),
+                        ),
+                        "upsertAcpClientConfig",
+                    )
+                }
+                vm.saveAcpClientDraft(edit.token)
+                runCurrent()
+                val conflictDlg = assertIs<ProvidersDialog.EditAcpClient>(vm.state.value.dialog)
+                assertFalse(conflictDlg.saving)
+                assertContains(assertNotNull(conflictDlg.error), "Changing the environment is rejected.")
+                assertEquals("acp --beta", conflictDlg.draft.argsText)
+
+                // Clear injected failure -> save succeeds, clears stale cache, and reopen allows probing new launch key.
+                ds.upsertAcpClientHook = null
+                vm.saveAcpClientDraft(edit.token)
+                runCurrent()
+                assertEquals(ProvidersDialog.Hidden, vm.state.value.dialog)
+                val updated = vm.state.value.acpClients.single()
+                assertEquals(listOf("acp", "--beta"), updated.args)
+                assertTrue(updated.cachedConfigOptions.isEmpty())
+
+                vm.openEditAcpClient("acp-1")
+                val reopened = assertIs<ProvidersDialog.EditAcpClient>(vm.state.value.dialog)
+                assertEquals("acp --beta", reopened.draft.argsText)
+                assertFalse(reopened.draft.hasUnsavedLaunchChanges(updated))
+                vm.probeAcpClientOptions("acp-1")
+                runCurrent()
+                assertEquals(1, probeCalls)
+                assertEquals(1, vm.state.value.acpClients.single().cachedConfigOptions.size)
+
+                // Referenced client delete failure keeps DeleteAcpClient dialog open with conflict diagnostic.
+                ds.referencedAcpClientIds += "acp-1"
+                vm.requestDeleteAcpClient("acp-1")
+                val delDlg = assertIs<ProvidersDialog.DeleteAcpClient>(vm.state.value.dialog)
+                vm.confirmDeleteAcpClient(delDlg.token)
+                runCurrent()
+                val failedDel = assertIs<ProvidersDialog.DeleteAcpClient>(vm.state.value.dialog)
+                assertFalse(failedDel.deleting)
+                assertContains(assertNotNull(failedDel.error), "referenced")
+                assertEquals(1, vm.state.value.acpClients.size)
+            } finally {
+                vm.close()
+            }
+        }
+    }
+
+    test("epoch fencing discards late ACP probes and refreshes, detail K-change restarts usage without rename churn, and G116 EOF avoids spin") {
+        runTest {
+            val ds = FakeProvidersDataSource()
+            ds.environments.value = listOf(env("env-1", "Env One", EnvironmentStatus.Online))
+            ds.acpClientsData += AcpClientConfig(
+                id = "acp-1",
+                name = "AGY",
+                environmentId = "env-1",
+                environmentName = "Env One",
+                command = "agy",
+                args = listOf("acp"),
+                online = true,
+                updatedAt = Instant.fromEpochMilliseconds(0L),
+            )
+            var usageObserveCalls = 0
+            val usageStreams = mutableListOf<MutableStateFlow<AcpAccountUsageState>>()
+            var emitImmediateEof = false
+            ds.observeAcpUsageHook = { _ ->
+                usageObserveCalls++
+                if (emitImmediateEof) {
+                    flow { emit(AcpAccountUsageState.Idle) }
+                } else {
+                    MutableStateFlow<AcpAccountUsageState>(AcpAccountUsageState.Idle).also { usageStreams += it }
+                }
+            }
+            val vm = createProvidersSettingsViewModel(ds, backgroundScope)
+            try {
+                vm.showPage()
+                runCurrent()
+                vm.openAcpClientDetail("acp-1")
+                runCurrent()
+                assertEquals(1, usageObserveCalls)
+                assertEquals(listOf<Pair<String, Long?>>("acp-1" to 60L), ds.acpUsageRefreshes)
+
+                // 1) Rename-only edit does NOT restart usage observation or re-probe usage.
+                vm.openEditAcpClient("acp-1")
+                val renameDlg = assertIs<ProvidersDialog.EditAcpClient>(vm.state.value.dialog)
+                vm.updateAcpClientDraft(renameDlg.token) { it.copy(name = "AGY Renamed") }
+                vm.saveAcpClientDraft(renameDlg.token)
+                runCurrent()
+                assertEquals(1, usageObserveCalls)
+                assertEquals(1, ds.acpUsageRefreshes.size)
+
+                // 2) Launch-key edit on detail restarts usage observation cleanly.
+                vm.openEditAcpClient("acp-1")
+                val editKDlg = assertIs<ProvidersDialog.EditAcpClient>(vm.state.value.dialog)
+                vm.updateAcpClientDraft(editKDlg.token) { it.copy(argsText = "acp --v2") }
+                vm.saveAcpClientDraft(editKDlg.token)
+                runCurrent()
+                assertEquals(2, usageObserveCalls)
+                assertEquals(2, ds.acpUsageRefreshes.size)
+
+                // 3) Late probe from K_v2 resolving AFTER edit to K_v3 does not pollute K_v3 cache.
+                val slowProbe = CompletableDeferred<AcpClientConfig>()
+                ds.probeAcpClientHook = { slowProbe.await() }
+                vm.probeAcpClientOptions("acp-1")
+                runCurrent()
+                assertTrue(vm.state.value.acpClientProbing)
+                vm.openEditAcpClient("acp-1")
+                val editV3 = assertIs<ProvidersDialog.EditAcpClient>(vm.state.value.dialog)
+                vm.updateAcpClientDraft(editV3.token) { it.copy(argsText = "acp --v3") }
+                vm.saveAcpClientDraft(editV3.token)
+                runCurrent()
+                slowProbe.complete(
+                    ds.acpClientsData.single().copy(
+                        args = listOf("acp", "--v2"),
+                        cachedConfigOptions = listOf(AcpConfigOption("model", "Model", currentValue = "stale")),
+                    ),
+                )
+                runCurrent()
+                assertTrue(vm.state.value.acpClients.single().cachedConfigOptions.isEmpty())
+
+                // 4) G116 EOF with unchanged launch key retries at most once (anti-spin guard).
+                ds.probeAcpClientHook = null
+                emitImmediateEof = true
+                val beforeEofCalls = usageObserveCalls
+                vm.navigateToOverview()
+                vm.openAcpClientDetail("acp-1")
+                runCurrent()
+                // Initial observation -> immediate EOF -> 1 retry -> immediate EOF -> stops (total 2 calls).
+                assertEquals(beforeEofCalls + 2, usageObserveCalls)
+
+                // 5) Late list refresh resolving AFTER delete does not resurrect deleted client.
+                emitImmediateEof = false
+                vm.navigateToOverview()
+                val staleList = CompletableDeferred<List<AcpClientConfig>>()
+                val staleSnapshot = ds.acpClientsData.toList()
+                ds.listAcpClientsHook = { staleList.await() }
+                vm.refreshAcpClients()
+                runCurrent()
+                vm.requestDeleteAcpClient("acp-1")
+                val delDlg = assertIs<ProvidersDialog.DeleteAcpClient>(vm.state.value.dialog)
+                vm.confirmDeleteAcpClient(delDlg.token)
+                runCurrent()
+                assertTrue(vm.state.value.acpClients.isEmpty())
+                staleList.complete(staleSnapshot)
+                runCurrent()
+                assertTrue(vm.state.value.acpClients.isEmpty())
+            } finally {
+                vm.close()
+            }
+        }
+    }
 }
 
 private fun catalogStatus(count: Int) = ModelCatalogStatus(ModelCatalogSource.Remote, count)
@@ -625,13 +932,18 @@ private class FakeProvidersDataSource : ProvidersSettingsDataSource {
     val usageRefreshes = mutableListOf<String>()
     val consumedResets = mutableListOf<Pair<String, String>>()
     val acpClientsData = mutableListOf<AcpClientConfig>()
+    val referencedAcpClientIds = mutableSetOf<String>()
     val deletedAcpClients = mutableListOf<String>()
     val acpUsageRefreshes = mutableListOf<Pair<String, Long?>>()
     var acpUsageRefresh: suspend (String, Long?) -> Unit = { _, _ -> }
+    var observeAcpUsageHook: ((String) -> Flow<AcpAccountUsageState>)? = null
+    var listAcpClientsHook: (suspend () -> List<AcpClientConfig>)? = null
+    var upsertAcpClientHook: (suspend (String?, String, String, String, List<String>, Map<String, String>) -> AcpClientConfig)? = null
+    var probeAcpClientHook: (suspend (String) -> AcpClientConfig)? = null
     private val acpUsage = mutableMapOf<String, MutableStateFlow<AcpAccountUsageState>>()
 
     override fun observeAcpClientAccountUsage(clientId: String): Flow<AcpAccountUsageState> =
-        acpUsage.getOrPut(clientId) {
+        observeAcpUsageHook?.invoke(clientId) ?: acpUsage.getOrPut(clientId) {
             MutableStateFlow(if (acpClientsData.firstOrNull { it.id == clientId }?.command == "agy") {
                 AcpAccountUsageState.Idle
             } else {
@@ -754,7 +1066,8 @@ private class FakeProvidersDataSource : ProvidersSettingsDataSource {
         return CodexRateLimitResetOutcome.Reset
     }
 
-    override suspend fun listAcpClientConfigs(): List<AcpClientConfig> = acpClientsData.toList()
+    override suspend fun listAcpClientConfigs(): List<AcpClientConfig> =
+        listAcpClientsHook?.invoke() ?: acpClientsData.toList()
 
     override suspend fun upsertAcpClientConfig(
         id: String?,
@@ -764,14 +1077,37 @@ private class FakeProvidersDataSource : ProvidersSettingsDataSource {
         args: List<String>,
         defaults: Map<String, String>,
     ): AcpClientConfig {
+        upsertAcpClientHook?.let { return it(id, name, environmentId, command, args, defaults) }
+        val resolvedId = id ?: "acp-new-${acpClientsData.size + 1}"
+        val existing = acpClientsData.firstOrNull { it.id == resolvedId }
+        if (existing != null && existing.environmentId != environmentId) {
+            throw BusinessCallException(
+                BusinessCallFailure.Reported(
+                    BusinessError(
+                        code = BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT,
+                        requestId = "test-acp-env-conflict",
+                        effect = BusinessEffect.NotApplied,
+                        details = buildJsonObject {
+                            put("message", "Changing the environment of ACP client '$resolvedId' requires creating a new ACP client configuration.")
+                        },
+                    ),
+                ),
+                "upsertAcpClientConfig",
+            )
+        }
+        val sameLaunchKey = existing != null &&
+            existing.environmentId == environmentId &&
+            existing.command == command &&
+            existing.args == args
         val saved = AcpClientConfig(
-            id = id ?: "acp-new-${acpClientsData.size + 1}",
+            id = resolvedId,
             name = name,
             environmentId = environmentId,
             environmentName = environmentId,
             command = command,
             args = args,
             defaults = defaults,
+            cachedConfigOptions = if (sameLaunchKey) existing.cachedConfigOptions else emptyList(),
             online = true,
             updatedAt = Instant.fromEpochMilliseconds(0L),
         )
@@ -781,12 +1117,30 @@ private class FakeProvidersDataSource : ProvidersSettingsDataSource {
     }
 
     override suspend fun deleteAcpClientConfig(id: String): Boolean {
+        if (id in referencedAcpClientIds) {
+            throw BusinessCallException(
+                BusinessCallFailure.Reported(
+                    BusinessError(
+                        code = BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT,
+                        requestId = "test-acp-delete-conflict",
+                        effect = BusinessEffect.NotApplied,
+                        details = buildJsonObject {
+                            put("message", "ACP client profile '$id' is referenced by an existing session.")
+                        },
+                    ),
+                ),
+                "deleteAcpClientConfig",
+            )
+        }
         deletedAcpClients += id
         acpClientsData.removeAll { it.id == id }
         return true
     }
 
-    override suspend fun probeAcpClientConfigOptions(id: String): AcpClientConfig {
+    override suspend fun probeAcpClientConfigOptions(id: String): AcpClientConfig =
+        probeAcpClientHook?.invoke(id) ?: defaultProbeAcpClientConfigOptions(id)
+
+    fun defaultProbeAcpClientConfigOptions(id: String): AcpClientConfig {
         probeFailure?.let { throw it }
         val current = acpClientsData.first { it.id == id }
         val probed = current.copy(

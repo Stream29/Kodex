@@ -262,19 +262,39 @@ public class AcpBridgeHandle(
     public val isAttached: Boolean
         get() = attachment?.let { isAttachmentCurrent(it) } == true
 
-    internal fun isAttachedTo(clientConfigId: String, cwd: AgentCwd, externalSessionId: String): Boolean =
+    internal fun isAttachedTo(client: AcpClientConfig, cwd: AgentCwd, externalSessionId: String): Boolean =
         attachment?.let {
-            it.client.id == clientConfigId && it.client.environmentId == cwd.environmentId &&
-                it.cwd == cwd.path && it.externalSessionId == externalSessionId && isAttachmentCurrent(it)
+            it.client.id == client.id &&
+                it.client.launchKey() == client.launchKey() &&
+                it.client.environmentId == cwd.environmentId &&
+                it.cwd == cwd.path &&
+                it.externalSessionId == externalSessionId &&
+                isAttachmentCurrent(it)
         } == true
 
-    internal fun currentSessionConfig(clientConfigId: String, cwd: AgentCwd): AcpSessionConfigSnapshot? {
+    internal suspend fun closeIfLaunchKeyMismatched(client: AcpClientConfig) {
+        mutex.withLock {
+            val active = attachment ?: return@withLock
+            if (active.client.id == client.id && active.client.launchKey() != client.launchKey()) {
+                closeAttachmentLocked(planned = true)
+            }
+        }
+    }
+
+    internal fun currentSessionConfig(
+        clientConfigId: String,
+        cwd: AgentCwd,
+        expectedLaunchKey: AcpLaunchKey,
+    ): AcpSessionConfigSnapshot? {
         val (active, snapshot) = synchronized(attachmentStateLock) {
             (attachment ?: return null) to mutableSessionConfig.value
         }
         return snapshot?.takeIf {
-            active.client.id == clientConfigId && active.client.environmentId == cwd.environmentId &&
-                active.cwd == cwd.path && isAttachmentCurrent(active)
+            active.client.id == clientConfigId &&
+                active.client.launchKey() == expectedLaunchKey &&
+                active.client.environmentId == cwd.environmentId &&
+                active.cwd == cwd.path &&
+                isAttachmentCurrent(active)
         }
     }
 
@@ -320,8 +340,8 @@ public class AcpBridgeHandle(
         val current = attachment
         if (current != null &&
             isAttachmentCurrent(current) &&
-            current.client.environmentId == clientConfig.environmentId &&
             current.client.id == clientConfig.id &&
+            current.client.launchKey() == clientConfig.launchKey() &&
             current.cwd == cwd &&
             expectedExternalSessionId != null &&
             current.externalSessionId == expectedExternalSessionId
@@ -330,7 +350,7 @@ public class AcpBridgeHandle(
             return AcpAttachResult.Reused(current.externalSessionId, options)
         }
 
-        closeAttachmentLocked()
+        closeAttachmentLocked(planned = true)
 
         val attempt = Process(
             environmentId = clientConfig.environmentId,
@@ -896,15 +916,28 @@ public class AcpBridgeHandle(
 
     /** Only the registry's prompt safe point may reconcile an already attached session. */
     internal suspend fun reconcileConfigOverrides(
-        clientConfigId: String,
-        cwd: String,
+        client: AcpClientConfig,
+        cwd: AgentCwd,
         externalSessionId: String,
         overrides: Map<String, String>,
         beforeWrite: suspend () -> Unit,
-    ): List<AcpConfigOption> = mutex.withLock {
-        val active = attachment?.takeIf {
-            it.externalSessionId == externalSessionId && it.client.id == clientConfigId && it.cwd == cwd
-        } ?: throw attachmentInterrupted(externalSessionId)
+    ): List<AcpConfigOption>? = mutex.withLock {
+        val active = attachment ?: return@withLock null
+        if (!isAttachmentCurrent(active)) {
+            closeAttachmentLocked(planned = true)
+            return@withLock null
+        }
+        if (active.client.id == client.id && active.client.launchKey() != client.launchKey()) {
+            closeAttachmentLocked(planned = true)
+            return@withLock null
+        }
+        if (active.client.id != client.id ||
+            active.client.environmentId != cwd.environmentId ||
+            active.cwd != cwd.path ||
+            active.externalSessionId != externalSessionId
+        ) {
+            return@withLock null
+        }
         reconcileConfigOverrides(active, overrides, beforeWrite)
     }
 

@@ -82,17 +82,23 @@ internal class CloudCliBackend(
 
     override suspend fun getEnvironments() = global.getEnvironments()
     override suspend fun createEnvironmentConnectCommand(request: EnvironmentConnectRequest) =
-        connectStore.issueConnectCommand(publicBackendUrl ?: rejectBusiness(BusinessErrorCode.UNAVAILABLE), request)
+        globalOutcome {
+            connectStore.issueConnectCommand(publicBackendUrl ?: rejectBusiness(BusinessErrorCode.UNAVAILABLE), request)
+        }
     override suspend fun renameEnvironment(environmentId: EnvironmentId, displayName: String) =
-        global.renameEnvironment(environmentId, displayName)
+        globalOutcome { global.renameEnvironment(environmentId, displayName) }
     override suspend fun revokeEnvironment(environmentId: EnvironmentId) = global.revokeEnvironment(environmentId)
 
-    override suspend fun listEnvironmentShells(environmentId: EnvironmentId) = global.listEnvironmentShells(environmentId)
-    override suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest) = global.upsertEnvironmentShell(request)
-    override suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest) = global.deleteEnvironmentShell(request)
+    override suspend fun listEnvironmentShells(environmentId: EnvironmentId) =
+        globalOutcome { global.listEnvironmentShells(environmentId) }
+    override suspend fun upsertEnvironmentShell(request: UpsertEnvironmentShellRequest) =
+        globalOutcome { global.upsertEnvironmentShell(request) }
+    override suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest) =
+        globalOutcome { global.deleteEnvironmentShell(request) }
     override suspend fun setEnvironmentDefaultShell(request: SetEnvironmentDefaultShellRequest) =
-        global.setEnvironmentDefaultShell(request)
-    override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId) = global.refreshEnvironmentShells(environmentId)
+        globalOutcome { global.setEnvironmentDefaultShell(request) }
+    override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId) =
+        globalOutcome { global.refreshEnvironmentShells(environmentId) }
 
     private fun terminals() = terminals ?: rejectBusiness(BusinessErrorCode.UNAVAILABLE)
     override suspend fun spawnEnvironmentTerminal(host: AgentCliHostKey?, request: EnvironmentTerminalSpawnRequest) =
@@ -132,20 +138,25 @@ internal class CloudCliBackend(
     ) = agent.submitAskUserAnswer(agentId, askId, TurnControlRequests.SubmitAskUserAnswer(commandId, response))
 
     override suspend fun createSchedule(agentId: AgentId, trigger: ScheduleTriggerSpec, description: String) =
-        global.createSchedule(agentId, trigger, description)
-    override suspend fun listSchedules(agentId: AgentId) = global.listSchedules(agentId)
+        globalOutcome { global.createSchedule(agentId, trigger, description) }
+    override suspend fun listSchedules(agentId: AgentId) =
+        globalOutcome { global.listSchedules(agentId) }
     override suspend fun listAllSchedules() = global.listAllSchedules()
     override suspend fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) =
-        global.updateSchedule(scheduleId, trigger, description)
+        globalOutcome { global.updateSchedule(scheduleId, trigger, description) }
     override suspend fun deleteSchedule(scheduleId: Long) = global.deleteSchedule(scheduleId)
 
     override suspend fun getSessionCatalog(includeArchived: Boolean) = global.getSessionCatalog(includeArchived)
     override suspend fun isRootAgent(agentId: AgentId) = global.isRootAgent(agentId)
-    override suspend fun spawnSession(request: SessionSpawnRequest) = global.spawnSession(request)
+    override suspend fun spawnSession(request: SessionSpawnRequest) =
+        globalMarkerOutcome { global.spawnSession(request) }
     override suspend fun renameSession(rootAgentId: AgentId, name: String) = agent.renameSession(rootAgentId, name)
-    override suspend fun archiveSession(rootAgentId: AgentId) = global.archiveSession(rootAgentId)
-    override suspend fun unarchiveSession(rootAgentId: AgentId) = global.unarchiveSession(rootAgentId)
-    override suspend fun deleteSession(rootAgentId: AgentId) = global.deleteSession(rootAgentId)
+    override suspend fun archiveSession(rootAgentId: AgentId) =
+        globalMarkerOutcome { global.archiveSession(rootAgentId) }
+    override suspend fun unarchiveSession(rootAgentId: AgentId) =
+        globalMarkerOutcome { global.unarchiveSession(rootAgentId) }
+    override suspend fun deleteSession(rootAgentId: AgentId) =
+        globalMarkerOutcome { global.deleteSession(rootAgentId) }
 
     private suspend fun storage(agentId: AgentId) =
         services.sessionRepository.getAgentStorage(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
@@ -278,7 +289,7 @@ internal class CloudCliBackend(
     ) = agent.completeAgent(agentId, BusinessRequests.CompleteAgent(outcome, reason, expectedInvocationId))
 
     override suspend fun reopenAgent(agentId: AgentId) = agent.reopenAgent(agentId)
-    override suspend fun forkAgent(agentId: AgentId) = global.forkAgent(agentId)
+    override suspend fun forkAgent(agentId: AgentId) = globalMarkerOutcome { global.forkAgent(agentId) }
 
     override suspend fun listAcpEnvironments() = global.listAcpEnvironments()
     override suspend fun listAcpClientConfigs() = global.listAcpClientConfigs()
@@ -287,36 +298,48 @@ internal class CloudCliBackend(
         globalOutcome { global.refreshAcpClientAccountUsage(id, maxAgeSeconds) }
     override suspend fun upsertAcpClientConfig(
         id: String?, name: String, environmentId: String, command: String, args: List<String>, defaults: Map<String, String>,
-    ) = global.upsertAcpClientConfig(id, name, environmentId, command, args, defaults)
-    override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?) = global.probeAcpClientConfigOptions(id, cwd)
-    override suspend fun deleteAcpClientConfig(id: String) = global.deleteAcpClientConfig(id)
+    ) = globalOutcome { global.upsertAcpClientConfig(id, name, environmentId, command, args, defaults) }
+    override suspend fun probeAcpClientConfigOptions(id: String, cwd: String?) =
+        globalOutcome { global.probeAcpClientConfigOptions(id, cwd) }
+    override suspend fun deleteAcpClientConfig(id: String) =
+        globalOutcome { global.deleteAcpClientConfig(id) }
 
     override suspend fun getMcpServers() = global.getMcpServers()
     override fun observeMcpServers() = global.getMcpServersFlow()
-    override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean) = global.setMcpServerEnabled(serverName, enabled)
-    override suspend fun reconnectMcpServer(serverName: String) = global.reconnectMcpServer(serverName)
-    override suspend fun logoutMcpServer(serverName: String) = global.logoutMcpServer(serverName)
+    override suspend fun setMcpServerEnabled(serverName: String, enabled: Boolean) =
+        globalOutcome { global.setMcpServerEnabled(serverName, enabled) }
+    override suspend fun reconnectMcpServer(serverName: String) =
+        globalOutcome { global.reconnectMcpServer(serverName) }
+    override suspend fun logoutMcpServer(serverName: String) =
+        globalOutcome { global.logoutMcpServer(serverName) }
     override suspend fun listMcpTools() = global.listMcpTools()
     override suspend fun callMcpTool(serverName: String, toolName: String, arguments: JsonObject) =
-        global.callMcpTool(serverName, toolName, arguments)
+        globalOutcome { global.callMcpTool(serverName, toolName, arguments) }
 
     override suspend fun listProviders() = global.listProviders()
     override suspend fun getProviderCatalogs() = global.getProviderCatalogs()
-    override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest) = global.upsertCodexApiProvider(request)
-    override suspend fun updateProvider(request: UpdateProviderRequest) = global.updateProvider(request)
-    override suspend fun deleteProvider(providerId: String) = global.deleteProvider(providerId)
-    override suspend fun testProviderConnection(providerId: String) = global.testProviderConnection(providerId)
-    override suspend fun refreshProviderModelCatalog(providerId: String) = global.refreshProviderModelCatalog(providerId)
+    override suspend fun upsertCodexApiProvider(request: UpsertCodexApiProviderRequest) =
+        globalOutcome { global.upsertCodexApiProvider(request) }
+    override suspend fun updateProvider(request: UpdateProviderRequest) =
+        globalOutcome { global.updateProvider(request) }
+    override suspend fun deleteProvider(providerId: String) =
+        globalOutcome { global.deleteProvider(providerId) }
+    override suspend fun testProviderConnection(providerId: String) =
+        globalOutcome { global.testProviderConnection(providerId) }
+    override suspend fun refreshProviderModelCatalog(providerId: String) =
+        globalOutcome { global.refreshProviderModelCatalog(providerId) }
 
     override suspend fun getSettings() = global.getSettings()
     override suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings) =
-        global.compareAndSetSettings(expect, update)
+        globalOutcome { global.compareAndSetSettings(expect, update) }
     override suspend fun getFrontendSettings() = global.getFrontendSettings()
     override suspend fun compareAndSetFrontendSettings(expect: CliFrontendSettings, update: CliFrontendSettings) =
-        global.compareAndSetFrontendSettings(expect, update)
+        globalOutcome { global.compareAndSetFrontendSettings(expect, update) }
 
     override suspend fun runWebSearch(agentId: AgentId?, commands: SearchCommands) =
-        if (agentId == null) services.providerTools.runGlobalWebSearch(commands) else agent.runWebSearch(agentId, commands)
+        globalOutcome {
+            if (agentId == null) services.providerTools.runGlobalWebSearch(commands) else agent.runWebSearch(agentId, commands)
+        }
 
     override suspend fun startOAuthAttempt(target: OAuthTarget) = oauthOutcome { oauth.start(target, oauthStore) }
     override suspend fun validateOAuthResume(ref: AttemptRef, target: CliOAuthResumeTarget) {

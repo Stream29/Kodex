@@ -4,6 +4,15 @@ package io.github.stream29.kodex.rpc.server
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.acp.backend.AcpClientConfigConflict
+import io.github.stream29.kodex.acp.backend.AcpClientConfigService
+import io.github.stream29.kodex.acp.backend.AcpClientConfigStore
+import io.github.stream29.kodex.acp.backend.AcpEnvironmentBridgeProvider
+import io.github.stream29.kodex.acp.backend.AcpEnvironmentDescriptor
+import io.github.stream29.kodex.acp.backend.InMemoryAcpClientConfigStore
+import io.github.stream29.kodex.acp.contract.AcpClientConfig
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
+import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -21,6 +30,7 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQ
 import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
+import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
 import io.github.stream29.kodex.cli.sessiontitle.OpenAiSessionTitleGenerator
@@ -649,6 +659,121 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(FrontendErrorAdmission.Admitted, global.reportFrontendError("renderer hiccup"))
         }
     }
+
+    test("global ACP client upsert and delete map only AcpClientConfigConflict to 409 while unrelated IllegalStateException propagates") {
+        var activeRefs = setOf<String>()
+        var injectedUpsertFailure: IllegalStateException? = null
+        var injectedDeleteFailure: IllegalStateException? = null
+        val backingStore = InMemoryAcpClientConfigStore(hasActiveSessionReference = { it in activeRefs })
+        val store = object : AcpClientConfigStore {
+            override suspend fun listClientConfigs(): List<AcpClientConfig> = backingStore.listClientConfigs()
+            override suspend fun getClientConfig(id: String): AcpClientConfig? = backingStore.getClientConfig(id)
+            override suspend fun upsertClientConfig(
+                id: String?,
+                name: String,
+                environmentId: String,
+                command: String,
+                args: List<String>,
+                defaults: Map<String, String>,
+            ): AcpClientConfig {
+                injectedUpsertFailure?.let { throw it }
+                return backingStore.upsertClientConfig(id, name, environmentId, command, args, defaults)
+            }
+
+            override suspend fun deleteClientConfig(id: String): Boolean {
+                injectedDeleteFailure?.let { throw it }
+                return backingStore.deleteClientConfig(id)
+            }
+
+            override suspend fun cacheClientConfigOptions(
+                observed: AcpClientConfig,
+                options: List<AcpConfigOption>,
+            ): AcpClientConfig? = backingStore.cacheClientConfigOptions(observed, options)
+        }
+        val envs = object : AcpEnvironmentBridgeProvider {
+            private val items = listOf(
+                AcpEnvironmentDescriptor("env-1", "Env One", online = true, generation = 1L),
+                AcpEnvironmentDescriptor("env-2", "Env Two", online = true, generation = 1L),
+            )
+            override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> = items
+            override fun resolveEnvironmentByName(name: String): AcpEnvironmentDescriptor? = items.firstOrNull { it.displayName == name }
+            override fun resolveEnvironmentById(environmentId: String): AcpEnvironmentDescriptor? = items.firstOrNull { it.environmentId == environmentId }
+            override suspend fun openTransport(
+                environmentId: String,
+                command: String,
+                args: List<String>,
+                agentId: AgentId?,
+            ): Pair<Long, AcpTransport> = error("Unused transport in RPC mapping test")
+        }
+        val scope = CoroutineScope(SupervisorJob())
+        val configService = AcpClientConfigService(scope, store, envs)
+        try {
+            withServices(acpClientConfigService = configService) { services, _ ->
+                val global = services.global
+                val created = global.upsertAcpClientConfig("acp-1", "Codex", "env-1", "codex-acp", listOf("--v1"), emptyMap())
+                assertEquals("acp-1", created.id)
+
+                val edited = global.upsertAcpClientConfig("acp-1", "Codex v2", "env-1", "codex-acp", listOf("--v2"), mapOf("model" to "m2"))
+                assertEquals(listOf("--v2"), edited.args)
+
+                fun IllegalArgumentException.unwrapGlobalMarker(): GlobalOperationRejected =
+                    assertIs(generateSequence(this) { it.cause as? IllegalArgumentException }.last().cause)
+
+                // Cross-environment move (known or unknown target) maps to ACP_CLIENT_CONFIG_CONFLICT / NotApplied.
+                for (targetEnv in listOf("env-2", "unknown-env")) {
+                    val failure = assertFailsWith<IllegalArgumentException> {
+                        global.upsertAcpClientConfig("acp-1", "Moved", targetEnv, "codex-acp", listOf("--v2"), emptyMap())
+                    }
+                    val marker = failure.unwrapGlobalMarker()
+                    assertEquals(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, marker.code)
+                    assertEquals(BusinessEffect.NotApplied, marker.effect)
+                    assertIs<AcpClientConfigConflict>(marker.cause)
+                }
+
+                // New profile on unknown environment maps to INVALID_REQUEST / NotApplied.
+                val badEnv = assertFailsWith<IllegalArgumentException> {
+                    global.upsertAcpClientConfig("brand-new", "Bad", "unknown-env", "codex-acp", emptyList(), emptyMap())
+                }
+                val badMarker = badEnv.unwrapGlobalMarker()
+                assertEquals(BusinessErrorCode.INVALID_REQUEST, badMarker.code)
+                assertEquals(BusinessEffect.NotApplied, badMarker.effect)
+
+                // Unrelated IllegalStateException on upsert must propagate unwrapped (never mapped to 409).
+                injectedUpsertFailure = IllegalStateException("database pool exhausted")
+                val upsertUnexpected = assertFailsWith<IllegalStateException> {
+                    global.upsertAcpClientConfig("acp-1", "Codex v3", "env-1", "codex-acp", listOf("--v3"), emptyMap())
+                }
+                assertEquals("database pool exhausted", upsertUnexpected.message)
+                assertTrue(generateSequence<Throwable>(upsertUnexpected) { it.cause }.none { it is GlobalOperationRejected })
+                injectedUpsertFailure = null
+
+                // Referenced delete maps AcpClientConfigConflict to ACP_CLIENT_CONFIG_CONFLICT / NotApplied.
+                activeRefs = setOf("acp-1")
+                val deleteConflict = assertFailsWith<IllegalArgumentException> {
+                    global.deleteAcpClientConfig("acp-1")
+                }
+                val deleteMarker = deleteConflict.unwrapGlobalMarker()
+                assertEquals(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, deleteMarker.code)
+                assertEquals(BusinessEffect.NotApplied, deleteMarker.effect)
+                assertIs<AcpClientConfigConflict>(deleteMarker.cause)
+                activeRefs = emptySet()
+
+                // Unrelated IllegalStateException on delete must propagate unwrapped (never mapped to 409).
+                injectedDeleteFailure = IllegalStateException("storage read-only")
+                val deleteUnexpected = assertFailsWith<IllegalStateException> {
+                    global.deleteAcpClientConfig("acp-1")
+                }
+                assertEquals("storage read-only", deleteUnexpected.message)
+                assertTrue(generateSequence<Throwable>(deleteUnexpected) { it.cause }.none { it is GlobalOperationRejected })
+                injectedDeleteFailure = null
+
+                assertFalse(global.deleteAcpClientConfig("missing-id"))
+                assertTrue(global.deleteAcpClientConfig("acp-1"))
+            }
+        } finally {
+            scope.cancel()
+        }
+    }
 }
 
 internal suspend fun withServices(
@@ -658,6 +783,7 @@ internal suspend fun withServices(
         error("OAuth listener not configured in test.")
     },
     seedDefaultProvider: Boolean = true,
+    acpClientConfigService: AcpClientConfigService? = null,
     invocationVerifier: AgentInvocationVerifier = AgentInvocationVerifier { _, _ -> true },
     onPersistenceCreated: suspend (InMemoryBackendPersistence) -> Unit = {},
     block: suspend CoroutineScope.(BackendServices, ServicesTestLogin) -> Unit,
@@ -743,6 +869,7 @@ internal suspend fun withServices(
             checkAdmission = checkAdmission,
             providerRepository = providerRepo,
             openOAuthListener = openOAuthListener,
+            acpClientConfigService = acpClientConfigService,
             invocationVerifier = invocationVerifier,
             onPersistenceCreated = onPersistenceCreated,
         ) { services ->

@@ -1,8 +1,13 @@
 package io.github.stream29.kodex.app.faketest
 
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
+import io.github.stream29.kodex.acp.contract.AcpAccountUsageUnavailableReason
+import io.github.stream29.kodex.acp.contract.AcpConfigChoice
+import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
@@ -21,6 +26,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessageRole
@@ -55,6 +61,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
@@ -358,6 +365,98 @@ class FakeRpcSupportTest {
                 }
                 assertTrue(!SystemFileSystem.exists(fixture.root))
             }
+        }
+    }
+
+    @Test
+    fun fakeGlobalBackendEnforcesAcpClientConflictsCacheLifecycleAndUsageEof() = runTest {
+        withFakeBackendServices(Path(".")) { backend ->
+            val created = backend.global.upsertAcpClientConfig(
+                id = "acp-fake-1",
+                name = "AGY",
+                environmentId = FakeDaemonId,
+                command = "agy",
+                args = listOf("acp"),
+                defaults = mapOf("model" to "m1"),
+            )
+            val seededOptions = listOf(
+                AcpConfigOption("model", "Model", currentValue = "m1", options = listOf(AcpConfigChoice("m1", "M1"))),
+            )
+            backend.globals.acpClientsFlow.update { list ->
+                list.map { if (it.id == created.id) it.copy(cachedConfigOptions = seededOptions) else it }
+            }
+
+            // Rename-only edit with same launch key preserves cached options.
+            val renamed = backend.global.upsertAcpClientConfig(
+                id = created.id,
+                name = "AGY Renamed",
+                environmentId = FakeDaemonId,
+                command = "agy",
+                args = listOf("acp"),
+                defaults = mapOf("model" to "m2"),
+            )
+            assertEquals(seededOptions, renamed.cachedConfigOptions)
+
+            // Cross-environment edit (including unknown target env) rejects with 409 conflict and leaves stored profile intact.
+            val crossEnv = assertFailsWith<BusinessCallException> {
+                backend.global.upsertAcpClientConfig(
+                    id = created.id,
+                    name = "Moved",
+                    environmentId = "other-env",
+                    command = "agy",
+                    args = listOf("acp"),
+                    defaults = emptyMap(),
+                )
+            }
+            assertEquals(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, crossEnv.reportedError?.code)
+            assertEquals(BusinessEffect.NotApplied, crossEnv.reportedError?.effect)
+            assertEquals(renamed, backend.global.listAcpClientConfigs().single())
+
+            // G116 usage stream closes on launch-key change (EOF) so watch recovery reconnects and observes recomputed eligibility.
+            val firstUsageSeen = CompletableDeferred<Unit>()
+            val usageStates = async {
+                backend.global.getAcpClientAccountUsageFlow(created.id)
+                    .onEach { firstUsageSeen.complete(Unit) }
+                    .take(2)
+                    .toList()
+            }
+            firstUsageSeen.await()
+            val updated = backend.global.upsertAcpClientConfig(
+                id = created.id,
+                name = "Codex v2",
+                environmentId = FakeDaemonId,
+                command = "codex-acp",
+                args = listOf("--beta"),
+                defaults = mapOf("model" to "m2"),
+            )
+            assertTrue(updated.cachedConfigOptions.isEmpty())
+            assertEquals(
+                listOf(
+                    AcpAccountUsageState.Idle,
+                    AcpAccountUsageState.Unavailable(AcpAccountUsageUnavailableReason.UnsupportedClient),
+                ),
+                usageStates.await(),
+            )
+
+            // Active session referencing the client blocks deletion with 409 conflict until the session is deleted.
+            val spawned = assertIs<SessionSpawnResult.Created>(
+                backend.global.spawnSession(
+                    SessionSpawnRequest(
+                        cwd = AgentCwd(FakeDaemonId, Path(".").toString()),
+                        providerConfig = AgentProviderConfig.Acp(created.id),
+                    ),
+                ),
+            )
+            val deleteConflict = assertFailsWith<BusinessCallException> {
+                backend.global.deleteAcpClientConfig(created.id)
+            }
+            assertEquals(BusinessErrorCode.ACP_CLIENT_CONFIG_CONFLICT, deleteConflict.reportedError?.code)
+            assertEquals(BusinessEffect.NotApplied, deleteConflict.reportedError?.effect)
+            assertEquals(1, backend.global.listAcpClientConfigs().size)
+
+            assertTrue(backend.global.deleteSession(spawned.rootAgentId))
+            assertTrue(backend.global.deleteAcpClientConfig(created.id))
+            assertTrue(backend.global.listAcpClientConfigs().isEmpty())
         }
     }
 }

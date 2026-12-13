@@ -79,20 +79,91 @@ public actual class RpcGlobalSettings private constructor(
             .flatMap { it.models }
             .distinctBy { it.slug }
     }
-    private val mutableAcpClients = MutableStateFlow<List<AcpClientConfig>?>(null)
+    private data class AcpClientsSnapshot(
+        val epoch: Long = 0L,
+        val clients: List<AcpClientConfig>? = null,
+    )
+
+    private val mutableAcpClientsState = MutableStateFlow(AcpClientsSnapshot())
     /** Null until ACP client configs have been loaded at least once. */
-    internal val acpClientsOrNull: StateFlow<List<AcpClientConfig>?> = mutableAcpClients.asStateFlow()
+    internal val acpClientsOrNull: StateFlow<List<AcpClientConfig>?> =
+        mutableAcpClientsState.projectState { it.clients }
     internal val acpClients: StateFlow<List<AcpClientConfig>> = acpClientsOrNull.projectState { it.orEmpty() }
 
-    internal fun updateAcpClients(clients: List<AcpClientConfig>) {
-        mutableAcpClients.value = clients
+    internal fun beginAcpClientsRefresh(): Long {
+        var claimed = 0L
+        mutableAcpClientsState.update { state ->
+            claimed = state.epoch + 1L
+            state.copy(epoch = claimed)
+        }
+        return claimed
+    }
+
+    internal fun publishAcpClientsList(expectedEpoch: Long, clients: List<AcpClientConfig>): Boolean {
+        var applied = false
+        mutableAcpClientsState.update { state ->
+            if (state.epoch != expectedEpoch) {
+                applied = false
+                state
+            } else {
+                applied = true
+                state.copy(clients = clients)
+            }
+        }
+        return applied
+    }
+
+    internal fun applySavedAcpClient(saved: AcpClientConfig) {
+        mutableAcpClientsState.update { state ->
+            val current = state.clients.orEmpty()
+            val updated = (current.filterNot { it.id == saved.id } + saved)
+                .sortedWith(compareBy<AcpClientConfig> { it.name }.thenBy { it.id })
+            AcpClientsSnapshot(epoch = state.epoch + 1L, clients = updated)
+        }
+    }
+
+    internal fun applyDeletedAcpClient(clientId: String) {
+        mutableAcpClientsState.update { state ->
+            AcpClientsSnapshot(
+                epoch = state.epoch + 1L,
+                clients = state.clients?.filterNot { it.id == clientId },
+            )
+        }
+    }
+
+    internal fun applyProbedAcpClient(probed: AcpClientConfig) {
+        mutableAcpClientsState.update { state ->
+            val current = state.clients ?: return@update state
+            val index = current.indexOfFirst { it.id == probed.id }
+            if (index < 0) return@update state
+            val existing = current[index]
+            if (existing.environmentId != probed.environmentId ||
+                existing.command != probed.command ||
+                existing.args != probed.args
+            ) {
+                return@update state
+            }
+            val updated = current.toMutableList().apply {
+                set(index, existing.copy(cachedConfigOptions = probed.cachedConfigOptions))
+            }
+            AcpClientsSnapshot(epoch = state.epoch + 1L, clients = updated)
+        }
+    }
+
+    internal suspend fun listAcpClientConfigs(rpc: GlobalBusiness): List<AcpClientConfig> {
+        val epoch = beginAcpClientsRefresh()
+        val clients = rpc.listAcpClientConfigs()
+        publishAcpClientsList(epoch, clients)
+        return clients
     }
 
     internal fun refreshAcpClientsAsync(rpc: GlobalBusiness) {
         if (!owner.isActive) return
+        val epoch = beginAcpClientsRefresh()
         localScope.launch {
             try {
-                mutableAcpClients.value = rpc.listAcpClientConfigs()
+                val clients = rpc.listAcpClientConfigs()
+                publishAcpClientsList(epoch, clients)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -195,7 +266,7 @@ public actual class RpcGlobalSettings private constructor(
                             val backoff = SessionRecoveryBackoff(1.seconds) { Random.nextDouble(0.8, 1.2) }
                             while (notifications.authenticationExpired.value == null) {
                                 try {
-                                    instance.updateAcpClients(rpc.listAcpClientConfigs())
+                                    instance.listAcpClientConfigs(rpc)
                                     break
                                 } catch (cancelled: CancellationException) {
                                     throw cancelled

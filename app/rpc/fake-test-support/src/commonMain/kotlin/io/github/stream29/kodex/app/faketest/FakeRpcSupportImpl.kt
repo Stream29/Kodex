@@ -121,7 +121,7 @@ public actual class FakeBackendServices internal constructor(
     search: suspend (SearchCommands) -> SearchResponse,
     home: Path,
 ) {
-    private val globals = FakeGlobalBackend(defaults, models, home)
+    internal val globals = FakeGlobalBackend(defaults, models, home)
     internal val kernel = FakeAgentBackend(
         scope, response, search, globals.backendSettings, globals.acpClientsFlow, globals.environmentsFlow,
         globals::validateDirectory,
