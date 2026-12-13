@@ -16,15 +16,35 @@ val storagePreflight = tasks.register("checkStorageTestEnvironment") {
     }
 }
 
+plugins.apply(ProductTestOutcomeTrackingPlugin::class.java)
+val outcomeServiceProvider = gradle.sharedServices.registerIfAbsent(
+    PRODUCT_TEST_OUTCOME_SERVICE_NAME,
+    ProductTestTaskOutcomeService::class.java,
+) {}
+
+val leakedFullLaneEnv = FULL_LANE_DISALLOWED_ENV_NAMES.mapNotNull { envName ->
+    providers.environmentVariable(envName).orNull
+        ?.takeIf(String::isNotBlank)
+        ?.let { envName to it }
+}.toMap()
+val fullLaneEnvPreflight = tasks.register<CheckFullLaneEnvironmentTask>("checkFullLaneEnvironment") {
+    disallowedEnvVars.set(leakedFullLaneEnv)
+}
+
 val audit = providers.gradleProperty("auditProductTests").isPresent
 val python = providers.gradleProperty("productTestPython").orElse("python3")
 fun testLane(name: String, purpose: String, minimum: Int = 1) = tasks.register<ProductTestLane>(name) {
     group = "verification"
     description = purpose
+    laneName.set(name)
     auditEnabled.set(audit)
     pythonCommand.set(python)
     auditScript.set(layout.projectDirectory.file("scripts/verify-junit-xml.py"))
     minimumTests.set(minimum)
+    disallowedEnvVars.set(leakedFullLaneEnv)
+    outcomeService.set(outcomeServiceProvider)
+    usesService(outcomeServiceProvider)
+    dependsOn(fullLaneEnvPreflight)
 }
 
 val fast = testLane("testFastJvm", "Runs offline JVM and multiplatform JVM tests, including lint tests.", 100)
@@ -89,7 +109,9 @@ if (missingStorageEnv.isEmpty()) {
 
 fast.configure {
     dependsOn(gradle.includedBuild("lint").task(":test"))
-    reportDirectories.add(layout.projectDirectory.dir("lint/build/test-results/test").asFile.absolutePath)
+    val lintReportDir = layout.projectDirectory.dir("lint/build/test-results/test").asFile.absolutePath
+    reportDirectories.add(lintReportDir)
+    expectedTestTasks.put(":lint:test", lintReportDir)
 }
 live.addTestPath("$liveProject:test")
 if (nativeTarget == "linuxX64" && fixtureSmoke) {
@@ -105,6 +127,9 @@ gradle.projectsEvaluated {
     fast.addTestPath(":agent-turn-redis:fastJvmTest")
 
     for (candidate in subprojects) {
+        candidate.tasks.withType<AbstractTestTask>().configureEach {
+            cleanJunitXmlReportOnExecute()
+        }
         if (candidate.path == liveProject || candidate.path in storageProjects) continue
         val kmp = candidate.extensions.findByType<KotlinMultiplatformExtension>()
         if (kmp == null) {
@@ -129,9 +154,15 @@ gradle.projectsEvaluated {
 
 fun TaskProvider<ProductTestLane>.addTest(project: Project, taskName: String) {
     val test = project.tasks.named<AbstractTestTask>(taskName)
+    test.configure {
+        cleanJunitXmlReportOnExecute()
+    }
+    val taskPath = if (project.path == ":") ":$taskName" else "${project.path}:$taskName"
+    val reportDir = test.flatMap { it.reports.junitXml.outputLocation }.map { it.asFile.absolutePath }
     configure {
         dependsOn(test)
-        reportDirectories.add(test.map { it.reports.junitXml.outputLocation.get().asFile.absolutePath })
+        reportDirectories.add(reportDir)
+        expectedTestTasks.put(taskPath, reportDir)
     }
 }
 

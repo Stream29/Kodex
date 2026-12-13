@@ -1,5 +1,3 @@
-@file:OptIn(org.jetbrains.kotlin.gradle.ExperimentalWasmDsl::class)
-
 import org.gradle.api.artifacts.VersionCatalogsExtension
 
 plugins {
@@ -14,16 +12,7 @@ val kotlinVersion = extensions.getByType<VersionCatalogsExtension>()
 kotlin {
     configureCompiler()
     configureBrowserTarget()
-    wasmJs {
-        browser {
-            testTask {
-                useKarma {
-                    useChromeHeadless()
-                    useConfigDirectory(layout.settingsDirectory.dir("gradle/wasm-karma.config.d").asFile)
-                }
-            }
-        }
-    }
+    configureWasmBrowserKarma(project)
     sourceSets.named("specMain").dependencies {
         api("org.jetbrains.kotlin:kotlin-stdlib:$kotlinVersion")
     }
