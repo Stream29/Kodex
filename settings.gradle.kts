@@ -218,7 +218,6 @@ moduleTree("app") {
         module("renderer")
     }
     moduleTree("web") {
-        module("host")
         module("renderer")
         module("theme")
     }
@@ -282,7 +281,6 @@ moduleTree("utils") {
     module("coroutines")
     module("external-url")
     module("images")
-    module("kauri")
     module("kotlinx-io-coroutines")
     module("kotlinx-io-serialization")
     module("ktor-client-ext")

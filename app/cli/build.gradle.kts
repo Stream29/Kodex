@@ -35,7 +35,6 @@ kotlin {
             implementation(project(":app-rpc"))
             implementation(project(":app-rpc-protocol"))
             implementation(project(":app-tui-host"))
-            implementation(project(":app-web-host"))
             implementation(project(":env-control-protocol"))
             implementation(project(":mcp-contract"))
             implementation(project(":rpc-client"))

@@ -1,12 +1,9 @@
 @file:OptIn(org.jetbrains.kotlin.gradle.ExperimentalWasmDsl::class)
 
-import org.gradle.api.tasks.PathSensitivity
-import org.jetbrains.kotlin.gradle.plugin.mpp.KotlinNativeTarget
-
 plugins {
     id("kodex.spec-api-module")
     id("kodex.kmp-spec-impl")
-    id("kodex.kmp-shared")
+    id("kodex.kmp-web")
     id("kodex.kmp-tests")
     alias(libs.plugins.kotlin.serialization)
 }
@@ -14,48 +11,8 @@ plugins {
 kotlin {
     sourceSets {
         commonMain.dependencies { implementation(libs.kotlinx.coroutines.core) }
-        nativeMain.dependencies {
-            implementation(libs.sqliter.driver)
-            implementation(libs.atomicfu)
-            implementation(libs.kotlinx.io.core)
-            implementation(project(":utils-os-environment"))
-        }
         wasmJsMain.dependencies { implementation(libs.kotlinx.serialization.json) }
         commonTest.dependencies { implementation(libs.kotlinx.coroutines.test) }
-        nativeTest.dependencies { implementation(libs.kotlinx.io.core) }
-    }
-    val hostOs = providers.systemProperty("os.name").get()
-    val hostArch = providers.systemProperty("os.arch").get()
-    val sqliteSources = layout.projectDirectory.dir("src/nativeInterop")
-    targets.withType<KotlinNativeTarget>().configureEach {
-        val targetName = name
-        val output = layout.buildDirectory.dir("sqlite/$targetName")
-        val isMac = hostOs == "Mac OS X"
-        val macosSdk = if (targetName == "macosArm64" && isMac) {
-            providers.exec { commandLine("xcrun", "--sdk", "macosx", "--show-sdk-build-version") }
-                .standardOutput.asText.map(String::trim)
-        } else null
-        val compileSqlite = tasks.register<Exec>("compileBundledSqlite${targetName.replaceFirstChar(Char::uppercaseChar)}") {
-            onlyIf { targetName != "macosArm64" || isMac }
-            inputs.file(sqliteSources.file("build-sqlite.sh")).withPathSensitivity(PathSensitivity.RELATIVE)
-            inputs.files(sqliteSources.asFileTree.matching { include("sqlite-amalgamation-*.zip") })
-                .withPathSensitivity(PathSensitivity.RELATIVE)
-            inputs.property("target", targetName)
-            inputs.property("compilerHost", "$hostOs/$hostArch")
-            if (macosSdk != null) inputs.property("macosSdk", macosSdk)
-            outputs.dir(output)
-            outputs.cacheIf { true }
-            commandLine("bash", sqliteSources.file("build-sqlite.sh").asFile, targetName, output.get().asFile)
-        }
-        compilations["main"].cinterops.create("bundledSqlite") {
-            definitionFile.set(sqliteSources.file("bundled.def"))
-            includeDirs.allHeaders(output.map { it.dir("include") })
-            extraOpts("-libraryPath", output.get().asFile.absolutePath)
-            tasks.named(interopProcessingTaskName).configure {
-                dependsOn(compileSqlite)
-                inputs.dir(output).withPathSensitivity(PathSensitivity.RELATIVE)
-            }
-        }
     }
 }
 

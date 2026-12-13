@@ -18,7 +18,7 @@ before(async () => {
 });
 after(async () => browser?.close());
 
-async function fixture(t, { setup = false, hostMarker, passkeys = false, appScript } = {}) {
+async function fixture(t, { setup = false, passkeys = false, appScript } = {}) {
     const calls = [];
     let origin;
     let revoked = false;
@@ -60,7 +60,6 @@ async function fixture(t, { setup = false, hostMarker, passkeys = false, appScri
             }
             if (path === "api/v1/auth/session") {
                 calls.push(["session"]);
-                if (hostMarker) return json(401, { [hostMarker]: true, error: "Host credentials expired" });
                 return json(200, { authenticated: signedIn, setup_required: setup, passkey_available: passkeys });
             }
             if (!path.startsWith("api/v1/auth/") || request.method !== "POST") return response.writeHead(404).end();
@@ -219,18 +218,6 @@ test("unconfirmed session cookie never starts the app or follows a device handof
     assert.equal(page.url(), `${site.url}?device=2345-6789`);
     assert.equal(site.appRequests, 0);
 });
-
-for (const hostMarker of ["hostManagedAuth", "host_managed_auth"]) {
-    test(`host auth (${hostMarker}) bypasses forms and device handoff on HTTP 401`, async (t) => {
-        const site = await fixture(t, { hostMarker });
-        await site.page.goto(`${site.url}?device=2345-6789`);
-        await site.page.waitForFunction(() => globalThis.testAppMounts === 1);
-        assert.deepEqual(site.calls, [["session"]]);
-        assert.equal(await site.page.locator("#kodex-gate form").count(), 0);
-        assert.equal(await site.page.evaluate(() => kodexBrowserAuth.isHostManaged()), true);
-        assert.equal(await site.page.evaluate(() => typeof kodexRegisterPasskey), "undefined");
-    });
-}
 
 test("conditional mediation is canceled by explicit passkey login; real WebAuthn verifies JSON framing", async (t) => {
     const site = await fixture(t);

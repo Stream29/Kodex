@@ -110,14 +110,13 @@ internal fun TaskProvider<ProductTestLane>.configureNativeLaneGuards(
     hostOs: String,
     hostArch: String,
     fixtureSmoke: Boolean,
-    desktopSmoke: Boolean,
 ) {
     configure {
         doFirst(
             object : Action<Task> {
                 override fun execute(task: Task) {
                     if (nativeTarget == null) throw GradleException("No Native test target supports $hostOs/$hostArch.")
-                    if (fixtureSmoke || desktopSmoke) throw GradleException("Use testLiveProbes for FHP smoke tests.")
+                    if (fixtureSmoke) throw GradleException("Use testLiveProbes for FHP smoke tests.")
                 }
             },
         )
@@ -126,13 +125,12 @@ internal fun TaskProvider<ProductTestLane>.configureNativeLaneGuards(
 
 internal fun TaskProvider<ProductTestLane>.configureWebLaneGuards(
     fixtureSmoke: Boolean,
-    desktopSmoke: Boolean,
 ) {
     configure {
         doFirst(
             object : Action<Task> {
                 override fun execute(task: Task) {
-                    if (fixtureSmoke || desktopSmoke) throw GradleException("Use testLiveProbes for FHP smoke tests.")
+                    if (fixtureSmoke) throw GradleException("Use testLiveProbes for FHP smoke tests.")
                 }
             },
         )
@@ -142,13 +140,12 @@ internal fun TaskProvider<ProductTestLane>.configureWebLaneGuards(
 internal fun TaskProvider<ProductTestLane>.configureLiveLaneGuards(
     nativeTarget: String?,
     fixtureSmoke: Boolean,
-    desktopSmoke: Boolean,
 ) {
     configure {
         doFirst(
             object : Action<Task> {
                 override fun execute(task: Task) {
-                    if ((fixtureSmoke || desktopSmoke) && nativeTarget != "linuxX64") {
+                    if (fixtureSmoke && nativeTarget != "linuxX64") {
                         throw GradleException("The FHP smoke tests require a Linux x64 host.")
                     }
                 }

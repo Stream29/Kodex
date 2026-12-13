@@ -14,12 +14,9 @@ public interface ClientLocalStore : AutoCloseable {
 }
 
 public sealed interface ClientLocalStoreLocation {
-    /** Native: ~/.kodex/client-state.db. Browser: SQLite in OPFS, with in-memory fallback. */
+    /** Browser: SQLite in OPFS, with in-memory fallback. */
     public data object Default : ClientLocalStoreLocation
-    public data class File(val path: String) : ClientLocalStoreLocation
     public data object Memory : ClientLocalStoreLocation
-    /** Browser only; the authenticated loopback host owns the database and backend identity. */
-    public data object Loopback : ClientLocalStoreLocation
 }
 
 public class LocalStorageValidationException(message: String) : IllegalArgumentException(message)

@@ -233,7 +233,7 @@ kodex daemon run \
   --backend-id "<backend_instance_id>"
 ```
 
-### B. Native CLI / TUI & Desktop Kauri Frontend (`kodex`)
+### B. Native CLI & TUI (`kodex`)
 
 Sign in from a terminal or desktop device to obtain a `FrontendClient` token. An existing credential can still be supplied with `--token` (effective precedence: CLI flag, environment, saved config, with tokens scoped to their backend URL).
 
@@ -246,10 +246,8 @@ kodex config login --backend-url https://kodex.example.com:8443 --password --use
 # Client credentials are saved to ~/.kodex/auth.yml (0600).
 kodex config status
 
-# Launch TUI, desktop window, local browser bridge, or CLI tools using saved auth.yml
+# Launch TUI or CLI tools using saved auth.yml
 kodex tui
-kodex app
-kodex web
 kodex session list
 
 # Clear saved client credentials (retains any daemon registration in auth.yml)
@@ -261,9 +259,7 @@ export KODEX_BACKEND_TOKEN="$FRONTEND_TOKEN"
 kodex tui --backend-url https://kodex.example.com:8443 --token "$FRONTEND_TOKEN"
 ```
 
-In `kodex app` / `kodex web` mode, all external Cloud Backend networking, TLS, Bearer device tokens, and reconnection stay strictly inside the native main process; the embedded Wasm WebView only talks to a scoped `127.0.0.1` loopback kRPC bridge protected by a single-use launch ticket, `HttpOnly; SameSite=Strict` cookie, strict `Host`/`Origin` validation, and a loopback-only CSP (`connect-src 'self' ws://127.0.0.1:<port>`).
-
-Missing or rejected credentials open a local **Connect & Sign In** screen in App and Web mode, or a terminal sign-in prompt for the TUI. Password and device authorization require HTTPS except for an explicitly local loopback backend.
+Missing or rejected credentials open a terminal sign-in prompt for the TUI. Password and device authorization require HTTPS except for an explicitly local loopback backend.
 
 Inside daemon `spawn_terminal` shells, Kodex automatically injects `KODEX_BACKEND_URL`, `KODEX_BACKEND_ID`, `KODEX_AGENT_ID`, `KODEX_INVOCATION_ID`, and a connection-bound in-memory `KODEX_BACKEND_TOKEN` (`AgentCli`, prefix `kdx_cli_`, zero PG token churn, immediately revoked on host/session close, session delete, environment revocation, or connection generation supersession). `AgentCli` access is governed by the authorization matrix. Agent-scoped operations use the bound `(agentId, invocationId)`; `kodex agent sql` instead uses the public read-only query model. For ACP session history onboarding, use `kodex agent sql` to read `agent_timeline_preview_view`.
 

@@ -48,7 +48,6 @@ val web = testLane("testWebWasm", "Runs Wasm browser tests and the backend stati
 val live = testLane("testLiveProbes", "Runs live provider probes and any explicitly enabled FHP smoke tests.")
 
 val fixtureSmoke = providers.gradleProperty("fhpFixtureSmoke").isPresent
-val desktopSmoke = providers.gradleProperty("fhpDesktopSmoke").isPresent
 val wasmTestShards = resolveWasmTestShardsCount()
 val hostOs = System.getProperty("os.name").lowercase()
 val hostArch = System.getProperty("os.arch").lowercase()
@@ -60,9 +59,9 @@ val nativeTarget = when {
     else -> null
 }
 
-native.configureNativeLaneGuards(nativeTarget, hostOs, hostArch, fixtureSmoke, desktopSmoke)
-web.configureWebLaneGuards(fixtureSmoke, desktopSmoke)
-live.configureLiveLaneGuards(nativeTarget, fixtureSmoke, desktopSmoke)
+native.configureNativeLaneGuards(nativeTarget, hostOs, hostArch, fixtureSmoke)
+web.configureWebLaneGuards(fixtureSmoke)
+live.configureLiveLaneGuards(nativeTarget, fixtureSmoke)
 
 val storageProjects = setOf(":agent-storage-postgres", ":agent-session-postgres", ":agent-schedule-postgres", ":agent-turn-redis")
 val liveProject = ":integration-test"
@@ -98,8 +97,7 @@ if (nativeTarget == "linuxX64" && fixtureSmoke) {
     live.addTestPath(":rpc-client:linuxX64Test")
     live.addTestPath(":rpc-browser-client:wasmJsBrowserTest")
 }
-if (nativeTarget == "linuxX64" && desktopSmoke) live.addTestPath(":app-web-host:linuxX64Test")
-if (!fixtureSmoke && !desktopSmoke) web.addTestPath(":app-cloud-backend:staticWebTest")
+if (!fixtureSmoke) web.addTestPath(":app-cloud-backend:staticWebTest")
 
 gradle.projectsEvaluated {
     project(":agent-turn-redis").registerJvmTestSlice("fastJvmTest", "Runs Redis adapter tests without a Redis server.")
@@ -130,7 +128,7 @@ gradle.projectsEvaluated {
             null
         }
         addTarget(fast, "jvm", "jvmTest")
-        if (!fixtureSmoke && !desktopSmoke) {
+        if (!fixtureSmoke) {
             nativeTarget?.let { addTarget(native, it, "${it}Test") }
             if (rendererShardedTask != null && wasmTestShards > 1) {
                 web.addShardedWasmTest(candidate, rendererShardedTask)

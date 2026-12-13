@@ -12,9 +12,8 @@ Give your coding agent this prompt:
 
 ## Command-line entry points
 
-- `kodex tui` opens the terminal interface.
-- `kodex web` opens the browser interface; `kodex app` opens the system WebView. If credentials are missing or rejected, they open a local **Connect & Sign In** screen. Running `kodex` in a terminal offers sign-in before starting the TUI.
-- `kodex config login --backend-url <url>` uses browser approval or a hidden password prompt (`--password`) and saves the client token to unified `~/.kodex/auth.yml` (`0600`, shared across CLI/TUI/App/`kodex web`). `--token` still accepts a preissued credential. `kodex config status` reports the effective configuration without printing tokens; `kodex config logout` clears the client token (deleting `auth.yml` when no daemon section is present).
+- `kodex tui` opens the terminal interface and offers sign-in if credentials are missing or rejected. For the graphical interface, open your `kodex-cloud-backend` URL directly in a browser.
+- `kodex config login --backend-url <url>` uses browser approval or a hidden password prompt (`--password`) and saves the client token to unified `~/.kodex/auth.yml` (`0600`, shared across CLI and TUI). `--token` still accepts a preissued credential. `kodex config status` reports the effective configuration without printing tokens; `kodex config logout` clears the client token (deleting `auth.yml` when no daemon section is present).
 - `kodex daemon register --backend-url <url> --env-id <id> --name <name>` (or `kodex daemon enroll` via `/connect.sh`) saves the `daemon` section (and for `enroll`, its paired 1:1 `client_token`) into `~/.kodex/auth.yml` (`0600`). `kodex daemon run` connects the outbound local execution daemon to `kodex-cloud-backend`.
 - `kodex --help` shows the command tree.
 
@@ -101,7 +100,7 @@ needs at least one field and leaves omitted fields unchanged. Use exactly one of
 `--cron` to replace the trigger. Five-field cron expressions are evaluated in
 the **backend's system time zone**.
 
-The **Schedules** tool window on the left in Web/App and TUI shows upcoming
+The **Schedules** tool window on the left in Web and TUI shows upcoming
 schedules grouped by session, with a current-session filter. Open an entry to
 jump to its target, or use its menu to edit the trigger or description or to
 delete with confirmation. Displayed trigger times use the viewer's local time

@@ -27,18 +27,6 @@ private val passwordStdin = StdinSpec(64 * 1024, secret = true)
 internal val localCliLeaves: List<CliLeaf> = listOf(
     CliLeaf(Launcher, "Inspect or manage the native launcher and its cached Kodex executable."),
     CliLeaf(Tui, "Open the terminal user interface against a Kodex Cloud Backend."),
-    CliLeaf(Web, "Serve the embedded Web UI on loopback and open the system browser against a Kodex Cloud Backend.") {
-        requireDesktopTarget(it)
-    },
-    CliLeaf(
-        App, "Open the embedded desktop application window against a Kodex Cloud Backend.",
-        options = listOf(CliOption("--engine", "default|chrome|system", "Choose default, chrome (Linux only), or system platform WebView.")),
-    ) {
-        requireDesktopTarget(it)
-        requireSyntax(option("--engine") == null || option("--engine") in setOf("default", "chrome", "system")) {
-            "Choose default, chrome, or system for --engine."
-        }
-    },
     CliLeaf(
         ConfigLogin, "Sign in and save Cloud Backend client credentials to ~/.kodex/auth.yml (0600).",
         options = loginOptions + config + CliOption("--no-verify", description = "Skip live authentication verification before saving."),
@@ -75,10 +63,6 @@ internal val localCliLeaves: List<CliLeaf> = listOf(
         listOf("--name", "--hostname", "--config", "--kodex-bin").forEach { nonBlank(it) }
     },
 )
-
-private fun requireDesktopTarget(backend: CliBackendOptions?) {
-    requireSyntax(backend?.token == null || backend.backendUrl != null) { "--token requires --backend-url." }
-}
 
 private fun CliArguments.validateLogin(backend: CliBackendOptions?) {
     exclusive("--password", "--stdin")

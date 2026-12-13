@@ -118,64 +118,47 @@ test("neutral gate status stays a status while a session probe error is announce
     assert.match(login.gate().textContent, /Password login was rejected\./);
 });
 
-test("the Wasm session bridge preserves the current host rejection and its request ID", async () => {
-    const browser = fixture(async () => json(401, {
-        hostManagedAuth: true,
-        error: "The upstream token has been revoked; Authorization: Bearer fixture-private-token",
+test("workspace session distinguishes browser sign-in handoff, transient outages, and invalid responses", async () => {
+    const unauthenticated = fixture(async () => json(401, {
+        error: "Session expired; Authorization: Bearer fixture-private-token",
     }));
-    const status = await browser.workspaceSession();
-    assert.equal(status.hostManaged, true);
-    assert.match(status.failure, /HTTP 401; requestId: req-0123[\s\S]*upstream token has been revoked/);
-    assert.ok(!status.failure.includes("fixture-private-token"));
-});
+    const unauthenticatedStatus = await unauthenticated.workspaceSession();
+    assert.equal(unauthenticatedStatus.authenticated, false);
+    assert.equal(unauthenticatedStatus.transientUnavailable, false);
+    assert.equal(unauthenticatedStatus.failure, null);
 
-test("workspace session marks only definitive desktop authentication rejection", async () => {
-    const rejected = fixture(async () => json(401, {
-        hostManagedAuth: true,
-        error: "The configured desktop credential was rejected.",
-    }));
-    const rejectedStatus = await rejected.workspaceSession();
-    assert.equal(rejectedStatus.hostManaged, true);
-    assert.equal(rejectedStatus.hostAuthenticationRejected, true);
-    assert.match(rejectedStatus.failure, /HTTP 401[\s\S]*configured desktop credential was rejected/);
-
-    const staleSession = fixture(async () => json(200, {
-        hostManagedAuth: true,
-        authenticated: false,
-        error: "The desktop session has expired.",
-    }));
-    const staleStatus = await staleSession.workspaceSession();
-    assert.equal(staleStatus.hostAuthenticationRejected, true);
-    assert.match(staleStatus.failure, /desktop session has expired/);
+    const signedOut = fixture(async () => json(200, { authenticated: false }));
+    const signedOutStatus = await signedOut.workspaceSession();
+    assert.equal(signedOutStatus.authenticated, false);
+    assert.equal(signedOutStatus.transientUnavailable, false);
+    assert.equal(signedOutStatus.failure, null);
 
     const transient = fixture(async () => json(503, {
-        hostManagedAuth: true,
-        error: "Session service is temporarily unavailable.",
+        error: "Session service is temporarily unavailable; Authorization: Bearer fixture-private-token",
     }));
     const transientStatus = await transient.workspaceSession();
-    assert.equal(transientStatus.hostAuthenticationRejected, false);
+    assert.equal(transientStatus.authenticated, false);
     assert.equal(transientStatus.transientUnavailable, true);
-    assert.match(transientStatus.failure, /HTTP 503[\s\S]*temporarily unavailable/);
+    assert.match(transientStatus.failure, /HTTP 503; requestId: req-0123[\s\S]*temporarily unavailable/);
+    assert.ok(!transientStatus.failure.includes("fixture-private-token"));
 
-    const invalidProtocol = fixture(async () => json(200, {
-        hostManagedAuth: true,
-        authenticated: true,
-    }));
+    const invalidProtocol = fixture(async () => json(200, { authenticated: true }));
     const protocolStatus = await invalidProtocol.workspaceSession();
-    assert.equal(protocolStatus.hostAuthenticationRejected, false);
+    assert.equal(protocolStatus.authenticated, false);
+    assert.equal(protocolStatus.transientUnavailable, false);
     assert.match(protocolStatus.failure, /Invalid session response.*business_protocol/);
 
-    let probe = 0;
-    const malformedRejection = fixture(async () => {
-        if (probe++ === 0) return json(200, {
-            hostManagedAuth: true, authenticated: true, business_protocol: "kodex-business-v1",
-        });
-        return new Response("not json", { status: 401 });
+    const active = fixture(async () => json(200, {
+        authenticated: true, business_protocol: "kodex-business-v1", token_label: "Browser session",
+    }));
+    const activeStatus = await active.workspaceSession();
+    assert.deepEqual({ ...activeStatus }, {
+        authenticated: true,
+        protocol: "kodex-business-v1",
+        tokenLabel: "Browser session",
+        transientUnavailable: false,
+        failure: null,
     });
-    assert.equal((await malformedRejection.workspaceSession()).hostManaged, true);
-    const malformedStatus = await malformedRejection.workspaceSession();
-    assert.equal(malformedStatus.hostAuthenticationRejected, true);
-    assert.match(malformedStatus.failure, /HTTP 401[\s\S]*SyntaxError/);
 });
 
 test("session gate retries a proxy outage on timer and online, then stops on authoritative status", async () => {

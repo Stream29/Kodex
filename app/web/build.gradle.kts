@@ -116,15 +116,6 @@ val webCompatibilityNotices = tasks.register<SyncComposeNotices>("webCompatibili
 }
 kotlin.sourceSets.named("wasmJsMain") { resources.srcDir(webCompatibilityNotices) }
 
-val webKauriNotices = tasks.register<Sync>("webKauriNotices") {
-    into(layout.buildDirectory.dir("generated/web-kauri-notices"))
-    into("third-party/kauri") {
-        from(layout.settingsDirectory.file("utils/kauri/LICENSE-WebView2-SDK.txt"))
-        from(layout.settingsDirectory.file("utils/kauri/NOTICE.md"))
-    }
-}
-kotlin.sourceSets.named("wasmJsMain") { resources.srcDir(webKauriNotices) }
-
 // The renderer's latex-fonts-katex Wasm dependency contributes the actual fonts via
 // Compose's dependency-resource collection, at the same paths used by the font loader.
 val webLatexNotices = tasks.register<Sync>("webLatexNotices") {

@@ -21,7 +21,7 @@ internal data class LauncherPlatform(val target: String, val windows: Boolean) {
 private val ReleaseVersion = Regex("[0-9A-Za-z][0-9A-Za-z._-]{0,63}")
 private const val FirstRunHelp =
     "No Kodex core is cached. Set KODEX_BACKEND_URL, run 'kodex config login --backend-url <url>' " +
-        "or 'kodex app --backend-url <url>', or use the backend's connect script."
+        "or 'kodex tui --backend-url <url>', or use the backend's connect script."
 
 public actual fun main(args: Array<String>) {
     val result = try {

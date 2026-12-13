@@ -66,7 +66,7 @@ val launcherAcceptanceTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals("https://explicit-config.example", resolve("daemon", "run", "--config=$explicit"))
             env["KODEX_BACKEND_URL"] = " https://ENV.example/ "
             assertEquals("https://env.example", resolve("--config", explicit.toString()))
-            assertEquals("https://flag.example", resolve("web", "--backend-url", "https://FLAG.example"))
+            assertEquals("https://flag.example", resolve("tui", "--backend-url", "https://FLAG.example"))
             assertEquals("https://env.example", resolve("tool", "--", "--backend-url", "https://ignored.example"))
             assertEquals(text, launcherReadText(auth))
             assertNull(decodeBackendUrl("daemon:\n  backend_url: https://not-top-level.invalid\n"))
@@ -90,7 +90,7 @@ val launcherAcceptanceTest by testSuite(compartment = { TestCompartment.RealTime
             )
             // A proxy can strip Content-Encoding; the installed bytes still must be the raw core.
             withBackend(cold) { backend ->
-                val coldStart = sandbox.launch("app", "--backend-url", backend.url())
+                val coldStart = sandbox.launch("tui", "--backend-url", backend.url())
                 assertEquals(0, coldStart.status, coldStart.stderr)
                 assertEquals("cold", coldStart.stdout.trim())
                 assertTrue(coldStart.stderr.contains("Downloading Kodex core 1.0.0"))
@@ -133,7 +133,7 @@ val launcherAcceptanceTest by testSuite(compartment = { TestCompartment.RealTime
                     val staged = sandbox.cache.binary(next.sha).parent!!
                     assertTrue(!Fs.exists(staged) || Fs.list(staged).none { it.name.startsWith(".kodex-core.tmp.") })
                 }
-                val fallback = sandbox.launch("web", "--backend-url", backend.url())
+                val fallback = sandbox.launch("tui", "--backend-url", backend.url())
                 assertEquals(0, fallback.status)
                 assertEquals("old", fallback.stdout.trim())
                 assertTrue(fallback.stderr.contains("HTTP 404"))
@@ -153,22 +153,22 @@ val launcherAcceptanceTest by testSuite(compartment = { TestCompartment.RealTime
                 assertTrue(unchanged.stderr.isEmpty())
                 assertEquals(listOf(EnvironmentCliManifestPath), backend.paths())
                 assertEquals("\"1.0.0\"", backend.requests.value.single().tag)
-                for ((command, version) in listOf("app" to "2.0.0", "web" to "3.0.0", "tui" to "4.0.0")) {
+                for (version in listOf("2.0.0", "3.0.0", "4.0.0")) {
                     val new = Release(version, version)
                     backend.stage(new)
                     backend.requests.value = emptyList()
-                    val result = sandbox.launch(command, "--backend-url", url)
+                    val result = sandbox.launch("tui", "--backend-url", url)
                     assertEquals(0, result.status, result.stderr)
                     assertEquals(version, result.stdout.trim())
                     assertEquals(listOf(EnvironmentCliManifestPath, new.path), backend.paths())
                     assertEquals(1, result.stderr.lineSequence().count { it.contains("Downloading Kodex core") })
                 }
                 backend.stage(Release("5.0.0", "slow", manifestDelay = 3_000))
-                val timeout = sandbox.launch("web", "--backend-url", url)
+                val timeout = sandbox.launch("tui", "--backend-url", url)
                 assertEquals("4.0.0", timeout.stdout.trim())
                 assertTrue(timeout.stderr.isEmpty(), timeout.stderr)
             }
-            val offline = sandbox.launch("app", "--backend-url", url)
+            val offline = sandbox.launch("tui", "--backend-url", url)
             assertEquals("4.0.0", offline.stdout.trim())
             assertTrue(offline.stderr.isEmpty(), offline.stderr)
         }

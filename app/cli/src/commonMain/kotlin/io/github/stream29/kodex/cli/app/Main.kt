@@ -69,16 +69,6 @@ private suspend fun runLocalCommand(
         }
         0
     }
-    CliCommandId.Web, CliCommandId.App -> {
-        val window = command.staticId == CliCommandId.App
-        val requestedEngine = when (command.arguments.option("--engine")) {
-            "chrome" -> LocalAppEngine.Chrome
-            "system" -> LocalAppEngine.System
-            else -> LocalAppEngine.Default
-        }
-        val engine = if (window) resolveLocalAppEngine(requestedEngine) else requestedEngine
-        runDesktopFrontendWithLogin(command.backend.asHttpTarget(), home, window, engine)
-    }
     CliCommandId.ConfigLogin, CliCommandId.ConfigStatus, CliCommandId.ConfigLogout ->
         executeCliConfigCommand(command, stdin, defaultHome = { home })
     CliCommandId.DaemonRegister, CliCommandId.DaemonRun -> executeCliDaemonCommand(command, stdin)

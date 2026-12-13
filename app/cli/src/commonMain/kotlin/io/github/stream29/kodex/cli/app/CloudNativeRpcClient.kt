@@ -103,9 +103,6 @@ internal fun normalizeCloudBackendUrl(value: String): String {
     return parseNormalizedBackendEndpoint(trimmed).httpBaseUrl
 }
 
-internal fun cloudBackendDisplayLabel(backendUrl: String): String =
-    parseNormalizedBackendEndpoint(backendUrl).authority
-
 /** HTTP foundation entry for the coordinated cutover; no legacy WS preflight or reconnect owner. */
 internal suspend fun <R> withCloudNativeBusinessClient(
     backendUrl: String,

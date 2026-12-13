@@ -1,20 +1,14 @@
 package io.github.stream29.kodex.integrationtest
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
-import java.net.URI
 import java.net.http.HttpRequest
 import java.net.http.HttpResponse
-import java.nio.file.Files
-import java.time.Duration
 import java.util.UUID
-import java.util.concurrent.TimeUnit
-import kotlin.io.path.readText
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
@@ -72,45 +66,6 @@ val PostCliSecurityE2eTest by testSuite {
             val deniedEnvironment = fixture.request("POST", "/api/cli", CliHelp, token = environmentToken)
             assertEquals(403, deniedEnvironment.statusCode(), deniedEnvironment.body())
             assertEquals(401, fixture.request("POST", "/api/cli", CliHelp, token = null).statusCode())
-        }
-    }
-
-    test("the desktop relay forbids /api/cli before its authenticated upstream can serve it") {
-        T21bBackendFixture().use { fixture ->
-            val direct = fixture.request("POST", "/api/cli", CliHelp)
-            assertEquals(200, direct.statusCode(), direct.body())
-            val launcherDir = Files.createDirectory(fixture.scratch.resolve("headless-launcher"))
-            val location = launcherDir.resolve("location")
-            // Replace only the OS opener. The thin client still starts its real desktop HTTP host.
-            val opener = if (System.getProperty("os.name").startsWith("Mac")) "open" else "xdg-open"
-            launcherDir.resolve(opener).toFile().apply {
-                writeText("#!/bin/sh\nprintf '%s\\n' \"\$1\" > '${location}'\n")
-                check(setExecutable(true))
-            }
-            val desktop = fixture.startCli("web", pathPrefix = launcherDir)
-            try {
-                val limit = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
-                while ((!Files.isRegularFile(location) || Files.size(location) == 0L) &&
-                    desktop.isAlive && System.nanoTime() < limit
-                ) Thread.sleep(50)
-                assertTrue(Files.isRegularFile(location), "Desktop host did not hand a URL to its opener")
-                val desktopUrl = URI.create(location.readText().trim())
-                assertTrue(desktopUrl.host == "127.0.0.1" || desktopUrl.host == "localhost", "Expected loopback host")
-                assertNotEquals(URI.create(fixture.baseUrl).port, desktopUrl.port)
-                val response = fixture.client.send(
-                    HttpRequest.newBuilder(desktopUrl.resolve("/api/cli")).timeout(Duration.ofSeconds(5))
-                        .header("Content-Type", "application/json").header(BusinessProtocolHeader, fixture.protocolVersion)
-                        .POST(HttpRequest.BodyPublishers.ofString(CliHelp)).build(),
-                    HttpResponse.BodyHandlers.ofString(),
-                )
-                assertEquals(403, response.statusCode(), response.body())
-            } finally {
-                if (desktop.isAlive) desktop.destroy()
-                if (!desktop.waitFor(5, TimeUnit.SECONDS)) {
-                    desktop.destroyForcibly()
-                    assertTrue(desktop.waitFor(5, TimeUnit.SECONDS), "Desktop host not reaped")
-                }
-            }
         }
     }
 

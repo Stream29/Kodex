@@ -464,7 +464,7 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
                 listOf("device-token", "revoke"),
                 listOf("logout-all"),
             )
-            val localCommands = listOf("tui", "web", "app", "config", "daemon")
+            val localCommands = listOf("tui", "config", "daemon")
             for (bearer in listOf("Bearer operator", fixture.agentBearer)) {
                 val revert = postAs(bearer, listOf("agent", "revert", "--agent", "7"))
                 assertEquals("2", revert.headers[CliWireProtocol.ExitCodeHeader])

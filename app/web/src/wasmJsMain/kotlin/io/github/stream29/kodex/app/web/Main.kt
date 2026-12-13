@@ -62,9 +62,7 @@ internal val LocalClientLocalStore = staticCompositionLocalOf<ClientLocalStore> 
     error("Client local storage requires an authenticated Web workspace.")
 }
 
-internal fun openWebClientLocalStore(hostManagedAuth: Boolean): ClientLocalStore = openClientLocalStore(
-    if (hostManagedAuth) ClientLocalStoreLocation.Loopback else ClientLocalStoreLocation.Default,
-)
+internal fun openWebClientLocalStore(): ClientLocalStore = openClientLocalStore(ClientLocalStoreLocation.Default)
 
 public actual fun main(args: Array<String>) {
     val app = document.getElementById("kodex-app") as HTMLElement
@@ -75,9 +73,8 @@ public actual fun main(args: Array<String>) {
 }
 
 internal interface CloudBrowserHost {
-    fun isHostManaged(): Boolean
     suspend fun fetchSession(): CloudSessionStatus
-    suspend fun withWorkspace(status: CloudSessionStatus, show: suspend (CloudWorkspace) -> Unit)
+    suspend fun withWorkspace(show: suspend (CloudWorkspace) -> Unit)
     suspend fun signOut()
     suspend fun waitForSignIn(reason: String? = null)
     val onlineWakeups: Flow<Unit> get() = browserOnlineWakeups()
@@ -96,28 +93,21 @@ internal class CloudWorkspace(
     val content: @Composable (SettingsHostCapabilities, BrowserSessionDisplay) -> Unit,
 )
 
-private class DesktopAuthenticationRejected(message: String) : CloudSessionException(message, hostManagedAuth = true)
-internal class TemporaryBrowserSessionFailure(message: String, hostManagedAuth: Boolean) :
-    CloudSessionException(message, hostManagedAuth = hostManagedAuth)
+internal class TemporaryBrowserSessionFailure(message: String) : CloudSessionException(message)
 
 private class BrowserCloudHost(private val protocolVersion: String) : CloudBrowserHost {
-    override fun isHostManaged() = isBrowserHostManaged()
     override suspend fun fetchSession(): CloudSessionStatus {
         val result = fetchBrowserSession().await()
-        if (result.hostAuthenticationRejected) {
-            throw DesktopAuthenticationRejected(result.failure ?: "Desktop host session is not authenticated.")
-        }
         result.failure?.let {
-            if (result.transientUnavailable) throw TemporaryBrowserSessionFailure(it, result.hostManaged)
-            throw CloudSessionException(it, hostManagedAuth = result.hostManaged)
+            if (result.transientUnavailable) throw TemporaryBrowserSessionFailure(it)
+            throw CloudSessionException(it)
         }
-        return CloudSessionStatus(result.authenticated, result.protocol, result.tokenLabel, result.hostManaged, result.backendUrl)
+        return CloudSessionStatus(result.authenticated, result.protocol, result.tokenLabel)
     }
-    override suspend fun withWorkspace(status: CloudSessionStatus, show: suspend (CloudWorkspace) -> Unit) {
+    override suspend fun withWorkspace(show: suspend (CloudWorkspace) -> Unit) {
         withCloudBrowserBusinessClient(protocolVersion) { http ->
             withFrontendApplication(
                 httpFrontendServices(http, onlineWakeups, workspaceFiles = ::BrowserWorkspaceFilesPort),
-                backendUrl = status.backendUrl,
             ) { app ->
                 show(CloudWorkspace(
                     app.authenticationExpired, app.toasts, app::dismissToast,
@@ -157,12 +147,10 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost, protocolVersion: St
     var phase by remember { mutableStateOf(CloudAuthPhase.CheckingSession) }
     var retry by remember { mutableStateOf(0) }
     var tokenLabel by remember { mutableStateOf<String?>(null) }
-    var hostManagedAuth by remember { mutableStateOf(host.isHostManaged()) }
     var signingOut by remember { mutableStateOf(false) }
     var signOutFailure by remember { mutableStateOf<String?>(null) }
     var application by remember { mutableStateOf<CloudWorkspace?>(null) }
     var message by remember { mutableStateOf<String?>(null) }
-    var desktopSignInRequired by remember { mutableStateOf(false) }
     var transientUnavailable by remember { mutableStateOf(false) }
     var retryDelay by remember { mutableStateOf(1_000L) }
 
@@ -176,21 +164,13 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost, protocolVersion: St
 
     LaunchedEffect(retry) {
         message = null
-        desktopSignInRequired = false
         transientUnavailable = false
         phase = CloudAuthPhase.CheckingSession
         var workspaceFailure: String? = null
         try {
             var status = host.fetchSession()
             while (true) {
-                hostManagedAuth = hostManagedAuth || status.hostManagedAuth || host.isHostManaged()
                 if (!status.authenticated) {
-                    if (hostManagedAuth) {
-                        message = "The desktop host did not confirm an authenticated session."
-                        desktopSignInRequired = true
-                        phase = CloudAuthPhase.Unavailable
-                        break
-                    }
                     phase = CloudAuthPhase.BrowserSignIn
                     host.waitForSignIn(workspaceFailure)
                     workspaceFailure = null
@@ -212,7 +192,7 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost, protocolVersion: St
                 phase = CloudAuthPhase.Authenticated
                 var expired: String? = null
                 workspaceFailure = try {
-                    host.withWorkspace(status) { app ->
+                    host.withWorkspace { app ->
                         retryDelay = 1_000L
                         application = app
                         try {
@@ -226,9 +206,6 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost, protocolVersion: St
                     throw cancelled
                 } catch (failure: Throwable) {
                     currentCoroutineContext().ensureActive()
-                    if (failure is CloudSessionException && failure.hostManagedAuth) {
-                        hostManagedAuth = true
-                    }
                     transientUnavailable = failure is TemporaryBrowserSessionFailure || failure.isRetryableFrontendReadFailure()
                     failure.browserDiagnostic()
                 } finally {
@@ -240,11 +217,9 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost, protocolVersion: St
                     message = listOfNotNull(
                         "Authentication expired. Sign in again.", protectBrowserDiagnostic(diagnostic), workspaceFailure,
                     ).joinToString("\n")
-                    desktopSignInRequired = hostManagedAuth
-                    phase = if (hostManagedAuth) CloudAuthPhase.Unavailable else CloudAuthPhase.BrowserSignIn
+                    phase = CloudAuthPhase.BrowserSignIn
                 }
                 if (expired != null) {
-                    if (hostManagedAuth) break
                     host.waitForSignIn(message)
                     message = null
                     phase = CloudAuthPhase.CheckingSession
@@ -254,7 +229,7 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost, protocolVersion: St
 
                 // Distinguish expiry/revocation from a protocol mismatch or failed transport.
                 // The failed client/application scopes have closed before handing back to the DOM.
-                if (!hostManagedAuth && !transientUnavailable) {
+                if (!transientUnavailable) {
                     status = host.fetchSession()
                     if (!status.authenticated) continue
                 }
@@ -266,10 +241,6 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost, protocolVersion: St
             throw cancelled
         } catch (failure: Throwable) {
             currentCoroutineContext().ensureActive()
-            if (failure is CloudSessionException && failure.hostManagedAuth) {
-                hostManagedAuth = true
-            }
-            desktopSignInRequired = failure is DesktopAuthenticationRejected
             transientUnavailable = failure is TemporaryBrowserSessionFailure || failure.isRetryableFrontendReadFailure()
             message = listOfNotNull(workspaceFailure, failure.browserDiagnostic()).joinToString("\n")
             phase = CloudAuthPhase.Unavailable
@@ -277,7 +248,7 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost, protocolVersion: St
     }
 
     fun signOut() {
-        if (hostManagedAuth || signingOut || phase != CloudAuthPhase.Authenticated || application == null) return
+        if (signingOut || phase != CloudAuthPhase.Authenticated || application == null) return
         signingOut = true
         signOutFailure = null
         scope.launch {
@@ -314,7 +285,7 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost, protocolVersion: St
             val authenticatedApp = app
             when {
                 authenticatedApp != null -> {
-                    val localStore = remember(hostManagedAuth) { openWebClientLocalStore(hostManagedAuth) }
+                    val localStore = remember { openWebClientLocalStore() }
                     DisposableEffect(localStore) { onDispose { localStore.close() } }
                     CompositionLocalProvider(LocalClientLocalStore provides localStore) {
                         Box(Modifier.weight(1f).fillMaxWidth()) {
@@ -322,7 +293,7 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost, protocolVersion: St
                                 webWorkspaceCapabilities,
                                 BrowserSessionDisplay(
                                     label = tokenLabel,
-                                    signOut = if (hostManagedAuth) null else BrowserSignOutAction(
+                                    signOut = BrowserSignOutAction(
                                         signingOut, signOutFailure, ::signOut,
                                     ),
                                 ),
@@ -348,7 +319,7 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost, protocolVersion: St
                     }
                 }
                 else -> {
-                    val title = if (hostManagedAuth) "Desktop Host Connection Unavailable" else "Cloud Connection Unavailable"
+                    val title = "Cloud Connection Unavailable"
                     Box(
                         Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp)
                             .semantics { paneTitle = title },
@@ -357,15 +328,8 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost, protocolVersion: St
                             UiColumn {
                                 UiText(title, UiTextRole.Title)
                                 message?.let { UiProse(it, UiTextRole.Error) }
-                                if (desktopSignInRequired) {
-                                    UiText(
-                                        "Close this window and run `kodex app` again to sign in through Desktop Connect.",
-                                        UiTextRole.Supporting,
-                                    )
-                                } else {
-                                    UiActions {
-                                        UiAction("Retry", onClick = { retryDelay = 1_000L; retry++ }, role = UiActionRole.Primary)
-                                    }
+                                UiActions {
+                                    UiAction("Retry", onClick = { retryDelay = 1_000L; retry++ }, role = UiActionRole.Primary)
                                 }
                             }
                         }
@@ -380,18 +344,12 @@ private external interface BrowserSessionResult : JsAny {
     val authenticated: Boolean
     val protocol: String
     val tokenLabel: String?
-    val hostManaged: Boolean
-    val hostAuthenticationRejected: Boolean
-    val backendUrl: String?
     val failure: String?
     val transientUnavailable: Boolean
 }
 
 @JsFun("() => globalThis.kodexBrowserAuth.workspaceSession()")
 private external fun fetchBrowserSession(): Promise<BrowserSessionResult>
-
-@JsFun("() => globalThis.kodexBrowserAuth.isHostManaged()")
-private external fun isBrowserHostManaged(): Boolean
 
 @JsFun("(text) => globalThis.kodexBrowserAuth?.diagnosticText(text) ?? text")
 private external fun protectBrowserDiagnostic(text: String): String

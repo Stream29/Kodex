@@ -25,7 +25,6 @@ import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
 import kotlin.random.Random
 import kotlin.test.assertContains
-import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -207,67 +206,18 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
         assertFalse(url in warning || "ABCD-EFGH" in warning)
     }
 
-    test("desktop fallback report retains backend and nested causes without printing the old credential") {
+    test("relogin fallback report retains backend and nested causes without printing the old credential") {
         val output = mutableListOf<String>()
         reportCliRelogin(
-            IllegalStateException("HTTP 401 requestId=desktop-7", IllegalArgumentException("device-expired: old-secret")),
+            IllegalStateException("HTTP 401 requestId=relogin-7", IllegalArgumentException("device-expired: old-secret")),
             "old-secret",
             output::add,
         )
         val diagnostic = output.single()
         assertContains(diagnostic, "starting sign-in again")
-        assertContains(diagnostic, "HTTP 401 requestId=desktop-7")
+        assertContains(diagnostic, "HTTP 401 requestId=relogin-7")
         assertContains(diagnostic, "device-expired")
         assertFalse("old-secret" in diagnostic)
-    }
-
-    test("desktop launcher reports an opener failure without exposing a private loopback ticket") {
-        val ticket = "fixture-private-desktop-ticket"
-        val url = "http://127.0.0.1:47321/_kodex/connect?ticket=$ticket"
-        val openerFailure = IllegalStateException("System URL opener exited with status 5 for $url ($ticket)")
-        val failure = assertFailsWith<IllegalStateException> {
-            openPrivateDesktopUrl(url, "Could not open desktop sign-in.") { throw openerFailure }
-        }
-        assertSame(openerFailure, failure.cause)
-        val diagnostic = failure.cliDiagnostic()
-        assertContains(diagnostic, "exited with status 5")
-        assertContains(diagnostic, "127.0.0.1:47321")
-        assertFalse(ticket in diagnostic)
-    }
-
-    test("app and web reject an explicit token without launching Connect or modifying auth.yml") {
-        withLoginSandbox { sandbox ->
-            val fs = SystemCoroutineFileSystem
-            val path = Path(sandbox, "auth.yml")
-            val explicitToken = "bad-explicit-token"
-            ClientConfigStore.save(path, "https://saved.example.test", "saved-token")
-            val before = fs.readBytes(path)
-            for (name in listOf("app", "web")) {
-                val errors = mutableListOf<String>()
-                val exit = parseLoginCommand(listOf(name, "--backend-url", BackendUrl, "--token", explicitToken)) { command, _ ->
-                    val target = command.backend.asHttpTarget()
-                    runCliSafely({}, errors::add) {
-                        serveDesktopFrontendWithLogin(
-                            target, sandbox, env = { null },
-                            openConfigured = {
-                                assertEquals(CloudBackendConfig(BackendUrl, explicitToken), it)
-                                checkCloudBackendSessionResponse(401, TestCliProtocolVersion, it.token, "explicit-req") {
-                                    """{"message":"Token was revoked: $explicitToken","cause":"device revoked by operator"}"""
-                                }
-                                fail("Authenticated with a rejected token")
-                            },
-                            openConnect = { _, _ -> fail("A rejected explicit token must not open Connect") },
-                        )
-                    }
-                }
-                assertEquals(1, exit)
-                for (part in listOf("HTTP 401", "explicit-req", "Token was revoked", "device revoked by operator")) {
-                    assertContains(errors.single(), part)
-                }
-                assertFalse(explicitToken in errors.single())
-                assertContentEquals(before, fs.readBytes(path))
-            }
-        }
     }
 
     test("TUI only starts recovery for missing or rejected implicit credentials and saves only after preflight succeeds") {

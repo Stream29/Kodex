@@ -27,7 +27,7 @@ class CliContractTest {
 
     @Test
     fun allStaticDomainsAndLeavesHaveOfflineHelp() {
-        val local = setOf("tui", "web", "app", "config", "daemon")
+        val local = setOf("tui", "config", "daemon")
         val remote = setOf(
             "acp", "agent", "ask", "environment", "event", "hook", "image", "mcp",
             "provider", "schedule", "search", "session", "settings", "shell", "terminal", "tool",

@@ -1,5 +1,4 @@
 [versions]
-sqliter-driver = "1.4.0"
 sqlite-wasm = "3.54.1-build1"
 atomicfu = "0.33.0"
 kotlin = "2.4.20"
@@ -41,7 +40,6 @@ shadow = "9.6.1"
 zstd-jni = "1.5.7-4"
 
 [libraries]
-sqliter-driver = { module = "co.touchlab:sqliter-driver", version.ref = "sqliter-driver" }
 atomicfu = { module = "org.jetbrains.kotlinx:atomicfu", version.ref = "atomicfu" }
 multiplatform-markdown-core = { module = "com.mikepenz:multiplatform-markdown-renderer", version.ref = "multiplatform-markdown" }
 multiplatform-markdown-m3 = { module = "com.mikepenz:multiplatform-markdown-renderer-m3", version.ref = "multiplatform-markdown" }

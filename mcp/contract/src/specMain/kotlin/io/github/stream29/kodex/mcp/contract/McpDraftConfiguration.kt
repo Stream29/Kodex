@@ -11,7 +11,6 @@ package io.github.stream29.kodex.mcp.contract
 public val ReservedMcpServerNames: Set<String> = setOf(
     "acp",
     "agent",
-    "app",
     "ask",
     "config",
     "daemon",
@@ -30,7 +29,6 @@ public val ReservedMcpServerNames: Set<String> = setOf(
     "terminal",
     "tool",
     "tui",
-    "web",
 )
 
 /**

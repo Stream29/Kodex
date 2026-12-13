@@ -54,8 +54,6 @@ public enum class CliNamespace { Launcher, Local, RemoteStatic, DynamicMcp }
 public enum class CliCommandId(public val namespace: CliNamespace, vararg words: String) {
     Launcher(CliNamespace.Launcher, "launcher"),
     Tui(CliNamespace.Local, "tui"),
-    Web(CliNamespace.Local, "web"),
-    App(CliNamespace.Local, "app"),
     ConfigLogin(CliNamespace.Local, "config", "login"),
     ConfigStatus(CliNamespace.Local, "config", "status"),
     ConfigLogout(CliNamespace.Local, "config", "logout"),

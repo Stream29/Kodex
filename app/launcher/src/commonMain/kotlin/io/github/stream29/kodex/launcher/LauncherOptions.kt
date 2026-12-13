@@ -11,7 +11,7 @@ internal class LauncherOptions(
     private val home: () -> Path,
 ) {
     val action: String? get() = if (arguments.firstOrNull() == "launcher") arguments.getOrNull(1) ?: "" else null
-    val interactive: Boolean get() = arguments.firstOrNull() in listOf("tui", "app", "web")
+    val interactive: Boolean get() = arguments.firstOrNull() == "tui"
     val force: Boolean get() = action == "update" || env("KODEX_LAUNCHER_FORCE_UPDATE") == "1"
     val autoUpdate: Boolean get() = env("KODEX_NO_AUTO_UPDATE") != "1"
 

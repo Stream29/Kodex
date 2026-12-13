@@ -68,7 +68,7 @@ internal val cloudBrowserApplicationTest by testSuite {
         host.probe.complete(Unit)
         host.connect.complete(Unit)
         host.nextProbeFailure = TemporaryBrowserSessionFailure(
-            "GET /api/v1/auth/session: HTTP 503; requestId=proxy-1\nGateway unavailable", false,
+            "GET /api/v1/auth/session: HTTP 503; requestId=proxy-1\nGateway unavailable",
         )
         hostScene(host) { scene ->
             scene.await { scene.has("Cloud Connection Unavailable") && host.onlineWakeups.subscriptionCount.value > 0 }
@@ -245,131 +245,121 @@ internal val cloudBrowserApplicationTest by testSuite {
         }
     }
 
-    for (desktop in listOf(false, true)) {
-        test("runtime warnings keep the workspace, and auth expiry closes it, desktop=$desktop") {
-            val host = HostFixture(desktop)
+    test("runtime warnings keep the workspace, and auth expiry closes it") {
+        val host = HostFixture()
+        host.probe.complete(Unit)
+        host.connect.complete(Unit)
+        hostScene(host) { scene ->
+            scene.await { scene.has("Test workspace") }
+            host.toasts.value = listOf(FrontendToast(7, "HTTP 429 BUSY; reconnecting", FrontendToastSeverity.Warning, false))
+            scene.await { scene.has("HTTP 429 BUSY; reconnecting") && scene.has("Test workspace") }
+            val toastBounds = scene.bounds("HTTP 429 BUSY; reconnecting")
+            assertTrue(toastBounds.top >= 48f, "Toast must clear top workspace bar: $toastBounds")
+            assertTrue(toastBounds.right <= 752f, "Toast must clear right tool rail and settings button: $toastBounds")
+            scene.click("Dismiss")
+            scene.await { !scene.has("HTTP 429 BUSY; reconnecting") }
+            assertEquals(listOf("open"), host.lifecycle)
+            // Even if session probing still says authenticated, a rejected workspace must not remount on its own.
+            host.authenticationExpired.value = "[settings] HTTP 401 UNAUTHENTICATED requestId=fixture"
+            scene.await { host.lifecycle.lastOrNull() == "login gate" }
+            assertEquals(listOf("open", "close", "login gate"), host.lifecycle)
+            assertContains(assertNotNull(host.signInReason), "401 UNAUTHENTICATED")
+            scene.assertNoWorkspace()
+        }
+    }
+
+    test("authenticated workspaces have browser sign-out and no connection chrome") {
+        val host = HostFixture()
+        hostScene(host) { scene ->
+            scene.await { scene.has("Checking cloud session…") }
+            scene.assertNoWorkspace()
             host.probe.complete(Unit)
+            scene.await { scene.has("Connecting to the cloud backend…") }
+            scene.assertNoWorkspace()
             host.connect.complete(Unit)
-            hostScene(host) { scene ->
-                scene.await { scene.has("Test workspace") }
-                host.toasts.value = listOf(FrontendToast(7, "HTTP 429 BUSY; reconnecting", FrontendToastSeverity.Warning, false))
-                scene.await { scene.has("HTTP 429 BUSY; reconnecting") && scene.has("Test workspace") }
-                val toastBounds = scene.bounds("HTTP 429 BUSY; reconnecting")
-                assertTrue(toastBounds.top >= 48f, "Toast must clear top workspace bar: $toastBounds")
-                assertTrue(toastBounds.right <= 752f, "Toast must clear right tool rail and settings button: $toastBounds")
-                scene.click("Dismiss")
-                scene.await { !scene.has("HTTP 429 BUSY; reconnecting") }
-                assertEquals(listOf("open"), host.lifecycle)
-                // Even if session probing still says authenticated, a rejected workspace must not remount on its own.
-                host.authenticationExpired.value = "[settings] HTTP 401 UNAUTHENTICATED requestId=fixture"
-                if (desktop) {
-                    scene.await { scene.has("Desktop Host Connection Unavailable") }
-                    assertTrue(scene.has("Authentication expired. Sign in again.\n[settings] HTTP 401 UNAUTHENTICATED requestId=fixture"))
-                    assertTrue(scene.has("Close this window and run `kodex app` again to sign in through Desktop Connect."))
-                    assertFalse(scene.has("Retry"))
-                    assertEquals(listOf("open", "close"), host.lifecycle)
-                } else {
-                    scene.await { host.lifecycle.lastOrNull() == "login gate" }
-                    assertEquals(listOf("open", "close", "login gate"), host.lifecycle)
-                    assertContains(assertNotNull(host.signInReason), "401 UNAUTHENTICATED")
-                }
-                scene.assertNoWorkspace()
-            }
+            scene.await { scene.has("Test workspace") && host.visibleSession != null }
+            assertFalse(scene.has("Connected") || scene.has("Sign out") || scene.has("Kodex"))
+            assertTrue(host.visibleSession?.signOut != null)
+            assertEquals("Fixture browser label", host.visibleSession?.label)
+
+            assertFalse(scene.has("Retry") || scene.has("Reconnect"))
         }
+    }
 
-        test("authenticated workspaces have host-specific sign-out and no connection chrome, desktop=$desktop") {
-            val host = HostFixture(desktop)
-            hostScene(host) { scene ->
-                scene.await { scene.has("Checking cloud session…") }
-                scene.assertNoWorkspace()
-                host.probe.complete(Unit)
-                scene.await { scene.has("Connecting to the cloud backend…") }
-                scene.assertNoWorkspace()
-                host.connect.complete(Unit)
-                scene.await { scene.has("Test workspace") && host.visibleSession != null }
-                assertFalse(scene.has("Connected") || scene.has("Sign out") || scene.has("Kodex"))
-                assertEquals(!desktop, host.visibleSession?.signOut != null)
-                assertEquals(if (desktop) "Fixture host label" else "Fixture browser label", host.visibleSession?.label)
-
-                assertFalse(scene.has("Retry") || scene.has("Reconnect"))
-            }
-        }
-
-        test("failure before workspace mounting keeps the separate unavailable page, desktop=$desktop") {
-            val host = HostFixture(desktop)
-            hostScene(host) { scene ->
-                host.probe.complete(Unit)
-                scene.await { scene.has("Connecting to the cloud backend…") }
-                host.connect.completeExceptionally(
-                    IllegalStateException("Fixture connection failure", IllegalArgumentException("Transport unavailable")),
-                )
-                val title = if (desktop) "Desktop Host Connection Unavailable" else "Cloud Connection Unavailable"
-                val diagnostic = "IllegalStateException: Fixture connection failure\nCaused by: IllegalArgumentException: Transport unavailable"
-                scene.await { scene.has(title) && scene.has(diagnostic) }
-                scene.assertNoWorkspace()
-                assertTrue(scene.has("Retry"))
-                assertFalse(scene.has("Dismiss"))
-                assertFalse(scene.has("Reconnect"))
-                assertTrue(host.lifecycle.isEmpty())
-                host.connect = CompletableDeferred(Unit)
-                scene.click("Retry")
-                scene.await { scene.has("Test workspace") }
-                assertEquals(listOf("open"), host.lifecycle)
-            }
-        }
-
-        test("turn error toasts and local client store remain active inside the workspace, desktop=$desktop") {
-            val host = HostFixture(desktop)
-            var capturedStore: ClientLocalStore? = null
-            host.workspaceContent = { display ->
-                val store = LocalClientLocalStore.current
-                UiText("Test workspace")
-                SideEffect {
-                    host.visibleSession = display
-                    capturedStore = store
-                }
-            }
+    test("failure before workspace mounting keeps the separate unavailable page") {
+        val host = HostFixture()
+        hostScene(host) { scene ->
             host.probe.complete(Unit)
-            host.connect.complete(Unit)
-            hostScene(host) { scene ->
-                scene.await { scene.has("Test workspace") && capturedStore != null }
-                assertNotNull(capturedStore)
-                host.toasts.value = listOf(
-                    FrontendToast(11, "Agent #7: Turn execution failed", FrontendToastSeverity.Error, false),
-                )
-                scene.await { scene.has("Agent #7: Turn execution failed") && scene.has("Test workspace") }
-                val toastBounds = scene.bounds("Agent #7: Turn execution failed")
-                assertTrue(toastBounds.top >= 48f, "Error toast must clear top workspace bar: $toastBounds")
-                assertTrue(toastBounds.right <= 752f, "Error toast must clear right tool rail: $toastBounds")
-                scene.click("Dismiss")
-                scene.await { !scene.has("Agent #7: Turn execution failed") }
-                assertTrue(scene.has("Test workspace"))
-                assertEquals(listOf("open"), host.lifecycle)
+            scene.await { scene.has("Connecting to the cloud backend…") }
+            host.connect.completeExceptionally(
+                IllegalStateException("Fixture connection failure", IllegalArgumentException("Transport unavailable")),
+            )
+            val title = "Cloud Connection Unavailable"
+            val diagnostic = "IllegalStateException: Fixture connection failure\nCaused by: IllegalArgumentException: Transport unavailable"
+            scene.await { scene.has(title) && scene.has(diagnostic) }
+            scene.assertNoWorkspace()
+            assertTrue(scene.has("Retry"))
+            assertFalse(scene.has("Dismiss"))
+            assertFalse(scene.has("Reconnect"))
+            assertTrue(host.lifecycle.isEmpty())
+            host.connect = CompletableDeferred(Unit)
+            scene.click("Retry")
+            scene.await { scene.has("Test workspace") }
+            assertEquals(listOf("open"), host.lifecycle)
+        }
+    }
+
+    test("turn error toasts and local client store remain active inside the workspace") {
+        val host = HostFixture()
+        var capturedStore: ClientLocalStore? = null
+        host.workspaceContent = { display ->
+            val store = LocalClientLocalStore.current
+            UiText("Test workspace")
+            SideEffect {
+                host.visibleSession = display
+                capturedStore = store
             }
         }
+        host.probe.complete(Unit)
+        host.connect.complete(Unit)
+        hostScene(host) { scene ->
+            scene.await { scene.has("Test workspace") && capturedStore != null }
+            assertNotNull(capturedStore)
+            host.toasts.value = listOf(
+                FrontendToast(11, "Agent #7: Turn execution failed", FrontendToastSeverity.Error, false),
+            )
+            scene.await { scene.has("Agent #7: Turn execution failed") && scene.has("Test workspace") }
+            val toastBounds = scene.bounds("Agent #7: Turn execution failed")
+            assertTrue(toastBounds.top >= 48f, "Error toast must clear top workspace bar: $toastBounds")
+            assertTrue(toastBounds.right <= 752f, "Error toast must clear right tool rail: $toastBounds")
+            scene.click("Dismiss")
+            scene.await { !scene.has("Agent #7: Turn execution failed") }
+            assertTrue(scene.has("Test workspace"))
+            assertEquals(listOf("open"), host.lifecycle)
+        }
+    }
 
-        test("incompatible backend business protocol blocks workspace mount until retry matches v0.15, desktop=$desktop") {
-            val host = HostFixture(desktop)
-            host.protocol = "0.14.0"
-            host.probe.complete(Unit)
-            host.connect.complete(Unit)
-            hostScene(host) { scene ->
-                val title = if (desktop) "Desktop Host Connection Unavailable" else "Cloud Connection Unavailable"
-                val expected = "Cloud backend business protocol (0.14.0) is incompatible with this Web client ($TestBusinessProtocolVersion)."
-                scene.await { scene.has(title) && scene.has(expected) }
-                scene.assertNoWorkspace()
-                assertTrue(host.lifecycle.isEmpty())
+    test("incompatible backend business protocol blocks workspace mount until retry matches v0.15") {
+        val host = HostFixture()
+        host.protocol = "0.14.0"
+        host.probe.complete(Unit)
+        host.connect.complete(Unit)
+        hostScene(host) { scene ->
+            val title = "Cloud Connection Unavailable"
+            val expected = "Cloud backend business protocol (0.14.0) is incompatible with this Web client ($TestBusinessProtocolVersion)."
+            scene.await { scene.has(title) && scene.has(expected) }
+            scene.assertNoWorkspace()
+            assertTrue(host.lifecycle.isEmpty())
 
-                host.protocol = TestBusinessProtocolVersion
-                scene.click("Retry")
-                scene.await { scene.has("Test workspace") }
-                assertEquals(listOf("open"), host.lifecycle)
-            }
+            host.protocol = TestBusinessProtocolVersion
+            scene.click("Retry")
+            scene.await { scene.has("Test workspace") }
+            assertEquals(listOf("open"), host.lifecycle)
         }
     }
 }
 
-private class HostFixture(private val desktop: Boolean = false) : CloudBrowserHost {
+private class HostFixture : CloudBrowserHost {
     override val onlineWakeups = MutableSharedFlow<Unit>()
     var nextProbeFailure: Throwable? = null
     var probeCalls = 0
@@ -389,15 +379,13 @@ private class HostFixture(private val desktop: Boolean = false) : CloudBrowserHo
         SideEffect { visibleSession = display }
     }
 
-    override fun isHostManaged() = desktop
     override suspend fun fetchSession(): CloudSessionStatus {
         probe.await()
         probeCalls++
         nextProbeFailure?.let { nextProbeFailure = null; throw it }
-        return CloudSessionStatus(authenticated, protocol,
-            tokenLabel = if (desktop) "Fixture host label" else "Fixture browser label", hostManagedAuth = desktop)
+        return CloudSessionStatus(authenticated, protocol, tokenLabel = "Fixture browser label")
     }
-    override suspend fun withWorkspace(status: CloudSessionStatus, show: suspend (CloudWorkspace) -> Unit) {
+    override suspend fun withWorkspace(show: suspend (CloudWorkspace) -> Unit) {
         connect.await()
         lifecycle += "open"
         try {
@@ -408,14 +396,12 @@ private class HostFixture(private val desktop: Boolean = false) : CloudBrowserHo
         finally { lifecycle += "close" }
     }
     override suspend fun signOut() {
-        check(!desktop)
         val pending = CompletableDeferred<Unit>()
         logoutRequests += pending
         pending.await()
         authenticated = false
     }
     override suspend fun waitForSignIn(reason: String?) {
-        check(!desktop)
         signInReason = reason
         lifecycle += "login gate"
         signIn.await()
@@ -575,9 +561,8 @@ private class SubscriptionHost : CloudBrowserHost {
     var mounts = 0
     var unmounts = 0
 
-    override fun isHostManaged() = false
     override suspend fun fetchSession() = CloudSessionStatus(authenticated = true, businessProtocol = TestBusinessProtocolVersion)
-    override suspend fun withWorkspace(status: CloudSessionStatus, show: suspend (CloudWorkspace) -> Unit) {
+    override suspend fun withWorkspace(show: suspend (CloudWorkspace) -> Unit) {
         try {
             withCloudBrowserBusinessClient(TestBusinessProtocolVersion) { http ->
                 withFrontendApplication(httpFrontendServices(http)) { application ->

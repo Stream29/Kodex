@@ -70,40 +70,7 @@ val browserLocalStoreTest by testSuite {
             clearTestPool(partition).await()
         }
     }
-
-    test("loopback reads use only the host API and do not load SQLite") {
-        val prefix = "/api/v1/local-state/device/"
-        val fixture = interceptLoopback(prefix)
-        try {
-            openClientLocalStore(ClientLocalStoreLocation.Loopback).use { store ->
-                assertEquals(mapOf("k" to "desktop"), store.getNamespace(LocalStorageScope.Device, "fixture"))
-            }
-            assertEquals("${prefix}fixture", loopbackRequests(fixture))
-        } finally {
-            restoreFetch(fixture)
-        }
-    }
 }
-
-@JsFun("""(prefix) => {
-    const original = globalThis.fetch;
-    const calls = [];
-    globalThis.fetch = (path, options) => {
-        calls.push(String(path));
-        if (!String(path).startsWith(prefix) || options.credentials !== 'same-origin') {
-            throw Error('Unexpected local storage fetch');
-        }
-        return Promise.resolve(new Response('{"entries":{"k":"desktop"}}'));
-    };
-    return {original, calls};
-}""")
-private external fun interceptLoopback(prefix: String): JsAny
-
-@JsFun("(fixture) => fixture.calls.join(',')")
-private external fun loopbackRequests(fixture: JsAny): String
-
-@JsFun("(fixture) => { globalThis.fetch = fixture.original; }")
-private external fun restoreFetch(fixture: JsAny)
 
 @JsFun("""async (partition) => navigator.locks.request('kodex-local-sqlite-leader-v1' + partition, async () => {
     const root = await navigator.storage.getDirectory();

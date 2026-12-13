@@ -53,8 +53,7 @@ val cliCommandsTest by testSuite {
 
     test("invalid local invocations fail with Clikt usage before touching stdin or transport") {
         for (args in listOf(
-            listOf("web", "--token=temporary-token"),
-            listOf("app", "--token=temporary-token"),
+            listOf("config", "login", "--password", "--token=temporary-token"),
             listOf("config", "login", "--stdin"),
             listOf("daemon", "register", "--stdin"),
         )) {
@@ -84,8 +83,6 @@ val cliCommandsTest by testSuite {
         run(CliCommandId.Tui, "--backend-url", "HTTPS://LOCAL.EXAMPLE:443/edge/", "tui") {
             assertEquals("https://local.example/edge", it.backend.asHttpTarget()?.backendUrl)
         }
-        run(CliCommandId.Web, "web")
-        run(CliCommandId.App, "app", "--engine", "system") { assertEquals("system", it.arguments.option("--engine")) }
         run(CliCommandId.ConfigLogin, "config", "login")
         run(CliCommandId.ConfigStatus, "config", "status")
         run(CliCommandId.ConfigLogout, "config", "logout")

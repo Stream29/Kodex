@@ -8,7 +8,6 @@ const deviceCode = requestedCodes.length === 1 &&
     /^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(requestedCodes[0])
     ? requestedCodes[0] : null;
 
-let hostManaged = false;
 let browserAuthenticated = false;
 let appLoad;
 let signInWaiter;
@@ -22,7 +21,7 @@ const temporarySessionStatus = (status) => status === 502 || status === 503 || s
 const temporaryFetchError = (error) => ["TypeError", "TimeoutError", "AbortError"].includes(error?.name);
 
 const maxAuthResponseBytes = 65_536;
-const secretFields = /^(?:authorization|proxy[-_]?authorization|(?:set[-_])?cookie|kodex_(?:desktop_)?session|(?:[a-z]+[-_])*(?:password|token|secret)|(?:access|refresh|device|enrollment|client|id|bearer|api)token|(?:client|cookie)secret|api[-_]?key|(?:authorization|bootstrap|device|user)[-_]?code|(?:pkce[-_]?)?code[-_]?verifier|challenge|credential|rawId|clientDataJSON|attestationObject|authenticatorData|signature|userHandle)$/i;
+const secretFields = /^(?:authorization|proxy[-_]?authorization|(?:set[-_])?cookie|kodex_session|(?:[a-z]+[-_])*(?:password|token|secret)|(?:access|refresh|device|enrollment|client|id|bearer|api)token|(?:client|cookie)secret|api[-_]?key|(?:authorization|bootstrap|device|user)[-_]?code|(?:pkce[-_]?)?code[-_]?verifier|challenge|credential|rawId|clientDataJSON|attestationObject|authenticatorData|signature|userHandle)$/i;
 const diagnosticFields = /^(?:error(?:_description)?|message|detail[s]?|cause|reason|code|type|status|route|path|request_?id|diagnostic_?id|line|column|position)$/i;
 
 function secretValues(value, secrets, depth = 0) {
@@ -171,7 +170,7 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
     } catch (error) {
         const diagnostic = describe(error instanceof DisplayError ? error.message : errorDiagnostic(error, secrets));
         if (sessionProbe && response.status === 401) {
-            return { authenticated: false, hostAuthenticationRejected: hostManaged, diagnostic };
+            return { authenticated: false, diagnostic };
         }
         if (sessionProbe && (temporarySessionStatus(response.status) || (response.ok && temporaryFetchError(error)))) {
             throw new TemporarySessionError(diagnostic);
@@ -182,16 +181,9 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
     const detail = result == null ? "" : typeof result === "object" && !Array.isArray(result)
         ? responseDiagnostic(result, secrets) : "Expected a JSON object in the auth response.";
     if (sessionProbe) {
-        // Desktop owns reauthentication even when its session probe is rejected.
-        const desktop = result?.hostManagedAuth === true || result?.host_managed_auth === true;
-        if (desktop) {
-            hostManaged = true;
-            if (!workspace && response.ok) return { hostManaged: true };
-        }
         if (response.status === 401) {
             return {
                 ...result, authenticated: false,
-                hostAuthenticationRejected: hostManaged,
                 diagnostic: describe(detail),
             };
         }
@@ -205,9 +197,8 @@ async function authRequest(path, body, failureMessage, { readJson = true, sessio
             }
             return {
                 ...result,
-                hostAuthenticationRejected: hostManaged && !result.authenticated,
                 diagnostic: result.authenticated ? result.diagnostic
-                    : hostManaged || detail ? describe(detail) : undefined,
+                    : detail ? describe(detail) : undefined,
             };
         }
         if (response.ok) throw new DisplayError(describe("Invalid session response: 'authenticated' must be a boolean."));
@@ -226,11 +217,6 @@ function session(workspace = false) {
     return authRequest("session", undefined, () => "Could not check the Kodex session.", { sessionProbe: true, workspace });
 }
 
-function publicBackendUrl(value) {
-    if (typeof value !== "string" || /[\u0000-\u0020\u007f?#@\\]/.test(value) || !/^https?:\/\//.test(value)) return null;
-    try { return new URL(value).hostname ? value : null; } catch { return null; }
-}
-
 async function workspaceSession() {
     try {
         const status = await session(true);
@@ -238,16 +224,12 @@ async function workspaceSession() {
             authenticated: status.authenticated,
             protocol: status.authenticated ? status.business_protocol : "",
             tokenLabel: status.authenticated ? (status.token_label ?? null) : null,
-            hostManaged,
             transientUnavailable: false,
-            hostAuthenticationRejected: status.hostAuthenticationRejected === true,
-            backendUrl: hostManaged ? publicBackendUrl(status.backend_url) : null,
-            failure: hostManaged && !status.authenticated ? status.diagnostic : null,
+            failure: null,
         };
     } catch (error) {
         return {
-            authenticated: false, protocol: "", tokenLabel: null, backendUrl: null,
-            hostManaged, hostAuthenticationRejected: false,
+            authenticated: false, protocol: "", tokenLabel: null,
             transientUnavailable: error instanceof TemporarySessionError,
             failure: error instanceof DisplayError ? error.message : errorDiagnostic(error),
         };
@@ -349,19 +331,16 @@ function removeGate() {
     shell.hidden = true;
 }
 
-function openApp(status) {
-    hostManaged ||= status.hostManaged === true;
+function openApp() {
     removeGate();
-    if (!hostManaged && deviceCode) {
+    if (deviceCode) {
         const approval = new URL("auth/device", base);
         approval.searchParams.set("user_code", deviceCode);
         location.replace(approval);
         return;
     }
-    if (!hostManaged) {
-        browserAuthenticated = true;
-        globalThis.kodexRegisterPasskey = registerPasskey;
-    }
+    browserAuthenticated = true;
+    globalThis.kodexRegisterPasskey = registerPasskey;
     app.hidden = false;
     if (signInWaiter) {
         const waiter = signInWaiter;
@@ -411,13 +390,13 @@ function submitWith(gate, operation) {
 async function confirmedLogin(result) {
     if (result?.authenticated !== true) throw new DisplayError("Sign-in response did not confirm authentication.");
     const status = await session();
-    if (!status.hostManaged && !status.authenticated) {
+    if (!status.authenticated) {
         throw new DisplayError([
             "Sign-in could not be confirmed. Make sure cookies are enabled and try again.",
             status.diagnostic,
         ].filter(Boolean).join("\n"));
     }
-    openApp(status);
+    openApp();
 }
 
 const passwordFailure = (status) => status === 401 ? "The username or password is incorrect." : "Password sign-in failed.";
@@ -539,7 +518,7 @@ function renderGate(status, message = "", { isError = false, retry = () => probe
 async function probe(useExistingSession, notice, isError = false, retryDelay = 1_000) {
     try {
         const status = await session();
-        if (status.hostManaged || (status.authenticated && useExistingSession)) openApp(status);
+        if (status.authenticated && useExistingSession) openApp();
         else if (status.authenticated) renderGate(status, notice || "A browser session is available.", {
             isError, retryLabel: "Continue to Kodex",
         });
@@ -569,11 +548,10 @@ async function probe(useExistingSession, notice, isError = false, retryDelay = 1
 // loaded app only once, after an intentional sign-in/session check; never automatically reload.
 globalThis.kodexBrowserAuth = {
     baseUrl: base.href.slice(0, -1),
-    isHostManaged: () => hostManaged,
     diagnosticText,
     workspaceSession,
     signOut: async () => {
-        if (hostManaged || !browserAuthenticated) throw new DisplayError("Browser sign-out is unavailable.");
+        if (!browserAuthenticated) throw new DisplayError("Browser sign-out is unavailable.");
         await post("logout", {}, () => "Sign-out request failed.", { readJson: false });
     },
     signOutDiagnostic: async () => {
@@ -585,7 +563,6 @@ globalThis.kodexBrowserAuth = {
         }
     },
     waitForSignIn: (reason) => {
-        if (hostManaged) return Promise.resolve(null);
         if (!signInWaiter) {
             let resolve;
             const promise = new Promise((continueApp) => { resolve = continueApp; });
