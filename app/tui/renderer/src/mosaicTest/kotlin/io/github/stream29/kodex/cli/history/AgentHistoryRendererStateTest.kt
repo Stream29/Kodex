@@ -179,7 +179,7 @@ val agentHistoryRendererStateTest by testSuite {
         runMosaicTest {
             val initial = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                    Column(Modifier.width(70).height(16)) { AgentHistoryView(model, RendererShellSessions) }
+                    Column(Modifier.width(70).height(16)) { AgentHistoryView(model) }
                 }
             }
             val opened = settleRendererFrames() ?: initial

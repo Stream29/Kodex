@@ -388,7 +388,10 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 turnStore.enqueueControl(agentId, TurnControl.Resume("resume", storage.currentHead().revertClock))
                 runtime.drainControls()
                 val replay = responsesRequests.single().input
-                val userMessages = replay.filterIsInstance<ResponseItem.Message>().filter { it.role == MessageRole.User }
+                val userMessages = replay.filterIsInstance<ResponseItem.Message>().filter { message ->
+                    message.role == MessageRole.User &&
+                        message.content.none { item -> item is ContentItem.InputText && "<environment_context>" in item.text }
+                }
                 assertEquals(input.content, userMessages.single().content)
                 assertTrue(replay.none { "⚠" in it.toString() || "StableError" in it.toString() })
                 assertEquals(AgentState.AssistantFinal, currentState())

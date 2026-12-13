@@ -45,9 +45,10 @@ internal fun BoxScope.MosaicTerminalHover(
             .coerceAtMost(columns)
     }
     val lines = remember(details, width) { details.wrapToTerminalWidth(width) }
-    // Reserve space for the live tail without hiding a long command: both panes scroll independently.
+    // Reserve space for the live tail without hiding metadata or a short command: both panes scroll independently.
     val height = (lines.size + 6).coerceAtMost(rows)
-    val detailsHeight = if (height < 4) (height - 1).coerceAtLeast(0) else minOf(lines.size, (height - 1) / 2)
+    val maxDetails = if (height < 4) (height - 1).coerceAtLeast(0) else maxOf((height - 1) / 2, height - 5)
+    val detailsHeight = minOf(lines.size, maxDetails)
     val showStatus = height - detailsHeight >= 2
     val outputHeight = (height - 1 - detailsHeight - if (showStatus) 1 else 0).coerceAtLeast(0)
     val layout = remember(state, width) { TerminalCellLines(state, width) }

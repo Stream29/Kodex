@@ -14,7 +14,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
-import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
@@ -308,13 +307,14 @@ private suspend fun HttpClient.connectPatchPeer(
     webSocket(urlString = "ws://localhost/patch-daemon/${id.value}") {
         sendPatchControl(
             EnvironmentControlFrame.AgentHello(
-                EnvironmentControlProtocolVersion,
+                CloudBackendBuildInfo.version,
                 hub.backendInstanceId,
                 id,
                 displayName,
                 osPlatform,
                 id.value,
                 EnvironmentCapabilities(),
+                kodexHome = "/tmp/${id.value}/.kodex",
             ),
         )
         assertEquals(id, assertIs<EnvironmentControlFrame.BackendWelcome>(receivePatchControl()).environmentId)

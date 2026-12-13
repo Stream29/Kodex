@@ -708,11 +708,11 @@ private class MosaicSessionSidebarRenderer(
                 onDismissRequest = onDismiss, backgroundColor = SettingsDialogHomeBackground,
             ) {
                 TuiPopupMenuItem(key = "shell-information", onClick = {}, enabled = false) {
-                    EllipsizedText(preview.title, textStyle = TextStyle.Bold)
+                    Text(preview.title, textStyle = TextStyle.Bold)
                 }
                 preview.metadataLines.forEachIndexed { index, line ->
                     TuiPopupMenuItem(key = "terminal-metadata:$index", onClick = {}, enabled = false) {
-                        EllipsizedText(line)
+                        Text(line)
                     }
                 }
                 if (onViewOutput != null) {
