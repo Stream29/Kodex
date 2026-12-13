@@ -485,16 +485,18 @@ public class OpenAiClient internal constructor(
                     observer.begin(request, target, operation, turnState != null)
                 }
             },
-        ) {
+            prepare = {
+                prepareResponsesRequest(request, target) to zstdSupport.isAvailable()
+            },
+        ) { (prepared, zstdAvailable) ->
             authenticate(target)
-            val prepared = prepareResponsesRequest(request, target)
             url(endpoint(target, "responses"))
             request.clientMetadata?.installationId?.let { headers[HeaderCodexInstallationId] = it }
             request.clientMetadata?.turnMetadata?.let { headers[HeaderCodexTurnMetadata] = it }
             request.clientMetadata?.windowId?.let { headers[HeaderCodexWindowId] = it }
             turnState?.let { headers[HeaderCodexTurnState] = it }
             ultrafastRouting(request)
-            applyResponsesCompression(prepared)
+            applyResponsesCompression(prepared, zstdAvailable)
         }
     }
 
@@ -504,6 +506,7 @@ public class OpenAiClient internal constructor(
     ): RemoteCompactionV2Response {
         val wireRequest = request.copy(reasoning = request.reasoning.toOpenAiRequestReasoning())
         val prepared = prepareResponsesRequest(wireRequest, target)
+        val zstdAvailable = zstdSupport.isAvailable()
         val observed = transportObserver?.begin(wireRequest, target, OpenAiOperation.Compaction, false)
         var finalFailure: Throwable? = null
         try {
@@ -524,7 +527,7 @@ public class OpenAiClient internal constructor(
                 wireRequest.clientMetadata?.turnMetadata?.let { headers[HeaderCodexTurnMetadata] = it }
                 wireRequest.clientMetadata?.windowId?.let { headers[HeaderCodexWindowId] = it }
                 ultrafastRouting(wireRequest)
-                applyResponsesCompression(prepared)
+                applyResponsesCompression(prepared, zstdAvailable)
             }.collectRemoteCompactionV2Response()
             } catch (failure: Throwable) {
                 attemptFailure = failure
@@ -607,6 +610,7 @@ public class OpenAiClient internal constructor(
 
     private fun HttpRequestBuilder.applyResponsesCompression(
         prepared: PreparedResponsesRequestBody,
+        zstdAvailable: Boolean = zstdSupport.isAvailable(),
     ) {
         val endpoint = prepared.endpoint
         val downgradeHandler: ((OpenAiHttpStreamException) -> String?)? =
@@ -623,7 +627,7 @@ public class OpenAiClient internal constructor(
             }
         applyPreparedResponsesRequestBody(
             prepared = prepared,
-            zstdAvailable = zstdSupport.isAvailable(),
+            zstdAvailable = zstdAvailable,
             downgradeHandler = downgradeHandler,
         )
     }
@@ -711,11 +715,31 @@ internal fun HttpClient.streamResponseEvents(
     beginObservation: (suspend () -> ObservedOpenAiCall)? = null,
     idleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
     configureRequest: HttpRequestBuilder.() -> Unit,
+): Flow<ResponsesStreamEvent> = streamResponseEvents(
+    socketTimeoutMillis = socketTimeoutMillis,
+    retry = retry,
+    onResponseHeaders = onResponseHeaders,
+    beginObservation = beginObservation,
+    idleTimeoutMillis = idleTimeoutMillis,
+    prepare = {},
+    configureRequest = { configureRequest() },
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+internal fun <Prepared> HttpClient.streamResponseEvents(
+    socketTimeoutMillis: Long,
+    retry: OpenAiClientRetryConfig,
+    onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
+    beginObservation: (suspend () -> ObservedOpenAiCall)? = null,
+    idleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
+    prepare: suspend () -> Prepared,
+    configureRequest: HttpRequestBuilder.(Prepared) -> Unit,
 ): Flow<ResponsesStreamEvent> {
     val observed = streamObservedResponseEvents(
         socketTimeoutMillis, retry, onResponseHeaders,
         beginObservation = beginObservation,
         idleTimeoutMillis = idleTimeoutMillis,
+        prepare = prepare,
         configureRequest = configureRequest,
     )
     val wire = observed.map { it.event }
@@ -733,6 +757,26 @@ internal fun HttpClient.streamObservedResponseEvents(
     beginObservation: (suspend () -> ObservedOpenAiCall)? = null,
     idleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
     configureRequest: HttpRequestBuilder.() -> Unit,
+): Flow<ObservedResponseEvent> = streamObservedResponseEvents(
+    socketTimeoutMillis = socketTimeoutMillis,
+    retry = retry,
+    onResponseHeaders = onResponseHeaders,
+    clock = clock,
+    beginObservation = beginObservation,
+    idleTimeoutMillis = idleTimeoutMillis,
+    prepare = {},
+    configureRequest = { configureRequest() },
+)
+
+internal fun <Prepared> HttpClient.streamObservedResponseEvents(
+    socketTimeoutMillis: Long,
+    retry: OpenAiClientRetryConfig,
+    onResponseHeaders: suspend (OpenAiResponseHeaders) -> Unit = {},
+    clock: TimeSource.WithComparableMarks = TimeSource.Monotonic,
+    beginObservation: (suspend () -> ObservedOpenAiCall)? = null,
+    idleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
+    prepare: suspend () -> Prepared,
+    configureRequest: HttpRequestBuilder.(Prepared) -> Unit,
 ): Flow<ObservedResponseEvent> =
     flow {
         val telemetry = beginObservation?.invoke()
@@ -743,6 +787,7 @@ internal fun HttpClient.streamObservedResponseEvents(
         var observedResponseId: String? = null
         val observation = ResponseAttemptObservation()
         try {
+            val prepared = prepare()
             val decodingFailures = attributes.getOrNull(OpenAiResponseDecodingFailureStoreKey)
             val attemptTokenRef = AtomicReference<String?>(null)
             val frames: Flow<ReceivedResponseFrame> = flow {
@@ -766,7 +811,7 @@ internal fun HttpClient.streamObservedResponseEvents(
                             },
                             transformOnRead = { frame -> ReceivedResponseFrame(clock.markNow(), frame.data) },
                             configureRequest = {
-                                configureRequest()
+                                configureRequest(prepared)
                                 text = diagnosticText()
                                 attributes.put(OpenAiStreamingRequestKey, Unit)
                                 attributes.put(OpenAiStreamingOwnerKey, owner)
