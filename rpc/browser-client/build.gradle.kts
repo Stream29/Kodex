@@ -11,10 +11,6 @@ kotlin {
             api(project(":app-rpc-protocol"))
             api(project(":rpc-client"))
         }
-        commonMain.dependencies {
-            implementation(libs.ktor.client.js)
-            implementation(libs.kotlinx.serialization.json)
-        }
         commonTest.dependencies {
             implementation(libs.kotlinx.coroutines.test)
         }

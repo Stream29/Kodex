@@ -11,16 +11,12 @@ import kotlin.test.assertFalse
 import kotlin.test.assertSame
 
 val scopedLoggingTest by testSuite {
-    test("derives inherited context payload for every scope") {
+    test("derives context payload for global and tool scopes") {
         val factory = RecordingLoggerFactory()
         val global = factory.logger("runtime").global()
-        val session = global.session(42)
-        val agent = session.agent()
-        val tool = agent.tool("spawn_terminal", "call-3")
+        val tool = global.tool("spawn_terminal", "call-3")
 
         global.info { "global event" }
-        session.info { "session event" }
-        agent.info { "agent event" }
         tool.info { "tool event" }
 
         assertEquals(
@@ -32,26 +28,9 @@ val scopedLoggingTest by testSuite {
                 ),
                 RecordedEvent(
                     loggerName = "runtime",
-                    message = "session event",
-                    payload = mapOf(
-                        "scope" to "session",
-                        "agent_id" to 42,
-                    ),
-                ),
-                RecordedEvent(
-                    loggerName = "runtime",
-                    message = "agent event",
-                    payload = mapOf(
-                        "scope" to "agent",
-                        "agent_id" to 42,
-                    ),
-                ),
-                RecordedEvent(
-                    loggerName = "runtime",
                     message = "tool event",
                     payload = mapOf(
                         "scope" to "tool",
-                        "agent_id" to 42,
                         "tool_name" to "spawn_terminal",
                         "call_id" to "call-3",
                     ),
@@ -65,8 +44,6 @@ val scopedLoggingTest by testSuite {
         val factory = RecordingLoggerFactory()
         val tool = factory.logger("runtime")
             .global()
-            .session(42)
-            .agent()
             .tool("apply_patch", "call-3")
 
         tool.info { "first tool event" }

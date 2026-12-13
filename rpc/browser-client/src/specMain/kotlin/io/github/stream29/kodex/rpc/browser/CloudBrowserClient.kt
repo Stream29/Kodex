@@ -16,28 +16,3 @@ public open class CloudSessionException(
     public val hostManagedAuth: Boolean = false,
     cause: Throwable? = null,
 ) : IllegalStateException(message, cause)
-
-/**
- * Probes the current same-origin cloud backend session via `GET <origin>/api/v1/auth/session`.
- *
- * @throws IllegalArgumentException if [origin] is not a valid HTTP(S) origin.
- * @throws IllegalStateException if the cloud backend is unreachable or returns an invalid response.
- */
-public expect suspend fun fetchCloudSession(origin: String, protocolVersion: String): CloudSessionStatus
-
-/**
- * Authenticates with a device token via `POST <origin>/api/v1/auth/login` and establishes the
- * same-origin session cookie.
- *
- * @throws IllegalArgumentException if [origin] is invalid or [token] is blank.
- * @throws IllegalStateException if sign-in is rejected or the cloud backend is unreachable.
- */
-public expect suspend fun loginCloudSession(origin: String, token: String): CloudSessionStatus
-
-/**
- * Clears the current same-origin cloud backend session cookie via `POST <origin>/api/v1/auth/logout`.
- *
- * @throws IllegalArgumentException if [origin] is not a valid HTTP(S) origin.
- * @throws IllegalStateException if sign-out fails or the cloud backend is unreachable.
- */
-public expect suspend fun logoutCloudSession(origin: String): Unit

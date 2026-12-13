@@ -54,7 +54,6 @@ import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequ
 import io.github.stream29.kodex.cli.auth.InMemoryProviderRepository
 import io.github.stream29.kodex.cli.auth.ProviderMutationResult
 import io.github.stream29.kodex.cli.auth.ProviderRepository
-import io.github.stream29.kodex.cli.notification.notifyUnhandledErrorHooks
 import io.github.stream29.kodex.cli.settings.UnifiedSettings
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsPersistence
 import io.github.stream29.kodex.cli.settings.UnifiedSettingsStore
@@ -76,6 +75,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.Notification
+import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.SubagentSummary
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
@@ -121,9 +121,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.io.files.Path
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import java.net.InetSocketAddress
 import java.net.URI
 import java.net.URLDecoder
@@ -174,6 +171,7 @@ public suspend fun <R> withInMemoryBackendServices(
     seedDefaultProvider: Boolean = true,
     seed: suspend CoroutineScope.(KodexSessionRepository) -> Unit = {},
     workspaceFiles: BackendWorkspaceFiles? = null,
+    executeFrontendErrorHook: (suspend (NotificationHook, String) -> Unit)? = null,
     block: suspend CoroutineScope.(BackendServices) -> R,
 ): R {
     var seededProviderId: String? = null
@@ -215,15 +213,7 @@ public suspend fun <R> withInMemoryBackendServices(
         openOAuthListener = openOAuthListener,
         providerRepository = activeProviderRepository,
         settingsPersistence = ChangeOnlyFileSettingsPersistence(home),
-        executeFrontendErrorHook = { hook, payloadJson ->
-            val message = runCatching {
-                Json.parseToJsonElement(payloadJson)
-                    .let { it as? JsonObject }
-                    ?.get("message")
-                    ?.let { (it as? JsonPrimitive)?.takeIf { p -> p.isString }?.content }
-            }.getOrNull()
-            notifyUnhandledErrorHooks(message, listOf(hook), home)
-        },
+        executeFrontendErrorHook = executeFrontendErrorHook,
         createPersistence = { owner, dependencies, admission ->
             TestInMemoryBackendPersistence(
                 owner = owner,

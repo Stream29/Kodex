@@ -22,9 +22,10 @@ import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem as Fs
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.IOException
 import kotlinx.io.files.Path
@@ -127,6 +128,7 @@ val rpcFrontendAndApplicationFixtureTest by testSuite(compartment = { TestCompar
                 assertTrue(store.compareAndSetFrontend(beforeFrontend, beforeFrontend.copy(hooks = listOf(errorHook))))
 
                 val phases = mutableListOf<ApplicationStartupPhase>()
+                val recordedHooks = MutableStateFlow<List<Pair<NotificationHook, String>>>(emptyList())
                 val mockClient = mockOpenAiClient {
                     listModels {
                         OpenAiResult.Success(
@@ -152,6 +154,7 @@ val rpcFrontendAndApplicationFixtureTest by testSuite(compartment = { TestCompar
                     applicationWidth = 100,
                     createClient = { mockClient },
                     onPhase = { phases += it },
+                    onNotificationHook = { hook, payloadJson -> recordedHooks.update { it + (hook to payloadJson) } },
                 ) { app ->
                     assertEquals(ApplicationStartupPhase.entries.toList(), phases)
                     val vm = app.viewModel
@@ -163,15 +166,19 @@ val rpcFrontendAndApplicationFixtureTest by testSuite(compartment = { TestCompar
                     agent.state.first { it == AgentStateSnapshot.AssistantFinal }
                     agent.turnState.first { it == TurnState.NotActive }
 
-                    val stopOutput = Path(home, "stop-hook.json")
-                    while (!Fs.exists(stopOutput) || Fs.readString(stopOutput).isEmpty()) delay(10)
-                    val stopPayload = Json.parseToJsonElement(Fs.readString(stopOutput)).jsonObject
+                    val (recordedStopHook, stopPayloadJson) = recordedHooks
+                        .first { entries -> entries.any { it.first.name == stopHook.name } }
+                        .first { it.first.name == stopHook.name }
+                    assertEquals(stopHook, recordedStopHook)
+                    val stopPayload = Json.parseToJsonElement(stopPayloadJson).jsonObject
                     assertTrue(stopPayload.isNotEmpty())
 
                     app.reportUnhandledError(IOException("frontend-boom"))
-                    val errOutput = Path(home, "error-hook.json")
-                    while (!Fs.exists(errOutput) || Fs.readString(errOutput).isEmpty()) delay(10)
-                    val errPayload = Json.parseToJsonElement(Fs.readString(errOutput)).jsonObject
+                    val (recordedErrorHook, errPayloadJson) = recordedHooks
+                        .first { entries -> entries.any { it.first.name == errorHook.name } }
+                        .first { it.first.name == errorHook.name }
+                    assertEquals(errorHook, recordedErrorHook)
+                    val errPayload = Json.parseToJsonElement(errPayloadJson).jsonObject
                     assertEquals("unhandled_error", errPayload.getValue("type").jsonPrimitive.content)
                     assertEquals("frontend-boom", errPayload.getValue("message").jsonPrimitive.content)
                 }

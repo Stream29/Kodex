@@ -13,7 +13,9 @@ import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.*
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem as Fs
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.io.files.Path
 import kotlinx.io.IOException
 import kotlinx.serialization.json.Json
@@ -24,15 +26,22 @@ import kotlin.time.Duration.Companion.seconds
 
 val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("frontend errors and warnings use the same Error Hook consumer without inventing an Agent Stop") {
-        applicationFixture(response = {
-            emit(ResponsesStreamEvent.OutputItemDone(0, ResponseItem.Message(
-                id = ResponseItemId("answer"), role = MessageRole.Assistant,
-                content = listOf(ContentItem.OutputText("test answer")),
-            )))
-            emit(ResponsesStreamEvent.Completed(Response(
-                id = "response", endTurn = true, serviceTier = "default", usage = TokenUsage(20, 3, 23),
-            )))
-        }) { app, home ->
+        val captured = MutableStateFlow<List<String>>(emptyList())
+        applicationFixture(
+            response = {
+                emit(ResponsesStreamEvent.OutputItemDone(0, ResponseItem.Message(
+                    id = ResponseItemId("answer"), role = MessageRole.Assistant,
+                    content = listOf(ContentItem.OutputText("test answer")),
+                )))
+                emit(ResponsesStreamEvent.Completed(Response(
+                    id = "response", endTurn = true, serviceTier = "default", usage = TokenUsage(20, 3, 23),
+                )))
+            },
+            onNotificationHook = { hook, payloadJson ->
+                if (hook.name == "failed-local-hook") error("simulated hook exit 17")
+                captured.update { it + payloadJson }
+            },
+        ) { app, home ->
             // Configure global Hooks before the first backend turn, rather than
             // letting a fixture bootstrap run race Hook dispatch during setup.
             val popup = app.viewModel.openSettingsPopup(null, SettingsPage.Hooks)
@@ -62,15 +71,8 @@ val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.Rea
             }
             val session = app.viewModel.submitTestSession("before local errors")
             val agent = assertNotNull(session.rootAgent.value)
-            val output = Path(home, "host-errors.jsonl")
             suspend fun lines(count: Int): List<String> = withTimeout(15.seconds) {
-                while (true) {
-                    val values = if (Fs.exists(output)) Fs.readString(output).lineSequence()
-                        .filter(String::isNotBlank).toList() else emptyList()
-                    if (values.size >= count) return@withTimeout values
-                    delay(10)
-                }
-                @Suppress("UNREACHABLE_CODE") emptyList()
+                captured.first { it.size >= count }
             }
             // A business Stop is handled by the backend; local errors use the separate frontend owner.
             assertEquals(1, lines(1).size)
@@ -101,7 +103,11 @@ val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.Rea
 
     test("one backend consumer dispatches business Stops without duplicate frontend errors") {
         var fail = false
-        applicationFixture(response = { if (fail) error("test provider failure") else testAnswer() }) { app, home ->
+        val captured = MutableStateFlow<List<String>>(emptyList())
+        applicationFixture(
+            response = { if (fail) error("test provider failure") else testAnswer() },
+            onNotificationHook = { _, payloadJson -> captured.update { it + payloadJson } },
+        ) { app, _ ->
             val popup = app.viewModel.openSettingsPopup(null, SettingsPage.Hooks)
             val envId = popup.viewModel.global.hookSettings.state.first { it.environments.isNotEmpty() }
                 .environments.first().environmentId.value
@@ -124,14 +130,8 @@ val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.Rea
             app.viewModel.dismissPopup(popup) // The single application consumer outlives the editor.
             val session = app.viewModel.submitTestSession("first")
             val agent = requireNotNull(session.rootAgent.value)
-            val output = Path(home, "notification.jsonl")
             suspend fun lines(count: Int): List<String> = withTimeout(15.seconds) {
-                while (true) {
-                    val lines = if (Fs.exists(output)) Fs.readString(output).lineSequence().filter { it.isNotBlank() }.toList() else emptyList()
-                    if (lines.size >= count) return@withTimeout lines
-                    delay(10)
-                }
-                @Suppress("UNREACHABLE_CODE") emptyList()
+                captured.first { it.size >= count }
             }
             val first = lines(1)
             assertEquals(1, first.size)
@@ -156,7 +156,7 @@ val unhandledErrorReportingTest by testSuite(compartment = { TestCompartment.Rea
                 "The failed run must not also emit a local unhandled_error before the next Stop.")
             // Also catch a delayed duplicate after the success notification.
             delay(200)
-            assertEquals(4, Fs.readString(output).lineSequence().filter(String::isNotBlank).count())
+            assertEquals(4, captured.value.size)
         }
     }
 }

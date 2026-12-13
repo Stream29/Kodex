@@ -12,7 +12,6 @@ import io.github.stream29.kodex.tool.imagegeneration.ImageGenDefaultModel
 import io.github.stream29.kodex.tool.imagegeneration.ImageGenerationToolClient
 import io.github.stream29.kodex.tool.imagegeneration.ImagePayloadInputRejected
 import io.github.stream29.kodex.tool.imagegeneration.ImagePayloadProviderFailed
-import io.github.stream29.kodex.tool.webrun.WebRunToolClient
 
 internal val DefaultWebSearchModel: OpenAiModelId = OpenAiModelId("gpt-6.2-sol")
 

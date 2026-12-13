@@ -2,8 +2,6 @@ package io.github.stream29.kodex.cli.auth
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.openai.*
-import io.github.stream29.kodex.openai.codexclistorage.CodexAuthJson
-import io.github.stream29.kodex.openai.codexclistorage.CodexAuthMode
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.io.encoding.Base64
@@ -32,36 +30,20 @@ val subscriptionAuthTest by testSuite {
     test("ID token account plan and email survive JWT claim extraction") {
         val refreshedAt = Instant.parse("2030-01-01T00:00:00Z")
         val tokens = authHelperTokens().copy(idToken = authHelperJwt(refreshedAt + 1.days), accountId = null)
-        val codex = assertIs<AuthLoadResult.Loaded>(
-            CodexAuthJson(authMode = CodexAuthMode.Chatgpt, tokens = tokens, lastRefresh = refreshedAt).toAuthLoadResult(),
-        )
-        assertEquals("jwt-account", codex.auth.publicState.accountId)
-        assertEquals(OpenAiSubscriptionPlan.Plus, codex.auth.publicState.planType)
-        assertEquals("jwt@example.com", codex.auth.publicState.email)
-        assertEquals("opaque-access", codex.auth.publicState.accessToken)
+        val auth = ActiveSubscriptionAuth(tokens = tokens, lastRefresh = refreshedAt)
+        assertEquals("jwt-account", auth.publicState.accountId)
+        assertEquals(OpenAiSubscriptionPlan.Plus, auth.publicState.planType)
+        assertEquals("jwt@example.com", auth.publicState.email)
+        assertEquals("opaque-access", auth.publicState.accessToken)
         assertEquals(
             "explicit-account",
-            codex.auth.copy(tokens = tokens.copy(accountId = "explicit-account")).publicState.accountId,
+            auth.copy(tokens = tokens.copy(accountId = "explicit-account")).publicState.accountId,
         )
         assertEquals(
             "jwt-account",
-            codex.auth.copy(tokens = tokens.copy(accountId = " ")).publicState.accountId,
+            auth.copy(tokens = tokens.copy(accountId = " ")).publicState.accountId,
         )
-        assertEquals("cred-9", codex.auth.publicState(credentialId = "cred-9").credentialId)
-    }
-    test("Codex subscription modes are accepted while unsupported or missing credentials stay unavailable") {
-        val refreshedAt = Instant.parse("2030-01-01T00:00:00Z")
-        for (mode in listOf(null, CodexAuthMode.Chatgpt, CodexAuthMode.ChatgptAuthTokens)) {
-            assertIs<AuthLoadResult.Loaded>(
-                CodexAuthJson(authMode = mode, tokens = authHelperTokens(), lastRefresh = refreshedAt).toAuthLoadResult(),
-            )
-        }
-        assertEquals(OpenAiAuthState.Unavailable.UnsupportedAuthMode, assertIs<AuthLoadResult.Unavailable>(
-            CodexAuthJson(authMode = CodexAuthMode.ApiKey, openAiApiKey = "test-key").toAuthLoadResult(),
-        ).reason)
-        assertEquals(OpenAiAuthState.Unavailable.InvalidCredentials, assertIs<AuthLoadResult.Unavailable>(
-            CodexAuthJson(authMode = CodexAuthMode.Chatgpt).toAuthLoadResult(),
-        ).reason)
+        assertEquals("cred-9", auth.publicState(credentialId = "cred-9").credentialId)
     }
     for ((raw, expected) in listOf(
         "promax" to OpenAiSubscriptionPlan.ProMax,
@@ -73,10 +55,7 @@ val subscriptionAuthTest by testSuite {
             val tokens = authHelperTokens().copy(
                 idToken = authHelperJwt(refreshedAt + 1.days, raw), accountId = null,
             )
-            val auth = assertIs<AuthLoadResult.Loaded>(
-                CodexAuthJson(authMode = CodexAuthMode.Chatgpt, tokens = tokens,
-                    lastRefresh = refreshedAt).toAuthLoadResult(),
-            ).auth
+            val auth = ActiveSubscriptionAuth(tokens = tokens, lastRefresh = refreshedAt)
             run {
                 assertEquals(expected, auth.publicState.planType)
                 assertEquals("jwt-account", auth.publicState.accountId)

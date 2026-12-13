@@ -1,9 +1,8 @@
 # Kauri primitives for Kodex
 
-- Imported from the user's `Kauri/framework` at commit `5829d2c9eceee05f3fa36eb896fc3dd8acb3f7d1`, with the resource packer/tests from that repository's `scripts/`.
-- This is `utils/kauri` (`:utils-kauri`), not the Kauri demo application. It owns resource reading and one system WebView window; callers own static serving, authentication, typed RPC, backend work and shutdown.
+- Imported from the user's `Kauri/framework` at commit `5829d2c9eceee05f3fa36eb896fc3dd8acb3f7d1`.
+- This is `utils/kauri` (`:utils-kauri`), not the Kauri demo application. It owns one system WebView window; callers own static serving, authentication, typed RPC, backend work and shutdown.
 - Exported contracts/KDoc are in `src/specMain`; Native implementations retain the `dev.kauri.framework` namespace and original native ownership/callback policies.
-- `openEmbeddedResource` reads the linked pack with independent, bounded `Source` readers. The final executable must link the object produced from its own frontend distribution; framework tests do not need application assets.
 - `WebViewWindow` constructs without native GUI resources. Its main-thread `run()` is single-use and returns after native cleanup; `requestClose()` does not stop a server or backend.
 
 ## Window geometry
@@ -24,8 +23,7 @@
 
 ## Validation
 
-- `node --test utils/kauri/scripts/test-embedding.mjs` checks deterministic packing, unsupported paths, symlinks, missing index and source-map exclusion.
-- `:utils-kauri:linuxX64Test` covers real linked fixture resources, parsing/readers and non-GUI window lifetime/thread guards. Set `-Pkodex.assetClang=/absolute/path/to/clang` when the verified compiler is not `/usr/bin/clang`; `kodex.nodeCommand` selects the NVM-managed Node. These are ordinary Native tests, not full browser sessions.
+- `:utils-kauri:macosArm64Test` / `:utils-kauri:linuxX64Test` cover non-GUI window lifetime/thread guards, geometry fitting, and platform shortcut tests. These are ordinary Native tests, not full browser sessions.
 - Inspect the final test/executable dependency table to verify absence of mandatory GTK/WebKit entries; merely having libraries installed locally is not a headless compatibility test.
 - `WindowGeometryTest` exercises work-area fitting, coordinate conversions, and the debounced placement lifecycle without opening a window. Cross-compilation and these tests do not verify compositor behavior.
 - Linux shortcut mapping tests cover lock modifiers, both redo chords and unrelated-key rejection without loading GTK. Owned WebKit execution separately checks native copy/paste, cut, undo/redo and read-only protection; a DOM editing command is not proof that an OS shortcut works.

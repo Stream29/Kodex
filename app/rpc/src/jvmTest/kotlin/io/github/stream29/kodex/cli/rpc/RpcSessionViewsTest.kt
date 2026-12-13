@@ -41,7 +41,7 @@ import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes as Kernel
 import io.github.stream29.kodex.rpc.inmemory.withInMemoryRpc
-import io.github.stream29.kodex.rpc.local.BackendConnectionLost
+import io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AttemptRef
@@ -100,7 +100,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
                             coroutineScope {
                                 val breaker = launch {
                                     fail.await()
-                                    throw BackendConnectionLost("exact fixture transport closed")
+                                    throw BusinessTransportUnavailable("exact fixture transport closed")
                                 }
                                 try { upstream.collect { emit(it) } } finally { breaker.cancel() }
                             }

@@ -2,17 +2,6 @@
 
 package dev.kauri.framework
 
-import kotlinx.io.Source
-
-/**
- * Opens a resource linked into the caller's executable, or returns null when absent.
- * Readers have independent cursors and must be closed by the caller. Opening does not copy the payload;
- * reads copy bounded segments. The caller owns HTTP path validation, MIME and request authorization.
- *
- * @throws IllegalStateException if the linked pack is malformed.
- */
-public expect fun openEmbeddedResource(path: String): Source?
-
 /** A positive window size in logical desktop units. */
 public data class WindowSize(val width: Int, val height: Int) {
     init {

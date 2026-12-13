@@ -24,11 +24,15 @@ import io.github.stream29.kodex.rpc.models.StreamingDelta
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.builtins.ListSerializer
 import kotlin.js.JsAny
@@ -39,6 +43,20 @@ import kotlin.time.Duration.Companion.seconds
 
 private val fixtureAgent = AgentId(37)
 private val fixtureCursor = StreamingCursor(RevertClock(9_007_199_254_740_993L), TurnClock(6), "flow-1", 9_007_199_254_740_995uL)
+private val fetchOwner = Mutex()
+
+private suspend fun withBrowserFetch(install: () -> JsAny, block: suspend (JsAny) -> Unit) {
+    withContext(Dispatchers.Default.limitedParallelism(1)) {
+        fetchOwner.withLock {
+            val state = install()
+            try {
+                block(state)
+            } finally {
+                restoreBrowserFetch(state)
+            }
+        }
+    }
+}
 
 internal val cloudBrowserBusinessTransportTest by testSuite {
     test("browser turn controls require 202 and the matching command ID") {
@@ -256,3 +274,6 @@ private external fun validBusinessRequests(state: JsAny): Boolean
 
 @JsFun("(state) => state.tear()")
 private external fun tearBusinessStream(state: JsAny)
+
+@JsFun("(state) => state.restore()")
+private external fun restoreBrowserFetch(state: JsAny)

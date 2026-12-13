@@ -1,8 +1,5 @@
 package io.github.stream29.kodex.utils.localstorage
 
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.flow.StateFlow
-
 public sealed interface LocalStorageScope {
     public data object Device : LocalStorageScope
     public data class Backend(val backendKey: String) : LocalStorageScope
@@ -17,7 +14,7 @@ public interface ClientLocalStore : AutoCloseable {
 }
 
 public sealed interface ClientLocalStoreLocation {
-    /** Native/JVM: ~/.kodex/client-state.db. Browser: SQLite in OPFS, with in-memory fallback. */
+    /** Native: ~/.kodex/client-state.db. Browser: SQLite in OPFS, with in-memory fallback. */
     public data object Default : ClientLocalStoreLocation
     public data class File(val path: String) : ClientLocalStoreLocation
     public data object Memory : ClientLocalStoreLocation
@@ -35,25 +32,3 @@ public expect fun openClientLocalStore(
 ): ClientLocalStore
 
 public expect fun inMemoryClientLocalStore(): ClientLocalStore
-
-public interface CachedNamespaceStore {
-    public val entries: StateFlow<Map<String, String>>
-    public suspend fun put(key: String, value: String)
-    public suspend fun delete(key: String)
-
-    /** Attempts outstanding writes even during cancellation; failed entries remain available in memory. */
-    public suspend fun flush()
-}
-
-/**
- * Preloads once before returning. The coroutine scope owns the debounce job; flush before closing
- * the underlying store. [onStorageError] is a value-free diagnostic, not a retry hook.
- */
-public expect suspend fun preloadCachedNamespaceStore(
-    store: ClientLocalStore,
-    storageScope: LocalStorageScope,
-    namespace: String,
-    coroutineScope: CoroutineScope,
-    debounceMillis: Long = 250,
-    onStorageError: () -> Unit = { println("Client local storage I/O failed.") },
-): CachedNamespaceStore

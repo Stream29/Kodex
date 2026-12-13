@@ -12,16 +12,14 @@ plugins {
 }
 
 kotlin {
-    jvm { testRuns["test"].executionTask.configure { useJUnitPlatform() } }
     sourceSets {
-        named("specMain").dependencies { api(libs.kotlinx.coroutines.core) }
+        commonMain.dependencies { implementation(libs.kotlinx.coroutines.core) }
         nativeMain.dependencies {
             implementation(libs.sqliter.driver)
             implementation(libs.atomicfu)
             implementation(libs.kotlinx.io.core)
             implementation(project(":utils-os-environment"))
         }
-        jvmMain.dependencies { implementation(libs.sqlite.jdbc) }
         wasmJsMain.dependencies { implementation(libs.kotlinx.serialization.json) }
         commonTest.dependencies { implementation(libs.kotlinx.coroutines.test) }
         nativeTest.dependencies { implementation(libs.kotlinx.io.core) }

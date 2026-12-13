@@ -1,12 +1,14 @@
 package io.github.stream29.kodex.utils.localstorage
 
+internal const val MaxNamespaceLength = 64
+internal const val MaxKeyLength = 128
 internal const val MaxValueBytes = 65_536
 internal const val MaxNamespaceKeys = 256
 internal const val MaxNamespaceBytes = 524_288
 
-private val namespacePattern = Regex("[a-z][a-z0-9._-]{0,63}")
-private val keyPattern = Regex("[a-zA-Z0-9._:-]{1,128}")
-private val backendKeyPattern = Regex("[a-zA-Z0-9._-]{1,128}")
+private val namespacePattern = Regex("[a-z][a-z0-9._-]{0,${MaxNamespaceLength - 1}}")
+private val keyPattern = Regex("[a-zA-Z0-9._:-]{1,$MaxKeyLength}")
+private val backendKeyPattern = Regex("[a-zA-Z0-9._-]{1,$MaxKeyLength}")
 
 internal fun validateNamespace(scope: LocalStorageScope, namespace: String) {
     if (scope is LocalStorageScope.Backend && !backendKeyPattern.matches(scope.backendKey)) {

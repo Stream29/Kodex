@@ -229,10 +229,6 @@ moduleTree("env") {
     module("workspace")
 }
 
-moduleTree("hook") {
-    module("notification")
-}
-
 moduleTree("integration-test") {
 }
 
@@ -247,7 +243,6 @@ moduleTree("openai") {
     }
     module("client")
     module("client-test")
-    module("codex-cli-storage")
     module("json-codec")
     module("model-catalog")
     module("models")
@@ -255,7 +250,6 @@ moduleTree("openai") {
 
 moduleTree("rpc") {
     module("browser-client")
-    module("connection")
     module("client")
     module("in-memory")
     module("models")
@@ -282,7 +276,6 @@ moduleTree("tool") {
     moduleTree("spawn-terminal") {
         module("contract")
     }
-    module("web-run")
 }
 
 moduleTree("utils") {

@@ -25,7 +25,6 @@ kotlin {
             api(project(":mcp-contract"))
             api(project(":openai-models"))
             api(project(":rpc-client"))
-            api(project(":rpc-connection"))
             api(project(":rpc-models"))
             api(libs.kotlinx.coroutines.core)
             api(libs.kotlinx.io.core)

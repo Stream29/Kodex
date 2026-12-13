@@ -4,13 +4,16 @@ import io.github.stream29.kodex.openai.OpenAiErrorResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
+import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
 import io.github.stream29.kodex.openai.client.test.InMemoryOpenAiAuthStore
-import io.github.stream29.kodex.openai.codexclistorage.CodexAuthJson
-import io.github.stream29.kodex.openai.codexclistorage.CodexCliStorage
+import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
 import kotlinx.io.files.Path
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
 import kotlin.io.encoding.Base64
 import kotlin.test.fail
 
@@ -26,11 +29,17 @@ internal fun <T> OpenAiResult<T, OpenAiErrorResponse>.successOrFail(): T =
 internal suspend fun kodexAuthStore(): OpenAiAuthStore =
     InMemoryOpenAiAuthStore(requireCodexSubscriptionAuth())
 
-internal suspend fun readTestCodexAuth(): CodexAuthJson? =
-    CodexCliStorage(testCodexDirectory()).readAuthOrNull()
+private suspend fun readTestCodexTokens(): OpenAiSubscriptionTokens? {
+    val authPath = Path(testCodexDirectory(), "auth.json")
+    if (!SystemCoroutineFileSystem.exists(authPath)) return null
+    val root = OpenAiJsonCodec.parseToJsonElement(SystemCoroutineFileSystem.readString(authPath)) as? JsonObject
+        ?: return null
+    val tokens = root["tokens"]?.takeUnless { it is JsonNull } ?: return null
+    return OpenAiJsonCodec.decodeFromJsonElement(OpenAiSubscriptionTokens.serializer(), tokens)
+}
 
 internal suspend fun requireCodexSubscriptionAuth(): OpenAiSubscriptionAuthState {
-    val tokens = readTestCodexAuth()?.tokens ?: error("Codex CLI auth tokens are required for live probes.")
+    val tokens = readTestCodexTokens() ?: error("Codex CLI auth tokens are required for live probes.")
     return OpenAiSubscriptionAuthState(
         accessToken = tokens.accessToken,
         accountId = tokens.accountId?.takeIf(String::isNotBlank),

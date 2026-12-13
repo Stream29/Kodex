@@ -56,25 +56,32 @@ val nativeLocalStoreTest by testSuite {
         }
     }
 
-    test("corrupt database is not erased and cache can still serve optimistic state") {
+    test("SQLite enforces namespace capacity atomically") {
+        openClientLocalStore(ClientLocalStoreLocation.Memory).use { checkCapacity(it) }
+    }
+
+    test("STRICT schema and scope combinations are enforced by SQLite") {
+        NativeSqliteEngine(ClientLocalStoreLocation.Memory).use { engine ->
+            assertEquals(listOf(listOf("1")), engine.query(ReadSchemaVersion, emptyList()))
+            assertEquals(listOf(listOf("1")), engine.query(
+                "SELECT strict FROM pragma_table_list WHERE name='client_local_kv'", emptyList(),
+            ))
+            assertFailsWith<LocalStorageIOException> {
+                engine.query("INSERT INTO client_local_kv VALUES ('device', 'invalid', 'ui', 'k', 'v', 1)", emptyList())
+            }
+            assertFailsWith<LocalStorageIOException> {
+                engine.query("INSERT INTO client_local_kv VALUES ('device', '', 'ui', 'k', 'v', 'not-an-integer')", emptyList())
+            }
+        }
+    }
+
+    test("corrupt database is not erased") {
         withTemporaryDatabase { file ->
             SystemFileSystem.sink(file).buffered().use { it.writeString("not a SQLite database".repeat(32)) }
             val scope = LocalStorageScope.Device
             openClientLocalStore(ClientLocalStoreLocation.File(file.toString())).use { store ->
                 assertFailsWith<LocalStorageIOException> { store.getNamespace(scope, "ui") }
-                coroutineScope {
-                    val cacheScope = kotlinx.coroutines.CoroutineScope(
-                        coroutineContext + kotlinx.coroutines.SupervisorJob(),
-                    )
-                    try {
-                        val cache = preloadCachedNamespaceStore(store, scope, "ui", cacheScope, onStorageError = {})
-                        cache.put("draft", "in memory")
-                        cache.flush()
-                        assertEquals("in memory", cache.entries.value["draft"])
-                    } finally {
-                        cacheScope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
-                    }
-                }
+                assertFailsWith<LocalStorageIOException> { store.put(scope, "ui", "draft", "in memory") }
                 assertEquals("not a SQLite database".length * 32L, SystemFileSystem.metadataOrNull(file)?.size)
             }
         }

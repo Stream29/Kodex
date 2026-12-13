@@ -22,10 +22,10 @@ import io.github.stream29.kodex.openai.WeatherOperation
 import io.github.stream29.kodex.openai.client.OpenAiClient
 import io.github.stream29.kodex.openai.client.ResponsesTestModel
 import io.github.stream29.kodex.openai.client.kodexAuthStore
+import io.github.stream29.kodex.rpc.server.WebRunToolClient
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.random.Random
-import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.test.fail
 import kotlin.time.Duration.Companion.seconds

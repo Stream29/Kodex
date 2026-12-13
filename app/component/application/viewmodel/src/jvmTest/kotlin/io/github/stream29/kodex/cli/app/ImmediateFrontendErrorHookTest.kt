@@ -8,9 +8,9 @@ import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem as Fs
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.IOException
@@ -21,7 +21,6 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.random.Random
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
@@ -41,19 +40,18 @@ val immediateFrontendErrorHookTest by testSuite(compartment = { TestCompartment.
                     "test-daemon",
                 )
                 assertTrue(settings.compareAndSetFrontend(before, before.copy(hooks = listOf(hook))))
+                val captured = CompletableDeferred<Pair<NotificationHook, String>>()
                 withKodexApplication(
                     root, launch, Path(root, "codex"), Path(root, "agents"),
                     createClient = { applicationClient() }, createLoginClient = { ApplicationLoginClient },
+                    onNotificationHook = { recordedHook, payloadJson -> captured.complete(recordedHook to payloadJson) },
                 ) { app ->
                     app.reportUnhandledError(IOException("first-warning"))
-                    val output = Path(root, "immediate-hook.json")
-                    withTimeout(10.seconds) {
-                        while (!Fs.exists(output) || Fs.readString(output).isEmpty()) delay(10)
-                    }
-                    val payload = Json.parseToJsonElement(Fs.readString(output)).jsonObject
+                    val (recordedHook, payloadJson) = withTimeout(10.seconds) { captured.await() }
+                    assertEquals(hook, recordedHook)
+                    val payload = Json.parseToJsonElement(payloadJson).jsonObject
                     assertEquals("unhandled_error", payload.getValue("type").jsonPrimitive.content)
                     assertEquals("first-warning", payload.getValue("message").jsonPrimitive.content)
-                    assertFalse(Fs.exists(Path(launch, "immediate-hook.json")))
                 }
             } finally { withContext(NonCancellable) { deleteTestDirectory(root) } }
         }

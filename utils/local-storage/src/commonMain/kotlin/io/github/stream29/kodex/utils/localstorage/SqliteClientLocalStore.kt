@@ -13,9 +13,9 @@ CREATE TABLE IF NOT EXISTS client_local_kv (
         (scope_kind = 'device' AND scope_id = '') OR
         (scope_kind = 'backend' AND length(scope_id) > 0)
     ),
-    namespace TEXT NOT NULL CHECK (length(namespace) BETWEEN 1 AND 64),
-    entry_key TEXT NOT NULL CHECK (length(entry_key) BETWEEN 1 AND 128),
-    value_text TEXT NOT NULL CHECK (length(CAST(value_text AS BLOB)) <= 65536),
+    namespace TEXT NOT NULL CHECK (length(namespace) BETWEEN 1 AND $MaxNamespaceLength),
+    entry_key TEXT NOT NULL CHECK (length(entry_key) BETWEEN 1 AND $MaxKeyLength),
+    value_text TEXT NOT NULL CHECK (length(CAST(value_text AS BLOB)) <= $MaxValueBytes),
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (scope_kind, scope_id, namespace, entry_key)
 ) STRICT

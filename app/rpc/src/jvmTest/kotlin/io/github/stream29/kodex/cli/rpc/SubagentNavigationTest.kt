@@ -13,7 +13,7 @@ import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.session.contract.AgentParentAnchor
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
-import io.github.stream29.kodex.rpc.local.BackendConnectionLost
+import io.github.stream29.kodex.rpc.client.http.BusinessTransportUnavailable
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
@@ -234,7 +234,7 @@ val subagentNavigationTest by testSuite(compartment = { TestCompartment.RealTime
             val opened = assertIs<RpcAgentViewModel>(childTab.agent.value)
             opened.composer.update("uncommitted on previous binding")
             available.value = false
-            opened.binding.failRecovery(BackendConnectionLost("fixture child transport lost"))
+            opened.binding.failRecovery(BusinessTransportUnavailable("fixture child transport lost"))
             childTab.agent.first { it == null }
             assertSame(original, view.rootAgent.value, "Parent before child recovery: ${view.status.value}")
             assertSame(childTab, application.navigation.value.selectedTab)

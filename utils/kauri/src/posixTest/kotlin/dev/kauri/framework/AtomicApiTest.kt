@@ -71,15 +71,4 @@ class AtomicApiTest {
             window.run()
         } finally { reference.dispose() }
     }
-
-    @Test fun resourcePackValidationDoesNotLinkApplicationAssets() {
-        val archive = byteArrayOf(0x4b, 0x41, 0x55, 0x52, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 97, 98, 99)
-        fun lookup(bytes: ByteArray, path: String) =
-            findResource(bytes.size.toLong(), { bytes[it].toInt() and 255 }, path)
-        assertEquals(17 to 2, lookup(archive, "a"))
-        assertNull(lookup(archive, "missing"))
-        assertFailsWith<IllegalStateException> { lookup(archive.copyOf(18), "a") }
-        assertFailsWith<IllegalStateException> { lookup(archive + 0, "a") }
-        assertFailsWith<IllegalStateException> { lookup(archive.copyOf().also { it[7] = -1 }, "a") }
-    }
 }

@@ -22,6 +22,7 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiLoginClient
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -32,6 +33,7 @@ import kotlin.time.Duration.Companion.seconds
 
 internal suspend fun applicationFixture(
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit = { testAnswer() },
+    onNotificationHook: suspend (NotificationHook, String) -> Unit = { _, _ -> },
     block: suspend CoroutineScope.(KodexApplication, Path) -> Unit,
 ) = withContext(Dispatchers.Default) { withTimeout(45.seconds) {
     val home = Path(SystemTemporaryDirectory, "kodex-application-rpc-${Random.nextLong()}")
@@ -46,6 +48,7 @@ internal suspend fun applicationFixture(
         withKodexApplication(
             home, home, Path(home, "codex"), Path(home, "agents"), applicationWidth = 120,
             createClient = { applicationClient(response) }, createLoginClient = { ApplicationLoginClient },
+            onNotificationHook = onNotificationHook,
         ) { app -> block(app, home) }
     } finally { withContext(NonCancellable) { deleteTestDirectory(home) } }
 } }

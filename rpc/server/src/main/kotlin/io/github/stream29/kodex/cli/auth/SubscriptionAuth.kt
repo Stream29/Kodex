@@ -1,12 +1,8 @@
 package io.github.stream29.kodex.cli.auth
 
-import io.github.stream29.kodex.openai.OpenAiAuthState
 import io.github.stream29.kodex.openai.OpenAiSubscriptionAuthState
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokenRefresh
 import io.github.stream29.kodex.openai.OpenAiSubscriptionTokens
-import io.github.stream29.kodex.openai.codexclistorage.CodexAuthJson
-import io.github.stream29.kodex.openai.codexclistorage.CodexAuthMode
-import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.minutes
@@ -42,34 +38,6 @@ internal data class ActiveSubscriptionAuth(
             refreshToken = response.refreshToken ?: tokens.refreshToken,
         ),
         lastRefresh = refreshedAt,
-    )
-}
-
-internal sealed interface AuthLoadResult {
-    data class Loaded(
-        val auth: ActiveSubscriptionAuth,
-    ) : AuthLoadResult
-
-    data class Unavailable(
-        val reason: OpenAiAuthState.Unavailable,
-    ) : AuthLoadResult
-}
-
-internal fun CodexAuthJson.toAuthLoadResult(): AuthLoadResult {
-    val mode = authMode ?: CodexAuthMode.Chatgpt
-    if (mode != CodexAuthMode.Chatgpt && mode != CodexAuthMode.ChatgptAuthTokens) {
-        return AuthLoadResult.Unavailable(
-            OpenAiAuthState.Unavailable.UnsupportedAuthMode,
-        )
-    }
-    val tokenData = tokens ?: return AuthLoadResult.Unavailable(
-        OpenAiAuthState.Unavailable.InvalidCredentials,
-    )
-    return AuthLoadResult.Loaded(
-        ActiveSubscriptionAuth(
-            tokens = tokenData,
-            lastRefresh = lastRefresh ?: Clock.System.now(),
-        ),
     )
 }
 

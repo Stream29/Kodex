@@ -48,9 +48,6 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
 import io.github.stream29.kodex.openai.client.contract.OpenAiResponseObservationSource
 import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
-import io.github.stream29.kodex.utils.ktorclientext.ChatGptAccountId
-import io.github.stream29.kodex.utils.ktorclientext.CodexOriginator
-import io.github.stream29.kodex.utils.ktorclientext.OpenAiSearchVersion
 import io.github.stream29.kodex.utils.ktorclientext.SseCompatibility
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
 import io.github.stream29.kodex.utils.ktorclientext.postSseEventsWithHeaders

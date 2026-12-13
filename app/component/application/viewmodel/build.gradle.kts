@@ -13,7 +13,6 @@ kotlin {
             api(project(":app-component-schedules-viewmodel"))
             api(project(":app-rpc-protocol"))
             api(project(":rpc-models"))
-            api(project(":rpc-connection"))
             api(project(":openai-models"))
             api(project(":app-component-agent-contract"))
             api(project(":app-component-session-contract"))
