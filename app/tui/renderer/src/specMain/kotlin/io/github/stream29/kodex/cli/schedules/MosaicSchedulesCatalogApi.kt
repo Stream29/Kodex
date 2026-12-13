@@ -31,4 +31,5 @@ public expect fun BoxScope.rememberMosaicSchedulesSidebar(
     onFailure: (Throwable) -> Unit,
     onCopyId: ((String, String) -> Unit)? = null,
     deleteEnabled: (AgentId) -> Boolean = { true },
+    onOpenInteractiveOverlay: () -> Unit = {},
 ): MosaicSchedulesCatalogRenderer

@@ -3,14 +3,19 @@ package io.github.stream29.kodex.cli.history
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.setValue
+import com.jakewharton.mosaic.focus.focusable
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.terminal.AnsiLevel
+import com.jakewharton.mosaic.terminal.KeyboardEvent
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.MosaicSnapshots
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Box
+import com.jakewharton.mosaic.ui.Column
+import com.jakewharton.mosaic.ui.Text
+import com.jakewharton.mosaic.ui.TextStyle
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
@@ -57,6 +62,33 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.nanoseconds
 
 val cleanEventViewTest by testSuite {
+    test("tool detail disclosure inverts when focused by Tab") {
+        runMosaicTest(MosaicSnapshots) {
+            setContentAndSnapshot {
+                Column(Modifier.width(40)) {
+                    Text("Before details", Modifier.focusable(autoFocus = true))
+                    ToolEventDetailsScope(TextStyle.Dim).section("Tool details") { Text("detail body") }
+                }
+            }
+            sendKeyEvent(KeyboardEvent(9))
+            var focused = draw().render(AnsiLevel.TRUECOLOR, false)
+            repeat(8) {
+                if ("\u001B[7m> Tool details" in focused) return@repeat
+                kotlinx.coroutines.withTimeoutOrNull(100) { awaitSnapshot() }
+                focused = draw().render(AnsiLevel.TRUECOLOR, false)
+            }
+            assertTrue("\u001B[7m> Tool details" in focused, focused)
+            sendKeyEvent(KeyboardEvent(13))
+            var opened = draw().render(AnsiLevel.NONE, false)
+            repeat(8) {
+                if ("detail body" in opened) return@repeat
+                kotlinx.coroutines.withTimeoutOrNull(100) { awaitSnapshot() }
+                opened = draw().render(AnsiLevel.NONE, false)
+            }
+            assertTrue("detail body" in opened, opened)
+        }
+    }
+
     test("stableMessagesRenderTheirOwnCleanModelContent") {
         runMosaicTest {
             assertEquals(

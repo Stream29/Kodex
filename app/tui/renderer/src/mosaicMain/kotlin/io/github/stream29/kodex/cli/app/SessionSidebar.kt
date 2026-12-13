@@ -41,6 +41,7 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
+import com.jakewharton.mosaic.ui.UnderlineStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import com.jakewharton.mosaic.ui.unit.IntSize
 import io.github.stream29.kodex.app.agent.contract.AgentTerminal
@@ -56,6 +57,7 @@ import io.github.stream29.kodex.cli.components.TuiContextMenu
 import io.github.stream29.kodex.cli.components.TuiDropdownMenu
 import io.github.stream29.kodex.cli.components.TuiDropdownState
 import io.github.stream29.kodex.cli.components.TuiDropdownTrigger
+import io.github.stream29.kodex.cli.components.TuiInteractionStyle
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.components.TuiPopupAnchorBounds
 import io.github.stream29.kodex.cli.components.TuiPopupMenuItem
@@ -77,6 +79,31 @@ import io.github.stream29.kodex.utils.terminaltext.takeFirstFittingTerminalWidth
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
 import kotlinx.coroutines.flow.StateFlow
 
+@Stable
+public actual class SessionSidebarResizeHandle public actual constructor() {
+    private var cancellation: (() -> Unit)? = null
+
+    public actual fun cancel(): Boolean {
+        val active = cancellation ?: return false
+        cancellation = null
+        active()
+        return true
+    }
+
+    internal fun begin(gesture: () -> Unit) {
+        cancel()
+        cancellation = gesture
+    }
+
+    internal fun finish(gesture: () -> Unit) {
+        if (cancellation === gesture) cancellation = null
+    }
+
+    internal fun cancel(gesture: () -> Unit) {
+        if (cancellation === gesture) cancel()
+    }
+}
+
 @Composable
 public actual fun SessionSidebar(
     side: SessionSidebarSide,
@@ -96,6 +123,9 @@ public actual fun SessionSidebar(
     onResize: (Int) -> Unit,
     onResizeEnd: (Int) -> Unit,
     bodyOverride: (@Composable (Int, Int) -> Unit)?,
+    resizeHandle: SessionSidebarResizeHandle?,
+    canResizeNow: () -> Boolean,
+    onResizeCancel: () -> Unit,
 ) {
     val hoverModifier = if (onHoverChanged == null) Modifier else Modifier.onPointerHover(
         onPointerEnter = { onHoverChanged(true) },
@@ -103,6 +133,7 @@ public actual fun SessionSidebar(
     )
     SessionSidebarFrame(
         side, columns, rows, hoverModifier, resizable, onResizeStart, onResize, onResizeEnd,
+        resizeHandle, canResizeNow, onResizeCancel,
     ) { contentColumns ->
         if (bodyOverride != null) {
             bodyOverride(contentColumns, rows)
@@ -134,6 +165,9 @@ public actual fun SessionSidebarFrame(
     onResizeStart: (Int) -> Unit,
     onResize: (Int) -> Unit,
     onResizeEnd: (Int) -> Unit,
+    resizeHandle: SessionSidebarResizeHandle?,
+    canResizeNow: () -> Boolean,
+    onResizeCancel: () -> Unit,
     content: @Composable (Int) -> Unit,
 ) {
     val contentColumns = (columns - SessionSidebarSplitterColumns).coerceAtLeast(0)
@@ -152,6 +186,9 @@ public actual fun SessionSidebarFrame(
                 onResizeStart = onResizeStart,
                 onResize = onResize,
                 onResizeEnd = onResizeEnd,
+                resizeHandle = resizeHandle,
+                canResizeNow = canResizeNow,
+                onResizeCancel = onResizeCancel,
             )
         }
         if (contentColumns > 0) content(contentColumns)
@@ -164,6 +201,9 @@ public actual fun SessionSidebarFrame(
                 onResizeStart = onResizeStart,
                 onResize = onResize,
                 onResizeEnd = onResizeEnd,
+                resizeHandle = resizeHandle,
+                canResizeNow = canResizeNow,
+                onResizeCancel = onResizeCancel,
             )
         }
     }
@@ -206,8 +246,24 @@ private fun SessionSidebarSplitter(
     onResizeStart: (Int) -> Unit,
     onResize: (Int) -> Unit,
     onResizeEnd: (Int) -> Unit,
+    resizeHandle: SessionSidebarResizeHandle?,
+    canResizeNow: () -> Boolean,
+    onResizeCancel: () -> Unit,
 ) {
-    val interaction = remember(side) { SessionSidebarSplitterInteraction() }
+    val handle = resizeHandle ?: remember { SessionSidebarResizeHandle() }
+    val interaction = remember(side, handle) { SessionSidebarSplitterInteraction() }
+    val notifyCancel = rememberUpdatedState(onResizeCancel)
+    val cancelGesture: () -> Unit = remember(interaction) {
+        {
+            interaction.dragStart = null
+            notifyCancel.value()
+        }
+    }
+    if (enabled) {
+        DisposableEffect(interaction) {
+            onDispose { handle.cancel(cancelGesture) }
+        }
+    }
     val stateBackground = when {
         interaction.dragStart != null -> TuiTheme.colorScheme.surfaceContainerActive
         enabled && interaction.hovered -> TuiTheme.colorScheme.surfaceContainerHover
@@ -223,7 +279,10 @@ private fun SessionSidebarSplitter(
                 onPointerExit = { interaction.hovered = false },
             )
             .onPointerEvent { event ->
-                if (!enabled && interaction.dragStart == null) return@onPointerEvent false
+                if (!enabled || !canResizeNow()) {
+                    handle.cancel(cancelGesture)
+                    return@onPointerEvent false
+                }
                 when (event.type) {
                     MouseEvent.Type.Press -> {
                         if (event.button != MouseEvent.Button.Left || event.shift) {
@@ -231,6 +290,7 @@ private fun SessionSidebarSplitter(
                         }
                         val pointerColumn = interaction.pointerColumn(event.position.x)
                             ?: return@onPointerEvent false
+                        handle.begin(cancelGesture)
                         interaction.dragStart = SessionSidebarDragStart(
                             pointerColumn = pointerColumn,
                             sidebarColumns = sidebarColumns,
@@ -250,7 +310,9 @@ private fun SessionSidebarSplitter(
                         val requested = interaction.requestedWidth(side, event.position.x)
                             ?: return@onPointerEvent false
                         onResize(requested)
+                        if (interaction.dragStart == null) return@onPointerEvent true
                         interaction.dragStart = null
+                        handle.finish(cancelGesture)
                         onResizeEnd(requested)
                         true
                     }
@@ -671,13 +733,15 @@ private class MosaicSessionSidebarRenderer(
             onSecondaryClick = { position -> origin.openingPosition = position; onOpenMenu() },
             modifier = Modifier.fillMaxWidth().tuiPopupAnchor(origin.anchor)
                 .onPointerHover(onPointerEnter = { onHoverChanged(true) }, onPointerExit = { onHoverChanged(false) }),
-        ) { _, hovered, pressed ->
+        ) { isFocused, hovered, pressed ->
             Column(Modifier.fillMaxWidth().background(SettingsDialogNavigationBackground)) {
                 EllipsizedText(
                     summary, color = if (running) SettingsDialogForeground else TuiTheme.colorScheme.onSurfaceVariant,
                     textStyle = tuiInteractionTextStyle(
                         hovered = hovered, pressed = pressed, idleTextStyle = if (running) TextStyle.Bold else TextStyle.Dim,
+                        focused = isFocused, interactionStyle = TuiInteractionStyle.PreserveColors,
                     ),
+                    underlineStyle = if (isFocused) UnderlineStyle.Straight else UnderlineStyle.Unspecified,
                 )
                 EllipsizedText(
                     "${preview.environmentName} (${preview.id.value})",

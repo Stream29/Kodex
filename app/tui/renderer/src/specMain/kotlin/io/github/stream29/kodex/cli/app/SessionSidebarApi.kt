@@ -41,6 +41,13 @@ public data class SessionSidebarColumns(
     public val right: Int,
 )
 
+/** Owns the active pointer gesture's synchronous cancellation, without taking keyboard focus. */
+@Stable
+public expect class SessionSidebarResizeHandle() {
+    /** Clears the active gesture and invokes its cancellation callback before returning. */
+    public fun cancel(): Boolean
+}
+
 /** Renders one independently configured side, borrowing its exact Agent and children. */
 @Composable
 public expect fun SessionSidebar(
@@ -61,9 +68,16 @@ public expect fun SessionSidebar(
     onResize: (Int) -> Unit = {},
     onResizeEnd: (Int) -> Unit = {},
     bodyOverride: (@Composable (Int, Int) -> Unit)? = null,
+    resizeHandle: SessionSidebarResizeHandle? = null,
+    canResizeNow: () -> Boolean = { true },
+    onResizeCancel: () -> Unit = {},
 ): Unit
 
-/** Hosts a sidebar body beside its existing resize splitter. [content] receives the body width. */
+/**
+ * Hosts a sidebar body beside its resize splitter. [content] receives the body width.
+ * [canResizeNow] is read at pointer dispatch, including captured input before the next layout.
+ * [onResizeCancel] must discard any preview and never persist it.
+ */
 @Composable
 public expect fun SessionSidebarFrame(
     side: SessionSidebarSide,
@@ -74,6 +88,9 @@ public expect fun SessionSidebarFrame(
     onResizeStart: (Int) -> Unit = {},
     onResize: (Int) -> Unit = {},
     onResizeEnd: (Int) -> Unit = {},
+    resizeHandle: SessionSidebarResizeHandle? = null,
+    canResizeNow: () -> Boolean = { true },
+    onResizeCancel: () -> Unit = {},
     content: @Composable (Int) -> Unit,
 ): Unit
 

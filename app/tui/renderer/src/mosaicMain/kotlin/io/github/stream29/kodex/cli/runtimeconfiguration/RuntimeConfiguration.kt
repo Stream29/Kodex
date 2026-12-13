@@ -46,9 +46,12 @@ public actual class RuntimeConfigurationDropdowns private constructor(
 
     public actual companion object {
         @Composable
-        public actual fun remember(owner: Any?): RuntimeConfigurationDropdowns = key(owner) {
-            val model = rememberTuiDropdownState()
-            val mode = rememberTuiDropdownState()
+        public actual fun remember(owner: Any?): RuntimeConfigurationDropdowns = remember(owner) {}
+
+        @Composable
+        public actual fun remember(owner: Any?, onOpenInteractiveOverlay: () -> Unit): RuntimeConfigurationDropdowns = key(owner) {
+            val model = rememberTuiDropdownState(onOpenInteractiveOverlay)
+            val mode = rememberTuiDropdownState(onOpenInteractiveOverlay)
             remember(model, mode) { RuntimeConfigurationDropdowns(model, mode) }
         }
     }

@@ -6,9 +6,11 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.BoxScope
@@ -18,12 +20,15 @@ import com.jakewharton.mosaic.ui.Text
 @Stable
 public actual class TuiDropdownState internal actual constructor() {
     internal val anchor: TuiPopupAnchor = TuiPopupAnchor()
+    internal var onExpand: State<() -> Unit>? = null
 
     /** Whether the associated menu is currently displayed. */
     public actual var expanded: Boolean by mutableStateOf(false)
         private set
 
     public actual fun expand() {
+        if (expanded) return
+        onExpand?.value?.invoke()
         expanded = true
     }
 
@@ -34,6 +39,12 @@ public actual class TuiDropdownState internal actual constructor() {
 
 @Composable
 public actual fun rememberTuiDropdownState(): TuiDropdownState = remember { TuiDropdownState() }
+
+@Composable
+public actual fun rememberTuiDropdownState(onExpand: () -> Unit): TuiDropdownState {
+    val callback = rememberUpdatedState(onExpand)
+    return remember { TuiDropdownState().also { it.onExpand = callback } }
+}
 
 @Composable
 public actual fun TuiDropdownTrigger(

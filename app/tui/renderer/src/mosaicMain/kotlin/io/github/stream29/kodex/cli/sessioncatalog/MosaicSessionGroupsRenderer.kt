@@ -28,6 +28,7 @@ import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.SubcomposeLayout
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
+import com.jakewharton.mosaic.ui.UnderlineStyle
 import com.jakewharton.mosaic.ui.unit.IntSize
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
@@ -43,6 +44,7 @@ import io.github.stream29.kodex.cli.components.LazyColumn
 import io.github.stream29.kodex.cli.components.LazyListState
 import io.github.stream29.kodex.cli.components.RunningIndicatorFrames
 import io.github.stream29.kodex.cli.components.TuiButton
+import io.github.stream29.kodex.cli.components.TuiInteractionStyle
 import io.github.stream29.kodex.cli.components.TuiPopup
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.components.TuiPopupAnchorBounds
@@ -71,11 +73,16 @@ public actual fun BoxScope.rememberMosaicSessionGroupsRenderer(
     columns: Int,
     modifier: Modifier,
     deleteEnabled: (AgentId) -> Boolean,
+    collapseOnEscape: Boolean,
+    onOpenInteractiveOverlay: () -> Unit,
 ): MosaicSessionGroupsRenderer {
     val width = rememberUpdatedState(columns.coerceAtLeast(0))
     val panelModifier = rememberUpdatedState(modifier)
     val canDelete = rememberUpdatedState(deleteEnabled)
-    return remember(this) { MosaicSessionGroupsRendererImpl(this, width, panelModifier, canDelete) }
+    val openOverlay = rememberUpdatedState(onOpenInteractiveOverlay)
+    return remember(this, collapseOnEscape) {
+        MosaicSessionGroupsRendererImpl(this, width, panelModifier, canDelete, collapseOnEscape) { openOverlay.value() }
+    }
 }
 
 private class MosaicSessionGroupsRendererImpl(
@@ -83,6 +90,8 @@ private class MosaicSessionGroupsRendererImpl(
     private val columns: State<Int>,
     private val panelModifier: State<Modifier>,
     private val canDelete: State<(AgentId) -> Boolean>,
+    private val collapseOnEscape: Boolean,
+    private val onOpenInteractiveOverlay: () -> Unit,
 ) : MosaicSessionGroupsRenderer {
     private val entryMenu = HostOverlaySlot()
     private var archiveMenu by mutableStateOf<ArchiveMenu?>(null)
@@ -140,12 +149,15 @@ private class MosaicSessionGroupsRendererImpl(
         Column(
             panelModifier.value.width(width).fillMaxHeight().background(TuiTheme.colorScheme.surfaceContainer)
                 .onKeyEvent { event ->
-                    if (onCollapse == null || event.key != "Escape" || event.alt || event.ctrl || event.shift) false
+                    if (!collapseOnEscape || onCollapse == null || event.key != "Escape" ||
+                        event.alt || event.ctrl || event.shift
+                    ) false
                     else { onCollapse(); true }
                 },
         ) {
             SessionsPanelHeader(title, width, onNewSession, panelMenuAnchor, onCollapse) {
                 if (panelMenuAnchor.isPlaced) {
+                    onOpenInteractiveOverlay()
                     pathHover = null
                     archiveMenu = ArchiveMenu(panelMenuAnchor, archived, scheduled, toggleScheduled,
                         { toggleArchived.value(!archived.value) })
@@ -196,6 +208,7 @@ private class MosaicSessionGroupsRendererImpl(
                                     onOpenContextMenu = { anchor, position ->
                                         val origin = MosaicCatalogOrigin(anchor, position) { listState.contains(row) }
                                         if (origin.isPlaced) {
+                                            onOpenInteractiveOverlay()
                                             pathHover = null
                                             onContextMenu(row, origin)
                                         }
@@ -233,7 +246,7 @@ private class MosaicSessionGroupsRendererImpl(
                 modifier = Modifier.weight(1f),
                 enabled = titleFits,
                 onClick = { onToggleEnvironment(row.environmentId) },
-            ) { _, hovered, pressed ->
+            ) { isFocused, hovered, pressed ->
                 val showSpinner = !row.expanded && row.hasRunning
                 val countSuffix = if (row.expanded) "" else " (${row.directoryCount})"
                 val label = (if (row.expanded) "▾ " else "▸ ") + runningIndicatorLabel(
@@ -244,7 +257,11 @@ private class MosaicSessionGroupsRendererImpl(
                 EllipsizedText(
                     value = label,
                     color = if (isWarning) colors.error else colors.onSurfaceVariant,
-                    textStyle = tuiInteractionTextStyle(hovered = hovered, pressed = pressed),
+                    textStyle = tuiInteractionTextStyle(
+                        hovered = hovered, pressed = pressed, focused = isFocused,
+                        interactionStyle = TuiInteractionStyle.PreserveColors,
+                    ),
+                    underlineStyle = if (isFocused) UnderlineStyle.Straight else UnderlineStyle.Unspecified,
                 )
             }
             if (newFits) {
@@ -277,7 +294,7 @@ private class MosaicSessionGroupsRendererImpl(
                 modifier = Modifier.weight(1f),
                 enabled = width > 0,
                 onClick = { onToggleTaskEnvironment(row.key) },
-            ) { _, hovered, pressed ->
+            ) { isFocused, hovered, pressed ->
                 val showSpinner = !row.expanded && row.hasRunning
                 val label = (if (row.expanded) "▾ " else "▸ ") + runningIndicatorLabel(
                     name = row.title.visiblePathText() + statusSuffix + countSuffix,
@@ -287,7 +304,11 @@ private class MosaicSessionGroupsRendererImpl(
                 EllipsizedText(
                     value = label,
                     color = if (isWarning) colors.error else colors.onSurfaceVariant,
-                    textStyle = tuiInteractionTextStyle(hovered = hovered, pressed = pressed),
+                    textStyle = tuiInteractionTextStyle(
+                        hovered = hovered, pressed = pressed, focused = isFocused,
+                        interactionStyle = TuiInteractionStyle.PreserveColors,
+                    ),
+                    underlineStyle = if (isFocused) UnderlineStyle.Straight else UnderlineStyle.Unspecified,
                 )
             }
         }
@@ -337,7 +358,7 @@ private class MosaicSessionGroupsRendererImpl(
                 ),
                 enabled = titleFits,
                 onClick = { onToggleGroup(row.key) },
-            ) { _, over, pressed ->
+            ) { isFocused, over, pressed ->
                 val showSpinner = !row.expanded && row.hasRunning
                 val title = (if (row.expanded) "▾ " else "▸ ") + runningIndicatorLabel(
                     name = row.title.visiblePathText(),
@@ -345,18 +366,24 @@ private class MosaicSessionGroupsRendererImpl(
                     frame = if (showSpinner) runningFrame.value else "",
                 )
                 val trailingLabel = row.subtitle?.takeIf(String::isNotBlank)?.let { " (${it.visiblePathText()})" }
+                val underline = if (isFocused) UnderlineStyle.Straight else UnderlineStyle.Unspecified
                 Layout(
                     content = {
                         EllipsizedText(
                             value = title,
                             color = colors.onSurface,
-                            textStyle = tuiInteractionTextStyle(hovered = over, pressed = pressed),
+                            textStyle = tuiInteractionTextStyle(
+                                hovered = over, pressed = pressed, focused = isFocused,
+                                interactionStyle = TuiInteractionStyle.PreserveColors,
+                            ),
+                            underlineStyle = underline,
                         )
                         if (trailingLabel != null) {
                             EllipsizedText(
                                 value = trailingLabel,
                                 color = colors.onSurfaceVariant,
                                 textStyle = TuiTheme.typography.supporting,
+                                underlineStyle = underline,
                             )
                         }
                     },

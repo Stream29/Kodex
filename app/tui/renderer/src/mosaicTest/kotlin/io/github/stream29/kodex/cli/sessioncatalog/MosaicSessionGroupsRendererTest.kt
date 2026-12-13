@@ -30,6 +30,49 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 val mosaicSessionGroupsRendererTest by testSuite {
+    test("catalog disclosures underline on colored surfaces and the limit action inverts") {
+        runMosaicTest {
+            setContentAndSnapshot {
+                TuiPopupHost(Modifier.width(60).height(8)) {
+                    val renderer = rememberMosaicSessionGroupsRenderer(columns = 34)
+                    renderer.Panel(
+                        listOf(
+                            SessionGroupRow.EnvironmentHeader("env", "Environment", EnvironmentStatus.Offline, true, false, 1),
+                            SessionGroupRow.TaskEnvironmentHeader(
+                                TaskSessionStatus.Idle, "env", "Task environment", EnvironmentStatus.Offline, true, false, 1,
+                            ),
+                            groupHeader().copy(
+                                subtitle = "2 sessions", environmentId = "env", environmentStatus = EnvironmentStatus.Offline,
+                            ),
+                            SessionGroupRow.Limit(null, 7),
+                        ),
+                        "Sessions", false, false, {}, null, null, {}, {}, {}, {}, { _, _ -> }, {}, {}, {}, {}, {}, null,
+                    )
+                }
+            }
+            // Options is initially focused by Mosaic.
+            kotlinx.coroutines.withTimeoutOrNull(100) { awaitSnapshot() }
+            for (label in listOf("Environment", "Task environment", "No directory", "Show more")) {
+                sendKeyEvent(KeyboardEvent(9))
+                val wantsInvert = label == "Show more"
+                var line = draw().render(AnsiLevel.TRUECOLOR, false).lines().single { label in it }
+                repeat(8) {
+                    val matched = if (wantsInvert) ("\u001B[7m" in line || ";7m" in line)
+                    else ("\u001B[4m" in line || ";4m" in line)
+                    if (matched) return@repeat
+                    kotlinx.coroutines.withTimeoutOrNull(100) { awaitSnapshot() }
+                    line = draw().render(AnsiLevel.TRUECOLOR, false).lines().single { label in it }
+                }
+                if (wantsInvert) {
+                    assertTrue("\u001B[7m" in line || ";7m" in line, line)
+                } else {
+                    assertTrue("\u001B[4m" in line || ";4m" in line, line)
+                    assertFalse("\u001B[7m" in line || ";7m" in line, line)
+                }
+            }
+        }
+    }
+
     test("group path hover wraps in the host beside the whole row and leaves its actions usable") {
         val path = "/group-hover/" + "abcdefghijklmnopqrstuvwxyz".repeat(2)
         val available = 80 - PanelWidth - 1

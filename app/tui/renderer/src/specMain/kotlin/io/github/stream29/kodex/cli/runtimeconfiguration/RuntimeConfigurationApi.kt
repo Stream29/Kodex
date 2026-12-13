@@ -18,6 +18,9 @@ public expect class RuntimeConfigurationDropdowns {
         /** Use the exact stable child as [owner]; switching targets discards all menu/focus state. */
         @Composable
         public fun remember(owner: Any?): RuntimeConfigurationDropdowns
+
+        @Composable
+        public fun remember(owner: Any?, onOpenInteractiveOverlay: () -> Unit): RuntimeConfigurationDropdowns
     }
 }
 

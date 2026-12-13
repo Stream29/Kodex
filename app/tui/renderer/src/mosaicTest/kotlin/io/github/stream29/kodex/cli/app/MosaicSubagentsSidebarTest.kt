@@ -52,7 +52,7 @@ val mosaicSubagentsSidebarTest by testSuite {
             setContentAndSnapshot {
                 TuiPopupHost(Modifier.width(84).height(22)) {
                     if (collapsed) Text("Panel closed") else {
-                        val renderer = rememberMosaicSessionGroupsRenderer(32)
+                        val renderer = rememberMosaicSessionGroupsRenderer(32, collapseOnEscape = false)
                         Box(Modifier.width(32).height(22)) {
                             MosaicSubagentsSidebar(model, 32, renderer, { collapsed = true }, { throw it }) {
                                 copies += terminalClipboardControlSequence(it.value.toString())
@@ -93,6 +93,9 @@ val mosaicSubagentsSidebarTest by testSuite {
             subagentsScreen("Child work", absent = "Finished child")
             assertFalse(model.showArchived.value)
 
+            sendKeyEvent(KeyboardEvent(27))
+            subagentsScreen("Child work")
+            assertFalse(collapsed)
             clickSubagent(subagentsScreen("[—]"), "[—]")
             subagentsScreen("Panel closed")
             assertEquals(listOf(true, false), model.visibility)
@@ -109,7 +112,7 @@ val mosaicSubagentsSidebarTest by testSuite {
             state.size.value = Terminal.Size(84, 22)
             setContentAndSnapshot {
                 TuiPopupHost(Modifier.width(84).height(22)) {
-                    val renderer = rememberMosaicSessionGroupsRenderer(32)
+                    val renderer = rememberMosaicSessionGroupsRenderer(32, collapseOnEscape = false)
                     MosaicSubagentsSidebar(model, 32, renderer, {}, { throw it })
                     renderer.Overlays()
                 }

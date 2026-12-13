@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.patch
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.terminal.AnsiLevel
+import com.jakewharton.mosaic.terminal.KeyboardEvent
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.MosaicSnapshots
 import com.jakewharton.mosaic.testing.TestMosaic
@@ -280,10 +281,27 @@ val patchToolEventViewTest by testSuite {
                 message = "Expected at most five Text nodes, found $textNodeCount",
             )
 
-            val afterSecondClick = click(x = 1, y = 202).draw().render(
+            sendKeyEvent(KeyboardEvent(9))
+            var focused = draw().render(AnsiLevel.TRUECOLOR, false)
+            repeat(8) {
+                if ("\u001B[7m> Show next 200 lines" in focused) return@repeat
+                kotlinx.coroutines.withTimeoutOrNull(100) { awaitSnapshot() }
+                focused = draw().render(AnsiLevel.TRUECOLOR, false)
+            }
+            assertTrue("\u001B[7m> Show next 200 lines" in focused, focused)
+            sendKeyEvent(KeyboardEvent(13))
+            var afterSecondClick = draw().render(
                 ansiLevel = AnsiLevel.NONE,
                 supportsKittyUnderlines = false,
             )
+            repeat(8) {
+                if ("(1601 remaining)" in afterSecondClick) return@repeat
+                kotlinx.coroutines.withTimeoutOrNull(100) { awaitSnapshot() }
+                afterSecondClick = draw().render(
+                    ansiLevel = AnsiLevel.NONE,
+                    supportsKittyUnderlines = false,
+                )
+            }
             assertEquals(403, afterSecondClick.lineSequence().count())
             assertTrue("(1601 remaining)" in afterSecondClick)
         }

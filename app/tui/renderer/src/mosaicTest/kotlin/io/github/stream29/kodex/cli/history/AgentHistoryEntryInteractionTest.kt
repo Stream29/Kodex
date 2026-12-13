@@ -436,6 +436,15 @@ val agentHistoryEntryInteractionTest by testSuite {
             if ("first line" !in rendered) rendered = awaitSnapshot()
             assertTrue("first line" in rendered)
 
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.Menu))
+            withTimeoutOrNull(100) { awaitSnapshot() }
+            val focused = draw().render(AnsiLevel.TRUECOLOR, false)
+            assertEquals(1, callbackCount)
+            for (body in listOf("first line", "second line")) {
+                val line = focused.lines().single { body in it }
+                assertFalse("\u001B[7m" in line || "\u001B[48;" in line, line)
+            }
+
             sendMouseEvent(
                 com.jakewharton.mosaic.terminal.MouseEvent(
                     6,
@@ -451,9 +460,9 @@ val agentHistoryEntryInteractionTest by testSuite {
                     com.jakewharton.mosaic.terminal.MouseEvent.Type.Release,
                 ),
             )
-            awaitSnapshot()
+            withTimeoutOrNull(100) { awaitSnapshot() }
 
-            assertEquals(1, callbackCount)
+            assertEquals(2, callbackCount)
             assertEquals(17, capturedIndex)
         }
     }

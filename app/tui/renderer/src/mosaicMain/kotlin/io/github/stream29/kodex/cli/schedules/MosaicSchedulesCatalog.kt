@@ -18,6 +18,7 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Spacer
 import com.jakewharton.mosaic.ui.Text
+import com.jakewharton.mosaic.ui.UnderlineStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
@@ -51,6 +52,7 @@ public actual fun BoxScope.rememberMosaicSchedulesSidebar(
     onFailure: (Throwable) -> Unit,
     onCopyId: ((String, String) -> Unit)?,
     deleteEnabled: (AgentId) -> Boolean,
+    onOpenInteractiveOverlay: () -> Unit,
 ): MosaicSchedulesCatalogRenderer {
     val report = rememberUpdatedState(onFailure)
     val collapse = rememberUpdatedState(onCollapse)
@@ -60,7 +62,8 @@ public actual fun BoxScope.rememberMosaicSchedulesSidebar(
     val names = rememberUpdatedState(labels)
     val copy = rememberUpdatedState(onCopyId)
     val canDelete = rememberUpdatedState(deleteEnabled)
-    return remember(this, viewModel) { SchedulesRenderer(this, viewModel, names, collapse, copy, canDelete) { report.value(it) } }
+    val openOverlay = rememberUpdatedState(onOpenInteractiveOverlay)
+    return remember(this, viewModel) { SchedulesRenderer(this, viewModel, names, collapse, copy, canDelete, openOverlay) { report.value(it) } }
 }
 
 private class SchedulesRenderer(
@@ -70,6 +73,7 @@ private class SchedulesRenderer(
     private val collapse: State<(() -> Unit)?>,
     private val copy: State<((String, String) -> Unit)?>,
     private val deleteEnabled: State<(AgentId) -> Boolean>,
+    private val openOverlay: State<() -> Unit>,
     private val onFailure: (Throwable) -> Unit,
 ) : MosaicSchedulesCatalogRenderer {
     private val overlays = HostOverlaySlot()
@@ -85,14 +89,17 @@ private class SchedulesRenderer(
             deleteEnabled = deleteEnabled.value,
         ) { state, actions ->
             val list = rememberLazyListState()
-            val options = rememberTuiDropdownState()
+            val options = rememberTuiDropdownState(openOverlay.value)
             val collapsedEnvironments = remember { mutableStateMapOf<String, Unit>() }
             val collapsedDirectories = remember { mutableStateMapOf<SessionGroupKey, Unit>() }
             fun openMenu(target: ScheduleRowTarget, anchor: TuiPopupAnchor, click: IntOffset?) {
                 val origin = MosaicCatalogOrigin(anchor, click) {
                     list.layoutInfo.visibleItemsInfo.any { it.key == target }
                 }
-                if (origin.isPlaced) menu = ScheduleMenu(target, origin)
+                if (origin.isPlaced) {
+                    openOverlay.value()
+                    menu = ScheduleMenu(target, origin)
+                }
             }
             val colors = TuiTheme.colorScheme
             Column(Modifier.fillMaxSize().background(colors.surfaceContainer)) {
@@ -122,6 +129,7 @@ private class SchedulesRenderer(
                             ScheduleGroupHeading(
                                 environmentName(environmentId) ?: "Unknown", environmentExpanded,
                                 Modifier.background(colors.surfaceContainerHigh),
+                                interactionStyle = TuiInteractionStyle.PreserveColors,
                             ) {
                                 if (environmentExpanded) collapsedEnvironments[environmentId] = Unit
                                 else collapsedEnvironments.remove(environmentId)
@@ -246,8 +254,14 @@ private class SchedulesRenderer(
                             }
                         }
                         is ScheduleRowTarget.Item -> {
-                            action("Edit…") { dialog = ScheduleDialog(target, it.title, checkNotNull(it.visibleItem(target.id)), false) }
-                            action("Delete…") { dialog = ScheduleDialog(target, it.title, checkNotNull(it.visibleItem(target.id)), true) }
+                            action("Edit…") {
+                                openOverlay.value()
+                                dialog = ScheduleDialog(target, it.title, checkNotNull(it.visibleItem(target.id)), false)
+                            }
+                            action("Delete…") {
+                                openOverlay.value()
+                                dialog = ScheduleDialog(target, it.title, checkNotNull(it.visibleItem(target.id)), true)
+                            }
                         }
                     }
                 }
@@ -280,11 +294,23 @@ private class SchedulesRenderer(
 }
 
 @Composable
-private fun ScheduleGroupHeading(title: String, expanded: Boolean, modifier: Modifier, onToggle: () -> Unit) {
-    TuiPressable(modifier = modifier.fillMaxWidth(), onClick = onToggle) { _, hovered, pressed ->
+private fun ScheduleGroupHeading(
+    title: String,
+    expanded: Boolean,
+    modifier: Modifier,
+    interactionStyle: TuiInteractionStyle = TuiInteractionStyle.TerminalInvert,
+    onToggle: () -> Unit,
+) {
+    TuiPressable(modifier = modifier.fillMaxWidth(), onClick = onToggle) { isFocused, hovered, pressed ->
         EllipsizedText(
             "${if (expanded) "▾" else "▸"} ${title.visiblePathText()}",
-            textStyle = tuiInteractionTextStyle(hovered = hovered, pressed = pressed),
+            color = TuiTheme.colorScheme.onSurface,
+            textStyle = tuiInteractionTextStyle(
+                hovered = hovered, pressed = pressed, focused = isFocused, interactionStyle = interactionStyle,
+            ),
+            underlineStyle = if (isFocused && interactionStyle == TuiInteractionStyle.PreserveColors) {
+                UnderlineStyle.Straight
+            } else UnderlineStyle.Unspecified,
         )
     }
 }

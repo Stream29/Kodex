@@ -160,6 +160,10 @@ public expect class TuiDropdownState internal constructor() {
 @Composable
 public expect fun rememberTuiDropdownState(): TuiDropdownState
 
+/** [onExpand] runs synchronously before a closed dropdown becomes expanded. */
+@Composable
+public expect fun rememberTuiDropdownState(onExpand: () -> Unit): TuiDropdownState
+
 /**
  * Renders a popup-menu trigger for [dropdownState].
  *

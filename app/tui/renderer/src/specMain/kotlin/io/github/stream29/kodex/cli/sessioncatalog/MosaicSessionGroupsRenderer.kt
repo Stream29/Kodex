@@ -18,4 +18,6 @@ public expect fun BoxScope.rememberMosaicSessionGroupsRenderer(
     columns: Int,
     modifier: Modifier = Modifier,
     deleteEnabled: (AgentId) -> Boolean = { true },
+    collapseOnEscape: Boolean = true,
+    onOpenInteractiveOverlay: () -> Unit = {},
 ): MosaicSessionGroupsRenderer

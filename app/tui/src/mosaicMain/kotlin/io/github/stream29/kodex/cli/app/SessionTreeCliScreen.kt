@@ -21,7 +21,9 @@ import androidx.compose.runtime.withFrameNanos
 import com.jakewharton.mosaic.LocalTerminalState
 import com.jakewharton.mosaic.animation.animateIntAsState
 import com.jakewharton.mosaic.focus.FocusRequester
+import com.jakewharton.mosaic.layout.KeyEvent
 import com.jakewharton.mosaic.layout.height
+import com.jakewharton.mosaic.layout.onPreviewKeyEvent
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.Box
@@ -122,10 +124,22 @@ public actual fun SessionTreeCliScreen(
     val rows = (terminal.size.rows - 1 - reservedRows.coerceAtLeast(0)).coerceAtLeast(1)
     LaunchedEffect(sidebarSettings, columns) { sidebarSettings.initializeViewport(columns) }
     val scope = rememberCoroutineScope()
+    val leftResizeHandle = remember { SessionSidebarResizeHandle() }
+    val rightResizeHandle = remember { SessionSidebarResizeHandle() }
     var leftSidebarResizing by remember { mutableStateOf(false) }
     var leftSidebarResizeColumns by remember { mutableStateOf<Int?>(null) }
     var rightSidebarResizing by remember { mutableStateOf(false) }
     var rightSidebarResizeColumns by remember { mutableStateOf<Int?>(null) }
+    fun cancelSidebarResizes(): Boolean {
+        val left = leftResizeHandle.cancel()
+        val right = rightResizeHandle.cancel()
+        return left || right
+    }
+    // The view model can publish a popup independently of this composition. Observe its lifetime
+    // without waiting for layout, and also read the live value before handling captured input.
+    LaunchedEffect(viewModel.popup) {
+        viewModel.popup.collect { if (it != ApplicationPopupState.Closed) cancelSidebarResizes() }
+    }
     val tabMenu = (overlays.menu as? ApplicationOverlayMenu.Tab)?.opening
     val historyMenu = (overlays.menu as? ApplicationOverlayMenu.History)?.opening
     val leftSidebarPreferredColumns =
@@ -163,7 +177,43 @@ public actual fun SessionTreeCliScreen(
     val currentComposerFocusRequester by rememberUpdatedState(composerFocusRequester)
     val activeNewSession = if (navigation.selection == ApplicationTabSelection.NewSession) viewModel.newSession else null
     val runtimeConfiguration = selectedAgent?.runtimeConfiguration ?: activeNewSession?.runtimeConfiguration
-    val runtimeDropdowns = RuntimeConfigurationDropdowns.remember(runtimeConfiguration)
+    val runtimeDropdowns = RuntimeConfigurationDropdowns.remember(runtimeConfiguration) { cancelSidebarResizes() }
+
+    fun canResize(side: SessionSidebarSide, renderedWindow: ToolWindowId?): Boolean {
+        val currentSettings = sidebarSettings.state.value
+        val selectedWindow = when (side) {
+            SessionSidebarSide.Left -> currentSettings.activeLeft
+            SessionSidebarSide.Right -> currentSettings.activeRight
+        }
+        val currentLeft = currentSettings.activeLeft
+        val currentRight = currentSettings.activeRight
+        val liveColumns = resolveSessionSidebarColumns(
+            columns = columns,
+            leftColumns = when (currentLeft) {
+                ToolWindowId.Sessions, ToolWindowId.Tasks, ToolWindowId.Schedules ->
+                    leftSidebarResizeColumns ?: currentSettings.leftWidth
+                else -> 0
+            },
+            rightColumns = when (currentRight) {
+                ToolWindowId.HistoryIndex, ToolWindowId.TerminalSessions, ToolWindowId.Subagents ->
+                    rightSidebarResizeColumns ?: currentSettings.rightWidth
+                else -> 0
+            },
+        )
+        val (width, opposite) = when (side) {
+            SessionSidebarSide.Left -> liveColumns.left to liveColumns.right
+            SessionSidebarSide.Right -> liveColumns.right to liveColumns.left
+        }
+        return renderedWindow != null && selectedWindow == renderedWindow &&
+            width > SessionSidebarSplitterColumns && clampSessionSidebarResize(columns, opposite, width) != null &&
+            viewModel.popup.value == ApplicationPopupState.Closed && overlays.menu == null &&
+            !runtimeDropdowns.model.expanded && !runtimeDropdowns.requestUserInputMode.expanded
+    }
+
+    fun openMenu(menu: ApplicationOverlayMenu) {
+        cancelSidebarResizes()
+        overlays.openMenu(menu)
+    }
 
     fun runWindowCommand(command: suspend () -> Unit) {
         scope.launch {
@@ -178,6 +228,10 @@ public actual fun SessionTreeCliScreen(
     }
 
     fun collapseWindow(side: ToolWindowSide) {
+        when (side) {
+            ToolWindowSide.Left -> leftResizeHandle.cancel()
+            ToolWindowSide.Right -> rightResizeHandle.cancel()
+        }
         if (side == ToolWindowSide.Right) overlays.clearSide(SessionSidebarSide.Right)
         runWindowCommand {
             sidebarSettings.collapse(side)
@@ -253,12 +307,19 @@ public actual fun SessionTreeCliScreen(
             ) key(activeLeft) {
                 rememberMosaicSessionGroupsRenderer(
                     columns = (leftSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0),
+                    modifier = Modifier,
                     deleteEnabled = deleteEnabled,
+                    collapseOnEscape = true,
+                    onOpenInteractiveOverlay = { cancelSidebarResizes() },
                 )
             } else null
             val subagentsRenderer = if (rightPanelVisible && subagentsSelected) {
                 rememberMosaicSessionGroupsRenderer(
                     columns = (rightSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0),
+                    modifier = Modifier,
+                    deleteEnabled = { true },
+                    collapseOnEscape = false,
+                    onOpenInteractiveOverlay = { cancelSidebarResizes() },
                 )
             } else null
             val schedulesRenderer = if (leftPanelVisible && activeLeft == ToolWindowId.Schedules) {
@@ -270,20 +331,27 @@ public actual fun SessionTreeCliScreen(
                         onFailure = onOperationFailure,
                         onCopyId = copyText,
                         deleteEnabled = deleteEnabled,
+                        onOpenInteractiveOverlay = { cancelSidebarResizes() },
                     )
                 }
             } else null
-            Column(modifier = Modifier.width(columns).height(rows)) {
+            Column(modifier = Modifier.width(columns).height(rows).onPreviewKeyEvent { event ->
+                event == Escape && cancelSidebarResizes()
+            }) {
                 MosaicApplicationTabBar(
                     viewModel = viewModel,
                     navigation = navigation,
                     tabs = tabProjection,
                     columns = columns,
                     onOperationFailure = onOperationFailure,
-                    onOpenTabMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
+                    onOpenTabMenu = { openMenu(ApplicationOverlayMenu.Tab(it)) },
                 )
                 if (rows >= ApplicationTopBarRows) {
                     ToolWindowBar(terminal.size.columns, activeLeft, activeRight, onToggle = { id ->
+                        when (id.side) {
+                            ToolWindowSide.Left -> leftResizeHandle.cancel()
+                            ToolWindowSide.Right -> rightResizeHandle.cancel()
+                        }
                         if (id.side == ToolWindowSide.Right) overlays.clearSide(SessionSidebarSide.Right)
                         runWindowCommand {
                             sidebarSettings.toggle(id)
@@ -298,12 +366,20 @@ public actual fun SessionTreeCliScreen(
                                 side = SessionSidebarSide.Left,
                                 columns = leftSidebarColumns,
                                 rows = contentRows,
+                                modifier = Modifier,
+                                resizeHandle = leftResizeHandle,
+                                canResizeNow = { canResize(SessionSidebarSide.Left, activeLeft) },
+                                onResizeCancel = {
+                                    leftSidebarResizing = false
+                                    leftSidebarResizeColumns = null
+                                },
                                 resizable = clampSessionSidebarResize(
                                     columns = columns,
                                     oppositeColumns = rightSidebarColumns,
                                     requestedColumns = leftSidebarColumns,
                                 ) != null,
                                 onResizeStart = { currentColumns ->
+                                    rightResizeHandle.cancel()
                                     val accepted = clampSessionSidebarResize(
                                         columns = columns,
                                         oppositeColumns = rightSidebarColumns,
@@ -414,7 +490,7 @@ public actual fun SessionTreeCliScreen(
                                             dropdowns = runtimeDropdowns,
                                             composerFocusRequester = composerFocusRequester,
                                             onOpenHistoryEntryContextMenu = { generation, storageIndex, item, anchor, position ->
-                                                overlays.openMenu(ApplicationOverlayMenu.History(ApplicationHistoryMenuOpening(
+                                                openMenu(ApplicationOverlayMenu.History(ApplicationHistoryMenuOpening(
                                                     tab = selected,
                                                     agent = agent,
                                                     generation = generation,
@@ -446,6 +522,13 @@ public actual fun SessionTreeCliScreen(
                                 selectedAgent = selectedAgent,
                                 columns = rightSidebarColumns,
                                 rows = contentRows,
+                                onHoverChanged = null,
+                                resizeHandle = rightResizeHandle,
+                                canResizeNow = { canResize(SessionSidebarSide.Right, activeRight) },
+                                onResizeCancel = {
+                                    rightSidebarResizing = false
+                                    rightSidebarResizeColumns = null
+                                },
                                 onToggleExpanded = { collapseWindow(ToolWindowSide.Right) },
                                 onShellSessionHoverChanged = ::updateShellSessionRowHover,
                                 onOpenShellSessionOutput = { request ->
@@ -453,6 +536,7 @@ public actual fun SessionTreeCliScreen(
                                     val opening = mosaicShellMenu(request)
                                     if (agent != null) {
                                         mosaicShellOutputPlacement(opening)?.let { placement ->
+                                            cancelSidebarResizes()
                                             overlays.openDirectShellOutput(
                                                 ApplicationOverlayMenu.Shell(SessionSidebarSide.Right, opening),
                                                 agent,
@@ -462,11 +546,11 @@ public actual fun SessionTreeCliScreen(
                                     }
                                 },
                                 onOpenShellSessionMenu = { request ->
-                                    overlays.openMenu(ApplicationOverlayMenu.Shell(SessionSidebarSide.Right, mosaicShellMenu(request)))
+                                    openMenu(ApplicationOverlayMenu.Shell(SessionSidebarSide.Right, mosaicShellMenu(request)))
                                 },
                                 onHistoryIndexHoverChanged = ::updateHistoryIndexRowHover,
                                 onOpenHistoryIndexMenu = { request ->
-                                    overlays.openMenu(ApplicationOverlayMenu.Index(SessionSidebarSide.Right, mosaicIndexMenu(request)))
+                                    openMenu(ApplicationOverlayMenu.Index(SessionSidebarSide.Right, mosaicIndexMenu(request)))
                                 },
                                 bodyOverride = if (subagentsRenderer != null) { width, _ ->
                                     MosaicSubagentsSidebar(
@@ -480,6 +564,7 @@ public actual fun SessionTreeCliScreen(
                                     requestedColumns = rightSidebarColumns,
                                 ) != null,
                                 onResizeStart = { currentColumns ->
+                                    leftResizeHandle.cancel()
                                     val accepted = clampSessionSidebarResize(
                                         columns = columns,
                                         oppositeColumns = leftSidebarColumns,
@@ -606,3 +691,4 @@ public actual fun SessionTreeCliScreen(
 }
 
 private const val ApplicationTopBarRows: Int = 2
+private val Escape = KeyEvent("Escape")

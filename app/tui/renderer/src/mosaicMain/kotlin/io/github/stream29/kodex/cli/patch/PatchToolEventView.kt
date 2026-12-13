@@ -151,7 +151,7 @@ private fun PatchShowMore(
                 },
                 modifier = Modifier.fillMaxWidth(),
                 enabled = remainingLineCount > 0,
-            ) { _, isHovered, isPressed ->
+            ) { isFocused, isHovered, isPressed ->
                 WrappedPatchText(
                     value = "> Show next ${minOf(DefaultPatchLinePageSize, remainingLineCount)} lines" +
                         " ($remainingLineCount remaining)",
@@ -160,6 +160,7 @@ private fun PatchShowMore(
                         hovered = isHovered,
                         pressed = isPressed,
                         idleTextStyle = TextStyle.Dim,
+                        focused = isFocused,
                     ),
                 )
             }

@@ -99,11 +99,11 @@ internal class ToolEventDetailsScope(private val detailStyle: TextStyle) {
         val expanded by expandedState
         TuiPressable(
             onClick = { expandedState.value = !expanded }, modifier = Modifier.fillMaxWidth(),
-        ) { _, isHovered, isPressed ->
+        ) { isFocused, isHovered, isPressed ->
             WrappedHistoryText(
                 "${if (expanded) "v" else ">"} $label",
                 textStyle = tuiInteractionTextStyle(
-                    hovered = isHovered, pressed = isPressed, idleTextStyle = detailStyle,
+                    hovered = isHovered, pressed = isPressed, idleTextStyle = detailStyle, focused = isFocused,
                 ),
             )
         }

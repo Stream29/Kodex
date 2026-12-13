@@ -9,6 +9,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import com.jakewharton.mosaic.layout.height
+import com.jakewharton.mosaic.layout.KeyEvent
+import com.jakewharton.mosaic.layout.onPreviewKeyEvent
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.terminal.AnsiLevel
@@ -812,6 +814,83 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
         assertEquals(14, columns)
     }
 
+    for (side in SessionSidebarSide.entries) {
+        test("$side splitter clears preview and commit in the same Escape/Drag/Release batch") {
+            val handle = SessionSidebarResizeHandle()
+            val resized = mutableListOf<Int>()
+            val committed = mutableListOf<Int>()
+            var cancelled = 0
+            val x = if (side == SessionSidebarSide.Left) 7 else 0
+            val moved = if (side == SessionSidebarSide.Left) 11 else 4
+            val scheme = DefaultTuiColorScheme
+            val ansi = SnapshotStrategy { mosaic -> mosaic.draw().render(AnsiLevel.TRUECOLOR, false) }
+            runMosaicTest(ansi) {
+                setContentAndSnapshot {
+                    TuiTheme(colorScheme = scheme) {
+                        Column(Modifier.onPreviewKeyEvent { it == KeyEvent("Escape") && handle.cancel() }) {
+                            SessionSidebarFrame(
+                                side, 8, 2, resizeHandle = handle, onResize = { resized += it },
+                                onResizeEnd = { committed += it }, onResizeCancel = { cancelled++ },
+                            ) { width -> Text("", Modifier.width(width)) }
+                        }
+                    }
+                }
+                sendMouseEvent(MouseEvent(x, 1, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                val dragging = awaitSnapshot()
+                assertTrue(scheme.surfaceContainerActive.backgroundEscape() in dragging, dragging)
+                sendKeyEvent(KeyboardEvent(27))
+                sendMouseEvent(MouseEvent(moved, 1, MouseEvent.Type.Drag, MouseEvent.Button.Left))
+                sendMouseEvent(MouseEvent(moved, 1, MouseEvent.Type.Release))
+                val stopped = awaitSnapshot()
+                assertFalse(scheme.surfaceContainerActive.backgroundEscape() in stopped, stopped)
+                assertEquals(1, cancelled)
+                assertTrue(resized.isEmpty())
+                assertTrue(committed.isEmpty())
+                assertFalse(handle.cancel())
+            }
+        }
+    }
+
+    for (unmount in listOf(false, true)) {
+        test("splitter cannot commit an old gesture after ${if (unmount) "unmount" else "disable"}") {
+            val handle = SessionSidebarResizeHandle()
+            val resized = mutableListOf<Int>()
+            val committed = mutableListOf<Int>()
+            var cancelled by mutableStateOf(0)
+            var available by mutableStateOf(true)
+            runMosaicTest {
+                setContentAndSnapshot {
+                    Row {
+                        if (!unmount || available) {
+                            SessionSidebarFrame(
+                                SessionSidebarSide.Left, 8, 2, resizable = available, resizeHandle = handle,
+                                onResize = { resized += it }, onResizeEnd = { committed += it },
+                                onResizeCancel = { cancelled++ },
+                            ) { width -> Text("", Modifier.width(width)) }
+                        }
+                        Text("Cancelled: $cancelled")
+                    }
+                }
+                sendMouseEvent(MouseEvent(7, 1, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                awaitSnapshot()
+                available = false
+                awaitSnapshotContaining("Cancelled: 1")
+                assertFalse(handle.cancel())
+                available = true
+                awaitSnapshot()
+                sendMouseEvent(MouseEvent(11, 1, MouseEvent.Type.Drag, MouseEvent.Button.Left))
+                sendMouseEvent(MouseEvent(11, 1, MouseEvent.Type.Release))
+                // A fresh gesture also flushes the old tail and must be the only one to commit.
+                sendMouseEvent(MouseEvent(7, 1, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                sendMouseEvent(MouseEvent(11, 1, MouseEvent.Type.Release))
+                kotlinx.coroutines.withTimeoutOrNull(150) { awaitSnapshot() }
+                assertEquals(listOf(12), resized)
+                assertEquals(listOf(12), committed)
+                assertEquals(1, cancelled)
+            }
+        }
+    }
+
     test("shiftDragIsNotConsumedByTheSplitter") {
         val events = mutableListOf<Int>()
         runMosaicTest {
@@ -941,6 +1020,17 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                 assertEquals(2, Regex("● second").findAll(both).count(), both)
                 assertTrue(both.indexOf("● second") < both.indexOf("● first"), both)
                 assertTrue("Running" in both && "Recent" in both && "[killed] retained" in both, both)
+                for (title in listOf("● second", "[killed] retained")) {
+                    val row = both.lines().indexOfFirst { title in it }
+                    val column = both.lines()[row].indexOf(title) + 2
+                    // Release outside the row to leave focus without activating Open output.
+                    sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                    sendMouseEvent(MouseEvent(43, row, MouseEvent.Type.Release))
+                    awaitSnapshot()
+                    val line = draw().render(AnsiLevel.TRUECOLOR, false).lines()[row]
+                    assertTrue(";4m" in line || "\u001B[4m" in line, line)
+                    assertFalse("\u001B[7m" in line || ";7m" in line || "\u001B[7;" in line, line)
+                }
                 first.lifecycle.value = TerminalLifecycle.Exited(7)
                 val recent = awaitSnapshotContaining("[exit 7] first")
                 assertEquals(2, Regex("● second").findAll(recent).count(), recent)

@@ -5,6 +5,7 @@ import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.terminal.AnsiLevel
+import com.jakewharton.mosaic.terminal.KeyboardEvent
 import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.terminal.PasteEvent
 import com.jakewharton.mosaic.terminal.Terminal
@@ -38,6 +39,34 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Instant
 
 val mosaicSchedulesCatalogTest by testSuite {
+    test("schedule heading focus underlines the colored environment and inverts the directory") {
+        val catalog = RecordingSchedulesCatalog(group(1, "Planning", schedule(10, "Morning check")))
+        runMosaicTest {
+            state.size.value = Terminal.Size(90, 28)
+            setContentAndSnapshot { CatalogScene(catalog) }
+            withTimeoutOrNull(100) { awaitSnapshot() }
+            sendKeyEvent(KeyboardEvent(9)) // Environment
+            var environment = draw().render(AnsiLevel.TRUECOLOR, false).lines().single { "▾ Unknown" in it }
+            repeat(8) {
+                if ("\u001B[4m" in environment || ";4m" in environment) return@repeat
+                withTimeoutOrNull(100) { awaitSnapshot() }
+                environment = draw().render(AnsiLevel.TRUECOLOR, false).lines().single { "▾ Unknown" in it }
+            }
+            assertTrue("\u001B[4m" in environment || ";4m" in environment, environment)
+            assertFalse("\u001B[7m" in environment || ";7m" in environment, environment)
+
+            sendKeyEvent(KeyboardEvent(9)) // Directory
+            var directory = draw().render(AnsiLevel.TRUECOLOR, false).lines().single { "/workspace" in it }
+            repeat(8) {
+                if ("\u001B[7m" in directory || ";7m" in directory) return@repeat
+                withTimeoutOrNull(100) { awaitSnapshot() }
+                directory = draw().render(AnsiLevel.TRUECOLOR, false).lines().single { "/workspace" in it }
+            }
+            assertTrue("\u001B[7m" in directory || ";7m" in directory, directory)
+            assertFalse("\u001B[4m" in directory, directory)
+        }
+    }
+
     test("renders ordered groups and entries, collapses, filters, and opens the exact target") {
         val first = schedule(10, "Earlier trigger")
         val second = schedule(11, "Later trigger", cron = "0 9 * * *")
