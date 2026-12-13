@@ -20,6 +20,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.app.cloudbackend.AgentCliHostKey
@@ -128,12 +129,23 @@ internal interface CliCoreBackend {
     ): EnvironmentTerminalOutputResult
     suspend fun killEnvironmentTerminal(host: AgentCliHostKey?, ref: EnvironmentTerminalRef)
 
-    // --- AskUser (non-wait) ---
+    // --- AskUser ---
     suspend fun createAskUser(
         agentId: AgentId,
         arguments: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SteerTurn,
     ): AskUserEntry
+    suspend fun createAskUserWithEpoch(
+        agentId: AgentId,
+        arguments: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode = AskUserDeliveryMode.SynchronousCli,
+    ): Pair<AskUserEntry, RevertClock>
+    suspend fun readAskUserAtCurrentEpoch(agentId: AgentId, askId: AskId): Pair<AskUserEntry, RevertClock>?
+    suspend fun readAskUserAtEpoch(
+        agentId: AgentId,
+        askId: AskId,
+        expectedRevertClock: RevertClock,
+    ): AskUserEntry?
     suspend fun listAskUsers(agentId: AgentId): List<AskUserEntry>
     suspend fun submitAskUserAnswer(
         agentId: AgentId,

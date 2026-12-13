@@ -102,7 +102,6 @@ val stateFileSystemPublicationTest by testSuite {
                     networkRelease.complete(Unit)
                     writer?.cancelAndJoin()
                     compacting.cancelAndJoin()
-                    execution.provider.close()
                 }
             }
         }

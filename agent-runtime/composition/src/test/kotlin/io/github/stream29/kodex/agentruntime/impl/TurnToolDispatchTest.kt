@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentruntime.impl
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
@@ -73,14 +74,18 @@ val turnToolDispatchTest by testSuite {
             val plan = pendingPlan("plan")
             var samples = 0
             mockOpenAiClient {}.use { client ->
-                val provider = completingProvider(ResponsesLlmProvider(client)) {
+                val provider = object : ScriptedProvider({ turn ->
                     if (++samples == 1) {
                         commit(currentFrontier(), listOf(UnstableSnapshot(listOf(plan))))
                         RequestFinish.Continue
                     } else {
                         assertEquals(emptyList(), storage.getUnstableAtOrNull(storage.latestIndex()))
+                        assertEquals(ContinuationObligation.SettledWork, turn.continuationObligation)
                         RequestFinish.Finish
                     }
+                }) {
+                    override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Int =
+                        ResponsesLlmProvider(client).completeToolCall(host, completed)
                 }
                 updatePlanTool().use { tool ->
                     fixture(provider, tools = listOf(tool)) { f ->

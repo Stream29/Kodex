@@ -28,6 +28,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.app.cloudbackend.AgentCliHostKey
@@ -840,6 +841,7 @@ internal class FakeCliCoreBackend : CliCoreBackend {
     )
 
     private val asksByAgent = mutableMapOf<AgentId, MutableList<AskUserEntry>>()
+    private val revertClockByAgent = mutableMapOf<AgentId, RevertClock>()
     private val schedules = mutableMapOf<Long, ScheduleRecord>()
     private var nextScheduleId = 100L
 
@@ -1058,9 +1060,31 @@ internal class FakeCliCoreBackend : CliCoreBackend {
     ): AskUserEntry {
         lastAskCreateAgent = agentId
         val list = asksByAgent.getOrPut(agentId, ::mutableListOf)
-        val entry = AskUserEntry(AskId(list.size + 1), arguments, createdAt = FixedNow)
+        val entry = AskUserEntry(AskId(list.size + 1), arguments, deliveryMode = deliveryMode, createdAt = FixedNow)
         list += entry
         return entry
+    }
+
+    override suspend fun createAskUserWithEpoch(
+        agentId: AgentId,
+        arguments: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode,
+    ): Pair<AskUserEntry, RevertClock> =
+        createAskUser(agentId, arguments, deliveryMode) to revertClockByAgent.getOrDefault(agentId, RevertClock(1L))
+
+    override suspend fun readAskUserAtCurrentEpoch(agentId: AgentId, askId: AskId): Pair<AskUserEntry, RevertClock>? {
+        val entry = asksByAgent[agentId]?.firstOrNull { it.askId == askId } ?: return null
+        return entry to revertClockByAgent.getOrDefault(agentId, RevertClock(1L))
+    }
+
+    override suspend fun readAskUserAtEpoch(
+        agentId: AgentId,
+        askId: AskId,
+        expectedRevertClock: RevertClock,
+    ): AskUserEntry? {
+        val current = revertClockByAgent.getOrDefault(agentId, RevertClock(1L))
+        if (current != expectedRevertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
+        return asksByAgent[agentId]?.firstOrNull { it.askId == askId }
     }
 
     override suspend fun listAskUsers(agentId: AgentId): List<AskUserEntry> = asksByAgent[agentId].orEmpty()

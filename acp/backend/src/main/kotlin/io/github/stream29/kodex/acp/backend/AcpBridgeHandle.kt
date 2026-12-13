@@ -9,29 +9,76 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import java.util.UUID
 
 private val AcpHandleLogger = KotlinLogging.logger {}
 private const val CancelWriteTimeoutMs = 3_000L
+private const val CancelTotalBudgetMs = 8_000L
 private const val MaxNormalizedAskCalls = 256
+private val FastCancelBackoffMs = longArrayOf(0L, 100L, 600L, 1_800L)
+private val SteadyCancelBackoffMs = longArrayOf(0L, 1_200L, 3_500L)
+
+/**
+ * Thrown when an online ACP prompt exceeds the cooperative cancellation response budget (8 s)
+ * after durable quarantine and bridge retirement, and no ordinary control remains to drain.
+ *
+ * Deliberately NOT a [RecoverableTurnInterruptionException] and NOT matched by
+ * [AcpBridgeHandle.isDisconnectError], so the turn runner settles a durable `StableError`
+ * without triggering offline Watchdog recovery or launching a phantom follow-up prompt.
+ */
+public class AcpCancelTimeoutException(
+    public val externalSessionId: String,
+    message: String = "ACP cancellation for session '$externalSessionId' timed out after $CancelTotalBudgetMs ms.",
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
+internal class AcpCancelWriteFailedException(
+    public val externalSessionId: String,
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
+private class AcpCancelBudgetExpiredInternal : CancellationException("ACP cancellation budget expired.")
+
+internal sealed interface AcpPromptOutcome {
+    data object NotSent : AcpPromptOutcome
+
+    data class Completed(
+        val result: AcpV1PromptResult,
+        val preemptionWon: Boolean,
+        val cancelWritesEntered: Int,
+        val dirtyCancelExit: Boolean,
+        val quarantinedBeforeResend: Boolean,
+        val disconnectedUnexpectedly: Boolean,
+    ) : AcpPromptOutcome
+
+    data class TimedOut(
+        val externalSessionId: String,
+        val quarantined: Boolean,
+        val disconnectedUnexpectedly: Boolean,
+    ) : AcpPromptOutcome
+}
 
 /** Thrown when the configured ACP client profile was deleted or cannot be resolved. */
 public class AcpClientUnavailableException(
@@ -98,6 +145,7 @@ public class AcpBridgeHandle(
     private val loadAgentPath: suspend () -> List<Int> = { listOfNotNull(agentId?.value) },
     private val registryManaged: Boolean = false,
     private val expectedGeneration: Long? = null,
+    private val monotonicTimeMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : AutoCloseable {
     private val mutex = Mutex()
     // The RPC reader must not wait for the operation mutex: it delivers the responses its owner awaits.
@@ -131,6 +179,16 @@ public class AcpBridgeHandle(
         val externalSessionId: String,
         val bridge: AcpV1Bridge,
         val identity: Any,
+    ) {
+        var plannedRetirement: Boolean = false
+        var disconnectedUnexpectedly: Boolean = false
+        var activePromptGate: AcpV1Bridge.PromptRpcGate? = null
+    }
+
+    private class ActiveUpdateHandler(
+        val attachmentIdentity: Any?,
+        val gate: AcpV1Bridge.PromptRpcGate?,
+        val handler: suspend (AcpV1SessionUpdate) -> Unit,
     )
 
     @Volatile
@@ -138,8 +196,7 @@ public class AcpBridgeHandle(
 
     private var lastDisconnect: Pair<String, Throwable>? = null
 
-    @Volatile
-    private var updateHandler: (suspend (AcpV1SessionUpdate) -> Unit)? = null
+    private var activeUpdateHandler: ActiveUpdateHandler? = null
 
     private val mutableSessionConfig = MutableStateFlow<AcpSessionConfigSnapshot?>(null)
     public val sessionConfig: StateFlow<AcpSessionConfigSnapshot?> = mutableSessionConfig.asStateFlow()
@@ -155,7 +212,44 @@ public class AcpBridgeHandle(
     }
 
     public fun setUpdateHandler(handler: (suspend (AcpV1SessionUpdate) -> Unit)?) {
-        updateHandler = handler
+        synchronized(attachmentStateLock) {
+            if (handler == null) {
+                if (activeUpdateHandler?.gate == null) activeUpdateHandler = null
+            } else {
+                activeUpdateHandler = ActiveUpdateHandler(attachmentIdentity = null, gate = null, handler = handler)
+            }
+        }
+    }
+
+    private fun registerPromptUpdateHandler(
+        identity: Any,
+        gate: AcpV1Bridge.PromptRpcGate,
+        handler: suspend (AcpV1SessionUpdate) -> Unit,
+    ) {
+        synchronized(attachmentStateLock) {
+            activeUpdateHandler = ActiveUpdateHandler(identity, gate, handler)
+        }
+        gate.setOnCloseHandler {
+            synchronized(attachmentStateLock) {
+                if (activeUpdateHandler?.gate === gate) activeUpdateHandler = null
+            }
+        }
+    }
+
+    private fun clearPromptUpdateHandler(gate: AcpV1Bridge.PromptRpcGate) {
+        synchronized(attachmentStateLock) {
+            if (activeUpdateHandler?.gate === gate) activeUpdateHandler = null
+        }
+    }
+
+    internal fun currentAttachmentIdentity(externalSessionId: String): Any? =
+        synchronized(attachmentStateLock) {
+            attachment?.takeIf { it.externalSessionId == externalSessionId && isAttachmentCurrent(it) }?.identity
+        }
+
+    internal fun closeAttachmentIfMatches(expectedIdentity: Any?, planned: Boolean) {
+        if (expectedIdentity == null) return
+        closeAttachmentLocked(expectedIdentity = expectedIdentity, planned = planned)
     }
 
     private fun publishConfig(active: LiveAttachment, options: List<AcpConfigOption>) {
@@ -299,10 +393,19 @@ public class AcpBridgeHandle(
                 }
             },
             onSessionUpdate = { update ->
-                val active = attachment
-                if (active != null && active.identity === identity && active.externalSessionId == update.externalSessionId) {
+                val handler = synchronized(attachmentStateLock) {
+                    val active = attachment
+                    val registered = activeUpdateHandler
+                    val matchesAttachment = active != null && active.identity === identity &&
+                        active.externalSessionId == update.externalSessionId
+                    val matchesRegistration = registered != null &&
+                        (registered.attachmentIdentity == null || registered.attachmentIdentity === identity) &&
+                        (registered.gate == null || !registered.gate.isSealed())
+                    if (matchesAttachment && matchesRegistration) registered.handler else null
+                }
+                if (handler != null) {
                     try {
-                        updateHandler?.invoke(update)
+                        handler.invoke(update)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
@@ -325,7 +428,7 @@ public class AcpBridgeHandle(
                 } catch (failure: AcpRpcException) {
                     if (!isExternalMissingError(failure)) throw failure
                     bridge.closeWithCause(failure)
-                    closeAttachmentLocked(expectedProcess = attempt, transportAlreadyClosed = true)
+                    closeAttachmentLocked(expectedProcess = attempt, planned = true, transportAlreadyClosed = true)
                     return AcpAttachResult.ExternalMissing(expectedExternalSessionId, failure)
                 }
             }
@@ -335,21 +438,27 @@ public class AcpBridgeHandle(
                 if (isAgy) put("mode", "accept-edits")
             }
             for ((cfgId, value) in mergedOverrides) {
-                val currentValue = bridge.observedConfigOptions(opened.externalSessionId)
-                    ?.firstOrNull { it.id == cfgId }?.currentValue
+                val isPersistedOverride = cfgId in configOverrides && !(isAgy && cfgId == "mode")
+                val currentValue = bridge.knownConfigOptionValue(opened.externalSessionId, cfgId)
                 if (currentValue == value) continue
-                try {
-                    bridge.setConfigOption(opened.externalSessionId, cfgId, value)
+                val writeOutcome = try {
+                    bridge.setConfigOptionDetailed(opened.externalSessionId, cfgId, value)
                 } catch (ex: AcpRpcException) {
-                    // Persisted intent must be restored before using an existing continuation.
-                    if (expectedExternalSessionId != null && cfgId in configOverrides && !(isAgy && cfgId == "mode")) {
-                        throw ex
-                    }
+                    if (isPersistedOverride) throw ex
                     AcpHandleLogger.warn(ex) { "Ignoring unsupported ACP default config $cfgId" }
+                    continue
                 }
-            }
-            if (expectedExternalSessionId != null) {
-                checkReconciledOverrides(bridge, opened.externalSessionId, configOverrides, isAgy)
+                val freshObserved = writeOutcome.freshObservedValue
+                if (freshObserved != null && freshObserved != value) {
+                    if (isPersistedOverride) {
+                        throw IllegalStateException(
+                            "ACP session did not apply persisted config option '$cfgId': expected '$value', observed '$freshObserved'.",
+                        )
+                    }
+                    AcpHandleLogger.warn {
+                        "Ignoring ACP default config '$cfgId' mismatch: expected '$value', observed '$freshObserved'."
+                    }
+                }
             }
             val active = LiveAttachment(
                 clientConfig, generation, cwd, opened.externalSessionId, bridge, identity,
@@ -397,11 +506,6 @@ public class AcpBridgeHandle(
         }
     }
 
-    public suspend fun prompt(
-        externalSessionId: String,
-        parts: List<AcpPromptPart>,
-    ): AcpV1PromptResult = prompt(externalSessionId, parts, emptyFlow()) { false }
-
     /**
      * Runs native ACP compaction in place. This deliberately does not close or recreate the
      * attachment: ACP returns an ordinary `end_turn` prompt result even when it emits no text.
@@ -438,96 +542,355 @@ public class AcpBridgeHandle(
         externalSessionId: String,
         parts: List<AcpPromptPart>,
         preemptingControlChanges: Flow<Unit>,
-        beforePrompt: suspend () -> Unit = {},
+        beforePrompt: suspend () -> Boolean = { true },
+        beforeSendFinalCheck: suspend () -> Boolean = { true },
         onSendEntered: () -> Unit = {},
+        onUpdate: (suspend (AcpV1SessionUpdate) -> Unit)? = null,
+        onQuarantineRequired: suspend () -> Unit = {},
+        canSendStopCancel: suspend () -> Boolean = { true },
         canPreempt: suspend () -> Boolean,
-    ): AcpV1PromptResult = coroutineScope {
-        val active = mutex.withLock {
-            attachment?.takeIf { it.externalSessionId == externalSessionId && isAttachmentCurrent(it) }
+    ): AcpPromptOutcome = coroutineScope {
+        val (active, expectedProcess) = mutex.withLock {
+            synchronized(attachmentStateLock) {
+                val current = attachment?.takeIf {
+                    it.externalSessionId == externalSessionId && isAttachmentCurrent(it)
+                } ?: return@synchronized null
+                current to process
+            }
         } ?: throw attachmentInterrupted(externalSessionId)
+        val expectedIdentity = active.identity
 
-        var awaitingResponse: (() -> Boolean)? = null
-        var cancelAttempted = false
-        var observer: Job? = null
+        var activeGate: AcpV1Bridge.PromptRpcGate? = null
+        var observerJob: Job? = null
+        var cancelWriterJob: Job? = null
+        var budgetTimerJob: Job? = null
+        val promptSendCompletedSignal = CompletableDeferred<Unit>()
+        val triggerChannel = Channel<Unit>(Channel.CONFLATED)
+
+        val promptState = object {
+            @Volatile var tPromptMs: Long? = null
+            @Volatile var t0Ms: Long? = null
+            @Volatile var preemptionWon = false
+            @Volatile var quarantinedBeforeResend = false
+        }
 
         fun requireCurrentAttachment() {
-            if (attachment !== active || !isAttachmentCurrent(active)) {
+            if (attachment !== active || active.identity !== expectedIdentity || !isAttachmentCurrent(active)) {
                 val failure = attachmentInterrupted(externalSessionId, active.bridge.transportFailure)
-                if (attachment === active) closeAttachmentLocked()
+                if (attachment === active) {
+                    closeAttachmentLocked(expectedIdentity = expectedIdentity, expectedProcess = expectedProcess)
+                }
                 throw failure
             }
         }
 
-        // Both callers hold the attachment lock and use the exact prompt's response state.
-        suspend fun cancelPromptLocked() {
-            if (cancelAttempted || awaitingResponse?.invoke() != true || attachment !== active) return
-            if (!isAttachmentCurrent(active)) {
-                closeAttachmentLocked()
-                return
-            }
-            cancelAttempted = true
-            // Once claimed, finish the bounded notification write even if Stop or the prompt result
-            // cancels the observer. The next prompt must never overtake this notification.
-            withContext(NonCancellable) {
-                try {
-                    val sent = withTimeoutOrNull(CancelWriteTimeoutMs) {
-                        active.bridge.cancelFenced(externalSessionId) { awaitingResponse?.invoke() == true }
-                        true
-                    }
-                    if (sent != true) closeAttachmentLocked(interruption = RecoverableTurnInterruptionException(
-                        "ACP cancel write timed out after $CancelWriteTimeoutMs ms for session '$externalSessionId'.",
-                    ))
-                } catch (failure: Exception) {
-                    AcpHandleLogger.debug(failure) { "Could not send ACP cancel for $externalSessionId; closing bridge." }
-                    closeAttachmentLocked(interruption = RecoverableTurnInterruptionException(
-                        "Could not send ACP cancel for session '$externalSessionId'.", failure,
-                    ))
-                }
-            }
-        }
-
         try {
-            active.bridge.promptFenced(externalSessionId, parts, onSendEntered = onSendEntered) { send, waiting ->
-                mutex.withLock {
+            val fencedOutcome = active.bridge.promptFenced(
+                externalSessionId = externalSessionId,
+                parts = parts,
+                gateLock = attachmentStateLock,
+                onSendEntered = onSendEntered,
+            ) { send, gate ->
+                activeGate = gate
+                synchronized(attachmentStateLock) {
                     requireCurrentAttachment()
-                    beforePrompt()
-                    try {
-                        send()
-                    } catch (failure: Throwable) {
-                        // The prompt may have been partially written unless AcpPromptNotAttemptedException proved zero bytes sent.
-                        active.bridge.closeWithCause(failure)
-                        closeAttachmentLocked()
-                        if (failure is CancellationException || failure is AcpPromptNotAttemptedException) throw failure
-                        throw RecoverableTurnInterruptionException("Could not write ACP prompt.", failure)
-                    }
-                    awaitingResponse = waiting
+                    active.activePromptGate = gate
                 }
-                observer = launch {
+                if (!beforePrompt()) {
+                    return@promptFenced false
+                }
+                if (onUpdate != null) {
+                    registerPromptUpdateHandler(expectedIdentity, gate, onUpdate)
+                }
+                if (!beforeSendFinalCheck()) {
+                    return@promptFenced false
+                }
+                requireCurrentAttachment()
+
+                // Pre-arm replayable observer and single cancel writer before entering send().
+                // Preemption winning during a slow sendLine records t0 and arms the 8 s budget,
+                // while never injecting a cancel frame mid-line.
+                observerJob = launch {
                     preemptingControlChanges.collect {
-                        mutex.withLock {
-                            if (!cancelAttempted && awaitingResponse?.invoke() == true &&
-                                attachment === active && canPreempt()
-                            ) {
-                                cancelPromptLocked()
+                        triggerChannel.trySend(Unit)
+                    }
+                }
+                cancelWriterJob = launch {
+                    while (!gate.isSealed()) {
+                        triggerChannel.receiveCatching().getOrNull() ?: break
+                        if (gate.isSealed()) break
+                        if (!promptState.preemptionWon) {
+                            val valid = try {
+                                canPreempt()
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                break
                             }
+                            if (!valid || gate.isSealed()) continue
+                            promptState.preemptionWon = true
+                            val wonAt = monotonicTimeMs()
+                            promptState.t0Ms = wonAt
+                            budgetTimerJob = launch {
+                                val elapsed = (monotonicTimeMs() - wonAt).coerceAtLeast(0L)
+                                val remaining = (CancelTotalBudgetMs - elapsed).coerceAtLeast(0L)
+                                if (remaining > 0L) delay(remaining)
+                                var retiredActive: LiveAttachment? = null
+                                var retiredProcess: Process? = null
+                                val timerWon = gate.tryFailOrTimeout(AcpCancelBudgetExpiredInternal()) {
+                                    if (attachment === active &&
+                                        active.identity === expectedIdentity &&
+                                        active.activePromptGate === gate
+                                    ) {
+                                        active.plannedRetirement = true
+                                        retiredActive = attachment
+                                        retiredProcess = process
+                                        attachment = null
+                                        process = null
+                                        mutableSessionConfig.value = null
+                                        if (activeUpdateHandler?.gate === gate) activeUpdateHandler = null
+                                    }
+                                }
+                                if (timerWon) {
+                                    cancelWriterJob?.cancel(AcpCancelBudgetExpiredInternal())
+                                    retiredActive?.bridge?.closeWithCause(AcpCancelTimeoutException(externalSessionId))
+                                    if (retiredActive == null) closeTransport(retiredProcess?.transport)
+                                }
+                            }
+                        }
+                        // Wait for full prompt line completion before sending any cancel frame.
+                        promptSendCompletedSignal.await()
+                        if (gate.isSealed()) break
+
+                        val firstWinMs = checkNotNull(promptState.t0Ms)
+                        val deltaMs = (firstWinMs - (promptState.tPromptMs ?: firstWinMs)).coerceAtLeast(0L)
+                        val schedule = if (deltaMs < 100L) FastCancelBackoffMs else SteadyCancelBackoffMs
+                        val minGapMs = schedule[1]
+                        var lastWriteMs: Long? = null
+                        var slotIndex = 0
+
+                        while (slotIndex < schedule.size && !gate.isSealed()) {
+                            val now = monotonicTimeMs()
+                            val elapsedFromT0 = (now - firstWinMs).coerceAtLeast(0L)
+                            if (elapsedFromT0 >= CancelTotalBudgetMs) break
+
+                            if (slotIndex > 0) {
+                                // Coalesce overdue slots without firing a burst, enforcing minGapMs.
+                                while (slotIndex + 1 < schedule.size && elapsedFromT0 >= schedule[slotIndex + 1]) {
+                                    slotIndex++
+                                }
+                                val slotTargetMs = firstWinMs + schedule[slotIndex]
+                                val minGapTargetMs = (lastWriteMs ?: firstWinMs) + minGapMs
+                                val waitMs = maxOf(slotTargetMs, minGapTargetMs) - monotonicTimeMs()
+                                if (waitMs > 0L) {
+                                    val budgetRemaining = (firstWinMs + CancelTotalBudgetMs) - monotonicTimeMs()
+                                    if (budgetRemaining <= 0L) break
+                                    delay(minOf(waitMs, budgetRemaining))
+                                }
+                            }
+                            if (gate.isSealed()) break
+                            if (monotonicTimeMs() - firstWinMs >= CancelTotalBudgetMs) break
+                            if (attachment !== active || active.identity !== expectedIdentity || !isAttachmentCurrent(active)) break
+
+                            val stillPreemptable = try {
+                                canPreempt()
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                break
+                            }
+                            if (!stillPreemptable || gate.isSealed()) break
+
+                            // Before sending cancel_2, durably quarantine the session while keeping A open.
+                            if (slotIndex >= 1 && !promptState.quarantinedBeforeResend) {
+                                try {
+                                    onQuarantineRequired()
+                                    promptState.quarantinedBeforeResend = true
+                                } catch (quarantineFailure: Throwable) {
+                                    gate.tryFailOrTimeout(quarantineFailure) {
+                                        if (attachment === active && active.identity === expectedIdentity) {
+                                            active.plannedRetirement = true
+                                            attachment = null
+                                            process = null
+                                            mutableSessionConfig.value = null
+                                            if (activeUpdateHandler?.gate === gate) activeUpdateHandler = null
+                                        }
+                                    }
+                                    active.bridge.closeWithCause(quarantineFailure)
+                                    break
+                                }
+                                if (gate.isSealed()) break
+                                if (attachment !== active || active.identity !== expectedIdentity || !isAttachmentCurrent(active)) break
+                                val stillValidAfterQuarantine = try {
+                                    canPreempt()
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (_: Exception) {
+                                    break
+                                }
+                                if (!stillValidAfterQuarantine || gate.isSealed()) break
+                            }
+
+                            val remainingBudget = (firstWinMs + CancelTotalBudgetMs) - monotonicTimeMs()
+                            if (remainingBudget <= 0L) break
+                            val writeTimeoutMs = minOf(CancelWriteTimeoutMs, remainingBudget)
+
+                            val enteredN = gate.tryEnterCancelWrite {
+                                attachment === active &&
+                                    active.identity === expectedIdentity &&
+                                    active.bridge.isOpen
+                            } ?: break
+
+                            lastWriteMs = monotonicTimeMs()
+                            var writeSucceeded = false
+                            try {
+                                withTimeout(writeTimeoutMs) {
+                                    active.bridge.sendCancelLineRaw(externalSessionId)
+                                }
+                                writeSucceeded = true
+                            } catch (failure: Throwable) {
+                                gate.finishCancelWrite(succeeded = false)
+                                if (failure !is AcpCancelBudgetExpiredInternal) {
+                                    val writeErr = when (failure) {
+                                        is TimeoutCancellationException -> AcpCancelWriteFailedException(
+                                            externalSessionId,
+                                            "ACP cancel #$enteredN write timed out after $writeTimeoutMs ms for session '$externalSessionId'.",
+                                            failure,
+                                        )
+                                        is CancellationException -> failure
+                                        else -> AcpCancelWriteFailedException(
+                                            externalSessionId,
+                                            "Could not send ACP cancel #$enteredN for session '$externalSessionId'.",
+                                            failure,
+                                        )
+                                    }
+                                    gate.tryFailOrTimeout(writeErr) {
+                                        if (attachment === active && active.identity === expectedIdentity) {
+                                            if (failure is TimeoutCancellationException) {
+                                                active.plannedRetirement = true
+                                            } else if (!active.plannedRetirement) {
+                                                active.disconnectedUnexpectedly = true
+                                            }
+                                            attachment = null
+                                            process = null
+                                            mutableSessionConfig.value = null
+                                            if (activeUpdateHandler?.gate === gate) activeUpdateHandler = null
+                                        }
+                                    }
+                                    active.bridge.closeWithCause(writeErr)
+                                }
+                                break
+                            } finally {
+                                if (writeSucceeded) {
+                                    gate.finishCancelWrite(succeeded = true)
+                                    lastWriteMs = monotonicTimeMs()
+                                }
+                            }
+                            slotIndex++
+                        }
+                        break
+                    }
+                }
+
+                promptState.tPromptMs = monotonicTimeMs()
+                try {
+                    send()
+                } catch (failure: Throwable) {
+                    // Partial/unknown write unless AcpPromptNotAttemptedException proved zero bytes sent.
+                    if (failure !is AcpPromptNotAttemptedException) {
+                        active.bridge.closeWithCause(failure)
+                        closeAttachmentLocked(
+                            expectedIdentity = expectedIdentity,
+                            expectedProcess = expectedProcess,
+                            transportAlreadyClosed = true,
+                        )
+                    }
+                    if (failure is CancellationException || failure is AcpPromptNotAttemptedException) throw failure
+                    throw RecoverableTurnInterruptionException("Could not write ACP prompt.", failure)
+                }
+                promptSendCompletedSignal.complete(Unit)
+                true
+            }
+            when (fencedOutcome) {
+                AcpFencedPromptOutcome.NotSent -> AcpPromptOutcome.NotSent
+                is AcpFencedPromptOutcome.Completed -> {
+                    val dirtyCancelExit = fencedOutcome.dirtyCancelExit ||
+                        promptState.quarantinedBeforeResend ||
+                        fencedOutcome.cancelWritesEntered >= 2 ||
+                        (fencedOutcome.cancelWritesEntered >= 1 && fencedOutcome.result.stopReason != "cancelled")
+                    AcpPromptOutcome.Completed(
+                        result = fencedOutcome.result,
+                        preemptionWon = promptState.preemptionWon,
+                        cancelWritesEntered = fencedOutcome.cancelWritesEntered,
+                        dirtyCancelExit = dirtyCancelExit,
+                        quarantinedBeforeResend = promptState.quarantinedBeforeResend,
+                        disconnectedUnexpectedly = synchronized(attachmentStateLock) { active.disconnectedUnexpectedly },
+                    )
+                }
+            }
+        } catch (_: AcpCancelBudgetExpiredInternal) {
+            AcpPromptOutcome.TimedOut(
+                externalSessionId = externalSessionId,
+                quarantined = promptState.quarantinedBeforeResend,
+                disconnectedUnexpectedly = synchronized(attachmentStateLock) { active.disconnectedUnexpectedly },
+            )
+        } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) {
+                budgetTimerJob?.cancelAndJoin()
+                observerJob?.cancelAndJoin()
+                triggerChannel.close()
+                cancelWriterJob?.cancelAndJoin()
+                val gate = activeGate
+                // Explicit Stop (A34): only if original lease still held, prompt send completed,
+                // R is still undecided, and no prior cancel write was entered (n == 0).
+                val shouldSendStopCancel = gate != null &&
+                    !gate.isSealed() &&
+                    gate.isPromptSendCompleted() &&
+                    gate.cancelWritesEnteredSnapshot() == 0 &&
+                    try {
+                        canSendStopCancel()
+                    } catch (_: Exception) {
+                        false
+                    }
+                if (shouldSendStopCancel) {
+                    val entered = gate.tryEnterCancelWrite {
+                        attachment === active && active.identity === expectedIdentity && active.bridge.isOpen
+                    }
+                    if (entered != null) {
+                        try {
+                            withTimeoutOrNull(CancelWriteTimeoutMs) {
+                                active.bridge.sendCancelLineRaw(externalSessionId)
+                            }
+                        } catch (failure: Exception) {
+                            AcpHandleLogger.debug(failure) {
+                                "Could not send ACP Stop cancel for $externalSessionId; closing bridge."
+                            }
+                        } finally {
+                            gate.finishCancelWrite(succeeded = false)
                         }
                     }
                 }
-                true
-            }
-        } catch (cancelled: CancellationException) {
-            withContext(NonCancellable) {
-                observer?.cancelAndJoin()
-                mutex.withLock {
-                    cancelPromptLocked()
-                    // Explicit Stop or local teardown no longer awaits the old RPC. Never reuse
-                    // this transport while the remote prompt might still be running.
-                    if (attachment === active && awaitingResponse?.invoke() == true) closeAttachmentLocked()
+                if (attachment === active && active.identity === expectedIdentity && (gate == null || !gate.isSealed())) {
+                    closeAttachmentLocked(
+                        expectedIdentity = expectedIdentity,
+                        expectedProcess = expectedProcess,
+                    )
                 }
             }
             throw cancelled
         } finally {
-            withContext(NonCancellable) { observer?.cancelAndJoin() }
+            withContext(NonCancellable) {
+                budgetTimerJob?.cancelAndJoin()
+                observerJob?.cancelAndJoin()
+                triggerChannel.close()
+                cancelWriterJob?.cancelAndJoin()
+                activeGate?.let { gate ->
+                    clearPromptUpdateHandler(gate)
+                    synchronized(attachmentStateLock) {
+                        if (active.activePromptGate === gate) active.activePromptGate = null
+                    }
+                }
+            }
         }
     }
 
@@ -560,24 +923,27 @@ public class AcpBridgeHandle(
             requireCurrent()
             var wroteOption = false
             for ((id, value) in desired) {
-                if (active.bridge.observedConfigOptions(active.externalSessionId)
-                        ?.any { it.id == id && it.currentValue == value } == true
-                ) continue
+                if (active.bridge.knownConfigOptionValue(active.externalSessionId, id) == value) continue
                 beforeWrite()
                 currentCoroutineContext().ensureActive()
                 requireCurrent()
-                try {
+                val writeOutcome = try {
                     // Hold the safe point until the bounded remote request settles.
-                    withContext(NonCancellable) { active.bridge.setConfigOption(active.externalSessionId, id, value) }
+                    withContext(NonCancellable) { active.bridge.setConfigOptionDetailed(active.externalSessionId, id, value) }
                 } catch (timeout: TimeoutCancellationException) {
                     // The write has an unknown outcome; stop using this transport until reattachment.
                     active.bridge.closeWithCause(timeout)
                     throw RecoverableTurnInterruptionException("ACP config write timed out.", timeout)
                 }
                 requireCurrent()
+                val freshObserved = writeOutcome.freshObservedValue
+                if (freshObserved != null && freshObserved != value) {
+                    throw IllegalStateException(
+                        "ACP session did not restore persisted config option '$id': expected '$value', observed '$freshObserved'.",
+                    )
+                }
                 wroteOption = true
             }
-            checkReconciledOverrides(active.bridge, active.externalSessionId, desired, isAgy)
             return sessionConfig.value?.options.orEmpty().also {
                 if (wroteOption) cacheOptions(active.client, it)
             }
@@ -587,22 +953,6 @@ public class AcpBridgeHandle(
                 throw attachmentInterrupted(active.externalSessionId, failure)
             }
             throw failure
-        }
-    }
-
-    private fun checkReconciledOverrides(
-        bridge: AcpV1Bridge,
-        externalSessionId: String,
-        overrides: Map<String, String>,
-        isAgy: Boolean,
-    ) {
-        val latest = bridge.observedConfigOptions(externalSessionId).orEmpty().associateBy { it.id }
-        for ((id, value) in overrides) {
-            if (isAgy && id == "mode") continue
-            val observed = latest[id]?.currentValue?.takeIf { it.isNotBlank() } ?: continue
-            check(observed == value) {
-                "ACP session did not restore persisted config option '$id': expected '$value', observed '$observed'."
-            }
         }
     }
 
@@ -656,16 +1006,27 @@ public class AcpBridgeHandle(
 
     private fun closeAttachmentLocked(
         expectedProcess: Process? = null,
+        expectedIdentity: Any? = null,
+        expectedGate: AcpV1Bridge.PromptRpcGate? = null,
         interruption: RecoverableTurnInterruptionException? = null,
         permanently: Boolean = false,
+        planned: Boolean = false,
         transportAlreadyClosed: Boolean = false,
     ) {
         val (current, launched) = synchronized(attachmentStateLock) {
             if (expectedProcess != null && process !== expectedProcess) return
+            if (expectedIdentity != null && attachment?.identity !== expectedIdentity) return
+            if (expectedGate != null && attachment?.activePromptGate !== expectedGate) return
             if (permanently) retired = true
             val owned = attachment to process
             attachment?.let { active ->
-                lastDisconnect = (active.bridge.transportFailure ?: interruption)?.let { active.externalSessionId to it }
+                if (planned) {
+                    active.plannedRetirement = true
+                } else {
+                    if (!active.plannedRetirement) active.disconnectedUnexpectedly = true
+                    lastDisconnect = (active.bridge.transportFailure ?: interruption)?.let { active.externalSessionId to it }
+                }
+                if (activeUpdateHandler?.attachmentIdentity === active.identity) activeUpdateHandler = null
             }
             attachment = null
             process = null
@@ -673,6 +1034,13 @@ public class AcpBridgeHandle(
             owned
         }
         if (interruption != null) launched?.attachJob?.cancel(AttachRetired(interruption))
+        if (current != null && !planned) {
+            val disconnectFailure = interruption ?: attachmentInterrupted(
+                current.externalSessionId,
+                current.bridge.transportFailure,
+            )
+            current.activePromptGate?.tryFailOrTimeout(disconnectFailure)
+        }
         if (!transportAlreadyClosed) {
             if (current != null) current.bridge.closeWithCause(interruption)
             else closeTransport(launched?.transport)
@@ -732,6 +1100,7 @@ public class AcpBridgeHandle(
         }
 
         internal fun isDisconnectError(failure: Throwable): Boolean {
+            if (failure is AcpCancelTimeoutException) return false
             if (failure is AcpTransportClosedException || failure is AcpPromptNotAttemptedException) return true
             val message = failure.message ?: return false
             return message.contains("ACP transport closed", ignoreCase = true) ||

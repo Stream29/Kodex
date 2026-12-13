@@ -4,7 +4,6 @@ import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
-import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.ProviderUnavailableException
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
@@ -126,9 +125,7 @@ private class KodexAgentStateImpl(
         check(storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canCompact) {
             "Cannot compact empty history or history with pending tools."
         }
-        return provider.compact(
-            active.host, ProviderTurn(emptyList(), frontier.mainTrackIndex), trigger, reason, phase,
-        )
+        return provider.compact(active.host, trigger, reason, phase)
     }
 
     override suspend fun recordSubagentCreation(event: StableSubagentCreatedEvent) {

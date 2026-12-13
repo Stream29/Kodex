@@ -142,12 +142,14 @@ val PostCliControlAndStreamingE2eTest by testSuite {
         var ask: CompletableFuture<List<Group3Frame>>? = null
         var agent = -1
         var askId = ""
+        var askEpoch = -1L
         try {
             Group3Peer().use { peer ->
                 f.withGroup3Daemon { cwd, _ ->
                     val provider = f.addGroup3Provider(peer)
                     f.checkAskDisconnect(f.spawnGroup3Root(cwd, provider))
                     agent = f.spawnGroup3Root(cwd, provider)
+                    askEpoch = f.head(agent).field("revertClock").toLong()
                     val eventRequest = """{"events":[{"type":"timeout","duration_ms":120000}]}"""
                     f.openLiveCli("event", "await", "--json", eventRequest).also { stream ->
                         event = CompletableFuture.supplyAsync { stream.use { it.readSegment() } }
@@ -165,7 +167,7 @@ val PostCliControlAndStreamingE2eTest by testSuite {
         }
         val eventCut = checkNotNull(event).get(10, TimeUnit.SECONDS)
         assertTrue(eventCut.eventReconnectTimeout() in 45_000L until 120_000L, eventCut.toString())
-        assertEquals(CliResumeCursor.AskWait(agent, askId.toInt()), checkNotNull(ask).get(10, TimeUnit.SECONDS).resumeCursor())
+        assertEquals(CliResumeCursor.AskWait(agent, askId.toInt(), askEpoch), checkNotNull(ask).get(10, TimeUnit.SECONDS).resumeCursor())
     }
 }
 
@@ -417,7 +419,8 @@ private fun T21bBackendFixture.checkWaitAndTerminalReconnect(agent: Int, cwd: St
             val askCut = ask.awaitSegment()
             val question = group3Asks(agent).single()
             val askId = question.field("ask_id")
-            assertEquals(CliResumeCursor.AskWait(agent, askId.toInt()), askCut.resumeCursor())
+            val askEpoch = head(agent).field("revertClock").toLong()
+            assertEquals(CliResumeCursor.AskWait(agent, askId.toInt(), askEpoch), askCut.resumeCursor())
             assertTrue(question.isPendingAsk(), "A flushed reconnect must leave the original ask pending")
             answerGroup3Ask(agent, askId)
             val askEnd = openLiveInvocation(CliInvocation.Resume(askCut.resumeCursor())).use { it.readSegment(5) }
@@ -511,8 +514,9 @@ private fun T21bBackendFixture.checkAskDisconnect(agent: Int) {
     assertEquals("1", late.headers().firstValue("X-Kodex-Cli-Exit-Code").orElse(null), late.body())
     assertFalse(failure.getValue("ok").jsonPrimitive.boolean, late.body())
     assertEquals("ask_not_found", failure.getValue("error").jsonObject.field("code"))
+    val askEpoch = head(agent).field("revertClock").toLong()
     assertCancelledAskExit(
-        openLiveInvocation(CliInvocation.Resume(CliResumeCursor.AskWait(agent, askId.toInt()))).use { it.readSegment(5) },
+        openLiveInvocation(CliInvocation.Resume(CliResumeCursor.AskWait(agent, askId.toInt(), askEpoch))).use { it.readSegment(5) },
     )
     assertEquals(cancelled, group3Asks(agent).single())
 
@@ -520,7 +524,7 @@ private fun T21bBackendFixture.checkAskDisconnect(agent: Int) {
         val pendingId = group3Asks(agent).single { it.isPendingAsk() }.field("ask_id")
         // Only the current segment owns cancellation, so disconnect the new owner while the
         // original creation stream is still subscribed (and must observe the cancellation).
-        openLiveInvocation(CliInvocation.Resume(CliResumeCursor.AskWait(agent, pendingId.toInt()))).close()
+        openLiveInvocation(CliInvocation.Resume(CliResumeCursor.AskWait(agent, pendingId.toInt(), askEpoch))).close()
         assertCancelledAskExit(original.readSegment(5))
         assertEquals("waiter_disconnected", group3Asks(agent).single { it.field("ask_id") == pendingId }
             .getValue("cancelled").jsonObject.field("reason"))

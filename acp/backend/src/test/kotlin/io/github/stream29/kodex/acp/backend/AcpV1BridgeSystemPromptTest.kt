@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.acp.backend
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedKodexCliInstructions
@@ -191,14 +192,17 @@ class AcpV1BridgeSystemPromptTest {
 
     @Test
     fun historyInstructionReadsPaginatedSqlPreviews() {
-        val instruction = renderAcpHistoryReadInstruction(AgentId(42))
+        val instruction = renderAcpHistoryReadInstruction(AgentId(42), upperBoundIndex = 17, expectedRevertClock = RevertClock(3L))
         assertTrue("kodex agent sql --stdin" in instruction)
-        assertTrue("agent_timeline_preview_view" in instruction)
-        assertTrue("agent_id = 42 AND (commit_index, type)" in instruction)
-        assertTrue("ORDER BY commit_index, type" in instruction)
-        assertTrue("agent_commits" in instruction)
+        assertTrue("FROM agent_commits c JOIN agents a USING (agent_id)" in instruction)
+        assertTrue("WHERE c.agent_id = 42 AND a.cache_nonce = 3" in instruction)
+        assertTrue("AND c.commit_index <= 17" in instruction)
+        assertTrue("AND (c.commit_index, c.ordinal) > (-1, -1)" in instruction)
+        assertTrue("ORDER BY c.commit_index, c.ordinal LIMIT 30;" in instruction)
+        assertContains(instruction, "substr(payload_json, offset, len)")
         assertContains(instruction, "Continue from the recorded state in the conversation's language without rerunning completed work.")
         assertFalse("kodex agent history" in instruction)
+        assertFalse("agent_timeline_preview_view" in instruction)
         val excluded = instruction.substringAfter("type NOT IN (").substringBefore(")")
         assertContains(excluded, "'reasoning'")
         assertFalse("'message_commit'" in excluded)

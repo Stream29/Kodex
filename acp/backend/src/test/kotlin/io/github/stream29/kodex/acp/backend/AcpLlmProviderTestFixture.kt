@@ -1,3 +1,5 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+
 package io.github.stream29.kodex.acp.backend
 
 import io.github.stream29.kodex.acp.contract.AcpContractJson
@@ -80,8 +82,10 @@ internal fun assistant(text: String) = StableAssistantMessage(listOf(ContentItem
 internal suspend fun request(provider: AcpLlmProvider, host: TestHost, turn: ProviderTurn): RequestFinish =
     provider.requestLlm(host, turn) { error("ACP must not resolve the Responses prefix") }
 
-internal suspend fun compact(provider: AcpLlmProvider, host: TestHost): Int =
-    provider.compact(host, host.accept(), CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.MidTurn)
+internal suspend fun compact(provider: AcpLlmProvider, host: TestHost): Int {
+    host.accept()
+    return provider.compact(host, CompactionTrigger.Manual, CompactionReason.UserRequested, CompactionPhase.MidTurn)
+}
 
 internal suspend fun TestScope.withProvider(
     host: TestHost,
@@ -90,6 +94,8 @@ internal suspend fun TestScope.withProvider(
     command: String = "test-acp",
     generation: () -> Long = { 1L },
     idleTtl: Duration = 60.seconds,
+    profileDefaults: Map<String, String> = emptyMap(),
+    monotonicTimeMs: () -> Long = { testScheduler.currentTime },
     block: suspend DefaultAcpBridgeRegistry.(AcpLlmProvider) -> Unit,
 ) {
     val env = object : AcpEnvironmentBridgeProvider {
@@ -108,10 +114,10 @@ internal suspend fun TestScope.withProvider(
         ) = generation() to transport().also { it.invocationId = invocationId }
     }
     val service = AcpClientConfigService(backgroundScope, InMemoryAcpClientConfigStore(), env)
-    service.upsertClientConfig("acp", "ACP", "env-1", command, emptyList(), emptyMap())
+    service.upsertClientConfig("acp", "ACP", "env-1", command, emptyList(), profileDefaults)
     val registry = DefaultAcpBridgeRegistry(
         backgroundScope, service, env, storageForAgent = { host.storage },
-        injectKodexSystemPrompt = false, idleTtl = idleTtl,
+        injectKodexSystemPrompt = false, idleTtl = idleTtl, monotonicTimeMs = monotonicTimeMs,
     )
     try {
         registry.block(AcpLlmProvider(AgentId(1), registry))
@@ -126,26 +132,27 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWait
     val publishedAskCleanupHeads = mutableListOf<TimelineHead>()
     var leading: AgentCommit.Steerable? = null
     var leadingReconfigure: TurnControl.ReconfigureExecution? = null
+    var leadingRevert: TurnControl.Revert? = null
     var active = true
+    var leaseOwned = true
+    var failInvalidate: Throwable? = null
+    var onInvalidate: suspend (String, String) -> Unit = { _, _ -> }
     var beforeSettlePending: suspend () -> Unit = {}
     var beforeSettingsPatch: suspend () -> Unit = {}
     var afterAppend: suspend (List<AgentCommit>, Int) -> Unit = { _, _ -> }
     private var turnFrontier: MainTrackFrontier? = null
-    private val steerObservations = MutableStateFlow(0)
     private val controlObservations = MutableStateFlow(0)
 
-    fun signalSteer() {
-        steerObservations.value++
-        signalControl()
-    }
+    fun signalSteer() { signalControl() }
     fun signalControl() { controlObservations.value++ }
-    override fun observeLeadingSteer() = steerObservations.map { Unit }
-    override suspend fun hasValidLeadingSteer() = leading != null
     override fun observePreemptingControl() = controlObservations.map { Unit }
     override suspend fun hasValidPreemptingControl(): Boolean {
-        val reconfigure = leadingReconfigure ?: return hasValidLeadingSteer()
-        return reconfigure.targetEpoch == null || reconfigure.targetEpoch == currentFrontier().revertClock
+        val epoch = currentFrontier().revertClock
+        leadingReconfigure?.let { return it.targetEpoch == null || it.targetEpoch == epoch }
+        leadingRevert?.let { return it.targetEpoch == epoch }
+        return leading != null
     }
+    override suspend fun stillOwnsLease(): Boolean = leaseOwned
     override suspend fun requireActiveTurn() {
         ownedFrontier()
     }
@@ -257,11 +264,33 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWait
         return true
     }
 
+    override suspend fun invalidateAcpContinuationIfCurrent(
+        externalSessionId: String,
+        reason: String,
+    ): Boolean {
+        require(reason == "cancel_unfenced") { "Unexpected ACP invalidation reason: $reason" }
+        onInvalidate(externalSessionId, reason)
+        failInvalidate?.let { throw it }
+        val frontier = ownedFrontier(cleanup = true)
+        if (frontier.mainTrackIndex < 0) return false
+        val settings = storage.getSettingsAtOrNull(frontier.mainTrackIndex) ?: return false
+        val activeCursor = storage.activeAcpContinuationWithIndex(settings, frontier) ?: return false
+        if (activeCursor.cursor.externalSessionId != externalSessionId) return false
+        storage.commitIfAt(
+            frontier.revertClock,
+            frontier.turnClock,
+            frontier.mainTrackIndex,
+            listOf(StableContinuationInvalid(reason)),
+        )
+        return true
+    }
+
     suspend fun accept(vararg inputs: AgentCommit.Steerable): ProviderTurn {
-        val (before, frontier) = storage.beginTurn()
+        val (_, frontier) = storage.beginTurn()
         turnFrontier = frontier
+        val beforeMainTrack = if (inputs.isNotEmpty()) frontier.mainTrackIndex else null
         if (inputs.isNotEmpty()) storage.commit(inputs.toList())
-        return ProviderTurn(inputs.toList(), before.headIndex)
+        return ProviderTurn(beforeInputsIndex = beforeMainTrack)
     }
 
     suspend fun settings() = storage.getSettingsAt(storage.latestIndex())
@@ -294,9 +323,12 @@ internal class ProviderWire(
     private val resumeMissing: Boolean = false,
     private val supportsAppend: Boolean = false,
     private val openConfigValue: String? = null,
+    private val openConfigOptionsJson: String? = null,
     private val beforeNew: () -> Unit = {},
     private val onCancel: suspend () -> Unit = {},
     private val failPromptSendLine: (() -> Throwable)? = null,
+    private val onSetConfigOption: (suspend ProviderWire.(JsonElement, JsonObject) -> Unit)? = null,
+    private val onPromptSendLine: (suspend ProviderWire.(JsonObject) -> Unit)? = null,
     private val onPrompt: suspend ProviderWire.(Prompt) -> Unit = {},
 ) : AcpTransport {
     data class Prompt(val id: JsonElement, val sid: String, val texts: List<String>)
@@ -335,21 +367,32 @@ internal class ProviderWire(
                 }
                 reply(id, buildJsonObject {
                     put("sessionId", sid)
-                    if (openConfigValue != null) put("configOptions", parse(
-                        """{"configOptions":[{"id":"model","currentValue":"$openConfigValue","options":[]}]}""",
-                    ).getValue("configOptions"))
+                    when {
+                        openConfigOptionsJson != null -> put("configOptions", parse(openConfigOptionsJson).getValue("configOptions"))
+                        openConfigValue != null -> put("configOptions", parse(
+                            """{"configOptions":[{"id":"model","currentValue":"$openConfigValue","options":[]}]}""",
+                        ).getValue("configOptions"))
+                    }
                 })
             }
             "session/prompt" -> {
+                onPromptSendLine?.invoke(this, params)
                 failPromptSendLine?.invoke()?.let { throw it }
                 val texts = params.getValue("prompt").jsonArray.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }
                 val prompt = Prompt(id, sid, texts)
                 prompts.send(prompt)
                 onPrompt(prompt)
             }
-            "session/set_config_option" -> reply(id, parse(
-                """{"configOptions":[{"id":"model","type":"select","name":"Model","currentValue":"confirmed","options":[{"value":"confirmed","name":"Confirmed"}]}]}""",
-            ))
+            "session/set_config_option" -> {
+                val custom = onSetConfigOption
+                if (custom != null) {
+                    custom(id, params)
+                } else {
+                    reply(id, parse(
+                        """{"configOptions":[{"id":"model","type":"select","name":"Model","currentValue":"confirmed","options":[{"value":"confirmed","name":"Confirmed"}]}]}""",
+                    ))
+                }
+            }
             "initialize" -> reply(id, if (supportsAppend) parse(
                 """{"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{"append":true}}}}""",
             ) else buildJsonObject {})
@@ -388,7 +431,7 @@ internal class ProviderWire(
         })
     })
 
-    private suspend fun reply(id: JsonElement, result: JsonObject) = send(buildJsonObject {
+    internal suspend fun reply(id: JsonElement, result: JsonObject) = send(buildJsonObject {
         put("id", id)
         put("result", result)
     })

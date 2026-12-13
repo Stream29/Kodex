@@ -982,4 +982,67 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
             assertEquals(listOf(null, ExecutionFrontierKind.Empty.wireName, null, false), readAgentCols(child))
         }
     }
+
+    test("revertTo atomically cancels retained SynchronousCli asks and updates Postgres has_pending_ask and session catalog") {
+        withIsolatedPostgresDatabaseSuspend { db ->
+            db.seedRootZero()
+            val historySignals = mutableListOf<Set<AgentCommitType>?>()
+            val groupSignals = mutableListOf<Set<AgentCwd>>()
+            val storage = PostgresAgentStorage.open(
+                db,
+                AgentId(0),
+                onHistoryChanged = { historySignals += it },
+                onSessionGroupsChanged = { groupSignals += it },
+            )
+            fun hasPendingAskCol(): Boolean = db.transaction {
+                AgentsTable.select(AgentsTable.hasPendingAsk).where { AgentsTable.agentId eq 0 }
+                    .single()[AgentsTable.hasPendingAsk]
+            }
+
+            val (_, turn) = storage.beginTurn()
+            storage.commitInitial(turn.revertClock, listOf(pgSettings("revert-sync-ask")), Clock.System.now())
+            val syncAsk = storage.createAskUser(questions, deliveryMode = AskUserDeliveryMode.SynchronousCli)
+            val asyncAsk = storage.createAskUser(questions, deliveryMode = AskUserDeliveryMode.SteerTurn)
+            val mixedBoundary = storage.currentHead().headIndex
+            storage.commitIfAt(turn.revertClock, turn.turnClock, 0, listOf(message("after-asks")), Clock.System.now())
+            assertTrue(hasPendingAskCol())
+
+            // Case 1: mixed SynchronousCli + SteerTurn retained -> sync cancelled, async kept, has_pending_ask stays true.
+            historySignals.clear()
+            groupSignals.clear()
+            val rev1 = storage.revertTo(turn.revertClock, turn.turnClock, mixedBoundary)
+            assertEquals(mixedBoundary + 1, rev1.headIndex)
+            assertEquals(0, storage.currentMainTrackFrontier().mainTrackIndex)
+            assertTrue(hasPendingAskCol())
+            assertEquals(listOf<Set<AgentCommitType>?>(null), historySignals)
+            assertEquals(1, groupSignals.size)
+            val afterMixed = storage.getAskUsersAt(rev1.headIndex)
+            assertEquals(AskUserCancellationReason.WaiterDisconnected, afterMixed.single { it.askId == syncAsk.askId }.cancelled?.reason)
+            assertTrue(afterMixed.single { it.askId == asyncAsk.askId }.isPending)
+
+            // Case 2: sync-only retained with deleted == 0 (head no-op revert) -> sync cancelled, has_pending_ask becomes false,
+            // and catalog notification still fires for the root session.
+            storage.answerAskUser(asyncAsk.askId, answer, expectedRevertClock = rev1.revertClock)
+            assertFalse(hasPendingAskCol())
+            val syncOnly = storage.createAskUser(questions, deliveryMode = AskUserDeliveryMode.SynchronousCli, expectedRevertClock = rev1.revertClock)
+            assertTrue(hasPendingAskCol())
+            val syncOnlyHead = storage.currentHead()
+            historySignals.clear()
+            groupSignals.clear()
+            val rev2 = storage.revertTo(syncOnlyHead.revertClock, turn.turnClock, syncOnlyHead.headIndex)
+            assertEquals(syncOnlyHead.headIndex + 1, rev2.headIndex)
+            assertFalse(hasPendingAskCol())
+            assertEquals(listOf<Set<AgentCommitType>?>(null), historySignals)
+            assertEquals(1, groupSignals.size)
+            assertEquals(
+                AskUserCancellationReason.WaiterDisconnected,
+                storage.getAskUsersAt(rev2.headIndex).single { it.askId == syncOnly.askId }.cancelled?.reason,
+            )
+
+            // Case 3: no pending sync asks -> zero append, headIndex stays unchanged.
+            val rev3 = storage.revertTo(rev2.revertClock, turn.turnClock, rev2.headIndex)
+            assertEquals(rev2.headIndex, rev3.headIndex)
+            assertFalse(hasPendingAskCol())
+        }
+    }
 }

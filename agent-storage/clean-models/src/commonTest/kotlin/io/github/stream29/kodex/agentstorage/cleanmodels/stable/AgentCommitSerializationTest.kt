@@ -168,6 +168,7 @@ val agentCommitSerializationTest by testSuite {
         assertFalse(type in AgentCommitType.WorkTypes)
         assertFalse(type in AgentCommitType.CleanEventTypes)
         assertFalse(type in AgentCommitType.ContinuationInvalidatingTypes)
+        assertFalse(type in AgentCommitType.ExecutionEvidenceTypes)
         assertFailsWith<IllegalArgumentException> { note.toResponseHistoryItems() }
         assertEquals(
             buildJsonObject { put("message", note.message) },
@@ -177,6 +178,45 @@ val agentCommitSerializationTest by testSuite {
             JsonPrimitive("message_commit"),
             OpenAiJsonCodec.encodeToJsonElement(AgentCommit.serializer(), note).jsonObject["type"],
         )
+    }
+
+    test("ExecutionEvidenceTypes captures execution outputs while excluding inbound, checkpoints, non-main-track, and management metadata") {
+        val expected = (AgentCommitType.CleanEventTypes -
+            AgentCommitType.InboundSteerTypes -
+            AgentCommitType.CompactionCheckpointTypes -
+            AgentCommitType.NonMainTrackTypes) +
+            AgentCommitType.UnstableTypes +
+            setOf(AgentCommitType.LlmRequestMetaResponse, AgentCommitType.LlmRequestMetaUsage)
+        assertEquals(expected, AgentCommitType.ExecutionEvidenceTypes)
+        for (included in listOf(
+            AgentCommitType.AssistantMessageCommentary,
+            AgentCommitType.AssistantMessageFinal,
+            AgentCommitType.AcpToolCall,
+            AgentCommitType.Reasoning,
+            AgentCommitType.PlanUpdate,
+            AgentCommitType.AcpPlanUpdate,
+            AgentCommitType.TurnAborted,
+            AgentCommitType.Error,
+            AgentCommitType.UnstableSnapshot,
+            AgentCommitType.LlmRequestMetaResponse,
+            AgentCommitType.LlmRequestMetaUsage,
+        )) {
+            assertTrue(included in AgentCommitType.ExecutionEvidenceTypes, "Expected $included in ExecutionEvidenceTypes")
+        }
+        for (excluded in AgentCommitType.InboundSteerTypes +
+            AgentCommitType.CompactionCheckpointTypes +
+            AgentCommitType.NonMainTrackTypes +
+            setOf(
+                AgentCommitType.SettingsSnapshot,
+                AgentCommitType.Continuation,
+                AgentCommitType.ContinuationInvalid,
+                AgentCommitType.LlmRequestMetaInitialization,
+                AgentCommitType.LlmRequestMetaCompaction,
+                AgentCommitType.Retry,
+            )
+        ) {
+            assertFalse(excluded in AgentCommitType.ExecutionEvidenceTypes, "Expected $excluded outside ExecutionEvidenceTypes")
+        }
     }
 
     test("terminal work and steerable payloads require a nonblank single-line name") {

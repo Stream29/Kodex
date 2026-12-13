@@ -446,6 +446,17 @@ internal class XaOracleModel {
                 revertClock += 1L
                 headIndex = groups.lastOrNull()?.index ?: -1
                 mainTrackIndex = groups.lastOrNull { it.isMainTrack }?.index ?: -1
+                val existingAsks = currentAskUsers()
+                val syncCancelled = existingAsks.filter {
+                    it.isPending && it.deliveryMode == AskUserDeliveryMode.SynchronousCli
+                }.associate { entry ->
+                    entry.askId to entry.copy(
+                        cancelled = AskUserCancellation(AskUserCancellationReason.WaiterDisconnected, OracleTimestamp),
+                    )
+                }
+                if (syncCancelled.isNotEmpty()) {
+                    appendGroup(listOf(AskUserSnapshot(existingAsks.map { syncCancelled[it.askId] ?: it })))
+                }
                 val removed = controls.filter { it.targetEpoch?.value?.let { e -> e <= oldClock } == true }
                 if (removed.isNotEmpty()) {
                     controls.removeAll(removed)

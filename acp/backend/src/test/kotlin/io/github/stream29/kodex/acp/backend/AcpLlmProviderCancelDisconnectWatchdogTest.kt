@@ -129,7 +129,7 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
             runCurrent()
             assertEquals(listOf(first.sid), wire.cancellations)
             wire.complete(first, "cancelled")
-            assertEquals(RequestFinish.Preempted, running.await())
+            assertEquals(RequestFinish.Continue, running.await())
             assertEquals(event, host.leading)
             assertTrue(host.history().none { it is StableError })
             assertEquals(MessagePhase.Commentary, host.history().filterIsInstance<StableAssistantMessage>().single().phase)
@@ -171,10 +171,10 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
             host.leadingReconfigure = valid
             host.signalControl()
             runCurrent()
-            assertFalse(host.hasValidLeadingSteer())
+            assertTrue(host.hasValidPreemptingControl())
             assertEquals(listOf(prompt.sid), firstWire.cancellations)
             firstWire.complete(prompt, "cancelled")
-            assertEquals(RequestFinish.Preempted, running.await())
+            assertEquals(RequestFinish.Continue, running.await())
             assertEquals(valid, host.leadingReconfigure)
             assertEquals(MessagePhase.Commentary, host.history().filterIsInstance<StableAssistantMessage>().single().phase)
             assertTrue(host.history().none { it is StableError })
@@ -260,7 +260,7 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
             assertTrue(failedTools.all { "build subprocess crashed" in it.summary.orEmpty() })
             assertTrue(host.storage.getUnstableAtOrNull(host.storage.latestIndex()).orEmpty().isEmpty())
 
-            val resumed = async { request(provider, host, host.accept()) }
+            val resumed = async { request(provider, host, host.accept().copy(resumeReason = ResumeReason.RecoveryAfterDisconnect)) }
             val next = resumedWire.prompts.receive()
             assertEquals(first.sid, next.sid)
             assertEquals(
@@ -390,20 +390,161 @@ class AcpLlmProviderCancelDisconnectWatchdogTest {
     }
 
     @Test
-    fun stalledSteerCancelRetiresAttachmentAndLeavesRecoveryToRuntime() = runTest {
+    fun stalledSteerCancelSplitsOnlineContinueVsTimeoutAndOfflineWatchdog() = runTest {
+        // F2 Case 1: Online cancel write timeout with valid preempting control remaining -> durable quarantine + retire + Continue.
+        run {
+            val host = seededHost("ext-live")
+            val wire = ProviderWire(onCancel = { awaitCancellation() })
+            withProvider(host, { wire }, online = { true }) { provider ->
+                val running = async { request(provider, host, host.accept(user("Active"))) }
+                wire.prompts.receive()
+                host.leading = user("Preempt")
+                host.signalSteer()
+                assertEquals(RequestFinish.Continue, running.await())
+                assertEquals(listOf("ext-live"), wire.cancellations)
+                assertFalse(wire.isOpen)
+                assertNull(host.externalId())
+                assertEquals(
+                    listOf(StableContinuationInvalid("cancel_unfenced")),
+                    host.history().filterIsInstance<StableContinuationInvalid>(),
+                )
+                assertTrue(host.history().none { it is StableError })
+            }
+        }
+
+        // F2 Case 2: Online 8s cancel budget exhaustion with no remaining preempting control -> AcpCancelTimeoutException (not recoverable).
+        run {
+            val host = seededHost("ext-live")
+            val wire = ProviderWire()
+            withProvider(host, { wire }, online = { true }) { provider ->
+                val running = async {
+                    assertFailsWith<AcpCancelTimeoutException> {
+                        request(provider, host, host.accept(user("Hung peer")))
+                    }
+                }
+                wire.prompts.receive()
+                host.leading = user("Preempt")
+                host.signalSteer()
+                runCurrent()
+                // Clear leading control before budget ends (simulating stale/revoked wakeup).
+                host.leading = null
+                advanceTimeBy(8_500L)
+                runCurrent()
+                running.await()
+                assertFalse(wire.isOpen)
+                assertNull(host.externalId())
+                assertEquals(
+                    listOf(StableContinuationInvalid("cancel_unfenced")),
+                    host.history().filterIsInstance<StableContinuationInvalid>(),
+                )
+            }
+        }
+
+        // F2 Case 3: Environment actually went offline during stalled cancel -> RecoverableTurnInterruptionException for Watchdog.
+        run {
+            var isOnline = true
+            val host = seededHost("ext-live")
+            val wire = ProviderWire(onCancel = {
+                isOnline = false
+                awaitCancellation()
+            })
+            withProvider(host, { wire }, online = { isOnline }) { provider ->
+                val running = async {
+                    assertFailsWith<RecoverableTurnInterruptionException> {
+                        request(provider, host, host.accept(user("Offline during cancel")))
+                    }
+                }
+                wire.prompts.receive()
+                host.leading = user("Preempt")
+                host.signalSteer()
+                running.await()
+                assertFalse(wire.isOpen)
+                assertTrue(host.history().none { it is StableError })
+            }
+        }
+    }
+
+    @Test
+    fun dirtyExitAfterCancelQuarantinesAndRetiresPlannedWithoutCancellingNativeSteerAsk() = runTest {
         val host = seededHost("ext-live")
-        val wire = ProviderWire(onCancel = { awaitCancellation() })
+        val firstWire = ProviderWire()
+        val freshWire = ProviderWire(createdSessionId = "ext-isolated-next")
+        val wires = ArrayDeque(listOf(firstWire, freshWire))
+        withProvider(host, wires::removeFirst) { provider ->
+            val running = async { request(provider, host, host.accept(user("Start task"))) }
+            val prompt = firstWire.prompts.receive()
+            firstWire.emitNativeAsk(prompt.sid)
+            runCurrent()
+            val pendingAsk = host.storage.getAskUsersAt(host.storage.latestIndex()).single()
+            assertTrue(pendingAsk.isPending)
+
+            // Preempt sends cancel_1, but peer races and replies natural end_turn (dirty exit).
+            host.leading = user("Late steer")
+            host.signalSteer()
+            runCurrent()
+            assertEquals(listOf("ext-live"), firstWire.cancellations)
+            firstWire.answer(prompt, "Completed anyway")
+            assertEquals(RequestFinish.Finish, running.await())
+
+            // Dirty exit durably quarantines ext-live and retires old bridge via planned retirement,
+            // preserving the pending SteerTurn ask for handoff!
+            assertFalse(firstWire.isOpen)
+            assertNull(host.externalId())
+            assertEquals(
+                listOf(StableContinuationInvalid("cancel_unfenced")),
+                host.history().filterIsInstance<StableContinuationInvalid>(),
+            )
+            assertTrue(host.storage.getAskUsersAt(host.storage.latestIndex()).single().isPending)
+            assertTrue(host.publishedAskCleanupHeads.isEmpty())
+
+            // Next prompt cold-starts on an isolated fresh session so delayed cancel on ext-live cannot hit it.
+            host.leading = null
+            val nextRun = async { request(provider, host, host.accept(user("Next isolated task"))) }
+            val nextPrompt = freshWire.prompts.receive()
+            assertEquals("ext-isolated-next", nextPrompt.sid)
+            freshWire.answer(nextPrompt, "Safe on fresh session")
+            assertEquals(RequestFinish.Finish, nextRun.await())
+        }
+    }
+
+    @Test
+    fun quarantineFailureBeforeSecondCancelAbortsResendRetiresBridgeAndPropagatesError() = runTest {
+        val host = seededHost("ext-live")
+        host.failInvalidate = IllegalStateException("PG quarantine transient failure")
+        val wire = ProviderWire()
         withProvider(host, { wire }) { provider ->
             val running = async {
-                assertFailsWith<RecoverableTurnInterruptionException> { request(provider, host, host.accept(user("Active"))) }
+                assertFailsWith<IllegalStateException> {
+                    request(provider, host, host.accept(user("Active task")))
+                }
             }
             wire.prompts.receive()
             host.leading = user("Preempt")
             host.signalSteer()
-            running.await()
+            runCurrent()
             assertEquals(listOf("ext-live"), wire.cancellations)
+            advanceTimeBy(150L)
+            runCurrent()
+            val failure = running.await()
+            assertContains(failure.message.orEmpty(), "PG quarantine transient failure")
+            assertEquals(listOf("ext-live"), wire.cancellations, "Must not send cancel_2 when quarantine fails")
             assertFalse(wire.isOpen)
-            assertTrue(host.history().none { it is StableError })
+        }
+    }
+
+    @Test
+    fun preSendDeferralOnCreatedSessionClosesAttemptWithZeroPromptAndZeroRollback() = runTest {
+        val host = TestHost(acpSettings())
+        val wire = ProviderWire(
+            createdSessionId = "ext-deferred",
+            beforeNew = { host.leading = user("Arrived during session/new") },
+        )
+        withProvider(host, { wire }) { provider ->
+            assertEquals(RequestFinish.Deferred, request(provider, host, host.accept(user("Initial"))))
+            assertTrue(wire.prompts.tryReceive().isFailure, "Deferred pre-send must send zero prompt bytes")
+            assertFalse(wire.isOpen, "Unattempted Created attachment must be closed on deferral")
+            assertNull(host.externalId())
+            assertTrue(host.history().filterIsInstance<StableContinuationInvalid>().isEmpty())
         }
     }
 

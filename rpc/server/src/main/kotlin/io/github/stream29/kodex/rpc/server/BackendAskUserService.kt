@@ -8,11 +8,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
-import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.rpc.models.Notification
@@ -34,11 +36,11 @@ internal class BackendAskUserService(
     private val turnStore: TurnStore,
     private val onNotification: (Notification) -> Unit,
 ) : AskUserApplicationService {
-    override suspend fun create(
+    suspend fun createWithRevertClock(
         agentId: AgentId,
         questions: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode,
-    ): AskUserEntry = mapRevertMismatch {
+    ): Pair<AskUserEntry, RevertClock> = mapRevertMismatch {
         val record = access.record(agentId)
         val storage = access.mutableStorage(agentId)
         val head = storage.currentHead()
@@ -54,7 +56,42 @@ internal class BackendAskUserService(
         } catch (failure: Exception) {
             AgentEffectsLogger.warn(failure) { "Could not publish the AskUser notification for Agent $agentId." }
         }
-        entry
+        entry to head.revertClock
+    }
+
+    override suspend fun create(
+        agentId: AgentId,
+        questions: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode,
+    ): AskUserEntry = createWithRevertClock(agentId, questions, deliveryMode).first
+
+    suspend fun readEntryAtCurrentEpoch(agentId: AgentId, askId: AskId): Pair<AskUserEntry, RevertClock>? =
+        mapRevertMismatch {
+            val storage = access.storage(agentId)
+            val head = storage.currentHead()
+            val snapshot = storage.getLastCommitsIn(
+                0..head.headIndex,
+                AgentCommitType.AskUserTypes,
+                limit = 1,
+                expectedRevertClock = head.revertClock,
+            ).lastOrNull()?.commit as? AskUserSnapshot
+            val entry = snapshot?.entries?.firstOrNull { it.askId == askId } ?: return@mapRevertMismatch null
+            entry to head.revertClock
+        }
+
+    suspend fun readEntryAtEpoch(
+        agentId: AgentId,
+        askId: AskId,
+        expectedRevertClock: RevertClock,
+    ): AskUserEntry? = mapRevertMismatch {
+        val storage = access.storage(agentId)
+        val snapshot = storage.getLastCommitsIn(
+            0..Int.MAX_VALUE,
+            AgentCommitType.AskUserTypes,
+            limit = 1,
+            expectedRevertClock = expectedRevertClock,
+        ).lastOrNull()?.commit as? AskUserSnapshot
+        snapshot?.entries?.firstOrNull { it.askId == askId }
     }
 
     override suspend fun answer(agentId: AgentId, askId: AskId, response: RequestUserInputResponse): AskUserEntry {
@@ -72,10 +109,18 @@ internal class BackendAskUserService(
         return answered
     }
 
-    suspend fun cancel(agentId: AgentId, askId: AskId, reason: AskUserCancellationReason): AskUserEntry? {
+    suspend fun cancel(
+        agentId: AgentId,
+        askId: AskId,
+        reason: AskUserCancellationReason,
+        expectedRevertClock: RevertClock,
+    ): AskUserEntry? {
         val storage = access.mutableStorage(agentId)
         return withContext(NonCancellable) {
-            storage.cancelAskUser(askId, reason)?.also { turnStore.publishDurableHead(agentId, storage) }
+            mapRevertMismatch {
+                storage.cancelAskUser(askId, reason, expectedRevertClock = expectedRevertClock)
+                    ?.also { turnStore.publishDurableHead(agentId, storage) }
+            }
         }
     }
 
@@ -85,7 +130,11 @@ internal class BackendAskUserService(
         return TurnControlAccepted(request.commandId)
     }
 
-    suspend fun awaitAnswer(agentId: AgentId, askId: AskId): RequestUserInputResponse {
+    suspend fun awaitAnswer(
+        agentId: AgentId,
+        askId: AskId,
+        expectedRevertClock: RevertClock,
+    ): RequestUserInputResponse {
         val storage = access.storage(agentId)
         // The published head is a signal, not a read boundary. Its subscription replays the
         // latest publication, including a write that races the initial durable check.
@@ -93,7 +142,17 @@ internal class BackendAskUserService(
             .map { Unit }
             .onStart { emit(Unit) }
             .mapNotNull {
-                val entry = storage.getAskUsersAt(Int.MAX_VALUE).firstOrNull { it.askId == askId }
+                val snapshot = try {
+                    storage.getLastCommitsIn(
+                        0..Int.MAX_VALUE,
+                        AgentCommitType.AskUserTypes,
+                        limit = 1,
+                        expectedRevertClock = expectedRevertClock,
+                    ).lastOrNull()?.commit as? AskUserSnapshot
+                } catch (mismatch: RevertClockMismatchException) {
+                    throw AskAnswerRejected(alreadyAnswered = false).apply { initCause(mismatch) }
+                }
+                val entry = snapshot?.entries?.firstOrNull { it.askId == askId }
                     ?: throw AskAnswerRejected(alreadyAnswered = false)
                 if (entry.cancelled != null) {
                     throw AskAnswerRejected(alreadyAnswered = false).apply { initCause(AskUserAlreadyCancelled(askId)) }

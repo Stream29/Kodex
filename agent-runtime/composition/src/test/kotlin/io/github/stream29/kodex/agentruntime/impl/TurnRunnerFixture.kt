@@ -177,7 +177,7 @@ internal open class ScriptedProvider(
     ) = host.sample(turn)
 
     override suspend fun compact(
-        host: ProviderHost, turn: ProviderTurn, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
+        host: ProviderHost, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
     ): Int = error("Unexpected compaction.")
 
     override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Int =

@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationWithIndex
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
@@ -35,6 +36,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.filterNotNull
@@ -107,6 +109,32 @@ internal class ControlsMirror(
     }
 }
 
+internal fun isProvablyNoOpControl(
+    command: TurnControl,
+    revertClock: RevertClock,
+    activeAwaitCallIds: Set<String> = emptySet(),
+): Boolean {
+    if (command.targetEpoch != null && command.targetEpoch != revertClock) return true
+    return when (command) {
+        is TurnControl.Steer -> command.events.isEmpty()
+        is TurnControl.AwaitTimeout -> command.callId !in activeAwaitCallIds
+        else -> false
+    }
+}
+
+internal fun effectivePreemptingHead(
+    commands: List<TurnControl>,
+    revertClock: RevertClock,
+    activeAwaitCallIds: Set<String> = emptySet(),
+): TurnControl? = commands.firstOrNull { !isProvablyNoOpControl(it, revertClock, activeAwaitCallIds) }
+
+internal fun isPreemptingControl(command: TurnControl?): Boolean = when (command) {
+    is TurnControl.Steer -> command.events.isNotEmpty()
+    is TurnControl.ReconfigureExecution -> true
+    is TurnControl.Revert -> true
+    else -> false
+}
+
 internal class TurnOwnershipLost : CancellationException("Turn no longer owns its lease.")
 internal class TurnStopRequested : CancellationException("Turn is cancelling.")
 
@@ -124,6 +152,7 @@ internal class RuntimeProviderHost(
 ) : ProviderHost, AskUserWaiterCleanup {
     override val storage: KodexAgentStorage get() = mutableStorage
     private val writes = Mutex()
+    @Volatile
     private var revertClock = initial.revertClock
     private var activeOutput: OutputScope? = null
     val turnClock = initial.turnClock
@@ -190,27 +219,17 @@ internal class RuntimeProviderHost(
         ): Int = settleAt(pending, completed, trailingCommits, patchSettings, cleanup = true)
     }
 
-    override fun observeLeadingSteer() = observeControl { hasValidLeadingSteer() }
+    override fun observePreemptingControl(): Flow<Unit> =
+        controls.snapshots
+            .filterNotNull()
+            .filter { snapshot -> isPreemptingControl(effectivePreemptingHead(snapshot.commands, revertClock)) }
+            .map {}
 
-    override fun observePreemptingControl() = observeControl { hasValidPreemptingControl() }
-
-    private fun observeControl(isValid: suspend () -> Boolean) =
-        controls.snapshots.filterNotNull().filter { isValid() }.map {}
-
-    private suspend fun validHead(): TurnControl? {
+    override suspend fun hasValidPreemptingControl(): Boolean {
+        ownState()
+        val snapshot = controls.refresh()
         val frontier = currentFrontier()
-        return controls.current().commands.firstOrNull()?.takeIf {
-            it.targetEpoch == null || it.targetEpoch == frontier.revertClock
-        }
-    }
-
-    override suspend fun hasValidLeadingSteer(): Boolean =
-        (validHead() as? TurnControl.Steer)?.events?.isNotEmpty() == true
-
-    override suspend fun hasValidPreemptingControl(): Boolean = when (val head = validHead()) {
-        is TurnControl.Steer -> head.events.isNotEmpty()
-        is TurnControl.ReconfigureExecution -> true
-        else -> false
+        return isPreemptingControl(effectivePreemptingHead(snapshot.commands, frontier.revertClock))
     }
 
     suspend fun phase(phase: TurnPhase) {
@@ -367,6 +386,15 @@ internal class RuntimeProviderHost(
         if (mutableStorage.cancelPendingAskUsers(reason, clock.now()).isNotEmpty()) publishHead()
     }
 
+    override suspend fun stillOwnsLease(): Boolean = try {
+        ownedLease()
+        true
+    } catch (_: TurnOwnershipLost) {
+        false
+    } catch (_: Exception) {
+        false
+    }
+
     override suspend fun rollbackAcpContinuationIfPresent(
         externalSessionId: String,
         created: Boolean,
@@ -396,6 +424,31 @@ internal class RuntimeProviderHost(
         )
         publishHead()
         true
+    }
+
+    override suspend fun invalidateAcpContinuationIfCurrent(
+        externalSessionId: String,
+        reason: String,
+    ): Boolean {
+        require(reason == "cancel_unfenced") {
+            "Unsupported ACP continuation invalidation reason: $reason"
+        }
+        return writes.withLock {
+            val frontier = ownedFrontier(cleanup = true)
+            if (frontier.mainTrackIndex < 0) return@withLock false
+            val settings = mutableStorage.getSettingsAtOrNull(frontier.mainTrackIndex) ?: return@withLock false
+            val active = mutableStorage.activeAcpContinuationWithIndex(settings, frontier) ?: return@withLock false
+            if (active.cursor.externalSessionId != externalSessionId) return@withLock false
+            mutableStorage.commitIfAt(
+                frontier.revertClock,
+                turnClock,
+                frontier.mainTrackIndex,
+                listOf(StableContinuationInvalid(reason)),
+                clock.now(),
+            )
+            publishHead()
+            true
+        }
     }
 
     private suspend fun publishHead() {

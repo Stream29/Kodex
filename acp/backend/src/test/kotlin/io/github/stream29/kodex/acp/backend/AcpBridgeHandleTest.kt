@@ -7,11 +7,13 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -151,9 +153,224 @@ class AcpBridgeHandleTest {
         }
     }
 
+    @Test
+    fun preSendDeferralAtBeforePromptAndBeforeSendFinalCheckSendsZeroBytes() = runTest {
+        for (deferAtFinalCheck in listOf(false, true)) {
+            val transport = HandleCompactTransport(advertiseCompact = false, hangPrompt = true)
+            val (handle, config) = createHandle(backgroundScope, transport) { testScheduler.currentTime }
+            handle.use {
+                handle.ensureAttached(config, "/repo", "external", emptyMap())
+                val steers = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+                var sendEntered = false
+                val outcome = handle.prompt(
+                    externalSessionId = "external",
+                    parts = listOf(AcpPromptPart.Text("Must not cross wire")),
+                    preemptingControlChanges = steers,
+                    beforePrompt = { deferAtFinalCheck },
+                    beforeSendFinalCheck = { !deferAtFinalCheck },
+                    onSendEntered = { sendEntered = true },
+                    canPreempt = { true },
+                )
+                assertEquals(AcpPromptOutcome.NotSent, outcome)
+                assertFalse(sendEntered)
+                assertFalse(transport.promptSent.isCompleted)
+                assertEquals(0, transport.cancelCount)
+                assertTrue(handle.isAttached)
+            }
+        }
+    }
+
+    @Test
+    fun fastAndSteadyCancelResendBackoffQuarantinesBeforeSecondCancelAndRespectsBudget() = runTest {
+        // Case 1: Fast branch (t0 - tPrompt < 100ms) fires cancels at 0, 100, 600, 1800ms, quarantines before cancel_2,
+        // and returns TimedOut at 8000ms.
+        run {
+            val cancelTimes = mutableListOf<Long>()
+            val quarantineTimes = mutableListOf<Long>()
+            val transport = HandleCompactTransport(
+                advertiseCompact = false,
+                hangPrompt = true,
+                onCancel = { cancelTimes += testScheduler.currentTime },
+            )
+            val (handle, config) = createHandle(backgroundScope, transport) { testScheduler.currentTime }
+            handle.use {
+                handle.ensureAttached(config, "/repo", "external", emptyMap())
+                val steers = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+                val prompt = async {
+                    handle.prompt(
+                        externalSessionId = "external",
+                        parts = listOf(AcpPromptPart.Text("fast")),
+                        preemptingControlChanges = steers,
+                        onQuarantineRequired = { quarantineTimes += testScheduler.currentTime },
+                        canPreempt = { true },
+                    )
+                }
+                transport.promptSent.await()
+                steers.subscriptionCount.first { it > 0 }
+                advanceTimeBy(10L)
+                runCurrent()
+                steers.emit(Unit)
+                runCurrent()
+                assertEquals(listOf(10L), cancelTimes)
+                assertTrue(quarantineTimes.isEmpty(), "cancel_1 must not quarantine")
+
+                advanceTimeBy(100L)
+                runCurrent()
+                assertEquals(listOf(110L), quarantineTimes)
+                assertEquals(listOf(10L, 110L), cancelTimes)
+
+                advanceTimeBy(500L)
+                runCurrent()
+                assertEquals(listOf(10L, 110L, 610L), cancelTimes)
+
+                advanceTimeBy(1_200L)
+                runCurrent()
+                assertEquals(listOf(10L, 110L, 610L, 1_810L), cancelTimes)
+                assertEquals(1, quarantineTimes.size)
+
+                advanceTimeBy(6_200L)
+                runCurrent()
+                val outcome = assertIs<AcpPromptOutcome.TimedOut>(prompt.await())
+                assertTrue(outcome.quarantined)
+                assertEquals(4, transport.cancelCount)
+            }
+        }
+
+        // Case 2: Steady branch (t0 - tPrompt >= 100ms) fires cancels at 0, 1200, 3500ms; reply before cancel_2 skips quarantine.
+        run {
+            val baseTime = testScheduler.currentTime
+            val cancelTimes = mutableListOf<Long>()
+            var quarantined = false
+            val transport = HandleCompactTransport(
+                advertiseCompact = false,
+                hangPrompt = true,
+                onCancel = { cancelTimes += testScheduler.currentTime - baseTime },
+            )
+            val (handle, config) = createHandle(backgroundScope, transport) { testScheduler.currentTime }
+            handle.use {
+                handle.ensureAttached(config, "/repo", "external", emptyMap())
+                val steers = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+                val prompt = async {
+                    handle.prompt(
+                        externalSessionId = "external",
+                        parts = listOf(AcpPromptPart.Text("steady")),
+                        preemptingControlChanges = steers,
+                        onQuarantineRequired = { quarantined = true },
+                        canPreempt = { true },
+                    )
+                }
+                transport.promptSent.await()
+                steers.subscriptionCount.first { it > 0 }
+                advanceTimeBy(200L)
+                runCurrent()
+                steers.emit(Unit)
+                runCurrent()
+                assertEquals(listOf(200L), cancelTimes)
+                advanceTimeBy(500L)
+                runCurrent()
+                assertEquals(listOf(200L), cancelTimes, "Steady branch waits 1200ms before cancel_2")
+                transport.finishPrompt("cancelled")
+                val outcome = assertIs<AcpPromptOutcome.Completed>(prompt.await())
+                assertFalse(quarantined)
+                assertFalse(outcome.dirtyCancelExit)
+                assertEquals(1, outcome.cancelWritesEntered)
+                assertTrue(handle.isAttached)
+            }
+        }
+    }
+
+    @Test
+    fun a34StopCancelSkipsHalfFrameAndLostLeaseAndReplyAdmittedBeatsLateTimer() = runTest {
+        // 1) Half-frame prompt write interrupted by Stop sends zero cancel and retires bridge.
+        run {
+            val writeEntered = CompletableDeferred<Unit>()
+            val transport = HandleCompactTransport(
+                advertiseCompact = false,
+                hangPrompt = true,
+                onPrompt = {
+                    writeEntered.complete(Unit)
+                    awaitCancellation()
+                },
+            )
+            val (handle, config) = createHandle(backgroundScope, transport) { testScheduler.currentTime }
+            handle.use {
+                handle.ensureAttached(config, "/repo", "external", emptyMap())
+                val steers = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+                val prompt = async {
+                    handle.prompt("external", listOf(AcpPromptPart.Text("half")), steers, canPreempt = { false })
+                }
+                writeEntered.await()
+                prompt.cancelAndJoin()
+                assertEquals(0, transport.cancelCount)
+                assertFalse(handle.isAttached)
+            }
+        }
+
+        // 2) Stop after lease loss (canSendStopCancel == false) sends zero cancel and retires bridge.
+        run {
+            val transport = HandleCompactTransport(advertiseCompact = false, hangPrompt = true)
+            val (handle, config) = createHandle(backgroundScope, transport) { testScheduler.currentTime }
+            handle.use {
+                handle.ensureAttached(config, "/repo", "external", emptyMap())
+                val steers = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+                val prompt = async {
+                    handle.prompt(
+                        "external",
+                        listOf(AcpPromptPart.Text("lost-lease")),
+                        steers,
+                        canSendStopCancel = { false },
+                        canPreempt = { false },
+                    )
+                }
+                transport.promptSent.await()
+                prompt.cancelAndJoin()
+                assertEquals(0, transport.cancelCount)
+                assertFalse(handle.isAttached)
+            }
+        }
+
+        // 3) ReplyAdmitted winning while quarantine is running skips cancel_2 and preserves reply cleanly.
+        run {
+            val quarantineEntered = CompletableDeferred<Unit>()
+            val releaseQuarantine = CompletableDeferred<Unit>()
+            val transport = HandleCompactTransport(advertiseCompact = false, hangPrompt = true)
+            val (handle, config) = createHandle(backgroundScope, transport) { testScheduler.currentTime }
+            handle.use {
+                handle.ensureAttached(config, "/repo", "external", emptyMap())
+                val steers = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
+                val prompt = async {
+                    handle.prompt(
+                        externalSessionId = "external",
+                        parts = listOf(AcpPromptPart.Text("race")),
+                        preemptingControlChanges = steers,
+                        onQuarantineRequired = {
+                            quarantineEntered.complete(Unit)
+                            releaseQuarantine.await()
+                        },
+                        canPreempt = { true },
+                    )
+                }
+                transport.promptSent.await()
+                steers.subscriptionCount.first { it > 0 }
+                steers.emit(Unit)
+                advanceTimeBy(100L)
+                runCurrent()
+                quarantineEntered.await()
+                transport.finishPrompt("end_turn")
+                releaseQuarantine.complete(Unit)
+                val outcome = assertIs<AcpPromptOutcome.Completed>(prompt.await())
+                assertEquals("end_turn", outcome.result.stopReason)
+                assertEquals(1, transport.cancelCount, "Reply won before cancel_2 entered wire")
+                assertTrue(outcome.dirtyCancelExit)
+                assertTrue(outcome.quarantinedBeforeResend)
+            }
+        }
+    }
+
     private fun createHandle(
         scope: CoroutineScope,
         transport: HandleCompactTransport,
+        monotonicTimeMs: () -> Long = { System.nanoTime() / 1_000_000L },
     ): Pair<AcpBridgeHandle, AcpClientConfig> {
         val provider = object : AcpEnvironmentBridgeProvider {
             override fun listAcpEnvironments(): List<AcpEnvironmentDescriptor> = listOf(
@@ -187,6 +404,7 @@ class AcpBridgeHandleTest {
             configService = service,
             envProvider = provider,
             injectKodexSystemPrompt = false,
+            monotonicTimeMs = monotonicTimeMs,
         ) to config
     }
 }

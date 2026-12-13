@@ -450,9 +450,9 @@ private class SwitchFixture(
     suspend fun append(vararg commits: AgentCommit): Int = host.commit(host.currentFrontier(), commits.toList())
 
     suspend fun sample(vararg inputs: AgentCommit.Steerable): RequestFinish {
-        val before = host.currentFrontier().mainTrackIndex
+        val before = if (inputs.isNotEmpty()) host.currentFrontier().mainTrackIndex else null
         state.consumeSteer(inputs.toList())
-        return provider.requestLlm(host, ProviderTurn(inputs.toList(), before)) { replayPrefix }
+        return provider.requestLlm(host, ProviderTurn(beforeInputsIndex = before)) { replayPrefix }
     }
 
     fun assertCacheIdentity(request: ResponsesApiRequest) {
@@ -573,8 +573,6 @@ internal class ProjectionTestHost(override val storage: InMemoryKodexAgentStorag
         check(latest.revertClock == owner.revertClock && latest.turnClock == owner.turnClock)
     }
 
-    override fun observeLeadingSteer() = emptyFlow<Unit>()
-    override suspend fun hasValidLeadingSteer() = false
     override fun observePreemptingControl() = emptyFlow<Unit>()
     override suspend fun hasValidPreemptingControl() = false
 
@@ -619,4 +617,9 @@ internal class ProjectionTestHost(override val storage: InMemoryKodexAgentStorag
     ): Boolean = storage.rollbackAcpContinuationAt(
         owner, externalSessionId, created, expectedNextWatermark, previousWatermark, Clock.System.now(),
     )
+
+    override suspend fun invalidateAcpContinuationIfCurrent(
+        externalSessionId: String,
+        reason: String,
+    ): Boolean = storage.invalidateAcpContinuationAt(owner, externalSessionId, reason, Clock.System.now())
 }

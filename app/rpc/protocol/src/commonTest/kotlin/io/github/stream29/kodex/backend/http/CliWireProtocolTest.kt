@@ -35,7 +35,7 @@ class CliWireProtocolTest {
             CliResumeCursor.TerminalFollow("ref", 25uL) to """{"type":"terminal_follow","terminal_id":"ref","offset":25}""",
             CliResumeCursor.EventAwait(Json.parseToJsonElement("""{"events":[{"type":"timeout","duration_ms":500}]}""").jsonObject) to
                 """{"type":"event_await","request":{"events":[{"type":"timeout","duration_ms":500}]}}""",
-            CliResumeCursor.AskWait(1, 42) to """{"type":"ask_wait","agent_id":1,"ask_id":42}""",
+            CliResumeCursor.AskWait(1, 42, 3L) to """{"type":"ask_wait","agent_id":1,"ask_id":42,"revert_clock":3}""",
             CliResumeCursor.OAuthAttempt("ref", CliOAuthResumeTarget.ProviderLogin("provider")) to
                 """{"type":"oauth_attempt","attempt_ref":"ref","target":{"type":"provider_login","relogin_provider_id":"provider"}}""",
             CliResumeCursor.OAuthAttempt("ref", CliOAuthResumeTarget.McpLogin("docs")) to
@@ -63,6 +63,7 @@ class CliWireProtocolTest {
             """{"type":"command","args":[],"tty":false,"agent_id":1}""",
             """{"type":"discover_dynamic_commands","stdin":""}""",
             """{"type":"resume","resume_args":["agent","spawn"]}""",
+            """{"type":"resume","cursor":{"type":"ask_wait","agent_id":1,"ask_id":42}}""",
         )
         for (body in bodies) {
             assertFailsWith<SerializationException> { CliWireProtocol.decodeRequest(body.encodeToByteArray()) }

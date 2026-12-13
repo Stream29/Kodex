@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.agentstate.contract
 
-import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
@@ -17,20 +16,43 @@ import io.github.stream29.kodex.openai.CompactionTrigger
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import kotlinx.coroutines.flow.Flow
-import kotlinx.coroutines.flow.flowOf
 
 /**
- * Input already accepted by the runtime, in queue order. [beforeInputsIndex] is the history tail
- * before those inputs were appended (`-1` for empty storage), not an offset inferred from their
- * count. On resume without new input, [inputs] is empty and the provider uses durable history to
- * recover; it must not blindly resend input whose delivery is unknown.
+ * Runner-owned continuation obligation when no new renderable inbound input is present for a
+ * sampling request. Providers must not guess this obligation from the latest durable phase or
+ * commit count.
+ */
+public enum class ContinuationObligation {
+    /** No independent continuation obligation beyond direct inputs or [ProviderTurn.resumeReason]. */
+    None,
+
+    /** Pending tool execution or await just settled and the model should continue. */
+    SettledWork,
+
+    /** An in-flight sampling attempt was interrupted before completion and should resume. */
+    InterruptedWork,
+}
+
+/**
+ * Sampling obligations owned by the active turn runner. Providers always read inbound message
+ * payloads from durable storage rather than an in-memory copy.
+ *
+ * [beforeInputsIndex] is the main-track index immediately before the first newly committed inbound
+ * input of the current unattempted turn batch (`-1` for empty storage), or `null` when no such
+ * new input is pending.
  */
 public data class ProviderTurn(
-    public val inputs: List<AgentCommit.Steerable>,
-    public val beforeInputsIndex: Int,
     /** Null for ordinary sampling; otherwise the reason for the accepted resume obligation. */
     public val resumeReason: ResumeReason? = null,
-)
+    public val beforeInputsIndex: Int? = null,
+    public val continuationObligation: ContinuationObligation = ContinuationObligation.None,
+) {
+    init {
+        require(beforeInputsIndex == null || beforeInputsIndex >= -1) {
+            "beforeInputsIndex must be >= -1: $beforeInputsIndex"
+        }
+    }
+}
 
 /** Protocol-specific transitions scoped to a Turn. The runtime owns the queue and lease. */
 public interface AgentLlmProvider {
@@ -41,9 +63,11 @@ public interface AgentLlmProvider {
 
     /**
      * Runs sampling with bounded, provider-owned retries and automatic compaction. [prefix] is
-     * lazy so ACP need not resolve it. Return [RequestFinish.Skipped] if there is nothing to sample,
-     * and [RequestFinish.Preempted] at a control safe point without consuming the queue. Only
-     * hand off tools once the call set is closed.
+     * lazy so ACP need not resolve it. Return [RequestFinish.Deferred] if a preempting control
+     * arrived before sampling was attempted, [RequestFinish.Skipped] if there is nothing to
+     * sample, [RequestFinish.Continue] if sampling was attempted and cooperatively cancelled or
+     * requires continuation, and [RequestFinish.Finish] on normal completion. Only hand off tools
+     * once the call set is closed.
      */
     public suspend fun requestLlm(
         host: ProviderHost,
@@ -53,7 +77,6 @@ public interface AgentLlmProvider {
 
     public suspend fun compact(
         host: ProviderHost,
-        turn: ProviderTurn,
         trigger: CompactionTrigger,
         reason: CompactionReason,
         phase: CompactionPhase,
@@ -69,14 +92,6 @@ public interface AgentLlmProvider {
         includeAwaits: Boolean = false,
         onCommitted: (Int) -> Unit = {},
     ): Int
-
-    /** Providers without dynamic configuration expose an empty snapshot. */
-    public fun observeConfigOptions(): Flow<List<AcpConfigOption>> = flowOf(emptyList())
-
-    public suspend fun onEnvironmentDisconnected(environmentId: String, generation: Long) {}
-
-    /** Releases resident resources without invalidating durable continuation state. */
-    public suspend fun close() {}
 }
 
 /** Read-only history plus scoped, fenced operations for the active provider. */
@@ -90,28 +105,16 @@ public interface ProviderHost {
     public suspend fun requireActiveTurn()
 
     /**
-     * A level-triggered view: checks the live queue on collection and on changes. Signals only
-     * when [hasValidLeadingSteer] holds, for AwaitPending wakeup and takeover.
-     * Signals do not reserve or consume the head.
-     */
-    public fun observeLeadingSteer(): Flow<Unit>
-
-    /**
-     * Checks only the live queue head for a nonempty [TurnControl.Steer] whose target epoch
-     * is null or matches the current revert clock. Input type is irrelevant.
-     */
-    public suspend fun hasValidLeadingSteer(): Boolean
-
-    /**
-     * Checks the live queue on collection and on changes. Signals when
-     * [hasValidPreemptingControl] holds, without reserving or consuming the head.
+     * Conservative level-triggered wake signal backed only by the in-memory control mirror and
+     * revert clock (zero Redis/PG I/O). Callers must confirm preemption authoritatively with
+     * [hasValidPreemptingControl]. Signals never reserve or consume the queue.
      */
     public fun observePreemptingControl(): Flow<Unit>
 
     /**
-     * Checks only the live queue head for a nonempty [TurnControl.Steer] or
-     * [TurnControl.ReconfigureExecution]. Its target epoch must be null or match the current
-     * revert clock. Used for sampling preemption, not AwaitPending takeover.
+     * Authoritatively refreshes the live control queue under lease ownership and checks whether
+     * the first effective (non-provably-no-op) control is a nonempty [TurnControl.Steer],
+     * [TurnControl.ReconfigureExecution], or [TurnControl.Revert].
      */
     public suspend fun hasValidPreemptingControl(): Boolean
 
@@ -174,6 +177,20 @@ public interface ProviderHost {
         created: Boolean,
         expectedNextWatermark: Int,
         previousWatermark: Int?,
+    ): Boolean
+
+    /**
+     * Durably invalidates the current active ACP continuation under write ownership when it still
+     * matches [externalSessionId].
+     *
+     * Only `cancel_unfenced` is accepted as [reason]. Returns `true` when this call appended
+     * `StableContinuationInvalid(reason)`, or `false` when the durable active ACP binding no
+     * longer points to [externalSessionId]. Never mutates a replacement cursor; throws on lease
+     * loss, clock mismatch, or storage failure.
+     */
+    public suspend fun invalidateAcpContinuationIfCurrent(
+        externalSessionId: String,
+        reason: String,
     ): Boolean
 }
 

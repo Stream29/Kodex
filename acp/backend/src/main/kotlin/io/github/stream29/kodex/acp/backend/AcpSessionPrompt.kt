@@ -4,32 +4,44 @@ import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedKodexCliI
 import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedPersistentInstructions
 import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstructions
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 
-internal fun renderAcpHistoryReadInstruction(agentId: AgentId): String = """
-    This is a new ACP session for an existing Kodex agent. Before continuing, read its persisted
-    timeline to recover prior decisions, completed work, and unresolved tasks:
+internal fun renderAcpHistoryReadInstruction(
+    agentId: AgentId,
+    upperBoundIndex: Int,
+    expectedRevertClock: RevertClock,
+): String {
+    require(upperBoundIndex >= 0) { "History upper bound must be non-negative: $upperBoundIndex" }
+    return """
+        This is a new ACP session for an existing Kodex agent. Before continuing, read its persisted
+        timeline through commit_index <= $upperBoundIndex (generation ${expectedRevertClock.value}) to recover prior decisions, completed work, and unresolved tasks:
 
-    ```sh
-    kodex agent sql --stdin <<'SQL'
-    SELECT commit_index, type, preview
-    FROM agent_timeline_preview_view
-    WHERE agent_id = ${agentId.value} AND (commit_index, type) > (-1, '')
-      AND type NOT IN (
-        'reasoning', 'settings_snapshot', 'unstable_snapshot', 'ask_user_snapshot',
-        'continuation', 'continuation_invalid', 'llm_request_meta_usage',
-        'llm_request_meta_initialization', 'llm_request_meta_compaction', 'llm_request_meta_response'
-      )
-    ORDER BY commit_index, type
-    LIMIT 30;
-    SQL
-    ```
+        ```sh
+        kodex agent sql --stdin <<'SQL'
+        SELECT c.commit_index, c.ordinal, c.type,
+               octet_length(c.payload_json) AS payload_bytes, left(c.payload_json, 240) AS preview
+        FROM agent_commits c JOIN agents a USING (agent_id)
+        WHERE c.agent_id = ${agentId.value} AND a.cache_nonce = ${expectedRevertClock.value}
+          AND c.commit_index <= $upperBoundIndex
+          AND (c.commit_index, c.ordinal) > (-1, -1)
+          AND c.type NOT IN ('reasoning', 'settings_snapshot', 'unstable_snapshot', 'ask_user_snapshot',
+                             'continuation', 'continuation_invalid', 'llm_request_meta_usage',
+                             'llm_request_meta_initialization', 'llm_request_meta_compaction', 'llm_request_meta_response')
+        ORDER BY c.commit_index, c.ordinal LIMIT 30;
+        SQL
+        ```
 
-    To read the next page, replace `(-1, '')` with the last returned `(commit_index, type)`.
-    Check `truncated` before treating a short page as the end. For full details (such as a patch
-    diff or long output), query `payload_json` from `agent_commits` for the same `agent_id` and
-    `commit_index` (and `type` when needed). Use `kodex agent sql --schema` for the schema.
-    Continue from the recorded state in the conversation's language without rerunning completed work.
-""".trimIndent()
+        To read the next page, replace `(-1, -1)` with the last returned `(commit_index, ordinal)`
+        and check `truncated` before treating a short page as the end. If a page is empty, recheck
+        `agents.cache_nonce = ${expectedRevertClock.value}` and stop if the generation changed.
+        For full details (such as a patch diff or long output), query `agent_commits` with the same
+        `agent_id`, `a.cache_nonce = ${expectedRevertClock.value}`, `c.commit_index <= $upperBoundIndex`,
+        and the exact `(c.commit_index, c.ordinal)`: read `payload_json` directly for small values,
+        or slice large values starting at offset 1 with `substr(payload_json, offset, len)` to avoid
+        `VALUE_TOO_LARGE` and `maxResultBytes`. Use `kodex agent sql --schema` for the schema.
+        Continue from the recorded state in the conversation's language without rerunning completed work.
+    """.trimIndent()
+}
 
 // The external session ID is negotiated during session/new or session/resume. Refer to environment
 // variables so new and resume can send the same append text without baking IDs or credentials into

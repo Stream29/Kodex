@@ -42,6 +42,7 @@ public class DefaultAcpBridgeRegistry(
     private val injectKodexSystemPrompt: Boolean = true,
     private val loadAgentPath: suspend (AgentId) -> List<Int> = { listOf(it.value) },
     private val idleTtl: Duration = 5.minutes,
+    private val monotonicTimeMs: () -> Long = { System.nanoTime() / 1_000_000L },
 ) : AcpBridgeRegistry {
     private class Entry(val generation: Long?, val handle: AcpBridgeHandle) {
         val promptMutex = Mutex()
@@ -84,6 +85,9 @@ public class DefaultAcpBridgeRegistry(
     internal fun ensureEnvironmentOnline(clientConfig: AcpClientConfig): Unit {
         envProvider.requireOnlineEnvironment(clientConfig.environmentId)
     }
+
+    internal fun isEnvironmentOnline(clientConfig: AcpClientConfig): Boolean =
+        envProvider.resolveEnvironmentById(clientConfig.environmentId)?.online == true
 
     override suspend fun hasLiveBridge(agentId: AgentId, invocationId: String, envId: String, generation: Long): Boolean {
         val env = envProvider.resolveEnvironmentById(envId)
@@ -231,6 +235,7 @@ public class DefaultAcpBridgeRegistry(
                     AcpBridgeHandle(
                         scope, key.agentId, configService, envProvider, injectKodexSystemPrompt,
                         loadAgentPath = { loadAgentPath(key.agentId) }, registryManaged = true, expectedGeneration = generation,
+                        monotonicTimeMs = monotonicTimeMs,
                     ),
                 )
                 val replaced = existing?.takeIf { it !== entry }

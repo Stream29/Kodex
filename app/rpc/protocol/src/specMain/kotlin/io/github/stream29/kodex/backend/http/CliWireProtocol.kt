@@ -127,6 +127,7 @@ public sealed interface CliResumeCursor {
     public data class AskWait(
         @SerialName("agent_id") public val agentId: Int,
         @SerialName("ask_id") public val askId: Int,
+        @SerialName("revert_clock") public val revertClock: Long,
     ) : CliResumeCursor
 
     @Serializable

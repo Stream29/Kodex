@@ -116,7 +116,7 @@ val agentStateSamplingAndFailureTest by testSuite {
             val execution = testResponsesExecution(client, storage)
             val before = storage.currentMainTrackFrontier().mainTrackIndex
             val at = execution.state.consumeSteer(listOf(question))
-            assertEquals(RequestFinish.Finish, execution.request(ProviderTurn(listOf(question), before)))
+            assertEquals(RequestFinish.Finish, execution.request(ProviderTurn(beforeInputsIndex = before)))
             assertEquals(at + 1, storage.currentHead().headIndex)
             val group = storage.groupAt(at + 1)
             assertEquals(listOf(StableReasoning(reasoning), answer), group.take(2))

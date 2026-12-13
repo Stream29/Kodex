@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -17,6 +18,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
@@ -327,6 +329,7 @@ private class SafepointOracleModel(
         watchdogState = WatchdogState.QueuedWork
 
         var continuation = false
+        val pendingSampleInputs = mutableListOf<String>()
         var cancelBeforeDequeueArmed = cancelPoint == CancelPoint.BeforeDequeue
         var cancelDuringSampleArmed = cancelPoint == CancelPoint.DuringSample
         var nextSampleOutcome = initialSampleOutcome
@@ -345,7 +348,6 @@ private class SafepointOracleModel(
                 if (queue.isEmpty()) -1 else 0
             }
 
-            var inputs = emptyList<String>()
             if (candidateIndex >= 0) {
                 if (cancelBeforeDequeueArmed) {
                     // Priority 1: Cancelling preempts before dequeue; queue stays untouched.
@@ -361,8 +363,9 @@ private class SafepointOracleModel(
                         }
                         basePhase = ObservedPhase.UserMessage
                         lastNonErrorBasePhase = ObservedPhase.UserMessage
-                        inputs = listOf(cmd.id)
+                        pendingSampleInputs += cmd.id
                         continuation = true
+                        continue
                     }
                     is QueuedCmd.AwaitTimeout -> {
                         if (phase == ObservedPhase.AwaitPending && pendingAwait == cmd.callId) {
@@ -383,7 +386,13 @@ private class SafepointOracleModel(
                             basePhase = ObservedPhase.ToolCompleted
                             lastNonErrorBasePhase = ObservedPhase.ToolCompleted
                         }
-                        continuation = phase != ObservedPhase.AwaitPending
+                        val postPhase = effectivePhase()
+                        if (canRequestLlm(postPhase)) {
+                            continuation = true
+                        } else {
+                            continuation = false
+                            pendingSampleInputs.clear()
+                        }
                         continue
                     }
                     is QueuedCmd.ClearPending -> {
@@ -394,6 +403,7 @@ private class SafepointOracleModel(
                             lastNonErrorBasePhase = ObservedPhase.ToolCompleted
                         }
                         continuation = false
+                        pendingSampleInputs.clear()
                         continue
                     }
                     is QueuedCmd.Reconfigure -> {
@@ -408,13 +418,21 @@ private class SafepointOracleModel(
             }
 
             val phaseAfterCmd = effectivePhase()
-            if (inputs.isNotEmpty() || (continuation && canRequestLlm(phaseAfterCmd))) {
+            if (phaseAfterCmd == ObservedPhase.ToolPending) {
+                settleOrdinaryTools()
+                continuation = false
+                pendingSampleInputs.clear()
+                continue
+            }
+
+            if (continuation && canRequestLlm(phaseAfterCmd)) {
                 if (cancelDuringSampleArmed) {
                     // Priority 1: Cancelling preempts during sampling; remaining queue stays untouched.
                     cancelActiveTurn()
                     return
                 }
-                sampleInputs += inputs
+                sampleInputs += pendingSampleInputs.toList()
+                pendingSampleInputs.clear()
                 when (val outcome = nextSampleOutcome) {
                     SampleOutcome.Finish -> {
                         basePhase = ObservedPhase.AssistantFinal
@@ -424,15 +442,9 @@ private class SafepointOracleModel(
                     is SampleOutcome.ParkAwait -> {
                         nextSampleOutcome = SampleOutcome.Finish
                         pendingAwait = outcome.callId
-                        continuation = true
+                        continuation = false
                     }
                 }
-                continue
-            }
-
-            if (phaseAfterCmd == ObservedPhase.ToolPending) {
-                settleOrdinaryTools()
-                continuation = false
                 continue
             }
 
@@ -626,8 +638,18 @@ private fun createTurnRunnerSut(infra: SharedTestInfra): TurnRunnerSut {
             }
             awaitCancellation()
         }
-        val texts = turn.inputs.filterIsInstance<StableUserMessage>().map { msg ->
-            msg.content.filterIsInstance<ContentItem.InputText>().single().text
+        val frontier = currentFrontier()
+        val b = turn.beforeInputsIndex
+        val texts = if (b != null && b < frontier.mainTrackIndex) {
+            storage.getCommitsIn(
+                (b + 1)..frontier.mainTrackIndex,
+                setOf(AgentCommitType.UserMessage),
+                frontier.revertClock,
+            ).mapNotNull { it.commit as? StableUserMessage }.map { msg ->
+                msg.content.filterIsInstance<ContentItem.InputText>().single().text
+            }
+        } else {
+            emptyList()
         }
         sampleInputs += texts
         when (val outcome = controller.nextOutcome) {

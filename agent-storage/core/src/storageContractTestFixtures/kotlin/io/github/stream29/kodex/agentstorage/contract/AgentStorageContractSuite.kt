@@ -105,6 +105,33 @@ private fun contractSettings(model: String = "contract-model", windowNumber: Lon
     )
 
 private fun contractTs(step: Long): Instant = Instant.fromEpochSeconds(1_700_000_000L + step)
+private val RevertCancelledPlaceholderInstant: Instant = Instant.fromEpochSeconds(0L)
+private fun normalizeRevertTimestamp(ts: Instant): Instant =
+    if (ts.epochSeconds in 1_700_000_000L..1_700_100_000L) ts else RevertCancelledPlaceholderInstant
+
+private fun AskUserEntry.normalizeRevertTimestamps(): AskUserEntry =
+    cancelled?.let { c ->
+        val normalized = normalizeRevertTimestamp(c.cancelledAt)
+        if (normalized == c.cancelledAt) this else copy(cancelled = c.copy(cancelledAt = normalized))
+    } ?: this
+
+private fun IndexedAgentCommit.normalizeRevertTimestamps(): IndexedAgentCommit {
+    val normalizedCommit = when (val c = commit) {
+        is AskUserSnapshot -> AskUserSnapshot(c.entries.map { it.normalizeRevertTimestamps() })
+        else -> c
+    }
+    return copy(commit = normalizedCommit, createdAt = normalizeRevertTimestamp(createdAt))
+}
+
+private fun ActionOutcome.normalizeRevertTimestamps(): ActionOutcome = when (this) {
+    is ActionOutcome.AskResult -> copy(entry = entry?.normalizeRevertTimestamps())
+    is ActionOutcome.AskBatchResult -> copy(entries = entries.map { it.normalizeRevertTimestamps() })
+    is ActionOutcome.PaginationResult -> copy(
+        first = first.map { it.normalizeRevertTimestamps() },
+        last = last.map { it.normalizeRevertTimestamps() },
+    )
+    else -> this
+}
 private fun contractUser(tag: String): StableUserMessage = StableUserMessage(listOf(ContentItem.InputText("u-$tag")))
 private fun contractAssistant(tag: String, phase: MessagePhase): StableAssistantMessage =
     StableAssistantMessage(listOf(ContentItem.OutputText("a-$tag")), phase = phase)
@@ -751,6 +778,21 @@ private class StorageReferenceOracle {
                     else -> {
                         groups.removeAll { it.index > boundary }
                         revertClock += 1L
+                        val retained = latestAskUsers()
+                        if (retained.any { it.isPending && it.deliveryMode == AskUserDeliveryMode.SynchronousCli }) {
+                            val cancellation = AskUserCancellation(
+                                AskUserCancellationReason.WaiterDisconnected,
+                                RevertCancelledPlaceholderInstant,
+                            )
+                            val updated = retained.map { entry ->
+                                if (entry.isPending && entry.deliveryMode == AskUserDeliveryMode.SynchronousCli) {
+                                    entry.copy(cancelled = cancellation)
+                                } else {
+                                    entry
+                                }
+                            }
+                            appendGroup(listOf(AskUserSnapshot(updated)), RevertCancelledPlaceholderInstant)
+                        }
                         ActionOutcome.Reverted(head())
                     }
                 }
@@ -1012,15 +1054,15 @@ private class SutRunner(val fixture: StorageContractFixture) {
         val askUsers = if (head.headIndex >= 0) storage.getAskUsersAt(head.headIndex) else emptyList()
         val unstable = if (head.headIndex >= 0) storage.getUnstableAtOrNull(head.headIndex) else null
         return StorageObservation(
-            lastOutcome = lastOutcome,
+            lastOutcome = lastOutcome.normalizeRevertTimestamps(),
             head = head,
             frontier = frontier,
             observableNonce = storage.cacheNonce.value,
             observableTail = storage.latestIndexFlow.value,
-            allCommits = all,
+            allCommits = all.map { it.normalizeRevertTimestamps() },
             activeWindow = activeWindow,
             activeContinuation = activeContinuation,
-            askUsers = askUsers,
+            askUsers = askUsers.map { it.normalizeRevertTimestamps() },
             unstable = unstable,
         )
     }
@@ -1262,6 +1304,15 @@ private fun namedStorageEdgeCases(): Map<String, List<StorageAction>> = mapOf(
         StorageAction.CreateAskUser(OptionalClockTarget.StaleMinusOne, AskUserDeliveryMode.SteerTurn, 10L),
         StorageAction.CommitIfAt(ClockTarget.Current, ClockTarget.Current, MainIndexTarget.Current, CommitBatchSpec.UserOnly("fresh-rev"), 11L),
     ),
+    "Revert atomically cancels retained SynchronousCli asks while preserving SteerTurn asks" to listOf(
+        StorageAction.CommitInitial(ClockTarget.Current, CommitBatchSpec.InitSettings("rev-ask"), 1L),
+        StorageAction.BeginTurn,
+        StorageAction.CreateAskUser(OptionalClockTarget.Current, AskUserDeliveryMode.SynchronousCli, 2L),
+        StorageAction.CreateAskUser(OptionalClockTarget.Current, AskUserDeliveryMode.SteerTurn, 3L),
+        StorageAction.CommitIfAt(ClockTarget.Current, ClockTarget.Current, MainIndexTarget.Current, CommitBatchSpec.UserOnly("after-asks"), 4L),
+        StorageAction.RevertTo(ClockTarget.Current, ClockTarget.Current, RevertBoundary.MidPoint),
+        StorageAction.AnswerAskUser(AskTarget.FirstPending, OptionalClockTarget.Current, "async-still-open", 5L),
+    ),
     "invalid singleton-role batches leave storage unchanged" to listOf(
         StorageAction.BeginTurn,
         StorageAction.CommitIfAt(ClockTarget.Current, ClockTarget.Current, MainIndexTarget.Current, CommitBatchSpec.InvalidEmpty, 1L),
@@ -1300,15 +1351,30 @@ private val StorageInvariants: List<suspend (StorageReferenceOracle, SutRunner) 
             val range = 0..model.headIndex
             for (types in listOf(AgentCommitType.WorkTypes, AgentCommitType.IndexTypes, AgentCommitType.AskUserTypes, AgentCommitType.ContinuationTypes)) {
                 assertEquals(model.countIn(range, types), sut.storage.countCommitsIn(range, types, RevertClock(model.revertClock)))
-                assertEquals(model.firstGroupsIn(range, types, 1), sut.storage.getFirstCommitsIn(range, types, 1, RevertClock(model.revertClock)))
-                assertEquals(model.lastGroupsIn(range, types, 1), sut.storage.getLastCommitsIn(range, types, 1, RevertClock(model.revertClock)))
+                assertEquals(
+                    model.firstGroupsIn(range, types, 1),
+                    sut.storage.getFirstCommitsIn(range, types, 1, RevertClock(model.revertClock)).map { it.normalizeRevertTimestamps() },
+                )
+                assertEquals(
+                    model.lastGroupsIn(range, types, 1),
+                    sut.storage.getLastCommitsIn(range, types, 1, RevertClock(model.revertClock)).map { it.normalizeRevertTimestamps() },
+                )
                 val mid = model.headIndex / 2
-                assertEquals(model.lastGroupsIn(0..mid, types, 1).lastOrNull(), sut.storage.getCommitAtOrBefore(mid, types))
-                assertEquals(model.firstGroupsIn(mid..model.headIndex, types, 1).firstOrNull(), sut.storage.getCommitAtOrAfter(mid, types))
+                assertEquals(
+                    model.lastGroupsIn(0..mid, types, 1).lastOrNull(),
+                    sut.storage.getCommitAtOrBefore(mid, types)?.normalizeRevertTimestamps(),
+                )
+                assertEquals(
+                    model.firstGroupsIn(mid..model.headIndex, types, 1).firstOrNull(),
+                    sut.storage.getCommitAtOrAfter(mid, types)?.normalizeRevertTimestamps(),
+                )
             }
             val intervals = listOf(WorkIntervalRange(0, model.headIndex), WorkIntervalRange(model.headIndex, model.headIndex))
             assertEquals(model.summarizeWork(intervals), sut.storage.summarizeWorkIntervals(intervals))
-            assertEquals(model.groups.last().records, sut.storage.getCommitExact(model.headIndex))
+            assertEquals(
+                model.groups.last().records,
+                sut.storage.getCommitExact(model.headIndex).map { it.normalizeRevertTimestamps() },
+            )
         }
     },
 )
@@ -2085,6 +2151,50 @@ internal fun TestSuiteScope.registerAgentStorageContract(
             assertEquals(5, contestedResults.count { it.exceptionOrNull() is PendingRecordMismatchException })
             assertEquals(emptyList(), fixture.primary.getUnstableAtOrNull(5))
             assertNull(fixture.primary.latestActiveContinuation(frontier.revertClock.value, 5))
+        } finally {
+            fixture.close()
+        }
+    }
+
+    test("revertTo atomically cancels only retained pending SynchronousCli asks without moving mainTrackIndex") {
+        val fixture = fixtureFactory().invoke()
+        try {
+            val storage = fixture.primary
+            val (_, turn) = storage.beginTurn()
+            storage.commitInitial(turn.revertClock, listOf(contractSettings("revert-sync-ask")), contractTs(1L))
+            val u0 = storage.commitIfAt(turn.revertClock, turn.turnClock, 0, listOf(contractUser("base")), contractTs(2L))
+            val syncAsk = storage.createAskUser(ContractQuestions, contractTs(3L), AskUserDeliveryMode.SynchronousCli)
+            val asyncAsk = storage.createAskUser(ContractQuestions, contractTs(4L), AskUserDeliveryMode.SteerTurn)
+            val boundary = storage.currentHead().headIndex
+            val afterIdx = storage.commitIfAt(turn.revertClock, turn.turnClock, u0, listOf(contractUser("discarded")), contractTs(5L))
+            assertTrue(afterIdx > boundary)
+
+            val reverted = storage.revertTo(turn.revertClock, turn.turnClock, boundary)
+            assertEquals(RevertClock(turn.revertClock.value + 1L), reverted.revertClock)
+            assertEquals(boundary + 1, reverted.headIndex)
+            assertEquals(
+                MainTrackFrontier(reverted.revertClock, turn.turnClock, u0),
+                storage.currentMainTrackFrontier(),
+            )
+            val cancelCommit = storage.getCommitExact(reverted.headIndex).single()
+            val snapshot = cancelCommit.commit as AskUserSnapshot
+            val cancelledSync = snapshot.entries.single { it.askId == syncAsk.askId }
+            val preservedAsync = snapshot.entries.single { it.askId == asyncAsk.askId }
+            assertEquals(AskUserCancellationReason.WaiterDisconnected, cancelledSync.cancelled?.reason)
+            assertEquals(cancelCommit.createdAt, cancelledSync.cancelled?.cancelledAt)
+            assertFalse(cancelledSync.isPending)
+            assertTrue(preservedAsync.isPending)
+            assertEquals(asyncAsk, preservedAsync)
+
+            // Answering the preserved SteerTurn ask still succeeds in the new generation.
+            val answered = storage.answerAskUser(asyncAsk.askId, contractAnswer("ok"), contractTs(6L), reverted.revertClock)
+            assertEquals("ok", answered.answer?.response?.answers?.get("q1")?.answers?.single())
+
+            // When no pending SynchronousCli ask remains (only answered/cancelled or SteerTurn), revert appends nothing.
+            val beforeNoSync = storage.currentHead()
+            val afterNoSync = storage.revertTo(beforeNoSync.revertClock, turn.turnClock, beforeNoSync.headIndex)
+            assertEquals(RevertClock(beforeNoSync.revertClock.value + 1L), afterNoSync.revertClock)
+            assertEquals(beforeNoSync.headIndex, afterNoSync.headIndex)
         } finally {
             fixture.close()
         }

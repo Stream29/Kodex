@@ -355,7 +355,7 @@ private object NoProviderWork : AgentLlmProvider {
         host: ProviderHost, turn: ProviderTurn, prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
     ): RequestFinish = error("Unexpected request")
     override suspend fun compact(
-        host: ProviderHost, turn: ProviderTurn, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
+        host: ProviderHost, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
     ): Int = error("Unexpected compaction")
     override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Int =
         error("Unexpected tool completion")
@@ -373,8 +373,6 @@ private class TestStateHost(
         val current = currentFrontier()
         check(current.revertClock == owned.revertClock && current.turnClock == owned.turnClock)
     }
-    override fun observeLeadingSteer() = emptyFlow<Unit>()
-    override suspend fun hasValidLeadingSteer() = false
     override fun observePreemptingControl() = emptyFlow<Unit>()
     override suspend fun hasValidPreemptingControl() = false
     override suspend fun <T> withStreamingOutput(
@@ -405,4 +403,9 @@ private class TestStateHost(
     ): Boolean = storage.rollbackAcpContinuationAt(
         owned, externalSessionId, created, expectedNextWatermark, previousWatermark, OracleTimestamp,
     )
+
+    override suspend fun invalidateAcpContinuationIfCurrent(
+        externalSessionId: String,
+        reason: String,
+    ): Boolean = storage.invalidateAcpContinuationAt(owned, externalSessionId, reason, OracleTimestamp)
 }

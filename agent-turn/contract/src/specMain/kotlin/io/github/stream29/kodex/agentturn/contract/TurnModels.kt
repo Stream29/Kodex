@@ -57,9 +57,9 @@ public enum class ResumeReason {
 
 /**
  * Command on the Agent's single FIFO. At a safe point, cancellation wins before any claim.
- * With ordinary pending tools, only a [Resume] immediately after a nonempty prefix of [Steer]
- * and [AwaitTimeout] commands may pass that prefix. Otherwise selection stays FIFO, subject to
- * execution preconditions.
+ * With ordinary pending tools, only a [Resume] or [ClearPending] immediately after a nonempty
+ * prefix of [Steer] and [AwaitTimeout] commands may pass that prefix. Otherwise selection stays
+ * FIFO, subject to execution preconditions.
  * A command may execute only after atomic dequeue, and is never replayed as a result of a crash.
  */
 @Serializable

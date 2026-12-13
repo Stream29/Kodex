@@ -258,6 +258,16 @@ public enum class AgentCommitType(
         public val ContinuationTypes: Set<AgentCommitType> = setOf(Continuation, ContinuationInvalid)
 
         /**
+         * Persisted commit types providing execution evidence for ACP cold-start boundary
+         * calculation. Excludes inbound steers, compaction checkpoints, settings,
+         * initialization/compaction metadata, retries, continuations, and non-main tracks.
+         */
+        public val ExecutionEvidenceTypes: Set<AgentCommitType> =
+            (CleanEventTypes - InboundSteerTypes - CompactionCheckpointTypes - NonMainTrackTypes) +
+                UnstableTypes +
+                setOf(LlmRequestMetaResponse, LlmRequestMetaUsage)
+
+        /**
          * Model-output commit types that invalidate an earlier [StableContinuation] when committed
          * at a strictly greater commit index.
          */

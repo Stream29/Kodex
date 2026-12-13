@@ -92,7 +92,7 @@ internal class TestResponsesExecution(
     suspend fun request(
         turn: ProviderTurn? = null,
         prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem> = { emptyList() },
-    ): RequestFinish = provider.requestLlm(host, turn ?: ProviderTurn(emptyList(), host.currentFrontier().mainTrackIndex), prefix)
+    ): RequestFinish = provider.requestLlm(host, turn ?: ProviderTurn(), prefix)
 }
 
 internal class TestProviderHost(
@@ -114,8 +114,6 @@ internal class TestProviderHost(
         check(actual.revertClock == owner.revertClock && actual.turnClock == owner.turnClock) { "Turn ownership changed" }
     }
 
-    override fun observeLeadingSteer() = emptyFlow<Unit>()
-    override suspend fun hasValidLeadingSteer() = false
     override fun observePreemptingControl() = emptyFlow<Unit>()
     override suspend fun hasValidPreemptingControl() = false
 
@@ -172,6 +170,39 @@ internal class TestProviderHost(
             owner, externalSessionId, created, expectedNextWatermark, previousWatermark, clock.now(),
         )
     }
+
+    override suspend fun invalidateAcpContinuationIfCurrent(
+        externalSessionId: String,
+        reason: String,
+    ): Boolean {
+        requireActiveTurn()
+        return storage.invalidateAcpContinuationAt(owner, externalSessionId, reason, clock.now())
+    }
+}
+
+internal suspend fun MutableKodexAgentStorage.invalidateAcpContinuationAt(
+    owner: MainTrackFrontier,
+    externalSessionId: String,
+    reason: String,
+    timestamp: Instant,
+): Boolean {
+    require(reason == "cancel_unfenced") { "Unexpected ACP invalidation reason: $reason" }
+    val frontier = currentMainTrackFrontier()
+    if (frontier.revertClock != owner.revertClock || frontier.turnClock != owner.turnClock) {
+        error("Turn ownership changed")
+    }
+    if (frontier.mainTrackIndex < 0) return false
+    val settings = getSettingsAtOrNull(frontier.mainTrackIndex) ?: return false
+    val active = activeAcpContinuationWithIndex(settings, frontier) ?: return false
+    if (active.cursor.externalSessionId != externalSessionId) return false
+    commitIfAt(
+        frontier.revertClock,
+        frontier.turnClock,
+        frontier.mainTrackIndex,
+        listOf(StableContinuationInvalid(reason)),
+        timestamp,
+    )
+    return true
 }
 
 internal suspend fun MutableKodexAgentStorage.rollbackAcpContinuationAt(

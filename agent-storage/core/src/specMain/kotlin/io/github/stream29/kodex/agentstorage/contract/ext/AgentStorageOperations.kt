@@ -67,6 +67,33 @@ public expect suspend fun KodexAgentStorage.activeAcpContinuationWithIndex(
 ): IndexedContinuation<ContinuationCursor.Acp>?
 
 /**
+ * Cold-start delivery plan computed at one frozen [MainTrackFrontier] for a new ACP session.
+ *
+ * [directRange] covers inbound steer commits proven unsent to the new session (empty when none).
+ * [historyUpperBound] is the disjoint inclusive commit-index upper bound for SQL history
+ * inspection (`-1` when no history precedes [directRange]).
+ */
+public data class AcpColdStartPlan(
+    public val directRange: IntRange,
+    public val historyUpperBound: Int,
+    public val warnings: List<String> = emptyList(),
+)
+
+/**
+ * Computes the unique persisted cold-start delivery range and disjoint SQL history upper bound for
+ * a new ACP session at [frontier].
+ *
+ * All reads are pinned to [frontier]'s revert clock and main-track index; a generation change
+ * fails the entire projection with [io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException].
+ * [beforeInputsIndex] is the current unattempted lease's pre-input main-track index (`-1..h`),
+ * or `null` when absent.
+ */
+public expect suspend fun KodexAgentStorage.computeAcpColdStartPlan(
+    frontier: MainTrackFrontier,
+    beforeInputsIndex: Int? = null,
+): AcpColdStartPlan
+
+/**
  * Returns the latest active [StableContinuation] visible at [throughIndex] for [revertClock],
  * or `null` if no continuation exists in the active compaction window, if a
  * [StableContinuationInvalid] sentinel supersedes it, if its `revertClock` does not match

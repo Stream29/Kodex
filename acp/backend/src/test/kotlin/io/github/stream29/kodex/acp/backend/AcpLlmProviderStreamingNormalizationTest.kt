@@ -504,7 +504,7 @@ class AcpLlmProviderStreamingNormalizationTest {
                 runCurrent()
                 assertEquals(listOf(prompt.sid), wire.cancellations)
                 wire.complete(prompt, "cancelled")
-                assertEquals(RequestFinish.Preempted, running.await())
+                assertEquals(RequestFinish.Continue, running.await())
                 assertTrue(host.history().none { it is StableAssistantMessage || it is StableError })
             }
         }

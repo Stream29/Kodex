@@ -2,10 +2,12 @@ package io.github.stream29.kodex.agentruntime.impl
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
+import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptionException
 import io.github.stream29.kodex.agentsession.contract.AcpProviderFactory
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
+import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
@@ -30,6 +32,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCom
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
@@ -39,6 +42,7 @@ import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent.Patch
 import io.github.stream29.kodex.agentturn.contract.ExecutionRunnerTarget
@@ -66,6 +70,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 
@@ -293,10 +298,10 @@ val turnRunnerTest by testSuite {
             var requests = 0
             val provider = object : ScriptedProvider({ turn ->
                 requests++
-                assertEquals(listOf(event), turn.inputs)
+                val b = requireNotNull(turn.beforeInputsIndex)
                 val frontier = currentFrontier()
                 val rows = storage.getCommitsIn(
-                    (turn.beforeInputsIndex + 1)..frontier.mainTrackIndex, setOf(event.commitType), frontier.revertClock,
+                    (b + 1)..frontier.mainTrackIndex, setOf(event.commitType), frontier.revertClock,
                 )
                 assertEquals(listOf(event), rows.map { it.commit })
                 append(listOf(StableAssistantMessage(listOf(ContentItem.OutputText("Handled")))))
@@ -384,11 +389,11 @@ val turnRunnerTest by testSuite {
                     entered.complete(Unit)
                     observePreemptingControl().first()
                     assertTrue(hasValidPreemptingControl())
-                    assertFalse(hasValidLeadingSteer())
                     RequestFinish.Continue
                 } else {
                     assertEquals(ResumeReason.ExecutionReconfigured, turn.resumeReason)
-                    assertTrue(turn.inputs.isEmpty())
+                    assertNull(turn.beforeInputsIndex)
+                    assertEquals(ContinuationObligation.InterruptedWork, turn.continuationObligation)
                     assertEquals("/test/new", storage.getSettingsAt(storage.latestIndex()).cwd.path)
                     RequestFinish.Finish
                 }
@@ -593,6 +598,273 @@ val turnRunnerTest by testSuite {
                 f.runtime.drainControls()
                 val head = f.storage.currentHead()
                 assertEquals(AgentState.AssistantFinal, f.storage.getStateAt(head.revertClock, head.headIndex))
+            }
+        }
+    }
+
+    test("Q1: safepoint drains queued Steers and ReconfigureExecution before sampling once") {
+        coroutineScope {
+            val sampledRanges = mutableListOf<List<String>>()
+            var sampledModel: OpenAiModelId? = null
+            val provider = ScriptedProvider { turn ->
+                val b = requireNotNull(turn.beforeInputsIndex)
+                val frontier = currentFrontier()
+                sampledRanges += storage.getCommitsIn(
+                    (b + 1)..frontier.mainTrackIndex,
+                    AgentCommitType.InboundSteerTypes,
+                    frontier.revertClock,
+                ).mapNotNull { it.commit as? StableUserMessage }
+                    .map { it.content.filterIsInstance<ContentItem.InputText>().single().text }
+                sampledModel = (storage.getSettingsAt(frontier.mainTrackIndex).runner as AgentRunnerSettings.Responses).providerConfig.model
+                append(listOf(StableAssistantMessage(listOf(ContentItem.OutputText("coalesced")), phase = MessagePhase.FinalAnswer)))
+                RequestFinish.Finish
+            }
+            fixture(provider) { f ->
+                val epoch = f.storage.currentHead().revertClock
+                f.store.enqueueControl(testAgent, steer("msg-1"))
+                f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("reconf", epoch, Patch.Model(OpenAiModelId("coalesced-model"))))
+                f.store.enqueueControl(testAgent, steer("msg-2"))
+                f.store.enqueueControl(testAgent, steer("msg-3"))
+                f.runtime.drainControls()
+                assertEquals(listOf(listOf("msg-1", "msg-2", "msg-3")), sampledRanges)
+                assertEquals(OpenAiModelId("coalesced-model"), sampledModel)
+                assertTrue(f.errors.isEmpty())
+            }
+        }
+    }
+
+    test("Q2: mixed objective+user Steer bypasses provider precheck and offline user Steer preserves strict FIFO") {
+        coroutineScope {
+            val objective = StableTerminalExitedEvent(sessionId = 9, name = "build", command = "build", exitCode = 0)
+            val userMsg = StableUserMessage(listOf(ContentItem.InputText("follow-up")))
+
+            // Mixed Steer [E, U] persists without calling beforeConsumeSteer.
+            run {
+                var precheckCalls = 0
+                var sampled = 0
+                val provider = object : ScriptedProvider({
+                    sampled++
+                    append(listOf(StableAssistantMessage(listOf(ContentItem.OutputText("ok")), phase = MessagePhase.FinalAnswer)))
+                    RequestFinish.Finish
+                }) {
+                    override suspend fun beforeConsumeSteer(host: ProviderHost, settings: KodexAgentSettings) {
+                        precheckCalls++
+                        throw RecoverableTurnInterruptionException("offline")
+                    }
+                }
+                fixture(provider) { f ->
+                    val epoch = f.storage.currentHead().revertClock
+                    f.store.enqueueControl(testAgent, TurnControl.Steer("mixed", epoch, listOf(objective, userMsg)))
+                    f.runtime.drainControls()
+                    assertEquals(0, precheckCalls)
+                    assertEquals(1, sampled)
+                    val persisted = f.storage.getCommitsIn(0..f.storage.latestIndex(), AgentCommitType.InboundSteerTypes).map { it.commit }
+                    assertEquals(listOf<AgentCommit>(objective, userMsg), persisted)
+                }
+            }
+
+            // Offline [E1, U, E2]: E1 persists, U fails precheck without dequeueing U or E2, preserving FIFO [U, E2].
+            run {
+                val e1 = StableTerminalExitedEvent(sessionId = 10, name = "t1", command = "t1", exitCode = 0)
+                val e2 = StableTerminalExitedEvent(sessionId = 11, name = "t2", command = "t2", exitCode = 0)
+                val provider = object : ScriptedProvider({ error("Must not sample while offline") }) {
+                    override suspend fun beforeConsumeSteer(host: ProviderHost, settings: KodexAgentSettings) {
+                        throw RecoverableTurnInterruptionException("environment offline")
+                    }
+                }
+                fixture(provider) { f ->
+                    val epoch = f.storage.currentHead().revertClock
+                    val uCmd = steer("u-offline")
+                    val e2Cmd = TurnControl.Steer("e2", epoch, listOf(e2))
+                    f.store.enqueueControl(testAgent, TurnControl.Steer("e1", epoch, listOf(e1)))
+                    f.store.enqueueControl(testAgent, uCmd)
+                    f.store.enqueueControl(testAgent, e2Cmd)
+                    assertFailsWith<RecoverableTurnInterruptionException> { f.runtime.drainControls() }
+                    assertEquals(
+                        listOf<AgentCommit>(e1),
+                        f.storage.getCommitsIn(0..f.storage.latestIndex(), AgentCommitType.InboundSteerTypes).map { it.commit },
+                    )
+                    assertEquals(listOf("u-offline", "e2"), f.store.listControlsWithVersion(testAgent).commands.map { it.commandId })
+                }
+            }
+        }
+    }
+
+    test("Q3: valid Revert preempts in-flight sampling and parks; invalid Revert rejects without dropping obligations") {
+        coroutineScope {
+            // Case 1: Valid Revert preempts sampling cleanly and parks without re-sampling.
+            run {
+                val entered = CompletableDeferred<Unit>()
+                var samples = 0
+                fixture(ScriptedProvider {
+                    if (++samples == 1) {
+                        entered.complete(Unit)
+                        observePreemptingControl().first()
+                        assertTrue(hasValidPreemptingControl())
+                        RequestFinish.Continue
+                    } else {
+                        error("Revert must park without re-sampling")
+                    }
+                }) { f ->
+                    f.store.enqueueControl(testAgent, steer("work"))
+                    val worker = async { f.runtime.drainControls() }
+                    withTimeout(5_000) { entered.await() }
+                    val epoch = f.storage.currentHead().revertClock
+                    f.store.enqueueControl(testAgent, TurnControl.Revert("rev-preempt", epoch, untilExclusive = 1))
+                    withTimeout(5_000) { worker.await() }
+                    assertEquals(1, samples)
+                    assertEquals(RevertClock(epoch.value + 1L), f.storage.currentHead().revertClock)
+                    assertEquals(0, f.storage.currentHead().headIndex)
+                    assertTrue(f.errors.isEmpty())
+                }
+            }
+
+            // Case 2: Invalid Revert boundary rejects with INVALID_PAYLOAD while retaining prior Steer obligations.
+            run {
+                var samples = 0
+                fixture(ScriptedProvider { turn ->
+                    samples++
+                    assertTrue(turn.beforeInputsIndex != null)
+                    append(listOf(StableAssistantMessage(listOf(ContentItem.OutputText("ok")), phase = MessagePhase.FinalAnswer)))
+                    RequestFinish.Finish
+                }) { f ->
+                    val epoch = f.storage.currentHead().revertClock
+                    f.store.enqueueControl(testAgent, steer("keep-me"))
+                    f.store.enqueueControl(testAgent, TurnControl.Revert("bad-rev", epoch, untilExclusive = 999))
+                    f.runtime.drainControls()
+                    assertEquals(1, samples)
+                    assertEquals(listOf("INVALID_PAYLOAD"), f.errors.map { it.code })
+                }
+            }
+        }
+    }
+
+    test("Q4: effective preempting head penetrates stale/empty/unmatched no-ops and stops on valid barriers") {
+        coroutineScope {
+            // Penetrates stale-epoch Steer, stale-epoch FailTurn, empty Steer, and unmatched AwaitTimeout to find trailing valid Steer.
+            run {
+                val entered = CompletableDeferred<Unit>()
+                val checkReady = CompletableDeferred<Unit>()
+                var observedPreempt = false
+                var samples = 0
+                fixture(ScriptedProvider {
+                    if (++samples == 1) {
+                        entered.complete(Unit)
+                        checkReady.await()
+                        observedPreempt = hasValidPreemptingControl()
+                        RequestFinish.Continue
+                    } else {
+                        append(listOf(StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer)))
+                        RequestFinish.Finish
+                    }
+                }) { f ->
+                    val epoch = f.storage.currentHead().revertClock
+                    val staleEpoch = RevertClock(epoch.value + 5L)
+                    f.store.enqueueControl(testAgent, steer("initial"))
+                    val worker = async { f.runtime.drainControls() }
+                    withTimeout(5_000) { entered.await() }
+                    val staleSteer = steer("stale-steer").copy(targetEpoch = staleEpoch)
+                    val staleFail = TurnControl.FailTurn("stale-fail", staleEpoch, "old")
+                    val emptySteer = TurnControl.Steer("empty-steer", epoch, emptyList())
+                    val unmatchedTimeout = TurnControl.AwaitTimeout("unmatched-timeout", epoch, "nonexistent")
+                    val trailingSteer = steer("real-trailing-steer")
+                    assertEquals(
+                        trailingSteer,
+                        effectivePreemptingHead(listOf(staleSteer, staleFail, emptySteer, unmatchedTimeout, trailingSteer), epoch),
+                    )
+                    assertTrue(
+                        isPreemptingControl(
+                            effectivePreemptingHead(listOf(staleSteer, staleFail, emptySteer, unmatchedTimeout, trailingSteer), epoch),
+                        ),
+                    )
+                    assertFalse(
+                        isPreemptingControl(
+                            effectivePreemptingHead(listOf(emptySteer, TurnControl.Compact("c", epoch), trailingSteer), epoch),
+                        ),
+                    )
+                    f.store.enqueueControl(testAgent, staleSteer)
+                    f.store.enqueueControl(testAgent, staleFail, ControlDeduplicationScope.System)
+                    f.store.enqueueControl(testAgent, unmatchedTimeout)
+                    f.store.enqueueControl(testAgent, trailingSteer)
+                    checkReady.complete(Unit)
+                    withTimeout(5_000) { worker.await() }
+                    assertTrue(observedPreempt)
+                    assertEquals(2, samples)
+                }
+            }
+
+            // Stops on valid barriers: FailTurn, Compact, ClearPending, Resume.
+            for (barrierKind in listOf("fail_turn", "compact", "clear_pending", "resume")) {
+                val entered = CompletableDeferred<Unit>()
+                val checkReady = CompletableDeferred<Unit>()
+                var observedPreempt = true
+                fixture(ScriptedProvider {
+                    entered.complete(Unit)
+                    checkReady.await()
+                    observedPreempt = hasValidPreemptingControl()
+                    append(listOf(StableAssistantMessage(listOf(ContentItem.OutputText("done")), phase = MessagePhase.FinalAnswer)))
+                    RequestFinish.Finish
+                }) { f ->
+                    val epoch = f.storage.currentHead().revertClock
+                    f.store.enqueueControl(testAgent, steer("initial"))
+                    val worker = async { f.runtime.drainControls() }
+                    withTimeout(5_000) { entered.await() }
+                    when (barrierKind) {
+                        "fail_turn" -> f.store.enqueueControl(
+                            testAgent, TurnControl.FailTurn("valid-fail", epoch, "fail"), ControlDeduplicationScope.System,
+                        )
+                        "compact" -> f.store.enqueueControl(testAgent, TurnControl.Compact("valid-compact", epoch))
+                        "clear_pending" -> f.store.enqueueControl(testAgent, TurnControl.ClearPending("valid-clear", epoch))
+                        "resume" -> f.store.enqueueControl(testAgent, TurnControl.Resume("valid-resume", epoch))
+                    }
+                    f.store.enqueueControl(testAgent, steer("behind-barrier"))
+                    checkReady.complete(Unit)
+                    withTimeout(5_000) { worker.await() }
+                    assertFalse(observedPreempt, "Valid $barrierKind barrier must block preemption")
+                }
+            }
+        }
+    }
+
+    test("Q5: ClearPending clears armed obligations before Resume re-reads phase, and post-commit reconfigure hook failures are not reported as rejections") {
+        coroutineScope {
+            // ClearPending + Resume re-reads UserMessage phase and samples once with beforeInputsIndex == null.
+            run {
+                val seenBeforeInputs = mutableListOf<Int?>()
+                fixture(ScriptedProvider { turn ->
+                    seenBeforeInputs += turn.beforeInputsIndex
+                    append(listOf(StableAssistantMessage(listOf(ContentItem.OutputText("ok")), phase = MessagePhase.FinalAnswer)))
+                    RequestFinish.Finish
+                }) { f ->
+                    val epoch = f.storage.currentHead().revertClock
+                    f.store.enqueueControl(testAgent, steer("before-clear"))
+                    f.store.enqueueControl(testAgent, TurnControl.ClearPending("clear", epoch))
+                    f.store.enqueueControl(testAgent, TurnControl.Resume("resume-after-clear", epoch))
+                    f.runtime.drainControls()
+                    assertEquals(listOf<Int?>(null), seenBeforeInputs)
+                    assertTrue(f.errors.isEmpty())
+                }
+            }
+
+            // ReconfigureExecution onReconfigured hook failure after commit escapes without publishing a rejection error.
+            run {
+                val hooks = object : ExecutionReconfigureHooks by testHooks({ _, cwd, config, _ ->
+                    ExecutionReconfigureHooks.Validation.Accepted(cwd, config)
+                }) {
+                    override suspend fun onReconfigured(
+                        agentId: AgentId, previous: KodexAgentSettings, applied: KodexAgentSettings, continuationReused: Boolean,
+                    ) {
+                        throw IllegalStateException("post-commit notification failed")
+                    }
+                }
+                fixture(ScriptedProvider { error("Idle reconfigure must not sample") }, reconfigureHooks = hooks) { f ->
+                    val epoch = f.storage.currentHead().revertClock
+                    f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("reconf", epoch, Patch.Model(OpenAiModelId("applied-model"))))
+                    assertFailsWith<IllegalStateException> { f.runtime.drainControls() }
+                    val persisted = (f.storage.getSettingsAt(f.storage.latestIndex()).runner as AgentRunnerSettings.Responses).providerConfig.model
+                    assertEquals(OpenAiModelId("applied-model"), persisted)
+                    assertEquals(listOf("EXECUTION_FAILED"), f.errors.map { it.code })
+                }
             }
         }
     }

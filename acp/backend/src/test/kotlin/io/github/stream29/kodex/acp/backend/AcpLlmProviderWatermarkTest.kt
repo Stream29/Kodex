@@ -14,6 +14,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEv
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
@@ -42,11 +44,11 @@ class AcpLlmProviderWatermarkTest {
 
         val wire = ProviderWire(createdSessionId = "ext-v9-fresh")
         withProvider(host, { wire }) { provider ->
-            val running = async { request(provider, host, host.accept()) }
+            val running = async { request(provider, host, host.accept().copy(resumeReason = ResumeReason.RecoveryAfterDisconnect)) }
             val prompt = wire.prompts.receive()
             assertEquals("ext-v9-fresh", prompt.sid)
             assertEquals(listOf("initialize", "session/new", "session/prompt"), wire.methods)
-            assertEquals(renderAcpHistoryReadInstruction(AgentId(1)), prompt.texts.first())
+            assertEquals(renderAcpHistoryReadInstruction(AgentId(1), 2, RevertClock(1L)), prompt.texts.first())
             assertEquals(AcpRecoveryContinuationPrompt, prompt.texts.last())
             wire.answer(prompt, "Recovered cleanly")
             assertEquals(RequestFinish.Finish, running.await())
@@ -81,7 +83,7 @@ class AcpLlmProviderWatermarkTest {
             val prompt = wire.prompts.receive()
             assertEquals("ext-v9-post-compact", prompt.sid)
             assertEquals(listOf("initialize", "session/new", "session/prompt"), wire.methods)
-            assertEquals(listOf(renderAcpHistoryReadInstruction(AgentId(1)), "Continue after compact"), prompt.texts)
+            assertEquals(listOf(renderAcpHistoryReadInstruction(AgentId(1), 3, RevertClock(1L)), "Continue after compact"), prompt.texts)
             wire.answer(prompt, "Resumed")
             assertEquals(RequestFinish.Finish, running.await())
 
@@ -122,11 +124,12 @@ class AcpLlmProviderWatermarkTest {
                 host.history().filterIsInstance<StableContinuationInvalid>(),
             )
 
-            // Next Resume sees no active continuation and rebuilds cleanly with historyInstruction.
+            // D4: Next Resume folds the valid (Created, prompt_not_attempted) pair and delivers
+            // the proven-unsent input directly without re-asking the model to scan empty history.
             val running = async { request(provider, host, host.accept()) }
             val rebuiltPrompt = secondWire.prompts.receive()
             assertEquals("ext-rebuilt", rebuiltPrompt.sid)
-            assertEquals(renderAcpHistoryReadInstruction(AgentId(1)), rebuiltPrompt.texts.first())
+            assertEquals(listOf("Never touched wire"), rebuiltPrompt.texts)
             secondWire.answer(rebuiltPrompt, "Recovered")
             assertEquals(RequestFinish.Finish, running.await())
         }
@@ -230,7 +233,7 @@ class AcpLlmProviderWatermarkTest {
             assertEquals(inputCommitIndex, active?.lastDispatchedCommitIndex, "PossiblySent must retain nextWatermark")
 
             // Next Resume sends only the recovery continuation prompt, NOT replaying the possibly-sent input.
-            val running = async { request(provider, host, host.accept()) }
+            val running = async { request(provider, host, host.accept().copy(resumeReason = ResumeReason.RecoveryAfterDisconnect)) }
             val next = resumeWire.prompts.receive()
             assertEquals("ext-live", next.sid)
             assertEquals(listOf(AcpRecoveryContinuationPrompt), next.texts)
@@ -240,10 +243,13 @@ class AcpLlmProviderWatermarkTest {
     }
 
     @Test
-    fun externalMissingUsesHistoryInstructionOnlyWithoutReplayingOlderInboundEventsInline() = runTest {
-        val host = seededHost("ext-missing", lastDispatchedCommitIndex = 0)
-        // Persist an earlier missed objective event after watermark 0.
-        host.storage.commit(listOf(StableTerminalExitedEvent(sessionId = 7, name = "build", command = "make", exitCode = 0)))
+    fun externalMissingKeepsPossiblySentInBoundedHistoryAndDirectlyDeliversProvenUnsentInbound() = runTest {
+        val host = TestHost(acpSettings())
+        // Input at index 1 is covered by watermark w=1 (PossiblySent), while index 3 is proven unsent (> w).
+        host.storage.commit(listOf(user("Sent before crash"))) // 1
+        host.seedContinuation("ext-missing", lastDispatchedCommitIndex = 1) // 2
+        val unsentTerminal = StableTerminalExitedEvent(sessionId = 7, name = "build", command = "make", exitCode = 0)
+        host.storage.commit(listOf(unsentTerminal)) // 3
         val missingWire = ProviderWire(resumeMissing = true)
         val freshWire = ProviderWire(createdSessionId = "ext-rebuilt")
         val wires = ArrayDeque(listOf(missingWire, freshWire))
@@ -251,8 +257,14 @@ class AcpLlmProviderWatermarkTest {
             val running = async { request(provider, host, host.accept(user("Current message"))) }
             val prompt = freshWire.prompts.receive()
             assertEquals("ext-rebuilt", prompt.sid)
-            assertEquals(listOf(renderAcpHistoryReadInstruction(AgentId(1)), "Current message"), prompt.texts)
-            assertTrue(prompt.texts.none { "make" in it }, "ExternalMissing must not replay old inbound events inline")
+            val expectedDirect = formatSteerAsPromptParts(listOf(unsentTerminal, user("Current message")))
+                .filterIsInstance<AcpPromptPart.Text>()
+                .map { it.text }
+            assertEquals(
+                listOf(renderAcpHistoryReadInstruction(AgentId(1), 2, RevertClock(1L))) + expectedDirect,
+                prompt.texts,
+            )
+            assertTrue(prompt.texts.none { "Sent before crash" in it }, "PossiblySent input at/before w must stay in bounded SQL history only")
             freshWire.answer(prompt, "Rebuilt")
             assertEquals(RequestFinish.Finish, running.await())
         }
@@ -300,7 +312,7 @@ class AcpLlmProviderWatermarkTest {
 
             val active = host.storage.activeAcpContinuation(host.settings(), host.currentFrontier())
             assertEquals("ext-live", active?.externalSessionId)
-            assertTrue(assertNotNull(active?.lastDispatchedCommitIndex) >= turn.beforeInputsIndex)
+            assertTrue(assertNotNull(active?.lastDispatchedCommitIndex) >= assertNotNull(turn.beforeInputsIndex))
         }
     }
 
@@ -330,6 +342,43 @@ class AcpLlmProviderWatermarkTest {
                 .map { it.text }
             assertEquals(expected, next.texts)
             assertEquals(RequestFinish.Finish, running.await())
+        }
+    }
+
+    @Test
+    fun legacyNullWatermarkDeferralWritesNoInvalidationAndNativeCompactSkipsLegacyCursor() = runTest {
+        // 1) Pre-send deferral on legacy null-watermark cursor leaves history untouched (deferred to beforePrompt).
+        run {
+            val host = TestHost(acpSettings())
+            host.accept(user("Prior v8 input"))
+            host.seedContinuation("ext-v8-legacy", lastDispatchedCommitIndex = null)
+            val beforeHead = host.storage.currentHead()
+            host.leading = user("Preempt before send")
+            val wire = ProviderWire(createdSessionId = "ext-never-sent")
+            withProvider(host, { wire }) { provider ->
+                assertEquals(RequestFinish.Deferred, request(provider, host, host.accept()))
+                assertTrue(wire.prompts.tryReceive().isFailure)
+                assertEquals(beforeHead, host.storage.currentHead())
+                assertTrue(host.history().filterIsInstance<StableContinuationInvalid>().isEmpty())
+            }
+        }
+
+        // 2) Native /compact does not reuse a legacy null-watermark cursor and falls back to local summary compaction.
+        run {
+            val host = TestHost(acpSettings())
+            host.accept(user("Prior work"))
+            host.storage.commit(listOf(assistant("Done")))
+            host.seedContinuation("ext-v8-compact-skip", lastDispatchedCommitIndex = null)
+            val wire = ProviderWire(advertiseCompact = true)
+            withProvider(host, { wire }) { provider ->
+                compact(provider, host)
+                assertTrue(wire.prompts.tryReceive().isFailure, "Legacy null-watermark cursor must not run native /compact")
+                assertNull(host.externalId())
+                assertEquals(
+                    listOf(StableContinuationInvalid("compaction_summary")),
+                    host.history().filterIsInstance<StableContinuationInvalid>(),
+                )
+            }
         }
     }
 }

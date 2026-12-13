@@ -94,7 +94,21 @@ internal class XaSut(
             activeWindowSize = if (head.headIndex >= 0) storage.activeMessageWindowAt(head.headIndex, head.revertClock).size else 0,
             activeSettings = if (mainIndex >= 0) storage.getSettingsAtOrNull(mainIndex) else null,
             activeContinuation = if (mainIndex >= 0) storage.latestActiveContinuation(head.revertClock.value, mainIndex)?.cursor else null,
-            askUsers = if (head.headIndex >= 0) storage.getAskUsersAt(head.headIndex) else emptyList(),
+            askUsers = if (head.headIndex >= 0) {
+                storage.getAskUsersAt(head.headIndex).map { entry ->
+                    val cancelled = entry.cancelled
+                    if (cancelled != null &&
+                        cancelled.reason == AskUserCancellationReason.WaiterDisconnected &&
+                        cancelled.cancelledAt != OracleTimestamp
+                    ) {
+                        entry.copy(cancelled = cancelled.copy(cancelledAt = OracleTimestamp))
+                    } else {
+                        entry
+                    }
+                }
+            } else {
+                emptyList()
+            },
             cancelledByAction = cancelledByAction,
             controls = turnStore.listControlsWithVersion(OracleAgentId),
             turnState = turnStore.getTurnState(OracleAgentId),
@@ -534,8 +548,6 @@ internal class OracleProviderHost(
         }
     }
 
-    override fun observeLeadingSteer() = emptyFlow<Unit>()
-    override suspend fun hasValidLeadingSteer() = false
     override fun observePreemptingControl() = emptyFlow<Unit>()
     override suspend fun hasValidPreemptingControl() = false
 
@@ -598,6 +610,14 @@ internal class OracleProviderHost(
             previousWatermark,
             OracleTimestamp,
         )
+    }
+
+    override suspend fun invalidateAcpContinuationIfCurrent(
+        externalSessionId: String,
+        reason: String,
+    ): Boolean {
+        requireActiveTurn()
+        return storage.invalidateAcpContinuationAt(checkNotNull(owner), externalSessionId, reason, OracleTimestamp)
     }
 }
 

@@ -468,7 +468,7 @@ internal suspend fun DualCloudContext.createAcpRoot(): AgentId {
     return createInitializedUnopenedRootAgent(
         this,
         runner = AgentRunnerSettings.Acp(config),
-        continuation = { cwd -> ContinuationCursor.Acp(config.clientConfigId, cwd, "external-acp") },
+        continuation = { cwd -> ContinuationCursor.Acp(config.clientConfigId, cwd, "external-acp", lastDispatchedCommitIndex = 0) },
     )
 }
 
@@ -534,6 +534,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                     val oldHistoryTurn = storage.getSettingsAt(storage.latestIndex()).turnId
                     peer.update(a, Json.parseToJsonElement("""{"sessionUpdate":"tool_call","toolCallId":"old-tool","title":"Working","status":"pending"}""").jsonObject)
                     peer.message(a, "A partial answer")
+                    delay(120)
 
                     http.submitToA15(ctx, id, "B")
                     val cancel = withTimeoutOrNull(3.seconds) { peer.requests.receive() }
@@ -552,14 +553,9 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                     assertEquals(oldTurn, ctx.nodeB.turnStore.activeLease(id))
 
                     peer.finish(a, "cancelled")
-                    val b = peer.nextPrompt("B")
-                    peer.nextCancel(b)
-                    peer.finish(b, "cancelled")
-                    val c = peer.nextPrompt("C")
-                    for (prompt in listOf(b, c)) {
-                        assertEquals(a.bridgeId, prompt.bridgeId)
-                        assertEquals(a.sessionId, prompt.sessionId)
-                    }
+                    val coalesced = peer.nextPrompt("B", "C")
+                    assertEquals(a.bridgeId, coalesced.bridgeId)
+                    assertEquals(a.sessionId, coalesced.sessionId)
                     assertEquals(oldTurn, ctx.nodeB.turnStore.activeLease(id))
                     assertEquals(oldHistoryTurn, storage.getSettingsAt(storage.latestIndex()).turnId)
                     val history = storage.acpHistory()
@@ -569,8 +565,8 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                     assertTrue(storage.getUnstableAtOrNull(storage.latestIndex()).orEmpty().isEmpty())
                     assertTrue(history.any { (it.commit as? StableAssistantMessage)?.content == listOf(ContentItem.OutputText("A partial answer")) })
                     assertIs<TurnPhase.RequestLlm>(assertIs<TurnState.Active>(ctx.nodeB.turnStore.getTurnState(id)).phase)
-                    peer.message(c, "Handled B and C")
-                    peer.finish(c)
+                    peer.message(coalesced, "Handled B and C")
+                    peer.finish(coalesced)
                     ctx.nodeA.turnStore.awaitIdle(id)
                     assertTrue(peer.requests.tryReceive().isFailure)
                 }
@@ -625,6 +621,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                 HttpClient(CIO).use { http ->
                     http.submitToA15(ctx, id, "A")
                     val a = peer.nextPrompt("A")
+                    delay(120)
                     http.submitToA15(ctx, id, "B")
                     peer.nextCancel(a)
                     val lease = ctx.nodeA.turnStore.activeLease(id)
@@ -667,12 +664,14 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                     ctx.nodeA.turnStore.awaitIdle(id)
                     http.submitToA15(ctx, id, "B")
                     val b = peer.nextPrompt("B")
+                    delay(120)
                     ctx.nodeA.turnStore.enqueueControl(id, TurnControl.Steer(
                         "schedule", epoch, listOf(StableScheduleEvent(7, "Scheduled work")),
                     ))
                     peer.nextCancel(b)
                     peer.finish(b, "cancelled")
                     val scheduled = peer.nextPrompt("[Scheduled event #7]\nScheduled work")
+                    delay(120)
 
                     val repository = ctx.nodeB.services.sessionRepository as
                         io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
@@ -684,6 +683,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                     peer.nextCancel(scheduled)
                     peer.finish(scheduled, "cancelled")
                     val completed = peer.nextPrompt("[${StableSubagentCompletedEvent(child).notice}]")
+                    delay(120)
 
                     val exit = StableTerminalExitedEvent(17, "worker", "exit 7", 7)
                     val exitCommand = TurnControl.Steer("terminal-fixture", epoch, listOf(exit))
@@ -691,6 +691,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                     peer.nextCancel(completed)
                     peer.finish(completed, "cancelled")
                     val terminal = peer.nextPrompt("[${exit.notice}]")
+                    delay(120)
 
                     peer.update(terminal, Json.parseToJsonElement("""
                         {"sessionUpdate":"tool_call","toolCallId":"ask-1","name":"ask_question","status":"pending",
@@ -767,6 +768,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                         }
                         assertTrue(asks.all { it.answer == null })
                         val cliAsk = asks.single { it.deliveryMode == AskUserDeliveryMode.SynchronousCli }
+                        delay(120)
                         http.submitToA15(ctx, id, "Steer during both asks")
                         peer.nextCancel(first)
                         peer.finish(first, "cancelled")
@@ -802,6 +804,7 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                     http.submitToA15(ctx, id, "A")
                     val a = peer.nextPrompt("A")
                     peer.message(a, "Partial before disconnect")
+                    delay(120)
                     http.submitToA15(ctx, id, "B")
                     peer.nextCancel(a)
                     val oldTurn = ctx.nodeB.turnStore.activeLease(id)

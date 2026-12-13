@@ -16,6 +16,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.Validation
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.getStateAt
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
@@ -57,6 +58,7 @@ import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
 import io.github.stream29.kodex.rpc.models.SubagentSpawnRequest
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
+import io.github.stream29.kodex.rpc.server.AgentAskDisabled
 import io.github.stream29.kodex.rpc.server.BackendServices
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
@@ -105,8 +107,25 @@ internal class CloudCliBackend(
     override suspend fun killEnvironmentTerminal(host: AgentCliHostKey?, ref: EnvironmentTerminalRef) =
         terminals().kill(host, ref)
 
+    private suspend inline fun <T> askOutcome(call: () -> T): T = globalOutcome {
+        try {
+            call()
+        } catch (failure: AgentAskDisabled) {
+            rejectBusiness(BusinessErrorCode.ASK_DISABLED, cause = failure)
+        }
+    }
+
     override suspend fun createAskUser(agentId: AgentId, arguments: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode) =
-        agent.createAskUser(agentId, BusinessRequests.CreateAsk(arguments, deliveryMode))
+        askOutcome { agent.createAskUser(agentId, BusinessRequests.CreateAsk(arguments, deliveryMode)) }
+    override suspend fun createAskUserWithEpoch(
+        agentId: AgentId,
+        arguments: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode,
+    ) = askOutcome { agent.createAskUserWithRevertClock(agentId, BusinessRequests.CreateAsk(arguments, deliveryMode)) }
+    override suspend fun readAskUserAtCurrentEpoch(agentId: AgentId, askId: AskId) =
+        askOutcome { agent.readAskUserAtCurrentEpoch(agentId, askId) }
+    override suspend fun readAskUserAtEpoch(agentId: AgentId, askId: AskId, expectedRevertClock: RevertClock) =
+        askOutcome { agent.readAskUserAtEpoch(agentId, askId, expectedRevertClock) }
     override suspend fun listAskUsers(agentId: AgentId) = storage(agentId).let { it.getAskUsersAt(it.latestIndex()) }
     override suspend fun submitAskUserAnswer(
         agentId: AgentId, askId: AskId, commandId: String, response: RequestUserInputResponse,

@@ -257,15 +257,36 @@ public class BackendAgentService internal constructor(
     override suspend fun createAskUser(agentId: AgentId, request: BusinessRequests.CreateAsk): AskUserEntry =
         asks.create(agentId, request.arguments, request.deliveryMode)
 
+    public suspend fun createAskUserWithRevertClock(
+        agentId: AgentId,
+        request: BusinessRequests.CreateAsk,
+    ): Pair<AskUserEntry, RevertClock> = asks.createWithRevertClock(agentId, request.arguments, request.deliveryMode)
+
+    public suspend fun readAskUserAtCurrentEpoch(agentId: AgentId, askId: AskId): Pair<AskUserEntry, RevertClock>? =
+        asks.readEntryAtCurrentEpoch(agentId, askId)
+
+    public suspend fun readAskUserAtEpoch(
+        agentId: AgentId,
+        askId: AskId,
+        expectedRevertClock: RevertClock,
+    ): AskUserEntry? = asks.readEntryAtEpoch(agentId, askId, expectedRevertClock)
+
     override suspend fun submitAskUserAnswer(
         agentId: AgentId, askId: AskId, request: TurnControlRequests.SubmitAskUserAnswer,
     ): TurnControlAccepted = asks.submitAnswer(agentId, askId, request)
 
-    public suspend fun awaitAskUserAnswer(agentId: AgentId, askId: AskId): RequestUserInputResponse =
-        asks.awaitAnswer(agentId, askId)
+    public suspend fun awaitAskUserAnswer(
+        agentId: AgentId,
+        askId: AskId,
+        expectedRevertClock: RevertClock,
+    ): RequestUserInputResponse = asks.awaitAnswer(agentId, askId, expectedRevertClock)
 
-    public suspend fun cancelAskUser(agentId: AgentId, askId: AskId, reason: AskUserCancellationReason): AskUserEntry? =
-        asks.cancel(agentId, askId, reason)
+    public suspend fun cancelAskUser(
+        agentId: AgentId,
+        askId: AskId,
+        reason: AskUserCancellationReason,
+        expectedRevertClock: RevertClock,
+    ): AskUserEntry? = asks.cancel(agentId, askId, reason, expectedRevertClock)
 
     public suspend fun runWebSearch(agentId: AgentId, commands: SearchCommands): SearchResponse {
         val record = access.record(agentId)

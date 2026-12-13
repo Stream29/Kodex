@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentruntime.impl
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
@@ -99,7 +100,12 @@ val turnMailboxTerminalTest by testSuite {
                         )) else steer("user-interrupt")
                         f.store.enqueueControl(testAgent, interrupt)
                         f.runtime.drainControls()
-                        assertEquals(interrupt.events, samples.last().inputs)
+                        val b = requireNotNull(samples.last().beforeInputsIndex)
+                        val persistedInterrupt = f.storage.getCommitsIn(
+                            (b + 1)..f.storage.latestIndex(),
+                            AgentCommitType.InboundSteerTypes,
+                        ).map { it.commit }
+                        assertEquals(interrupt.events, persistedInterrupt)
                         val commitType = if (interruptByTerminal) AgentCommitType.EventTerminalExited else AgentCommitType.UserMessage
                         assertEquals(interrupt.events.single(), f.commits(commitType).last())
                         val result = assertIs<StableSpawnTerminalResult.Output>(f.commandResult()).value
@@ -141,7 +147,18 @@ val turnMailboxTerminalTest by testSuite {
                     returned.complete(Unit)
                     withTimeout(5_000) { worker.await() }
                     assertEquals(2, samples.size)
-                    assertEquals(otherInputs, samples.last().inputs)
+                    val lastTurn = samples.last()
+                    if (otherInputs.isEmpty()) {
+                        assertEquals(null, lastTurn.beforeInputsIndex)
+                        assertEquals(ContinuationObligation.SettledWork, lastTurn.continuationObligation)
+                    } else {
+                        val b = requireNotNull(lastTurn.beforeInputsIndex)
+                        val persistedOther = f.storage.getCommitsIn(
+                            (b + 1)..f.storage.latestIndex(),
+                            AgentCommitType.InboundSteerTypes,
+                        ).map { it.commit }
+                        assertEquals(otherInputs, persistedOther)
+                    }
                     assertTrue(f.commits(AgentCommitType.EventTerminalExited).isEmpty())
                     assertEquals(status, assertIs<StableSpawnTerminalResult.Output>(f.commandResult()).value.status)
                     assertEquals(1, terminal.starts)

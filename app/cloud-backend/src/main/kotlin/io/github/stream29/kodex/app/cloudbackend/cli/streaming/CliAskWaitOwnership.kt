@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend.cli.streaming
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.utils.redis.RedisLuaScript
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
@@ -28,8 +29,8 @@ internal class CliAskWaitOwnership(private val redis: SharedRedisClient?, privat
             connection ?: checkNotNull(redis).connectStrings().also { connection = it }
         }
 
-    suspend fun attach(agentId: AgentId, askId: AskId, retention: Duration): Segment {
-        val key = "kodex:cli-ask-wait:$namespace:${agentId.value}:${askId.value}"
+    suspend fun attach(agentId: AgentId, expectedRevertClock: RevertClock, askId: AskId, retention: Duration): Segment {
+        val key = "kodex:cli-ask-wait:$namespace:${agentId.value}:${expectedRevertClock.value}:${askId.value}"
         val token = UUID.randomUUID().toString()
         if (redis == null) {
             local[key] = token

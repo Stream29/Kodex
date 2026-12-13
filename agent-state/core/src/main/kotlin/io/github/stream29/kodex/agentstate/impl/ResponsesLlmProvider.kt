@@ -37,12 +37,16 @@ import io.github.stream29.kodex.openai.client.contract.OpenAiRetryAfter
 import io.github.stream29.kodex.openai.client.contract.openAiFailureSummary
 import io.github.stream29.kodex.openai.client.contract.withReadObservations
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.firstOrNull
-import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.contentOrNull
@@ -69,26 +73,91 @@ public class ResponsesLlmProvider(
         estimateResponsesInputTokens(replayPrefix(settings) + project(window), settings.instructions, toolSpecs)
     }
 
+    private enum class PreemptionWinner {
+        Preempted,
+        Committing,
+    }
+
+    private class PreemptedCancellation : CancellationException("Responses sampling preempted.")
+
     override suspend fun requestLlm(
         host: ProviderHost,
         turn: ProviderTurn,
         prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
     ): RequestFinish = coroutineScope {
-        if (host.hasValidPreemptingControl()) return@coroutineScope RequestFinish.Preempted
-        val inFlight = async { observeTurnWork { request(host, turn, prefix) } }
-        val preemptingControl = async {
-            host.observePreemptingControl().firstOrNull() ?: awaitCancellation()
+        if (host.hasValidPreemptingControl()) return@coroutineScope RequestFinish.Deferred
+        val gateLock = Any()
+        var winner: PreemptionWinner? = null
+        var cancellableWork: Job? = null
+
+        val inFlight = async {
+            observeTurnWork {
+                request(
+                    host = host,
+                    turn = turn,
+                    prefix = prefix,
+                    isPreempted = { synchronized(gateLock) { winner == PreemptionWinner.Preempted } },
+                    tryWinCommit = {
+                        synchronized(gateLock) {
+                            if (winner != null) {
+                                false
+                            } else {
+                                winner = PreemptionWinner.Committing
+                                true
+                            }
+                        }
+                    },
+                    runPreemptable = { block ->
+                        if (synchronized(gateLock) { winner == PreemptionWinner.Preempted }) {
+                            throw PreemptedCancellation()
+                        }
+                        coroutineScope {
+                            val child = async { block() }
+                            var cancelImmediately = false
+                            synchronized(gateLock) {
+                                if (winner == PreemptionWinner.Preempted) {
+                                    cancelImmediately = true
+                                } else {
+                                    cancellableWork = child
+                                }
+                            }
+                            if (cancelImmediately) child.cancel(PreemptedCancellation())
+                            try {
+                                child.await()
+                            } finally {
+                                synchronized(gateLock) {
+                                    if (cancellableWork === child) cancellableWork = null
+                                }
+                            }
+                        }
+                    },
+                )
+            }
         }
-        select {
-            inFlight.onAwait { result ->
-                preemptingControl.cancel()
-                result
+        val preemptingObserver = launch {
+            host.observePreemptingControl().collect {
+                if (synchronized(gateLock) { winner != null }) return@collect
+                val valid = try {
+                    host.hasValidPreemptingControl()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    return@collect
+                }
+                if (!valid) return@collect
+                val jobToCancel = synchronized(gateLock) {
+                    if (winner != null) return@collect
+                    winner = PreemptionWinner.Preempted
+                    cancellableWork
+                }
+                jobToCancel?.cancel(PreemptedCancellation())
+                return@collect
             }
-            preemptingControl.onAwait {
-                inFlight.cancel()
-                inFlight.join()
-                RequestFinish.Preempted
-            }
+        }
+        try {
+            inFlight.await()
+        } finally {
+            withContext(NonCancellable) { preemptingObserver.cancelAndJoin() }
         }
     }
 
@@ -96,6 +165,9 @@ public class ResponsesLlmProvider(
         host: ProviderHost,
         turn: ProviderTurn,
         prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
+        isPreempted: () -> Boolean,
+        tryWinCommit: () -> Boolean,
+        runPreemptable: suspend (suspend () -> Any?) -> Any?,
     ): RequestFinish {
         val storage = host.storage
         var frontier = host.captureFrontier()
@@ -104,108 +176,148 @@ public class ResponsesLlmProvider(
         var retries = 0
         var compacted = false
         var healedEncryptedCompaction = false
-        while (true) {
-            val target = resolveTarget(runner.providerConfig.providerId)
-            val knownUsage = storage.usageAt(frontier)?.totalTokens
-            val limit = contextBudgetTokens(runner.providerConfig, settings.autoCompactionTokenLimit)
-            val canAutoCompact = !compacted && target?.compactionMode != ResponsesCompactionMode.Disabled
-            val effectiveUsage = if (limit != null && canAutoCompact) {
-                storage.estimatedContextTokensAt(frontier, knownUsage, ::project)
-            } else {
-                knownUsage
-            }
-            val overBudget = effectiveUsage != null && limit != null && effectiveUsage >= limit
-            suspend fun autoCompact(phase: CompactionPhase) {
-                val index = compactAt(
+        var everAttempted = false
+
+        fun preemptedFinish(): RequestFinish =
+            if (everAttempted) RequestFinish.Continue else RequestFinish.Deferred
+
+        suspend fun <T> preemptable(block: suspend () -> T): T {
+            @Suppress("UNCHECKED_CAST")
+            return runPreemptable { block() } as T
+        }
+
+        try {
+            while (true) {
+                if (isPreempted()) return preemptedFinish()
+                val target = resolveTarget(runner.providerConfig.providerId)
+                val knownUsage = storage.usageAt(frontier)?.totalTokens
+                val limit = contextBudgetTokens(runner.providerConfig, settings.autoCompactionTokenLimit)
+                val canAutoCompact = !compacted && target?.compactionMode != ResponsesCompactionMode.Disabled
+                val effectiveUsage = if (limit != null && canAutoCompact) {
+                    storage.estimatedContextTokensAt(frontier, knownUsage, ::project)
+                } else {
+                    knownUsage
+                }
+                val overBudget = effectiveUsage != null && limit != null && effectiveUsage >= limit
+                suspend fun autoCompact(phase: CompactionPhase) {
+                    val index = compactAt(
                         host, frontier, settings, target,
                         CompactionTrigger.Auto, CompactionReason.ContextLimit, phase,
                         allowEncryptedCompactionSelfHeal = !healedEncryptedCompaction,
                         onHealedEncryptedCompaction = { healedEncryptedCompaction = true },
-                )
-                frontier = frontier.copy(mainTrackIndex = index)
-                settings = storage.responsesSettings(frontier)
-                runner = settings.responsesRunner()
-                compacted = true
-            }
-            if (overBudget && canAutoCompact && storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canCompact) {
-                autoCompact(if (turn.inputs.isEmpty()) CompactionPhase.MidTurn else CompactionPhase.PreTurn)
-                continue
-            }
-
-            val result = try {
-                val headIndex = storage.contentHeadAt(frontier)
-                val cursor = storage.replayCursor(frontier, headIndex, settings, usePreviousResponseId = storeResponses)
-                val history = when {
-                    storeResponses && cursor?.cursor?.previousResponseId != null -> project(cursor.suffix).dropSeenToolCalls()
-                    else -> prefix(settings) + project(storage.activeMessageWindowAt(headIndex, frontier.revertClock))
-                }
-                // Sampling only: a stored upstream response may retain this input in its response chain.
-                val input = if (turn.resumeReason == ResumeReason.SubagentCompletionRequired && turn.inputs.isEmpty()) {
-                    history + ResponseItem.Message(
-                        role = MessageRole.User,
-                        content = listOf(ContentItem.InputText(renderSubagentCompletionRequiredPrompt(isAcp = false))),
+                        runRemote = { remoteCall -> preemptable(remoteCall) },
                     )
-                } else history
-                host.requireActiveTurn()
-                sample(host, settings, runner, target?.target, cursor?.cursor, input)
-            } catch (failure: ResponsesAttemptFailure) {
-                val quotaExhausted = failure.diagnostic?.reason == OpenAiFailureReason.InsufficientQuota ||
-                    failure.diagnostic?.reason == OpenAiFailureReason.SpendLimitExceeded
-                if (!quotaExhausted && failure.usedContinuation && failure.diagnostic.isMissingContinuation()) {
-                    // A stale handle needs a full replay, not a transient retry.
-                    host.append(listOf(StableContinuationInvalid("previous_response_not_found")))
-                    frontier = host.captureFrontier()
-                    settings = storage.responsesSettings(frontier)
-                    runner = settings.responsesRunner()
-                    continue
-                }
-                if (!quotaExhausted &&
-                    !healedEncryptedCompaction &&
-                    failure.diagnostic.isInvalidEncryptedContent() &&
-                    storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canCompact &&
-                    storage.activeWindowHasEncryptedCompaction(frontier)
-                ) {
-                    // Self-heal undecryptable native compaction checkpoints by rebuilding a plaintext summary once per turn.
-                    healedEncryptedCompaction = true
-                    val index = healEncryptedCompactionAt(host, frontier, settings, target)
                     frontier = frontier.copy(mainTrackIndex = index)
                     settings = storage.responsesSettings(frontier)
                     runner = settings.responsesRunner()
+                    compacted = true
+                }
+                if (overBudget && canAutoCompact && storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canCompact) {
+                    autoCompact(if (turn.beforeInputsIndex != null) CompactionPhase.PreTurn else CompactionPhase.MidTurn)
                     continue
                 }
-                val compactThenRetry = canAutoCompact &&
-                    failure.diagnostic?.reason == OpenAiFailureReason.ContextLengthExceeded &&
-                    storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canCompact
-                val shouldRetry = !quotaExhausted && (compactThenRetry || failure.retryable)
-                if (shouldRetry && retries < MAX_RETRIES) {
-                    host.append(listOf(StableRetry(++retries, failure.message)))
-                    frontier = host.captureFrontier()
-                    settings = storage.responsesSettings(frontier)
-                    runner = settings.responsesRunner()
-                    if (compactThenRetry) autoCompact(CompactionPhase.MidTurn)
-                    else retryDelay(responsesRetryDelayMillis(retries, failure.retryAfter, clock))
-                    continue
+
+                val result = try {
+                    val headIndex = storage.contentHeadAt(frontier)
+                    val cursor = storage.replayCursor(frontier, headIndex, settings, usePreviousResponseId = storeResponses)
+                    val history = when {
+                        storeResponses && cursor?.cursor?.previousResponseId != null -> project(cursor.suffix).dropSeenToolCalls()
+                        else -> prefix(settings) + project(storage.activeMessageWindowAt(headIndex, frontier.revertClock))
+                    }
+                    // Sampling only: a stored upstream response may retain this input in its response chain.
+                    val input = if (turn.resumeReason == ResumeReason.SubagentCompletionRequired && turn.beforeInputsIndex == null) {
+                        history + ResponseItem.Message(
+                            role = MessageRole.User,
+                            content = listOf(ContentItem.InputText(renderSubagentCompletionRequiredPrompt(isAcp = false))),
+                        )
+                    } else history
+                    preemptable {
+                        sample(
+                            host = host,
+                            settings = settings,
+                            runner = runner,
+                            target = target?.target,
+                            cursor = cursor?.cursor,
+                            input = input,
+                            beforeCreateResponse = {
+                                host.requireActiveTurn()
+                                currentCoroutineContext().ensureActive()
+                                if (isPreempted() || host.hasValidPreemptingControl()) {
+                                    throw PreemptedCancellation()
+                                }
+                                everAttempted = true
+                            },
+                        )
+                    }
+                } catch (failure: ResponsesAttemptFailure) {
+                    val quotaExhausted = failure.diagnostic?.reason == OpenAiFailureReason.InsufficientQuota ||
+                        failure.diagnostic?.reason == OpenAiFailureReason.SpendLimitExceeded
+                    if (!quotaExhausted && failure.usedContinuation && failure.diagnostic.isMissingContinuation()) {
+                        // A stale handle needs a full replay, not a transient retry.
+                        host.append(listOf(StableContinuationInvalid("previous_response_not_found")))
+                        frontier = host.captureFrontier()
+                        settings = storage.responsesSettings(frontier)
+                        runner = settings.responsesRunner()
+                        continue
+                    }
+                    if (!quotaExhausted &&
+                        !healedEncryptedCompaction &&
+                        failure.diagnostic.isInvalidEncryptedContent() &&
+                        storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canCompact &&
+                        storage.activeWindowHasEncryptedCompaction(frontier)
+                    ) {
+                        // Self-heal undecryptable native compaction checkpoints by rebuilding a plaintext summary once per turn.
+                        healedEncryptedCompaction = true
+                        val index = healEncryptedCompactionAt(host, frontier, settings, target) { remoteCall ->
+                            preemptable(remoteCall)
+                        }
+                        frontier = frontier.copy(mainTrackIndex = index)
+                        settings = storage.responsesSettings(frontier)
+                        runner = settings.responsesRunner()
+                        continue
+                    }
+                    val compactThenRetry = canAutoCompact &&
+                        failure.diagnostic?.reason == OpenAiFailureReason.ContextLengthExceeded &&
+                        storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canCompact
+                    val shouldRetry = !quotaExhausted && (compactThenRetry || failure.retryable)
+                    if (shouldRetry && retries < MAX_RETRIES) {
+                        host.append(listOf(StableRetry(++retries, failure.message)))
+                        frontier = host.captureFrontier()
+                        settings = storage.responsesSettings(frontier)
+                        runner = settings.responsesRunner()
+                        if (compactThenRetry) autoCompact(CompactionPhase.MidTurn)
+                        else preemptable { retryDelay(responsesRetryDelayMillis(retries, failure.retryAfter, clock)) }
+                        continue
+                    }
+                    throw when {
+                        shouldRetry -> ResponsesRetriesExhausted(retries, failure)
+                        failure.exception is OpenAiModerationBlockedException ||
+                            failure.exception is OpenAiResponseStreamIncompleteException -> failure.exception
+                        else -> failure
+                    }
                 }
-                throw when {
-                    shouldRetry -> ResponsesRetriesExhausted(retries, failure)
-                    failure.exception is OpenAiModerationBlockedException ||
-                        failure.exception is OpenAiResponseStreamIncompleteException -> failure.exception
-                    else -> failure
+                if (isPreempted() || host.hasValidPreemptingControl()) return preemptedFinish()
+                // Serialize preemption win vs closed-batch commit win on the single request gate.
+                if (!tryWinCommit()) {
+                    currentCoroutineContext().ensureActive()
+                    return preemptedFinish()
                 }
-            }
-            if (host.hasValidPreemptingControl()) return RequestFinish.Preempted
-            // Publish the closed call set, model output, cursor and observations in one fenced batch.
-            // A failed attempt therefore cannot hand off a partial call set or duplicate history on replay.
-            val commits = responseCommits(result.items, clock) + listOfNotNull(
+                // Publish the closed call set, model output, cursor and observations in one fenced batch.
+                // A failed attempt therefore cannot hand off a partial call set or duplicate history on replay.
+                val commits = responseCommits(result.items, clock) + listOfNotNull(
                     result.requestMeta(settings, runner, knownUsage, retries),
                     result.continuation(frontier, settings, runner, storeResponses),
-            )
-            if (commits.isNotEmpty()) host.append(commits)
-            return if (result.response.endTurn == false || commits.any { it is UnstableSnapshot }) {
-                RequestFinish.Continue
-            } else {
-                RequestFinish.Finish
+                )
+                if (commits.isNotEmpty()) host.append(commits)
+                return if (result.response.endTurn == false || commits.any { it is UnstableSnapshot }) {
+                    RequestFinish.Continue
+                } else {
+                    RequestFinish.Finish
+                }
             }
+        } catch (_: PreemptedCancellation) {
+            currentCoroutineContext().ensureActive()
+            return preemptedFinish()
         }
     }
 
@@ -216,6 +328,7 @@ public class ResponsesLlmProvider(
         target: ProviderTarget?,
         cursor: ContinuationCursor.Responses?,
         input: List<ResponseItem.HistoryItem>,
+        beforeCreateResponse: suspend () -> Unit,
     ): CompletedAttempt = host.withStreamingOutput {
         val sink = this
         val mapper = ResponsesStreamEventMapper()
@@ -229,6 +342,7 @@ public class ResponsesLlmProvider(
         var diagnostic: OpenAiFailureDiagnostic? = null
         var terminal: ObservedResponseEvent? = null
         try {
+            beforeCreateResponse()
             client.createResponse(
                 model = runner.providerConfig.model,
                 input = input,
@@ -320,7 +434,6 @@ public class ResponsesLlmProvider(
 
     override suspend fun compact(
         host: ProviderHost,
-        turn: ProviderTurn,
         trigger: CompactionTrigger,
         reason: CompactionReason,
         phase: CompactionPhase,
@@ -345,6 +458,7 @@ public class ResponsesLlmProvider(
         phase: CompactionPhase,
         allowEncryptedCompactionSelfHeal: Boolean = true,
         onHealedEncryptedCompaction: () -> Unit = {},
+        runRemote: suspend (suspend () -> CompactionCheckpoint) -> CompactionCheckpoint = { it() },
     ): Int {
         val storage = host.storage
         val runner = settings.responsesRunner()
@@ -353,42 +467,44 @@ public class ResponsesLlmProvider(
         }
         val headIndex = storage.contentHeadAt(frontier)
         val retained = storage.buildCompactionRetainedItems(headIndex, frontier.revertClock)
-        val checkpoint = when (val mode = target?.compactionMode ?: ResponsesCompactionMode.RemoteV2) {
-            ResponsesCompactionMode.Disabled -> error("Context compaction is disabled for '${runner.providerConfig.providerId}'.")
-            is ResponsesCompactionMode.LocalSummary -> {
-                buildPlaintextSummaryCompaction(
-                    host, storage, headIndex, frontier, runner, target, retained,
-                    summaryModelOverride = mode.summaryModel,
-                )
-            }
-            ResponsesCompactionMode.RemoteV2 -> {
-                val window = storage.activeMessageWindowAt(headIndex, frontier.revertClock)
-                val metadata = settings.toResponsesMetadata(
-                    requestKind = CodexResponsesRequestKind.Compaction(CompactionTurnMetadata(
-                        trigger, reason, CompactionImplementation.ResponsesCompactionV2, phase, CompactionStrategy.Memento,
-                    )),
-                    fallbackThreadId = storage.fallbackThreadId(settings),
-                ).copy(threadSource = "user", turnTrigger = "user")
-                val request = settings.toResponsesApiRequest(
-                    project(window) + ResponseItem.CompactionTrigger, metadata.toCodexClientMetadata(), toolSpecs,
-                    previousResponseId = null,
-                )
-                host.requireActiveTurn()
-                try {
-                    val result = client.createRemoteCompactionV2Response(request, target?.target)
-                    StableContextCompaction(result.compactionOutput.id, result.compactionOutput.encryptedContent, retained)
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (failure: Exception) {
-                    if (failure.isProviderWriteOwnershipLost() ||
-                        !allowEncryptedCompactionSelfHeal ||
-                        !failure.isInvalidEncryptedContentFailure() ||
-                        window.none { it is StableContextCompaction }
-                    ) {
-                        throw failure
+        val checkpoint = runRemote {
+            when (val mode = target?.compactionMode ?: ResponsesCompactionMode.RemoteV2) {
+                ResponsesCompactionMode.Disabled -> error("Context compaction is disabled for '${runner.providerConfig.providerId}'.")
+                is ResponsesCompactionMode.LocalSummary -> {
+                    buildPlaintextSummaryCompaction(
+                        host, storage, headIndex, frontier, runner, target, retained,
+                        summaryModelOverride = mode.summaryModel,
+                    )
+                }
+                ResponsesCompactionMode.RemoteV2 -> {
+                    val window = storage.activeMessageWindowAt(headIndex, frontier.revertClock)
+                    val metadata = settings.toResponsesMetadata(
+                        requestKind = CodexResponsesRequestKind.Compaction(CompactionTurnMetadata(
+                            trigger, reason, CompactionImplementation.ResponsesCompactionV2, phase, CompactionStrategy.Memento,
+                        )),
+                        fallbackThreadId = storage.fallbackThreadId(settings),
+                    ).copy(threadSource = "user", turnTrigger = "user")
+                    val request = settings.toResponsesApiRequest(
+                        project(window) + ResponseItem.CompactionTrigger, metadata.toCodexClientMetadata(), toolSpecs,
+                        previousResponseId = null,
+                    )
+                    host.requireActiveTurn()
+                    try {
+                        val result = client.createRemoteCompactionV2Response(request, target?.target)
+                        StableContextCompaction(result.compactionOutput.id, result.compactionOutput.encryptedContent, retained)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (failure: Exception) {
+                        if (failure.isProviderWriteOwnershipLost() ||
+                            !allowEncryptedCompactionSelfHeal ||
+                            !failure.isInvalidEncryptedContentFailure() ||
+                            window.none { it is StableContextCompaction }
+                        ) {
+                            throw failure
+                        }
+                        onHealedEncryptedCompaction()
+                        buildPlaintextSummaryCompaction(host, storage, headIndex, frontier, runner, target, retained)
                     }
-                    onHealedEncryptedCompaction()
-                    buildPlaintextSummaryCompaction(host, storage, headIndex, frontier, runner, target, retained)
                 }
             }
         }
@@ -408,12 +524,15 @@ public class ResponsesLlmProvider(
         frontier: MainTrackFrontier,
         settings: KodexAgentSettings,
         target: ProviderExecutionTarget?,
+        runRemote: suspend (suspend () -> StableSummaryCompaction) -> StableSummaryCompaction = { it() },
     ): Int {
         val storage = host.storage
         val runner = settings.responsesRunner()
         val headIndex = storage.contentHeadAt(frontier)
         val retained = storage.buildCompactionRetainedItems(headIndex, frontier.revertClock)
-        val checkpoint = buildPlaintextSummaryCompaction(host, storage, headIndex, frontier, runner, target, retained)
+        val checkpoint = runRemote {
+            buildPlaintextSummaryCompaction(host, storage, headIndex, frontier, runner, target, retained)
+        }
         val nextSettings = settings.copy(
             windowNumber = settings.windowNumber + 1,
             previousWindowId = settings.windowId,

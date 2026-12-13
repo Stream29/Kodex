@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserAnswer
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.app.cloudbackend.AgentCliCredentialRegistry
 import io.github.stream29.kodex.app.cloudbackend.AwaitEventObservation
 import io.github.stream29.kodex.app.cloudbackend.AwaitEventsCoordinator
@@ -45,7 +46,9 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -295,7 +298,7 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
 
         val seg1Frames = withTimeout(5.seconds) { seg1.frames.toList() }
         val reconnect1 = assertIs<CliStreamFrame.Reconnect>(seg1Frames.single())
-        assertEquals(CliResumeCursor.AskWait(7, 1), reconnect1.cursor)
+        assertEquals(CliResumeCursor.AskWait(7, 1, 1L), reconnect1.cursor)
         assertNull(reconnect1.remainingMs)
 
         // Segment 2: client sends resume_args -> hits `ask wait`, hits segment limit again -> NEVER creates a second ask
@@ -304,7 +307,7 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
         )
         val seg2Frames = withTimeout(5.seconds) { seg2.frames.toList() }
         val reconnect2 = assertIs<CliStreamFrame.Reconnect>(seg2Frames.single())
-        assertEquals(CliResumeCursor.AskWait(7, 1), reconnect2.cursor)
+        assertEquals(CliResumeCursor.AskWait(7, 1, 1L), reconnect2.cursor)
         assertEquals(1, asks.createCalls.get(), "Reconnect MUST NEVER create a duplicate ask")
 
         // Segment 3: operator answers while `ask wait` is actively waiting.
@@ -392,7 +395,7 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
             withTimeout(5.seconds) { collected.await() }
         }
         val reconnect = assertIs<CliStreamFrame.Reconnect>(drainFrames.single())
-        assertEquals(CliResumeCursor.AskWait(7, 1), reconnect.cursor)
+        assertEquals(CliResumeCursor.AskWait(7, 1, 1L), reconnect.cursor)
         assertEquals(1, asks.createCalls.get())
     }
 
@@ -405,7 +408,7 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
                 registerCliAskWaitCommands(
                     asks.backend(coreFake), asks::await, CompletableDeferred(),
                     cleanupScope = this@coroutineScope,
-                    cancelAskUser = { _, _, reason -> cancellations.send(reason) },
+                    cancelAskUser = { _, _, reason, _ -> cancellations.send(reason) },
                     reconnectGrace = 30.milliseconds,
                 )
             }
@@ -431,7 +434,7 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
                 registerCliAskWaitCommands(
                     asks.backend(coreFake), asks::await, CompletableDeferred(),
                     cleanupScope = this@coroutineScope,
-                    cancelAskUser = { _, _, reason -> cancellations.send(reason) },
+                    cancelAskUser = { _, _, reason, _ -> cancellations.send(reason) },
                     reconnectGrace = 30.milliseconds,
                 )
             }
@@ -448,6 +451,104 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
             checkNotNull(resumed.onSettled)()
             checkNotNull(first.onDisconnect)(false)
             assertTrue(cancellations.tryReceive().isFailure)
+        }
+    }
+
+    test("C3-Ask: observing a SteerTurn ask never cancels on disconnect and cross-generation ownership/resume are strictly fenced") {
+        coroutineScope {
+            val coreFake = FakeCliCoreBackend()
+            val asks = InMemoryTestAskStore()
+            val ownership = CliAskWaitOwnership(null, "cross-gen-test")
+            val cancellations = Channel<Triple<AskId, AskUserCancellationReason, RevertClock>>(Channel.UNLIMITED)
+            val engine = createCliCoreEngine(coreFake) {
+                registerCliAskWaitCommands(
+                    asks.backend(coreFake),
+                    asks::await,
+                    CompletableDeferred(),
+                    segmentLimit = 60.milliseconds,
+                    ownership = ownership,
+                    cleanupScope = this@coroutineScope,
+                    cancelAskUser = { _, askId, reason, revertClock ->
+                        cancellations.send(Triple(askId, reason, revertClock))
+                    },
+                    reconnectGrace = 30.milliseconds,
+                )
+            }
+            val agentId = AgentId(7)
+
+            // 1. Observing a SteerTurn ask via `ask wait` must NOT register disconnect cancellation.
+            val steerAsk = asks.create(
+                agentId,
+                RequestUserInputArgs(listOf(RequestUserInputQuestion("q1", "Async", "Async question?"))),
+                AskUserDeliveryMode.SteerTurn,
+            )
+            val steerStream = assertIs<CliResult.Stream>(
+                engine.execute(operatorContext(listOf("ask", "wait", "--agent", "7", "--ask", "${steerAsk.askId.value}"))),
+            )
+            checkNotNull(steerStream.onDisconnect)(false)
+            delay(50.milliseconds)
+            assertTrue(cancellations.tryReceive().isFailure, "SteerTurn ask must not cancel when observer disconnects")
+
+            // 2. Revert advances epoch from 1 to 2; create old-epoch SynchronousCli ask before reverting.
+            val oldSync = asks.create(
+                agentId,
+                RequestUserInputArgs(listOf(RequestUserInputQuestion("q2", "Sync", "Old epoch?"))),
+                AskUserDeliveryMode.SynchronousCli,
+            )
+            assertEquals(AskId(2), oldSync.askId)
+            val oldCursor = CliResumeCursor.AskWait(7, 1, 1L)
+
+            // Start an active wait on oldSync in epoch 1 before reverting.
+            val oldWaitStream = assertIs<CliResult.Stream>(
+                engine.execute(operatorContext(listOf("ask", "wait", "--agent", "7", "--ask", "2"))),
+            )
+            val oldWaitJob = async { oldWaitStream.frames.toList() }
+            asks.waiting.receive()
+
+            // Revert clears epoch 1 asks and bumps epoch to 2 so AskId(1) is reused in epoch 2.
+            asks.revert(agentId)
+            val oldWaitFrames = withTimeout(5.seconds) { oldWaitJob.await() }
+            assertEquals(CliStreamFrame.Exit(1), oldWaitFrames.last())
+            assertContains(assertIs<CliStreamFrame.Stderr>(oldWaitFrames.first()).text, "ASK_NOT_FOUND")
+
+            // Create a new SynchronousCli ask in epoch 2 (reuses AskId(1)).
+            val newSyncStream = assertIs<CliResult.Stream>(
+                engine.execute(operatorContext(
+                    listOf("ask", "create", "--agent", "7", "--wait", "--json",
+                        """{"questions":[{"id":"q1","header":"New","question":"New epoch?"}]}"""),
+                )),
+            )
+            val newAsk = checkNotNull(asks.find(agentId, AskId(1)))
+            assertEquals(AskUserDeliveryMode.SynchronousCli, newAsk.deliveryMode)
+
+            // Late ownership attach for (agentId, epoch=1, AskId(1)) must NOT overwrite epoch=2 ownership token.
+            val staleOwner = ownership.attach(agentId, RevertClock(1L), AskId(1), 5.seconds)
+            assertTrue(staleOwner.releaseIfCurrent())
+            checkNotNull(newSyncStream.onDisconnect)(false)
+            assertEquals(
+                Triple(AskId(1), AskUserCancellationReason.WaiterDisconnected, RevertClock(2L)),
+                withTimeout(2.seconds) { cancellations.receive() },
+            )
+
+            // Transparent resume with oldCursor (epoch=1) must fail with REVERT_CLOCK_MISMATCH, never rebinding to epoch 2.
+            val staleResume = assertIs<CliResult.Text>(
+                engine.execute(operatorContext(CliInvocation.Resume(oldCursor))),
+            )
+            assertEquals(1, staleResume.exitCode)
+            assertContains(staleResume.body, "REVERT_CLOCK_MISMATCH")
+
+            // Manual `ask wait` binds to the current epoch (2) and reads the new-generation answer.
+            val newAnswer = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("gen2-answer"))))
+            asks.answer(agentId, AskId(1), newAnswer)
+            val currentWait = assertIs<CliResult.Stream>(
+                engine.execute(operatorContext(listOf("ask", "wait", "--agent", "7", "--ask", "1"))),
+            )
+            val currentFrames = withTimeout(5.seconds) { currentWait.frames.toList() }
+            assertEquals(
+                newAnswer,
+                Json.decodeFromString(RequestUserInputResponse.serializer(), assertIs<CliStreamFrame.Stdout>(currentFrames[0]).text),
+            )
+            assertEquals(CliStreamFrame.Exit(0), currentFrames[1])
         }
     }
 
@@ -523,7 +624,7 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
                 stdin = """{"questions":[{"id":"q1","header":"H","question":"Q?"}]}""",
             )
             val askReconnect = assertIs<CliStreamFrame.Reconnect>(askFrames1.single())
-            assertEquals(CliResumeCursor.AskWait(7, 1), askReconnect.cursor)
+            assertEquals(CliResumeCursor.AskWait(7, 1, 1L), askReconnect.cursor)
             val answer = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("ok"))))
             askStore.answer(AgentId(7), AskId(1), answer)
             val askFrames2 = postSseInvocation(CliInvocation.Resume(askReconnect.cursor))
@@ -614,21 +715,59 @@ private fun stubTerminalFollow(
 private class InMemoryTestAskStore {
     private val mutex = Mutex()
     private val entries = mutableMapOf<AgentId, MutableList<AskUserEntry>>()
+    private val revertClocks = mutableMapOf<AgentId, RevertClock>()
     private val updates = MutableStateFlow(0)
     val waiting = Channel<Unit>(Channel.CONFLATED)
     val createCalls = AtomicInteger(0)
+
+    private fun currentEpochLocked(agentId: AgentId): RevertClock =
+        revertClocks.getOrDefault(agentId, RevertClock(1L))
 
     fun backend(core: CliCoreBackend): CliCoreBackend = object : CliCoreBackend by core {
         override suspend fun createAskUser(agentId: AgentId, arguments: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode) =
             if (deliveryMode == AskUserDeliveryMode.SynchronousCli) create(agentId, arguments, deliveryMode)
             else core.createAskUser(agentId, arguments, deliveryMode)
 
+        override suspend fun createAskUserWithEpoch(
+            agentId: AgentId,
+            arguments: RequestUserInputArgs,
+            deliveryMode: AskUserDeliveryMode,
+        ): Pair<AskUserEntry, RevertClock> = mutex.withLock {
+            val created = createLocked(agentId, arguments, deliveryMode)
+            created to currentEpochLocked(agentId)
+        }
+
+        override suspend fun readAskUserAtCurrentEpoch(agentId: AgentId, askId: AskId): Pair<AskUserEntry, RevertClock>? =
+            mutex.withLock {
+                val entry = entries[agentId]?.firstOrNull { it.askId == askId } ?: return@withLock null
+                entry to currentEpochLocked(agentId)
+            }
+
+        override suspend fun readAskUserAtEpoch(
+            agentId: AgentId,
+            askId: AskId,
+            expectedRevertClock: RevertClock,
+        ): AskUserEntry? = mutex.withLock {
+            if (currentEpochLocked(agentId) != expectedRevertClock) {
+                rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
+            }
+            entries[agentId]?.firstOrNull { it.askId == askId }
+        }
+
         override suspend fun listAskUsers(agentId: AgentId) = mutex.withLock { entries[agentId].orEmpty().toList() }
     }
 
-    suspend fun await(agentId: AgentId, askId: AskId): RequestUserInputResponse = updates.mapNotNull {
+    suspend fun await(agentId: AgentId, askId: AskId, expectedRevertClock: RevertClock): RequestUserInputResponse = updates.mapNotNull {
         waiting.trySend(Unit)
-        find(agentId, askId)?.answer?.response
+        mutex.withLock {
+            if (currentEpochLocked(agentId) != expectedRevertClock) {
+                throw AskAnswerRejected(alreadyAnswered = false)
+            }
+            val entry = entries[agentId]?.firstOrNull { it.askId == askId }
+                ?: throw AskAnswerRejected(alreadyAnswered = false)
+            if (entry.cancelled != null) throw AskAnswerRejected(alreadyAnswered = false)
+            entry.answer?.response
+        }
     }.first()
 
     suspend fun create(
@@ -636,6 +775,14 @@ private class InMemoryTestAskStore {
         arguments: RequestUserInputArgs,
         deliveryMode: AskUserDeliveryMode,
     ): AskUserEntry = mutex.withLock {
+        createLocked(agentId, arguments, deliveryMode)
+    }
+
+    private fun createLocked(
+        agentId: AgentId,
+        arguments: RequestUserInputArgs,
+        deliveryMode: AskUserDeliveryMode,
+    ): AskUserEntry {
         createCalls.incrementAndGet()
         val list = entries.getOrPut(agentId, ::mutableListOf)
         val created = AskUserEntry(
@@ -645,7 +792,15 @@ private class InMemoryTestAskStore {
             createdAt = FakeCliCoreBackend.FixedNow,
         )
         list += created
-        created
+        return created
+    }
+
+    suspend fun revert(agentId: AgentId): RevertClock = mutex.withLock {
+        val next = RevertClock(currentEpochLocked(agentId).value + 1L)
+        revertClocks[agentId] = next
+        entries.remove(agentId)
+        updates.value++
+        next
     }
 
     suspend fun find(agentId: AgentId, askId: AskId): AskUserEntry? = mutex.withLock {

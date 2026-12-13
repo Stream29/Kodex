@@ -72,26 +72,22 @@ val responseTpsRecordingTest by testSuite {
                 },
                 storage,
             )
-            try {
-                execution.state.appendUserMessage(listOf(ContentItem.InputText("input")))
-                for (number in 1..2) {
-                    assertEquals(RequestFinish.Finish, execution.request())
-                    val frontier = storage.currentMainTrackFrontier()
-                    val cursor = storage.latestActiveContinuation(frontier.revertClock.value, frontier.mainTrackIndex)?.cursor
-                    val responses = assertIs<ContinuationCursor.Responses>(cursor)
-                    assertEquals("turn-1", responses.turnState)
-                    assertNull(responses.previousResponseId)
-                    val metadata = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(frontier.mainTrackIndex))
-                    val diagnostics = requireNotNull(metadata.diagnostics)
-                    assertEquals(number == 2, diagnostics.turnStateSent)
-                    assertEquals(true, diagnostics.turnStateReceived)
-                    assertEquals(number == 1, diagnostics.turnStateAdopted)
-                    assertEquals(frontier.mainTrackIndex, storage.getCommitAtOrBefore(
-                        frontier.mainTrackIndex, setOf(AgentCommitType.LlmRequestMetaResponse),
-                    )?.index)
-                }
-            } finally {
-                execution.provider.close()
+            execution.state.appendUserMessage(listOf(ContentItem.InputText("input")))
+            for (number in 1..2) {
+                assertEquals(RequestFinish.Finish, execution.request())
+                val frontier = storage.currentMainTrackFrontier()
+                val cursor = storage.latestActiveContinuation(frontier.revertClock.value, frontier.mainTrackIndex)?.cursor
+                val responses = assertIs<ContinuationCursor.Responses>(cursor)
+                assertEquals("turn-1", responses.turnState)
+                assertNull(responses.previousResponseId)
+                val metadata = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(frontier.mainTrackIndex))
+                val diagnostics = requireNotNull(metadata.diagnostics)
+                assertEquals(number == 2, diagnostics.turnStateSent)
+                assertEquals(true, diagnostics.turnStateReceived)
+                assertEquals(number == 1, diagnostics.turnStateAdopted)
+                assertEquals(frontier.mainTrackIndex, storage.getCommitAtOrBefore(
+                    frontier.mainTrackIndex, setOf(AgentCommitType.LlmRequestMetaResponse),
+                )?.index)
             }
         }
 
@@ -102,17 +98,13 @@ val responseTpsRecordingTest by testSuite {
                 val response = Response(id = "ok", outputText = "never estimate over genuine usage", usage = usage)
                 val stream = flowOf(timedCompletion(response, reported, usage.totalTokens))
                 val execution = testResponsesExecution(mockOpenAiClient { createResponse { _ -> stream.wireEvents() } }, storage)
-                try {
-                    execution.state.appendUserMessage(listOf(ContentItem.InputText("not model output")))
-                    assertEquals(RequestFinish.Finish, execution.request())
-                    val saved = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
-                    assertEquals(500_000L, saved.elapsedNanoseconds)
-                    assertEquals(reported, saved.outputTokens)
-                    assertEquals(usage, saved.usage)
-                    assertEquals(721L, saved.totalTokens)
-                } finally {
-                    execution.provider.close()
-                }
+                execution.state.appendUserMessage(listOf(ContentItem.InputText("not model output")))
+                assertEquals(RequestFinish.Finish, execution.request())
+                val saved = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
+                assertEquals(500_000L, saved.elapsedNanoseconds)
+                assertEquals(reported, saved.outputTokens)
+                assertEquals(usage, saved.usage)
+                assertEquals(721L, saved.totalTokens)
             }
         }
 
@@ -138,14 +130,10 @@ val responseTpsRecordingTest by testSuite {
                     ),
                 )
                 val execution = testResponsesExecution(mockOpenAiClient { createResponse { _ -> stream.wireEvents() } }, storage)
-                try {
-                    execution.state.appendUserMessage(listOf(ContentItem.InputText("check removals")))
-                    assertEquals(RequestFinish.Finish, execution.request())
-                    val saved = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
-                    assertEquals(expected, saved.diagnostics?.reasoningRemovals)
-                } finally {
-                    execution.provider.close()
-                }
+                execution.state.appendUserMessage(listOf(ContentItem.InputText("check removals")))
+                assertEquals(RequestFinish.Finish, execution.request())
+                val saved = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
+                assertEquals(expected, saved.diagnostics?.reasoningRemovals)
             }
         }
 
@@ -170,16 +158,12 @@ val responseTpsRecordingTest by testSuite {
                     timedCompletion(response, null, reportedTotal),
                 )
                 val execution = testResponsesExecution(mockOpenAiClient { createResponse { _ -> stream.wireEvents() } }, storage)
-                try {
-                    execution.state.appendUserMessage(listOf(ContentItem.InputText("never estimate me either")))
-                    assertEquals(RequestFinish.Continue, execution.request())
-                    val saved = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
-                    assertEquals(4L, saved.outputTokens) // ceil((5 + 9 + 2) / 4)
-                    assertNull(saved.usage)
-                    assertEquals(reportedTotal ?: 330L, saved.totalTokens)
-                } finally {
-                    execution.provider.close()
-                }
+                execution.state.appendUserMessage(listOf(ContentItem.InputText("never estimate me either")))
+                assertEquals(RequestFinish.Continue, execution.request())
+                val saved = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
+                assertEquals(4L, saved.outputTokens) // ceil((5 + 9 + 2) / 4)
+                assertNull(saved.usage)
+                assertEquals(reportedTotal ?: 330L, saved.totalTokens)
             }
         }
 
@@ -190,16 +174,12 @@ val responseTpsRecordingTest by testSuite {
                 mockOpenAiClient { createResponse { _ -> flowOf(ResponsesStreamEvent.Completed(response)) } },
                 storage,
             )
-            try {
-                execution.state.appendUserMessage(listOf(ContentItem.InputText("input")))
-                assertEquals(RequestFinish.Finish, execution.request())
-                assertNull(storage.responseMeasurement())
-                assertEquals(LlmRequestMeta.Usage(10), storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
-                val cursor = storage.latestActiveContinuation(storage.currentHead().revertClock.value, storage.latestIndex())?.cursor
-                assertNull(cursor)
-            } finally {
-                execution.provider.close()
-            }
+            execution.state.appendUserMessage(listOf(ContentItem.InputText("input")))
+            assertEquals(RequestFinish.Finish, execution.request())
+            assertNull(storage.responseMeasurement())
+            assertEquals(LlmRequestMeta.Usage(10), storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
+            val cursor = storage.latestActiveContinuation(storage.currentHead().revertClock.value, storage.latestIndex())?.cursor
+            assertNull(cursor)
         }
 
         test("a trailing failure or cancellation before settlement emits no response measurement") {
@@ -211,14 +191,10 @@ val responseTpsRecordingTest by testSuite {
             val failedExecution = testResponsesExecution(
                 mockOpenAiClient { createResponse { _ -> failedStream.wireEvents() } }, failedStorage,
             )
-            try {
-                failedExecution.state.appendUserMessage(listOf(ContentItem.InputText("input")))
-                assertFailsWith<IllegalStateException> { failedExecution.request() }
-                assertNull(failedStorage.responseMeasurement())
-                assertNull(failedStorage.latestActiveContinuation(failedStorage.currentHead().revertClock.value, failedStorage.latestIndex()))
-            } finally {
-                failedExecution.provider.close()
-            }
+            failedExecution.state.appendUserMessage(listOf(ContentItem.InputText("input")))
+            assertFailsWith<IllegalStateException> { failedExecution.request() }
+            assertNull(failedStorage.responseMeasurement())
+            assertNull(failedStorage.latestActiveContinuation(failedStorage.currentHead().revertClock.value, failedStorage.latestIndex()))
 
             val cancelledStorage = responseTpsStorage()
             val completionDelivered = CompletableDeferred<Unit>()
@@ -230,15 +206,11 @@ val responseTpsRecordingTest by testSuite {
             val cancelledExecution = testResponsesExecution(
                 mockOpenAiClient { createResponse { _ -> cancelledStream.wireEvents() } }, cancelledStorage,
             )
-            try {
-                cancelledExecution.state.appendUserMessage(listOf(ContentItem.InputText("input")))
-                val request = async { cancelledExecution.request() }
-                completionDelivered.await()
-                request.cancelAndJoin()
-                assertNull(cancelledStorage.responseMeasurement())
-            } finally {
-                cancelledExecution.provider.close()
-            }
+            cancelledExecution.state.appendUserMessage(listOf(ContentItem.InputText("input")))
+            val request = async { cancelledExecution.request() }
+            completionDelivered.await()
+            request.cancelAndJoin()
+            assertNull(cancelledStorage.responseMeasurement())
         }
     }
 }

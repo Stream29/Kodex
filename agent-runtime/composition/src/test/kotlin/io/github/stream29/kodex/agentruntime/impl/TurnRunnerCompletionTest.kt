@@ -87,7 +87,7 @@ val turnRunnerCompletionTest by testSuite {
             ) { f ->
                 f.drain(steer("finish the task"))
                 assertEquals(listOf(null, completionRequired), turns.map { it.resumeReason })
-                assertTrue(turns.last().inputs.isEmpty())
+                assertEquals(null, turns.last().beforeInputsIndex)
                 f.assertCompletionQuiet()
             }
         }
@@ -247,7 +247,12 @@ val turnRunnerCompletionTest by testSuite {
                 f.drain(steer("initial"))
                 assertEquals(if (input == "steer") 2 else 1, turns.size, input)
                 if (input == "steer") {
-                    assertEquals(takeOver.events, turns.last().inputs)
+                    val b = requireNotNull(turns.last().beforeInputsIndex)
+                    val persisted = f.storage.getCommitsIn(
+                        (b + 1)..f.storage.latestIndex(),
+                        AgentCommitType.InboundSteerTypes,
+                    ).map { it.commit }
+                    assertEquals(takeOver.events, persisted)
                     assertEquals(null, turns.last().resumeReason)
                 }
                 if (input == "await") assertEquals(listOf(await), f.storage.getUnstableAtOrNull(f.storage.latestIndex()))
@@ -256,8 +261,8 @@ val turnRunnerCompletionTest by testSuite {
         }
     }
 
-    test("only a preempted completion request retains its reason across a concurrent reconfiguration") {
-        for (acp in listOf(false, true)) for (result in listOf(RequestFinish.Preempted, RequestFinish.Continue)) coroutineScope {
+    test("only a deferred completion request retains its reason across a concurrent reconfiguration") {
+        for (acp in listOf(false, true)) for (result in listOf(RequestFinish.Deferred, RequestFinish.Continue)) coroutineScope {
             val turns = mutableListOf<ProviderTurn>()
             var outcome: AgentCompletionOutcome? = null
             lateinit var f: RuntimeFixture
@@ -269,9 +274,11 @@ val turnRunnerCompletionTest by testSuite {
                         RequestFinish.Finish
                     }
                     2 -> {
-                        append(listOf(if (acp) StableAssistantMessage(
-                            listOf(ContentItem.OutputText("partial ACP output")), phase = MessagePhase.Commentary,
-                        ) else StableSummaryCompaction("compacted before preemption")))
+                        if (result == RequestFinish.Continue) {
+                            append(listOf(if (acp) StableAssistantMessage(
+                                listOf(ContentItem.OutputText("partial ACP output")), phase = MessagePhase.Commentary,
+                            ) else StableSummaryCompaction("compacted before preemption")))
+                        }
                         f.store.enqueueControl(testAgent, reconfigureCompletionTest())
                         observePreemptingControl().first()
                         result
@@ -289,33 +296,55 @@ val turnRunnerCompletionTest by testSuite {
             ) { runtime ->
                 f = runtime
                 f.drain(steer("initial"))
-                val expected = if (result == RequestFinish.Preempted) completionRequired else ResumeReason.ExecutionReconfigured
+                val expected = if (result == RequestFinish.Deferred) completionRequired else ResumeReason.ExecutionReconfigured
                 assertEquals(listOf(null, completionRequired, expected), turns.map { it.resumeReason })
                 f.assertCompletionQuiet()
             }
         }
     }
 
-    test("preemption without a history write resets the seven-attempt no-progress counter") {
+    test("real preemption resets the seven-attempt no-progress counter while fake Deferred without controls fails at eight") {
         coroutineScope {
-            var samples = 0
-            val provider = ScriptedProvider {
-                when (++samples) {
-                    in 1..7, in 9..15 -> RequestFinish.Continue
-                    8 -> RequestFinish.Preempted
-                    16 -> RequestFinish.Skipped
-                    else -> error("Unexpected sampling")
+            // Case 1: Real queued control dequeued on attempt 8 resets noProgress so 16 total attempts succeed.
+            run {
+                var samples = 0
+                lateinit var f: RuntimeFixture
+                val provider = ScriptedProvider {
+                    when (++samples) {
+                        in 1..7, in 9..15 -> RequestFinish.Continue
+                        8 -> {
+                            f.store.enqueueControl(testAgent, reconfigureCompletionTest())
+                            RequestFinish.Deferred
+                        }
+                        16 -> RequestFinish.Skipped
+                        else -> error("Unexpected sampling")
+                    }
+                }
+                fixture(provider, isSubagent = true, readCompletionStatus = { null }) { runtime ->
+                    f = runtime
+                    f.drain(steer("initial"))
+                    assertEquals(16, samples)
+                    f.assertCompletionQuiet()
                 }
             }
-            fixture(provider, isSubagent = true, readCompletionStatus = { null }) { f ->
-                f.drain(steer("initial"))
-                assertEquals(16, samples)
-                f.assertCompletionQuiet()
+
+            // Case 2: Repeated Deferred with no queued control cannot evade the 8-attempt no-progress limit.
+            run {
+                var samples = 0
+                val provider = ScriptedProvider {
+                    ++samples
+                    RequestFinish.Deferred
+                }
+                fixture(provider, isSubagent = true, readCompletionStatus = { null }) { f ->
+                    val failure = assertFailsWith<IllegalStateException> { f.drain(steer("initial")) }
+                    assertTrue(failure.message.orEmpty().contains("no progress"))
+                    assertEquals(8, samples)
+                }
             }
         }
     }
 
-    test("preempted completion reminder never arms ordinary continuation if completed or ask opens during reconfiguration") {
+    test("deferred completion reminder never arms ordinary continuation if completed or ask opens during reconfiguration") {
         for (interrupter in listOf("complete", "ask")) coroutineScope {
             val turns = mutableListOf<ProviderTurn>()
             var outcome: AgentCompletionOutcome? = null
@@ -340,15 +369,15 @@ val turnRunnerCompletionTest by testSuite {
                         RequestFinish.Finish
                     }
                     2 -> {
-                        // Leave a requestable phase (Commentary) before preemption to prove ordinary continuation was NOT armed.
+                        // Leave a requestable phase (Commentary) before deferral to prove ordinary continuation was NOT armed.
                         append(listOf(StableAssistantMessage(
                             listOf(ContentItem.OutputText("partial reminder output")), phase = MessagePhase.Commentary,
                         )))
                         f.store.enqueueControl(testAgent, reconfigureCompletionTest())
                         observePreemptingControl().first()
-                        RequestFinish.Preempted
+                        RequestFinish.Deferred
                     }
-                    else -> error("Preempted reminder must not fall back to an ordinary continuation sample ($interrupter)")
+                    else -> error("Deferred reminder must not fall back to an ordinary continuation sample ($interrupter)")
                 }
             }
             fixture(provider, reconfigureHooks = hooks, isSubagent = true, readCompletionStatus = { outcome }) { runtime ->
@@ -479,7 +508,12 @@ val turnRunnerCompletionTest by testSuite {
                 // 4) Resume on AssistantFinal does not sample, but is never rejected/short-circuited before checking phase.
                 assertEquals(3, turns.size)
                 assertTrue(turns.none { it.resumeReason == completionRequired })
-                assertEquals(background.events, turns.last().inputs)
+                val b = requireNotNull(turns.last().beforeInputsIndex)
+                val persistedBg = f.storage.getCommitsIn(
+                    (b + 1)..f.storage.latestIndex(),
+                    AgentCommitType.InboundSteerTypes,
+                ).map { it.commit }
+                assertEquals(background.events, persistedBg)
                 f.assertCompletionQuiet()
             }
         }
@@ -589,7 +623,7 @@ private fun compactingProvider(sample: suspend ProviderHost.(ProviderTurn) -> Re
         var compactions = 0
 
         override suspend fun compact(
-            host: ProviderHost, turn: ProviderTurn, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
+            host: ProviderHost, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
         ): Int {
             ++compactions
             onCompact()

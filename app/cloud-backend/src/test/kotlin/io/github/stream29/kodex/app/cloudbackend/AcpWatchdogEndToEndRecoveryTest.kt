@@ -150,7 +150,8 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
             )
             val storage = InMemoryKodexAgentStorage(initialSettings, agentId = agentId)
             storage.seedCommits(StableContinuation(
-                ContinuationCursor.Acp("agy-cfg", initialSettings.cwd, "ext-e2e"), storage.cacheNonce(),
+                ContinuationCursor.Acp("agy-cfg", initialSettings.cwd, "ext-e2e", lastDispatchedCommitIndex = 0),
+                storage.cacheNonce(),
             ))
             val leaseTtlMs = 500L
             val turnStore = InMemoryTurnStore(leaseTtlMs = leaseTtlMs, nowMs = { testScheduler.currentTime })
@@ -166,6 +167,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 envProvider = envProvider,
                 storageForAgent = { id -> storage.also { check(id == agentId) } },
                 injectKodexSystemPrompt = false,
+                monotonicTimeMs = { testScheduler.currentTime },
             )
             val dependencies = KodexAgentDependencies(
                 client = client,
@@ -329,6 +331,7 @@ val acpWatchdogEndToEndRecoveryTest by testSuite {
                 envProvider = envProvider,
                 storageForAgent = { id -> storage.also { check(id == agentId) } },
                 injectKodexSystemPrompt = false,
+                monotonicTimeMs = { testScheduler.currentTime },
             )
             val dependencies = KodexAgentDependencies(
                 client = client,

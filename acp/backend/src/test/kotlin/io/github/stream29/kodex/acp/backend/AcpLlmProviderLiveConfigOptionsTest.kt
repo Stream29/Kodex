@@ -4,6 +4,7 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
@@ -25,8 +26,11 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -216,6 +220,106 @@ class AcpLlmProviderLiveConfigOptionsTest {
             val before = host.currentFrontier()
             assertEquals(listOf(saved), observeConfigOptions(key).first())
             assertEquals(before, host.currentFrontier())
+        }
+    }
+
+    @Test
+    fun emptySetConfigOptionReplyMarksOnlyThatOptionUnknownWithoutFabricatingAndForcesRealWriteBackToOld() = runTest {
+        val host = seededHost("ext-live")
+        val setCalls = mutableListOf<Pair<String, String>>()
+        val wire = ProviderWire(
+            openConfigOptionsJson = """
+                {"configOptions":[
+                  {"id":"model","currentValue":"old","options":[]},
+                  {"id":"thought_level","currentValue":"high","options":[]}
+                ]}
+            """.trimIndent(),
+            onSetConfigOption = { id, params ->
+                val cfgId = params.getValue("configId").jsonPrimitive.content
+                val value = params.getValue("value").jsonPrimitive.content
+                setCalls += cfgId to value
+                // Peer acknowledges with {} and sends zero config_option_update notifications.
+                reply(id, buildJsonObject {})
+            },
+        )
+        withProvider(host, { wire }) { provider ->
+            val key = host.bridgeKey()
+            val running = async { request(provider, host, host.accept(user("Attach"))) }
+            val prompt = wire.prompts.receive()
+            wire.answer(prompt, "Ready")
+            assertEquals(RequestFinish.Finish, running.await())
+
+            // Reconcile model=new, thought_level=high: thought_level skips (known == high), model sends and receives {} (succeeds).
+            reconcileLiveConfigOptions(key, "ext-live", mapOf("model" to "new", "thought_level" to "high"))
+            assertEquals(listOf("model" to "new"), setCalls)
+
+            // Now revert back to model=old, thought_level=high:
+            // model MUST issue a real RPC (its cache was marked unknown, not fabricated as "new" or left as "old"),
+            // while thought_level STILL skips because its valid observation was preserved.
+            reconcileLiveConfigOptions(key, "ext-live", mapOf("model" to "old", "thought_level" to "high"))
+            assertEquals(listOf("model" to "new", "model" to "old"), setCalls)
+        }
+    }
+
+    @Test
+    fun persistedOverrideConflictOrRpcErrorRejectsWithZeroPromptWhileRuntimeOnlyDefaultWarnsAndContinues() = runTest {
+        // 1) Persisted override RPC error fails attach with zero prompt sent.
+        run {
+            val base = acpSettings()
+            val withOverride = base.copy(
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp", mapOf("model" to "strict-target"))),
+            )
+            val host = TestHost(withOverride)
+            val wire = ProviderWire(
+                openConfigValue = "initial",
+                onSetConfigOption = { id, _ -> fail(id, "Unsupported model value") },
+            )
+            withProvider(host, { wire }) { provider ->
+                assertFailsWith<AcpRpcException> {
+                    request(provider, host, host.accept(user("Must not send prompt")))
+                }
+                assertTrue(wire.prompts.tryReceive().isFailure, "Zero business prompt may be sent on persisted override RPC error")
+            }
+        }
+
+        // 2) Persisted override fresh non-empty conflict fails attach with zero prompt sent.
+        run {
+            val base = acpSettings()
+            val withOverride = base.copy(
+                runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp", mapOf("model" to "strict-target"))),
+            )
+            val host = TestHost(withOverride)
+            val wire = ProviderWire(
+                openConfigValue = "initial",
+                onSetConfigOption = { id, _ ->
+                    reply(
+                        id,
+                        io.github.stream29.kodex.acp.contract.AcpContractJson.parseToJsonElement(
+                            """{"configOptions":[{"id":"model","currentValue":"other-model","options":[]}]}""",
+                        ).let { it as kotlinx.serialization.json.JsonObject },
+                    )
+                },
+            )
+            withProvider(host, { wire }) { provider ->
+                assertFailsWith<IllegalStateException> {
+                    request(provider, host, host.accept(user("Must not send prompt on conflict")))
+                }
+                assertTrue(wire.prompts.tryReceive().isFailure, "Zero business prompt may be sent on fresh conflict")
+            }
+        }
+
+        // 3) Runtime-only profile default (not in persisted configOverrides) allows warn-skip and sends prompt cleanly.
+        run {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(
+                openConfigOptionsJson = """{"configOptions":[{"id":"thought_level","currentValue":"low","options":[]}]}""",
+                onSetConfigOption = { id, _ -> fail(id, "Optional default unsupported") },
+                onPrompt = { answer(it, "Continued cleanly") },
+            )
+            withProvider(host, { wire }, profileDefaults = mapOf("thought_level" to "ultra")) { provider ->
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Run with optional default"))))
+                assertEquals(listOf("Run with optional default"), wire.prompts.receive().texts)
+            }
         }
     }
 }

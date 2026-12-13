@@ -385,7 +385,7 @@ val sessionAwaitEventTest by testSuite {
                 if (turns.size == 1) {
                     entered.complete(Unit)
                     observePreemptingControl().first()
-                    assertFalse(hasValidLeadingSteer())
+                    assertTrue(hasValidPreemptingControl())
                     RequestFinish.Continue
                 } else {
                     assertEquals("/changed", storage.getSettingsAt(storage.latestIndex()).cwd.path)
@@ -401,7 +401,7 @@ val sessionAwaitEventTest by testSuite {
                 enqueue(TurnControl.ReconfigureExecution("active-move", epoch(), Patch.WorkingDirectory("/changed")))
                 worker.await()
                 assertEquals(listOf(null, ResumeReason.ExecutionReconfigured), turns.map { it.resumeReason })
-                assertTrue(turns.last().inputs.isEmpty())
+                assertNull(turns.last().beforeInputsIndex)
                 enqueue(TurnControl.ReconfigureExecution("idle-move", epoch(), Patch.WorkingDirectory("/idle")))
                 drain()
                 assertEquals("/idle", workspace().path)
@@ -594,7 +594,7 @@ private class FixtureAcpProvider(
     ) = host.sample(turn)
 
     override suspend fun compact(
-        host: ProviderHost, turn: ProviderTurn, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
+        host: ProviderHost, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
     ): Nothing = error("Unexpected compaction")
 
     override suspend fun completeToolCall(host: ProviderHost, completed: AgentCommit.CompletedTool): Nothing =

@@ -262,7 +262,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         backend.notifications.collect { notifications += it }
                     }
                     try {
-                        val ask = backend.agent.createAskUser(
+                        val (ask, askEpoch) = backend.agent.createAskUserWithRevertClock(
                             rootId,
                             BusinessRequests.CreateAsk(
                                 arguments = RequestUserInputArgs(
@@ -271,7 +271,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                                 deliveryMode = AskUserDeliveryMode.SynchronousCli,
                             ),
                         )
-                        val awaited = async { backend.agent.awaitAskUserAnswer(rootId, ask.askId) }
+                        val awaited = async { backend.agent.awaitAskUserAnswer(rootId, ask.askId, askEpoch) }
                         val response = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
                         stateless.submitAskUserAnswer(
                             rootId,

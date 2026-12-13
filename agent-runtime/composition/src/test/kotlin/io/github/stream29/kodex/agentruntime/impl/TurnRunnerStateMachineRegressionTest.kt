@@ -4,7 +4,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.AcpProviderFactory
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
-import io.github.stream29.kodex.agentstate.contract.ProviderTurn
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -310,7 +309,7 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                 RequestFinish.Finish
             }) {
                 override suspend fun compact(
-                    host: ProviderHost, turn: ProviderTurn, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
+                    host: ProviderHost, trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase,
                 ): Int {
                     compactions++
                     return host.append(listOf(StableSummaryCompaction("summary")))
@@ -639,6 +638,66 @@ val turnRunnerStateMachineRegressionTest by testSuite {
                 assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
                 assertEquals(listOf(steer("follow-up-after-error")), f.store.listControlsWithVersion(testAgent).commands)
                 assertEquals(listOf(testAgent), wakeups)
+            }
+        }
+    }
+
+    test("RuntimeProviderHost.invalidateAcpContinuationIfCurrent enforces cancel_unfenced, lease ownership, and exact active externalSessionId") {
+        coroutineScope {
+            InMemoryTurnStore().use { store ->
+                val storage = acpStorage()
+                val lease = store.startTurn(testAgent, TurnLeaseId("invalidate-lease")).leaseId
+                val (_, frontier) = storage.beginTurn()
+                assertTrue(
+                    store.transitionTurnState(
+                        testAgent,
+                        TurnState.Active(lease),
+                        TurnState.Active(lease, frontier.turnClock, TurnPhase.Running),
+                    ),
+                )
+                val mirror = ControlsMirror(store, testAgent, lease).also { it.refresh() }
+                val job = Job()
+                val host = RuntimeProviderHost(
+                    storage, store, testAgent, lease, frontier, job, mirror, Clock.System, streamPublisher = null,
+                )
+                val settings = storage.getSettingsAt(0)
+                val config = (settings.runner as AgentRunnerSettings.Acp).providerConfig
+                assertTrue(host.stillOwnsLease())
+
+                // Non-cancel_unfenced reason is rejected.
+                assertFailsWith<IllegalArgumentException> {
+                    host.invalidateAcpContinuationIfCurrent("ext-1", "wrong_reason")
+                }
+
+                // No active continuation -> returns false without writing.
+                val beforeNoOp = storage.currentHead()
+                assertFalse(host.invalidateAcpContinuationIfCurrent("ext-1", "cancel_unfenced"))
+                assertEquals(beforeNoOp, storage.currentHead())
+
+                // Mismatched externalSessionId -> returns false without disturbing the active cursor.
+                val cursor = ContinuationCursor.Acp(config.clientConfigId, settings.cwd, "ext-live", lastDispatchedCommitIndex = 0)
+                host.append(listOf(StableContinuation(cursor, frontier.revertClock.value)))
+                assertFalse(host.invalidateAcpContinuationIfCurrent("ext-other", "cancel_unfenced"))
+                assertEquals(
+                    "ext-live",
+                    storage.activeAcpContinuationWithIndex(settings, storage.currentMainTrackFrontier())?.cursor?.externalSessionId,
+                )
+
+                // Matching externalSessionId succeeds even under Cancelling cleanup mode.
+                assertEquals(StopResult.Requested, store.signalCancel(testAgent, lease))
+                job.cancel()
+                assertTrue(host.stillOwnsLease())
+                assertTrue(host.invalidateAcpContinuationIfCurrent("ext-live", "cancel_unfenced"))
+                val afterInv = storage.currentMainTrackFrontier()
+                assertNull(storage.activeAcpContinuationWithIndex(settings, afterInv))
+                assertEquals(StableContinuationInvalid("cancel_unfenced"), storage.getCommitExact(afterInv.mainTrackIndex).single().commit)
+
+                // After lease release, stillOwnsLease is false and invalidation throws.
+                store.releaseAndWake(testAgent, lease)
+                assertFalse(host.stillOwnsLease())
+                assertFailsWith<CancellationException> {
+                    host.invalidateAcpContinuationIfCurrent("ext-live", "cancel_unfenced")
+                }
             }
         }
     }

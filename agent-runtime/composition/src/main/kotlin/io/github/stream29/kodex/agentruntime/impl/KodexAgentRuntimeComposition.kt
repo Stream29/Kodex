@@ -15,6 +15,7 @@ import io.github.stream29.kodex.agentruntime.contract.RecoverableTurnInterruptio
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.ContinuationObligation
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
@@ -61,12 +62,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTe
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationWithIndex
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.PendingClearPartiallyCommittedCode
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
@@ -616,31 +619,64 @@ private class ComposedRuntime(
         }
 
         private suspend fun drain() {
+            var continuation = false
             var resumeReason: ResumeReason? = null
+            var beforeInputs: Int? = null
+            var dispatchTools = false
+            var obligation = ContinuationObligation.None
+            var noProgress = 0
+            var lastNoProgressFact: NoProgressFact? = null
             var completedLlmFinish = false
             var completionReminderPending = false
-            var continuation = false
-            var dispatchTools = false
-            var noProgress = 0
-            fun stopContinuation() {
-                dispatchTools = false
+
+            fun resetObligations(resetNoProgress: Boolean = false) {
                 continuation = false
                 resumeReason = null
+                beforeInputs = null
+                dispatchTools = false
+                obligation = ContinuationObligation.None
                 completedLlmFinish = false
                 completionReminderPending = false
+                if (resetNoProgress) {
+                    noProgress = 0
+                    lastNoProgressFact = null
+                }
             }
+
+            fun recordNoProgressCheck(
+                result: RequestFinish,
+                progress: Boolean,
+                afterFrontier: MainTrackFrontier,
+                afterPhase: AgentState,
+                refreshedAfter: ControlsSnapshot,
+            ) {
+                if (result == RequestFinish.Finish || result == RequestFinish.Skipped || progress) {
+                    noProgress = 0
+                    lastNoProgressFact = null
+                    return
+                }
+                val fact = NoProgressFact(refreshedAfter.version, afterFrontier.revertClock, afterFrontier.mainTrackIndex)
+                val hasActionable = when (result) {
+                    RequestFinish.Deferred ->
+                        refreshedAfter.commands.candidateIndex(selectionFor(afterPhase, refreshedAfter)) >= 0
+                    RequestFinish.Continue ->
+                        isPreemptingControl(effectivePreemptingHead(refreshedAfter.commands, afterFrontier.revertClock))
+                    RequestFinish.Finish, RequestFinish.Skipped -> false
+                }
+                if (hasActionable && fact != lastNoProgressFact) {
+                    lastNoProgressFact = fact
+                    return
+                }
+                lastNoProgressFact = fact
+                check(++noProgress < 8) { "Provider made no progress after repeated continuations." }
+            }
+
             while (true) {
                 val frontier = host.currentFrontier()
                 val phase = storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)
                 val snapshot = controls.current()
-                val head = snapshot.commands.firstOrNull()
-                val selection = if (phase is AgentState.ToolPending &&
-                    (head is TurnControl.Steer || head is TurnControl.AwaitTimeout)
-                ) ControlSelection.ResumeBehindSteers else ControlSelection.Head
+                val selection = selectionFor(phase, snapshot)
                 val candidate = snapshot.commands.getOrNull(snapshot.commands.candidateIndex(selection))
-                var inputs = emptyList<AgentCommit.Steerable>()
-                var selectedProvider: AgentLlmProvider? = null
-                var beforeInputs = frontier.mainTrackIndex
                 if (candidate != null) {
                     val command = candidate
                     val validEpoch = command.targetEpoch == null || command.targetEpoch == frontier.revertClock
@@ -664,7 +700,7 @@ private class ComposedRuntime(
                                     release.suppressStopCancel = false
                                     return@withContext
                                 }
-                                stopContinuation()
+                                resetObligations(resetNoProgress = true)
                                 observation?.command(command, false)
                                 failActiveTurn(
                                     host.pendingCleanupHost(), command.commandId, "fail_turn", "CANCELLED", command.message,
@@ -685,16 +721,16 @@ private class ComposedRuntime(
                         if (!dequeued) continue
                         return
                     }
-                    val objectiveEventSteer = command.isObjectiveEventSteer()
+                    val containsObjectiveEvent = command.containsObjectiveEventSteer()
                     // ACP checks device availability without attaching or consuming user input first.
-                    // Objective events (TerminalExited/SubagentCompleted/ScheduleEvent/AskUserEvent)
+                    // Commands carrying objective events (TerminalExited/SubagentCompleted/ScheduleEvent/AskUserEvent)
                     // persist durably without requiring a provider first.
                     val unavailable = try {
                         if (validEpoch && command is TurnControl.Steer && command.events.isNotEmpty() &&
-                            beforeInputs >= 0 && !objectiveEventSteer
+                            frontier.mainTrackIndex >= 0 && !containsObjectiveEvent
                         ) {
-                            selectedProvider = provider(frontier)
-                            selectedProvider.beforeConsumeSteer(host, storage.getSettingsAt(beforeInputs))
+                            val preflightProvider = provider(frontier)
+                            preflightProvider.beforeConsumeSteer(host, storage.getSettingsAt(frontier.mainTrackIndex))
                         }
                         null
                     } catch (e: Exception) {
@@ -717,6 +753,9 @@ private class ComposedRuntime(
                             "Dequeue outcome is unknown for control ${command.commandId}: ${openAiFailureSummary(e)}", e,
                         )
                     }
+                    // Every real dequeue (including stale-epoch reports and no-ops) advances the queue.
+                    noProgress = 0
+                    lastNoProgressFact = null
                     if (command is TurnControl.AwaitTimeout) {
                         if (!validEpoch || phase !is AgentState.AwaitPending ||
                             phase.events.none { it.callId == command.callId }
@@ -728,36 +767,43 @@ private class ComposedRuntime(
                     }
                     observation?.command(command, command is TurnControl.Resume && command.interruptedAtIndex != null)
                     var reverted = false
+                    var reconfigured = false
                     try {
                         if (unavailable != null) throw unavailable
                         when (command) {
                             is TurnControl.Steer -> {
                                 if (command.events.isEmpty()) continue
-                                if (beforeInputs < 0) {
+                                if (frontier.mainTrackIndex < 0) {
                                     throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
                                 }
-                                if (!objectiveEventSteer && selectedProvider == null) {
-                                    throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
-                                }
+                                var preWriteIndex = frontier.mainTrackIndex
                                 if (phase == AgentState.Error) {
-                                    beforeInputs = clearStalePendingUnderError(phase, frontier).mainTrackIndex
+                                    preWriteIndex = clearStalePendingUnderError(phase, frontier).mainTrackIndex
                                 }
+                                var settledAwait = false
                                 val remainingEvents = if (phase is AgentState.AwaitPending) {
                                     val settledTerminalIds = settleAwaits(phase.events, dependencies.clock.now()) { false }
-                                    beforeInputs = host.currentFrontier().mainTrackIndex
+                                    settledAwait = true
+                                    preWriteIndex = host.currentFrontier().mainTrackIndex
                                     command.events.filterNot {
                                         it is StableTerminalExitedEvent && it.terminalId in settledTerminalIds
                                     }
                                 } else command.events
                                 completedLlmFinish = false
                                 completionReminderPending = false
-                                resumeReason = null
+                                dispatchTools = false
                                 if (remainingEvents.isNotEmpty()) {
                                     domainWithoutProvider().consumeSteer(remainingEvents)
+                                    continuation = true
+                                    resumeReason = resumeReason?.takeIf { it == ResumeReason.ExecutionReconfigured }
+                                    if (beforeInputs == null) beforeInputs = preWriteIndex
+                                    if (settledAwait) obligation = ContinuationObligation.SettledWork
+                                } else {
+                                    // All events were absorbed by await settlement.
+                                    continuation = true
+                                    obligation = ContinuationObligation.SettledWork
                                 }
-                                continuation = true
-                                if (remainingEvents.isEmpty()) continue
-                                inputs = remainingEvents
+                                continue
                             }
                             is TurnControl.AwaitTimeout -> {
                                 check(phase is AgentState.AwaitPending)
@@ -768,6 +814,8 @@ private class ComposedRuntime(
                                 completedLlmFinish = false
                                 completionReminderPending = false
                                 continuation = true
+                                dispatchTools = false
+                                obligation = ContinuationObligation.SettledWork
                                 continue
                             }
                             is TurnControl.Resume -> {
@@ -777,13 +825,17 @@ private class ComposedRuntime(
                                 clearStalePendingUnderError(phase, frontier)
                                 if (command.interruptedAtIndex != null) observation?.recovery()
                                 if (phase is AgentState.ToolPending) domain().clearPending(includeAwaits = false)
+                                val postFrontier = host.currentFrontier()
+                                val postPhase = storage.getStateAt(postFrontier.revertClock, postFrontier.mainTrackIndex)
                                 completedLlmFinish = false
                                 completionReminderPending = false
-                                continuation = phase !is AgentState.AwaitPending
-                                if (resumeReason == null || command.reason == ResumeReason.RecoveryAfterDisconnect) {
-                                    resumeReason = command.reason
+                                if (postPhase.canRequestLlm) {
+                                    continuation = true
+                                    resumeReason = mergeResumeReason(resumeReason, command.reason)
+                                    dispatchTools = false
+                                } else {
+                                    resetObligations()
                                 }
-                                dispatchTools = false
                                 continue
                             }
                             is TurnControl.Compact -> {
@@ -794,7 +846,7 @@ private class ComposedRuntime(
                                 continue
                             }
                             is TurnControl.ClearPending -> {
-                                stopContinuation()
+                                resetObligations(resetNoProgress = true)
                                 if (phase is AgentState.ToolPending || phase is AgentState.AwaitPending) clear(command.includeAwaits)
                                 continue
                             }
@@ -802,9 +854,9 @@ private class ComposedRuntime(
                                 error("Valid FailTurn must be dequeued via dequeueFailTurn.")
                             }
                             is TurnControl.ReconfigureExecution -> {
-                                reconfigure(command, frontier, phase)
-                                if (continuation) {
-                                    resumeReason = ResumeReason.ExecutionReconfigured
+                                reconfigure(command, frontier, phase) {
+                                    reconfigured = true
+                                    resumeReason = if (continuation) ResumeReason.ExecutionReconfigured else null
                                 }
                                 continue
                             }
@@ -819,7 +871,7 @@ private class ComposedRuntime(
                                 ) throw RejectedControl("UNSUPPORTED", "ACP Revert requires bridge retirement support.")
                                 // Storage truncates all tracks and cancels old timeouts in its revert transaction.
                                 withContext(NonCancellable) {
-                                    stopContinuation()
+                                    resetObligations(resetNoProgress = true)
                                     val updated = host.revert(command.untilExclusive)
                                     reverted = true
                                     release.parked = true
@@ -843,6 +895,7 @@ private class ComposedRuntime(
                             }
                         }
                     } catch (rejection: RejectedControl) {
+                        if (reconfigured) throw rejection
                         val detail = rejection.message?.takeIf { it.isNotBlank() }
                         val message = rejection.cause?.let { listOfNotNull(detail, openAiFailureSummary(it)).joinToString(" ") }
                             ?: detail ?: openAiFailureSummary(rejection)
@@ -861,7 +914,7 @@ private class ComposedRuntime(
                     } catch (e: RecoverableTurnInterruptionException) {
                         throw e
                     } catch (e: Exception) {
-                        if (reverted || e is TurnInvalidException || e is TurnCancellingException ||
+                        if (reverted || reconfigured || e is TurnInvalidException || e is TurnCancellingException ||
                             e.isProviderWriteOwnershipLost() || command is TurnControl.FailTurn
                         ) throw e
                         if (command is TurnControl.Steer || command is TurnControl.Resume) {
@@ -873,105 +926,187 @@ private class ComposedRuntime(
                     }
                 }
 
-                if (phase is AgentState.ToolPending && dispatchTools) {
-                    val active = provider(frontier)
-                    host.phase(TurnPhase.ExecuteTool)
-                    KodexToolRuntime(
-                        host, fixedTools.tools, spawnTerminalClient, dependencies.clock, logger,
-                        { active.completeToolCall(host, it) },
-                    ).handlePendingTools(phase)
-                    host.phase(TurnPhase.Running)
-                    dispatchTools = false
-                    continuation = true
+                if (phase is AgentState.ToolPending) {
+                    if (dispatchTools) {
+                        val active = provider(frontier)
+                        host.phase(TurnPhase.ExecuteTool)
+                        KodexToolRuntime(
+                            host, fixedTools.tools, spawnTerminalClient, dependencies.clock, logger,
+                            { active.completeToolCall(host, it) },
+                        ).handlePendingTools(phase)
+                        host.phase(TurnPhase.Running)
+                        dispatchTools = false
+                        noProgress = 0
+                        lastNoProgressFact = null
+                        val afterToolsFrontier = host.currentFrontier()
+                        val afterToolsPhase = storage.getStateAt(afterToolsFrontier.revertClock, afterToolsFrontier.mainTrackIndex)
+                        when (afterToolsPhase) {
+                            is AgentState.AwaitPending -> resetObligations(resetNoProgress = true)
+                            is AgentState.ToolPending -> Unit // Ordinary pending remains without permission; cleared on next loop.
+                            else -> {
+                                continuation = true
+                                obligation = ContinuationObligation.SettledWork
+                            }
+                        }
+                    } else {
+                        // No runnable control owns this batch and no tool dispatch was armed.
+                        // Retire interrupted ordinary tools before returning to FIFO or publishing idle.
+                        domain().clearPending(includeAwaits = false)
+                        resetObligations(resetNoProgress = true)
+                    }
                     continue
                 }
+
                 val reminderEligiblePhase = phase != AgentState.Empty && phase !is AgentState.ToolPending &&
                     phase !is AgentState.AwaitPending && phase != AgentState.Error
                 if (completionReminderPending && !reminderEligiblePhase) {
                     completionReminderPending = false
                 }
-                val runNormalSample = inputs.isNotEmpty() || (continuation && phase.canRequestLlm)
+                val runNormalSample = continuation && phase.canRequestLlm
                 val runCompletionReminder = !runNormalSample && isSubagent && completionReminderPending && reminderEligiblePhase
                 if (runNormalSample || runCompletionReminder) {
+                    val refreshed = controls.refresh()
                     if (runCompletionReminder) {
                         // Last feasible admission check before entering the provider for an online completion reminder.
                         // Once inside requestLlm, an in-flight request is never cancelled by a concurrent complete.
-                        if (controls.refresh().commands.isNotEmpty()) continue
+                        if (refreshed.commands.isNotEmpty()) continue
                         if (isCompleted() || openAsksAtHead(host.currentFrontier()) > 0) {
                             completionReminderPending = false
                             continue
                         }
                         if (controls.refresh().commands.isNotEmpty()) continue
+                    } else if (refreshed.commands.candidateIndex(selectionFor(phase, refreshed)) >= 0) {
+                        continue
                     }
-                    val active = selectedProvider ?: provider(host.currentFrontier())
+                    val sampleFrontier = host.currentFrontier()
+                    if (sampleFrontier != frontier) continue
+                    val active = provider(sampleFrontier)
                     if (runCompletionReminder) {
                         if (controls.refresh().commands.isNotEmpty()) continue
                         completionReminderPending = false
                     }
-                    val sampleResumeReason = if (runCompletionReminder) ResumeReason.SubagentCompletionRequired else resumeReason
-                    ranTurn = true
+                    val turn = if (runCompletionReminder) {
+                        ProviderTurn(
+                            resumeReason = ResumeReason.SubagentCompletionRequired,
+                            beforeInputsIndex = null,
+                            continuationObligation = ContinuationObligation.None,
+                        )
+                    } else {
+                        ProviderTurn(
+                            resumeReason = resumeReason,
+                            beforeInputsIndex = beforeInputs,
+                            continuationObligation = obligation,
+                        )
+                    }
                     host.phase(TurnPhase.RequestLlm())
                     val before = host.currentFrontier()
-                    val result = active.requestLlm(host, ProviderTurn(inputs, beforeInputs, sampleResumeReason)) {
+                    val previouslyRanTurn = ranTurn
+                    ranTurn = true
+                    val result = active.requestLlm(host, turn) {
                         prefixResolver.resolve(it, agentId).render()
+                    }
+                    if (result == RequestFinish.Deferred || result == RequestFinish.Skipped) {
+                        ranTurn = previouslyRanTurn
                     }
                     host.phase(TurnPhase.Running)
                     val after = host.currentFrontier()
                     val next = storage.getStateAt(after.revertClock, after.mainTrackIndex)
-                    dispatchTools = next is AgentState.ToolPending
-                    if (runCompletionReminder) {
-                        when (result) {
-                            RequestFinish.Preempted -> {
-                                // Preempted reminder keeps ONLY reminder intent; never arms ordinary continuation.
-                                continuation = false
-                                resumeReason = null
-                                completionReminderPending = !dispatchTools && next !is AgentState.AwaitPending
-                            }
-                            RequestFinish.Continue -> {
-                                continuation = true
-                                resumeReason = null
-                                completionReminderPending = false
-                            }
-                            RequestFinish.Finish -> {
-                                continuation = dispatchTools || next is AgentState.AwaitPending
-                                resumeReason = null
-                                completionReminderPending = false
-                                completedLlmFinish = next != AgentState.Empty && next != AgentState.Error &&
-                                    !storage.isLatestStateTurnAborted(after.revertClock, after.mainTrackIndex)
-                            }
-                            RequestFinish.Skipped -> {
-                                continuation = dispatchTools || next is AgentState.AwaitPending
-                                resumeReason = null
-                                completionReminderPending = false
-                            }
-                        }
-                    } else {
-                        val shouldContinue = result == RequestFinish.Continue || result == RequestFinish.Preempted
-                        continuation = shouldContinue || dispatchTools || next is AgentState.AwaitPending
-                        resumeReason = null
-                        if (isSubagent && result == RequestFinish.Finish) {
-                            completedLlmFinish = next != AgentState.Empty && next != AgentState.Error &&
-                                !storage.isLatestStateTurnAborted(after.revertClock, after.mainTrackIndex)
-                        }
-                    }
-                    val progress = result == RequestFinish.Continue && after.mainTrackIndex > before.mainTrackIndex &&
+                    val hasNewTools = next is AgentState.ToolPending
+                    val progress = (result == RequestFinish.Continue || result == RequestFinish.Deferred) &&
+                        after.mainTrackIndex > before.mainTrackIndex &&
                         storage.getLastCommitsIn(
                             (before.mainTrackIndex + 1)..after.mainTrackIndex,
                             ProgressCommitTypes,
                             limit = 1, expectedRevertClock = after.revertClock,
                         ).isNotEmpty()
-                    if (result != RequestFinish.Continue || progress || host.hasValidPreemptingControl()) noProgress = 0
-                    else check(++noProgress < 8) { "Provider made no progress after repeated continuations." }
+                    if (runCompletionReminder) {
+                        when (result) {
+                            RequestFinish.Deferred -> {
+                                // Pre-send deferral keeps ONLY reminder intent; never arms ordinary continuation or tool dispatch.
+                                continuation = false
+                                resumeReason = null
+                                beforeInputs = null
+                                dispatchTools = false
+                                obligation = ContinuationObligation.None
+                                completionReminderPending = !hasNewTools && next !is AgentState.AwaitPending
+                            }
+                            RequestFinish.Continue -> {
+                                completionReminderPending = false
+                                if (next is AgentState.AwaitPending) {
+                                    continuation = false
+                                    resumeReason = null
+                                    beforeInputs = null
+                                    dispatchTools = false
+                                    obligation = ContinuationObligation.None
+                                } else {
+                                    continuation = true
+                                    resumeReason = null
+                                    beforeInputs = null
+                                    dispatchTools = hasNewTools
+                                    obligation = ContinuationObligation.InterruptedWork
+                                }
+                            }
+                            RequestFinish.Finish -> {
+                                completionReminderPending = false
+                                continuation = hasNewTools
+                                resumeReason = null
+                                beforeInputs = null
+                                dispatchTools = hasNewTools
+                                obligation = ContinuationObligation.None
+                                completedLlmFinish = next != AgentState.Empty && next != AgentState.Error &&
+                                    !storage.isLatestStateTurnAborted(after.revertClock, after.mainTrackIndex)
+                            }
+                            RequestFinish.Skipped -> {
+                                completionReminderPending = false
+                                resetObligations(resetNoProgress = true)
+                            }
+                        }
+                    } else {
+                        when (result) {
+                            RequestFinish.Deferred -> {
+                                // Pre-send deferral preserves (c, r, b, k) intact and never grants tool dispatch permission.
+                                dispatchTools = false
+                            }
+                            RequestFinish.Skipped -> {
+                                resetObligations(resetNoProgress = true)
+                            }
+                            RequestFinish.Continue -> {
+                                if (next is AgentState.AwaitPending) {
+                                    continuation = false
+                                    resumeReason = null
+                                    beforeInputs = null
+                                    dispatchTools = false
+                                    obligation = ContinuationObligation.None
+                                } else {
+                                    continuation = true
+                                    resumeReason = null
+                                    beforeInputs = null
+                                    dispatchTools = hasNewTools
+                                    obligation = ContinuationObligation.InterruptedWork
+                                }
+                            }
+                            RequestFinish.Finish -> {
+                                continuation = hasNewTools
+                                resumeReason = null
+                                beforeInputs = null
+                                dispatchTools = hasNewTools
+                                obligation = ContinuationObligation.None
+                                if (isSubagent) {
+                                    completedLlmFinish = next != AgentState.Empty && next != AgentState.Error &&
+                                        !storage.isLatestStateTurnAborted(after.revertClock, after.mainTrackIndex)
+                                }
+                            }
+                        }
+                    }
+                    val refreshedAfter = if (result == RequestFinish.Deferred || (result == RequestFinish.Continue && !progress)) {
+                        controls.refresh()
+                    } else {
+                        controls.current()
+                    }
+                    recordNoProgressCheck(result, progress, after, next, refreshedAfter)
                     continue
                 }
 
-                if (phase is AgentState.ToolPending) {
-                    // No runnable control owns this batch and no tool dispatch was armed.
-                    // Retire interrupted tools before returning to FIFO or publishing idle.
-                    domain().clearPending(includeAwaits = false)
-                    stopContinuation()
-                    continue
-                }
                 if (isSubagent && completedLlmFinish) {
                     if (controls.refresh().commands.isNotEmpty()) continue
                     completedLlmFinish = false
@@ -988,10 +1123,26 @@ private class ComposedRuntime(
             }
         }
 
-        private fun TurnControl?.isObjectiveEventSteer(): Boolean = this is TurnControl.Steer && events.isNotEmpty() && events.all {
-            it is StableTerminalExitedEvent || it is StableSubagentCompletedEvent ||
-                it is StableScheduleEvent || it is StableAskUserEvent
+        private fun selectionFor(phase: AgentState, snapshot: ControlsSnapshot): ControlSelection {
+            val head = snapshot.commands.firstOrNull()
+            return if (phase is AgentState.ToolPending &&
+                (head is TurnControl.Steer || head is TurnControl.AwaitTimeout)
+            ) ControlSelection.ResumeBehindSteers else ControlSelection.Head
         }
+
+        private fun mergeResumeReason(current: ResumeReason?, incoming: ResumeReason): ResumeReason = when {
+            current == ResumeReason.ExecutionReconfigured || incoming == ResumeReason.ExecutionReconfigured ->
+                ResumeReason.ExecutionReconfigured
+            current == ResumeReason.RecoveryAfterDisconnect || incoming == ResumeReason.RecoveryAfterDisconnect ->
+                ResumeReason.RecoveryAfterDisconnect
+            else -> incoming
+        }
+
+        private fun TurnControl?.containsObjectiveEventSteer(): Boolean =
+            this is TurnControl.Steer && events.any {
+                it is StableTerminalExitedEvent || it is StableSubagentCompletedEvent ||
+                    it is StableScheduleEvent || it is StableAskUserEvent
+            }
 
         private suspend fun openAsksAtHead(frontier: MainTrackFrontier): Int {
             val head = storage.currentHead()
@@ -1097,6 +1248,7 @@ private class ComposedRuntime(
             command: TurnControl.ReconfigureExecution,
             frontier: MainTrackFrontier,
             phase: AgentState,
+            onApplied: () -> Unit,
         ) {
             if (frontier.mainTrackIndex < 0) throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
             if (phase is AgentState.AwaitPending || phase is AgentState.ToolPending) throw RejectedControl(
@@ -1123,9 +1275,12 @@ private class ComposedRuntime(
                 accepted.releaseGuard?.invoke()
             }
             when (result) {
-                is SwitchLlmResult.Applied -> withContext(NonCancellable) {
-                    val applied = storage.getSettingsAt(result.commitIndex)
-                    executionReconfigureHooks.onReconfigured(agentId, previous, applied, result.continuationReused)
+                is SwitchLlmResult.Applied -> {
+                    onApplied()
+                    withContext(NonCancellable) {
+                        val applied = storage.getSettingsAt(result.commitIndex)
+                        executionReconfigureHooks.onReconfigured(agentId, previous, applied, result.continuationReused)
+                    }
                 }
                 is SwitchLlmResult.Rejected -> throw RejectedControl(
                     result.replayFailure?.let { "DIRECT_REPLAY:${it.name}" } ?: result.reason.name,
@@ -1149,6 +1304,12 @@ private class ComposedRuntime(
             }
         }
     }
+
+    private data class NoProgressFact(
+        val controlsVersion: Long,
+        val revertClock: RevertClock,
+        val mainTrackIndex: Int,
+    )
 
     private class OwnedTurn(val runtime: ComposedRuntime, val runner: TurnRunner) : AbstractCoroutineContextElement(Key) {
         companion object Key : CoroutineContext.Key<OwnedTurn>

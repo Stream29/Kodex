@@ -157,7 +157,7 @@ val responsesLlmProviderTest by testSuite {
             val tail = StableSubagentCreatedEvent(AgentId(43))
             state.recordSubagentCreation(tail)
             assertTrue(host.storage.latestIndex() > host.currentFrontier().mainTrackIndex)
-            provider.compact(host, host.turn(), CompactionTrigger.Manual,
+            provider.compact(host, CompactionTrigger.Manual,
                 CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
             val checkpoint = assertIs<StableContextCompaction>(host.records(AgentCommitType.CompactionReplay).single())
             assertEquals(listOf(event, tail), checkpoint.retainedItems.filterIsInstance<StableSubagentCreatedEvent>())
@@ -236,7 +236,7 @@ val responsesLlmProviderTest by testSuite {
             }
         }.use { client ->
             assertEquals(RequestFinish.Finish, ResponsesLlmProvider(client, storeResponses = true).requestLlm(
-                host, ProviderTurn(listOf(user), beforeUser),
+                host, ProviderTurn(beforeInputsIndex = beforeUser),
             ) { listOf(prefix) })
         }
         assertTrue(requests.all { it.store })
@@ -258,9 +258,8 @@ val responsesLlmProviderTest by testSuite {
         assertTrue(host.streams.last().any { it is AgentStreamEvent.MessageStarted && it.phase == MessagePhase.FinalAnswer })
     }
 
-    for (reconfigure in listOf(false, true)) {
-        val controlKind = if (reconfigure) "ReconfigureExecution" else "Steer"
-        test("a leading $controlKind cancels the in-flight stream without committing its output") {
+    for (controlKind in listOf("Steer", "ReconfigureExecution", "Revert")) {
+        test("a leading $controlKind cancels the in-flight stream without committing its output and returns Continue") {
             withTimeout(5_000) {
                 val host = ResponsesTestHost.open()
                 host.append(user)
@@ -283,16 +282,16 @@ val responsesLlmProviderTest by testSuite {
                     val provider = ResponsesLlmProvider(client)
                     val result = async { provider.requestLlm(host, host.turn()) { emptyList() } }
                     streaming.await()
-                    val control = if (reconfigure) {
-                        TurnControl.ReconfigureExecution(
+                    val control = when (controlKind) {
+                        "ReconfigureExecution" -> TurnControl.ReconfigureExecution(
                             "reconfigure", before.revertClock, ExecutionConfigurationIntent.Patch.WorkingDirectory("/new"),
                         )
-                    } else {
-                        TurnControl.Steer("steer", events = listOf(user))
+                        "Revert" -> TurnControl.Revert("revert", before.revertClock, 0)
+                        else -> TurnControl.Steer("steer", events = listOf(user))
                     }
                     host.leadingControl.value = control
-                    assertEquals(!reconfigure, host.hasValidLeadingSteer())
-                    assertEquals(RequestFinish.Preempted, result.await())
+                    assertTrue(host.hasValidPreemptingControl())
+                    assertEquals(RequestFinish.Continue, result.await())
                     assertTrue(cancelled.isCompleted, "requestLlm must join the cancelled stream")
                     assertEquals(control, host.leadingControl.value, "preemption does not consume the control")
                 }
@@ -302,7 +301,7 @@ val responsesLlmProviderTest by testSuite {
         }
     }
 
-    test("a valid leading reconfigure skips sampling before opening an HTTP stream") {
+    test("a valid leading reconfigure skips sampling before opening an HTTP stream and returns Deferred") {
         val host = ResponsesTestHost.open()
         host.append(user)
         host.leadingControl.value = TurnControl.ReconfigureExecution(
@@ -311,9 +310,140 @@ val responsesLlmProviderTest by testSuite {
         mockOpenAiClient {
             createResponse { _ -> error("Must not open an HTTP stream when reconfiguration is already pending") }
         }.use { client ->
-            assertEquals(RequestFinish.Preempted, ResponsesLlmProvider(client).requestLlm(host, host.turn()) { emptyList() })
+            assertEquals(RequestFinish.Deferred, ResponsesLlmProvider(client).requestLlm(host, host.turn()) { emptyList() })
         }
         assertTrue(host.streams.isEmpty())
+    }
+
+    test("preemption arriving at the tight pre-createResponse check returns Deferred with zero HTTP attempts") {
+        val host = ResponsesTestHost.open()
+        host.append(user)
+        val streamingHost = object : ProviderHost by host {
+            override suspend fun <T> withStreamingOutput(block: suspend ProviderStreamSink.() -> T): T {
+                host.leadingControl.value = TurnControl.Steer("late-steer", events = listOf(user))
+                return host.withStreamingOutput(block)
+            }
+        }
+        mockOpenAiClient {
+            createResponse { _ -> error("Must not call createResponse after tight pre-send preemption check") }
+        }.use { client ->
+            assertEquals(RequestFinish.Deferred, ResponsesLlmProvider(client).requestLlm(streamingHost, host.turn()) { emptyList() })
+        }
+    }
+
+    test("preemption arriving after the response batch entered host.append cannot abort the committed finish") {
+        withTimeout(5_000) {
+            val host = ResponsesTestHost.open()
+            host.append(user)
+            val appendEntered = CompletableDeferred<Unit>()
+            val releaseAppend = CompletableDeferred<Unit>()
+            val gatingHost = object : ProviderHost by host {
+                override suspend fun append(
+                    commits: List<AgentCommit>,
+                    patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+                ): Int {
+                    appendEntered.complete(Unit)
+                    releaseAppend.await()
+                    return host.append(commits, patchSettings)
+                }
+            }
+            mockOpenAiClient {
+                createResponse { _ ->
+                    flowOf(
+                        ResponsesStreamEvent.OutputItemDone(0, answer),
+                        ResponsesStreamEvent.Completed(Response(id = "commit-win")),
+                    )
+                }
+            }.use { client ->
+                val result = async { ResponsesLlmProvider(client).requestLlm(gatingHost, host.turn()) { emptyList() } }
+                appendEntered.await()
+                host.leadingControl.value = TurnControl.Steer("after-commit-gate", events = listOf(user))
+                releaseAppend.complete(Unit)
+                assertEquals(RequestFinish.Finish, result.await())
+            }
+            assertEquals(1, host.records(AgentCommitType.AssistantMessageFinal).size)
+        }
+    }
+
+    test("proactive auto-compaction preparation cancels on preemption and returns Deferred before any createResponse") {
+        withTimeout(5_000) {
+            // Case 1: Preemption during remote compaction call cancels it and leaves no checkpoint.
+            run {
+                val host = ResponsesTestHost.open()
+                host.append(user, LlmRequestMeta.Usage(totalTokens = 2_000))
+                val compactEntered = CompletableDeferred<Unit>()
+                val compactCancelled = CompletableDeferred<Unit>()
+                mockOpenAiClient {
+                    createRemoteCompactionV2Response { _ ->
+                        compactEntered.complete(Unit)
+                        try {
+                            awaitCancellation()
+                        } finally {
+                            compactCancelled.complete(Unit)
+                        }
+                    }
+                    createResponse { _ -> error("Must not open sampling stream after compaction preemption") }
+                }.use { client ->
+                    val provider = ResponsesLlmProvider(client, contextBudgetTokens = { _, _ -> 1_000L })
+                    val result = async { provider.requestLlm(host, host.turn()) { emptyList() } }
+                    compactEntered.await()
+                    host.leadingControl.value = TurnControl.Steer("steer-during-compact", events = listOf(user))
+                    assertEquals(RequestFinish.Deferred, result.await())
+                    assertTrue(compactCancelled.isCompleted)
+                }
+                assertTrue(host.records(AgentCommitType.CompactionReplay).isEmpty())
+            }
+
+            // Case 2: Preemption right after checkpoint commit preserves the checkpoint and yields Deferred without sampling.
+            run {
+                val host = ResponsesTestHost.open()
+                host.append(user, LlmRequestMeta.Usage(totalTokens = 2_000))
+                val checkpoint = ResponseItem.Compaction(encryptedContent = "preserved-checkpoint")
+                val postCompactHost = object : ProviderHost by host {
+                    override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int {
+                        val idx = host.commit(expected, commits)
+                        if (commits.any { it is StableContextCompaction }) {
+                            host.leadingControl.value = TurnControl.Steer("steer-after-compact", events = listOf(user))
+                        }
+                        return idx
+                    }
+                }
+                mockOpenAiClient {
+                    createRemoteCompactionV2Response { _ -> RemoteCompactionV2Response(checkpoint, null) }
+                    createResponse { _ -> error("Must not open sampling stream when preempted after checkpoint commit") }
+                }.use { client ->
+                    val provider = ResponsesLlmProvider(client, contextBudgetTokens = { _, _ -> 1_000L })
+                    assertEquals(RequestFinish.Deferred, provider.requestLlm(postCompactHost, host.turn()) { emptyList() })
+                }
+                assertEquals(1, host.records(AgentCommitType.CompactionReplay).size)
+            }
+        }
+    }
+
+    test("preemption during retry backoff after a failed first attempt returns Continue without a second attempt") {
+        withTimeout(5_000) {
+            val host = ResponsesTestHost.open()
+            host.append(user)
+            val backoffEntered = CompletableDeferred<Unit>()
+            var attempts = 0
+            mockOpenAiClient {
+                createResponse { _ ->
+                    attempts++
+                    flowOf(ResponsesStreamEvent.Failed(FailedResponse(error = ResponseError(code = "server_error"))))
+                }
+            }.use { client ->
+                val provider = ResponsesLlmProvider(client, retryDelay = {
+                    backoffEntered.complete(Unit)
+                    awaitCancellation()
+                })
+                val result = async { provider.requestLlm(host, host.turn()) { emptyList() } }
+                backoffEntered.await()
+                host.leadingControl.value = TurnControl.Steer("steer-in-backoff", events = listOf(user))
+                assertEquals(RequestFinish.Continue, result.await())
+            }
+            assertEquals(1, attempts)
+            assertEquals(1, host.records(AgentCommitType.Retry).size)
+        }
     }
 
     test("watchdog cleanup clears ordinary calls but preserves both kinds of wait") {
@@ -491,8 +621,12 @@ val responsesLlmProviderTest by testSuite {
                     assertEquals(listOf(user), host.records(AgentCommitType.UserMessage))
 
                     val followUp = StableUserMessage(listOf(ContentItem.InputText("Fresh input")))
+                    val beforeFollowUp = host.currentFrontier().mainTrackIndex
                     host.append(followUp)
-                    val freshTurn = host.turn().copy(inputs = listOf(followUp), resumeReason = recovery.resumeReason)
+                    val freshTurn = ProviderTurn(
+                        resumeReason = recovery.resumeReason,
+                        beforeInputsIndex = beforeFollowUp,
+                    )
                     assertEquals(
                         RequestFinish.Continue,
                         provider.requestLlm(host, freshTurn) { listOf(prefix) },
@@ -673,7 +807,7 @@ val responsesLlmProviderTest by testSuite {
                 RemoteCompactionV2Response(native, null)
             }
         }.use { client ->
-            ResponsesLlmProvider(client).compact(host, host.turn(), CompactionTrigger.Manual,
+            ResponsesLlmProvider(client).compact(host, CompactionTrigger.Manual,
                 CompactionReason.UserRequested, CompactionPhase.StandaloneTurn)
         }
         val checkpoint = assertIs<StableContextCompaction>(host.records(AgentCommitType.CompactionReplay).single())
@@ -1011,7 +1145,6 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
             val provider = ResponsesLlmProvider(client)
             provider.compact(
                 host,
-                host.turn(),
                 CompactionTrigger.Manual,
                 CompactionReason.UserRequested,
                 CompactionPhase.StandaloneTurn,
@@ -1101,8 +1234,6 @@ private class ResponsesTestHost(
         val current = currentFrontier()
         check(current.revertClock == owned.revertClock && current.turnClock == owned.turnClock)
     }
-    override fun observeLeadingSteer() = leadingControl.filter { it is TurnControl.Steer && it.canPreempt() }.map { Unit }
-    override suspend fun hasValidLeadingSteer() = leadingControl.value.let { it is TurnControl.Steer && it.canPreempt() }
     override fun observePreemptingControl() = leadingControl.filter { it.canPreempt() }.map { Unit }
     override suspend fun hasValidPreemptingControl() = leadingControl.value.canPreempt()
 
@@ -1111,6 +1242,7 @@ private class ResponsesTestHost(
         return when (this) {
             is TurnControl.Steer -> events.isNotEmpty()
             is TurnControl.ReconfigureExecution -> true
+            is TurnControl.Revert -> true
             else -> false
         }
     }
@@ -1163,12 +1295,17 @@ private class ResponsesTestHost(
         owned, externalSessionId, created, expectedNextWatermark, previousWatermark, OracleTimestamp,
     )
 
+    override suspend fun invalidateAcpContinuationIfCurrent(
+        externalSessionId: String,
+        reason: String,
+    ): Boolean = storage.invalidateAcpContinuationAt(owned, externalSessionId, reason, OracleTimestamp)
+
     suspend fun append(vararg commits: AgentCommit): Int = commit(currentFrontier(), commits.toList())
     fun continuation(id: String, turnState: String? = null) = StableContinuation(
         ContinuationCursor.Responses(providerConfig.providerId, providerConfig.model, providerSettings.cwd, turnState, id),
         owned.revertClock.value,
     )
-    suspend fun turn() = ProviderTurn(emptyList(), currentFrontier().mainTrackIndex)
+    fun turn() = ProviderTurn()
     suspend fun activeContinuation() = storage.latestActiveContinuation(owned.revertClock.value, currentFrontier().mainTrackIndex)
     suspend fun records(vararg types: AgentCommitType): List<AgentCommit> =
         storage.getCommitsIn(0..currentFrontier().mainTrackIndex, types.toSet(), owned.revertClock).map { it.commit }

@@ -170,7 +170,7 @@ private class InMemoryTimeline(
         return group
     }
 
-    fun revertTo(commitIndex: Int): Boolean {
+    fun revertTo(commitIndex: Int, timestamp: Instant = Clock.System.now()): Boolean {
         check(nonce.value < Long.MAX_VALUE) { "Agent storage revert clock is exhausted." }
         val end = if (commitIndex == Int.MAX_VALUE) groups.size else positionAtOrAfter(commitIndex + 1)
         val changed = end != groups.size
@@ -179,8 +179,21 @@ private class InMemoryTimeline(
             mainIndex = lastMainIndex()
             syncExecution(latestSettings())
         }
-        recomputeProjections()
         nonce.value++
+        val retainedAsks = latestAskUsers()
+        if (retainedAsks.any { it.isPending && it.deliveryMode == AskUserDeliveryMode.SynchronousCli }) {
+            check(headIndex < Int.MAX_VALUE) { "Agent storage index is exhausted." }
+            val cancellation = AskUserCancellation(AskUserCancellationReason.WaiterDisconnected, timestamp)
+            val updated = retainedAsks.map { entry ->
+                if (entry.isPending && entry.deliveryMode == AskUserDeliveryMode.SynchronousCli) {
+                    entry.copy(cancelled = cancellation)
+                } else {
+                    entry
+                }
+            }
+            groups.add(commitGroup(headIndex + 1, listOf(AskUserSnapshot(updated)), timestamp))
+        }
+        recomputeProjections()
         tail.value = headIndex
         return changed
     }

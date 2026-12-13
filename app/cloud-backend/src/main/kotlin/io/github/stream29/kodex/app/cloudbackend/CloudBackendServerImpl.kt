@@ -201,7 +201,9 @@ public suspend fun <R> withCloudBackendServer(
             cliBackend, services.agent::awaitAskUserAnswer, cliDraining,
             ownership = askWaitOwnership,
             cleanupScope = askWaitScope,
-            cancelAskUser = { agentId, askId, reason -> services.agent.cancelAskUser(agentId, askId, reason) },
+            cancelAskUser = { agentId, askId, reason, revertClock ->
+                services.agent.cancelAskUser(agentId, askId, reason, revertClock)
+            },
         )
         registerCliOAuthCommands(cliBackend)
         registerCliImageCommand(cliMedia) { agentId, arguments ->

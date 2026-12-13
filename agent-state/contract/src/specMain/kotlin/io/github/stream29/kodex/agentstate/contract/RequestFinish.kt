@@ -7,13 +7,12 @@ public enum class RequestFinish {
     /** The server completed this request and ended the logical turn. */
     Finish,
 
-    /** Sampling can continue after a normal, non-final result. */
+    /** Sampling was attempted and either cooperatively cancelled or requires continuation. */
     Continue,
 
-    /** The provider returned without starting sampling. */
+    /** The provider returned without attempting sampling because there is nothing to sample. */
     Skipped,
 
-    /** A queued Steer or ReconfigureExecution preempted sampling at a safe point. */
-    Preempted,
-
+    /** A preempting control arrived before sampling was attempted; obligations stay intact. */
+    Deferred,
 }

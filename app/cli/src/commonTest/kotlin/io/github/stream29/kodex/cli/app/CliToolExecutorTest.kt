@@ -145,7 +145,7 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
         val cases = listOf(
             listOf("event", "await", "--stdin") to CliResumeCursor.EventAwait(JsonObject(emptyMap())),
             listOf("terminal", "read", "--follow", "ref") to CliResumeCursor.TerminalFollow("ref", 4096uL),
-            listOf("ask", "create", "--wait", "--stdin") to CliResumeCursor.AskWait(42, 7),
+            listOf("ask", "create", "--wait", "--stdin") to CliResumeCursor.AskWait(42, 7, 1L),
             listOf("provider", "login") to CliResumeCursor.OAuthAttempt("attempt-1", CliOAuthResumeTarget.ProviderLogin()),
         )
         for ((args, cursor) in cases) {
@@ -203,7 +203,7 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
     test("EOF or a 426 during resume cannot replay the original operation") {
         for (reconnect in listOf(false, true)) {
             var requests = 0
-            val cursor = CliResumeCursor.AskWait(42, 7)
+            val cursor = CliResumeCursor.AskWait(42, 7, 1L)
             val remote = mockCli {
                 when (requests++) {
                     0 -> {

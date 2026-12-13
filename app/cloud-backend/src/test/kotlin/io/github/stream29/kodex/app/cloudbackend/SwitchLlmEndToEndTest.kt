@@ -168,12 +168,13 @@ private fun ControlledAcpPeer.Request.historyOnboardingSql(id: AgentId, input: S
     val (onboarding, prompt) = texts.also { assertEquals(2, it.size) }
     assertEquals(input, prompt)
     assertContains(onboarding, "kodex agent sql --stdin")
-    assertContains(onboarding, "Check `truncated`")
-    assertContains(onboarding, "query `payload_json` from `agent_commits`")
+    assertContains(onboarding, "check `truncated`")
+    assertContains(onboarding, "query `agent_commits`")
     val sql = onboarding.substringAfter("<<'SQL'\n").substringBefore("\nSQL")
-    assertContains(sql, "FROM agent_timeline_preview_view")
-    assertContains(sql, "WHERE agent_id = ${id.value} AND")
-    assertContains(sql, "ORDER BY commit_index, type")
+    assertContains(sql, "FROM agent_commits c JOIN agents a USING (agent_id)")
+    assertContains(sql, "WHERE c.agent_id = ${id.value} AND a.cache_nonce =")
+    assertContains(sql, "AND c.commit_index <=")
+    assertContains(sql, "ORDER BY c.commit_index, c.ordinal LIMIT 30;")
     return sql
 }
 
@@ -185,8 +186,8 @@ private suspend fun PostgresBackendAgentSqlService.readOnboarding(
     val result = query(prompt.historyOnboardingSql(id, input))
     assertNull(result.error, result.toString())
     assertEquals(false, result.truncated)
-    assertEquals(listOf("commit_index", "type", "preview"), result.columns)
-    return assertNotNull(result.rows).map { it[2].jsonPrimitive.content }
+    assertEquals(listOf("commit_index", "ordinal", "type", "payload_bytes", "preview"), result.columns)
+    return assertNotNull(result.rows).map { it[4].jsonPrimitive.content }
 }
 
 private suspend fun PostgresAgentStorage.assertSwitchIndex(
@@ -532,6 +533,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                     while (storage.getUnstableAtOrNull(storage.latestIndex()).orEmpty().none {
                             it is PendingAcpToolCall && it.toolCallId == "held-tool"
                         }) delay(20)
+                    delay(120)
                     val frontier = storage.currentMainTrackFrontier()
                     val current = storage.getSettingsAt(frontier.mainTrackIndex)
                     val target = AgentProviderConfig.Acp("tool-target")
@@ -735,6 +737,7 @@ val cloudTurnControlEndToEndTestSwitchLlm by testSuite(compartment = { TestCompa
                 HttpClient(CIO).use { http ->
                     http.submitToA15(ctx, id, "continue this work")
                     val prompt = peer.nextPrompt("continue this work")
+                    delay(120)
                     val lease = assertIs<TurnState.Active>(ctx.nodeB.turnStore.getTurnState(id)).leaseId
                     withTestBearerBusiness("http://127.0.0.1:${ctx.nodeB.handle.boundPort}", ctx.operatorToken) { api ->
                         val head = storage.currentHead()

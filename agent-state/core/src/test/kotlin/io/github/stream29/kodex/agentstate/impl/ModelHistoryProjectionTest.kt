@@ -103,7 +103,7 @@ val modelHistoryProjectionTest by testSuite {
             assertFalse(switched.continuationReused)
             val after = host.currentFrontier()
             assertEquals(AgentState.AssistantFinal, storage.getStateAt(after.revertClock, after.mainTrackIndex))
-            assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn(emptyList(), after.mainTrackIndex)) { emptyList() })
+            assertEquals(RequestFinish.Finish, provider.requestLlm(host, ProviderTurn()) { emptyList() })
         }
         assertEquals(1, requests)
     }

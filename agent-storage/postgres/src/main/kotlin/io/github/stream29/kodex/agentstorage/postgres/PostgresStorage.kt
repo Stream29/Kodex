@@ -344,6 +344,35 @@ private fun JdbcTransaction.cancelPendingAskUsersLocked(
     return appendBatch(sqlAgentId, locked, nextIndex(tailUnsafe(sqlAgentId)), listOf(AskUserSnapshot(updated)), timestamp, cancelled)
 }
 
+private fun JdbcTransaction.cancelRetainedSynchronousAsks(
+    sqlAgentId: Int,
+    timestamp: Instant = Clock.System.now(),
+): Boolean {
+    val retained = latestAskUserEntries(sqlAgentId)
+    if (retained.none { it.isPending && it.deliveryMode == AskUserDeliveryMode.SynchronousCli }) {
+        return false
+    }
+    val cancellation = AskUserCancellation(AskUserCancellationReason.WaiterDisconnected, timestamp)
+    val updated = retained.map { entry ->
+        if (entry.isPending && entry.deliveryMode == AskUserDeliveryMode.SynchronousCli) {
+            entry.copy(cancelled = cancellation)
+        } else {
+            entry
+        }
+    }
+    val snapshot = AskUserSnapshot(updated)
+    val commitIndex = nextIndex(tailUnsafe(sqlAgentId))
+    AgentCommitsTable.batchInsert(listOf(snapshot), shouldReturnGeneratedValues = false) { commit ->
+        this[AgentCommitsTable.agentId] = sqlAgentId
+        this[AgentCommitsTable.commitIndex] = commitIndex
+        this[AgentCommitsTable.ordinal] = 0
+        this[AgentCommitsTable.type] = commit.commitType.wireName
+        this[AgentCommitsTable.createdAt] = timestamp
+        this[AgentCommitsTable.payloadJson] = commit.encodePayloadJson(OpenAiJsonCodec)
+    }
+    return true
+}
+
 /**
  * Locks [agentId]'s timeline and cancels its pending AskUsers inside the caller's transaction.
  * Returns the newly cancelled entries; an empty list means no snapshot was appended.
@@ -980,11 +1009,12 @@ public class PostgresAgentStorage private constructor(
                 "DELETE FROM pg_wakeup_outbox WHERE agent_id = ? AND command_id LIKE 'await-timeout:%'",
                 args = listOf(AgentsTable.agentId.columnType to sqlAgentId),
             )
-            if (deleted != 0) {
+            val syncCancelled = cancelRetainedSynchronousAsks(sqlAgentId)
+            if (deleted != 0 || syncCancelled) {
                 recomputeAgentExecution(agentId, locked.isRoot)
             }
             val head = TimelineHead(nextClock, tailUnsafe(sqlAgentId))
-            WriteOutcome(head, head, catalogChanged = deleted != 0 && locked.isRoot)
+            WriteOutcome(head, head, catalogChanged = (deleted != 0 || syncCancelled) && locked.isRoot)
         }
     }
 }

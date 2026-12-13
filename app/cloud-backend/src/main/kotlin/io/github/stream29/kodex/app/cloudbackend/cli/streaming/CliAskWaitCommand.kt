@@ -6,10 +6,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventWaitFrame
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.eventWaitSegment
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliContext
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCoreBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliJson
@@ -24,6 +25,7 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.CliResumeCursor
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.cli.contract.CliCommandId
+import io.github.stream29.kodex.rpc.server.AgentOperationRejected
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
@@ -44,31 +46,33 @@ private val askWaitLogger = KotlinLogging.logger {}
 
 internal fun CliHandlers.registerCliAskWaitCommands(
     backend: CliCoreBackend,
-    awaitAnswer: suspend (AgentId, AskId) -> RequestUserInputResponse,
+    awaitAnswer: suspend (AgentId, AskId, RevertClock) -> RequestUserInputResponse,
     draining: Deferred<Unit>,
     segmentLimit: Duration = 90.seconds,
     ownership: CliAskWaitOwnership = CliAskWaitOwnership(null, "local"),
     cleanupScope: CoroutineScope? = null,
-    cancelAskUser: suspend (AgentId, AskId, AskUserCancellationReason) -> Unit = { _, _, _ -> },
+    cancelAskUser: suspend (AgentId, AskId, AskUserCancellationReason, RevertClock) -> Unit = { _, _, _, _ -> },
     reconnectGrace: Duration = 15.seconds,
 ) {
-    suspend fun segment(agentId: AgentId, entry: AskUserEntry): CliResult.Stream {
+    suspend fun segment(agentId: AgentId, entry: AskUserEntry, expectedRevertClock: RevertClock): CliResult.Stream {
         val askId = entry.askId
-        val owner = if (cleanupScope != null && entry.isPending) {
-            ownership.attach(agentId, askId, segmentLimit + reconnectGrace + 30.seconds)
+        val owner = if (cleanupScope != null && entry.isPending && entry.deliveryMode == AskUserDeliveryMode.SynchronousCli) {
+            ownership.attach(agentId, expectedRevertClock, askId, segmentLimit + reconnectGrace + 30.seconds)
         } else null
         suspend fun finish(cancel: Boolean) {
             if (owner == null) return
             try {
                 if (owner.releaseIfCurrent() && cancel) {
-                    cancelAskUser(agentId, askId, AskUserCancellationReason.WaiterDisconnected)
+                    cancelAskUser(agentId, askId, AskUserCancellationReason.WaiterDisconnected, expectedRevertClock)
                 }
             } catch (failure: Exception) {
-                askWaitLogger.warn(failure) { "Could not release AskUser waiter for agent=$agentId ask=$askId." }
+                askWaitLogger.warn(failure) {
+                    "Could not release AskUser waiter for agent=$agentId revertClock=${expectedRevertClock.value} ask=$askId."
+                }
             }
         }
         val reconnect = CliStreamFrame.Reconnect(
-            CliResumeCursor.AskWait(agentId.value, askId.value), null,
+            CliResumeCursor.AskWait(agentId.value, askId.value, expectedRevertClock.value), null,
         )
         return CliResult.Stream(flow {
             suspend fun result(answer: RequestUserInputResponse) {
@@ -84,7 +88,7 @@ internal fun CliHandlers.registerCliAskWaitCommands(
                 eventWaitSegment(
                     timeoutAt = null, shutdown = draining, maxSegment = segmentLimit,
                     reconnectPayload = { Json.encodeToJsonElement(CliStreamFrame.Reconnect.serializer(), reconnect) },
-                ) { awaitAnswer(agentId, askId) }.collect { frame ->
+                ) { awaitAnswer(agentId, askId, expectedRevertClock) }.collect { frame ->
                     when (frame) {
                         EventWaitFrame.KeepAlive -> emit(null)
                         is EventWaitFrame.Reconnect -> emit(reconnect)
@@ -96,8 +100,10 @@ internal fun CliHandlers.registerCliAskWaitCommands(
             } catch (failure: Exception) {
                 val code = when (failure) {
                     is BusinessRejected -> failure.code
+                    is AgentOperationRejected -> failure.code
                     is AgentNotFound -> BusinessErrorCode.AGENT_NOT_FOUND
                     is AskAnswerRejected -> BusinessErrorCode.ASK_NOT_FOUND
+                    is RevertClockMismatchException -> BusinessErrorCode.REVERT_CLOCK_MISMATCH
                     else -> BusinessErrorCode.INTERNAL
                 }
                 emit(CliStreamFrame.Stderr("${code.name}\n"))
@@ -122,13 +128,19 @@ internal fun CliHandlers.registerCliAskWaitCommands(
         if (draining.isCompleted) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
         // Once creation starts, return the stream's cleanup receipt even if the request disconnects.
         withContext(NonCancellable) {
-            val created = backend.createAskUser(target, parsed, AskUserDeliveryMode.SynchronousCli)
+            val (created, revertClock) = try {
+                backend.createAskUserWithEpoch(target, parsed, AskUserDeliveryMode.SynchronousCli)
+            } catch (mismatch: RevertClockMismatchException) {
+                rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH, cause = mismatch)
+            } catch (rejected: AgentOperationRejected) {
+                rejectBusiness(rejected.code, cause = rejected)
+            }
             try {
-                segment(target, created)
+                segment(target, created, revertClock)
             } catch (failure: Exception) {
                 if (cleanupScope != null) {
                     try {
-                        cancelAskUser(target, created.askId, AskUserCancellationReason.WaiterDisconnected)
+                        cancelAskUser(target, created.askId, AskUserCancellationReason.WaiterDisconnected, revertClock)
                     } catch (cleanupFailure: Exception) {
                         failure.addSuppressed(cleanupFailure)
                     }
@@ -137,15 +149,20 @@ internal fun CliHandlers.registerCliAskWaitCommands(
             }
         }
     }
-    suspend fun CliContext.waitForExisting(target: AgentId, askId: AskId): CliResult.Stream {
-        requireAgentTarget(target.value)
-        val existing = backend.listAskUsers(target).firstOrNull { it.askId == askId }
-            ?: rejectBusiness(BusinessErrorCode.ASK_NOT_FOUND)
-        return segment(target, existing)
-    }
     resumeAsk = { cursor ->
-        if (cursor.agentId < 0 || cursor.askId <= 0) cliUsage("Invalid AskUser cursor.")
-        waitForExisting(AgentId(cursor.agentId), AskId(cursor.askId))
+        if (cursor.agentId < 0 || cursor.askId <= 0 || cursor.revertClock < 1L) cliUsage("Invalid AskUser cursor.")
+        val target = AgentId(cursor.agentId)
+        val askId = AskId(cursor.askId)
+        val expectedRevertClock = RevertClock(cursor.revertClock)
+        requireAgentTarget(target.value)
+        val existing = try {
+            backend.readAskUserAtEpoch(target, askId, expectedRevertClock)
+        } catch (mismatch: RevertClockMismatchException) {
+            rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH, cause = mismatch)
+        } catch (rejected: AgentOperationRejected) {
+            rejectBusiness(rejected.code, cause = rejected)
+        } ?: rejectBusiness(BusinessErrorCode.ASK_NOT_FOUND)
+        segment(target, existing, expectedRevertClock)
     }
     command(CliCommandId.AskWait) { args ->
         val rawAskId = args.option("--ask")?.also { args.operands(0) } ?: run {
@@ -153,6 +170,15 @@ internal fun CliHandlers.registerCliAskWaitCommands(
             args.operand(0, "ask-id")
         }
         val askId = AskId(rawAskId.toIntOrNull()?.takeIf { it > 0 } ?: cliUsage("ask-id must be a positive integer."))
-        waitForExisting(agentOrDefaultTarget(args), askId)
+        val target = agentOrDefaultTarget(args)
+        requireAgentTarget(target.value)
+        val (existing, revertClock) = try {
+            backend.readAskUserAtCurrentEpoch(target, askId)
+        } catch (mismatch: RevertClockMismatchException) {
+            rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH, cause = mismatch)
+        } catch (rejected: AgentOperationRejected) {
+            rejectBusiness(rejected.code, cause = rejected)
+        } ?: rejectBusiness(BusinessErrorCode.ASK_NOT_FOUND)
+        segment(target, existing, revertClock)
     }
 }

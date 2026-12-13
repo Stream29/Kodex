@@ -11,9 +11,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.SharedFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -90,6 +87,21 @@ public data class AcpV1SessionUpdate(
     public val updateObject: JsonObject,
 )
 
+internal data class AcpConfigOptionWriteOutcome(
+    val options: List<AcpConfigOption>,
+    val freshObservedValue: String?,
+)
+
+internal sealed interface AcpFencedPromptOutcome {
+    data object NotSent : AcpFencedPromptOutcome
+
+    data class Completed(
+        val result: AcpV1PromptResult,
+        val cancelWritesEntered: Int,
+        val dirtyCancelExit: Boolean,
+    ) : AcpFencedPromptOutcome
+}
+
 /**
  * Thin ACP v1 protocol adapter isolating all v1-specific wire details inside `:acp-backend`.
  *
@@ -99,17 +111,129 @@ public data class AcpV1SessionUpdate(
 public class AcpV1Bridge(
     scope: CoroutineScope,
     private val transport: AcpTransport,
-    private val rpcTimeoutMs: Long = 30_000L,
+    internal val rpcTimeoutMs: Long = 30_000L,
     private val onConfigOptions: ((String, List<AcpConfigOption>) -> Unit)? = null,
     private val onSessionUpdate: (suspend (AcpV1SessionUpdate) -> Unit)? = null,
 ) : AutoCloseable {
-    private data class RpcResult(
+    internal data class RpcResult(
         val value: JsonObject,
         val elapsedNanoseconds: Long?,
     )
 
-    private class PendingRpcCall(val observeResult: (JsonObject) -> Unit) {
-        val response = CompletableDeferred<RpcResult>()
+    private data class ConfigOptionObservation(
+        val seq: Long,
+        val value: String?,
+    )
+
+    /**
+     * Single shared termination gate for one `session/prompt` RPC.
+     * Serializes `CancelWriteEntered`, `ReplyAdmitted`, and `RpcFailedOrTimedOut` on [lock]
+     * without ever suspending while holding the lock.
+     */
+    internal class PromptRpcGate(private val lock: Any) {
+        val response: CompletableDeferred<RpcResult> = CompletableDeferred()
+        private var promptSendCompleted: Boolean = false
+        private var sealed: Boolean = false
+        private var cancelWritesEntered: Int = 0
+        private var cancelWriteInFlight: Boolean = false
+        private var dirtyCancelWriteObserved: Boolean = false
+        private var frozenCancelWritesEntered: Int = 0
+        private var frozenCancelInFlightAtClose: Boolean = false
+        private var onCloseHandler: (() -> Unit)? = null
+
+        fun setOnCloseHandler(handler: (() -> Unit)?) {
+            val invokeImmediately = synchronized(lock) {
+                if (sealed) {
+                    onCloseHandler = null
+                    true
+                } else {
+                    onCloseHandler = handler
+                    false
+                }
+            }
+            if (invokeImmediately) handler?.invoke()
+        }
+
+        fun isSealed(): Boolean = synchronized(lock) { sealed || response.isCompleted }
+
+        fun isPromptSendCompleted(): Boolean = synchronized(lock) { promptSendCompleted }
+
+        fun cancelWritesEnteredSnapshot(): Int = synchronized(lock) { cancelWritesEntered }
+
+        fun markPromptSendCompleted() {
+            synchronized(lock) { promptSendCompleted = true }
+        }
+
+        fun tryEnterCancelWrite(canSendLocked: () -> Boolean): Int? = synchronized(lock) {
+            if (sealed || response.isCompleted || !promptSendCompleted || cancelWriteInFlight) return null
+            if (!canSendLocked()) return null
+            cancelWritesEntered += 1
+            cancelWriteInFlight = true
+            cancelWritesEntered
+        }
+
+        fun finishCancelWrite(succeeded: Boolean) {
+            synchronized(lock) {
+                cancelWriteInFlight = false
+                if (!succeeded) dirtyCancelWriteObserved = true
+            }
+        }
+
+        fun admitReply(result: RpcResult, observeResult: () -> Unit): Boolean {
+            val won = synchronized(lock) {
+                if (sealed || response.isCompleted) return false
+                sealed = true
+                frozenCancelWritesEntered = cancelWritesEntered
+                frozenCancelInFlightAtClose = cancelWriteInFlight || dirtyCancelWriteObserved
+                val close = onCloseHandler
+                onCloseHandler = null
+                close?.invoke()
+                true
+            }
+            if (!won) return false
+            observeResult()
+            response.complete(result)
+            return true
+        }
+
+        fun tryFailOrTimeout(failure: Throwable, onWinLocked: () -> Unit = {}): Boolean {
+            val won = synchronized(lock) {
+                if (sealed || response.isCompleted) return false
+                sealed = true
+                frozenCancelWritesEntered = cancelWritesEntered
+                frozenCancelInFlightAtClose = cancelWriteInFlight || dirtyCancelWriteObserved
+                val close = onCloseHandler
+                onCloseHandler = null
+                close?.invoke()
+                onWinLocked()
+                true
+            }
+            if (!won) return false
+            response.completeExceptionally(failure)
+            return true
+        }
+
+        fun sealNotSent() {
+            synchronized(lock) {
+                if (!sealed) {
+                    sealed = true
+                    val close = onCloseHandler
+                    onCloseHandler = null
+                    close?.invoke()
+                }
+            }
+        }
+
+        fun frozenCancelFacts(): Pair<Int, Boolean> = synchronized(lock) {
+            frozenCancelWritesEntered to frozenCancelInFlightAtClose
+        }
+    }
+
+    private class PendingRpcCall(
+        val observeResult: (JsonObject) -> Unit,
+        val gate: PromptRpcGate? = null,
+    ) {
+        val response: CompletableDeferred<RpcResult> = gate?.response ?: CompletableDeferred()
 
         @Volatile
         var sentAtNanos: Long? = null
@@ -121,15 +245,15 @@ public class AcpV1Bridge(
     internal val transportFailure: AcpTransportClosedException? get() = terminalFailure.get()
     private val availableCommandsBySession = ConcurrentHashMap<String, Set<String>>()
     private val latestUsageBySession = ConcurrentHashMap<String, AcpContextUsage>()
-    private val configOptionsBySession = ConcurrentHashMap<String, List<AcpConfigOption>>()
+    private val configStateLock = Any()
+    private var configObservationSeq: Long = 0L
+    private val configOptionsBySession = HashMap<String, List<AcpConfigOption>>()
+    private val observedOptionValues = HashMap<Pair<String, String>, ConfigOptionObservation>()
     private val initMutex = Mutex()
     private var systemPromptCapability: AcpSystemPromptCapability? = null
 
     @Volatile
     private var activeExternalSessionId: String? = null
-
-    private val mutableUpdates = MutableSharedFlow<AcpV1SessionUpdate>(extraBufferCapacity = 512)
-    public val updates: SharedFlow<AcpV1SessionUpdate> = mutableUpdates.asSharedFlow()
 
     private val readerJob: Job = scope.launch {
         try {
@@ -221,7 +345,7 @@ public class AcpV1Bridge(
             ?: error("ACP session/new returned no sessionId")
         return AcpV1SessionOpenResult(
             externalSessionId = sid,
-            configOptions = configOptionsBySession[sid].orEmpty(),
+            configOptions = observedConfigOptions(sid).orEmpty(),
             systemPromptAppendApplied = request != params,
         ).also {
             activeExternalSessionId = sid
@@ -263,7 +387,7 @@ public class AcpV1Bridge(
         }
         return AcpV1SessionOpenResult(
             externalSessionId = externalSessionId,
-            configOptions = configOptionsBySession[externalSessionId].orEmpty(),
+            configOptions = observedConfigOptions(externalSessionId).orEmpty(),
             systemPromptAppendApplied = request != params,
         ).also {
             activeExternalSessionId = externalSessionId
@@ -307,31 +431,74 @@ public class AcpV1Bridge(
         externalSessionId: String,
         configId: String,
         value: String,
-    ): List<AcpConfigOption> {
+    ): List<AcpConfigOption> = setConfigOptionDetailed(externalSessionId, configId, value).options
+
+    internal suspend fun setConfigOptionDetailed(
+        externalSessionId: String,
+        configId: String,
+        value: String,
+    ): AcpConfigOptionWriteOutcome {
         ensureInitialized()
         val params = buildJsonObject {
             put("sessionId", externalSessionId)
             put("configId", configId)
             put("value", value)
         }
-        rpcCall("session/set_config_option", params, observeResult = { recordConfigOptions(externalSessionId, it) })
-        return configOptionsBySession[externalSessionId].orEmpty()
+        val startSeq = synchronized(configStateLock) { configObservationSeq }
+        var freshValue: String? = null
+        rpcCall("session/set_config_option", params, observeResult = { result ->
+            recordConfigOptions(externalSessionId, result)
+            val publishedAfterInvalidate = synchronized(configStateLock) {
+                val latest = observedOptionValues[externalSessionId to configId]
+                if (latest != null && latest.seq > startSeq) {
+                    freshValue = latest.value
+                    null
+                } else {
+                    // Response succeeded without echoing configId and no fresher config_option_update
+                    // arrived: mark ONLY this option's cached currentValue unknown at this wire point.
+                    val nextSeq = ++configObservationSeq
+                    observedOptionValues[externalSessionId to configId] = ConfigOptionObservation(nextSeq, null)
+                    val existing = configOptionsBySession[externalSessionId]
+                    if (existing != null) {
+                        val updated = existing.map { opt ->
+                            if (opt.id == configId) opt.copy(currentValue = "") else opt
+                        }
+                        configOptionsBySession[externalSessionId] = updated
+                        updated
+                    } else {
+                        null
+                    }
+                }
+            }
+            if (publishedAfterInvalidate != null) {
+                onConfigOptions?.invoke(externalSessionId, publishedAfterInvalidate)
+            }
+        })
+        return AcpConfigOptionWriteOutcome(
+            options = observedConfigOptions(externalSessionId).orEmpty(),
+            freshObservedValue = freshValue,
+        )
     }
 
     internal fun observedConfigOptions(externalSessionId: String): List<AcpConfigOption>? =
-        configOptionsBySession[externalSessionId]
+        synchronized(configStateLock) { configOptionsBySession[externalSessionId] }
+
+    internal fun knownConfigOptionValue(externalSessionId: String, configId: String): String? =
+        synchronized(configStateLock) { observedOptionValues[externalSessionId to configId]?.value }
 
     private fun recordConfigOptions(externalSessionId: String, result: JsonObject) {
         val options = result["configOptions"] as? JsonArray ?: return
         val parsed = parseConfigOptions((result.withoutNul()["configOptions"] as? JsonArray) ?: options)
-        configOptionsBySession[externalSessionId] = parsed
+        synchronized(configStateLock) {
+            configOptionsBySession[externalSessionId] = parsed
+            val seq = ++configObservationSeq
+            for (opt in parsed) {
+                val value = opt.currentValue.takeIf { it.isNotBlank() }
+                observedOptionValues[externalSessionId to opt.id] = ConfigOptionObservation(seq, value)
+            }
+        }
         onConfigOptions?.invoke(externalSessionId, parsed)
     }
-
-    public suspend fun prompt(
-        externalSessionId: String,
-        parts: List<AcpPromptPart>,
-    ): AcpV1PromptResult = promptFenced(externalSessionId, parts) { send, _ -> send(); true }
 
     /**
      * Runs ACP's native in-place compaction command. ACP implementations may intentionally
@@ -339,11 +506,13 @@ public class AcpV1Bridge(
      * still a successful prompt result and the session remains attached.
      */
     public suspend fun compactNative(externalSessionId: String): AcpV1PromptResult {
-        val result = promptFenced(
+        val outcome = promptFenced(
             externalSessionId = externalSessionId,
             parts = listOf(AcpPromptPart.Text("/compact")),
         ) { send, _ -> send(); true }
-        return result.copy(usage = result.usage ?: latestUsageBySession[externalSessionId])
+        val completed = outcome as? AcpFencedPromptOutcome.Completed
+            ?: error("ACP /compact prompt was not sent.")
+        return completed.result.copy(usage = completed.result.usage ?: latestUsageBySession[externalSessionId])
     }
 
     internal fun requireTransportReady() {
@@ -357,14 +526,15 @@ public class AcpV1Bridge(
 
     /**
      * The session owner controls just the transport write, not the lifetime of the RPC.
-     * Returning false proves that no write was attempted.
+     * Returning false proves that no write was attempted and yields [AcpFencedPromptOutcome.NotSent].
      */
     internal suspend fun promptFenced(
         externalSessionId: String,
         parts: List<AcpPromptPart>,
+        gateLock: Any = Any(),
         onSendEntered: () -> Unit = {},
-        transmit: suspend (send: suspend () -> Unit, awaitingResponse: () -> Boolean) -> Boolean,
-    ): AcpV1PromptResult {
+        transmit: suspend (send: suspend () -> Unit, gate: PromptRpcGate) -> Boolean,
+    ): AcpFencedPromptOutcome {
         ensureInitialized()
         val params = buildJsonObject {
             put("sessionId", externalSessionId)
@@ -391,14 +561,15 @@ public class AcpV1Bridge(
                 },
             )
         }
-        // Prompt turns can run for many minutes; no short RPC timeout on session/prompt.
-        val response = rpcCall(
-            "session/prompt",
-            params,
-            timeoutMs = null,
+        val gate = PromptRpcGate(gateLock)
+        // Prompt turns can run for many minutes; no short RPC timeout on session/prompt,
+        // while the transport send itself uses the bounded rpcTimeoutMs write budget.
+        val response = rpcCallPrompt(
+            params = params,
+            gate = gate,
             onSendEntered = onSendEntered,
             transmit = transmit,
-        )
+        ) ?: return AcpFencedPromptOutcome.NotSent
         val result = response.value
         val stopReason = (result["stopReason"] as? JsonPrimitive)?.content
         val usageObj = result["usage"] as? JsonObject
@@ -407,32 +578,42 @@ public class AcpV1Bridge(
                 ?: u["inputTokens"]?.jsonPrimitive?.longOrNull
             if (used != null) AcpContextUsage(used = used, size = 0L) else null
         }
-        return AcpV1PromptResult(
-            stopReason = stopReason ?: "end_turn",
-            usage = usage,
-            rawResultJson = AcpContractJson.encodeToString(JsonObject.serializer(), result),
-            outputTokens = (usageObj?.get("outputTokens") as? JsonPrimitive)
-                ?.takeUnless { it.isString }
-                ?.longOrNull
-                ?.takeIf { it >= 0 && stopReason == "end_turn" },
-            elapsedNanoseconds = response.elapsedNanoseconds,
+        val (cancelWritesEntered, dirtyCancelExit) = gate.frozenCancelFacts()
+        return AcpFencedPromptOutcome.Completed(
+            result = AcpV1PromptResult(
+                stopReason = stopReason ?: "end_turn",
+                usage = usage,
+                rawResultJson = AcpContractJson.encodeToString(JsonObject.serializer(), result),
+                outputTokens = (usageObj?.get("outputTokens") as? JsonPrimitive)
+                    ?.takeUnless { it.isString }
+                    ?.longOrNull
+                    ?.takeIf { it >= 0 && stopReason == "end_turn" },
+                elapsedNanoseconds = response.elapsedNanoseconds,
+            ),
+            cancelWritesEntered = cancelWritesEntered,
+            dirtyCancelExit = dirtyCancelExit,
         )
     }
 
-    public suspend fun cancel(externalSessionId: String) {
-        if (!isOpen) return
-        cancelFenced(externalSessionId) { true }
+    internal suspend fun cancelFenced(externalSessionId: String, awaitingResponse: () -> Boolean) {
+        val line = encodeCancelNotification(externalSessionId)
+        transportFailure?.let { throw it.forCaller() }
+        if (awaitingResponse()) transport.sendLine(line)
     }
 
-    internal suspend fun cancelFenced(externalSessionId: String, awaitingResponse: () -> Boolean) {
+    internal suspend fun sendCancelLineRaw(externalSessionId: String) {
+        val line = encodeCancelNotification(externalSessionId)
+        transportFailure?.let { throw it.forCaller() }
+        transport.sendLine(line)
+    }
+
+    private fun encodeCancelNotification(externalSessionId: String): String {
         val notif = buildJsonObject {
             put("jsonrpc", "2.0")
             put("method", "session/cancel")
             put("params", buildJsonObject { put("sessionId", externalSessionId) })
         }
-        val line = AcpContractJson.encodeToString(JsonObject.serializer(), notif)
-        transportFailure?.let { throw it.forCaller() }
-        if (awaitingResponse()) transport.sendLine(line)
+        return AcpContractJson.encodeToString(JsonObject.serializer(), notif)
     }
 
     override fun close() {
@@ -448,13 +629,65 @@ public class AcpV1Bridge(
         if (transportFailure != null) return
         val failure = AcpTransportClosedException(reason, transport.bridgeId, cause)
         if (!terminalFailure.compareAndSet(null, failure)) return
+        // Wake all pending RPC waiters before closing the transport so close() cannot block wakeups.
+        for ((_, call) in pending) {
+            val callerFailure = failure.forCaller()
+            val gate = call.gate
+            if (gate != null) gate.tryFailOrTimeout(callerFailure)
+            else call.response.completeExceptionally(callerFailure)
+        }
         try {
             transport.close()
         } catch (cleanup: Exception) {
             if (cleanup !== cause) failure.addSuppressed(cleanup)
             AcpBridgeLogger.warn(cleanup) { "Failed to close ACP transport ${transport.bridgeId}" }
+        }
+    }
+
+    private suspend fun rpcCallPrompt(
+        params: JsonObject,
+        gate: PromptRpcGate,
+        onSendEntered: () -> Unit,
+        transmit: suspend (send: suspend () -> Unit, gate: PromptRpcGate) -> Boolean,
+    ): RpcResult? {
+        val id = nextId.getAndIncrement()
+        val call = PendingRpcCall(observeResult = {}, gate = gate)
+        pending[id] = call
+        val req = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", id)
+            put("method", "session/prompt")
+            put("params", params)
+        }
+        try {
+            transportFailure?.let {
+                throw AcpPromptNotAttemptedException(
+                    "ACP transport closed before sending prompt: ${it.message ?: it.javaClass.simpleName}",
+                    it.forCaller(),
+                )
+            }
+            val line = AcpContractJson.encodeToString(JsonObject.serializer(), req)
+            val send: suspend () -> Unit = {
+                transportFailure?.let {
+                    throw AcpPromptNotAttemptedException(
+                        "ACP transport closed before sending prompt: ${it.message ?: it.javaClass.simpleName}",
+                        it.forCaller(),
+                    )
+                }
+                call.sentAtNanos = System.nanoTime()
+                onSendEntered()
+                withTimeout(rpcTimeoutMs) {
+                    transport.sendLine(line)
+                }
+                gate.markPromptSendCompleted()
+            }
+            if (!transmit(send, gate)) {
+                gate.sealNotSent()
+                return null
+            }
+            return gate.response.await()
         } finally {
-            for ((_, call) in pending) call.response.completeExceptionally(failure.forCaller())
+            pending.remove(id)
         }
     }
 
@@ -463,8 +696,6 @@ public class AcpV1Bridge(
         params: JsonObject,
         timeoutMs: Long? = rpcTimeoutMs,
         observeResult: (JsonObject) -> Unit = {},
-        onSendEntered: () -> Unit = {},
-        transmit: suspend (send: suspend () -> Unit, awaitingResponse: () -> Boolean) -> Boolean = { send, _ -> send(); true },
     ): RpcResult {
         val id = nextId.getAndIncrement()
         val call = PendingRpcCall(observeResult)
@@ -477,34 +708,10 @@ public class AcpV1Bridge(
             put("params", params)
         }
         try {
-            transportFailure?.let {
-                if (method == "session/prompt") {
-                    throw AcpPromptNotAttemptedException(
-                        "ACP transport closed before sending prompt: ${it.message ?: it.javaClass.simpleName}",
-                        it.forCaller(),
-                    )
-                }
-                throw it.forCaller()
-            }
+            transportFailure?.let { throw it.forCaller() }
             val line = AcpContractJson.encodeToString(JsonObject.serializer(), req)
-            val send: suspend () -> Unit = {
-                // Start only when the session owner's send fence lets this RPC through.
-                transportFailure?.let {
-                    if (method == "session/prompt") {
-                        throw AcpPromptNotAttemptedException(
-                            "ACP transport closed before sending prompt: ${it.message ?: it.javaClass.simpleName}",
-                            it.forCaller(),
-                        )
-                    }
-                    throw it.forCaller()
-                }
-                call.sentAtNanos = System.nanoTime()
-                onSendEntered()
-                transport.sendLine(line)
-            }
-            if (!transmit(send) { !deferred.isCompleted }) {
-                return RpcResult(buildJsonObject { put("stopReason", "cancelled") }, null)
-            }
+            call.sentAtNanos = System.nanoTime()
+            transport.sendLine(line)
             return if (timeoutMs != null) {
                 withTimeout(timeoutMs) { deferred.await() }
             } else {
@@ -563,23 +770,30 @@ public class AcpV1Bridge(
         if (idElem != null && (obj.containsKey("result") || obj.containsKey("error"))) {
             val id = idElem.content.toIntOrNull() ?: return malformedLine("invalid response id", line.length)
             val call = pending[id] ?: return
-            if (call.response.isCompleted) return
-            val deferred = call.response
+            val gate = call.gate
+            if (gate == null && call.response.isCompleted) return
             val err = obj["error"] as? JsonObject
             if (err != null) {
                 val msg = (err["message"] as? JsonPrimitive)?.content ?: "ACP RPC error"
                 val code = (err["code"] as? JsonPrimitive)?.content ?: ""
-                deferred.completeExceptionally(AcpRpcException(code, msg, err["data"]))
+                val rpcFailure = AcpRpcException(code, msg, err["data"])
+                if (gate != null) gate.tryFailOrTimeout(rpcFailure)
+                else call.response.completeExceptionally(rpcFailure)
             } else {
                 if ("error" in obj || (obj["result"] !is JsonObject && obj["result"] != JsonNull)) {
                     malformedLine("invalid result or error for response $id", line.length)
                 }
                 val resultObj = (obj["result"] as? JsonObject) ?: JsonObject(emptyMap())
-                call.observeResult(resultObj)
                 val elapsedNanoseconds = call.sentAtNanos
                     ?.let { receivedAtNanos - it }
                     ?.takeIf { it in 1L until Long.MAX_VALUE }
-                deferred.complete(RpcResult(resultObj, elapsedNanoseconds))
+                val rpcResult = RpcResult(resultObj, elapsedNanoseconds)
+                if (gate != null) {
+                    gate.admitReply(rpcResult) { call.observeResult(resultObj) }
+                } else {
+                    call.observeResult(resultObj)
+                    call.response.complete(rpcResult)
+                }
             }
             return
         }
@@ -603,7 +817,6 @@ public class AcpV1Bridge(
             }
             if (updateType == "config_option_update") recordConfigOptions(sid, update)
             onSessionUpdate?.invoke(event)
-            mutableUpdates.tryEmit(event)
         } else if (method == null || "id" in obj) {
             malformedLine("expected a notification, reverse request, or response", line.length)
         }

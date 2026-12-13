@@ -23,6 +23,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTermi
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
@@ -151,7 +152,7 @@ class AcpLlmProviderCompactionContinuationTest {
             val running = async { request(provider, host, turn) }
             val next = newWire.prompts.receive()
             assertEquals("ext-next", next.sid)
-            assertEquals(renderAcpHistoryReadInstruction(AgentId(1)), next.texts.first())
+            assertEquals(renderAcpHistoryReadInstruction(AgentId(1), 4, RevertClock(1L)), next.texts.first())
             assertContains(next.texts.first(), "Continue from the recorded state in the conversation's language")
             assertFalse(next.texts.first().contains("Previous work"))
             assertFalse(next.texts.first().contains("Keep prior task history"))
@@ -181,7 +182,7 @@ class AcpLlmProviderCompactionContinuationTest {
             val running = async { request(provider, host, turn) }
             val prompt = promptWire.prompts.receive()
             assertEquals("ext-seeded", prompt.sid)
-            assertEquals(listOf(renderAcpHistoryReadInstruction(AgentId(1)), "Continue"), prompt.texts)
+            assertEquals(listOf(renderAcpHistoryReadInstruction(AgentId(1), 2, RevertClock(1L)), "Continue"), prompt.texts)
             assertEquals(1, promptWire.methods.count { it == "session/new" })
             assertTrue(promptWire.methods.contains("session/set_config_option"))
             assertEquals("ext-seeded", host.externalId(), "The cursor must be durable before the prompt replies")
@@ -233,8 +234,15 @@ class AcpLlmProviderCompactionContinuationTest {
             assertEquals("ext-old", host.externalId())
             invalidate(host)
             assertNull(host.externalId())
+            val beforeNext = host.currentFrontier()
             request(provider, host, host.accept(user("Next input")))
-            assertEquals(listOf(renderAcpHistoryReadInstruction(AgentId(1)), "Next input"), newWire.prompts.receive().texts)
+            assertEquals(
+                listOf(
+                    renderAcpHistoryReadInstruction(AgentId(1), beforeNext.mainTrackIndex, beforeNext.revertClock),
+                    "Next input",
+                ),
+                newWire.prompts.receive().texts,
+            )
             assertEquals(listOf("initialize", "session/new", "session/prompt"), newWire.methods)
             assertFalse(oldWire.isOpen)
             assertEquals("ext-new", host.externalId())
@@ -282,7 +290,7 @@ class AcpLlmProviderCompactionContinuationTest {
             val prompt = wire.prompts.receive()
             assertEquals("target-only", prompt.sid)
             assertEquals("Continue on target", prompt.texts.last())
-            assertEquals(renderAcpHistoryReadInstruction(AgentId(1)), prompt.texts.first())
+            assertEquals(renderAcpHistoryReadInstruction(AgentId(1), 3, RevertClock(1L)), prompt.texts.first())
             assertTrue(prompt.texts.none { "Keep the requirements" in it || "Work completed" in it || "context_handoff" in it })
             assertTrue(wire.methods.none { it == "session/resume" || it == "session/load" })
             wire.answer(prompt, "Target done")
@@ -301,6 +309,7 @@ class AcpLlmProviderCompactionContinuationTest {
     fun newSessionWithAppendCapabilityAddsTheHistoryInstructionWithoutAnOnboardingPrompt() = runTest {
         val host = TestHost(acpSettings())
         host.storage.commit(listOf(user("Earlier private input")))
+        host.storage.commit(listOf(assistant("Earlier answer")))
         val wire = ProviderWire(supportsAppend = true, onPrompt = { answer(it, "Done") })
         withProvider(host, { wire }) { provider ->
             request(provider, host, host.accept(user("The actual next task")))
@@ -308,7 +317,7 @@ class AcpLlmProviderCompactionContinuationTest {
             val append = args.getValue("systemPrompt").jsonObject
             assertEquals("append", append.getValue("mode").jsonPrimitive.content)
             assertEquals(
-                renderAcpHistoryReadInstruction(AgentId(1)),
+                renderAcpHistoryReadInstruction(AgentId(1), 2, RevertClock(1L)),
                 append.getValue("content").jsonArray.single().jsonObject.getValue("text").jsonPrimitive.content,
             )
             assertFalse("Earlier private input" in append.toString())
@@ -330,16 +339,17 @@ class AcpLlmProviderCompactionContinuationTest {
 
     @Test
     fun missingExternalSessionRebuildsFromDurableHistoryWithContinuation() = runTest {
-        val host = seededHost("ext-missing")
+        val host = TestHost(acpSettings())
         host.accept(user("Finish task X"))
+        host.seedContinuation("ext-missing")
         val firstWire = ProviderWire(resumeMissing = true)
         val newWire = ProviderWire(createdSessionId = "ext-rebuilt")
         val wires = ArrayDeque(listOf(firstWire, newWire))
         withProvider(host, wires::removeFirst) { provider ->
-            val running = async { request(provider, host, host.accept()) }
+            val running = async { request(provider, host, host.accept().copy(resumeReason = ResumeReason.RecoveryAfterDisconnect)) }
             val next = newWire.prompts.receive()
             assertEquals("ext-rebuilt", next.sid)
-            assertEquals(renderAcpHistoryReadInstruction(AgentId(1)), next.texts.first())
+            assertEquals(renderAcpHistoryReadInstruction(AgentId(1), 3, RevertClock(1L)), next.texts.first())
             assertEquals(listOf("initialize", "session/resume", "session/load"), firstWire.methods)
             assertFalse(next.texts.first().contains("Finish task X"))
             assertEquals(AcpRecoveryContinuationPrompt, next.texts.last())
@@ -384,7 +394,7 @@ class AcpLlmProviderCompactionContinuationTest {
                 if (rebuild) {
                     assertEquals(listOf("initialize", "session/resume", "session/load"), missingWire.methods)
                     assertEquals("ext-rebuilt", next.sid)
-                    assertEquals(listOf(renderAcpHistoryReadInstruction(AgentId(1)), promptText), next.texts)
+                    assertEquals(listOf(renderAcpHistoryReadInstruction(AgentId(1), 4, RevertClock(1L)), promptText), next.texts)
                 } else {
                     assertEquals(first.sid, next.sid)
                     assertEquals(listOf(promptText), next.texts)
