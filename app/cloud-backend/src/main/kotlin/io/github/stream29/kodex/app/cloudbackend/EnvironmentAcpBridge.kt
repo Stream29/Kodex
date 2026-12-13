@@ -6,12 +6,18 @@ import io.github.stream29.kodex.acp.backend.AcpEnvironmentDescriptor
 import io.github.stream29.kodex.acp.backend.AcpStreamLineDecoder
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
+import io.github.stream29.kodex.env.protocol.AcpBinaryEncoding
+import io.github.stream29.kodex.env.protocol.AcpBinaryFrameErrorKind
+import io.github.stream29.kodex.env.protocol.AcpStreamMaxChunkBytes
+import io.github.stream29.kodex.env.protocol.AcpStreamMaxLineBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
-import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.encodeAcpBinaryFrame
 import io.github.stream29.kodex.tool.spawnterminal.KodexInvocationIdEnvironmentVariable
+import io.github.stream29.kodex.utils.zlib.BlockCodecErrorKind
+import io.github.stream29.kodex.utils.zlib.ZlibFormat
+import io.github.stream29.kodex.utils.zlib.compressBlockIfBeneficialSuspending
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
@@ -20,15 +26,11 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
-import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration.Companion.hours
 
 private val acpTransportLogger = KotlinLogging.logger {}
-private const val MaxAcpChunkBytes = 64 * 1024
-private const val MaxAcpEncodedChunkChars = (MaxAcpChunkBytes + 2) / 3 * 4
-private const val MaxAcpLineBytes = 32 * 1024 * 1024
 
 /** Closure metadata is diagnostic text, never a copy of the ACP payload. */
 internal sealed class AcpBridgeCloseCause(
@@ -39,7 +41,11 @@ internal sealed class AcpBridgeCloseCause(
 ) {
     data object LocalClose : AcpBridgeCloseCause("local-close", "Transport closed locally", true)
     data object ConsumerStopped : AcpBridgeCloseCause("local-close", "Incoming stream collector stopped", true)
-    data object InvalidBase64 : AcpBridgeCloseCause("malformed-frame", "Invalid ACP chunk Base64", true, urgentClose = true)
+    data object EmptyChunk : AcpBridgeCloseCause("malformed-frame", "ACP chunk must not be empty", true, urgentClose = true)
+    class MalformedBinaryFrame(kind: AcpBinaryFrameErrorKind) :
+        AcpBridgeCloseCause("malformed-frame", "Invalid ACP binary frame ($kind)", true, urgentClose = true)
+    class InvalidCompressedChunk(kind: BlockCodecErrorKind) :
+        AcpBridgeCloseCause("malformed-frame", "Invalid ACP compressed chunk ($kind)", true, urgentClose = true)
     data object OversizedChunk : AcpBridgeCloseCause("malformed-frame", "ACP chunk exceeds 64 KiB", true, urgentClose = true)
     data object OversizedLine : AcpBridgeCloseCause("line-limit-exceeded", "ACP JSON-RPC line exceeds 32 MiB", true, urgentClose = true)
     class RemoteExit(exitCode: Int?) :
@@ -172,10 +178,6 @@ internal class EnvironmentAcpTransport(
     // The shared WebSocket reader must never wait for an individual ACP consumer.
     private val bytes = Channel<ByteArray>(Channel.UNLIMITED)
     private val sendLock = Mutex()
-    private val frameOverhead = EnvironmentControlJson.encodeToString(
-        EnvironmentControlFrame.serializer(), EnvironmentControlFrame.AcpStreamChunk(live.generation, bridgeId, ""),
-    ).length
-    private val chunkSize = ((DefaultEnvironmentMaxFrameBytes - frameOverhead) / 4 * 3).coerceAtMost(MaxAcpChunkBytes)
 
     override val isOpen: Boolean get() = closeCause.get() == null && !live.closed
 
@@ -186,7 +188,7 @@ internal class EnvironmentAcpTransport(
             for (chunk in bytes) {
                 for (byte in chunk) {
                     pendingBytes = if (byte == '\n'.code.toByte()) 0 else pendingBytes + 1
-                    if (pendingBytes > MaxAcpLineBytes) {
+                    if (pendingBytes > AcpStreamMaxLineBytes) {
                         val cause = AcpBridgeCloseCause.OversizedLine
                         if (end(cause)) error(cause.diagnostic(bridgeId))
                         throw CancellationException(checkNotNull(closeCause.get()).diagnostic(bridgeId))
@@ -207,16 +209,11 @@ internal class EnvironmentAcpTransport(
         if (closeCause.get() != null) revokeCredential.getAndSet(null)?.invoke()
     }
 
-    /** Returns a protocol error, not a close racing with an otherwise valid chunk. */
-    fun acceptChunk(encoded: String): AcpBridgeCloseCause? {
+    /** Returns a protocol error, not a close racing with an otherwise valid raw chunk. */
+    fun acceptChunk(chunk: ByteArray): AcpBridgeCloseCause? {
         if (!isOpen) return null
-        if (encoded.length > MaxAcpEncodedChunkChars) return AcpBridgeCloseCause.OversizedChunk
-        val chunk = try {
-            Base64.getDecoder().decode(encoded)
-        } catch (_: IllegalArgumentException) {
-            return AcpBridgeCloseCause.InvalidBase64
-        }
-        if (chunk.size > MaxAcpChunkBytes) return AcpBridgeCloseCause.OversizedChunk
+        if (chunk.isEmpty()) return AcpBridgeCloseCause.EmptyChunk
+        if (chunk.size > AcpStreamMaxChunkBytes) return AcpBridgeCloseCause.OversizedChunk
         bytes.trySend(chunk) // An unlimited channel can reject only after close.
         return null
     }
@@ -232,13 +229,24 @@ internal class EnvironmentAcpTransport(
     }
 
     override suspend fun sendLine(jsonRpcLine: String) = sendLock.withLock {
-        check(chunkSize > 0) { "The environment frame limit is too small for ACP." }
         val line = (jsonRpcLine + '\n').encodeToByteArray()
-        for (offset in line.indices step chunkSize) {
+        for (offset in line.indices step AcpStreamMaxChunkBytes) {
             checkOpen()
-            val encoded = Base64.getEncoder().encodeToString(line.copyOfRange(offset, minOf(line.size, offset + chunkSize)))
-            val sent = live.outgoing.sendAcpChunk(
-                EnvironmentControlFrame.AcpStreamChunk(live.generation, bridgeId, encoded),
+            val rawChunk = line.copyOfRange(offset, minOf(line.size, offset + AcpStreamMaxChunkBytes))
+            val encoded = compressBlockIfBeneficialSuspending(
+                input = rawChunk,
+                format = ZlibFormat.Zlib,
+            )
+            val wireEncoding = if (encoded.compressed) AcpBinaryEncoding.Zlib else AcpBinaryEncoding.Identity
+            val wireBytes = encodeAcpBinaryFrame(
+                generation = live.generation,
+                bridgeId = bridgeId,
+                encoding = wireEncoding,
+                payload = encoded.bytes,
+            )
+            val sent = live.outgoing.sendAcpBinaryFrame(
+                bridgeId = bridgeId,
+                wireBytes = wireBytes,
                 isStillOpen = ::isOpen,
             )
             if (!sent) {
@@ -260,7 +268,7 @@ internal class EnvironmentAcpTransport(
         if (cause.notifyDaemon && !live.closed) {
             val frame = EnvironmentControlFrame.AcpBridgeClose(live.generation, bridgeId)
             if (cause.urgentClose) {
-                live.outgoing.enqueuePriorityControl(frame)
+                live.outgoing.enqueueUrgentAcpClose(frame)
             } else {
                 live.outgoing.enqueueAcpCloseBarrier(frame)
             }

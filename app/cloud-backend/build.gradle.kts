@@ -347,6 +347,7 @@ dependencies {
     implementation(project(":utils-rpc-exception"))
     implementation(project(":utils-shell-client"))
     implementation(project(":utils-shell-client-system"))
+    implementation(project(":utils-zlib"))
     implementation(libs.bcpkix.jdk18on)
     implementation(libs.bcprov.jdk18on)
     implementation(libs.webauthn4j.core)

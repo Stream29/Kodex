@@ -5,10 +5,12 @@ import ch.qos.logback.classic.spi.ILoggingEvent
 import ch.qos.logback.classic.spi.ThrowableProxyUtil
 import ch.qos.logback.core.AppenderBase
 import de.infix.testBalloon.framework.core.TestCompartment
-import de.infix.testBalloon.framework.core.disable
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
+import io.github.stream29.kodex.env.protocol.AcpBinaryEncoding
+import io.github.stream29.kodex.env.protocol.AcpBinaryFrameDecodeResult
 import io.github.stream29.kodex.env.protocol.AcpBridgeState
+import io.github.stream29.kodex.env.protocol.AcpStreamMaxChunkBytes
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
@@ -22,6 +24,12 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.env.protocol.decodeAcpBinaryFrame
+import io.github.stream29.kodex.env.protocol.encodeAcpBinaryFrame
+import io.github.stream29.kodex.utils.zlib.ZlibFormat
+import io.github.stream29.kodex.utils.zlib.compressBlock
+import io.github.stream29.kodex.utils.zlib.compressBlockIfBeneficial
+import io.github.stream29.kodex.utils.zlib.decompressBlock
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.plugins.websocket.WebSockets as ClientWebSockets
 import io.ktor.client.plugins.websocket.webSocket
@@ -62,7 +70,7 @@ import kotlin.time.Instant
 
 private const val KiB = 1024
 private const val MiB = 1024 * KiB
-private const val MaxChunk = 64 * KiB
+private const val MaxChunk = AcpStreamMaxChunkBytes
 private const val AuthMarker = "fixture-only-ACP-auth-token-marker"
 private const val StderrMarker = "fixture-only-ACP-stderr-marker"
 private const val PayloadMarker = "fixture-only-ACP-payload-marker"
@@ -72,7 +80,7 @@ val environmentAcpBurstTest by testSuite(compartment = { TestCompartment.RealTim
     val auth = testFixture { openCloudAuthTestDatabase() } closeWith { close() }
 
     for (chunkSize in listOf(1, 16 * KiB, MaxChunk)) {
-        test("paused reader accepts a 256-chunk burst of $chunkSize byte chunks in order") {
+        test("paused reader accepts a 256-chunk burst of $chunkSize byte binary chunks in order") {
             withBridgePeer(auth().database) {
                 val bridge = openBridge()
                 // Four unequal JSON-RPC lines, split at arbitrary chunk boundaries (including within UTF-8).
@@ -82,7 +90,6 @@ val environmentAcpBurstTest by testSuite(compartment = { TestCompartment.RealTim
                 for (i in 0 until 256) {
                     chunk(bridge, wire.copyOfRange(i * chunkSize, (i + 1) * chunkSize))
                     val count = i + 1
-                    // Attribute the old failure to an exact frame, not just a timeout after the burst.
                     if (count == 32 || count == 33 || count == 256) {
                         barrier()
                         assertTrue(bridge.isOpen, "bridge closed after $count valid $chunkSize-byte chunks")
@@ -109,8 +116,9 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
         withBridgePeer(auth().database) {
             val stalled = openBridge()
             val progressing = openBridge()
-            val filler = encode(ByteArray(MaxChunk) { 'a'.code.toByte() })
-            repeat(96) { encodedChunk(stalled, filler) }
+            val filler = ByteArray(MaxChunk) { 'a'.code.toByte() }
+            val fillerFrame = buildBinaryChunk(stalled, filler)
+            repeat(96) { socket.send(Frame.Binary(fin = true, data = fillerFrame)) }
             val line = rpcLine(123, 64)
             chunk(progressing, "$line\n".encodeToByteArray())
             assertEquals(line, progressing.incomingLines.first())
@@ -145,7 +153,6 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
             stalled.close() // Idempotent, with no second wire close.
             expectCloseFrame(stalled)
             assertClosed(stalled, "initiator=local-close", "Transport closed locally")
-            // Another open on the same socket must not encounter a duplicate close frame.
             openBridge().close()
         }
     }
@@ -165,10 +172,10 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
                     }
                     chunk(bridge, "${rpcLine(1, 64)}\n".encodeToByteArray())
                     enteredCollector.await()
-                    val encoded = encode(ByteArray(MaxChunk) { 'a'.code.toByte() })
+                    val fillerFrame = buildBinaryChunk(bridge, ByteArray(MaxChunk) { 'a'.code.toByte() })
                     val baseline = usedHeapAfterGc()
                     val peaks = List(3) { batch ->
-                        repeat(256) { encodedChunk(bridge, encoded) }
+                        repeat(256) { socket.send(Frame.Binary(fin = true, data = fillerFrame)) }
                         barrier()
                         assertTrue(bridge.isOpen)
                         val queuedBytes = (batch + 1) * 256 * MaxChunk
@@ -185,7 +192,6 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
                         "ACP backlog after cancellation: queuedPayload=0 B, baselineHeap=$baseline B, " +
                             "heapUsed=$closed B, delta=${closed - baseline} B, releasedSincePeak=${peaks.last() - closed} B",
                     )
-                    // Keep the closed transport reachable across the heap measurement.
                     assertFalse(bridge.isOpen)
                 }
             }
@@ -235,29 +241,78 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
         }
     }
 
-    test("invalid Base64 and oversized chunks close only the offending bridge without logging frame bodies") {
+    test("malformed binary frames and corrupt zlib streams close only the offending bridge without logging frame bodies") {
         val database = auth().database
         captureBridgeLogs { logs ->
             withBridgePeer(database) {
                 val healthy = openBridge()
-                val cases = listOf(
-                    "$AuthMarker!$PayloadMarker" to "Invalid ACP chunk Base64",
-                    encode(ByteArray(MaxChunk + 1)) to "ACP chunk exceeds 64 KiB", // Same encoded length as MaxChunk.
-                    encode(ByteArray(MaxChunk + 3)) to "ACP chunk exceeds 64 KiB", // Exceeds the encoded limit too.
-                )
-                for ((input, reason) in cases) {
-                    val bridge = openBridge()
-                    chunk(bridge, "$PayloadMarker\n".encodeToByteArray())
-                    encodedChunk(bridge, input)
-                    expectCloseFrame(bridge)
-                    assertClosed(bridge, "initiator=malformed-frame", reason)
-                    logs.assertClose(bridge.bridgeId, "initiator=malformed-frame", reason)
-                }
+
+                // Unroutable frames (bad magic, truncated header) are dropped without closing healthy bridges.
+                socket.send(Frame.Binary(fin = true, data = "BADM".encodeToByteArray() + ByteArray(20)))
+                socket.send(Frame.Binary(fin = true, data = byteArrayOf(0x4B, 0x41, 0x43)))
+                // Legacy JSON AcpStreamChunk is rejected as a malformed control frame without closing healthy bridges.
                 socket.send(Frame.Text(
-                    """{"frame_type":"acp_stream_chunk","generation":${generation.value},"bridgeId":"${healthy.bridgeId}","dataBase64":{"body":"$PayloadMarker"}}""",
+                    """{"frame_type":"acp_stream_chunk","generation":${generation.value},"bridgeId":"${healthy.bridgeId}","dataBase64":"${encode(PayloadMarker.encodeToByteArray())}"}""",
                 ))
+                // Wrong generation and unknown bridge with corrupt zlib are dropped before decompressing.
+                val wrongGen = encodeAcpBinaryFrame(
+                    generation.next(),
+                    healthy.bridgeId,
+                    AcpBinaryEncoding.Zlib,
+                    byteArrayOf(0x00, 0x01, 0x02),
+                )
+                socket.send(Frame.Binary(fin = true, data = wrongGen))
+                val unknownBridge = encodeAcpBinaryFrame(
+                    generation,
+                    "non-existent-bridge",
+                    AcpBinaryEncoding.Zlib,
+                    byteArrayOf(0x00, 0x01, 0x02),
+                )
+                socket.send(Frame.Binary(fin = true, data = unknownBridge))
                 barrier()
+                assertTrue(healthy.isOpen)
                 assertTrue(logs.entries.any { "Ignoring malformed control frame" in it })
+
+                // Routed faults targeting a live bridge close ONLY that bridge.
+                val validZlib = compressBlock("$PayloadMarker\n".encodeToByteArray(), ZlibFormat.Zlib)
+                val badAdler = validZlib.copyOf().also { it[it.lastIndex] = (it[it.lastIndex].toInt() xor 0xFF).toByte() }
+                val zipBomb = compressBlock(ByteArray(MaxChunk + 1024) { 'z'.code.toByte() }, ZlibFormat.Zlib)
+                val emptyZlib = compressBlock(ByteArray(0), ZlibFormat.Zlib)
+
+                val faultCases: List<Pair<(EnvironmentAcpTransport) -> ByteArray, String>> = listOf(
+                    // Non-zero flags
+                    { b: EnvironmentAcpTransport ->
+                        encodeAcpBinaryFrame(generation, b.bridgeId, AcpBinaryEncoding.Identity, byteArrayOf(0x0A))
+                            .also { it[7] = 0x01 }
+                    } to "NonZeroFlags",
+                    // Unknown encoding
+                    { b: EnvironmentAcpTransport ->
+                        encodeAcpBinaryFrame(generation, b.bridgeId, AcpBinaryEncoding.Identity, byteArrayOf(0x0A))
+                            .also { it[5] = 0x02 }
+                    } to "UnknownEncoding",
+                    // Oversized wire payload (64 KiB + 1)
+                    { b: EnvironmentAcpTransport ->
+                        val base = encodeAcpBinaryFrame(generation, b.bridgeId, AcpBinaryEncoding.Identity, byteArrayOf(0x0A))
+                        val headerLen = 18 + b.bridgeId.encodeToByteArray().size
+                        ByteArray(headerLen + MaxChunk + 1).also { base.copyInto(it, endIndex = headerLen) }
+                    } to "ACP chunk exceeds 64 KiB",
+                    // Corrupted Adler-32
+                    { b: EnvironmentAcpTransport -> encodeAcpBinaryFrame(generation, b.bridgeId, AcpBinaryEncoding.Zlib, badAdler) } to "ChecksumMismatch",
+                    // Zip-bomb (> 64 KiB decompressed)
+                    { b: EnvironmentAcpTransport -> encodeAcpBinaryFrame(generation, b.bridgeId, AcpBinaryEncoding.Zlib, zipBomb) } to "ACP chunk exceeds 64 KiB",
+                    // Zlib decompressing to 0 bytes
+                    { b: EnvironmentAcpTransport -> encodeAcpBinaryFrame(generation, b.bridgeId, AcpBinaryEncoding.Zlib, emptyZlib) } to "must not be empty",
+                )
+
+                for ((frameBuilder, expectedReason) in faultCases) {
+                    val victim = openBridge()
+                    chunk(victim, "$PayloadMarker\n".encodeToByteArray())
+                    socket.send(Frame.Binary(fin = true, data = frameBuilder(victim)))
+                    expectCloseFrame(victim)
+                    assertClosed(victim, "initiator=malformed-frame", expectedReason)
+                    logs.assertClose(victim.bridgeId, "initiator=malformed-frame", expectedReason)
+                }
+
                 val line = rpcLine(123, 64)
                 chunk(healthy, "$line\n".encodeToByteArray())
                 assertEquals(line, healthy.incomingLines.first())
@@ -281,13 +336,13 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
                     }
                     val head = """{"jsonrpc":"2.0","id":1,"result":"$PayloadMarker""".encodeToByteArray()
                     val filled = ByteArray(MaxChunk) { 'a'.code.toByte() }
-                    val first = encode(filled.copyOf().also { head.copyInto(it) })
-                    val middle = encode(filled)
-                    val last = encode(filled.copyOf().also { "\"}".encodeToByteArray().copyInto(it, it.size - 2) })
+                    val first = buildBinaryChunk(bridge, filled.copyOf().also { head.copyInto(it) })
+                    val middle = buildBinaryChunk(bridge, filled)
+                    val last = buildBinaryChunk(bridge, filled.copyOf().also { "\"}".encodeToByteArray().copyInto(it, it.size - 2) })
                     suspend fun sendLine() {
-                        encodedChunk(bridge, first)
-                        repeat(32 * MiB / MaxChunk - 2) { encodedChunk(bridge, middle) }
-                        encodedChunk(bridge, last)
+                        socket.send(Frame.Binary(fin = true, data = first))
+                        repeat(32 * MiB / MaxChunk - 2) { socket.send(Frame.Binary(fin = true, data = middle)) }
+                        socket.send(Frame.Binary(fin = true, data = last))
                     }
                     sendLine()
                     chunk(bridge, byteArrayOf('\n'.code.toByte()))
@@ -305,34 +360,52 @@ val environmentAcpLifecycleTest by testSuite(compartment = { TestCompartment.Rea
         }
     }
 
-    test("normal local close acts as a tail barrier after previously accepted outbound ACP chunks") {
+    test("normal local close acts as a tail barrier after previously accepted outbound binary ACP chunks") {
         withBridgePeer(auth().database) {
             val bridge = openBridge()
-            val lines = List(16) { index -> rpcLine(index, 64) }
+            val lines = List(8) { index -> rpcLine(index, 64) } + List(8) { index -> rpcLine(index + 100, 1024) }
             for (line in lines) {
                 bridge.sendLine(line)
             }
             bridge.close()
 
             val receivedBytes = mutableListOf<Byte>()
+            var sawIdentity = false
+            var sawZlib = false
             while (true) {
-                val raw = socket.incoming.receive()
-                if (raw !is Frame.Text) continue
-                when (val frame = EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(raw.readText())) {
-                    is EnvironmentControlFrame.Heartbeat, is EnvironmentControlFrame.McpStdioConfigSync -> continue
-                    is EnvironmentControlFrame.AcpStreamChunk -> {
-                        assertEquals(bridge.bridgeId, frame.bridgeId)
-                        assertEquals(generation, frame.generation)
-                        receivedBytes += Base64.getDecoder().decode(frame.dataBase64).toList()
+                when (val raw = socket.incoming.receive()) {
+                    is Frame.Binary -> {
+                        val valid = assertIs<AcpBinaryFrameDecodeResult.Valid>(decodeAcpBinaryFrame(raw.data))
+                        assertEquals(bridge.bridgeId, valid.frame.bridgeId)
+                        assertEquals(generation, valid.frame.generation)
+                        val chunkBytes = when (valid.frame.encoding) {
+                            AcpBinaryEncoding.Identity -> {
+                                sawIdentity = true
+                                valid.frame.payload
+                            }
+                            AcpBinaryEncoding.Zlib -> {
+                                sawZlib = true
+                                decompressBlock(valid.frame.payload, ZlibFormat.Zlib, MaxChunk)
+                            }
+                        }
+                        receivedBytes += chunkBytes.toList()
                     }
-                    is EnvironmentControlFrame.AcpBridgeClose -> {
-                        assertEquals(bridge.bridgeId, frame.bridgeId)
-                        assertEquals(generation, frame.generation)
-                        break
+                    is Frame.Text -> {
+                        when (val frame = EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(raw.readText())) {
+                            is EnvironmentControlFrame.Heartbeat, is EnvironmentControlFrame.McpStdioConfigSync -> continue
+                            is EnvironmentControlFrame.AcpBridgeClose -> {
+                                assertEquals(bridge.bridgeId, frame.bridgeId)
+                                assertEquals(generation, frame.generation)
+                                break
+                            }
+                            else -> fail("Unexpected control frame before AcpBridgeClose: $frame")
+                        }
                     }
-                    else -> fail("Unexpected control frame before AcpBridgeClose: $frame")
+                    else -> continue
                 }
             }
+            assertTrue(sawIdentity, "Expected small <512 B outbound lines to use Identity encoding")
+            assertTrue(sawZlib, "Expected compressible >=512 B outbound lines to use Zlib encoding")
             assertEquals(lines.joinToString("\n", postfix = "\n"), receivedBytes.toByteArray().decodeToString())
         }
     }
@@ -405,10 +478,19 @@ private class BridgePeer(
         transport
     }
 
-    suspend fun chunk(bridge: EnvironmentAcpTransport, bytes: ByteArray) = encodedChunk(bridge, encode(bytes))
+    fun buildBinaryChunk(bridge: EnvironmentAcpTransport, bytes: ByteArray): ByteArray {
+        val compressed = compressBlockIfBeneficial(bytes, ZlibFormat.Zlib)
+        return encodeAcpBinaryFrame(
+            generation = generation,
+            bridgeId = bridge.bridgeId,
+            encoding = if (compressed.compressed) AcpBinaryEncoding.Zlib else AcpBinaryEncoding.Identity,
+            payload = compressed.bytes,
+        )
+    }
 
-    suspend fun encodedChunk(bridge: EnvironmentAcpTransport, encoded: String) =
-        send(EnvironmentControlFrame.AcpStreamChunk(generation, bridge.bridgeId, encoded))
+    suspend fun chunk(bridge: EnvironmentAcpTransport, bytes: ByteArray) {
+        socket.send(Frame.Binary(fin = true, data = buildBinaryChunk(bridge, bytes)))
+    }
 
     suspend fun expectCloseFrame(bridge: EnvironmentAcpTransport) {
         val close = receive<EnvironmentControlFrame.AcpBridgeClose>()

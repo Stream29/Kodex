@@ -4,6 +4,10 @@
 package io.github.stream29.kodex.clientagent
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.env.protocol.AcpBinaryEncoding
+import io.github.stream29.kodex.env.protocol.AcpBinaryFragmentAssembler
+import io.github.stream29.kodex.env.protocol.AcpBinaryFrameDecodeResult
+import io.github.stream29.kodex.env.protocol.AcpStreamMaxChunkBytes
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DefaultEnvironmentMaxFrameBytes
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
@@ -15,6 +19,7 @@ import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeFailure
+import io.github.stream29.kodex.env.protocol.encodeAcpBinaryFrame
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
@@ -22,6 +27,10 @@ import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSys
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.shellclient.HostShellDiscovery
 import io.github.stream29.kodex.utils.shellclient.discoverHostShells
+import io.github.stream29.kodex.utils.zlib.BlockCodecException
+import io.github.stream29.kodex.utils.zlib.ZlibFormat
+import io.github.stream29.kodex.utils.zlib.compressBlockIfBeneficialSuspending
+import io.github.stream29.kodex.utils.zlib.decompressBlockSuspending
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.ResponseException
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
@@ -96,6 +105,7 @@ public actual class ClientAgentDaemon internal constructor(
         ClientAgentAutoUpdater.create(config.backendUrl, it, env)
     },
     private val probeHostShells: suspend () -> HostShellDiscovery = ::discoverHostShells,
+    private val createAcpHost: (CoroutineScope) -> ClientAgentAcpHost = { ClientAgentAcpHost(it) },
 ) : CoroutineScope, AutoCloseable {
     init {
         require(protocolVersion.isNotBlank()) { "Daemon protocol version must not be blank." }
@@ -292,6 +302,30 @@ public actual class ClientAgentDaemon internal constructor(
             }
         }
 
+        suspend fun sendAcpChunk(
+            generation: ConnectionGeneration,
+            bridgeId: String,
+            chunk: ByteArray,
+        ) {
+            val encoded = compressBlockIfBeneficialSuspending(chunk, ZlibFormat.Zlib)
+            val encoding = if (encoded.compressed) AcpBinaryEncoding.Zlib else AcpBinaryEncoding.Identity
+            val wireBytes = encodeAcpBinaryFrame(generation, bridgeId, encoding, encoded.bytes)
+            try {
+                sendMutex.withLock { socket.send(Frame.Binary(fin = true, data = wireBytes)) }
+            } catch (cancelled: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                val failure = IllegalStateException("Could not send ACP binary frame (${wireBytes.size} bytes)", cancelled)
+                DaemonLogger.warn { failure.safeClientAgentCause(listOf(config.token)) }
+                sendFailure.compareAndSet(null, failure)
+                socket.cancel(CancellationException("ACP binary frame send failed", failure))
+            } catch (failure: Exception) {
+                val wrapped = IllegalStateException("Could not send ACP binary frame (${wireBytes.size} bytes)", failure)
+                DaemonLogger.warn { wrapped.safeClientAgentCause(listOf(config.token)) }
+                sendFailure.compareAndSet(null, wrapped)
+                socket.cancel(CancellationException("ACP binary frame send failed", wrapped))
+            }
+        }
+
         var activeGeneration: ConnectionGeneration? = null
         val callsScope = CoroutineScope(currentCoroutineContext()).supervisorChildScope()
         var connectionCalls: ConnectionCallRegistry? = null
@@ -343,8 +377,8 @@ public actual class ClientAgentDaemon internal constructor(
                 ).also { stdioMcpHost = it }).also { host ->
                     host.attachSession(welcome.connectionGeneration, ::sendPush)
                 }
-                currentAcpHost = (acpHost ?: ClientAgentAcpHost(daemonScope).also { acpHost = it }).also { host ->
-                    host.attachSession(welcome.connectionGeneration, ::sendPush)
+                currentAcpHost = (acpHost ?: createAcpHost(daemonScope).also { acpHost = it }).also { host ->
+                    host.attachSession(welcome.connectionGeneration, ::sendPush, ::sendAcpChunk)
                 }
             }
             val registry = ConnectionCallRegistry()
@@ -394,58 +428,156 @@ public actual class ClientAgentDaemon internal constructor(
                 }
             }
 
-            for (rawFrame in socket.incoming) {
-                if (rawFrame !is Frame.Text) continue
-                lastPeerActivity = TimeSource.Monotonic.markNow()
-                val decoded = try {
-                    decodeDaemonControlFrame(rawFrame.readText())
-                } catch (failure: Exception) {
-                    DaemonLogger.warn {
-                        "Ignoring malformed control frame on ${config.environmentId}: " +
-                            failure.safeClientAgentCause(listOf(config.token))
-                    }
-                    continue
-                }
+            val acpAssembler = AcpBinaryFragmentAssembler()
+            var lastUnroutableLogMark: TimeSource.Monotonic.ValueTimeMark? = null
+            var suppressedUnroutable = 0L
 
-                when (decoded) {
-                    is EnvironmentControlFrame.Heartbeat -> Unit
-                    is EnvironmentControlFrame.DispatchCall -> {
-                        handleDispatchCall(
-                            frame = decoded,
-                            activeGeneration = welcome.connectionGeneration,
-                            callsScope = callsScope,
-                            registry = registry,
-                            mcpHost = mcpHost,
-                            sendFrame = ::sendPush,
-                        )
+            fun logUnroutable(message: () -> String) {
+                val prev = lastUnroutableLogMark
+                if (prev == null || prev.elapsedNow().inWholeMilliseconds >= UnroutableBinaryLogWindowMillis) {
+                    val suppressed = suppressedUnroutable
+                    suppressedUnroutable = 0L
+                    lastUnroutableLogMark = TimeSource.Monotonic.markNow()
+                    DaemonLogger.warn {
+                        val suffix = if (suppressed > 0L) " (suppressed=$suppressed)" else ""
+                        "${message()}$suffix"
                     }
-                    is EnvironmentControlFrame.CancelCall -> {
-                        handleCancelCall(
-                            frame = decoded,
-                            activeGeneration = welcome.connectionGeneration,
-                            registry = registry,
-                        )
-                    }
-                    is EnvironmentControlFrame.HandshakeRejected -> {
-                        throw HandshakeTerminalRejection(decoded.code, decoded.message.redactClientAgentCredentials(listOf(config.token)))
-                    }
-                    is EnvironmentControlFrame.McpStdioConfigSync -> mcpHost?.apply(decoded)
-                    is EnvironmentControlFrame.AcpBridgeOpen -> currentAcpHost?.handleOpen(decoded)
-                    is EnvironmentControlFrame.AcpBridgeClose -> currentAcpHost?.handleClose(decoded)
-                    is EnvironmentControlFrame.AcpStreamChunk -> currentAcpHost?.handleChunk(decoded)
-                    is EnvironmentControlFrame.AgentDraining -> {
-                        if (decoded.generation == welcome.connectionGeneration) {
-                            val reason = decoded.reason?.redactClientAgentCredentials(listOf(config.token))
-                            return if (reason.isNullOrBlank()) "Backend draining" else "Backend draining: $reason"
-                        }
-                    }
-                    is EnvironmentControlFrame.AgentHello,
-                    is EnvironmentControlFrame.BackendWelcome,
-                    is EnvironmentControlFrame.CallResult,
-                    is EnvironmentControlFrame.McpStdioStatePush,
-                    is EnvironmentControlFrame.AcpBridgeStatePush,
-                    -> Unit
+                } else {
+                    suppressedUnroutable += 1L
                 }
+            }
+
+            try {
+                for (rawFrame in socket.incoming) {
+                    when (rawFrame) {
+                        is Frame.Ping, is Frame.Pong -> {
+                            lastPeerActivity = TimeSource.Monotonic.markNow()
+                            continue
+                        }
+
+                        is Frame.Binary -> {
+                            lastPeerActivity = TimeSource.Monotonic.markNow()
+                            val decoded = acpAssembler.accept(rawFrame.data, rawFrame.fin) ?: continue
+                            when (decoded) {
+                                is AcpBinaryFrameDecodeResult.Unroutable -> logUnroutable {
+                                    "Dropping unroutable ACP binary frame on ${config.environmentId}: " +
+                                        "kind=${decoded.kind} reason=${decoded.reason} wireBytes=${decoded.wireBytes}"
+                                }
+
+                                is AcpBinaryFrameDecodeResult.RoutedError -> {
+                                    if (decoded.route.generation != welcome.connectionGeneration) continue
+                                    currentAcpHost?.failBridge(
+                                        generation = decoded.route.generation,
+                                        bridgeId = decoded.route.bridgeId,
+                                        reason = "Invalid ACP binary frame (${decoded.kind})",
+                                    )
+                                }
+
+                                is AcpBinaryFrameDecodeResult.Valid -> {
+                                    val binFrame = decoded.frame
+                                    if (binFrame.generation != welcome.connectionGeneration) continue
+                                    val host = currentAcpHost ?: continue
+                                    if (!host.hasLiveBridge(binFrame.generation, binFrame.bridgeId)) continue
+                                    val rawBytes = when (binFrame.encoding) {
+                                        AcpBinaryEncoding.Identity -> binFrame.payload
+                                        AcpBinaryEncoding.Zlib -> {
+                                            val inflated = try {
+                                                decompressBlockSuspending(
+                                                    input = binFrame.payload,
+                                                    format = ZlibFormat.Zlib,
+                                                    maxOutputBytes = AcpStreamMaxChunkBytes,
+                                                )
+                                            } catch (cancelled: CancellationException) {
+                                                throw cancelled
+                                            } catch (failure: BlockCodecException) {
+                                                host.failBridge(
+                                                    generation = binFrame.generation,
+                                                    bridgeId = binFrame.bridgeId,
+                                                    reason = "Invalid ACP compressed chunk (${failure.kind})",
+                                                )
+                                                continue
+                                            }
+                                            if (inflated.isEmpty()) {
+                                                host.failBridge(
+                                                    generation = binFrame.generation,
+                                                    bridgeId = binFrame.bridgeId,
+                                                    reason = "Invalid ACP binary frame (empty decoded payload)",
+                                                )
+                                                continue
+                                            }
+                                            inflated
+                                        }
+                                    }
+                                    host.handleChunk(binFrame.generation, binFrame.bridgeId, rawBytes)
+                                }
+                            }
+                            continue
+                        }
+
+                        is Frame.Text -> {
+                            lastPeerActivity = TimeSource.Monotonic.markNow()
+                            if (acpAssembler.hasPendingFragments) {
+                                logUnroutable {
+                                    "Resetting incomplete ACP binary fragments before text frame on ${config.environmentId}"
+                                }
+                                acpAssembler.reset()
+                            }
+                        }
+
+                        else -> continue
+                    }
+
+                    val decoded = try {
+                        decodeDaemonControlFrame(rawFrame.readText())
+                    } catch (failure: Exception) {
+                        DaemonLogger.warn {
+                            "Ignoring malformed control frame on ${config.environmentId}: " +
+                                failure.safeClientAgentCause(listOf(config.token))
+                        }
+                        continue
+                    }
+
+                    when (decoded) {
+                        is EnvironmentControlFrame.Heartbeat -> Unit
+                        is EnvironmentControlFrame.DispatchCall -> {
+                            handleDispatchCall(
+                                frame = decoded,
+                                activeGeneration = welcome.connectionGeneration,
+                                callsScope = callsScope,
+                                registry = registry,
+                                mcpHost = mcpHost,
+                                sendFrame = ::sendPush,
+                            )
+                        }
+                        is EnvironmentControlFrame.CancelCall -> {
+                            handleCancelCall(
+                                frame = decoded,
+                                activeGeneration = welcome.connectionGeneration,
+                                registry = registry,
+                            )
+                        }
+                        is EnvironmentControlFrame.HandshakeRejected -> {
+                            throw HandshakeTerminalRejection(decoded.code, decoded.message.redactClientAgentCredentials(listOf(config.token)))
+                        }
+                        is EnvironmentControlFrame.McpStdioConfigSync -> mcpHost?.apply(decoded)
+                        is EnvironmentControlFrame.AcpBridgeOpen -> currentAcpHost?.handleOpen(decoded)
+                        is EnvironmentControlFrame.AcpBridgeClose -> currentAcpHost?.handleClose(decoded)
+                        is EnvironmentControlFrame.AgentDraining -> {
+                            if (decoded.generation == welcome.connectionGeneration) {
+                                val reason = decoded.reason?.redactClientAgentCredentials(listOf(config.token))
+                                return if (reason.isNullOrBlank()) "Backend draining" else "Backend draining: $reason"
+                            }
+                        }
+                        is EnvironmentControlFrame.AgentHello,
+                        is EnvironmentControlFrame.BackendWelcome,
+                        is EnvironmentControlFrame.CallResult,
+                        is EnvironmentControlFrame.McpStdioStatePush,
+                        is EnvironmentControlFrame.AcpBridgeStatePush,
+                        -> Unit
+                    }
+                }
+            } finally {
+                acpAssembler.reset()
             }
             sendFailure.value?.let { throw it }
             return peerCloseDiagnostic(socket) ?: "WebSocket receive channel closed without a close status"
@@ -509,7 +641,10 @@ public actual class ClientAgentDaemon internal constructor(
     ): EnvironmentControlFrame.BackendWelcome = try {
         withTimeout(HandshakeTimeoutMillis) {
             for (frame in socket.incoming) {
-                if (frame !is Frame.Text) continue
+                if (frame is Frame.Ping || frame is Frame.Pong) continue
+                if (frame !is Frame.Text) {
+                    throw IllegalStateException("Unexpected ${frame::class.simpleName} frame before BackendWelcome")
+                }
                 val parsed = try {
                     decodeDaemonControlFrame(frame.readText())
                 } catch (failure: Exception) {
@@ -944,3 +1079,4 @@ private const val ConnectTimeoutMillis: Long = 10_000L
 private const val HandshakeTimeoutMillis: Long = 15_000L
 private const val ShellDiscoveryTimeoutMillis: Long = 15_000L
 private const val SocketShutdownTimeoutMillis: Long = 1_000L
+private const val UnroutableBinaryLogWindowMillis: Long = 5_000L

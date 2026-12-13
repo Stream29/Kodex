@@ -4,13 +4,15 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.env.protocol.AgentTerminalReportPathPrefix
 import io.github.stream29.kodex.env.protocol.DefaultTerminalReportChunkBytes
 import io.github.stream29.kodex.env.protocol.DefaultTerminalReportHeartbeatMillis
-import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.TerminalReportConflictResponse
-import io.github.stream29.kodex.env.protocol.TerminalReportRequest
+import io.github.stream29.kodex.env.protocol.TerminalReportExitCodeHeader
+import io.github.stream29.kodex.env.protocol.TerminalReportOffsetHeader
 import io.github.stream29.kodex.env.protocol.TerminalReportResponse
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.shellclient.ProcessSession
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
+import io.github.stream29.kodex.utils.zlib.ZlibFormat
+import io.github.stream29.kodex.utils.zlib.compressBlockIfBeneficialSuspending
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.ResponseException
 import io.ktor.client.request.header
@@ -21,7 +23,7 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
-import io.ktor.http.contentType
+import io.ktor.http.content.ByteArrayContent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
@@ -34,7 +36,6 @@ import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
-import kotlin.io.encoding.Base64
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.TimeSource
 
@@ -45,18 +46,44 @@ private const val ReportRequestTimeoutMillis: Long = 15_000L
 private const val InitialRetryDelayMillis: Long = 200L
 private const val MaxRetryDelayMillis: Long = 5_000L
 
+internal class TerminalReportPacket(
+    val offset: ULong,
+    val bytes: ByteArray,
+    val exitCode: Int? = null,
+) {
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is TerminalReportPacket) return false
+        return offset == other.offset && exitCode == other.exitCode && bytes.contentEquals(other.bytes)
+    }
+
+    override fun hashCode(): Int {
+        var result = offset.hashCode()
+        result = 31 * result + bytes.contentHashCode()
+        result = 31 * result + (exitCode ?: 0)
+        return result
+    }
+
+    override fun toString(): String =
+        "TerminalReportPacket(offset=$offset, byteCount=${bytes.size}, exitCode=$exitCode)"
+}
+
 internal sealed interface TerminalReportOutcome {
     data class Accepted(val acceptedOffset: ULong, val leaseSeconds: Long) : TerminalReportOutcome
     data class Conflict(val expectedOffset: ULong) : TerminalReportOutcome
     data object Gone : TerminalReportOutcome
     data class Forbidden(val message: String) : TerminalReportOutcome
+    data class Rejected(
+        val status: Int,
+        val message: String = "Terminal report rejected with HTTP $status",
+    ) : TerminalReportOutcome
     data class TransientError(val message: String) : TerminalReportOutcome
 }
 
 internal fun interface TerminalReportTransport {
     suspend fun report(
         terminalId: EnvironmentTerminalRef,
-        request: TerminalReportRequest,
+        packet: TerminalReportPacket,
     ): TerminalReportOutcome
 }
 
@@ -70,16 +97,29 @@ internal class HttpTerminalReportTransport(
 
     override suspend fun report(
         terminalId: EnvironmentTerminalRef,
-        request: TerminalReportRequest,
+        packet: TerminalReportPacket,
     ): TerminalReportOutcome {
         val url = "$normalizedBase$AgentTerminalReportPathPrefix/${terminalId.value}/report"
-        val encoded = EnvironmentControlJson.encodeToString(TerminalReportRequest.serializer(), request)
+        val encoded = compressBlockIfBeneficialSuspending(
+            input = packet.bytes,
+            format = ZlibFormat.Gzip,
+        )
+        val bodyContent = ByteArrayContent(
+            bytes = encoded.bytes,
+            contentType = ContentType.Application.OctetStream,
+        )
         val response: HttpResponse = try {
             withTimeout(requestTimeoutMillis) {
                 httpClient.post(url) {
                     header(HttpHeaders.Authorization, "Bearer $token")
-                    contentType(ContentType.Application.Json)
-                    setBody(encoded)
+                    header(TerminalReportOffsetHeader, packet.offset.toString())
+                    packet.exitCode?.let { code ->
+                        header(TerminalReportExitCodeHeader, code.toString())
+                    }
+                    if (encoded.compressed) {
+                        header(HttpHeaders.ContentEncoding, "gzip")
+                    }
+                    setBody(bodyContent)
                 }
             }
         } catch (timeout: TimeoutCancellationException) {
@@ -97,7 +137,7 @@ internal class HttpTerminalReportTransport(
         return classifyResponse(response)
     }
 
-    private suspend fun classifyResponse(response: HttpResponse): TerminalReportOutcome {
+    internal suspend fun classifyResponse(response: HttpResponse): TerminalReportOutcome {
         val bodyText = try {
             response.bodyAsText()
         } catch (cancelled: CancellationException) {
@@ -135,6 +175,11 @@ internal class HttpTerminalReportTransport(
                 "Terminal report rejected with HTTP ${response.status.value}",
             )
 
+            HttpStatusCode.BadRequest,
+            HttpStatusCode.PayloadTooLarge,
+            HttpStatusCode.UnsupportedMediaType,
+            -> TerminalReportOutcome.Rejected(response.status.value)
+
             else -> TerminalReportOutcome.TransientError(
                 "Terminal report failed with HTTP ${response.status.value}",
             )
@@ -158,9 +203,10 @@ private enum class DrainStatus {
 /**
  * Single-terminal ordered HTTP report loop.
  *
- * Streams output chunks of up to [chunkBytes] bytes in strict sequential order,
- * sends empty idle heartbeats every [heartbeatMillis] while running, retries transient
- * network/5xx errors with exponential backoff so short disconnects never drop output,
+ * Streams raw output snapshots of up to [chunkBytes] uncompressed bytes in strict sequential
+ * order, sends 0-byte idle heartbeats every [heartbeatMillis] while running, retries transient
+ * network/5xx errors with exponential backoff reusing the same packet so short disconnects
+ * never drop output, stops immediately without killing the process on 400/413/415 rejections,
  * kills the process tree via [onGone] upon `410 Gone`, and flushes all remaining output
  * before reporting the final exit code.
  */
@@ -187,15 +233,15 @@ internal suspend fun runTerminalReportLoop(
         exitCode: Int?,
         abortOnProcessExit: Boolean = false,
     ): SendPacketResult {
-        val request = TerminalReportRequest(
+        val packet = TerminalReportPacket(
             offset = offset,
-            dataBase64 = if (bytes.isEmpty()) "" else Base64.encode(bytes),
+            bytes = bytes,
             exitCode = exitCode,
         )
         var backoffMillis = initialRetryDelayMillis
         var loggedFailure = false
         while (!isKilled()) {
-            when (val outcome = transport.report(terminalId, request)) {
+            when (val outcome = transport.report(terminalId, packet)) {
                 is TerminalReportOutcome.Accepted -> {
                     lastSentMark = TimeSource.Monotonic.markNow()
                     return SendPacketResult.Accepted(outcome.acceptedOffset)
@@ -214,6 +260,14 @@ internal suspend fun runTerminalReportLoop(
                 is TerminalReportOutcome.Forbidden -> {
                     ReporterLogger.warn {
                         "Stopping HTTP reporting for terminal ${terminalId.value}: ${outcome.message}"
+                    }
+                    return SendPacketResult.Stop
+                }
+
+                is TerminalReportOutcome.Rejected -> {
+                    ReporterLogger.warn {
+                        "Stopping HTTP reporting for terminal ${terminalId.value} at offset $offset: " +
+                            outcome.message.redactClientAgentCredentials()
                     }
                     return SendPacketResult.Stop
                 }

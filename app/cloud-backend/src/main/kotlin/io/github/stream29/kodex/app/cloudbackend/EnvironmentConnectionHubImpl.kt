@@ -147,9 +147,20 @@ public class EnvironmentConnectionHub internal constructor(
             } else live.acpBridges[bridgeId]
         }
 
-    internal fun acceptAcpChunk(live: LiveAgentSession, frame: EnvironmentControlFrame.AcpStreamChunk) {
-        val bridge = currentAcpBridge(live, frame.generation, frame.bridgeId) ?: return
-        val cause = bridge.acceptChunk(frame.dataBase64) ?: return
+    internal fun findLiveAcpBridge(
+        live: LiveAgentSession,
+        generation: ConnectionGeneration,
+        bridgeId: String,
+    ): EnvironmentAcpTransport? = currentAcpBridge(live, generation, bridgeId)
+
+    internal fun acceptAcpChunk(
+        live: LiveAgentSession,
+        generation: ConnectionGeneration,
+        bridgeId: String,
+        chunk: ByteArray,
+    ) {
+        val bridge = currentAcpBridge(live, generation, bridgeId) ?: return
+        val cause = bridge.acceptChunk(chunk) ?: return
         bridge.end(cause)
     }
 

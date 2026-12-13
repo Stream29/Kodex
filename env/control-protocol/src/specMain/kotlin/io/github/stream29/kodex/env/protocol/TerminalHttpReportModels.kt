@@ -14,13 +14,36 @@ public const val AgentTerminalReportPathPrefix: String = "/agent/v1/terminals"
 public const val DefaultTerminalReportChunkBytes: Int = 64 * 1024
 
 /**
+ * Maximum HTTP wire body size accepted by `POST /agent/v1/terminals/{ref}/report` (256 KiB).
+ */
+public const val MaxTerminalReportWireBodyBytes: Int = 256 * 1024
+
+/**
+ * Maximum decoded raw output bytes accepted by one HTTP terminal report request (128 KiB).
+ */
+public const val MaxTerminalReportDecodedBytes: Int = 128 * 1024
+
+/**
+ * Required request header carrying the uncompressed unsigned byte offset (`ULong`)
+ * for binary (`application/octet-stream`) HTTP terminal reports.
+ */
+public const val TerminalReportOffsetHeader: String = "X-Kodex-Terminal-Offset"
+
+/**
+ * Optional request header carrying the signed decimal process exit code (`Int`)
+ * for binary (`application/octet-stream`) HTTP terminal reports.
+ */
+public const val TerminalReportExitCodeHeader: String = "X-Kodex-Terminal-Exit-Code"
+
+/**
  * Default idle heartbeat interval in milliseconds for running remote terminals (20 seconds).
  */
 public const val DefaultTerminalReportHeartbeatMillis: Long = 20_000L
 
 /**
- * Ordered HTTP report payload sent by an Environment Agent to
- * `POST /agent/v1/terminals/{ref}/report`.
+ * Transitional legacy JSON payload accepted by the Backend during rolling upgrades of
+ * `POST /agent/v1/terminals/{ref}/report`. New writers send `application/octet-stream`
+ * with [TerminalReportOffsetHeader] and optional [TerminalReportExitCodeHeader].
  */
 @Serializable
 public data class TerminalReportRequest(

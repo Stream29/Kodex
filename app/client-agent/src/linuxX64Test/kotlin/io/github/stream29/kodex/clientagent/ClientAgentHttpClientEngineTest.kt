@@ -62,4 +62,15 @@ val clientAgentHttpClientEngineTest by testSuite(compartment = { TestCompartment
             }
         }
     }
+
+    test("linuxX64KodexCurlSupportsBinaryWebSocketAndGzipOctetStreamTerminalReports") {
+        runBlocking {
+            val client = createClientAgentHttpClient()
+            try {
+                verifyClientAgentEngineBinaryWsAndTerminalReport(client)
+            } finally {
+                client.close()
+            }
+        }
+    }
 }

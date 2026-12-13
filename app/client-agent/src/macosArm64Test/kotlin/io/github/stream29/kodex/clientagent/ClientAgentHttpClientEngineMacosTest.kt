@@ -104,4 +104,15 @@ val clientAgentHttpClientEngineMacosTest by testSuite(compartment = { TestCompar
             }
         }
     }
+
+    test("macosArm64DarwinSupportsBinaryWebSocketAndGzipOctetStreamTerminalReports") {
+        runBlocking {
+            val client = createClientAgentHttpClient()
+            try {
+                verifyClientAgentEngineBinaryWsAndTerminalReport(client)
+            } finally {
+                client.close()
+            }
+        }
+    }
 }

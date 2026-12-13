@@ -298,4 +298,5 @@ moduleTree("utils") {
     }
     module("terminal-text")
     module("test-model-dsl")
+    module("zlib")
 }

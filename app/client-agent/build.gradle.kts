@@ -45,6 +45,7 @@ kotlin {
             implementation(project(":utils-process-client"))
             implementation(project(":utils-shell-client"))
             implementation(project(":utils-shell-client-system"))
+            implementation(project(":utils-zlib"))
             implementation(libs.kaml)
             implementation(libs.kotlincrypto.sha2)
             implementation(libs.kotlin.logging)

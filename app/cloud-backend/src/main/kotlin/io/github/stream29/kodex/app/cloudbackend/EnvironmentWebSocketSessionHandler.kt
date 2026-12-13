@@ -3,6 +3,11 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.env.protocol.AcpBinaryEncoding
+import io.github.stream29.kodex.env.protocol.AcpBinaryFragmentAssembler
+import io.github.stream29.kodex.env.protocol.AcpBinaryFrameDecodeResult
+import io.github.stream29.kodex.env.protocol.AcpBinaryFrameErrorKind
+import io.github.stream29.kodex.env.protocol.AcpStreamMaxChunkBytes
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
@@ -17,6 +22,10 @@ import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.RemoteStdioMcpState
 import io.github.stream29.kodex.env.protocol.validateAgentHandshake
+import io.github.stream29.kodex.utils.zlib.BlockCodecErrorKind
+import io.github.stream29.kodex.utils.zlib.BlockCodecException
+import io.github.stream29.kodex.utils.zlib.ZlibFormat
+import io.github.stream29.kodex.utils.zlib.decompressBlockSuspending
 import io.ktor.serialization.WebsocketContentConverter
 import io.ktor.serialization.deserialize
 import io.ktor.serialization.kotlinx.KotlinxWebsocketSerializationConverter
@@ -60,6 +69,7 @@ internal const val DefaultAcpDataOutgoingMaxFrames: Int = 64
 internal const val DefaultAcpDataOutgoingMaxBytes: Long = 4L * 1024L * 1024L
 private const val MaxConsecutiveControlBeforeAcpTurn: Int = 8
 internal const val CloseHandshakeTimeoutMillis: Long = 500L
+private const val UnroutableBinaryLogWindowMillis: Long = 5_000L
 
 private val DefaultEnvironmentWsConverter: KotlinxWebsocketSerializationConverter =
     KotlinxWebsocketSerializationConverter(EnvironmentControlJson)
@@ -70,11 +80,20 @@ internal enum class ControlEnqueueResult {
     Closed,
 }
 
+internal sealed interface OutboundWsItem {
+    data class Control(val frame: EnvironmentControlFrame) : OutboundWsItem
+    class AcpData(val bridgeId: String, val frame: Frame.Binary) : OutboundWsItem
+    class AcpCloseBarrier(
+        val frame: Frame.Text,
+        val controlFrame: EnvironmentControlFrame.AcpBridgeClose,
+    ) : OutboundWsItem
+}
+
 /**
  * Single-writer outbound mailbox for one [LiveAgentSession]:
  * - Independent coalescing heartbeat slot (never blocks, never consumes queue slots).
  * - Bounded byte-budget `controlOutgoing` queue (FIFO ordering for config sync, dispatches, cancels, urgent closes).
- * - Bounded backpressure `acpDataOutgoing` queue (ACP stream chunks + normal close tail barrier).
+ * - Bounded backpressure `acpDataOutgoing` queue (binary ACP stream frames + serialized normal close tail barriers).
  */
 internal class AgentSessionOutgoing(
     private val generation: ConnectionGeneration,
@@ -82,33 +101,48 @@ internal class AgentSessionOutgoing(
     acpDataMaxFrames: Int = DefaultAcpDataOutgoingMaxFrames,
     acpDataMaxBytes: Long = DefaultAcpDataOutgoingMaxBytes,
 ) {
-    private data class QueuedFrame(val frame: EnvironmentControlFrame, val bytes: Long)
+    private sealed interface AcpLaneEntry {
+        val bridgeId: String
 
-    private class BoundedLane(val maxFrames: Int, val maxBytes: Long) {
-        val queue = ArrayDeque<QueuedFrame>()
+        class Data(
+            override val bridgeId: String,
+            val frame: Frame.Binary,
+        ) : AcpLaneEntry
+
+        class CloseBarrier(
+            override val bridgeId: String,
+            val frame: Frame.Text,
+            val controlFrame: EnvironmentControlFrame.AcpBridgeClose,
+        ) : AcpLaneEntry
+    }
+
+    private data class QueuedItem<T>(val value: T, val bytes: Long)
+
+    private class BoundedLane<T>(val maxFrames: Int, val maxBytes: Long) {
+        val queue = ArrayDeque<QueuedItem<T>>()
         val waiters = ArrayDeque<CompletableDeferred<Unit>>()
         var bytes: Long = 0L
 
         fun hasCapacity(frameBytes: Long): Boolean =
             queue.isEmpty() || (queue.size < maxFrames && bytes + frameBytes <= maxBytes)
 
-        fun push(frame: EnvironmentControlFrame, frameBytes: Long) {
-            queue.addLast(QueuedFrame(frame, frameBytes))
+        fun push(value: T, frameBytes: Long) {
+            queue.addLast(QueuedItem(value, frameBytes))
             bytes += frameBytes
         }
 
-        fun pop(): EnvironmentControlFrame {
+        fun pop(): T {
             val item = queue.removeFirst()
             bytes -= item.bytes
-            return item.frame
+            return item.value
         }
 
-        fun removeMatching(predicate: (EnvironmentControlFrame) -> Boolean): Long {
+        fun removeMatching(predicate: (T) -> Boolean): Long {
             var reclaimed = 0L
             val iterator = queue.iterator()
             while (iterator.hasNext()) {
                 val item = iterator.next()
-                if (predicate(item.frame)) {
+                if (predicate(item.value)) {
                     reclaimed += item.bytes
                     iterator.remove()
                 }
@@ -131,8 +165,9 @@ internal class AgentSessionOutgoing(
     private val heartbeatPending = AtomicBoolean(false)
     private val heartbeatTimestampEpochMillis = AtomicLong(0L)
     private val writerWakeup = Channel<Unit>(Channel.CONFLATED)
-    private val control = BoundedLane(Int.MAX_VALUE, controlMaxBytes)
-    private val acpData = BoundedLane(acpDataMaxFrames, acpDataMaxBytes)
+    private val control = BoundedLane<EnvironmentControlFrame>(Int.MAX_VALUE, controlMaxBytes)
+    private val acpData = BoundedLane<AcpLaneEntry>(acpDataMaxFrames, acpDataMaxBytes)
+    private val sealedAcpBridges = mutableSetOf<String>()
     private var consecutiveControlWrites: Int = 0
     private var closed: Boolean = false
 
@@ -184,6 +219,9 @@ internal class AgentSessionOutgoing(
     }
 
     fun enqueuePriorityControl(frame: EnvironmentControlFrame): Boolean {
+        if (frame is EnvironmentControlFrame.AcpBridgeClose) {
+            return enqueueUrgentAcpClose(frame)
+        }
         val frameBytes = estimateControlFrameBytes(frame)
         synchronized(lock) {
             if (closed) return false
@@ -193,11 +231,34 @@ internal class AgentSessionOutgoing(
         return true
     }
 
-    fun enqueueAcpCloseBarrier(frame: EnvironmentControlFrame.AcpBridgeClose): Boolean {
+    fun enqueueUrgentAcpClose(frame: EnvironmentControlFrame.AcpBridgeClose): Boolean {
         val frameBytes = estimateControlFrameBytes(frame)
         val waiters = synchronized(lock) {
             if (closed) return false
-            acpData.push(frame, frameBytes)
+            sealedAcpBridges += frame.bridgeId
+            acpData.removeMatching { it is AcpLaneEntry.Data && it.bridgeId == frame.bridgeId }
+            control.push(frame, frameBytes)
+            acpData.drainWaiters()
+        }
+        waiters.forEach { it.complete(Unit) }
+        writerWakeup.trySend(Unit)
+        return true
+    }
+
+    fun enqueueAcpCloseBarrier(frame: EnvironmentControlFrame.AcpBridgeClose): Boolean {
+        val encodedBytes = EnvironmentControlJson
+            .encodeToString(EnvironmentControlFrame.serializer(), frame)
+            .encodeToByteArray()
+        val barrier = AcpLaneEntry.CloseBarrier(
+            bridgeId = frame.bridgeId,
+            frame = Frame.Text(fin = true, data = encodedBytes),
+            controlFrame = frame,
+        )
+        val frameBytes = encodedBytes.size.toLong()
+        val waiters = synchronized(lock) {
+            if (closed) return false
+            sealedAcpBridges += frame.bridgeId
+            acpData.push(barrier, frameBytes)
             acpData.drainWaiters()
         }
         waiters.forEach { it.complete(Unit) }
@@ -214,18 +275,20 @@ internal class AgentSessionOutgoing(
         return true
     }
 
-    suspend fun sendAcpChunk(
-        frame: EnvironmentControlFrame.AcpStreamChunk,
+    suspend fun sendAcpBinaryFrame(
+        bridgeId: String,
+        wireBytes: ByteArray,
         isStillOpen: () -> Boolean = { true },
     ): Boolean {
-        val frameBytes = estimateControlFrameBytes(frame)
+        val binaryFrame = Frame.Binary(fin = true, data = wireBytes)
+        val frameBytes = wireBytes.size.toLong()
         while (true) {
             currentCoroutineContext().ensureActive()
             if (!isStillOpen()) return false
             val waiter = synchronized(lock) {
-                if (closed || !isStillOpen()) return false
+                if (closed || bridgeId in sealedAcpBridges || !isStillOpen()) return false
                 if (acpData.hasCapacity(frameBytes)) {
-                    acpData.push(frame, frameBytes)
+                    acpData.push(AcpLaneEntry.Data(bridgeId, binaryFrame), frameBytes)
                     null
                 } else {
                     CompletableDeferred<Unit>().also { acpData.waiters.addLast(it) }
@@ -239,14 +302,16 @@ internal class AgentSessionOutgoing(
         }
     }
 
-    suspend fun nextFrameOrNull(): EnvironmentControlFrame? {
+    suspend fun nextItemOrNull(): OutboundWsItem? {
         while (true) {
             currentCoroutineContext().ensureActive()
             if (heartbeatPending.getAndSet(false)) {
                 if (synchronized(lock) { closed }) return null
-                return EnvironmentControlFrame.Heartbeat(generation, heartbeatTimestampEpochMillis.get())
+                return OutboundWsItem.Control(
+                    EnvironmentControlFrame.Heartbeat(generation, heartbeatTimestampEpochMillis.get()),
+                )
             }
-            var popped: EnvironmentControlFrame? = null
+            var popped: OutboundWsItem? = null
             var waiters: List<CompletableDeferred<Unit>> = emptyList()
             val isClosed = synchronized(lock) {
                 if (closed) {
@@ -257,12 +322,15 @@ internal class AgentSessionOutgoing(
                     )
                     when {
                         takeAcp -> {
-                            popped = acpData.pop()
+                            popped = when (val entry = acpData.pop()) {
+                                is AcpLaneEntry.Data -> OutboundWsItem.AcpData(entry.bridgeId, entry.frame)
+                                is AcpLaneEntry.CloseBarrier -> OutboundWsItem.AcpCloseBarrier(entry.frame, entry.controlFrame)
+                            }
                             consecutiveControlWrites = 0
                             waiters = acpData.drainWaiters()
                         }
                         control.queue.isNotEmpty() -> {
-                            popped = control.pop()
+                            popped = OutboundWsItem.Control(control.pop())
                             consecutiveControlWrites = if (acpData.queue.isNotEmpty()) consecutiveControlWrites + 1 else 0
                             waiters = control.drainWaiters()
                         }
@@ -282,8 +350,9 @@ internal class AgentSessionOutgoing(
         val allWaiters = synchronized(lock) {
             closed = true
             heartbeatPending.set(false)
+            sealedAcpBridges.clear()
             for (item in control.queue) {
-                (item.frame as? EnvironmentControlFrame.DispatchCall)?.let { unsentCallIds += it.callId }
+                (item.value as? EnvironmentControlFrame.DispatchCall)?.let { unsentCallIds += it.callId }
             }
             control.clear() + acpData.clear()
         }
@@ -305,7 +374,11 @@ internal class AgentSessionOutgoing(
         return frame
     }
 
-    private suspend fun awaitLaneCapacity(lane: BoundedLane, frameBytes: Long): Boolean {
+    internal fun acpDataQueuedBytesForTest(): Long = synchronized(lock) { acpData.bytes }
+
+    internal fun acpDataQueuedFramesForTest(): Int = synchronized(lock) { acpData.queue.size }
+
+    private suspend fun <T> awaitLaneCapacity(lane: BoundedLane<T>, frameBytes: Long): Boolean {
         while (true) {
             currentCoroutineContext().ensureActive()
             val waiter = synchronized(lock) {
@@ -317,7 +390,7 @@ internal class AgentSessionOutgoing(
         }
     }
 
-    private suspend fun awaitWaiter(lane: BoundedLane, waiter: CompletableDeferred<Unit>) {
+    private suspend fun <T> awaitWaiter(lane: BoundedLane<T>, waiter: CompletableDeferred<Unit>) {
         try {
             waiter.await()
         } catch (cancel: CancellationException) {
@@ -328,7 +401,6 @@ internal class AgentSessionOutgoing(
 }
 
 internal fun estimateControlFrameBytes(frame: EnvironmentControlFrame): Long = when (frame) {
-    is EnvironmentControlFrame.AcpStreamChunk -> frame.dataBase64.length.toLong() + 128L
     is EnvironmentControlFrame.DispatchCall -> {
         val envBytes = frame.injectedEnv.entries.sumOf { (k, v) -> k.length.toLong() + v.length.toLong() + 8L }
         val opBytes = when (val op = frame.operation) {
@@ -533,8 +605,12 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
                 val writerJob = launch {
                     try {
                         while (true) {
-                            val outgoingFrame = admittedSession.outgoing.nextFrameOrNull() ?: break
-                            session.sendOutboundControlFrame(outgoingFrame)
+                            val outgoingItem = admittedSession.outgoing.nextItemOrNull() ?: break
+                            when (outgoingItem) {
+                                is OutboundWsItem.Control -> session.sendOutboundControlFrame(outgoingItem.frame)
+                                is OutboundWsItem.AcpData -> session.send(outgoingItem.frame)
+                                is OutboundWsItem.AcpCloseBarrier -> session.send(outgoingItem.frame)
+                            }
                         }
                     } catch (cancelled: CancellationException) {
                         if (!currentCoroutineContext().isActive) throw cancelled
@@ -674,124 +750,223 @@ private suspend fun CoroutineScope.processIncomingAgentFrames(
     wsConverter: WebsocketContentConverter,
     receivingSession: LiveAgentSession,
 ) {
-    for (frame in session.incoming) {
-        val receivedAtMs = hub.clock.now().toEpochMilliseconds()
-        receivingSession.lastActivityEpochMillis = receivedAtMs
-        if (frame !is Frame.Text) continue
-        val controlFrame = try {
-            wsConverter.deserialize<EnvironmentControlFrame>(frame)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            wsSessionLogger.warn {
-                "Ignoring malformed control frame from '${receivingSession.environmentId}' " +
-                    "generation=${receivingSession.generation.value}: ${describeEnvironmentFrameFailure(failure)}"
-            }
-            continue
-        }
+    val acpAssembler = AcpBinaryFragmentAssembler()
+    var lastUnroutableLogMs = Long.MIN_VALUE
+    var suppressedUnroutable = 0L
 
-        when (controlFrame) {
-            is EnvironmentControlFrame.Heartbeat -> {
-                val isCurrent = synchronized(hub.stateLock) {
-                    !receivingSession.closed &&
-                        hub.liveSessions[receivingSession.environmentId] === receivingSession &&
-                        controlFrame.generation == receivingSession.generation
-                }
-                if (!isCurrent) {
-                    wsSessionLogger.warn {
-                        "Dropping stale Heartbeat from '${receivingSession.environmentId}' " +
-                            "frameGen=${controlFrame.generation} activeGen=${receivingSession.generation}"
+    fun logUnroutable(nowMs: Long, message: () -> String) {
+        if (lastUnroutableLogMs == Long.MIN_VALUE || nowMs - lastUnroutableLogMs >= UnroutableBinaryLogWindowMillis) {
+            val suppressed = suppressedUnroutable
+            suppressedUnroutable = 0L
+            lastUnroutableLogMs = nowMs
+            wsSessionLogger.warn {
+                val suffix = if (suppressed > 0L) " (suppressed=$suppressed)" else ""
+                "${message()}$suffix"
+            }
+        } else {
+            suppressedUnroutable += 1L
+        }
+    }
+
+    try {
+        for (frame in session.incoming) {
+            val receivedAtMs = hub.clock.now().toEpochMilliseconds()
+            receivingSession.lastActivityEpochMillis = receivedAtMs
+            when (frame) {
+                is Frame.Ping, is Frame.Pong -> continue
+
+                is Frame.Binary -> {
+                    val decoded = acpAssembler.accept(frame.data, frame.fin) ?: continue
+                    when (decoded) {
+                        is AcpBinaryFrameDecodeResult.Unroutable -> logUnroutable(receivedAtMs) {
+                            "Dropping unroutable ACP binary frame from '${receivingSession.environmentId}' " +
+                                "generation=${receivingSession.generation.value}: kind=${decoded.kind} " +
+                                "reason=${decoded.reason} wireBytes=${decoded.wireBytes}"
+                        }
+
+                        is AcpBinaryFrameDecodeResult.RoutedError -> {
+                            val bridge = hub.findLiveAcpBridge(
+                                receivingSession,
+                                decoded.route.generation,
+                                decoded.route.bridgeId,
+                            ) ?: continue
+                            val cause = if (decoded.kind == AcpBinaryFrameErrorKind.PayloadTooLarge) {
+                                AcpBridgeCloseCause.OversizedChunk
+                            } else {
+                                AcpBridgeCloseCause.MalformedBinaryFrame(decoded.kind)
+                            }
+                            bridge.end(cause)
+                        }
+
+                        is AcpBinaryFrameDecodeResult.Valid -> {
+                            val binFrame = decoded.frame
+                            val bridge = hub.findLiveAcpBridge(
+                                receivingSession,
+                                binFrame.generation,
+                                binFrame.bridgeId,
+                            ) ?: continue
+                            val rawBytes = when (binFrame.encoding) {
+                                AcpBinaryEncoding.Identity -> binFrame.payload
+                                AcpBinaryEncoding.Zlib -> {
+                                    val inflated = try {
+                                        decompressBlockSuspending(
+                                            input = binFrame.payload,
+                                            format = ZlibFormat.Zlib,
+                                            maxOutputBytes = AcpStreamMaxChunkBytes,
+                                        )
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (failure: BlockCodecException) {
+                                        val cause = if (failure.kind == BlockCodecErrorKind.OutputLimitExceeded) {
+                                            AcpBridgeCloseCause.OversizedChunk
+                                        } else {
+                                            AcpBridgeCloseCause.InvalidCompressedChunk(failure.kind)
+                                        }
+                                        bridge.end(cause)
+                                        continue
+                                    }
+                                    if (inflated.isEmpty()) {
+                                        bridge.end(AcpBridgeCloseCause.EmptyChunk)
+                                        continue
+                                    }
+                                    inflated
+                                }
+                            }
+                            hub.acceptAcpChunk(receivingSession, binFrame.generation, binFrame.bridgeId, rawBytes)
+                        }
                     }
                     continue
                 }
-                hub.updateLiveHeartbeatInMemory(receivingSession.environmentId, receivingSession.generation, receivedAtMs)
-                if (hub.shouldPersistEnvironmentHeartbeat(receivingSession.environmentId, receivedAtMs)) {
-                    val heartbeatInstant = Instant.fromEpochMilliseconds(receivedAtMs)
-                    launch(hub.tokenStore.ioDispatcher) {
-                        try {
-                            hub.tokenStore.updateEnvironmentHeartbeat(receivingSession.environmentId, heartbeatInstant)
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (failure: Exception) {
-                            wsSessionLogger.warn(failure.forDiagnosticLog()) {
-                                "Could not persist heartbeat for '${receivingSession.environmentId}' " +
-                                    "generation=${receivingSession.generation.value}."
+
+                is Frame.Text -> {
+                    if (acpAssembler.hasPendingFragments) {
+                        logUnroutable(receivedAtMs) {
+                            "Resetting incomplete ACP binary fragments before text frame from " +
+                                "'${receivingSession.environmentId}' generation=${receivingSession.generation.value}"
+                        }
+                        acpAssembler.reset()
+                    }
+                }
+
+                else -> continue
+            }
+
+            val controlFrame = try {
+                wsConverter.deserialize<EnvironmentControlFrame>(frame)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                wsSessionLogger.warn {
+                    "Ignoring malformed control frame from '${receivingSession.environmentId}' " +
+                        "generation=${receivingSession.generation.value}: ${describeEnvironmentFrameFailure(failure)}"
+                }
+                continue
+            }
+
+            when (controlFrame) {
+                is EnvironmentControlFrame.Heartbeat -> {
+                    val isCurrent = synchronized(hub.stateLock) {
+                        !receivingSession.closed &&
+                            hub.liveSessions[receivingSession.environmentId] === receivingSession &&
+                            controlFrame.generation == receivingSession.generation
+                    }
+                    if (!isCurrent) {
+                        wsSessionLogger.warn {
+                            "Dropping stale Heartbeat from '${receivingSession.environmentId}' " +
+                                "frameGen=${controlFrame.generation} activeGen=${receivingSession.generation}"
+                        }
+                        continue
+                    }
+                    hub.updateLiveHeartbeatInMemory(receivingSession.environmentId, receivingSession.generation, receivedAtMs)
+                    if (hub.shouldPersistEnvironmentHeartbeat(receivingSession.environmentId, receivedAtMs)) {
+                        val heartbeatInstant = Instant.fromEpochMilliseconds(receivedAtMs)
+                        launch(hub.tokenStore.ioDispatcher) {
+                            try {
+                                hub.tokenStore.updateEnvironmentHeartbeat(receivingSession.environmentId, heartbeatInstant)
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: Exception) {
+                                wsSessionLogger.warn(failure.forDiagnosticLog()) {
+                                    "Could not persist heartbeat for '${receivingSession.environmentId}' " +
+                                        "generation=${receivingSession.generation.value}."
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            is EnvironmentControlFrame.AgentDraining -> {
-                val isCurrent = synchronized(hub.stateLock) {
-                    !receivingSession.closed &&
-                        hub.liveSessions[receivingSession.environmentId] === receivingSession &&
-                        controlFrame.generation == receivingSession.generation
-                }
-                if (!isCurrent) {
-                    wsSessionLogger.warn {
-                        "Dropping stale AgentDraining from '${receivingSession.environmentId}' " +
-                            "frameGen=${controlFrame.generation} activeGen=${receivingSession.generation}"
+                is EnvironmentControlFrame.AgentDraining -> {
+                    val isCurrent = synchronized(hub.stateLock) {
+                        !receivingSession.closed &&
+                            hub.liveSessions[receivingSession.environmentId] === receivingSession &&
+                            controlFrame.generation == receivingSession.generation
                     }
-                    continue
+                    if (!isCurrent) {
+                        wsSessionLogger.warn {
+                            "Dropping stale AgentDraining from '${receivingSession.environmentId}' " +
+                                "frameGen=${controlFrame.generation} activeGen=${receivingSession.generation}"
+                        }
+                        continue
+                    }
+                    val reason = controlFrame.reason?.takeIf(String::isNotBlank)
+                        ?.let { "Agent is draining: ${it.protectEnvironmentDiagnostic().boundDiagnostic()}" }
+                    wsSessionLogger.info {
+                        "Environment '${receivingSession.environmentId}' generation=${receivingSession.generation} " +
+                            "${reason?.singleLineDiagnostic() ?: "is draining."}"
+                    }
+                    hub.detachSession(receivingSession, DisconnectReason.AgentDraining, reason)
+                    break
                 }
-                val reason = controlFrame.reason?.takeIf(String::isNotBlank)
-                    ?.let { "Agent is draining: ${it.protectEnvironmentDiagnostic().boundDiagnostic()}" }
-                wsSessionLogger.info {
-                    "Environment '${receivingSession.environmentId}' generation=${receivingSession.generation} " +
-                        "${reason?.singleLineDiagnostic() ?: "is draining."}"
-                }
-                hub.detachSession(receivingSession, DisconnectReason.AgentDraining, reason)
-                break
-            }
 
-            is EnvironmentControlFrame.CallResult -> {
-                val completion = synchronized(hub.stateLock) {
-                    if (receivingSession.closed ||
-                        hub.liveSessions[receivingSession.environmentId] !== receivingSession ||
-                        controlFrame.generation != receivingSession.generation
-                    ) {
-                        return@synchronized null
+                is EnvironmentControlFrame.CallResult -> {
+                    val completion = synchronized(hub.stateLock) {
+                        if (receivingSession.closed ||
+                            hub.liveSessions[receivingSession.environmentId] !== receivingSession ||
+                            controlFrame.generation != receivingSession.generation
+                        ) {
+                            return@synchronized null
+                        }
+                        val handle = receivingSession.pendingCalls[controlFrame.callId]
+                        if (handle == null ||
+                            handle.ownerSession !== receivingSession ||
+                            handle.generation != controlFrame.generation
+                        ) {
+                            return@synchronized null
+                        }
+                        receivingSession.pendingCalls.remove(controlFrame.callId)
+                        val terminalState = outcomeToRemoteCallState(controlFrame.outcome)
+                        handle to terminalState
                     }
-                    val handle = receivingSession.pendingCalls[controlFrame.callId]
-                    if (handle == null ||
-                        handle.ownerSession !== receivingSession ||
-                        handle.generation != controlFrame.generation
-                    ) {
-                        return@synchronized null
+                    if (completion == null) {
+                        wsSessionLogger.warn {
+                            "Dropping stale, forged, or duplicate CallResult callId=${controlFrame.callId} " +
+                                "generation=${controlFrame.generation} env='${receivingSession.environmentId}'"
+                        }
+                    } else {
+                        val (handle, terminalState) = completion
+                        handle.deferred.complete(terminalState)
                     }
-                    receivingSession.pendingCalls.remove(controlFrame.callId)
-                    val terminalState = outcomeToRemoteCallState(controlFrame.outcome)
-                    handle to terminalState
                 }
-                if (completion == null) {
-                    wsSessionLogger.warn {
-                        "Dropping stale, forged, or duplicate CallResult callId=${controlFrame.callId} " +
-                            "generation=${controlFrame.generation} env='${receivingSession.environmentId}'"
-                    }
-                } else {
-                    val (handle, terminalState) = completion
-                    handle.deferred.complete(terminalState)
+
+                is EnvironmentControlFrame.McpStdioStatePush -> hub.stdioMcp.accept(receivingSession, controlFrame)
+                is EnvironmentControlFrame.AcpBridgeStatePush -> hub.acceptAcpState(receivingSession, controlFrame)
+
+                is EnvironmentControlFrame.AgentHello,
+                is EnvironmentControlFrame.BackendWelcome,
+                is EnvironmentControlFrame.HandshakeRejected,
+                is EnvironmentControlFrame.DispatchCall,
+                is EnvironmentControlFrame.CancelCall,
+                is EnvironmentControlFrame.McpStdioConfigSync,
+                is EnvironmentControlFrame.AcpBridgeOpen,
+                is EnvironmentControlFrame.AcpBridgeClose,
+                -> wsSessionLogger.warn {
+                    "Ignoring unexpected control frame ${controlFrame::class.simpleName} " +
+                        "from '${receivingSession.environmentId}' generation=${receivingSession.generation}"
                 }
-            }
-
-            is EnvironmentControlFrame.McpStdioStatePush -> hub.stdioMcp.accept(receivingSession, controlFrame)
-            is EnvironmentControlFrame.AcpStreamChunk -> hub.acceptAcpChunk(receivingSession, controlFrame)
-            is EnvironmentControlFrame.AcpBridgeStatePush -> hub.acceptAcpState(receivingSession, controlFrame)
-
-            is EnvironmentControlFrame.AgentHello,
-            is EnvironmentControlFrame.BackendWelcome,
-            is EnvironmentControlFrame.HandshakeRejected,
-            is EnvironmentControlFrame.DispatchCall,
-            is EnvironmentControlFrame.CancelCall,
-            is EnvironmentControlFrame.McpStdioConfigSync,
-            is EnvironmentControlFrame.AcpBridgeOpen,
-            is EnvironmentControlFrame.AcpBridgeClose,
-            -> wsSessionLogger.warn {
-                "Ignoring unexpected control frame ${controlFrame::class.simpleName} " +
-                    "from '${receivingSession.environmentId}' generation=${receivingSession.generation}"
             }
         }
+    } finally {
+        acpAssembler.reset()
     }
 }
 

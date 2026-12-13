@@ -178,11 +178,6 @@ class EnvironmentControlFramesTest {
                 generation = gen,
                 bridgeId = "bridge-1",
             ),
-            EnvironmentControlFrame.AcpStreamChunk(
-                generation = gen,
-                bridgeId = "bridge-1",
-                dataBase64 = "eyJqc29ucnBjIjoiMi4wIn0K",
-            ),
             EnvironmentControlFrame.AcpBridgeStatePush(
                 generation = gen,
                 bridgeId = "bridge-1",
@@ -463,5 +458,19 @@ class EnvironmentControlFramesTest {
             conflict,
             EnvironmentControlJson.decodeFromString<TerminalReportConflictResponse>(EnvironmentControlJson.encodeToString(conflict)),
         )
+
+        assertEquals("X-Kodex-Terminal-Offset", TerminalReportOffsetHeader)
+        assertEquals("X-Kodex-Terminal-Exit-Code", TerminalReportExitCodeHeader)
+        assertEquals(262_144, MaxTerminalReportWireBodyBytes)
+        assertEquals(131_072, MaxTerminalReportDecodedBytes)
+    }
+
+    @Test
+    fun legacyAcpStreamChunkJsonIsRejected() {
+        assertFailsWith<SerializationException> {
+            EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(
+                """{"frame_type":"acp_stream_chunk","generation":1,"bridgeId":"b1","dataBase64":"YWFh"}""",
+            )
+        }
     }
 }

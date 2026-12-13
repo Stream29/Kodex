@@ -4,7 +4,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 
 /**
- * Stateful byte-stream line reassembler for chunked `AcpStreamChunk` payloads.
+ * Stateful byte-stream line reassembler for chunked ACP binary stream payloads.
  *
  * Splits strictly on `\n` (stripping optional trailing `\r`) so arbitrarily large
  * JSON-RPC lines or multi-byte UTF-8 characters split across chunk boundaries

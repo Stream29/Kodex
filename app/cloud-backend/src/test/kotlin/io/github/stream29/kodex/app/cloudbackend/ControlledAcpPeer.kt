@@ -1,6 +1,11 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.acp.backend.AcpStreamLineDecoder
 import io.github.stream29.kodex.acp.contract.AcpContractJson
+import io.github.stream29.kodex.env.protocol.AcpBinaryEncoding
+import io.github.stream29.kodex.env.protocol.AcpBinaryFragmentAssembler
+import io.github.stream29.kodex.env.protocol.AcpBinaryFrameDecodeResult
+import io.github.stream29.kodex.env.protocol.AcpStreamMaxChunkBytes
 import io.github.stream29.kodex.env.protocol.AcpBridgeState
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
@@ -11,6 +16,10 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.encodeAcpBinaryFrame
+import io.github.stream29.kodex.utils.zlib.ZlibFormat
+import io.github.stream29.kodex.utils.zlib.compressBlockIfBeneficialSuspending
+import io.github.stream29.kodex.utils.zlib.decompressBlockSuspending
 import io.ktor.client.plugins.websocket.DefaultClientWebSocketSession
 import io.ktor.client.plugins.websocket.WebSockets
 import io.ktor.client.plugins.websocket.webSocket
@@ -29,9 +38,7 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
-import java.util.Base64
 import java.io.File
-import kotlin.test.assertTrue
 
 /** An ACP v1 endpoint with explicitly controlled prompt replies, over the actual environment socket. */
 internal class ControlledAcpPeer(
@@ -69,28 +76,55 @@ internal class ControlledAcpPeer(
                 val welcome = receiveControl() as EnvironmentControlFrame.BackendWelcome
                 generation = welcome.connectionGeneration
                 val reader = launch {
-                    while (true) {
-                        when (val frame = receiveControl()) {
-                            is EnvironmentControlFrame.AcpBridgeOpen -> {
-                                bridgeOpens.send(frame)
-                                sendControl(EnvironmentControlFrame.AcpBridgeStatePush(generation, frame.bridgeId, AcpBridgeState.Ready))
-                            }
-                            is EnvironmentControlFrame.AcpStreamChunk ->
-                                onRequest(frame.bridgeId, Base64.getDecoder().decode(frame.dataBase64).decodeToString())
-                            is EnvironmentControlFrame.DispatchCall -> {
-                                val result = when (val op = frame.operation) {
-                                    is EnvironmentOperation.ScanEnvironmentContext ->
-                                        EnvironmentOperationResult.EnvironmentContextScanned(op.workingDirectory, emptyList())
-                                    is EnvironmentOperation.StatFile ->
-                                        fixtureDirectoryStat(if (op.path == "~") "/fixture" else op.path)
-                                    else -> error("Unexpected environment operation $op")
+                    val assembler = AcpBinaryFragmentAssembler()
+                    val decoders = mutableMapOf<String, AcpStreamLineDecoder>()
+                    for (raw in socket.incoming) {
+                        when (raw) {
+                            is Frame.Ping, is Frame.Pong -> continue
+                            is Frame.Binary -> {
+                                val decoded = assembler.accept(raw.data, raw.fin) ?: continue
+                                val valid = decoded as? AcpBinaryFrameDecodeResult.Valid
+                                    ?: error("Unexpected invalid binary ACP frame: $decoded")
+                                val bin = valid.frame
+                                val payload = when (bin.encoding) {
+                                    AcpBinaryEncoding.Identity -> bin.payload
+                                    AcpBinaryEncoding.Zlib -> decompressBlockSuspending(
+                                        bin.payload,
+                                        ZlibFormat.Zlib,
+                                        AcpStreamMaxChunkBytes,
+                                    )
                                 }
-                                sendControl(EnvironmentControlFrame.CallResult(frame.callId, generation, EnvironmentCallOutcome.Succeeded(result)))
+                                val decoder = decoders.getOrPut(bin.bridgeId) { AcpStreamLineDecoder() }
+                                for (line in decoder.feed(payload)) {
+                                    onRequest(bin.bridgeId, line)
+                                }
                             }
-                            is EnvironmentControlFrame.Heartbeat -> sendControl(frame)
-                            is EnvironmentControlFrame.AcpBridgeClose -> bridgeCloses.send(frame)
-                            is EnvironmentControlFrame.McpStdioConfigSync -> Unit
-                            else -> error("Unexpected environment frame $frame")
+                            is Frame.Text -> {
+                                when (val frame = EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(raw.readText())) {
+                                    is EnvironmentControlFrame.AcpBridgeOpen -> {
+                                        bridgeOpens.send(frame)
+                                        sendControl(EnvironmentControlFrame.AcpBridgeStatePush(generation, frame.bridgeId, AcpBridgeState.Ready))
+                                    }
+                                    is EnvironmentControlFrame.DispatchCall -> {
+                                        val result = when (val op = frame.operation) {
+                                            is EnvironmentOperation.ScanEnvironmentContext ->
+                                                EnvironmentOperationResult.EnvironmentContextScanned(op.workingDirectory, emptyList())
+                                            is EnvironmentOperation.StatFile ->
+                                                fixtureDirectoryStat(if (op.path == "~") "/fixture" else op.path)
+                                            else -> error("Unexpected environment operation $op")
+                                        }
+                                        sendControl(EnvironmentControlFrame.CallResult(frame.callId, generation, EnvironmentCallOutcome.Succeeded(result)))
+                                    }
+                                    is EnvironmentControlFrame.Heartbeat -> sendControl(frame)
+                                    is EnvironmentControlFrame.AcpBridgeClose -> {
+                                        decoders.remove(frame.bridgeId)
+                                        bridgeCloses.send(frame)
+                                    }
+                                    is EnvironmentControlFrame.McpStdioConfigSync -> Unit
+                                    else -> error("Unexpected environment frame $frame")
+                                }
+                            }
+                            else -> continue
                         }
                     }
                 }
@@ -107,7 +141,6 @@ internal class ControlledAcpPeer(
     }
 
     private suspend fun onRequest(bridgeId: String, line: String) {
-        assertTrue(line.endsWith("\n"), "Fixture expects small ACP messages that fit one chunk")
         val request = Request(bridgeId, AcpContractJson.parseToJsonElement(line).jsonObject)
         when (request.method) {
             "initialize" -> reply(request, buildJsonObject {
@@ -191,9 +224,20 @@ internal class ControlledAcpPeer(
         put("result", result)
     })
 
-    private suspend fun sendJson(bridgeId: String, value: JsonObject) = sendControl(
-        EnvironmentControlFrame.AcpStreamChunk(generation, bridgeId, Base64.getEncoder().encodeToString("$value\n".encodeToByteArray())),
-    )
+    private suspend fun sendJson(bridgeId: String, value: JsonObject) {
+        val raw = "$value\n".encodeToByteArray()
+        for (offset in raw.indices step AcpStreamMaxChunkBytes) {
+            val slice = raw.copyOfRange(offset, minOf(raw.size, offset + AcpStreamMaxChunkBytes))
+            val encoded = compressBlockIfBeneficialSuspending(slice, ZlibFormat.Zlib)
+            val wire = encodeAcpBinaryFrame(
+                generation = generation,
+                bridgeId = bridgeId,
+                encoding = if (encoded.compressed) AcpBinaryEncoding.Zlib else AcpBinaryEncoding.Identity,
+                payload = encoded.bytes,
+            )
+            socket.send(Frame.Binary(fin = true, data = wire))
+        }
+    }
 
     private suspend fun sendControl(frame: EnvironmentControlFrame) =
         socket.send(Frame.Text(EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(frame)))

@@ -65,10 +65,16 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.RemoteStdioMcpState
 import io.github.stream29.kodex.env.protocol.StdioMcpSpec
+import io.github.stream29.kodex.env.protocol.AcpBinaryEncoding
 import io.github.stream29.kodex.env.protocol.TerminalReportConflictResponse
+import io.github.stream29.kodex.env.protocol.TerminalReportExitCodeHeader
+import io.github.stream29.kodex.env.protocol.TerminalReportOffsetHeader
 import io.github.stream29.kodex.env.protocol.TerminalReportRequest
 import io.github.stream29.kodex.env.protocol.TerminalReportResponse
 import io.github.stream29.kodex.env.protocol.TokenRole
+import io.github.stream29.kodex.env.protocol.encodeAcpBinaryFrame
+import io.github.stream29.kodex.utils.zlib.ZlibFormat
+import io.github.stream29.kodex.utils.zlib.compressBlock
 import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
@@ -106,6 +112,7 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.content.ByteArrayContent
 import io.ktor.http.contentType
 import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
@@ -137,8 +144,8 @@ import kotlinx.serialization.json.put
 import java.io.File
 import java.nio.file.Files
 import java.util.UUID
-import java.util.Base64
 import kotlin.random.Random
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -529,7 +536,7 @@ val cloudRemoteDispatchUnitTest by testSuite(compartment = { TestCompartment.Rea
         assertNull(mismatchedAgentHelloProtocolVersion("not-json", expectedProtocolVersion = "0.15.0"))
     }
 
-    test("B2 AgentSessionOutgoing prioritizes coalesced heartbeats, enforces ACP backpressure/tail-barrier/anti-starvation, and reports unsent calls on close") {
+    test("B2 AgentSessionOutgoing prioritizes coalesced heartbeats, enforces binary ACP backpressure/tail-barrier/sealing/anti-starvation, and reclaims quota on drain/urgent/close") {
         val gen = ConnectionGeneration(7L)
         val outgoing = AgentSessionOutgoing(
             generation = gen,
@@ -544,15 +551,22 @@ val cloudRemoteDispatchUnitTest by testSuite(compartment = { TestCompartment.Rea
             generation = gen,
             operation = EnvironmentOperation.StatFile("/work"),
         )
-        val acpChunk1 = EnvironmentControlFrame.AcpStreamChunk(gen, "b-1", "YWFh")
+        val acpWire1 = encodeAcpBinaryFrame(gen, "b-1", AcpBinaryEncoding.Identity, "aaa".encodeToByteArray())
         assertEquals(ControlEnqueueResult.Enqueued, outgoing.tryEnqueueControl(dispatch1))
-        assertTrue(outgoing.sendAcpChunk(acpChunk1))
+        assertTrue(outgoing.sendAcpBinaryFrame("b-1", acpWire1))
+        assertEquals(acpWire1.size.toLong(), outgoing.acpDataQueuedBytesForTest())
+        assertEquals(1, outgoing.acpDataQueuedFramesForTest())
         outgoing.requestHeartbeat(100L)
         outgoing.requestHeartbeat(250L)
 
-        assertEquals(EnvironmentControlFrame.Heartbeat(gen, 250L), outgoing.nextFrameOrNull())
-        assertEquals(dispatch1, outgoing.nextFrameOrNull())
-        assertEquals(acpChunk1, outgoing.nextFrameOrNull())
+        assertEquals(OutboundWsItem.Control(EnvironmentControlFrame.Heartbeat(gen, 250L)), outgoing.nextItemOrNull())
+        assertEquals(OutboundWsItem.Control(dispatch1), outgoing.nextItemOrNull())
+        val firstAcp = assertIs<OutboundWsItem.AcpData>(outgoing.nextItemOrNull())
+        assertEquals("b-1", firstAcp.bridgeId)
+        assertTrue(firstAcp.frame.fin)
+        assertContentEquals(acpWire1, firstAcp.frame.data)
+        assertEquals(0L, outgoing.acpDataQueuedBytesForTest())
+        assertEquals(0, outgoing.acpDataQueuedFramesForTest())
 
         // 2. McpStdioConfigSync -> McpCallTool order + sync coalescing even under saturated control budget.
         val largeDispatch = EnvironmentControlFrame.DispatchCall(
@@ -563,7 +577,7 @@ val cloudRemoteDispatchUnitTest by testSuite(compartment = { TestCompartment.Rea
         assertEquals(ControlEnqueueResult.Enqueued, outgoing.tryEnqueueControl(largeDispatch))
         assertTrue(outgoing.enqueueConfigSync(EnvironmentControlFrame.McpStdioConfigSync(gen, 2L, mapOf("s" to StdioMcpSpec("old")))))
         assertTrue(outgoing.enqueueConfigSync(EnvironmentControlFrame.McpStdioConfigSync(gen, 3L, mapOf("s" to StdioMcpSpec("new")))))
-        assertEquals(largeDispatch, outgoing.nextFrameOrNull())
+        assertEquals(OutboundWsItem.Control(largeDispatch), outgoing.nextItemOrNull())
 
         val mcpCall = EnvironmentControlFrame.DispatchCall(
             callId = ExecutionCallId("c-mcp"),
@@ -571,28 +585,39 @@ val cloudRemoteDispatchUnitTest by testSuite(compartment = { TestCompartment.Rea
             operation = EnvironmentOperation.McpCallTool("s", "echo", buildJsonObject {}),
         )
         assertEquals(ControlEnqueueResult.Enqueued, outgoing.tryEnqueueControl(mcpCall))
-        val syncFrame = assertIs<EnvironmentControlFrame.McpStdioConfigSync>(outgoing.nextFrameOrNull())
+        val syncFrame = assertIs<EnvironmentControlFrame.McpStdioConfigSync>(
+            assertIs<OutboundWsItem.Control>(outgoing.nextItemOrNull()).frame,
+        )
         assertEquals(3L, syncFrame.revision)
         assertEquals("new", syncFrame.servers.getValue("s").command)
-        assertEquals(mcpCall, outgoing.nextFrameOrNull())
+        assertEquals(OutboundWsItem.Control(mcpCall), outgoing.nextItemOrNull())
 
-        // 3. ACP bounded backpressure, normal AcpBridgeClose tail barrier, anti-starvation, and urgent close preemption.
+        // 3. ACP bounded backpressure, normal AcpBridgeClose tail barrier (even when full), bridge sealing,
+        //    anti-starvation, and urgent close preemption with quota reclamation.
         coroutineScope {
-            val chunkA = EnvironmentControlFrame.AcpStreamChunk(gen, "b-2", "QQ==")
-            val chunkB = EnvironmentControlFrame.AcpStreamChunk(gen, "b-2", "Qg==")
-            val chunkC = EnvironmentControlFrame.AcpStreamChunk(gen, "b-2", "Qw==")
-            assertTrue(outgoing.sendAcpChunk(chunkA))
-            assertTrue(outgoing.sendAcpChunk(chunkB))
+            val chunkA = encodeAcpBinaryFrame(gen, "b-2", AcpBinaryEncoding.Identity, "A".encodeToByteArray())
+            val chunkB = encodeAcpBinaryFrame(gen, "b-2", AcpBinaryEncoding.Identity, "B".encodeToByteArray())
+            val chunkC = encodeAcpBinaryFrame(gen, "b-2", AcpBinaryEncoding.Identity, "C".encodeToByteArray())
+            assertTrue(outgoing.sendAcpBinaryFrame("b-2", chunkA))
+            assertTrue(outgoing.sendAcpBinaryFrame("b-2", chunkB))
 
-            val blockedChunk = async { outgoing.sendAcpChunk(chunkC) }
+            val blockedChunk = async { outgoing.sendAcpBinaryFrame("b-2", chunkC) }
             delay(20.milliseconds)
             assertFalse(blockedChunk.isCompleted, "3rd ACP chunk must wait for acpDataOutgoing capacity")
 
-            assertEquals(chunkA, outgoing.nextFrameOrNull())
+            val poppedA = assertIs<OutboundWsItem.AcpData>(outgoing.nextItemOrNull())
+            assertContentEquals(chunkA, poppedA.frame.data)
             assertTrue(withTimeout(2.seconds) { blockedChunk.await() })
 
+            // Queue is currently full (2/2 frames); normal close barrier must STILL queue at acpData tail
+            // and seal b-2 so no further chunk can be admitted after the barrier.
             val normalClose = EnvironmentControlFrame.AcpBridgeClose(gen, "b-2")
+            val barrierUtf8Bytes = EnvironmentControlJson
+                .encodeToString(EnvironmentControlFrame.serializer(), normalClose)
+                .encodeToByteArray().size.toLong()
             assertTrue(outgoing.enqueueAcpCloseBarrier(normalClose))
+            assertEquals(chunkB.size.toLong() + chunkC.size.toLong() + barrierUtf8Bytes, outgoing.acpDataQueuedBytesForTest())
+            assertFalse(outgoing.sendAcpBinaryFrame("b-2", encodeAcpBinaryFrame(gen, "b-2", AcpBinaryEncoding.Identity, "LATE".encodeToByteArray())))
 
             // Queue 9 control frames while ACP frames are pending -> anti-starvation yields an ACP frame after 8 controls.
             val burstControl = List(9) { idx ->
@@ -604,25 +629,33 @@ val cloudRemoteDispatchUnitTest by testSuite(compartment = { TestCompartment.Rea
             }
             burstControl.forEach { assertTrue(outgoing.enqueuePriorityControl(it)) }
 
-            val drained = List(12) { checkNotNull(outgoing.nextFrameOrNull()) }
+            val drained = List(12) { checkNotNull(outgoing.nextItemOrNull()) }
             for (i in 0 until 8) {
-                assertEquals(burstControl[i], drained[i])
+                assertEquals(OutboundWsItem.Control(burstControl[i]), drained[i])
             }
-            assertEquals(chunkB, drained[8], "Anti-starvation must serve ACP after 8 consecutive control writes")
-            assertEquals(burstControl[8], drained[9])
-            assertEquals(chunkC, drained[10])
-            assertEquals(normalClose, drained[11], "Normal AcpBridgeClose must not overtake earlier ACP chunks")
+            assertContentEquals(chunkB, assertIs<OutboundWsItem.AcpData>(drained[8]).frame.data, "Anti-starvation must serve ACP after 8 consecutive control writes")
+            assertEquals(OutboundWsItem.Control(burstControl[8]), drained[9])
+            assertContentEquals(chunkC, assertIs<OutboundWsItem.AcpData>(drained[10]).frame.data)
+            val barrierItem = assertIs<OutboundWsItem.AcpCloseBarrier>(drained[11])
+            assertEquals(normalClose, barrierItem.controlFrame, "Normal AcpBridgeClose must not overtake earlier ACP chunks")
+            assertEquals(0L, outgoing.acpDataQueuedBytesForTest())
+            assertEquals(0, outgoing.acpDataQueuedFramesForTest())
 
-            // Urgent close on controlOutgoing preempts queued ACP chunks.
-            val trailingChunk = EnvironmentControlFrame.AcpStreamChunk(gen, "b-3", "RA==")
+            // Urgent close on controlOutgoing preempts queued ACP chunks and discards unsent data for the failed bridge,
+            // while preserving queued chunks for healthy sibling bridges.
+            val failedChunk = encodeAcpBinaryFrame(gen, "b-3", AcpBinaryEncoding.Identity, "D".encodeToByteArray())
+            val siblingChunk = encodeAcpBinaryFrame(gen, "b-4", AcpBinaryEncoding.Identity, "E".encodeToByteArray())
             val urgentClose = EnvironmentControlFrame.AcpBridgeClose(gen, "b-3")
-            assertTrue(outgoing.sendAcpChunk(trailingChunk))
-            assertTrue(outgoing.enqueuePriorityControl(urgentClose))
-            assertEquals(urgentClose, outgoing.nextFrameOrNull())
-            assertEquals(trailingChunk, outgoing.nextFrameOrNull())
+            assertTrue(outgoing.sendAcpBinaryFrame("b-3", failedChunk))
+            assertTrue(outgoing.sendAcpBinaryFrame("b-4", siblingChunk))
+            assertTrue(outgoing.enqueueUrgentAcpClose(urgentClose))
+            assertEquals(siblingChunk.size.toLong(), outgoing.acpDataQueuedBytesForTest())
+            assertEquals(OutboundWsItem.Control(urgentClose), outgoing.nextItemOrNull())
+            assertContentEquals(siblingChunk, assertIs<OutboundWsItem.AcpData>(outgoing.nextItemOrNull()).frame.data)
+            assertEquals(0L, outgoing.acpDataQueuedBytesForTest())
         }
 
-        // 4. closeAndCollectUnsentCallIds returns only DispatchCalls still queued when closed.
+        // 4. closeAndCollectUnsentCallIds returns only DispatchCalls still queued when closed and clears all quotas.
         val sentCall = EnvironmentControlFrame.DispatchCall(
             callId = ExecutionCallId("c-popped"),
             generation = gen,
@@ -635,10 +668,11 @@ val cloudRemoteDispatchUnitTest by testSuite(compartment = { TestCompartment.Rea
         )
         assertTrue(outgoing.enqueuePriorityControl(sentCall))
         assertTrue(outgoing.enqueuePriorityControl(unsentCall))
-        assertEquals(sentCall, outgoing.nextFrameOrNull())
+        assertEquals(OutboundWsItem.Control(sentCall), outgoing.nextItemOrNull())
         val unsent = outgoing.closeAndCollectUnsentCallIds()
         assertEquals(setOf(unsentCall.callId), unsent)
-        assertNull(outgoing.nextFrameOrNull())
+        assertEquals(0L, outgoing.acpDataQueuedBytesForTest())
+        assertNull(outgoing.nextItemOrNull())
     }
 }
 
@@ -1573,30 +1607,20 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     assertEquals("/repo/AGENTS.md", scanRes.value.files.single().path)
                     responder.join()
 
-                    // 6. Ordered HTTP terminal reporting enforces env ownership (403), offset match (409), and exit transition
+                    // 6. Ordered HTTP terminal reporting (binary octet-stream + gzip + transitional JSON dual-read)
                     val reportUrl = "$baseHttp$AgentTerminalReportPathPrefix/${termRef.value}/report"
-                    val payloadB64 = java.util.Base64.getEncoder().encodeToString("hello world\n".encodeToByteArray())
+                    val firstBytes = "hello world\n".encodeToByteArray()
                     val forbiddenResp = httpClient.post(reportUrl) {
                         header(HttpHeaders.Authorization, "Bearer ${otherAgentTok.plaintextToken}")
-                        contentType(ContentType.Application.Json)
-                        setBody(
-                            EnvironmentControlJson.encodeToString(
-                                TerminalReportRequest.serializer(),
-                                TerminalReportRequest(offset = 0uL, dataBase64 = payloadB64),
-                            ),
-                        )
+                        header(TerminalReportOffsetHeader, "0")
+                        setBody(ByteArrayContent(firstBytes, ContentType.Application.OctetStream))
                     }
                     assertEquals(HttpStatusCode.Forbidden, forbiddenResp.status)
 
                     val chunkResp = httpClient.post(reportUrl) {
                         header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
-                        contentType(ContentType.Application.Json)
-                        setBody(
-                            EnvironmentControlJson.encodeToString(
-                                TerminalReportRequest.serializer(),
-                                TerminalReportRequest(offset = 0uL, dataBase64 = payloadB64),
-                            ),
-                        )
+                        header(TerminalReportOffsetHeader, "0")
+                        setBody(ByteArrayContent(firstBytes, ContentType.Application.OctetStream))
                     }
                     assertEquals(HttpStatusCode.OK, chunkResp.status)
                     val chunkAck = EnvironmentControlJson.decodeFromString(
@@ -1605,37 +1629,50 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     )
                     assertEquals(12uL, chunkAck.acceptedOffset)
 
+                    // Gzip-compressed binary chunk advances offset by uncompressed length.
+                    val gzipPlain = "compressed-line\n".repeat(40).encodeToByteArray()
+                    val gzipBody = compressBlock(gzipPlain, ZlibFormat.Gzip)
+                    val gzipResp = httpClient.post(reportUrl) {
+                        header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
+                        header(TerminalReportOffsetHeader, "12")
+                        header(HttpHeaders.ContentEncoding, "gzip")
+                        setBody(ByteArrayContent(gzipBody, ContentType.Application.OctetStream))
+                    }
+                    assertEquals(HttpStatusCode.OK, gzipResp.status)
+                    val gzipAck = EnvironmentControlJson.decodeFromString(
+                        TerminalReportResponse.serializer(),
+                        gzipResp.bodyAsText(),
+                    )
+                    val afterGzipOffset = 12uL + gzipPlain.size.toULong()
+                    assertEquals(afterGzipOffset, gzipAck.acceptedOffset)
+
                     val conflictResp = httpClient.post(reportUrl) {
                         header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
-                        contentType(ContentType.Application.Json)
-                        setBody(
-                            EnvironmentControlJson.encodeToString(
-                                TerminalReportRequest.serializer(),
-                                TerminalReportRequest(offset = 99uL),
-                            ),
-                        )
+                        header(TerminalReportOffsetHeader, (afterGzipOffset + 99uL).toString())
+                        setBody(ByteArrayContent(ByteArray(0), ContentType.Application.OctetStream))
                     }
                     assertEquals(HttpStatusCode.Conflict, conflictResp.status)
                     val conflictBody = EnvironmentControlJson.decodeFromString(
                         TerminalReportConflictResponse.serializer(),
                         conflictResp.bodyAsText(),
                     )
-                    assertEquals(12uL, conflictBody.expectedOffset)
+                    assertEquals(afterGzipOffset, conflictBody.expectedOffset)
 
+                    // Transitional legacy JSON tail/exit dual-read still works during rolling upgrade.
                     val exitResp = httpClient.post(reportUrl) {
                         header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
                         contentType(ContentType.Application.Json)
                         setBody(
                             EnvironmentControlJson.encodeToString(
                                 TerminalReportRequest.serializer(),
-                                TerminalReportRequest(offset = 12uL, exitCode = 0),
+                                TerminalReportRequest(offset = afterGzipOffset, exitCode = 0),
                             ),
                         )
                     }
                     assertEquals(HttpStatusCode.OK, exitResp.status)
                     val details = checkNotNull(terminalStore.getDetails(termRef))
                     assertEquals(TerminalLifecycle.Exited(0), details.lifecycle)
-                    assertEquals(12uL, details.totalByteCount)
+                    assertEquals(afterGzipOffset, details.totalByteCount)
                 } finally {
                     runCatching { agentWs.close() }
                 }
@@ -2422,16 +2459,12 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     }
                     assertNotNull(cliRegistry.verify(bgPlaintext))
 
-                    // HTTP exit report terminates the terminal and immediately revokes its AgentCli credential.
+                    // HTTP binary exit report terminates the terminal and immediately revokes its AgentCli credential.
                     val exitResp = httpClient.post("$baseHttp$AgentTerminalReportPathPrefix/${bgRef.value}/report") {
                         header(HttpHeaders.Authorization, "Bearer ${agentTok.plaintextToken}")
-                        contentType(ContentType.Application.Json)
-                        setBody(
-                            EnvironmentControlJson.encodeToString(
-                                TerminalReportRequest.serializer(),
-                                TerminalReportRequest(offset = 0uL, exitCode = 0),
-                            ),
-                        )
+                        header(TerminalReportOffsetHeader, "0")
+                        header(TerminalReportExitCodeHeader, "0")
+                        setBody(ByteArrayContent(ByteArray(0), ContentType.Application.OctetStream))
                     }
                     assertEquals(HttpStatusCode.OK, exitResp.status)
                     withTimeout(5.seconds) {

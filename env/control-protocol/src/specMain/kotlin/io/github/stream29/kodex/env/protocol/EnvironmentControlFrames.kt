@@ -208,15 +208,6 @@ public sealed interface EnvironmentControlFrame {
         public val bridgeId: String,
     ) : EnvironmentControlFrame
 
-    /** Bidirectional chunked raw byte stream frame for ACP stdio NDJSON-RPC (reassembled by `\n`). */
-    @Serializable
-    @SerialName("acp_stream_chunk")
-    public data class AcpStreamChunk(
-        public val generation: ConnectionGeneration,
-        public val bridgeId: String,
-        public val dataBase64: String,
-    ) : EnvironmentControlFrame
-
     /** Asynchronous bridge lifecycle notification pushed by the Environment Agent. */
     @Serializable
     @SerialName("acp_bridge_state_push")
