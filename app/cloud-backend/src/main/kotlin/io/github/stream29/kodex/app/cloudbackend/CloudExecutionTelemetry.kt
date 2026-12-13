@@ -289,6 +289,11 @@ internal fun CloudTelemetry.modelTransportObserver() = OpenAiTransportObserver {
                     result.requestId?.let { attempt.setAttribute("upstream.x_request_id", it) }
                     result.oaiRequestId?.let { attempt.setAttribute("upstream.x_oai_request_id", it) }
                     result.cfRay?.let { attempt.setAttribute("upstream.cf_ray", it) }
+                    result.requestRawBytes?.let { attempt.setAttribute("kodex.http.request.raw_bytes", it) }
+                    result.requestEncodedBytes?.let { attempt.setAttribute("kodex.http.request.encoded_bytes", it) }
+                    result.requestEncoding?.let { attempt.setAttribute("kodex.http.request.encoding", it) }
+                    result.responseEncoding?.let { attempt.setAttribute("kodex.http.response.encoding", it) }
+                    result.compressionDowngradeReason?.let { attempt.setAttribute("kodex.http.compression.downgrade_reason", it) }
                     attempt.recordUsage(result.usage)
                     if (result.outcome != OpenAiCallOutcome.Success && result.outcome != OpenAiCallOutcome.Cancelled) {
                         attempt.setStatus(StatusCode.ERROR)

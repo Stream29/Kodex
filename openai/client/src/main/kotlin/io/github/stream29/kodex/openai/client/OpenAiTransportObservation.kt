@@ -60,13 +60,20 @@ public data class OpenAiAttemptResult(
     val errorMessage: String? = null,
     val exceptionType: String? = null,
     val exceptionMessage: String? = null,
+    val requestRawBytes: Long? = null,
+    val requestEncodedBytes: Long? = null,
+    val requestEncoding: String? = null,
+    val responseEncoding: String? = null,
+    val compressionDowngradeReason: String? = null,
 ) {
     override fun toString(): String =
         "OpenAiAttemptResult(stage=$stage, outcome=$outcome, status=$status, " +
             "errorCode=${errorCode.escaped()}, errorType=${errorType.escaped()}, errorParam=${errorParam.escaped()}, " +
             "requestId=${requestId.escaped()}, oaiRequestId=${oaiRequestId.escaped()}, cfRay=${cfRay.escaped()}, " +
             "usage=$usage, errorMessage=${errorMessage.escaped()}, exceptionType=$exceptionType, " +
-            "exceptionMessage=${exceptionMessage.escaped()})"
+            "exceptionMessage=${exceptionMessage.escaped()}, requestRawBytes=$requestRawBytes, " +
+            "requestEncodedBytes=$requestEncodedBytes, requestEncoding=$requestEncoding, " +
+            "responseEncoding=$responseEncoding, compressionDowngradeReason=$compressionDowngradeReason)"
 }
 
 private fun String?.escaped(): String? = this?.let(::escapeOpenAiDiagnosticText)
@@ -115,12 +122,55 @@ internal class ObservedOpenAiCall(private val observer: OpenAiCallObservation) {
         attempt = ObservedAttempt(observer.startAttempt(++count)).also { it.observer.stage(OpenAiAttemptStage.Send) }
     }
 
-    fun headers(status: Int, headers: Headers, text: OpenAiDiagnosticText) {
+    fun requestCompression(
+        rawBytes: Long,
+        encodedBytes: Long,
+        encoding: String,
+        downgradeReason: String?,
+    ) {
+        attempt?.let {
+            it.requestRawBytes = rawBytes
+            it.requestEncodedBytes = encodedBytes
+            it.requestEncoding = encoding.takeIf(OpenAiHttpEncoding.Known::contains)
+            it.compressionDowngradeReason = downgradeReason
+        }
+    }
+
+    fun compressionDowngrade(reason: String) {
+        attempt?.let {
+            it.compressionDowngradeReason = reason
+        }
+    }
+
+    fun headers(
+        status: Int,
+        headers: Headers,
+        text: OpenAiDiagnosticText,
+        readResponseEncoding: Boolean = false,
+    ) {
         attempt?.let {
             it.status = status
             it.requestId = headers["x-request-id"]?.takeIf(String::isNotEmpty)?.let(text::clean)
             it.oaiRequestId = headers["x-oai-request-id"]?.takeIf(String::isNotEmpty)?.let(text::clean)
             it.cfRay = headers["cf-ray"]?.takeIf(String::isNotEmpty)?.let(text::clean)
+            it.responseEncoding = if (readResponseEncoding) {
+                headers[InternalResponseEncodingMarkerHeader]
+                    ?.takeIf(OpenAiHttpEncoding.Known::contains)
+            } else {
+                null
+            }
+            it.stage = OpenAiAttemptStage.ResponseHeaders
+            it.observer.stage(it.stage)
+        }
+    }
+
+    fun responseEncodingFailure(failure: OpenAiResponseEncodingException, text: OpenAiDiagnosticText) {
+        attempt?.let {
+            it.status = failure.httpStatus
+            it.requestId = failure.requestId?.takeIf(String::isNotEmpty)?.let(text::clean)
+            it.oaiRequestId = failure.oaiRequestId?.takeIf(String::isNotEmpty)?.let(text::clean)
+            it.cfRay = failure.cfRay?.takeIf(String::isNotEmpty)?.let(text::clean)
+            it.responseEncoding = failure.responseEncoding?.takeIf(OpenAiHttpEncoding.Known::contains)
             it.stage = OpenAiAttemptStage.ResponseHeaders
             it.observer.stage(it.stage)
         }
@@ -175,6 +225,11 @@ internal class ObservedOpenAiCall(private val observer: OpenAiCallObservation) {
             errorMessage = diagnostic?.errorMessage,
             exceptionType = exception?.let(text::exceptionType),
             exceptionMessage = exception?.let(text::exceptionMessage),
+            requestRawBytes = current.requestRawBytes,
+            requestEncodedBytes = current.requestEncodedBytes,
+            requestEncoding = current.requestEncoding,
+            responseEncoding = current.responseEncoding,
+            compressionDowngradeReason = current.compressionDowngradeReason,
         ))
     }
 
@@ -197,4 +252,9 @@ private class ObservedAttempt(val observer: OpenAiAttemptObservation) {
     var cfRay: String? = null
     var terminal: OpenAiCallOutcome? = null
     var usage: TokenUsage? = null
+    var requestRawBytes: Long? = null
+    var requestEncodedBytes: Long? = null
+    var requestEncoding: String? = null
+    var responseEncoding: String? = null
+    var compressionDowngradeReason: String? = null
 }

@@ -1,5 +1,9 @@
 package io.github.stream29.kodex.openai.client
 
+import java.net.URI
+import java.net.URISyntaxException
+import java.util.Locale
+
 public data class OpenAiClientConfig(
     public val baseUrl: String = "https://chatgpt.com/backend-api/codex",
     public val accountBaseUrl: String = "https://chatgpt.com/backend-api",
@@ -14,6 +18,11 @@ public data class OpenAiClientConfig(
     public val imageRequestTimeoutMillis: Long = 600_000,
     /** Maximum wait for the first or next meaningful event in an ordinary Responses stream. */
     public val sseIdleTimeoutMillis: Long = DefaultSseIdleTimeoutMillis,
+    /**
+     * Explicit JVM-only per-endpoint outbound HTTP request compression overrides
+     * for `/responses` calls. Keys are normalized exact endpoints; empty by default.
+     */
+    public val requestCompressionOverrides: Map<OpenAiCompressionEndpoint, OpenAiRequestCompression> = emptyMap(),
 ) {
     init {
         require(requestTimeoutMillis > 0) {
@@ -30,6 +39,171 @@ public data class OpenAiClientConfig(
         }
         require(sseIdleTimeoutMillis > 0) {
             "sseIdleTimeoutMillis must be positive."
+        }
+        require(requestCompressionOverrides.keys.all { it.scheme == "https" || it.isLoopbackHttp }) {
+            "requestCompressionOverrides only allows HTTPS endpoints outside loopback fixtures."
+        }
+    }
+}
+
+/** Outbound HTTP request body encoding for OpenAI Responses requests. */
+public enum class OpenAiRequestCompression(
+    public val headerValue: String?,
+    public val wireName: String,
+) {
+    Identity(headerValue = null, wireName = "identity"),
+    Gzip(headerValue = "gzip", wireName = "gzip"),
+    Zstd(headerValue = "zstd", wireName = "zstd"),
+}
+
+/**
+ * Exact normalized `(scheme, host, effectivePort, basePath)` key for outbound
+ * Responses HTTP request compression policy matching.
+ *
+ * Normalizes only ASCII host case, default port (`443` for `https`, `80` for `http`),
+ * and a single trailing slash on `basePath`. Rejects userinfo, query, fragment,
+ * wildcards, and non-canonical path segments.
+ */
+public class OpenAiCompressionEndpoint private constructor(
+    public val scheme: String,
+    public val host: String,
+    public val effectivePort: Int,
+    public val basePath: String,
+) {
+    internal val isLoopbackHttp: Boolean
+        get() = scheme == "http" && (host == "127.0.0.1" || host == "localhost" || host == "[::1]")
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is OpenAiCompressionEndpoint) return false
+        return scheme == other.scheme &&
+            host == other.host &&
+            effectivePort == other.effectivePort &&
+            basePath == other.basePath
+    }
+
+    override fun hashCode(): Int {
+        var result = scheme.hashCode()
+        result = 31 * result + host.hashCode()
+        result = 31 * result + effectivePort
+        result = 31 * result + basePath.hashCode()
+        return result
+    }
+
+    override fun toString(): String =
+        "OpenAiCompressionEndpoint(scheme=$scheme, host=$host, effectivePort=$effectivePort, basePath=$basePath)"
+
+    public companion object {
+        /** Parses an HTTPS endpoint URL for client configuration overrides. */
+        public fun parse(url: String): OpenAiCompressionEndpoint =
+            parseEndpoint(url = url, allowHttp = false, allowNonLoopbackHttp = false)
+
+        /** Parses an HTTPS or loopback HTTP endpoint URL for test fixtures. */
+        internal fun parseLoopbackHttpForTest(url: String): OpenAiCompressionEndpoint =
+            parseEndpoint(url = url, allowHttp = true, allowNonLoopbackHttp = false)
+
+        /** Parses a runtime base URL for exact compression routing without failing non-matching targets. */
+        internal fun tryParseForRouting(url: String): OpenAiCompressionEndpoint? =
+            runCatching {
+                parseEndpoint(url = url, allowHttp = true, allowNonLoopbackHttp = true)
+            }.getOrNull()
+
+        private fun parseEndpoint(
+            url: String,
+            allowHttp: Boolean,
+            allowNonLoopbackHttp: Boolean,
+        ): OpenAiCompressionEndpoint {
+            require(url.isNotEmpty() && url == url.trim()) {
+                "Endpoint URL must not be empty or have surrounding whitespace."
+            }
+            require(url.none { it <= ' ' || it == '\u007F' }) {
+                "Endpoint URL must not contain whitespace or control characters."
+            }
+            require('*' !in url && '?' !in url && '#' !in url && '\\' !in url) {
+                "Endpoint URL must not contain wildcards, query, fragment, or backslashes."
+            }
+            val uri = try {
+                URI(url)
+            } catch (failure: URISyntaxException) {
+                throw IllegalArgumentException("Endpoint URL is not a valid URI.", failure)
+            }
+            require(!uri.isOpaque) { "Endpoint URL must be hierarchical." }
+            val scheme = uri.scheme?.lowercase(Locale.ROOT)
+                ?: throw IllegalArgumentException("Endpoint URL must specify a scheme.")
+            require(scheme == "https" || (allowHttp && scheme == "http")) {
+                "Endpoint URL must use HTTPS."
+            }
+            val rawAuthority = uri.rawAuthority
+                ?: throw IllegalArgumentException("Endpoint URL must specify a host.")
+            require(uri.rawUserInfo == null && '@' !in rawAuthority) {
+                "Endpoint URL must not contain userinfo."
+            }
+            require('%' !in rawAuthority) {
+                "Endpoint URL host must not contain percent-encoding."
+            }
+            val portSeparatorIndex = if (rawAuthority.startsWith('[')) {
+                val closingBracket = rawAuthority.indexOf(']')
+                require(closingBracket > 1) { "Endpoint URL has an invalid IPv6 host." }
+                if (closingBracket + 1 < rawAuthority.length) {
+                    require(rawAuthority[closingBracket + 1] == ':') {
+                        "Endpoint URL has an invalid authority after IPv6 host."
+                    }
+                    closingBracket + 1
+                } else {
+                    -1
+                }
+            } else {
+                rawAuthority.indexOf(':')
+            }
+            if (portSeparatorIndex >= 0) {
+                val rawPort = rawAuthority.substring(portSeparatorIndex + 1)
+                require(rawPort.isNotEmpty() && rawPort.all { it in '0'..'9' }) {
+                    "Endpoint URL has an invalid port."
+                }
+            }
+            val rawHost = uri.host
+                ?: throw IllegalArgumentException("Endpoint URL must specify a valid host.")
+            require(rawHost.isNotEmpty() && !rawHost.startsWith('.') && !rawHost.endsWith('.') && ".." !in rawHost) {
+                "Endpoint URL must specify a canonical host."
+            }
+            val host = rawHost.lowercase(Locale.ROOT)
+            val isLoopback = host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+            if (scheme == "http" && !allowNonLoopbackHttp) {
+                require(isLoopback) {
+                    "HTTP endpoint overrides are only allowed for loopback hosts."
+                }
+            }
+            val effectivePort = when {
+                uri.port == -1 -> if (scheme == "https") 443 else 80
+                uri.port in 1..65535 -> uri.port
+                else -> throw IllegalArgumentException("Endpoint URL port must be in 1..65535.")
+            }
+            val basePath = normalizeCanonicalBasePath(uri.rawPath.orEmpty())
+            return OpenAiCompressionEndpoint(
+                scheme = scheme,
+                host = host,
+                effectivePort = effectivePort,
+                basePath = basePath,
+            )
+        }
+
+        private fun normalizeCanonicalBasePath(rawPath: String): String {
+            if (rawPath.isEmpty() || rawPath == "/") return ""
+            require(rawPath.startsWith('/')) {
+                "Endpoint URL path must be absolute."
+            }
+            require('%' !in rawPath && "//" !in rawPath) {
+                "Endpoint URL path must be canonical."
+            }
+            val trimmed = if (rawPath.endsWith('/')) rawPath.dropLast(1) else rawPath
+            if (trimmed.isEmpty()) return ""
+            val segments = trimmed.substring(1).split('/')
+            for (segment in segments) {
+                require(segment.isNotEmpty() && segment != "." && segment != "..") {
+                    "Endpoint URL path must not contain empty or dot segments."
+                }
+            }
+            return trimmed
         }
     }
 }
