@@ -170,11 +170,27 @@ public class RedisTurnWakeups(
     ) {
         var nextAutoclaim = TimeSource.Monotonic.markNow()
         var claimCursor = "0-0"
+        var ensuredReader: StatefulRedisConnection<String, String>? = null
         while (currentCoroutineContext().isActive && !closed.get()) {
             try {
-                ensureGroup()
                 val reader = getOrOpenBlockingReader()
-                readyFlag.set(true)
+                if (ensuredReader !== reader) {
+                    val previousReader = ensuredReader
+                    ensuredReader = null
+                    readyFlag.set(false)
+                    previousReader?.let { runCatching { it.closeAsync() } }
+                    ensureGroup()
+                    val becameReady = synchronized(lifecycleLock) {
+                        if (closed.get()) {
+                            false
+                        } else {
+                            readyFlag.set(true)
+                            true
+                        }
+                    }
+                    if (!becameReady) break
+                    ensuredReader = reader
+                }
 
                 val readCapacity = awaitReadCapacity(semaphore)
                 if (closed.get()) break
@@ -204,13 +220,25 @@ public class RedisTurnWakeups(
                 throw e
             } catch (e: Throwable) {
                 readyFlag.set(false)
+                ensuredReader = null
                 if (closed.get()) break
-                wakeupLogger.warn(e) { "RedisTurnWakeups loop error on $streamKey; retrying after backoff" }
+                if (isNoGroupError(e)) {
+                    claimCursor = "0-0"
+                    wakeupLogger.warn(e) {
+                        "RedisTurnWakeups group $consumerGroup missing on $streamKey; recreating after backoff"
+                    }
+                } else {
+                    wakeupLogger.warn(e) { "RedisTurnWakeups loop error on $streamKey; retrying after backoff" }
+                }
                 blockingReaderConnection?.let(::closeBlockingReader)
                 delay(RETRY_BACKOFF_MS)
             }
         }
     }
+
+    private fun isNoGroupError(error: Throwable): Boolean =
+        error is RedisCommandExecutionException &&
+            error.message?.startsWith("NOGROUP", ignoreCase = true) == true
 
     private suspend fun awaitReadCapacity(semaphore: Semaphore?): Int {
         if (semaphore == null) return 1
@@ -329,10 +357,15 @@ public class RedisTurnWakeups(
     }
 
     private fun closeBlockingReader(conn: StatefulRedisConnection<String, String>) {
-        if (blockingReaderConnection === conn) {
-            blockingReaderConnection = null
+        val shouldClose = synchronized(lifecycleLock) {
+            if (blockingReaderConnection === conn) {
+                blockingReaderConnection = null
+                true
+            } else {
+                false
+            }
         }
-        if (conn.isOpen) {
+        if (shouldClose) {
             runCatching { conn.closeAsync() }
         }
     }

@@ -116,11 +116,16 @@ internal class RedisTurnStoreImpl(
     override suspend fun listActiveAgents(agentIds: Collection<AgentId>?): Set<AgentId> {
         checkOpen()
         if (agentIds?.isEmpty() == true) return emptySet()
-        // EVAL also takes one round trip on a cold Redis or after SCRIPT FLUSH.
-        val result = commands().eval<List<String>>(
-            LUA_LIST_ACTIVE_AGENTS.source, ScriptOutputType.MULTI, arrayOf(keys.watchdogKey),
-            clockOverride(), keys.prefix, *agentIds.orEmpty().map { it.value.toString() }.toTypedArray(),
-        ).awaitRedisCancellable()
+        val args = buildList((agentIds?.size ?: 0) + 2) {
+            add(clockOverride())
+            add(keys.prefix)
+            agentIds?.forEach { add(it.value.toString()) }
+        }.toTypedArray()
+        val result = requireNotNull(getConnection().evalLuaScript<String, String, List<String>>(
+            LUA_LIST_ACTIVE_AGENTS, ScriptOutputType.MULTI,
+            arrayOf(keys.watchdogKey),
+            args,
+        ))
         return result.mapTo(hashSetOf()) { AgentId(it.toInt()) }
     }
 

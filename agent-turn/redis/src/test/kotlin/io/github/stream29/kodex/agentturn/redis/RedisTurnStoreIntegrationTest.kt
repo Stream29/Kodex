@@ -24,9 +24,11 @@ import io.github.stream29.kodex.utils.redis.RedisTlsConfig
 import io.github.stream29.kodex.utils.redis.RedisTurnWakeups
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
+import io.lettuce.core.FlushMode
 import io.lettuce.core.Limit
 import io.lettuce.core.Range
 import io.lettuce.core.SetArgs
+import io.lettuce.core.api.StatefulRedisConnection
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -90,6 +92,12 @@ private class RedisFixture(val uri: String, private val container: String? = nul
     fun openClient(): SharedRedisClient =
         SharedRedisClient.open(RedisConnectionConfig(uri, password = System.getenv("KODEX_TEST_REDIS_PASSWORD")))
 
+    suspend fun flushScriptCacheIfOwned(connection: StatefulRedisConnection<String, String>): Boolean {
+        if (container == null) return false
+        connection.async().scriptFlush(FlushMode.SYNC).awaitRedisCancellable()
+        return true
+    }
+
     suspend fun withStore(
         now: AtomicLong? = null,
         dedupTtlMs: Long = 86_400_000L,
@@ -142,15 +150,16 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
     val redis = testFixture { RedisFixture.open() } closeWith { close() }
     val contract = TurnStoreContractTests
 
-    test("active lease snapshot uses one EVAL for a thousand candidates and excludes expired or missing leases") {
+    test("active lease snapshot uses EVALSHA for a thousand candidates, falls back on NOSCRIPT, and excludes expired or missing leases") {
         val clock = AtomicLong(1_000_000L)
         val keys = uniqueKeys()
-        redis().openClient().use { client ->
+        val fixture = redis()
+        fixture.openClient().use { client ->
             client.connectStrings().use { connection ->
-                val redis = connection.async()
+                val commands = connection.async()
                 suspend fun scriptCalls(section: String): Long =
-                    Regex("""(?m)^cmdstat_$section:calls=(\d+)""")
-                        .find(redis.info("commandstats").awaitRedisCancellable())?.groupValues?.get(1)?.toLong() ?: 0
+                    Regex("""(?m)^cmdstat_${Regex.escape(section)}:calls=(\d+)""")
+                        .find(commands.info("commandstats").awaitRedisCancellable())?.groupValues?.get(1)?.toLong() ?: 0
 
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, nowMs = clock::get).use { store ->
                     val ids = (1..1_000).map(::AgentId)
@@ -161,14 +170,54 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                     store.startTurn(running, lease)
                     store.startTurn(missingKey, lease)
                     store.signalCancel(running, lease)
-                    redis.del(keys.turnKey(missingKey)).awaitRedisCancellable()
+                    commands.del(keys.turnKey(missingKey)).awaitRedisCancellable()
                     clock.set(deadline)
 
-                    val eval = scriptCalls("eval")
-                    val evalsha = scriptCalls("evalsha")
-                    assertEquals(setOf(running), store.listActiveAgents(ids))
-                    assertEquals(1L, scriptCalls("eval") - eval)
-                    assertEquals(0L, scriptCalls("evalsha") - evalsha)
+                    val expected = setOf(running)
+                    // Warm the script cache before opening the hot-hit commandstats window.
+                    assertEquals(expected, store.listActiveAgents(ids))
+
+                    val warmEval = scriptCalls("eval")
+                    val warmEvalsha = scriptCalls("evalsha")
+                    val warmResult = store.listActiveAgents(ids)
+                    assertEquals(0L, scriptCalls("eval") - warmEval)
+                    assertEquals(1L, scriptCalls("evalsha") - warmEvalsha)
+                    assertEquals(expected, warmResult)
+
+                    if (fixture.flushScriptCacheIfOwned(connection)) {
+                        assertEquals(
+                            listOf(false),
+                            commands.scriptExists(LUA_LIST_ACTIVE_AGENTS.sha1).awaitRedisCancellable(),
+                        )
+
+                        val coldEval = scriptCalls("eval")
+                        val coldEvalsha = scriptCalls("evalsha")
+                        val coldResult = store.listActiveAgents(ids)
+                        assertEquals(1L, scriptCalls("eval") - coldEval)
+                        assertEquals(1L, scriptCalls("evalsha") - coldEvalsha)
+                        assertEquals(
+                            listOf(true),
+                            commands.scriptExists(LUA_LIST_ACTIVE_AGENTS.sha1).awaitRedisCancellable(),
+                        )
+
+                        val rewarmedEval = scriptCalls("eval")
+                        val rewarmedEvalsha = scriptCalls("evalsha")
+                        val rewarmedResult = store.listActiveAgents(ids)
+                        assertEquals(0L, scriptCalls("eval") - rewarmedEval)
+                        assertEquals(1L, scriptCalls("evalsha") - rewarmedEvalsha)
+
+                        assertEquals(expected, coldResult)
+                        assertEquals(expected, rewarmedResult)
+                        assertEquals(warmResult, coldResult)
+                        assertEquals(coldResult, rewarmedResult)
+                    }
+
+                    val emptyEval = scriptCalls("eval")
+                    val emptyEvalsha = scriptCalls("evalsha")
+                    assertEquals(emptySet(), store.listActiveAgents(emptyList()))
+                    assertEquals(0L, scriptCalls("eval") - emptyEval)
+                    assertEquals(0L, scriptCalls("evalsha") - emptyEvalsha)
+
                     assertEquals(ids.filter { store.getTurnState(it) is TurnState.Active }.toSet(), store.listActiveAgents())
                     assertEquals(emptySet(), store.listActiveAgents(listOf(expired, missingKey)))
                 }

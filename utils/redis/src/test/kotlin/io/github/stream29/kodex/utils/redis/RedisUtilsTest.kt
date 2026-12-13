@@ -3,10 +3,13 @@ package io.github.stream29.kodex.utils.redis
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.lettuce.core.Consumer
+import io.lettuce.core.KillArgs
 import io.lettuce.core.Limit
 import io.lettuce.core.Range
+import io.lettuce.core.RedisCommandExecutionException
 import io.lettuce.core.ScriptOutputType
 import io.lettuce.core.XReadArgs.StreamOffset
+import io.lettuce.core.api.async.RedisAsyncCommands
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
@@ -348,7 +351,311 @@ val redisTurnWakeupsTest by testSuite(compartment = { TestCompartment.RealTime }
             }
         }
     }
+
+    test("runConsumer creates the group once in steady state and recovers once after XGROUP DESTROY and DEL") {
+        SharedRedisClient.open(RedisConnectionConfig(uri)).use { client ->
+            client.connectStrings().use { connection ->
+                val commands = connection.async()
+                val stream = "kodex:turn:test:${UUID.randomUUID()}"
+                RedisTurnWakeups(
+                    sharedClient = client,
+                    streamKey = stream,
+                    blockTimeoutMs = 30L,
+                    minIdleTimeForClaimMs = 1_000L,
+                    autoclaimIntervalMs = 50L,
+                ).use { wakeups ->
+                    val group = wakeups.consumerGroup
+                    val received = CopyOnWriteArrayList<String>()
+                    val initialCreates = commands.commandCalls("xgroup|create")
+                    val initialReads = commands.commandCalls("xreadgroup")
+                    val job = launch {
+                        wakeups.runConsumer(prefetch = 2) { agent ->
+                            received.add(agent)
+                            true
+                        }
+                    }
+                    try {
+                        withTimeout(5_000L) {
+                            while (!wakeups.isReady || commands.commandCalls("xreadgroup") - initialReads < 2L) {
+                                delay(10L)
+                            }
+                        }
+                        assertTrue(group in commands.groupNames(stream))
+                        wakeups.publish("steady-1")
+                        withTimeout(5_000L) {
+                            while (
+                                "steady-1" !in received ||
+                                commands.xpending(stream, group).awaitRedisCancellable().count != 0L
+                            ) {
+                                delay(10L)
+                            }
+                        }
+                        val readsAfterSteady = commands.commandCalls("xreadgroup")
+                        withTimeout(5_000L) {
+                            while (commands.commandCalls("xreadgroup") - readsAfterSteady < 3L) {
+                                delay(10L)
+                            }
+                        }
+                        assertTrue(commands.commandCalls("xreadgroup") - initialReads >= 3L)
+                        assertEquals(1L, commands.commandCalls("xgroup|create") - initialCreates)
+
+                        // Destroy the group while the consumer is alive; expect a single automatic recreation.
+                        val createsBeforeDestroy = commands.commandCalls("xgroup|create")
+                        assertTrue(commands.xgroupDestroy(stream, group).awaitRedisCancellable())
+                        withTimeout(5_000L) {
+                            while (
+                                commands.commandCalls("xgroup|create") < createsBeforeDestroy + 1L ||
+                                group !in commands.groupNames(stream) ||
+                                !wakeups.isReady
+                            ) {
+                                delay(10L)
+                            }
+                        }
+                        assertEquals(1L, commands.commandCalls("xgroup|create") - createsBeforeDestroy)
+                        assertTrue(group in commands.groupNames(stream))
+                        wakeups.publish("after-destroy")
+                        withTimeout(5_000L) {
+                            while (
+                                "after-destroy" !in received ||
+                                commands.xpending(stream, group).awaitRedisCancellable().count != 0L
+                            ) {
+                                delay(10L)
+                            }
+                        }
+                        assertTrue(wakeups.isReady)
+                        assertTrue(received.count { it == "steady-1" } >= 2)
+                        assertEquals(1, received.count { it == "after-destroy" })
+                        val readsAfterDestroy = commands.commandCalls("xreadgroup")
+                        withTimeout(5_000L) {
+                            while (commands.commandCalls("xreadgroup") - readsAfterDestroy < 3L) {
+                                delay(10L)
+                            }
+                        }
+                        assertEquals(1L, commands.commandCalls("xgroup|create") - createsBeforeDestroy)
+                        assertEquals(0L, commands.xpending(stream, group).awaitRedisCancellable().count)
+
+                        // Delete the entire stream while the consumer is alive; expect a single recreation via MKSTREAM.
+                        val createsBeforeDel = commands.commandCalls("xgroup|create")
+                        assertEquals(1L, commands.del(stream).awaitRedisCancellable())
+                        withTimeout(5_000L) {
+                            while (
+                                commands.commandCalls("xgroup|create") < createsBeforeDel + 1L ||
+                                group !in commands.groupNames(stream) ||
+                                !wakeups.isReady
+                            ) {
+                                delay(10L)
+                            }
+                        }
+                        assertEquals(1L, commands.commandCalls("xgroup|create") - createsBeforeDel)
+                        assertTrue(group in commands.groupNames(stream))
+                        assertEquals(0L, commands.xlen(stream).awaitRedisCancellable())
+                        wakeups.publish("after-del")
+                        withTimeout(5_000L) {
+                            while (
+                                "after-del" !in received ||
+                                commands.xpending(stream, group).awaitRedisCancellable().count != 0L
+                            ) {
+                                delay(10L)
+                            }
+                        }
+                        assertTrue(wakeups.isReady)
+                        assertEquals(1, received.count { it == "after-destroy" })
+                        assertEquals(1, received.count { it == "after-del" })
+                        val readsAfterDel = commands.commandCalls("xreadgroup")
+                        withTimeout(5_000L) {
+                            while (commands.commandCalls("xreadgroup") - readsAfterDel < 3L) {
+                                delay(10L)
+                            }
+                        }
+                        assertEquals(1L, commands.commandCalls("xgroup|create") - createsBeforeDel)
+                        assertEquals(0L, commands.xpending(stream, group).awaitRedisCancellable().count)
+                    } finally {
+                        job.cancelAndJoin()
+                        commands.del(stream).awaitRedisCancellable()
+                    }
+                    assertFalse(wakeups.isReady)
+                }
+            }
+        }
+    }
+
+    test("runConsumer recovers from connection interruption, cancels blocked reads promptly, and stays unready after close") {
+        SharedRedisClient.open(RedisConnectionConfig(uri)).use { client ->
+            client.connectStrings().use { connection ->
+                val commands = connection.async()
+                val reconnectStream = "kodex:turn:test:${UUID.randomUUID()}"
+                val cancelStream = "kodex:turn:test:${UUID.randomUUID()}"
+                val closeStream = "kodex:turn:test:${UUID.randomUUID()}"
+                try {
+                    // 1) Forced connection drop recovers cleanly and continues consuming and ACKing wakeups.
+                    RedisTurnWakeups(
+                        sharedClient = client,
+                        streamKey = reconnectStream,
+                        blockTimeoutMs = 50L,
+                        minIdleTimeForClaimMs = 150L,
+                        autoclaimIntervalMs = 50L,
+                    ).use { wakeups ->
+                        val group = wakeups.consumerGroup
+                        val received = CopyOnWriteArrayList<String>()
+                        val job = launch {
+                            wakeups.runConsumer(prefetch = 2) { agent ->
+                                received.add(agent)
+                                true
+                            }
+                        }
+                        try {
+                            withTimeout(5_000L) {
+                                while (!wakeups.isReady) delay(10L)
+                            }
+                            commands.xadd(reconnectStream, mapOf(RedisTurnWakeups.FIELD_AGENT_ID to "before-drop"))
+                                .awaitRedisCancellable()
+                            withTimeout(5_000L) {
+                                while (
+                                    "before-drop" !in received ||
+                                    commands.xpending(reconnectStream, group).awaitRedisCancellable().count != 0L
+                                ) {
+                                    delay(10L)
+                                }
+                            }
+
+                            val killed = commands.clientKill(KillArgs.Builder.typeNormal().skipme())
+                                .awaitRedisCancellable()
+                            assertTrue(
+                                killed >= 2L,
+                                "Expected both wakeup command and blocking reader connections to be killed, got $killed",
+                            )
+
+                            commands.xadd(reconnectStream, mapOf(RedisTurnWakeups.FIELD_AGENT_ID to "after-drop"))
+                                .awaitRedisCancellable()
+                            withTimeout(5_000L) {
+                                while (
+                                    !wakeups.isReady ||
+                                    "after-drop" !in received ||
+                                    commands.xpending(reconnectStream, group).awaitRedisCancellable().count != 0L
+                                ) {
+                                    delay(10L)
+                                }
+                            }
+                            val createsAfterReconnect = commands.commandCalls("xgroup|create")
+                            val readsAfterReconnect = commands.commandCalls("xreadgroup")
+                            withTimeout(5_000L) {
+                                while (commands.commandCalls("xreadgroup") - readsAfterReconnect < 3L) {
+                                    delay(10L)
+                                }
+                            }
+                            assertEquals(0L, commands.commandCalls("xgroup|create") - createsAfterReconnect)
+                        } finally {
+                            job.cancelAndJoin()
+                        }
+                        assertFalse(wakeups.isReady)
+                    }
+                    withTimeout(2_000L) {
+                        while (commands.hasBlockedXreadgroup()) delay(10L)
+                    }
+
+                    // 2) Cancelling a consumer while blocked in XREADGROUP returns promptly without waiting for blockTimeoutMs.
+                    RedisTurnWakeups(
+                        sharedClient = client,
+                        streamKey = cancelStream,
+                        blockTimeoutMs = 10_000L,
+                        minIdleTimeForClaimMs = 60_000L,
+                        autoclaimIntervalMs = 60_000L,
+                    ).use { wakeups ->
+                        val job = launch { wakeups.runConsumer { true } }
+                        try {
+                            withTimeout(5_000L) {
+                                while (!wakeups.isReady || !commands.hasBlockedXreadgroup()) {
+                                    delay(10L)
+                                }
+                            }
+                            withTimeout(2_000L) {
+                                job.cancelAndJoin()
+                            }
+                        } finally {
+                            job.cancelAndJoin()
+                        }
+                        assertFalse(wakeups.isReady)
+                        withTimeout(2_000L) {
+                            while (commands.hasBlockedXreadgroup()) delay(10L)
+                        }
+                        val createsAfterCancel = commands.commandCalls("xgroup|create")
+                        val readsAfterCancel = commands.commandCalls("xreadgroup")
+                        delay(700L)
+                        assertFalse(wakeups.isReady)
+                        assertEquals(0L, commands.commandCalls("xgroup|create") - createsAfterCancel)
+                        assertEquals(0L, commands.commandCalls("xreadgroup") - readsAfterCancel)
+                    }
+
+                    // 3) Closing a running consumer clears readiness immediately, exits the loop, and never retries.
+                    RedisTurnWakeups(
+                        sharedClient = client,
+                        streamKey = closeStream,
+                        blockTimeoutMs = 10_000L,
+                        minIdleTimeForClaimMs = 60_000L,
+                        autoclaimIntervalMs = 60_000L,
+                    ).use { wakeups ->
+                        val job = launch { wakeups.runConsumer { true } }
+                        try {
+                            withTimeout(5_000L) {
+                                while (!wakeups.isReady || !commands.hasBlockedXreadgroup()) {
+                                    delay(10L)
+                                }
+                            }
+                            wakeups.close()
+                            assertFalse(wakeups.isReady)
+                            withTimeout(2_000L) {
+                                job.join()
+                            }
+                        } finally {
+                            job.cancelAndJoin()
+                        }
+                        assertFalse(wakeups.isReady)
+                        assertFailsWith<IllegalStateException> { wakeups.ensureGroup() }
+                        assertFailsWith<IllegalStateException> { wakeups.runConsumer { true } }
+                        withTimeout(2_000L) {
+                            while (commands.hasBlockedXreadgroup()) delay(10L)
+                        }
+                        val createsAfterClose = commands.commandCalls("xgroup|create")
+                        val readsAfterClose = commands.commandCalls("xreadgroup")
+                        delay(700L)
+                        assertFalse(wakeups.isReady)
+                        assertEquals(0L, commands.commandCalls("xgroup|create") - createsAfterClose)
+                        assertEquals(0L, commands.commandCalls("xreadgroup") - readsAfterClose)
+                    }
+                } finally {
+                    commands.del(reconnectStream, cancelStream, closeStream).awaitRedisCancellable()
+                }
+            }
+        }
+    }
 }
+
+private suspend fun RedisAsyncCommands<String, String>.commandCalls(commandStat: String): Long =
+    Regex("""(?m)^cmdstat_${Regex.escape(commandStat)}:calls=(\d+)""")
+        .find(info("commandstats").awaitRedisCancellable())
+        ?.groupValues
+        ?.get(1)
+        ?.toLong() ?: 0L
+
+private suspend fun RedisAsyncCommands<String, String>.groupNames(stream: String): Set<String> =
+    try {
+        xinfoGroups(stream).awaitRedisCancellable().map { info ->
+            val fields = info as List<*>
+            fields[fields.indexOf("name") + 1] as String
+        }.toSet()
+    } catch (e: RedisCommandExecutionException) {
+        if (e.message?.contains("no such key", ignoreCase = true) == true) {
+            emptySet()
+        } else {
+            throw e
+        }
+    }
+
+private suspend fun RedisAsyncCommands<String, String>.hasBlockedXreadgroup(): Boolean =
+    clientList().awaitRedisCancellable().lineSequence().any { line ->
+        val flags = line.substringAfter("flags=", "").substringBefore(' ')
+        'b' in flags && line.contains("cmd=xreadgroup", ignoreCase = true)
+    }
 
 private class SubscribeGate {
     val entered = CompletableDeferred<List<String>>()
