@@ -9,5 +9,6 @@ import kotlinx.coroutines.CoroutineScope
  * HTTP 202 confirms admission only; execution is observed separately.
  */
 public expect suspend fun <R> withCloudBrowserBusinessClient(
+    protocolVersion: String,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
 ): R

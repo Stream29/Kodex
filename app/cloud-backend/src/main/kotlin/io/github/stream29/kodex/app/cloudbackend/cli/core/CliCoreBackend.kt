@@ -72,7 +72,6 @@ import kotlinx.serialization.json.JsonObject
 import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
-import kotlin.time.Instant
 
 /** Snapshot of an Agent's current durable/live status used by `kodex agent status` and spawn inheritance. */
 internal data class CliAgentSnapshot(
@@ -208,7 +207,7 @@ internal interface CliCoreBackend {
     suspend fun testProviderConnection(providerId: String): TestProviderConnectionResult
     suspend fun refreshProviderModelCatalog(providerId: String): ModelCatalogRefreshResult
 
-    // --- Settings & Hooks (operator-only) ---
+    // --- Settings & Hooks ---
     suspend fun getSettings(): BackendSettings
     suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean
     suspend fun getFrontendSettings(): CliFrontendSettings

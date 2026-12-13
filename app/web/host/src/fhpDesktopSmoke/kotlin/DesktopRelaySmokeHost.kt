@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginTarget
 import io.github.stream29.kodex.clientagent.loginCloudDeviceWithPassword
@@ -36,9 +35,12 @@ val desktopRelaySmokeHost by testSuite {
         withContext(Dispatchers.Default) {
             withTimeout(3.minutes) {
                 val scratch = smokeEnv("KODEX_FHP_DESKTOP_TMP")
-                val cloud = SystemFileSystem.source(Path(smokeEnv("KODEX_FHP_FIXTURE_MANIFEST"))).buffered().use {
-                    it.readString().lineSequence().first { line -> line.startsWith("url=") }.substringAfter('=')
+                val manifest = SystemFileSystem.source(Path(smokeEnv("KODEX_FHP_FIXTURE_MANIFEST"))).buffered().use {
+                    it.readString().lineSequence().filter { line -> '=' in line }
+                        .associate { line -> line.substringBefore('=') to line.substringAfter('=') }
                 }
+                val cloud = manifest.getValue("url")
+                val protocolVersion = manifest.getValue("business_protocol")
                 check(Regex("http://127\\.0\\.0\\.1:[0-9]+").matches(cloud))
                 var saved = false
                 val redirectToken = newDesktopSecret()
@@ -49,7 +51,7 @@ val desktopRelaySmokeHost by testSuite {
                             call.respondText("<title>Redirect smoke</title>", ContentType.Text.Html)
                         }
                         get("/api/v1/auth/session") {
-                            call.respondText("""{"authenticated":true,"business_protocol":"$BackendBusinessProtocol"}""",
+                            call.respondText("""{"authenticated":true,"business_protocol":"$protocolVersion"}""",
                                 ContentType.Application.Json)
                         }
                         get("/api/agents/37/state") {
@@ -65,6 +67,7 @@ val desktopRelaySmokeHost by testSuite {
                     }
                 }
                 withCloudDesktopConnectHost(
+                    protocolVersion = protocolVersion,
                     defaultBackendUrl = cloud,
                     login = DesktopConnectLogin(
                         withPassword = { url, username, password ->
@@ -85,6 +88,7 @@ val desktopRelaySmokeHost by testSuite {
                     try {
                         val port = redirectServer.engine.resolvedConnectors().single().port
                         withCloudDesktopFrontendHost(
+                            protocolVersion,
                             "http://127.0.0.1:$port", redirectToken, "test redirect endpoint",
                             ::newDesktopSecret,
                         ) { redirectLaunch ->

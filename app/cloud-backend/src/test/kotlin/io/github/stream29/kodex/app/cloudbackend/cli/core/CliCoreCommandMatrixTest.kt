@@ -19,7 +19,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
@@ -45,8 +44,7 @@ import io.github.stream29.kodex.app.settings.contract.ToolRoutingSettings
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
 import io.github.stream29.kodex.app.settings.contract.UpsertCodexApiProviderRequest
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.backend.http.CliInputFile
-import io.github.stream29.kodex.backend.http.CliRequest
+import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
@@ -88,8 +86,6 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
-import io.github.stream29.kodex.rpc.models.NotificationHook
-import io.github.stream29.kodex.rpc.models.NotificationHookType
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
@@ -100,7 +96,6 @@ import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.utils.shellclient.AutoDetectedShell
 import io.github.stream29.kodex.utils.shellclient.ShellKind
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
@@ -123,7 +118,6 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
-import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
@@ -138,7 +132,7 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
 
         val rootHelp = assertIs<CliResult.Text>(engine.execute(operatorContext(emptyList())))
         assertEquals(0, rootHelp.exitCode)
-        assertContains(rootHelp.body, "Usage: kodex <command>")
+        assertContains(rootHelp.body, "Usage: kodex")
         assertContains(rootHelp.body, "environment")
         assertContains(rootHelp.body, "terminal")
         assertContains(rootHelp.body, "agent")
@@ -147,8 +141,8 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
 
         val list = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("tool", "list"))))
         assertEquals(0, list.exitCode)
-        assertContains(list.body, "kodex environment\t")
-        assertContains(list.body, "kodex terminal\t")
+        assertContains(list.body, "kodex environment list\t")
+        assertContains(list.body, "kodex terminal read\t")
         assertContains(list.body, "kodex docs-mcp\tDocs MCP server")
         assertFalse("kodex agent\tMCP" in list.body)
         assertFalse("kodex config\t" in list.body)
@@ -343,7 +337,7 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
             engine.execute(operatorContext(listOf("session", "rename", "--session", "10"))),
         )
         assertEquals(2, legacySession.exitCode)
-        assertContains(legacySession.body, LegacySessionOptionError)
+        assertContains(legacySession.body, "Option --session has been removed")
 
         assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "rename", "--agent", "7", "--name", "Renamed")))).exitCode)
         assertTrue(assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "archive", "--agent", "7")))).exitCode != 0)
@@ -463,7 +457,7 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         assertContains(provList.body, "\"modelOverrides\"")
 
         val retiredAdd = assertIs<CliResult.Text>(engine.execute(operatorContext(
-            listOf("provider", "add-codex-api", "--label", "relay", "--base-url", "https://relay.example.test/v1", "--api-key-stdin", "--custom-model", "gpt-x:128000:90"),
+            listOf("provider", "add-codex-api", "--label", "relay", "--base-url", "https://relay.example.test/v1", "--stdin", "--custom-model", "gpt-x:128000:90"),
             stdin = "sk-raw-secret-never-echoed\n",
         )))
         assertEquals(2, retiredAdd.exitCode)
@@ -480,7 +474,7 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
                 "provider", "add-codex-api",
                 "--label", "relay",
                 "--base-url", "https://relay.example.test/v1",
-                "--api-key-stdin",
+                "--stdin",
                 "--capability", "llm",
                 "--extra-model", "gpt-x",
                 "--model-override", "gpt-x*:ctx=128k,pct=90,auto_compact=100k",
@@ -502,9 +496,11 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
                             "provider", "update", "prov-1",
                             "--label", "relay-2",
                             "--compaction", "disabled",
+                            "--stdin",
                             "--extra-model", "custom-a",
                             "--model-override-json", """[{"pattern":"custom-*","contextWindow":256000}]""",
                         ),
+                        stdin = "replacement-key\n",
                     ),
                 ),
             ).exitCode,
@@ -562,48 +558,16 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         assertEquals(2, badSearch.exitCode)
     }
 
-    test("streaming extension point supports T17b whole commands, flag variants, and image input_files") {
-        val fake = FakeCliCoreBackend()
-        val engine = createCliCoreEngine(fake) {
-            streaming(
-                "terminal", "read",
-                summary = "Follow buffered output.",
-                options = listOf(CliOption("--follow", description = "Follow via SSE.", aliases = listOf("-f"))),
-                whenFlag = "--follow",
-            ) {
+    test("terminal read selects the stream handler when --follow is present") {
+        val engine = createCliCoreEngine(FakeCliCoreBackend()) {
+            followTerminal = {
                 CliResult.Stream(flowOf(CliStreamFrame.Stdout("chunk\n"), CliStreamFrame.Exit(0)))
             }
-            streaming(
-                "image",
-                summary = "Generate an image.",
-                options = listOf(CliOption("--prompt", "PROMPT", aliases = listOf("-p"))),
-                acceptsInputFiles = true,
-            ) {
-                CliResult.Stream(flowOf(CliStreamFrame.Exit(0)))
-            }
         }
-
         val stream = assertIs<CliResult.Stream>(
-            engine.execute(operatorContext(listOf("terminal", "read", FakeCliCoreBackend.SampleTerminalRef.value, "-f"))),
+            engine.execute(operatorContext(listOf("terminal", "read", "-f", "--", FakeCliCoreBackend.SampleTerminalRef.value))),
         )
         assertEquals(listOf(CliStreamFrame.Stdout("chunk\n"), CliStreamFrame.Exit(0)), stream.frames.toList())
-
-        val imageOk = assertIs<CliResult.Stream>(
-            engine.execute(operatorContext(
-                listOf("image", "-p", "cat"),
-                inputFiles = listOf(CliInputFile("AQID")),
-            )),
-        )
-        assertEquals(listOf(CliStreamFrame.Exit(0)), imageOk.frames.toList())
-
-        val nonImageWithFiles = assertIs<CliResult.Text>(
-            engine.execute(operatorContext(
-                listOf("tool", "list"),
-                inputFiles = listOf(CliInputFile("AQID")),
-            )),
-        )
-        assertEquals(2, nonImageWithFiles.exitCode)
-        assertNotEquals(0, nonImageWithFiles.exitCode)
     }
 }
 
@@ -664,14 +628,19 @@ val cliAgentConfigAndCommitTest by testSuite {
 internal fun operatorContext(
     args: List<String>,
     stdin: String? = null,
-    inputFiles: List<CliInputFile> = emptyList(),
+    agentHeader: String? = null,
+    invocationHeader: String? = null,
+): CliContext = operatorContext(CliInvocation.Command(args, tty = false, stdin = stdin), agentHeader, invocationHeader)
+
+internal fun operatorContext(
+    invocation: CliInvocation,
     agentHeader: String? = null,
     invocationHeader: String? = null,
 ): CliContext = CliContext(
     identity = CallerIdentity.OperatorBearer(
         BusinessCredential(BusinessCredentialKey.Device("op-1"), "op-1", null) { true },
     ),
-    request = CliRequest(args = args, tty = false, stdin = stdin, inputFiles = inputFiles),
+    request = invocation,
     agentHeader = agentHeader,
     invocationHeader = invocationHeader,
 )
@@ -685,7 +654,7 @@ internal fun agentContext(
         host = host,
         credential = BusinessCredential(BusinessCredentialKey.AgentCli("cli-1"), null, null) { true },
     ),
-    request = CliRequest(args = args, tty = false, stdin = stdin),
+    request = CliInvocation.Command(args = args, tty = false, stdin = stdin),
 )
 
 internal class FakeCliCoreBackend : CliCoreBackend {

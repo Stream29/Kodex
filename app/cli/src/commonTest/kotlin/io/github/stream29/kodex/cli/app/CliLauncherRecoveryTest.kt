@@ -13,7 +13,7 @@ import kotlin.test.fail
 val cliLauncherRecoveryTest by testSuite {
     test("read-only HTTP 426 preflight requests one forced launcher handoff with original arguments") {
         val failure = assertFailsWith<BackendPreflightProtocolMismatch> {
-            checkCloudBackendSessionResponse(426) { """{"error":"Server requires v-next."}""" }
+            checkCloudBackendSessionResponse(426, TestCliProtocolVersion) { """{"error":"Server requires v-next."}""" }
         }
         assertContains(failure.message.orEmpty(), "Server requires v-next.")
         val args = listOf("config", "login", "--token", "fixture token")
@@ -54,7 +54,7 @@ val cliLauncherRecoveryTest by testSuite {
         withContext(recovery) {
             assertFailsWith<CloudBackendAuthenticationRequiredException> {
                 withLauncherPreflight("https://backend.example") {
-                    checkCloudBackendSessionResponse(401) { "" }
+                    checkCloudBackendSessionResponse(401, TestCliProtocolVersion) { "" }
                 }
             }
         }

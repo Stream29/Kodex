@@ -1,15 +1,16 @@
+@file:OptIn(kotlin.uuid.ExperimentalUuidApi::class)
+
 package io.github.stream29.kodex.app.cloudbackend.cli.streaming
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCommandRegistry
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliOption
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliMediaGateway
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
+import io.github.stream29.kodex.app.cloudbackend.cli.core.decodeCliMediaBase64
+import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.app.cloudbackend.cli.core.cliUsage
 import io.github.stream29.kodex.app.cloudbackend.cli.core.optionalAgentTarget
-import io.github.stream29.kodex.backend.http.CliInputFile
-import io.github.stream29.kodex.backend.http.CliStreamFrame
-import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
 import io.github.stream29.kodex.rpc.models.ImageGifOptions
@@ -21,8 +22,8 @@ import io.github.stream29.kodex.rpc.models.MinImageGifFrameDurationMs
 import io.github.stream29.kodex.rpc.models.ReferencedImageInput
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
 import io.ktor.http.HttpStatusCode
-import kotlinx.coroutines.flow.flowOf
 import kotlin.io.encoding.Base64
+import kotlin.uuid.Uuid
 
 internal const val CliImageMaxReferenceImages: Int = 5
 
@@ -31,63 +32,13 @@ internal class CliImageFailure(
     val status: HttpStatusCode = HttpStatusCode.BadGateway,
 ) : RuntimeException(message)
 
-private val MaxCliImageInputBase64Bytes: Int =
-    minOf(CliWireProtocol.MaxInputFilesBase64Bytes, MaxMediaPayloadBytes)
-
-private val MaxCliImageOutputBase64Bytes: Int =
-    minOf(CliWireProtocol.MaxFileOutputBase64Bytes, MaxMediaPayloadBytes)
-
-/**
- * Decoupled server-side port backing `kodex image`.
- *
- * Implementations receive strictly in-memory [ImageGenToolArguments] (`referencedImagePaths == null`)
- * decoded from client-uploaded `input_files` and return raw generated payload bytes without any
- * cloud host disk I/O.
- */
+/** Receives reference bytes in memory; no path is opened on the cloud host. */
 internal fun interface CliImageBackend {
     suspend fun generateImage(agentId: AgentId?, arguments: ImageGenToolArguments): GeneratedImagePayload
 }
 
-/**
- * Registers the streaming `kodex image` command onto [CliCommandRegistry].
- *
- * Security boundary:
- * - Strictly consumes client-uploaded `request.inputFiles` bytes (1:1 aligned with `-i`/`--image`).
- * - Never opens, resolves, stats, or forwards cloud host filesystem paths from argv.
- * - Returns generated image bytes solely via [CliStreamFrame.FileOutput] + [CliStreamFrame.Exit].
- */
-internal fun CliCommandRegistry.registerCliImageCommand(backend: CliImageBackend) {
-    streaming(
-        "image",
-        summary = "Generate or edit a PNG or animated GIF image via the backend; no Agent required.",
-        options = listOf(
-            CliOption("--prompt", "PROMPT", "Image generation or edit prompt.", aliases = listOf("-p")),
-            CliOption(
-                "--image",
-                "PATH",
-                "Client-uploaded reference image for editing (repeatable; server reads uploaded bytes only).",
-                aliases = listOf("-i"),
-                repeatable = true,
-            ),
-            CliOption(
-                "--gif",
-                description = "Request looping animated GIF output (2-16 frames; defaults to 9 frames, 200 ms/frame).",
-            ),
-            CliOption(
-                "--frame-count",
-                "N",
-                "Animated GIF frame count ($MinImageGifFrameCount-$MaxImageGifFrameCount; requires --gif).",
-            ),
-            CliOption(
-                "--frame-duration-ms",
-                "MS",
-                "Animated GIF duration per frame in milliseconds ($MinImageGifFrameDurationMs-$MaxImageGifFrameDurationMs; requires --gif).",
-            ),
-            CliOption("--agent", "ID", "Optional Agent ID context.", aliases = listOf("-a")),
-        ),
-        acceptsInputFiles = true,
-    ) { args ->
-        args.operands(0)
+internal fun CliHandlers.registerCliImageCommand(media: CliMediaGateway, backend: CliImageBackend) {
+    command(CliCommandId.Image) { args ->
         val prompt = args.option("--prompt")?.trim()?.takeIf { it.isNotEmpty() }
             ?: cliUsage("Missing or blank --prompt.")
         val gifRequested = args.flag("--gif")
@@ -117,26 +68,25 @@ internal fun CliCommandRegistry.registerCliImageCommand(backend: CliImageBackend
         } else {
             null
         }
-        val declaredImageArgs = args.values("--image")
-        val uploadedFiles = request.inputFiles
-
-        if (declaredImageArgs.size > uploadedFiles.size) {
-            cliUsage(
-                "Missing uploaded input_files for -i/--image (expected ${declaredImageArgs.size}, " +
-                    "got ${uploadedFiles.size}); the server never reads host filesystem paths.",
-            )
+        val paths = args.values("--image")
+        if (paths.size > CliImageMaxReferenceImages) {
+            cliUsage("At most $CliImageMaxReferenceImages reference images are supported (got ${paths.size}).")
         }
-        if (uploadedFiles.size > declaredImageArgs.size) {
-            cliUsage(
-                "Unexpected extra uploaded input_files (expected ${declaredImageArgs.size}, got ${uploadedFiles.size}).",
-            )
-        }
-        if (uploadedFiles.size > CliImageMaxReferenceImages) {
-            cliUsage("At most $CliImageMaxReferenceImages reference images are supported (got ${uploadedFiles.size}).")
-        }
-
-        val referencedImages = decodeBoundedUploadedImages(uploadedFiles)
         val targetAgentId = optionalAgentTarget(args)
+        val target = media.target(args.option("--env"), targetAgentId)
+        var remainingBytes = MaxMediaPayloadBytes.toLong()
+        val referencedImages = paths.mapIndexed { index, path ->
+            if (remainingBytes <= 0) cliUsage("Reference images exceed the combined $MaxMediaPayloadBytes-byte limit.")
+            val bytes = media.readReference(target, path, remainingBytes)
+            if (bytes.isEmpty()) cliUsage("Reference image #${index + 1} is empty.")
+            remainingBytes -= bytes.size
+            val mimeType = sniffImageMimeType(bytes)
+            ReferencedImageInput(
+                base64 = Base64.Default.encode(bytes),
+                mimeType = mimeType,
+                fileName = "input-${index + 1}.${imageExtensionForMimeType(mimeType)}",
+            )
+        }
         val arguments = ImageGenToolArguments(
             prompt = prompt,
             referencedImages = referencedImages,
@@ -148,7 +98,7 @@ internal fun CliCommandRegistry.registerCliImageCommand(backend: CliImageBackend
         val payload = try {
             backend.generateImage(targetAgentId, arguments)
         } catch (failed: CliImageFailure) {
-            return@streaming CliResult.Text(
+            return@command CliResult.Text(
                 body = "${failed.message ?: "Image generation failed."}\n",
                 exitCode = 1,
                 status = failed.status,
@@ -158,78 +108,23 @@ internal fun CliCommandRegistry.registerCliImageCommand(backend: CliImageBackend
             if (original is GlobalOperationRejected) {
                 throw BusinessRejected(original.code, original.effect)
             }
-            return@streaming CliResult.Text(
+            return@command CliResult.Text(
                 body = "${rejected.message ?: "Image request failed."}\n",
                 exitCode = 1,
                 status = HttpStatusCode.BadRequest,
             )
         }
 
-        val fileFrame = buildValidatedFileOutputFrame(payload)
-            ?: return@streaming CliResult.Text(
+        val bytes = decodeCliMediaBase64(payload.base64)
+            ?: return@command CliResult.Text(
                 body = "Generated image payload is empty, invalid, or exceeds the 10 MiB limit.\n",
                 exitCode = 1,
                 status = HttpStatusCode.BadGateway,
             )
-
-        CliResult.Stream(flowOf(fileFrame, CliStreamFrame.Exit(0)))
+        val extension = imageExtensionForMimeType(normalizeImageMediaType(payload.mimeType, bytes))
+        val path = media.save(target, "media/generated/global/${Uuid.random()}-image.$extension", bytes)
+        CliResult.Text("$path\n")
     }
-}
-
-private fun decodeBoundedUploadedImages(inputFiles: List<CliInputFile>): List<ReferencedImageInput> {
-    if (inputFiles.isEmpty()) return emptyList()
-    var totalBase64Bytes = 0L
-    return inputFiles.mapIndexed { index, file ->
-        val raw = file.dataBase64.trim()
-        if (raw.isEmpty()) {
-            cliUsage("Uploaded input file #${index + 1} must not be empty.")
-        }
-        totalBase64Bytes += raw.length.toLong()
-        if (totalBase64Bytes > MaxCliImageInputBase64Bytes.toLong()) {
-            cliUsage("Uploaded input images exceed the $MaxCliImageInputBase64Bytes-byte Base64 limit.")
-        }
-        val bytes = try {
-            Base64.Default.decode(raw)
-        } catch (_: IllegalArgumentException) {
-            cliUsage("Uploaded input file #${index + 1} contains invalid Base64.")
-        }
-        if (bytes.isEmpty()) {
-            cliUsage("Uploaded input file #${index + 1} must not be empty.")
-        }
-        val canonicalBase64 = Base64.Default.encode(bytes)
-        val mimeType = sniffImageMimeType(bytes)
-        val ext = imageExtensionForMimeType(mimeType)
-        ReferencedImageInput(
-            base64 = canonicalBase64,
-            mimeType = mimeType,
-            fileName = "input-${index + 1}.$ext",
-        )
-    }
-}
-
-private fun buildValidatedFileOutputFrame(payload: GeneratedImagePayload): CliStreamFrame.FileOutput? {
-    val compact = buildString(payload.base64.length) {
-        for (ch in payload.base64) {
-            if (!ch.isWhitespace()) append(ch)
-        }
-    }
-    if (compact.isEmpty() || compact.length > MaxCliImageOutputBase64Bytes) return null
-    val decoded = try {
-        Base64.Default.decode(compact)
-    } catch (_: IllegalArgumentException) {
-        return null
-    }
-    if (decoded.isEmpty()) return null
-    val canonical = Base64.Default.encode(decoded)
-    if (canonical.length > MaxCliImageOutputBase64Bytes) return null
-
-    val normalizedMediaType = normalizeImageMediaType(payload.mimeType, decoded)
-    val extension = imageExtensionForMimeType(normalizedMediaType)
-    return CliStreamFrame.FileOutput(
-        suggestedFileName = "image.$extension",
-        mediaType = normalizedMediaType,
-        dataBase64 = canonical,
-    )
 }
 
 private fun normalizeImageMediaType(rawMimeType: String, bytes: ByteArray): String =

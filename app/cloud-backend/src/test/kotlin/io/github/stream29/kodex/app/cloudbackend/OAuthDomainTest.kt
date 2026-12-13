@@ -652,7 +652,7 @@ private suspend fun withOAuthServerOnFixture(
     )
     val admission = CloudCommandAdmission(fixture.redis, "oauth-adm-$namespace")
     val authentication = CloudBusinessAuthentication(
-        serverConfig, proxies, fixture.database, fixture.tokens, fixture.registry,
+        TestBusinessProtocolVersion, serverConfig, proxies, fixture.database, fixture.tokens, fixture.registry,
     ) { key -> key == fixture.liveHost.get() }
     val store = RedisOAuthAttemptStore(
         redis = fixture.redis,
@@ -702,6 +702,7 @@ private suspend fun withOAuthServerOnFixture(
                 installCloudSecurityAndAuthPlugins(serverConfig, proxies, fixture.database, fixture.tokens, fixture.registry)
                 routing {
                     installCloudHttpRoutes(
+                        protocolVersion = TestBusinessProtocolVersion,
                         config = serverConfig,
                         trustedProxies = proxies,
                         database = fixture.database,
@@ -782,6 +783,7 @@ private class OAuthDomainFixture(
     ): R = withBearerBusinessHttpClient(
         baseUrl,
         token,
+        TestBusinessProtocolVersion,
         { cfg ->
             HttpClient(OkHttp) {
                 cfg(this)

@@ -187,7 +187,9 @@ val modelCatalogHttpDomainTest by testSuite(compartment = { TestCompartment.Real
                         assertFalse("secret-upstream-html-body" in rawCatalogsText)
                     }
 
-                    withBearerBusinessHttpClient(backendBaseUrl, "operator", { configure -> createPlatformHttpClient(configure) }) { http ->
+                    withBearerBusinessHttpClient(
+                        backendBaseUrl, "operator", TestBusinessProtocolVersion, ::createPlatformHttpClient,
+                    ) { http ->
                         val global = httpGlobalBusiness(http, httpOAuthAttemptBusiness(http))
 
                         // GET /api/providers/catalogs does not trigger upstream refresh

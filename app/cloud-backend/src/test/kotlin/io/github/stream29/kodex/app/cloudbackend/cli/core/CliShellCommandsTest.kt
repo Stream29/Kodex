@@ -26,14 +26,14 @@ import kotlin.test.assertTrue
 val cliShellCommandsTest by testSuite(compartment = { TestCompartment.RealTime }) {
     val json = Json { ignoreUnknownKeys = true }
 
-    test("kodex shell list, add (direct and derived with --script-stdin), update, set-default, refresh, and remove") {
+    test("kodex shell list, add (direct and derived with --stdin), update, set-default, refresh, and remove") {
         val fake = FakeCliCoreBackend()
         val engine = createCliCoreEngine(fake)
 
-        // `kodex shell` appears in `kodex tool list`
+        // `kodex shell` commands appear in `kodex tool list`
         val toolList = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("tool", "list"))))
         assertEquals(0, toolList.exitCode)
-        assertContains(toolList.body, "kodex shell\t")
+        assertContains(toolList.body, "kodex shell list\t")
 
         // `kodex shell list` resolves sole online environment automatically
         val initialList = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("shell", "list"))))
@@ -75,11 +75,11 @@ val cliShellCommandsTest by testSuite(compartment = { TestCompartment.RealTime }
             customBash.spec,
         )
 
-        // `kodex shell add` derived shell using --script-stdin and omitted --kind inherits base.kind (Python)
+        // `kodex shell add` derived shell using --stdin and omitted --kind inherits base.kind (Python)
         val addedDerived = assertIs<CliResult.Text>(
             engine.execute(
                 operatorContext(
-                    listOf("shell", "add", "py-ml", "--base", "python", "--script-stdin", "--description", "ML python"),
+                    listOf("shell", "add", "py-ml", "--base", "python", "--stdin", "--description", "ML python"),
                     stdin = "import math\nimport json\n",
                 ),
             ),
@@ -94,7 +94,8 @@ val cliShellCommandsTest by testSuite(compartment = { TestCompartment.RealTime }
         val updated = assertIs<CliResult.Text>(
             engine.execute(
                 operatorContext(
-                    listOf("shell", "update", "py-ml", "--base", "python", "--script", "import statistics"),
+                    listOf("shell", "update", "py-ml", "--base", "python", "--stdin"),
+                    stdin = "import statistics",
                 ),
             ),
         )

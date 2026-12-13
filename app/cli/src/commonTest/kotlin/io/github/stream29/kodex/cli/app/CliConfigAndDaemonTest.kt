@@ -12,7 +12,6 @@ import kotlinx.serialization.json.Json
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
-import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -32,10 +31,10 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
             """.trimIndent()
             fs.writeString(auth, yaml)
             val stderr = mutableListOf<String>()
-            val exit = dispatchCli(listOf("config", "status"), { text, _ -> fail(text) }, forward = { fail("Not local") }) {
+            val exit = dispatchLocalCli(listOf("config", "status"), { text, _ -> fail(text) }) { command, _ ->
                 runCliSafely({}, stderr::add) {
                     executeCliConfigCommand(
-                        assertIs<ConfigLeafCommand>(it), env = { null }, defaultHome = { root }, fileSystem = fs,
+                        command, env = { null }, defaultHome = { root }, fileSystem = fs,
                         writeStdout = { fail("Invalid auth cannot produce a status receipt") },
                     )
                 }
@@ -58,9 +57,9 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
             val token = "local-secret"
             suspend fun config(vararg args: String): String {
                 val output = mutableListOf<String>()
-                val exit = dispatchCli(listOf("config") + args, { text, _ -> fail(text) }, forward = { fail("Not local") }) {
+                val exit = dispatchLocalCli(listOf("config") + args, { text, _ -> fail(text) }) { command, stdin ->
                     executeCliConfigCommand(
-                        assertIs<ConfigLeafCommand>(it), env = { null }, defaultHome = { root }, fileSystem = fs,
+                        command, stdin, env = { null }, defaultHome = { root }, fileSystem = fs,
                         verifyConnection = { backend, credential ->
                             assertEquals(url, backend)
                             assertEquals(token, credential)
@@ -94,8 +93,8 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
                 "--env-id", "env-workstation-01", "--name", "Workstation 01", "--backend-id", "backend-main",
                 "--hostname", "ws01.local", "--reconnect-delay-ms", "2500",
             )
-            val registered = dispatchCli(args, { text, _ -> fail(text) }, forward = { fail("Not local") }) {
-                executeCliDaemonCommand(assertIs<DaemonRegisterCommand>(it), { text, error -> messages += text to error }, env::get)
+            val registered = dispatchLocalCli(args, { text, _ -> fail(text) }) { command, stdin ->
+                executeCliDaemonCommand(command, stdin, { text, error -> messages += text to error }, env::get)
             }
             assertEquals(0, registered)
             assertTrue(messages.none { (text, _) -> token in text })
@@ -107,17 +106,16 @@ val cliConfigAndDaemonTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals(2500L, loaded.reconnectDelayMillis)
 
             ClientConfigStore.save(auth, "https://example.test:8443", "client-secret")
-            assertEquals(0, dispatchCli(listOf("config", "logout"), { text, _ -> fail(text) }, forward = { fail("Not local") }) {
-                executeCliConfigCommand(assertIs<ConfigLogoutCommand>(it), env = env::get, writeStdout = {})
+            assertEquals(0, dispatchLocalCli(listOf("config", "logout"), { text, _ -> fail(text) }) { command, _ ->
+                executeCliConfigCommand(command, env = env::get, writeStdout = {})
             })
             assertNull(ClientAgentConfigStore.loadAuth(auth)?.clientToken)
             assertEquals(loaded.environmentId, ClientAgentConfigStore.loadAuth(auth)?.daemon?.environmentId)
 
             val missing = Path(root, "missing.yml")
             messages.clear()
-            val exit = dispatchCli(listOf("daemon", "run", "--config", missing.toString()), { text, _ -> fail(text) },
-                forward = { fail("Not local") }) {
-                executeCliDaemonCommand(assertIs<DaemonRunCommand>(it), { text, error -> messages += text to error }, env::get)
+            val exit = dispatchLocalCli(listOf("daemon", "run", "--config", missing.toString()), { text, _ -> fail(text) }) { command, _ ->
+                executeCliDaemonCommand(command, output = { text, error -> messages += text to error }, env = env::get)
             }
             assertNotEquals(0, exit)
             assertTrue(messages.single().second)

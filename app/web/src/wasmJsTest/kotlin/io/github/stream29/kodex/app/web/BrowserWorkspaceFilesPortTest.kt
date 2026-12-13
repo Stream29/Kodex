@@ -226,7 +226,7 @@ internal val browserWorkspaceFilesPortTest by testSuite {
 private class WorkspaceHttpFixture(private val reply: (BusinessHttpRequest) -> BusinessHttpReply) : BusinessHttpTransport {
     val requests = mutableListOf<BusinessHttpRequest>()
     val failures = mutableListOf<BusinessCallException>()
-    private val http = businessHttpClient(this).withFailureObserver { failures.add(it) }
+    private val http = businessHttpClient("9.8.7", this).withFailureObserver { failures.add(it) }
     val port: WorkspaceFilesPort = BrowserWorkspaceFilesPort(httpGlobalBusiness(http, httpOAuthAttemptBusiness(http)))
 
     override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {

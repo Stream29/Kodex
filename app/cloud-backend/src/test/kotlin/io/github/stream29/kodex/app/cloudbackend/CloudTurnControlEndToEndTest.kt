@@ -12,7 +12,8 @@ import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDel
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
-import io.github.stream29.kodex.backend.http.CliRequest
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
+import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -348,6 +349,7 @@ internal suspend fun withDualCloudBackend(
                                                 turnWakeupPrefetch = turnWakeupPrefetchB,
                                             )
                                             withCloudBackendServer(
+                                                protocolVersion = TestBusinessProtocolVersion,
                                                 config = cfgA,
                                                 database = database,
                                                 tokenStore = tokenStore,
@@ -363,6 +365,7 @@ internal suspend fun withDualCloudBackend(
                                                 sharedRedis = redisA,
                                             ) { handleA ->
                                                 withCloudBackendServer(
+                                                    protocolVersion = TestBusinessProtocolVersion,
                                                     config = cfgB,
                                                     database = database,
                                                     tokenStore = tokenStore,
@@ -742,8 +745,9 @@ val acpSteerHandoffEndToEndTest by testSuite(compartment = { TestCompartment.Rea
                     val waiter = async {
                         val response = http.post("http://127.0.0.1:${ctx.nodeB.handle.boundPort}$BusinessHttpPrefix${CliWireProtocol.Path}") {
                             bearerAuth(ctx.operatorToken)
+                            header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                             contentType(ContentType.Application.Json)
-                            setBody(CliWireProtocol.encodeRequest(CliRequest(
+                            setBody(CliWireProtocol.encodeRequest(CliInvocation.Command(
                                 args = listOf("ask", "create", "--agent", id.value.toString(), "--stdin", "--wait"),
                                 tty = false,
                                 stdin = """{"questions":[{"id":"cli","header":"Fixture","question":"Pick a value"}]}""",

@@ -11,6 +11,7 @@ const record = Object.fromEntries((await readFile(manifest, 'utf8')).trim().spli
     line.slice(0, line.indexOf('=')), line.slice(line.indexOf('=') + 1),
 ]));
 assert.match(record.url, /^http:\/\/127\.0\.0\.1:\d+$/);
+assert.ok(record.business_protocol, 'Missing fixture business protocol');
 const steps = [];
 async function step(name, fn) {
     const start = performance.now();
@@ -172,7 +173,7 @@ try {
             })()`), true);
             await eventually(async () => (await status()).stateReaders > baseline, 'active slow Cloud reader');
             assert.equal(await js(`fetch('/api/directories/validate',{method:'POST',signal:AbortSignal.timeout(3000),
-                headers:{'X-Kodex-Protocol':'0.10.1','Content-Type':'application/json'},
+                headers:{'X-Kodex-Protocol':${JSON.stringify(record.business_protocol)},'Content-Type':'application/json'},
                 body:JSON.stringify({path:'.',launchBaseDirectory:'.',environmentId:'fixture'})}).then(r=>r.status)`), 200);
         } finally {
             await js(`slowAbort?.abort()`);
@@ -186,7 +187,7 @@ try {
         try {
             await control('drop-submit');
             await js(`globalThis.submitFixture = (() => {
-                const headers = {'Content-Type':'application/json', 'X-Kodex-Protocol':'0.10.1',
+                const headers = {'Content-Type':'application/json', 'X-Kodex-Protocol':${JSON.stringify(record.business_protocol)},
                     'X-Request-ID':crypto.randomUUID(), 'X-Kodex-Command-Nonce':Date.now()+'.'+crypto.randomUUID()};
                 return () => fetch('/api/agents/${Number(record.agent)}/messages', {
                     method:'POST', headers, redirect:'error', body: JSON.stringify({content:[{type:'input_text',text:'desktop ACK fault'}]})
@@ -215,7 +216,7 @@ try {
         assert.deepEqual(await js(`(async () => {
             const schema = await fetch('/api/agent-sql/schema');
             const query = await fetch('/api/agent-sql/query',{method:'POST',
-                headers:{'X-Kodex-Protocol':'0.10.1','Content-Type':'application/json'},
+                headers:{'X-Kodex-Protocol':${JSON.stringify(record.business_protocol)},'Content-Type':'application/json'},
                 body:JSON.stringify({sql:'SELECT count(*) AS n FROM agents'})});
             const metadata = await schema.json();
             const data = await query.json();
@@ -234,7 +235,7 @@ try {
             ['/api/agent-sql/query', { method: 'POST', body: '{"sql":"SELECT 1"}' }],
         ]) {
             const r = await fetch(record.url + path, { ...opts, headers: { Cookie: cookie, Origin: record.url,
-                'X-Kodex-Protocol': '0.10.1', 'Content-Type': 'application/json' }, redirect: 'error' });
+                'X-Kodex-Protocol': record.business_protocol, 'Content-Type': 'application/json' }, redirect: 'error' });
             assert.equal(r.status, 403);
             assert.equal((await r.json()).code, 'SQL_REQUIRES_OPERATOR_BEARER');
         }

@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessControlAcceptedStatus
 import io.github.stream29.kodex.backend.http.BusinessHttpClientDeadlineGrace
@@ -95,6 +94,7 @@ internal fun Application.installDesktopCliBlock(secureResponse: ApplicationCall.
 }
 
 internal fun Route.installDesktopBusinessRoutes(
+    protocolVersion: String,
     shared: HttpClient,
     newClient: () -> HttpClient,
     secureResponse: ApplicationCall.() -> Unit,
@@ -132,7 +132,7 @@ internal fun Route.installDesktopBusinessRoutes(
             val secrets = listOf(upstream.token, upstream.sessionSecret)
             val target = "$verb $uri".redactDesktopCredentials(secrets)
             val protocol = headers.getAll(BusinessProtocolHeader)?.singleOrNull()
-            if (post && protocol != BackendBusinessProtocol) {
+            if (post && protocol != protocolVersion) {
                 call.respond(HttpStatusCode.Forbidden)
                 return@handle
             }

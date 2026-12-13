@@ -2,6 +2,9 @@
 
 package io.github.stream29.kodex.app.cloudbackend.cli.streaming
 
+import io.github.stream29.kodex.backend.http.CliResumeCursor
+import io.github.stream29.kodex.app.cloudbackend.TestBusinessProtocolVersion
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -29,7 +32,7 @@ import io.github.stream29.kodex.app.cloudbackend.resolveOptionalSessionPrincipal
 import io.github.stream29.kodex.app.cloudbackend.terminalTestFrame
 import io.github.stream29.kodex.app.cloudbackend.validateTransportConfig
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.backend.http.CliRequest
+import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.rpc.models.AwaitAgentPhase
@@ -113,7 +116,7 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
         assertEquals(listOf(terminal, CliAwaitEventInput.Timeout(3_000)), reconnectRequest(reconnect1).events)
 
         val seg2 = assertIs<CliResult.Stream>(
-            newEngine().execute(operatorContext(reconnect1.resumeArgs)),
+            newEngine().execute(operatorContext(CliInvocation.Resume(reconnect1.cursor))),
         )
         clock.advance(1.seconds)
         val seg2Frames = withTimeout(5.seconds) { seg2.frames.toList() }
@@ -125,7 +128,7 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
         val exited = AwaitTriggeredEvent.TerminalExited(terminalRef, TerminalLifecycle.Exited(7))
         sources.set(terminal, exited)
         repeat(2) {
-            val resumed = assertIs<CliResult.Stream>(newEngine().execute(operatorContext(reconnect2.resumeArgs)))
+            val resumed = assertIs<CliResult.Stream>(newEngine().execute(operatorContext(CliInvocation.Resume(reconnect2.cursor))))
             val frames = withTimeout(5.seconds) { resumed.frames.toList() }
             assertEquals(AwaitEventsResult(listOf(exited), timedOut = false, timestamp = clock.now()), eventResult(frames))
             clock.advance(1.seconds)
@@ -182,7 +185,7 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
         val reconnect = assertIs<CliStreamFrame.Reconnect>(frames.single())
         assertNull(reconnect.remainingMs)
         assertEquals(listOf(agent), reconnectRequest(reconnect).events)
-        assertEquals(stdinReq, reconnect.resumeArgs.last())
+        assertEquals(Json.parseToJsonElement(stdinReq), assertIs<CliResumeCursor.EventAwait>(reconnect.cursor).request)
 
         val timeout = assertIs<CliResult.Stream>(
             newEngine(CompletableDeferred()).execute(
@@ -292,16 +295,16 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
 
         val seg1Frames = withTimeout(5.seconds) { seg1.frames.toList() }
         val reconnect1 = assertIs<CliStreamFrame.Reconnect>(seg1Frames.single())
-        assertEquals(listOf("ask", "wait", "--agent", "7", "--ask", "1"), reconnect1.resumeArgs)
+        assertEquals(CliResumeCursor.AskWait(7, 1), reconnect1.cursor)
         assertNull(reconnect1.remainingMs)
 
         // Segment 2: client sends resume_args -> hits `ask wait`, hits segment limit again -> NEVER creates a second ask
         val seg2 = assertIs<CliResult.Stream>(
-            engine.execute(operatorContext(reconnect1.resumeArgs)),
+            engine.execute(operatorContext(CliInvocation.Resume(reconnect1.cursor))),
         )
         val seg2Frames = withTimeout(5.seconds) { seg2.frames.toList() }
         val reconnect2 = assertIs<CliStreamFrame.Reconnect>(seg2Frames.single())
-        assertEquals(listOf("ask", "wait", "--agent", "7", "--ask", "1"), reconnect2.resumeArgs)
+        assertEquals(CliResumeCursor.AskWait(7, 1), reconnect2.cursor)
         assertEquals(1, asks.createCalls.get(), "Reconnect MUST NEVER create a duplicate ask")
 
         // Segment 3: operator answers while `ask wait` is actively waiting.
@@ -310,7 +313,7 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
         }
         val expectedAnswer = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("yes"))))
         val seg3 = assertIs<CliResult.Stream>(
-            seg3Engine.execute(operatorContext(reconnect2.resumeArgs)),
+            seg3Engine.execute(operatorContext(CliInvocation.Resume(reconnect2.cursor))),
         )
         val seg3Frames = coroutineScope {
             val collected = async { seg3.frames.toList() }
@@ -389,7 +392,7 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
             withTimeout(5.seconds) { collected.await() }
         }
         val reconnect = assertIs<CliStreamFrame.Reconnect>(drainFrames.single())
-        assertEquals(listOf("ask", "wait", "--agent", "7", "--ask", "1"), reconnect.resumeArgs)
+        assertEquals(CliResumeCursor.AskWait(7, 1), reconnect.cursor)
         assertEquals(1, asks.createCalls.get())
     }
 
@@ -474,6 +477,7 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
         val operator = DeviceTokenRecord("op-1", "Operator", createdAt = clock.now())
         val registry = AgentCliCredentialRegistry(clock = clock)
         val auth = CloudBusinessAuthentication(
+            protocolVersion = TestBusinessProtocolVersion,
             config = config,
             proxies = validateTransportConfig(config),
             agentCli = registry,
@@ -493,15 +497,16 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
             application {
                 installCloudSessionCredentials(config)
                 routing {
-                    installCloudCliRoute(auth, engine)
+                    installCloudCliRoute(auth, engine, TestBusinessProtocolVersion)
                 }
             }
 
-            suspend fun postSse(args: List<String>, stdin: String? = null): List<CliStreamFrame> {
+            suspend fun postSseInvocation(invocation: CliInvocation): List<CliStreamFrame> {
                 val resp = client.post(CliWireProtocol.Path) {
+                    header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                     header(HttpHeaders.Authorization, "Bearer operator")
                     contentType(ContentType.Application.Json)
-                    setBody(CliWireProtocol.encodeRequest(CliRequest(args = args, tty = false, stdin = stdin)))
+                    setBody(CliWireProtocol.encodeRequest(invocation))
                 }
                 assertEquals(HttpStatusCode.OK, resp.status)
                 assertEquals("no-store", resp.headers[HttpHeaders.CacheControl])
@@ -509,16 +514,19 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
                 return parseSseFrames(resp.bodyAsText())
             }
 
+            suspend fun postSse(args: List<String>, stdin: String? = null) =
+                postSseInvocation(CliInvocation.Command(args, tty = false, stdin = stdin))
+
             // 1) ask create --wait over HTTP SSE -> reconnect -> answer -> ask wait over HTTP SSE -> zero duplicate asks
             val askFrames1 = postSse(
                 listOf("ask", "create", "--agent", "7", "--wait", "--stdin"),
                 stdin = """{"questions":[{"id":"q1","header":"H","question":"Q?"}]}""",
             )
             val askReconnect = assertIs<CliStreamFrame.Reconnect>(askFrames1.single())
-            assertEquals(listOf("ask", "wait", "--agent", "7", "--ask", "1"), askReconnect.resumeArgs)
+            assertEquals(CliResumeCursor.AskWait(7, 1), askReconnect.cursor)
             val answer = RequestUserInputResponse(mapOf("q1" to RequestUserInputAnswer(listOf("ok"))))
             askStore.answer(AgentId(7), AskId(1), answer)
-            val askFrames2 = postSse(askReconnect.resumeArgs)
+            val askFrames2 = postSseInvocation(CliInvocation.Resume(askReconnect.cursor))
             assertEquals(2, askFrames2.size)
             assertEquals(answer, Json.decodeFromString(RequestUserInputResponse.serializer(), assertIs<CliStreamFrame.Stdout>(askFrames2[0]).text))
             assertEquals(CliStreamFrame.Exit(0), askFrames2[1])
@@ -527,8 +535,8 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
             // 2) terminal read --follow over HTTP SSE -> reconnect -> exit
             val termFrames1 = postSse(listOf("terminal", "read", "--follow", terminalRef.value))
             val termReconnect = assertIs<CliStreamFrame.Reconnect>(termFrames1.last())
-            assertEquals(listOf("terminal", "read", "--follow", "--offset", "7", FakeCliCoreBackend.SampleTerminalRef.value), termReconnect.resumeArgs)
-            val termFrames2 = postSse(termReconnect.resumeArgs)
+            assertEquals(CliResumeCursor.TerminalFollow(FakeCliCoreBackend.SampleTerminalRef.value, 7uL), termReconnect.cursor)
+            val termFrames2 = postSseInvocation(CliInvocation.Resume(termReconnect.cursor))
             assertEquals(CliStreamFrame.Exit(0), termFrames2.last())
             val secondChunk = Json.decodeFromString(
                 CliTerminalFollowLine.serializer(),
@@ -545,7 +553,7 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
             val event = AwaitTriggeredEvent.AgentStopped(7, AwaitAgentPhase.AssistantMessage, 1)
             val winner = AwaitEventsResult(triggered = listOf(event), timedOut = false, timestamp = clock.now())
             levels.set(CliAwaitEventInput.AgentStopped(7), event)
-            val evFrames2 = postSse(evReconnect.resumeArgs)
+            val evFrames2 = postSseInvocation(CliInvocation.Resume(evReconnect.cursor))
             assertEquals(2, evFrames2.size)
             assertEquals(winner, Json.decodeFromString(AwaitEventsResult.serializer(), assertIs<CliStreamFrame.Stdout>(evFrames2[0]).text))
             assertEquals(CliStreamFrame.Exit(0), evFrames2[1])
@@ -577,8 +585,7 @@ private class TestEventLevels(vararg inputs: CliAwaitEventInput) {
 }
 
 private fun reconnectRequest(frame: CliStreamFrame.Reconnect): AwaitEventsRequest {
-    assertEquals(listOf("event", "await", "--json"), frame.resumeArgs.take(3))
-    return Json.decodeFromString(AwaitEventsRequest.serializer(), frame.resumeArgs.last())
+    return Json.decodeFromJsonElement(AwaitEventsRequest.serializer(), assertIs<CliResumeCursor.EventAwait>(frame.cursor).request)
 }
 
 private fun eventResult(frames: List<CliStreamFrame?>): AwaitEventsResult {

@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.rpc.client.http.BusinessHttpClient
@@ -116,7 +116,8 @@ internal suspend fun <R> withCloudNativeBusinessClient(
     withBearerBusinessHttpClient(
         normalizeCloudBackendUrl(backendUrl),
         validateBackendTokenValue(token),
-        ::createPlatformHttpClient,
+        protocolVersion = GeneratedKodexApplicationVersion,
+        createClient = ::createPlatformHttpClient,
         multiplexSubscriptions = multiplexSubscriptions,
         block = block,
     )
@@ -140,7 +141,7 @@ internal suspend fun preflightCloudBackendSession(
     }
     try {
         withContext(Dispatchers.Default) {
-            checkCloudBackendSession(http, endpoint.httpBaseUrl, validatedToken)
+            checkCloudBackendSession(http, endpoint.httpBaseUrl, validatedToken, GeneratedKodexApplicationVersion)
         }
     } finally {
         withContext(NonCancellable) {
@@ -156,15 +157,16 @@ internal suspend fun preflightCloudBackendSession(
 
 private const val CloudSessionPath = "/api/v1/auth/session"
 
-internal suspend fun checkCloudBackendSession(http: HttpClient, backendUrl: String, token: String) {
+internal suspend fun checkCloudBackendSession(http: HttpClient, backendUrl: String, token: String, protocolVersion: String) {
     var receivedHeaders = false
     try {
         http.prepareGet(backendUrl + CloudSessionPath) {
             expectSuccess = false
             header(HttpHeaders.Authorization, "Bearer $token")
+            header(BusinessProtocolHeader, protocolVersion)
         }.execute { response ->
             receivedHeaders = true
-            checkCloudBackendSessionResponse(response.status.value, token, response.headers["X-Request-Id"]) {
+            checkCloudBackendSessionResponse(response.status.value, protocolVersion, token, response.headers["X-Request-Id"]) {
                 response.readCliDiagnosticBody()
             }
         }
@@ -182,6 +184,7 @@ private val SessionDiagnosticJson = Json { exceptionsWithDebugInfo = false }
 @OptIn(ExperimentalSerializationApi::class)
 internal suspend fun checkCloudBackendSessionResponse(
     statusCode: Int,
+    protocolVersion: String,
     credential: String? = null,
     requestId: String? = null,
     readBody: suspend () -> String,
@@ -193,7 +196,7 @@ internal suspend fun checkCloudBackendSessionResponse(
             "$summary rejected authentication. Check your device token.$detail", cause, credential,
         )
         426 -> BackendPreflightProtocolMismatch(
-            "$summary rejected this client's protocol. Expected protocol $BackendBusinessProtocol.$detail",
+            "$summary rejected this client's protocol. Expected protocol $protocolVersion.$detail",
         ).apply {
             if (cause != null) addSuppressed(CliCredentialFailure("Response body read failed.", cause, credential))
         }
@@ -240,14 +243,14 @@ internal suspend fun checkCloudBackendSessionResponse(
     }
     val observed = root["business_protocol"]
     val protocol = (observed as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
-    if (protocol != BackendBusinessProtocol) {
+    if (protocol != protocolVersion) {
         val received = when {
             protocol != null -> protocol.redactCliDiagnostic(listOfNotNull(credential))
             observed == null -> "<missing>"
             else -> "<not a string>"
         }
         throw BackendPreflightProtocolMismatch(
-            "$summary observed business protocol '$received'; expected '$BackendBusinessProtocol'.",
+            "$summary observed business protocol '$received'; expected '$protocolVersion'.",
         )
     }
 }

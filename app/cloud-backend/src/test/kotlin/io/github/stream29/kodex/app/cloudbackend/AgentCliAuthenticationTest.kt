@@ -7,7 +7,6 @@ import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -171,7 +170,7 @@ val agentCliAuthenticationTest by testSuite(compartment = { TestCompartment.Real
             suspend fun postWithCookie(path: String) = client.post(path) {
                 header(HttpHeaders.Host, "localhost")
                 header(HttpHeaders.Origin, "http://localhost")
-                header(BusinessCsrfHeader, BackendBusinessProtocol)
+                header(BusinessCsrfHeader, TestBusinessProtocolVersion)
                 header(HttpHeaders.Cookie, "$CloudSessionCookieName=browser")
             }
             assertEquals(HttpStatusCode.OK, postWithCookie("/business").status)
@@ -260,7 +259,7 @@ private class CliAuthFixture(
         val environment = DeviceTokenRecord("environment-id", "Environment", TokenRole.EnvironmentAgent, host.environmentId, now)
         val legacy = DeviceTokenRecord("legacy-id", "Legacy", TokenRole.AgentCli, host.environmentId, now)
         val auth = CloudBusinessAuthentication(
-            config, validateTransportConfig(config), registry,
+            TestBusinessProtocolVersion, config, validateTransportConfig(config), registry,
             resolvePrincipal = { call ->
                 call.resolveOptionalSessionPrincipal(
                     registry,

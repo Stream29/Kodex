@@ -13,7 +13,6 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -145,6 +144,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                 ),
                             )
                             withCloudBackendServer(
+                                protocolVersion = TestBusinessProtocolVersion,
                                 config = serverConfig,
                                 database = database,
                                 tokenStore = tokenStore,
@@ -165,7 +165,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                                     assertEquals(HttpStatusCode.OK, health.status)
                                     val healthJson = E2eJson.parseToJsonElement(health.bodyAsText()).jsonObject
                                     assertEquals("ok", healthJson["status"]?.jsonPrimitive?.content)
-                                    assertEquals(BackendBusinessProtocol, healthJson["business_protocol"]?.jsonPrimitive?.content)
+                                    assertEquals(TestBusinessProtocolVersion, healthJson["business_protocol"]?.jsonPrimitive?.content)
 
                                     val ready = client.get("$baseHttps/readyz")
                                     assertEquals(HttpStatusCode.OK, ready.status)
@@ -293,7 +293,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
 
                                         val loginBody = E2eJson.parseToJsonElement(goodLogin.bodyAsText()).jsonObject
                                         assertTrue(loginBody["authenticated"]!!.jsonPrimitive.boolean)
-                                        assertEquals(BackendBusinessProtocol, loginBody["business_protocol"]!!.jsonPrimitive.content)
+                                        assertEquals(TestBusinessProtocolVersion, loginBody["business_protocol"]!!.jsonPrimitive.content)
                                         assertFalse("working_directory" in loginBody)
                                         assertEquals("e2e-laptop", loginBody["token_label"]!!.jsonPrimitive.content)
 
@@ -563,6 +563,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                         try {
                             // A. Trusted loopback proxy (127.0.0.1/32)
                             withCloudBackendServer(
+                                protocolVersion = TestBusinessProtocolVersion,
                                 config = CloudBackendServerConfig(
                                     host = "127.0.0.1",
                                     port = 0,
@@ -593,6 +594,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
 
                                     // B. Untrusted proxy allowlist (10.99.0.0/16) -> loopback peer is UNTRUSTED, spoofed headers ignored!
                                     withCloudBackendServer(
+                                        protocolVersion = TestBusinessProtocolVersion,
                                         config = CloudBackendServerConfig(
                                             host = "127.0.0.1",
                                             port = 0,
@@ -663,6 +665,7 @@ val cloudBackendEndToEndTest by testSuite(compartment = { TestCompartment.RealTi
                         },
                     ) { services ->
                         withCloudBackendServer(
+                            protocolVersion = TestBusinessProtocolVersion,
                             config = CloudBackendServerConfig(
                                 host = "127.0.0.1",
                                 port = 0,

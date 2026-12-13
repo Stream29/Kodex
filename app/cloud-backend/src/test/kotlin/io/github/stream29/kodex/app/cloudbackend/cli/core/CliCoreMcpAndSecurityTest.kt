@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
+import io.github.stream29.kodex.app.cloudbackend.TestBusinessProtocolVersion
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -18,11 +20,11 @@ import io.github.stream29.kodex.app.cloudbackend.CloudSessionCookieName
 import io.github.stream29.kodex.app.cloudbackend.DeviceTokenRecord
 import io.github.stream29.kodex.app.cloudbackend.VerifiedBrowserSession
 import io.github.stream29.kodex.app.cloudbackend.installCloudSessionCredentials
+import io.github.stream29.kodex.app.cloudbackend.installCloudJsonAndStatusPages
 import io.github.stream29.kodex.app.cloudbackend.resolveOptionalSessionPrincipal
 import io.github.stream29.kodex.app.cloudbackend.validateTransportConfig
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
-import io.github.stream29.kodex.backend.http.CliInputFile
-import io.github.stream29.kodex.backend.http.CliRequest
+import io.github.stream29.kodex.backend.http.CliInvocation
+import io.github.stream29.kodex.backend.http.CliDynamicCommand
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.TokenRole
@@ -31,6 +33,7 @@ import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpTransportKind
+import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
 import io.ktor.client.request.header
@@ -47,18 +50,64 @@ import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.assertContains
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Instant
 
 val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("dynamic MCP resolves healthy server help, tool schema, --json, --stdin, default {}, and built-in precedence") {
+    test("MCP text works offline, while inline images are saved to the selected daemon and never returned inline") {
+        val fake = FakeCliCoreBackend()
+        val workstation = fake.environments.first { it.displayName == "workstation" }
+        fake.environments.clear()
+        val files = RecordingCliMediaFiles()
+        var image = false
+        val backend = object : CliCoreBackend by fake {
+            override suspend fun callMcpTool(serverName: String, toolName: String, arguments: JsonObject): CallToolResult =
+                if (!image) fake.callMcpTool(serverName, toolName, arguments) else CallToolResult(listOf(buildJsonObject {
+                    put("type", JsonPrimitive("image"))
+                    put("mimeType", JsonPrimitive("image/png"))
+                    put("data", JsonPrimitive("AQID"))
+                }))
+        }
+        val engine = createCliCoreEngine(backend, media = CliMediaGateway(backend, files))
+        suspend fun run(vararg args: String) = assertIs<CliResult.Text>(
+            engine.execute(operatorContext(listOf("docs-mcp", "search_docs") + args)),
+        )
+        assertContains(run().body, "tool-ok")
+        image = true
+        val offline = run()
+        assertEquals(HttpStatusCode.ServiceUnavailable, offline.status)
+        assertFalse("AQID" in offline.body)
+        assertEquals(0, files.writes.size)
+
+        fake.environments += workstation
+        val saved = run("--env", "workstation")
+        assertEquals(0, saved.exitCode)
+        assertFalse("AQID" in saved.body)
+        val item = Json.decodeFromString(CallToolResult.serializer(), saved.body).content.single().jsonObject
+        assertEquals(setOf("type", "mimeType", "path"), item.keys)
+        assertEquals("image_file", item.getValue("type").jsonPrimitive.content)
+        assertEquals("image/png", item.getValue("mimeType").jsonPrimitive.content)
+        val write = files.writes.single()
+        assertEquals(workstation.environmentId, write.target.environmentId)
+        assertTrue(write.path.startsWith("media/mcp/docs-mcp/") && write.path.endsWith(".png"))
+        assertEquals("/daemon-kodex-home/${write.path}", item.getValue("path").jsonPrimitive.content)
+        assertContentEquals(byteArrayOf(1, 2, 3), write.bytes)
+    }
+
+    test("dynamic MCP resolves healthy server help, live tool schema, --json, --stdin, default {}, and built-in precedence") {
         val fake = FakeCliCoreBackend()
         val engine = createCliCoreEngine(fake)
 
@@ -72,7 +121,7 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
 
         // Reserved local command names cannot be hijacked by MCP servers
         val reservedConfig = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("config"))))
-        assertEquals(2, reservedConfig.exitCode)
+        assertEquals(0, reservedConfig.exitCode)
 
         // Server-level help lists tools
         val serverHelp = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("docs-mcp"))))
@@ -80,11 +129,12 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
         assertContains(serverHelp.body, "Internal documentation tools.")
         assertContains(serverHelp.body, "search_docs")
 
-        // Tool-level --help displays Input JSON Schema
+        // Tool-level --help comes from the shared Clikt contract.
         val toolHelp = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("docs-mcp", "search_docs", "--help"))))
         assertEquals(0, toolHelp.exitCode)
         assertContains(toolHelp.body, "Search internal docs")
         assertContains(toolHelp.body, "Input JSON Schema:")
+        assertContains(toolHelp.body, "--env")
         assertContains(toolHelp.body, "--json")
         assertContains(toolHelp.body, "--stdin")
 
@@ -177,8 +227,8 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
         assertContains(offline.body, "is offline")
 
         val unknown = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("no-such-server"))))
-        assertEquals(1, unknown.exitCode)
-        assertContains(unknown.body, "is not configured")
+        assertEquals(2, unknown.exitCode)
+        assertContains(unknown.body, "no-such-server")
 
         // Server transitions from Connecting -> Healthy while execute awaits
         kotlinx.coroutines.coroutineScope {
@@ -201,16 +251,16 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
                 args: List<String>,
                 configure: io.ktor.client.request.HttpRequestBuilder.() -> Unit = {},
             ) = client.post(CliWireProtocol.Path) {
+                header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                 contentType(ContentType.Application.Json)
-                setBody(CliWireProtocol.encodeRequest(CliRequest(args = args, tty = false)))
+                setBody(CliWireProtocol.encodeRequest(CliInvocation.Command(args = args, tty = false)))
                 configure()
             }
 
-            // 1. OperatorCookie -> 403 FORBIDDEN even with valid Origin + CSRF headers
+            // 1. OperatorCookie -> 403 FORBIDDEN even with valid Origin + CSRF header (postCli already sets BusinessProtocolHeader == BusinessCsrfHeader)
             val cookieResp = postCli(listOf("tool", "list")) {
                 header(HttpHeaders.Host, "localhost")
                 header(HttpHeaders.Origin, "http://localhost")
-                header(BusinessCsrfHeader, BackendBusinessProtocol)
                 header(HttpHeaders.Cookie, "$CloudSessionCookieName=browser")
             }
             assertEquals(HttpStatusCode.Forbidden, cookieResp.status)
@@ -261,11 +311,12 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
         val fixture = CliRouteSecurityFixture()
         fixture.withCliRoute {
             suspend fun postAgentCli(args: List<String>) = client.post(CliWireProtocol.Path) {
+                header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                 contentType(ContentType.Application.Json)
                 header(HttpHeaders.Authorization, fixture.agentBearer)
                 header(CliWireProtocol.AgentIdHeader, "999")
                 header(CliWireProtocol.InvocationIdHeader, "spoofed-invocation")
-                setBody(CliWireProtocol.encodeRequest(CliRequest(args = args, tty = false)))
+                setBody(CliWireProtocol.encodeRequest(CliInvocation.Command(args = args, tty = false)))
             }
 
             // agent spawn uses identity.host (7, inv-host-7), NEVER forged (999, spoofed-invocation)
@@ -354,10 +405,11 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
             fixture.withCliRoute {
                 for (args in commands) {
                     val response = client.post(CliWireProtocol.Path) {
+                        header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                         contentType(ContentType.Application.Json)
                         header(HttpHeaders.Authorization, bearer)
                         val stdin = settingsJson.takeIf { args == settingsSet }
-                        setBody(CliWireProtocol.encodeRequest(CliRequest(args = args, tty = false, stdin = stdin)))
+                        setBody(CliWireProtocol.encodeRequest(CliInvocation.Command(args = args, tty = false, stdin = stdin)))
                     }
                     val body = response.bodyAsText()
                     assertEquals(HttpStatusCode.OK, response.status, "HTTP status for $args: $body")
@@ -381,9 +433,10 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
         val fixture = CliRouteSecurityFixture()
         fixture.withCliRoute {
             suspend fun postAs(bearer: String, args: List<String>) = client.post(CliWireProtocol.Path) {
+                header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                 contentType(ContentType.Application.Json)
                 header(HttpHeaders.Authorization, bearer)
-                setBody(CliWireProtocol.encodeRequest(CliRequest(args = args, tty = false)))
+                setBody(CliWireProtocol.encodeRequest(CliInvocation.Command(args = args, tty = false)))
             }
 
             val absentAccountCommands = listOf(
@@ -397,17 +450,17 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
             for (bearer in listOf("Bearer operator", fixture.agentBearer)) {
                 val revert = postAs(bearer, listOf("agent", "revert", "--agent", "7"))
                 assertEquals("2", revert.headers[CliWireProtocol.ExitCodeHeader])
-                assertContains(revert.bodyAsText(), "Unknown command 'revert'.")
+                assertContains(revert.bodyAsText(), "revert")
 
                 for (args in absentAccountCommands) {
                     val response = postAs(bearer, args)
-                    assertEquals("1", response.headers[CliWireProtocol.ExitCodeHeader], "Exit code for $args")
-                    assertContains(response.bodyAsText(), "MCP server '${args.first()}' is not configured")
+                    assertEquals("2", response.headers[CliWireProtocol.ExitCodeHeader], "Exit code for $args")
+                    assertContains(response.bodyAsText(), args.first())
                 }
                 for (command in localCommands) {
                     val response = postAs(bearer, listOf(command))
-                    assertEquals("2", response.headers[CliWireProtocol.ExitCodeHeader], "Exit code for $command")
-                    assertContains(response.bodyAsText(), "Unknown command '$command'.")
+                    assertEquals(if (command == "config" || command == "daemon") "0" else "2", response.headers[CliWireProtocol.ExitCodeHeader], "Exit code for $command")
+                    assertContains(response.bodyAsText(), if (command == "config" || command == "daemon") command else "runs locally")
                 }
             }
         }
@@ -417,6 +470,7 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
         val fixture = CliRouteSecurityFixture()
         fixture.withCliRoute {
             val badMedia = client.post(CliWireProtocol.Path) {
+                header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                 header(HttpHeaders.Authorization, "Bearer operator")
                 contentType(ContentType.Text.Plain)
                 setBody("{}")
@@ -425,6 +479,7 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
             assertEquals("2", badMedia.headers[CliWireProtocol.ExitCodeHeader])
 
             val badJson = client.post(CliWireProtocol.Path) {
+                header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                 header(HttpHeaders.Authorization, "Bearer operator")
                 contentType(ContentType.Application.Json)
                 setBody("not-json")
@@ -433,24 +488,47 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
             assertContains(badJson.bodyAsText(), "INVALID_REQUEST")
 
             val extraFiles = client.post(CliWireProtocol.Path) {
+                header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                 header(HttpHeaders.Authorization, "Bearer operator")
                 contentType(ContentType.Application.Json)
-                setBody(CliWireProtocol.encodeRequest(
-                    CliRequest(args = listOf("environment", "list"), tty = false, inputFiles = listOf(CliInputFile("AQID"))),
-                ))
+                setBody("""{"type":"command","args":["environment","list"],"tty":false,"input_files":[{"data_base64":"AQID"}]}""")
             }
-            assertEquals("2", extraFiles.headers[CliWireProtocol.ExitCodeHeader])
+            assertEquals(HttpStatusCode.BadRequest, extraFiles.status)
+            assertEquals("1", extraFiles.headers[CliWireProtocol.ExitCodeHeader])
 
             fixture.fake.throwOnListEnvironments = IllegalStateException("upstream-secret-token-xyz")
             val internalErr = client.post(CliWireProtocol.Path) {
+                header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                 header(HttpHeaders.Authorization, "Bearer operator")
                 contentType(ContentType.Application.Json)
-                setBody(CliWireProtocol.encodeRequest(CliRequest(args = listOf("environment", "list"), tty = false)))
+                setBody(CliWireProtocol.encodeRequest(CliInvocation.Command(args = listOf("environment", "list"), tty = false)))
             }
             assertEquals(HttpStatusCode.InternalServerError, internalErr.status)
             val errBody = internalErr.bodyAsText()
             assertContains(errBody, "INTERNAL")
             assertFalse("upstream-secret-token-xyz" in errBody)
+        }
+    }
+
+    test("POST /cli checks the version before authentication or decoding and discovers only non-reserved MCP entries") {
+        CliRouteSecurityFixture().withCliRoute {
+            for (version in listOf(null, "0.0.0")) {
+                val rejected = client.post(CliWireProtocol.Path) {
+                    if (version != null) header(BusinessProtocolHeader, version)
+                    contentType(ContentType.Application.Json)
+                    setBody("not-json")
+                }
+                assertEquals(HttpStatusCode.UpgradeRequired, rejected.status)
+                assertContains(rejected.bodyAsText(), TestBusinessProtocolVersion)
+            }
+            val response = client.post(CliWireProtocol.Path) {
+                header(BusinessProtocolHeader, TestBusinessProtocolVersion)
+                header(HttpHeaders.Authorization, "Bearer operator")
+                contentType(ContentType.Application.Json)
+                setBody(CliWireProtocol.encodeRequest(CliInvocation.DiscoverDynamicCommands))
+            }
+            assertEquals(HttpStatusCode.OK, response.status)
+            assertEquals(listOf(CliDynamicCommand("docs-mcp", "Docs MCP server")), CliWireProtocol.decodeDynamicCommands(response.bodyAsText()))
         }
     }
 }
@@ -482,6 +560,7 @@ private class CliRouteSecurityFixture {
         val operator = DeviceTokenRecord("operator-id", "Operator", createdAt = now)
         val environment = DeviceTokenRecord("env-id", "Env", TokenRole.EnvironmentAgent, host.environmentId, now)
         val auth = CloudBusinessAuthentication(
+            protocolVersion = TestBusinessProtocolVersion,
             config = config,
             proxies = validateTransportConfig(config),
             agentCli = registry,
@@ -506,9 +585,10 @@ private class CliRouteSecurityFixture {
         )
         val engine = createCliCoreEngine(fake)
         application {
+            installCloudJsonAndStatusPages()
             installCloudSessionCredentials(config)
             routing {
-                installCloudCliRoute(auth, engine)
+                installCloudCliRoute(auth, engine, TestBusinessProtocolVersion)
             }
         }
         block()

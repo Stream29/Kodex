@@ -37,7 +37,7 @@ internal fun rejectFakeRoute(code: BusinessErrorCode): Nothing = throw FakeRoute
 private class FakeRouteRejection(val code: BusinessErrorCode) : Exception()
 
 /** Only dispatch is fake; request and response codecs, SSE framing, and status codes come from the contracts. */
-internal class FakeBusinessRoutes {
+internal class FakeBusinessRoutes(private val protocolVersion: String) {
     private class Route(
         val method: BusinessHttpMethod,
         val segments: List<String>,
@@ -62,7 +62,7 @@ internal class FakeBusinessRoutes {
     }
 
     fun <P, B> unary(route: TurnControlRoute<P, B>, handler: suspend (P, B) -> TurnControlAccepted) {
-        register(route.id, route.method, route.pathTemplate, route.businessProtocol, route.url, route.requestSerializer) {
+        register(route.id, route.method, route.pathTemplate, route.url, route.requestSerializer) {
             request, parameters, body ->
             val receipt = handler(parameters, body)
             Response(
@@ -91,13 +91,12 @@ internal class FakeBusinessRoutes {
     private fun <P, B, R> register(
         route: BusinessHttpRoute<P, B, R>,
         respond: suspend (BusinessHttpRequest, P, B) -> Response,
-    ) = register(route.id, route.method, route.pathTemplate, route.businessProtocol, route.url, route.requestSerializer, respond)
+    ) = register(route.id, route.method, route.pathTemplate, route.url, route.requestSerializer, respond)
 
     private fun <P, B> register(
         id: String,
         method: BusinessHttpMethod,
         template: String,
-        protocol: String,
         url: BusinessUrl<P>,
         serializer: KSerializer<B>?,
         respond: suspend (BusinessHttpRequest, P, B) -> Response,
@@ -105,7 +104,7 @@ internal class FakeBusinessRoutes {
         val segments = template.split('/')
         check(routes.none { it.method == method && it.segments == segments }) { "Duplicate route $id" }
         routes += Route(method, segments) { request, path, query ->
-            check(request.protocol == protocol)
+            check(request.protocol == protocolVersion)
             val parameters = url.decode(path, query)
             // Bodyless descriptors bind Unit. The public route registry supplies the type.
             @Suppress("UNCHECKED_CAST")

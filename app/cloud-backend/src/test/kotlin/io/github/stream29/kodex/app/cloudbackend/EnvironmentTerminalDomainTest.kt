@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.backend.http.CliResumeCursor
+import io.github.stream29.kodex.backend.http.CliInvocation
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -280,7 +282,7 @@ val environmentTerminalStoreUnitTest by testSuite(
                     assertEquals("hi-", prefix.text)
                     assertEquals(3uL, prefix.nextOffset)
                     assertEquals(5uL, prefix.totalByteCount)
-                    assertEquals(listOf("terminal", "read", "--follow", "--offset", "3", terminal.ref.value), reconnect.resumeArgs)
+                    assertEquals(CliResumeCursor.TerminalFollow(terminal.ref.value, 3uL), reconnect.cursor)
                     assertNull(reconnect.remainingMs)
                     assertIs<TerminalHttpReportResult.Accepted>(
                         store.acceptHttpReport(terminal.ref, env, 5uL, byteArrayOf(rune.last()) + "🙂\n".encodeToByteArray(), 7),
@@ -288,7 +290,7 @@ val environmentTerminalStoreUnitTest by testSuite(
                     val nextEngine = createCliCoreEngine(FakeCliCoreBackend()) {
                         registerCliTerminalFollowCommand(store.asCliTerminalFollowBackend(segmentLimit = 5.seconds))
                     }
-                    val resumed = assertIs<CliResult.Stream>(nextEngine.execute(operatorContext(reconnect.resumeArgs))).frames.toList()
+                    val resumed = assertIs<CliResult.Stream>(nextEngine.execute(operatorContext(CliInvocation.Resume(reconnect.cursor)))).frames.toList()
                     val tail = Json.decodeFromString<CliTerminalFollowLine>(assertIs<CliStreamFrame.Stdout>(resumed.first()).text)
                     assertEquals("hi-界🙂\n", prefix.text + tail.text)
                     assertEquals(prefix.nextOffset, tail.offset)

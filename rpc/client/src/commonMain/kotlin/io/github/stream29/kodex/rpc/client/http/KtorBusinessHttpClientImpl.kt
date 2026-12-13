@@ -1,8 +1,9 @@
 package io.github.stream29.kodex.rpc.client.http
 
-import io.github.stream29.kodex.backend.http.BusinessHttpConnectTimeout
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
+import io.github.stream29.kodex.backend.http.BusinessHttpConnectTimeout
 import io.github.stream29.kodex.backend.http.BusinessJsonContentType
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpMethod
 import io.ktor.client.HttpClient
@@ -35,6 +36,7 @@ import kotlinx.coroutines.withContext
 public actual suspend fun <R> withBearerBusinessHttpClient(
     baseUrl: String,
     token: String,
+    protocolVersion: String,
     createClient: (HttpClientConfig<*>.() -> Unit) -> HttpClient,
     multiplexSubscriptions: Boolean,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
@@ -53,9 +55,9 @@ public actual suspend fun <R> withBearerBusinessHttpClient(
     try {
         val transport = KtorBusinessTransport(endpoint, token, shared, newClient)
         if (multiplexSubscriptions) {
-            withMultiplexedBusinessHttpClient(transport, block)
+            withMultiplexedBusinessHttpClient(protocolVersion, transport, block)
         } else {
-            coroutineScope { block(businessHttpClient(transport)) }
+            coroutineScope { block(businessHttpClient(protocolVersion, transport)) }
         }
     } finally {
         closeAndJoinHttpClient(shared)
@@ -94,7 +96,7 @@ private class KtorBusinessTransport(
                     header(HttpHeaders.Accept, request.accept)
                     header(HttpHeaders.Authorization, "Bearer $token")
                     header(HttpHeaders.XRequestId, request.requestId)
-                    header("X-Kodex-Protocol", request.protocol)
+                    header(BusinessProtocolHeader, request.protocol)
                     request.commandNonce?.let { header(BusinessCommandNonceHeader, it) }
                     request.body?.let {
                         contentType(ContentType.parse(BusinessJsonContentType))

@@ -268,7 +268,7 @@ class BuiltInSessionCoreRecoveryTest {
 }
 
 private class CoreTransport : BusinessHttpTransport {
-    private val client = businessHttpClient(this)
+    private val client = businessHttpClient("9.8.7", this)
     private val runtime = httpAgentBusiness(client, httpAgentPreview(client))
     private val global = httpGlobalBusiness(client, httpOAuthAttemptBusiness(client))
     val seen = mutableListOf<BusinessHttpRequest>()

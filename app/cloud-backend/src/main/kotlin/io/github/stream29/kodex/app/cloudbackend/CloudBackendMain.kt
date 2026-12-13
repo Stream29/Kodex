@@ -494,6 +494,7 @@ internal open class ServeCommand(
                                         },
                                     ) { services ->
                                         withCloudBackendServer(
+                                            protocolVersion = CloudBackendBuildInfo.version,
                                             config = serverConfig,
                                             database = database,
                                             tokenStore = tokenStore,

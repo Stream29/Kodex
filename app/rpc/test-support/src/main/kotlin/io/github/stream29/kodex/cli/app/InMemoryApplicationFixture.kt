@@ -51,7 +51,7 @@ public suspend fun <R> withKodexApplication(
             collectNotificationHooks(backend.notifications, { backend.settings.unified.current.backend.hooks }, resolvedHome)
         }
         try {
-            val client = businessHttpClient(inMemoryBackendBusinessTransport(backend))
+            val client = businessHttpClient("9.8.7", inMemoryBackendBusinessTransport(backend))
             onPhase(ApplicationStartupPhase.ServicesRegistered)
             withFrontendApplication(
                 services = httpFrontendServices(client),

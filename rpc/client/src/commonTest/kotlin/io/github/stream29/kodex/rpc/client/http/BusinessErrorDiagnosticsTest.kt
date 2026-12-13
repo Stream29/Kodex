@@ -67,7 +67,7 @@ class BusinessErrorDiagnosticsTest {
             reply(request, BusinessJson.encode(BusinessError.serializer(), error), status = 500)
         }
         val reported = assertFailsWith<BusinessCallException> {
-            businessHttpClient(valid).unary(route, Unit, directory)
+            businessHttpClient(TestBusinessProtocolVersion, valid).unary(route, Unit, directory)
         }
         assertEquals(details, assertIs<BusinessCallFailure.Reported>(reported.failure).error.details)
         assertContains(reported.message.orEmpty(), "remote file system is read-only")
@@ -76,7 +76,7 @@ class BusinessErrorDiagnosticsTest {
             reply(request, """{"code":"$secret","requestId":}""", status = 500)
         }
         val invalid = assertFailsWith<BusinessCallException> {
-            businessHttpClient(malformed).unary(route, Unit, directory)
+            businessHttpClient(TestBusinessProtocolVersion, malformed).unary(route, Unit, directory)
         }
         assertEquals(BusinessCallFailure.Unconfirmed, invalid.failure)
         assertIs<BusinessWireException>(invalid.cause)
@@ -88,7 +88,7 @@ class BusinessErrorDiagnosticsTest {
             reply(request, BusinessJson.encode(BusinessError.serializer(), error), status = 500)
         }
         val unmatched = assertFailsWith<BusinessCallException> {
-            businessHttpClient(wrongId).unary(route, Unit, directory)
+            businessHttpClient(TestBusinessProtocolVersion, wrongId).unary(route, Unit, directory)
         }
         assertNull(unmatched.reportedError)
         assertContains(unmatched.message.orEmpty(), "error request ID did not match this request")
@@ -98,7 +98,7 @@ class BusinessErrorDiagnosticsTest {
             reply(request, "Authorization: Bearer $secret", status = 502, type = "text/html; extension=$secret")
         }
         val proxyFailure = assertFailsWith<BusinessCallException> {
-            businessHttpClient(proxy).unary(route, Unit, directory, mayRetry = { false })
+            businessHttpClient(TestBusinessProtocolVersion, proxy).unary(route, Unit, directory, mayRetry = { false })
         }
         assertContains(proxyFailure.message.orEmpty(), "Unexpected HTTP 502 (text/html)")
         assertFalse(secret in proxyFailure.message.orEmpty())
@@ -115,7 +115,7 @@ class BusinessErrorDiagnosticsTest {
             subscriptionRequestId = open.subscriptions.single().requestId
             reply(request, "event: snapshot\ndata: {\"$secret\":}\n\n", type = BusinessSseContentType)
         }
-        withMultiplexedBusinessHttpClient(mux) { client ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, mux) { client ->
             val failure = assertFailsWith<BusinessCallException> { client.snapshots(stream, agent, Unit).first() }
             val message = failure.message.orEmpty()
             assertIs<BusinessWireException>(failure.cause)
@@ -136,7 +136,7 @@ class BusinessErrorDiagnosticsTest {
             reply(request, BusinessSse.frame(BusinessSseEvent.Error, BusinessError.serializer(), error), type = BusinessSseContentType)
         }
         val ordinary = assertFailsWith<BusinessCallException> {
-            businessHttpClient(plain).snapshots(stream, agent, Unit).first()
+            businessHttpClient(TestBusinessProtocolVersion, plain).snapshots(stream, agent, Unit).first()
         }
         assertEquals(details, ordinary.reportedError?.details)
         assertContains(ordinary.message.orEmpty(), "SSE terminal error (HTTP 200)")
@@ -151,7 +151,7 @@ class BusinessErrorDiagnosticsTest {
                 frame(SubscriptionStreamFrame.SubError(sub.subId, error))
             reply(request, frames, type = BusinessSseContentType)
         }
-        withMultiplexedBusinessHttpClient(mux) { client ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, mux) { client ->
             val multiplexed = assertFailsWith<BusinessCallException> { client.snapshots(stream, agent, Unit).first() }
             assertEquals(details, multiplexed.reportedError?.details)
             assertContains(multiplexed.message.orEmpty(), "Terminal error for multiplexed subscription")

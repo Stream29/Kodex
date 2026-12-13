@@ -23,7 +23,6 @@ import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.app.ui.compose.FrontendToastOverlay
 import io.github.stream29.kodex.app.ui.compose.openBrowserExternalUrl
 import io.github.stream29.kodex.app.application.contract.FrontendToast
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.cli.app.httpFrontendServices
 import io.github.stream29.kodex.cli.app.isRetryableFrontendReadFailure
 import io.github.stream29.kodex.cli.app.withFrontendApplication
@@ -70,8 +69,8 @@ internal fun openWebClientLocalStore(hostManagedAuth: Boolean): ClientLocalStore
 public actual fun main(args: Array<String>) {
     val app = document.getElementById("kodex-app") as HTMLElement
     ComposeViewport(app) {
-        val host = remember { BrowserCloudHost() }
-        WithBrowserComponentRenderers { UiTheme { CloudBrowserApplication(host) } }
+        val host = remember { BrowserCloudHost(GeneratedKodexApplicationVersion) }
+        WithBrowserComponentRenderers { UiTheme { CloudBrowserApplication(host, GeneratedKodexApplicationVersion) } }
     }
 }
 
@@ -101,7 +100,7 @@ private class DesktopAuthenticationRejected(message: String) : CloudSessionExcep
 internal class TemporaryBrowserSessionFailure(message: String, hostManagedAuth: Boolean) :
     CloudSessionException(message, hostManagedAuth = hostManagedAuth)
 
-private class BrowserCloudHost : CloudBrowserHost {
+private class BrowserCloudHost(private val protocolVersion: String) : CloudBrowserHost {
     override fun isHostManaged() = isBrowserHostManaged()
     override suspend fun fetchSession(): CloudSessionStatus {
         val result = fetchBrowserSession().await()
@@ -115,7 +114,7 @@ private class BrowserCloudHost : CloudBrowserHost {
         return CloudSessionStatus(result.authenticated, result.protocol, result.tokenLabel, result.hostManaged, result.backendUrl)
     }
     override suspend fun withWorkspace(status: CloudSessionStatus, show: suspend (CloudWorkspace) -> Unit) {
-        withCloudBrowserBusinessClient { http ->
+        withCloudBrowserBusinessClient(protocolVersion) { http ->
             withFrontendApplication(
                 httpFrontendServices(http, onlineWakeups, workspaceFiles = ::BrowserWorkspaceFilesPort),
                 backendUrl = status.backendUrl,
@@ -153,7 +152,7 @@ private fun Throwable.browserDiagnostic(): String = buildString {
 }
 
 @Composable
-internal fun CloudBrowserApplication(host: CloudBrowserHost) {
+internal fun CloudBrowserApplication(host: CloudBrowserHost, protocolVersion: String) {
     val scope = rememberCoroutineScope()
     var phase by remember { mutableStateOf(CloudAuthPhase.CheckingSession) }
     var retry by remember { mutableStateOf(0) }
@@ -199,9 +198,9 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost) {
                     status = host.fetchSession()
                     continue
                 }
-                if (status.businessProtocol != BackendBusinessProtocol) {
+                if (status.businessProtocol != protocolVersion) {
                     message = protectBrowserDiagnostic(
-                        "Cloud backend business protocol (${status.businessProtocol}) is incompatible with this Web client ($BackendBusinessProtocol).",
+                        "Cloud backend business protocol (${status.businessProtocol}) is incompatible with this Web client ($protocolVersion).",
                     )
                     phase = CloudAuthPhase.Unavailable
                     break

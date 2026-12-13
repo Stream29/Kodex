@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
+import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 
 import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
@@ -33,7 +34,8 @@ import io.github.stream29.kodex.env.workspace.QualifiedCwd
 import io.github.stream29.kodex.env.workspace.isCwdEnvironmentName
 import io.github.stream29.kodex.env.workspace.matchCwdEnvironment
 import io.github.stream29.kodex.env.workspace.parseQualifiedCwd
-import io.github.stream29.kodex.mcp.contract.ReservedMcpServerNames
+import io.github.stream29.kodex.cli.contract.CliContract
+import io.github.stream29.kodex.cli.contract.CliNamespace
 import io.github.stream29.kodex.openai.BuiltInModelCatalog
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -82,34 +84,7 @@ import kotlinx.serialization.json.put
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
-internal const val LegacySessionOptionError: String =
-    "Option --session has been removed; Session ID is now unified with root Agent ID. Use --agent <root-agent-id> instead."
-
-private val AgentOption = CliOption("--agent", "ID", "Target Agent ID (defaults to KODEX_AGENT_ID).", aliases = listOf("-a"))
-private val EnvOption = CliOption("--env", "ENV", "Target environment name or ID.", aliases = listOf("-e"))
-private val JsonOption = CliOption("--json", "JSON", "Inline JSON payload.")
-private val StdinFlag = CliOption("--stdin", description = "Read payload from standard input.")
-private val MessageOption = CliOption("--message", "TEXT", "Inline UTF-8 message text.")
-private val LegacySessionOption = CliOption("--session", "ID", "Removed; use --agent <root-agent-id> instead.")
-
-private val SpawnOptions = listOf(
-    CliOption("--cwd", "ENV:DIR", "Initial workspace <env_name>:<path> or path on the inherited/default environment."),
-    CliOption("--provider", "ID", "Select a specific LLM provider ID for a built-in Responses session."),
-    CliOption("--acp-client", "ID", "Select an ACP client profile ID."),
-    CliOption("--acp-config", "KEY=VALUE", "Override an ACP config option (repeatable).", repeatable = true),
-    CliOption("--model", "MODEL", "Override the initial model."),
-    CliOption("--reasoning-effort", "EFFORT", "Override the initial reasoning effort."),
-    CliOption("--service-tier", "TIER", "Override the initial service tier."),
-    CliOption("--request-user-input-mode", "MODE", "Override question mode: ask_user or no_question."),
-)
-
-private val ScheduleTriggerOptions = listOf(
-    CliOption("--delay-seconds", "SECONDS", "One-shot delay in positive seconds."),
-    CliOption("--at", "INSTANT", "One-shot ISO-8601 trigger instant."),
-    CliOption("--cron", "EXPR", "Recurring 5-field cron expression in the backend time zone."),
-)
-
-internal fun CliCommandRegistry.registerCoreSessionAndAgentCommands(backend: CliCoreBackend) {
+internal fun CliHandlers.registerCoreSessionAndAgentCommands(backend: CliCoreBackend) {
     registerToolCommands(backend)
     registerEnvironmentCommands(backend)
     registerTerminalCommands(backend)
@@ -120,47 +95,29 @@ internal fun CliCommandRegistry.registerCoreSessionAndAgentCommands(backend: Cli
     registerSearchCommands(backend)
 }
 
-private fun CliCommandRegistry.registerToolCommands(backend: CliCoreBackend) {
-    group("tool", summary = "Discover available Kodex CLI and MCP tool commands.")
-    command(
-        "tool", "list",
-        summary = "Print '<command>\\t<summary>' lines for built-in CLI tools and MCP servers.",
-    ) { args ->
+private fun CliHandlers.registerToolCommands(backend: CliCoreBackend) {
+    command(CliCommandId.ToolList) { args ->
         args.operands(0)
         val lines = buildList {
-            for ((name, child) in root.children.entries.sortedBy { it.key }) {
-                add("kodex $name\t${child.summary}")
-            }
-            val builtIn = root.children.keys
-            backend.getMcpServers().asSequence()
-                .filterNot { it.serverName in ReservedMcpServerNames || it.serverName in builtIn }
-                .sortedBy { it.serverName }
-                .forEach { add("kodex ${it.serverName}\t${it.toolListSummary()}") }
+            CliContract.staticCommands.asSequence()
+                .filter { it.id.namespace == CliNamespace.RemoteStatic }
+                .sortedBy { it.id.path.joinToString(" ") }
+                .forEach { add("kodex ${it.id.path.joinToString(" ")}\t${it.summary}") }
+            backend.discoverCliMcpCommands().forEach { add("kodex ${it.name}\t${it.summary}") }
         }
         CliResult.Text(if (lines.isEmpty()) "" else lines.joinToString("\n", postfix = "\n"))
     }
 }
 
-private fun CliCommandRegistry.registerEnvironmentCommands(backend: CliCoreBackend) {
-    group("environment", summary = "Inspect, connect, rename, or remove execution environments registered on the backend.")
+private fun CliHandlers.registerEnvironmentCommands(backend: CliCoreBackend) {
 
-    command(
-        "environment", "list",
-        summary = "List registered execution environments and their status as JSON.",
-    ) { args ->
+    command(CliCommandId.EnvironmentList) { args ->
         args.operands(0)
         val rows = projectCliEnvironments(backend.getEnvironments())
         cliJson(ListSerializer(CliEnvironmentListRow.serializer()), rows)
     }
 
-    command(
-        "environment", "connect",
-        summary = "Generate a one-time onboarding command to install kodex and connect a new remote environment.",
-        options = listOf(
-            CliOption("--name", "NAME", "Optional initial display name for the newly connected environment."),
-            CliOption("--foreground", description = "Run the remote daemon in the foreground instead of installing a background service."),
-        ),
-    ) { args ->
+    command(CliCommandId.EnvironmentConnect) { args ->
         args.operands(0)
         val displayName = args.option("--name")?.let { raw ->
             try {
@@ -184,11 +141,7 @@ private fun CliCommandRegistry.registerEnvironmentCommands(backend: CliCoreBacke
         )
     }
 
-    command(
-        "environment", "rename",
-        summary = "Rename an active execution environment identified by its current env_name.",
-        usage = "<name> <new_name>",
-    ) { args ->
+    command(CliCommandId.EnvironmentRename) { args ->
         args.operands(2)
         val currentName = args.operand(0, "name").also { if (it.isBlank()) cliUsage("Environment name must not be blank.") }
         val newName = try {
@@ -208,11 +161,7 @@ private fun CliCommandRegistry.registerEnvironmentCommands(backend: CliCoreBacke
         )
     }
 
-    command(
-        "environment", "remove",
-        summary = "Revoke and remove an execution environment identified by its env_name.",
-        usage = "<name>",
-    ) { args ->
+    command(CliCommandId.EnvironmentRemove) { args ->
         args.operands(1)
         val targetName = args.operand(0, "name").also { if (it.isBlank()) cliUsage("Environment name must not be blank.") }
         val target = try {
@@ -228,26 +177,9 @@ private fun CliCommandRegistry.registerEnvironmentCommands(backend: CliCoreBacke
     }
 }
 
-private fun CliCommandRegistry.registerTerminalCommands(backend: CliCoreBackend) {
-    group("terminal", summary = "Spawn, inspect, read, write to, or terminate environment shell sessions.")
+private fun CliHandlers.registerTerminalCommands(backend: CliCoreBackend) {
 
-    command(
-        "terminal", "spawn",
-        summary = "Execute a shell command on an environment and keep long-running commands alive as a tracked terminal.",
-        usage = "[command]",
-        options = listOf(
-            EnvOption,
-            CliOption("--cwd", "DIR", "Working directory on the target environment (defaults to '~')."),
-            CliOption("--timeout", "SECONDS", "Seconds to wait for initial output before returning (default 10; 0 returns immediately)."),
-            CliOption("--max-output-tokens", "TOKENS", "Optional output token cap for initial response."),
-            CliOption("--shell", "SHELL", "Optional shell name from the target environment's shell catalog (see 'kodex shell list')."),
-            StdinFlag,
-            CliOption("--no-tty", description = "Disable PTY allocation and run with piped stdio."),
-            CliOption("--no-login", description = "Disable login shell initialization."),
-            CliOption("--no-notify", description = "Do not notify the owning agent when the terminal exits."),
-            CliOption("--ttl", "SECONDS", "Optional maximum runtime lease in seconds before automatic termination."),
-        ),
-    ) { args ->
+    command(CliCommandId.TerminalSpawn) { args ->
         args.operands(0, 1)
         val positional = args.positionals.getOrNull(0)
         val useStdin = args.flag("--stdin")
@@ -285,35 +217,19 @@ private fun CliCommandRegistry.registerTerminalCommands(backend: CliCoreBackend)
         cliJson(EnvironmentTerminalOutputResult.serializer(), result)
     }
 
-    command(
-        "terminal", "list",
-        summary = "List active and recently retained environment terminals.",
-        options = listOf(EnvOption),
-    ) { args ->
+    command(CliCommandId.TerminalList) { args ->
         args.operands(0)
         val terminals = backend.listEnvironmentTerminals(args.option("--env"))
         cliJson(ListSerializer(EnvironmentTerminalSummary.serializer()), terminals)
     }
 
-    command(
-        "terminal", "details",
-        summary = "Inspect metadata and lifecycle state for one environment terminal.",
-        usage = "<terminal-id>",
-    ) { args ->
+    command(CliCommandId.TerminalDetails) { args ->
         args.operands(1)
         val ref = parseTerminalRef(args.operand(0, "terminal-id"))
         cliJson(EnvironmentTerminalDetails.serializer(), backend.getEnvironmentTerminalDetails(ref))
     }
 
-    command(
-        "terminal", "read",
-        summary = "Non-destructively read buffered output from an environment terminal.",
-        usage = "<terminal-id>",
-        options = listOf(
-            CliOption("--offset", "BYTES", "Zero-based byte offset."),
-            CliOption("--limit", "BYTES", "Maximum bytes to return."),
-        ),
-    ) { args ->
+    command(CliCommandId.TerminalRead) { args ->
         args.operands(1)
         val ref = parseTerminalRef(args.operand(0, "terminal-id"))
         val offset = args.option("--offset")?.let {
@@ -325,15 +241,7 @@ private fun CliCommandRegistry.registerTerminalCommands(backend: CliCoreBackend)
         cliJson(StdoutSlice.serializer(), backend.readEnvironmentTerminalOutput(ref, offset, limit))
     }
 
-    command(
-        "terminal", "write",
-        summary = "Write UTF-8 text or stdin bytes to a running environment terminal.",
-        usage = "<terminal-id> [chars]",
-        options = listOf(
-            StdinFlag,
-            CliOption("--eof", description = "Close process stdin after writing."),
-        ),
-    ) { args ->
+    command(CliCommandId.TerminalWrite) { args ->
         args.operands(1, 2)
         val ref = parseTerminalRef(args.operand(0, "terminal-id"))
         val chars = args.positionals.getOrNull(1)
@@ -357,11 +265,7 @@ private fun CliCommandRegistry.registerTerminalCommands(backend: CliCoreBackend)
         cliJson(EnvironmentTerminalOutputResult.serializer(), result)
     }
 
-    command(
-        "terminal", "kill",
-        summary = "Request termination of a background environment terminal.",
-        usage = "<terminal-id>",
-    ) { args ->
+    command(CliCommandId.TerminalKill) { args ->
         args.operands(1)
         val ref = parseTerminalRef(args.operand(0, "terminal-id"))
         backend.killEnvironmentTerminal(host, ref)
@@ -369,14 +273,9 @@ private fun CliCommandRegistry.registerTerminalCommands(backend: CliCoreBackend)
     }
 }
 
-private fun CliCommandRegistry.registerAskCommands(backend: CliCoreBackend) {
-    group("ask", summary = "Create, inspect, or answer structured user-input questions for an Agent.")
+private fun CliHandlers.registerAskCommands(backend: CliCoreBackend) {
 
-    command(
-        "ask", "create",
-        summary = "Create a user-input prompt and return its receipt.",
-        options = listOf(AgentOption, JsonOption, StdinFlag),
-    ) { args ->
+    command(CliCommandId.AskCreate) { args ->
         args.operands(0)
         val target = selfOrOperatorTarget(args)
         val payload = requireJsonObject(args)
@@ -385,22 +284,13 @@ private fun CliCommandRegistry.registerAskCommands(backend: CliCoreBackend) {
         cliJson(AskUserEntry.serializer(), created)
     }
 
-    command(
-        "ask", "list",
-        summary = "List all AskUserSnapshot entries for the target Agent.",
-        options = listOf(AgentOption),
-    ) { args ->
+    command(CliCommandId.AskList) { args ->
         args.operands(0)
         val target = agentOrDefaultTarget(args)
         cliJson(ListSerializer(AskUserEntry.serializer()), backend.listAskUsers(target))
     }
 
-    command(
-        "ask", "get",
-        summary = "Get one AskUserSnapshot entry by its local ask-id.",
-        usage = "<ask-id>",
-        options = listOf(AgentOption),
-    ) { args ->
+    command(CliCommandId.AskGet) { args ->
         args.operands(1)
         val target = agentOrDefaultTarget(args)
         val askId = parseAskId(args.operand(0, "ask-id"))
@@ -409,12 +299,7 @@ private fun CliCommandRegistry.registerAskCommands(backend: CliCoreBackend) {
         cliJson(AskUserEntry.serializer(), entry)
     }
 
-    command(
-        "ask", "answer",
-        summary = "Submit a structured answer to an Agent question.",
-        usage = "<ask-id>",
-        options = listOf(AgentOption, JsonOption, StdinFlag),
-    ) { args ->
+    command(CliCommandId.AskAnswer) { args ->
         args.operands(1)
         val target = agentOrDefaultTarget(args)
         val askId = parseAskId(args.operand(0, "ask-id"))
@@ -432,17 +317,9 @@ private fun CliCommandRegistry.registerAskCommands(backend: CliCoreBackend) {
     }
 }
 
-private fun CliCommandRegistry.registerScheduleCommands(backend: CliCoreBackend) {
-    group("schedule", summary = "Create, list, update, or delete persisted one-shot and recurring cron schedules.")
+private fun CliHandlers.registerScheduleCommands(backend: CliCoreBackend) {
 
-    command(
-        "schedule", "create",
-        summary = "Create a persisted one-shot (--delay-seconds / --at) or recurring (--cron) schedule.",
-        options = listOf(
-            AgentOption,
-            CliOption("--description", "TEXT", "Reminder description.", aliases = listOf("-d")),
-        ) + ScheduleTriggerOptions,
-    ) { args ->
+    command(CliCommandId.ScheduleCreate) { args ->
         args.operands(0)
         val description = args.option("--description") ?: cliUsage("Missing required --description.")
         val trigger = parseScheduleTrigger(args, required = true)!!
@@ -453,14 +330,7 @@ private fun CliCommandRegistry.registerScheduleCommands(backend: CliCoreBackend)
         cliJson(ScheduleRecord.serializer(), created)
     }
 
-    command(
-        "schedule", "list",
-        summary = "List active persisted schedules for an Agent.",
-        options = listOf(
-            AgentOption,
-            CliOption("--all", description = "List the active schedule catalog."),
-        ),
-    ) { args ->
+    command(CliCommandId.ScheduleList) { args ->
         args.operands(0)
         val all = args.flag("--all")
         if (all && args.option("--agent") != null) cliUsage("--all and --agent cannot be used together.")
@@ -476,14 +346,7 @@ private fun CliCommandRegistry.registerScheduleCommands(backend: CliCoreBackend)
         }
     }
 
-    command(
-        "schedule", "update",
-        summary = "Update a schedule's description or replace its one-shot/cron trigger by schedule ID.",
-        usage = "<schedule-id>",
-        options = listOf(
-            CliOption("--description", "TEXT", "New reminder description.", aliases = listOf("-d")),
-        ) + ScheduleTriggerOptions,
-    ) { args ->
+    command(CliCommandId.ScheduleUpdate) { args ->
         args.operands(1)
         val scheduleId = args.operand(0, "schedule-id").toLongOrNull() ?: cliUsage("Invalid schedule-id.")
         val description = args.option("--description")
@@ -494,11 +357,7 @@ private fun CliCommandRegistry.registerScheduleCommands(backend: CliCoreBackend)
         cliJson(ScheduleRecord.serializer(), backend.updateSchedule(scheduleId, trigger, description))
     }
 
-    command(
-        "schedule", "delete",
-        summary = "Delete an active schedule by its schedule-id.",
-        usage = "<schedule-id>",
-    ) { args ->
+    command(CliCommandId.ScheduleDelete) { args ->
         args.operands(1)
         val scheduleId = args.operand(0, "schedule-id").toLongOrNull() ?: cliUsage("Invalid schedule-id.")
         val deleted = backend.deleteSchedule(scheduleId)
@@ -507,14 +366,9 @@ private fun CliCommandRegistry.registerScheduleCommands(backend: CliCoreBackend)
     }
 }
 
-private fun CliCommandRegistry.registerSessionCommands(backend: CliCoreBackend) {
-    group("session", summary = "List and manage independent Sessions.")
+private fun CliHandlers.registerSessionCommands(backend: CliCoreBackend) {
 
-    command(
-        "session", "list",
-        summary = "List the backend's Session catalog.",
-        options = listOf(CliOption("--include-archived", description = "Include archived Sessions.")),
-    ) { args ->
+    command(CliCommandId.SessionList) { args ->
         args.operands(0)
         executeSessionAgentEnvelope(initialPhase = "list") {
             val rows = backend.getSessionCatalog(args.flag("--include-archived")).map { entry ->
@@ -532,11 +386,7 @@ private fun CliCommandRegistry.registerSessionCommands(backend: CliCoreBackend) 
         }
     }
 
-    command(
-        "session", "spawn",
-        summary = "Create an independent Session, optionally submitting its first message.",
-        options = SpawnOptions + listOf(MessageOption, StdinFlag),
-    ) { args ->
+    command(CliCommandId.SessionSpawn) { args ->
         args.operands(0)
         val spawn = parseSpawnArguments(args)
         val initialMessage = args.textInput("--message", required = false)?.also {
@@ -575,17 +425,8 @@ private fun CliCommandRegistry.registerSessionCommands(backend: CliCoreBackend) 
         }
     }
 
-    command(
-        "session", "rename",
-        summary = "Update only the Session's title.",
-        options = listOf(
-            AgentOption,
-            LegacySessionOption,
-            CliOption("--name", "TEXT", "New Session title."),
-        ),
-    ) { args ->
+    command(CliCommandId.SessionRename) { args ->
         args.operands(0)
-        rejectLegacySessionOption(args)
         val rootId = args.requiredAgentId()
         val name = args.option("--name")?.trim()?.takeIf { it.isNotEmpty() }
             ?: cliUsage("Missing or blank --name.")
@@ -599,13 +440,8 @@ private fun CliCommandRegistry.registerSessionCommands(backend: CliCoreBackend) 
         }
     }
 
-    command(
-        "session", "delete",
-        summary = "Close and permanently delete the specified Session.",
-        options = listOf(AgentOption, LegacySessionOption),
-    ) { args ->
+    command(CliCommandId.SessionDelete) { args ->
         args.operands(0)
-        rejectLegacySessionOption(args)
         val rootId = args.requiredAgentId()
         executeSessionAgentEnvelope(initialRootAgentId = rootId, initialPhase = "delete") {
             val deleted = backend.deleteSession(rootId)
@@ -617,18 +453,9 @@ private fun CliCommandRegistry.registerSessionCommands(backend: CliCoreBackend) 
     }
 }
 
-private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
-    group("agent", summary = "Inspect and control a specific Agent.")
+private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
 
-    command(
-        "agent", "spawn",
-        summary = "Delegate one task as a new child of the calling Agent.",
-        options = listOf(
-            CliOption("--name", "NAME", "Child name shown in the parent's history."),
-            MessageOption,
-            StdinFlag,
-        ) + SpawnOptions,
-    ) { args ->
+    command(CliCommandId.AgentSpawn) { args ->
         args.operands(0)
         val name = args.option("--name") ?: cliUsage("Missing required --name.")
         if (name.isBlank() || name.any { it.isISOControl() }) cliUsage("Name must be non-blank single-line text.")
@@ -662,11 +489,7 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
         }
     }
 
-    command(
-        "agent", "status",
-        summary = "Read UTC time, Agent state, and remaining context-window budget.",
-        options = listOf(AgentOption),
-    ) { args ->
+    command(CliCommandId.AgentStatus) { args ->
         args.operands(0)
         val target = args.requiredAgentId()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "status") {
@@ -675,12 +498,7 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
         }
     }
 
-    group("agent", "config", summary = "Read or change an Agent's execution configuration.")
-    command(
-        "agent", "config", "get",
-        summary = "Read the current execution workspace and runner configuration.",
-        options = listOf(AgentOption),
-    ) { args ->
+    command(CliCommandId.AgentConfigGet) { args ->
         args.operands(0)
         val target = agentOrDefaultTarget(args)
         val settings = backend.readAgentSnapshot(target).settings
@@ -709,12 +527,7 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
             }
         })
     }
-    command(
-        "agent", "config", "set",
-        summary = "Validate and queue an execution configuration change.",
-        options = listOf(AgentOption) + SpawnOptions.filterNot { it.name == "--request-user-input-mode" } +
-            CliOption("--unset-acp-config", "KEY", "Remove an ACP config override (repeatable).", repeatable = true),
-    ) { args ->
+    command(CliCommandId.AgentConfigSet) { args ->
         args.operands(0)
         val target = agentOrDefaultTarget(args)
         requireAgentTarget(target.value)
@@ -743,11 +556,7 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
         }
     }
 
-    command(
-        "agent", "commit",
-        summary = "Append a display-only progress note to the Agent's timeline.",
-        options = listOf(AgentOption, MessageOption.copy(aliases = listOf("-m")), StdinFlag),
-    ) { args ->
+    command(CliCommandId.AgentCommit) { args ->
         args.operands(0)
         val target = selfOrOperatorTarget(args)
         val message = args.textInput("--message", required = true)!!
@@ -764,11 +573,7 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
         }
     }
 
-    command(
-        "agent", "submit",
-        summary = "Submit one text message; return when the backend accepts it.",
-        options = listOf(AgentOption, MessageOption, StdinFlag),
-    ) { args ->
+    command(CliCommandId.AgentSubmit) { args ->
         args.operands(0)
         val target = args.requiredAgentId()
         val message = args.textInput("--message", required = true)!!
@@ -787,11 +592,7 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
         }
     }
 
-    command(
-        "agent", "resume",
-        summary = "Continue without a new message; return on admission.",
-        options = listOf(AgentOption),
-    ) { args ->
+    command(CliCommandId.AgentResume) { args ->
         args.operands(0)
         val target = args.requiredAgentId()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "resume", successStatus = HttpStatusCode.Accepted) {
@@ -804,11 +605,7 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
         }
     }
 
-    command(
-        "agent", "stop",
-        summary = "Request cancellation of only the currently running turn.",
-        options = listOf(AgentOption),
-    ) { args ->
+    command(CliCommandId.AgentStop) { args ->
         args.operands(0)
         val target = args.requiredAgentId()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "stop") {
@@ -822,15 +619,7 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
         }
     }
 
-    command(
-        "agent", "complete",
-        summary = "Complete an Agent with a success or failure outcome.",
-        options = listOf(
-            AgentOption, CliOption("--success", description = "Mark the Agent successful."),
-            CliOption("--failure", description = "Mark the Agent failed."),
-            CliOption("--reason", "TEXT", "Explain why the Agent failed."), StdinFlag,
-        ),
-    ) { args ->
+    command(CliCommandId.AgentComplete) { args ->
         args.operands(0)
         val success = args.flag("--success")
         val failure = args.flag("--failure")
@@ -869,11 +658,7 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
         }
     }
 
-    command(
-        "agent", "reopen",
-        summary = "Reopen a completed Agent without starting a turn.",
-        options = listOf(AgentOption),
-    ) { args ->
+    command(CliCommandId.AgentReopen) { args ->
         args.operands(0)
         val target = if (args.option("--agent") != null) args.requiredAgentId()
             else callerSourceOrNull()?.agentId ?: cliUsage("Reopen requires a calling Agent or --agent ID.")
@@ -886,11 +671,7 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
         }
     }
 
-    command(
-        "agent", "fork",
-        summary = "Copy the Agent's current effective history into a new independent Session.",
-        options = listOf(AgentOption),
-    ) { args ->
+    command(CliCommandId.AgentFork) { args ->
         args.operands(0)
         val target = args.requiredAgentId()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "fork") {
@@ -899,11 +680,7 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
         }
     }
 
-    command(
-        "agent", "compact",
-        summary = "Enqueue context compaction and return its accepted command receipt.",
-        options = listOf(AgentOption),
-    ) { args ->
+    command(CliCommandId.AgentCompact) { args ->
         args.operands(0)
         val target = args.requiredAgentId()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "compact", successStatus = HttpStatusCode.Accepted) {
@@ -916,11 +693,7 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
         }
     }
 
-    command(
-        "agent", "clear-pending",
-        summary = "Enqueue interruption of pending tool calls and return its accepted command receipt.",
-        options = listOf(AgentOption),
-    ) { args ->
+    command(CliCommandId.AgentClearPending) { args ->
         args.operands(0)
         val target = args.requiredAgentId()
         executeSessionAgentEnvelope(agentId = target, initialPhase = "clear_pending", successStatus = HttpStatusCode.Accepted) {
@@ -934,19 +707,8 @@ private fun CliCommandRegistry.registerAgentCommands(backend: CliCoreBackend) {
     }
 }
 
-private fun CliCommandRegistry.registerSearchCommands(backend: CliCoreBackend) {
-    command(
-        "search",
-        summary = "Execute web search or page inspection via the backend; no Agent required.",
-        options = listOf(
-            AgentOption,
-            CliOption("--query", "QUERY", "Web search query (repeatable).", aliases = listOf("-q"), repeatable = true),
-            CliOption("--domain", "DOMAIN", "Domain filter for -q/--query (repeatable).", repeatable = true),
-            CliOption("--recency", "DAYS", "Recency filter in days for -q/--query."),
-            JsonOption,
-            StdinFlag,
-        ),
-    ) { args ->
+private fun CliHandlers.registerSearchCommands(backend: CliCoreBackend) {
+    command(CliCommandId.Search) { args ->
         args.operands(0)
         val queries = args.values("--query")
         val domains = args.values("--domain")
@@ -1242,10 +1004,6 @@ internal fun <T> decodeStrictJson(
     CliJson.decodeFromJsonElement(serializer, element)
 } catch (_: IllegalArgumentException) {
     cliUsage(message)
-}
-
-private fun rejectLegacySessionOption(args: CliArguments) {
-    if (args.option("--session") != null) cliUsage(LegacySessionOptionError)
 }
 
 private suspend inline fun <T> withRootScheduleTarget(agentId: AgentId, call: () -> T): T = try {

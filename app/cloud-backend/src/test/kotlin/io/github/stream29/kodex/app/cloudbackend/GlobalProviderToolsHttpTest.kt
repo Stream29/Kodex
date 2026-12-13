@@ -4,15 +4,16 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCoreBackend
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliMediaGateway
 import io.github.stream29.kodex.app.cloudbackend.cli.core.FakeCliCoreBackend
+import io.github.stream29.kodex.app.cloudbackend.cli.core.RecordingCliMediaFiles
 import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
 import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliImageCommand
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
-import io.github.stream29.kodex.backend.http.CliRequest
-import io.github.stream29.kodex.backend.http.CliStreamFrame
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
+import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -50,8 +51,10 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
                 return SearchResponse(output = "search result")
             }
         }
-        val engine = createCliCoreEngine(backend) {
-            registerCliImageCommand { agentId, arguments ->
+        val files = RecordingCliMediaFiles()
+        val media = CliMediaGateway(backend, files)
+        val engine = createCliCoreEngine(backend, media = media) {
+            registerCliImageCommand(media) { agentId, arguments ->
                 calls += agentId to "image:${arguments.prompt}"
                 GeneratedImagePayload(base64 = "AQID")
             }
@@ -64,6 +67,7 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
         val environment = DeviceTokenRecord("env-id", "Env", TokenRole.EnvironmentAgent, cliHost.environmentId, now)
         val config = CloudBackendServerConfig(insecureHttp = true)
         val auth = CloudBusinessAuthentication(
+            protocolVersion = TestBusinessProtocolVersion,
             config = config,
             proxies = validateTransportConfig(config),
             agentCli = registry,
@@ -88,7 +92,7 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
         )
         val server = embeddedServer(Jetty, host = "127.0.0.1", port = 0) {
             installCloudSessionCredentials(config)
-            routing { route(BusinessHttpPrefix) { installCloudCliRoute(auth, engine) } }
+            routing { route(BusinessHttpPrefix) { installCloudCliRoute(auth, engine, protocolVersion = TestBusinessProtocolVersion) } }
         }
         try {
             server.start(wait = false)
@@ -96,8 +100,9 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
             HttpClient(CIO).use { client ->
                 suspend fun postCli(args: List<String>, configure: HttpRequestBuilder.() -> Unit = {}) =
                     client.post("$baseUrl$BusinessHttpPrefix${CliWireProtocol.Path}") {
+                        header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                         contentType(ContentType.Application.Json)
-                        setBody(CliWireProtocol.encodeRequest(CliRequest(args, tty = false)))
+                        setBody(CliWireProtocol.encodeRequest(CliInvocation.Command(args, tty = false)))
                         configure()
                     }
 
@@ -108,11 +113,11 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
                     assertEquals("search result\n", commands.run(*search.toTypedArray()).requireSuccess())
 
                     val imageResponse = postCli(image) { header(HttpHeaders.Authorization, "Bearer $token") }
-                    assertEquals(ContentType.Text.EventStream, imageResponse.contentType()?.withoutParameters())
-                    val frames = TestCloudCliReply(
+                    assertEquals(ContentType.Text.Plain, imageResponse.contentType()?.withoutParameters())
+                    val path = TestCloudCliReply(
                         imageResponse.status, imageResponse.headers[CliWireProtocol.ExitCodeHeader]?.toInt(), imageResponse.bodyAsText(),
-                    ).successfulFrames()
-                    assertEquals(listOf(CliStreamFrame.FileOutput("image.png", "image/png", "AQID")), frames)
+                    ).requireSuccess()
+                    assertEquals("/daemon-kodex-home/${files.writes.last().path}\n", path)
                 }
                 for (args in listOf(search, image)) {
                     val deniedDaemon = postCli(args) { header(HttpHeaders.Authorization, "Bearer environment") }
@@ -121,7 +126,6 @@ val globalProviderToolsHttpTest by testSuite(compartment = { TestCompartment.Rea
 
                     val deniedBrowser = postCli(args) {
                         header(HttpHeaders.Origin, baseUrl)
-                        header(BusinessCsrfHeader, BackendBusinessProtocol)
                         header(HttpHeaders.Cookie, "$CloudSessionCookieName=browser")
                     }
                     assertEquals(HttpStatusCode.Forbidden, deniedBrowser.status)

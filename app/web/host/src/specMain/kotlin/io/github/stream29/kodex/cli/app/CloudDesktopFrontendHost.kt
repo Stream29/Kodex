@@ -18,6 +18,7 @@ import kotlinx.coroutines.CoroutineScope
  * The retired `/rpc/v1` endpoint returns HTTP 426.
  */
 public expect suspend fun <R> withCloudDesktopFrontendHost(
+    protocolVersion: String,
     backendUrl: String,
     token: String,
     backendLabel: String,

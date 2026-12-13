@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
+import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.EnvironmentShellResolver
@@ -17,35 +18,9 @@ import io.github.stream29.kodex.utils.shellclient.ShellLaunchSpec
 import io.github.stream29.kodex.utils.shellclient.ShellName
 import io.ktor.http.HttpStatusCode
 
-private val ShellEnvOption = CliOption(
-    name = "--env",
-    value = "ENV",
-    description = "Target environment name or ID (defaults to current Agent environment or sole online environment).",
-    aliases = listOf("-e"),
-)
+internal fun CliHandlers.registerShellCommands(backend: CliCoreBackend) {
 
-private val ShellUpsertOptions = listOf(
-    ShellEnvOption,
-    CliOption("--kind", "KIND", "Shell kind: sh, bash, zsh, fish, nu, powershell, cmd, python (optional for derived; defaults to base kind)."),
-    CliOption("--description", "TEXT", "Optional human-readable description."),
-    CliOption("--executable", "PATH", "Direct shell executable path."),
-    CliOption("--arg", "ARG", "Direct shell executable argument (repeatable).", repeatable = true),
-    CliOption("--env-var", "KEY=VALUE", "Direct shell environment variable override (repeatable; KODEX_* forbidden).", repeatable = true),
-    CliOption("--login", description = "Force login initialization for a direct shell."),
-    CliOption("--no-login", description = "Disable login initialization for a direct shell."),
-    CliOption("--base", "SHELL", "Base shell name for a derived shell."),
-    CliOption("--script", "SCRIPT", "Inline handoff/init script for a derived shell."),
-    CliOption("--script-stdin", description = "Read derived shell handoff/init script from standard input."),
-)
-
-internal fun CliCommandRegistry.registerShellCommands(backend: CliCoreBackend) {
-    group("shell", summary = "Inspect, refresh, and configure per-environment shells.")
-
-    command(
-        "shell", "list",
-        summary = "List auto-detected and registered shells for an execution environment.",
-        options = listOf(ShellEnvOption),
-    ) { args ->
+    command(CliCommandId.ShellList) { args ->
         args.operands(0)
         runShellCommand("list_shells") {
             val envId = resolveTargetEnvironmentId(backend, args.option("--env"))
@@ -54,11 +29,7 @@ internal fun CliCommandRegistry.registerShellCommands(backend: CliCoreBackend) {
         }
     }
 
-    command(
-        "shell", "refresh",
-        summary = "Re-probe built-in shells on a live execution environment and update its catalog.",
-        options = listOf(ShellEnvOption),
-    ) { args ->
+    command(CliCommandId.ShellRefresh) { args ->
         args.operands(0)
         runShellCommand("refresh_shells") {
             val envId = resolveTargetEnvironmentId(backend, args.option("--env"))
@@ -67,30 +38,15 @@ internal fun CliCommandRegistry.registerShellCommands(backend: CliCoreBackend) {
         }
     }
 
-    command(
-        "shell", "add",
-        summary = "Register a new direct or derived shell on an execution environment.",
-        usage = "<name>",
-        options = ShellUpsertOptions,
-    ) { args ->
+    command(CliCommandId.ShellAdd) { args ->
         handleShellUpsert(backend, args, UpsertEnvironmentShellMode.CreateOnly, "add_shell")
     }
 
-    command(
-        "shell", "update",
-        summary = "Update an existing registered direct or derived shell on an execution environment.",
-        usage = "<name>",
-        options = ShellUpsertOptions,
-    ) { args ->
+    command(CliCommandId.ShellUpdate) { args ->
         handleShellUpsert(backend, args, UpsertEnvironmentShellMode.UpdateOnly, "update_shell")
     }
 
-    command(
-        "shell", "remove",
-        summary = "Remove a registered shell from an execution environment.",
-        usage = "<name>",
-        options = listOf(ShellEnvOption),
-    ) { args ->
+    command(CliCommandId.ShellRemove) { args ->
         args.operands(1)
         val name = parseShellNameArg(args.operand(0, "name"))
         runShellCommand("remove_shell") {
@@ -100,15 +56,7 @@ internal fun CliCommandRegistry.registerShellCommands(backend: CliCoreBackend) {
         }
     }
 
-    command(
-        "shell", "set-default",
-        summary = "Set or reset an execution environment's default shell override.",
-        usage = "[<name> | --host-default]",
-        options = listOf(
-            ShellEnvOption,
-            CliOption("--host-default", description = "Clear the override and restore the host auto-detected default shell."),
-        ),
-    ) { args ->
+    command(CliCommandId.ShellSetDefault) { args ->
         val hostDefault = args.flag("--host-default")
         val targetName = when {
             hostDefault && args.positionals.isNotEmpty() ->
@@ -144,10 +92,10 @@ private suspend fun CliContext.handleShellUpsert(
 
     val baseRaw = args.option("--base")
     val inlineScript = args.option("--script")
-    val scriptStdin = args.flag("--script-stdin")
+    val scriptStdin = args.flag("--stdin")
 
     if (loginFlag && noLoginFlag) cliUsage("--login and --no-login are mutually exclusive.")
-    if (inlineScript != null && scriptStdin) cliUsage("--script and --script-stdin are mutually exclusive.")
+    if (inlineScript != null && scriptStdin) cliUsage("--script and --stdin are mutually exclusive.")
 
     val hasDirect = executable != null || execArgs.isNotEmpty() || envVarsRaw.isNotEmpty() || loginFlag || noLoginFlag
     val hasDerived = baseRaw != null || inlineScript != null || scriptStdin
@@ -155,11 +103,11 @@ private suspend fun CliContext.handleShellUpsert(
     if (hasDirect && hasDerived) {
         cliUsage(
             "Direct options (--executable, --arg, --env-var, --login, --no-login) " +
-                "cannot be combined with derived options (--base, --script, --script-stdin).",
+                "cannot be combined with derived options (--base, --script, --stdin).",
         )
     }
     if (!hasDirect && !hasDerived) {
-        cliUsage("Specify either direct options (--executable ...) or derived options (--base ... --script/--script-stdin).")
+        cliUsage("Specify either direct options (--executable ...) or derived options (--base ... --script/--stdin).")
     }
 
     val parsedKind: ShellKind? = rawKind?.let { raw ->
@@ -195,9 +143,9 @@ private suspend fun CliContext.handleShellUpsert(
         val base = baseRaw?.let(::parseShellNameArg)
             ?: cliUsage("Derived shells require --base <SHELL>.")
         val script = when {
-            scriptStdin -> args.stdin ?: cliUsage("--script-stdin requires standard input.")
+            scriptStdin -> args.stdin ?: cliUsage("--stdin requires standard input.")
             inlineScript != null -> inlineScript
-            else -> cliUsage("Derived shells require --script <SCRIPT> or --script-stdin.")
+            else -> cliUsage("Derived shells require --script <SCRIPT> or --stdin.")
         }
         if (script.isBlank() || '\u0000' in script) {
             cliUsage("Derived shell script must not be blank or contain NUL bytes.")
@@ -318,7 +266,7 @@ private suspend fun CliContext.resolveTargetEnvironmentId(
     )
 }
 
-private fun matchEnvironmentSelector(
+internal fun matchEnvironmentSelector(
     active: List<EnvironmentDescriptor>,
     selector: String,
 ): EnvironmentDescriptor {

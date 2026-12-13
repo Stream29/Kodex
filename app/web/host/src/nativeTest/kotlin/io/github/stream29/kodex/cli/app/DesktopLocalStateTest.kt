@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStoreLocation
 import io.github.stream29.kodex.utils.localstorage.LocalStorageCapacityException
@@ -56,7 +55,7 @@ val desktopLocalStateTest by testSuite {
                     }
                 }
                 HttpClient(CIO) { followRedirects = false }.use { browser ->
-                    withCloudDesktopFrontendHost(endpoint, "fixture-token", "fixture", ::newDesktopSecret, store) { launch ->
+                    withCloudDesktopFrontendHost(TestBusinessProtocolVersion, endpoint, "fixture-token", "fixture", ::newDesktopSecret, store) { launch ->
                         val origin = launch.substringBefore(DesktopRelayLaunchRoute)
                         val cookie = launchDesktopTestSession(browser, launch)
                         val address = "$DesktopLocalStatePath/device/ui"
@@ -86,7 +85,7 @@ val desktopLocalStateTest by testSuite {
             routing {
                 get("/api/v1/auth/session") {
                     call.respondText(
-                        """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol"}""",
+                        """{"authenticated":true,"business_protocol":"$TestBusinessProtocolVersion"}""",
                         ContentType.Application.Json,
                     )
                 }
@@ -103,7 +102,7 @@ val desktopLocalStateTest by testSuite {
             HttpClient(CIO) { followRedirects = false }.use { http ->
                 suspend fun openHost(action: suspend (String, String) -> Unit): String {
                     return openClientLocalStore(location).use { store ->
-                        withCloudDesktopFrontendHost(endpoint, "test-token", "test", ::newDesktopSecret, store) { launch ->
+                        withCloudDesktopFrontendHost(TestBusinessProtocolVersion, endpoint, "test-token", "test", ::newDesktopSecret, store) { launch ->
                             val base = launch.substring(0, launch.indexOf('/', startIndex = "http://".length))
                             val cookie = assertNotNull(http.get(launch).headers[HttpHeaders.SetCookie]).substringBefore(';')
                             action(base, cookie)

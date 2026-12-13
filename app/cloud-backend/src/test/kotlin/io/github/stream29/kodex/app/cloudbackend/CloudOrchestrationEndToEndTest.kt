@@ -291,6 +291,7 @@ private suspend fun withLiveTlsCloudBackend(
                         turnKeyPrefix = turnPrefix,
                     )
                     withCloudBackendServer(
+                        protocolVersion = TestBusinessProtocolVersion,
                         config = serverConfig,
                         database = database,
                         tokenStore = tokenStore,

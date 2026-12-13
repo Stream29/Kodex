@@ -34,7 +34,6 @@ import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
-import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.cli.settings.SessionTitleSettings
 import io.github.stream29.kodex.clientagent.ClientAgentConfig
 import io.github.stream29.kodex.clientagent.ClientAgentDaemon
@@ -206,11 +205,11 @@ private class AgentHttpFixture(
         }
     }
     suspend fun <R> business(token: String = operator, block: suspend CoroutineScope.(TestBusinessPorts) -> R): R =
-        withBearerBusinessHttpClient(url, token, { config -> HttpClient(CIO) { config(this) } }) {
+        withBearerBusinessHttpClient(url, token, TestBusinessProtocolVersion, { config -> HttpClient(CIO) { config(this) } }) {
             block(TestBusinessPorts(it))
         }
     suspend fun <R> global(token: String = operator, block: suspend CoroutineScope.(GlobalBusiness) -> R): R =
-        withBearerBusinessHttpClient(url, token, { config -> HttpClient(CIO) { config(this) } }) {
+        withBearerBusinessHttpClient(url, token, TestBusinessProtocolVersion, { config -> HttpClient(CIO) { config(this) } }) {
             block(TestBusinessPorts(it).global)
         }
 }
@@ -274,7 +273,7 @@ private suspend fun withRealAgentHttp(
                 // Fault injection uses a second loopback listener over the same services and daemon.
                 RedisTurnWakeups(sharedClient = f.redis, streamKey = "$prefix:wakeups").use { wakeups ->
                 withCloudBackendServer(
-                    cfg, f.database, f.tokens, services, oauth, { true },
+                    TestBusinessProtocolVersion, cfg, f.database, f.tokens, services, oauth, { true },
                     environmentBridge = bridge, agentCliRegistry = registry,
                     turnStore = turns,
                     turnWakeupSource = wakeups.asTurnWakeupSource(),
@@ -300,7 +299,7 @@ private suspend fun withRealAgentHttp(
                     val drop = AtomicReference<String?>()
                     val subscriptions = CloudBusinessSubscriptions(this, cfg)
                     val hub = cloud.environmentHub
-                    val auth = CloudBusinessAuthentication(cfg, validateTransportConfig(cfg), f.database, f.tokens, registry) { host ->
+                    val auth = CloudBusinessAuthentication(TestBusinessProtocolVersion, cfg, validateTransportConfig(cfg), f.database, f.tokens, registry) { host ->
                         val owner = services.sessionRepository.openSessions.value[host.agentId]
                         owner != null && owner.isActive && owner.runtime.invocationId == host.invocationId &&
                             hub.activeGeneration(host.environmentId) == host.connectionGeneration &&
@@ -997,14 +996,14 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
                 val failure = cli.run("search", "--query", "fixture")
                 assertEquals(1, failure.exitCode)
                 assertFalse(secret in failure.body)
-                val image = assertIs<CliStreamFrame.FileOutput>(
-                    cli.run("image", "--prompt", "isolated").successfulFrames().single(),
-                )
-                assertEquals("AA==", image.dataBase64)
-                assertEquals("image/png", image.mediaType)
-                val missingUpload = cli.run("image", "--prompt", "isolated", "--image", "/never-read")
-                assertEquals(2, missingUpload.exitCode)
-                assertTrue("Missing uploaded input_files" in missingUpload.body)
+                val saved = java.nio.file.Path.of(cli.run("image", "--prompt", "isolated").requireSuccess().trim())
+                try {
+                    assertTrue(saved.toString().contains("/media/generated/global/"))
+                    assertTrue(saved.fileName.toString().endsWith("-image.png"))
+                    assertTrue(Files.readAllBytes(saved).contentEquals(byteArrayOf(0)))
+                } finally {
+                    Files.deleteIfExists(saved)
+                }
                 val missingAgent = cli.run("search", "--query", "fixture", "--agent", Int.MAX_VALUE.toString())
                 assertEquals(1, missingAgent.exitCode)
                 assertEquals(2, calls.get(), "The missing Agent must not invoke the search provider")

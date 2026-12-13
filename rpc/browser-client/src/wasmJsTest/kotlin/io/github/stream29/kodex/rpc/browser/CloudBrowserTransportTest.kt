@@ -3,7 +3,6 @@
 package io.github.stream29.kodex.rpc.browser
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -33,29 +32,29 @@ internal suspend fun withBrowserFetch(install: () -> JsAny, block: suspend (JsAn
 }
 
 private suspend fun withCloudFetch(mode: String, block: suspend (JsAny) -> Unit) =
-    withBrowserFetch({ interceptCloudFetch(mode, BackendBusinessProtocol) }, block)
+    withBrowserFetch({ interceptCloudFetch(mode, TestBusinessProtocolVersion) }, block)
 
 internal val cloudBrowserTransportTest by testSuite {
     test("fetchCloudSession parses 200 authenticated, 200 unauthenticated, and 401 responses") {
         withCloudFetch("session-auth") { state ->
-            val status = fetchCloudSession(CloudTestOrigin)
+            val status = fetchCloudSession(CloudTestOrigin, TestBusinessProtocolVersion)
             assertTrue(status.authenticated)
-            assertEquals(BackendBusinessProtocol, status.businessProtocol)
+            assertEquals(TestBusinessProtocolVersion, status.businessProtocol)
             assertNull(status.backendUrl)
             assertEquals("my-laptop", status.tokenLabel)
             assertEquals(1, cloudFetchCalls(state))
             assertTrue(cloudFetchClean(state))
         }
         withCloudFetch("session-unauth-200") { state ->
-            val status = fetchCloudSession(CloudTestOrigin)
+            val status = fetchCloudSession(CloudTestOrigin, TestBusinessProtocolVersion)
             assertFalse(status.authenticated)
-            assertEquals(BackendBusinessProtocol, status.businessProtocol)
+            assertEquals(TestBusinessProtocolVersion, status.businessProtocol)
             assertEquals(1, cloudFetchCalls(state))
         }
         withCloudFetch("session-unauth-401") { state ->
-            val status = fetchCloudSession(CloudTestOrigin)
+            val status = fetchCloudSession(CloudTestOrigin, TestBusinessProtocolVersion)
             assertFalse(status.authenticated)
-            assertEquals(BackendBusinessProtocol, status.businessProtocol)
+            assertEquals(TestBusinessProtocolVersion, status.businessProtocol)
             assertEquals(1, cloudFetchCalls(state))
         }
     }
@@ -66,7 +65,7 @@ internal val cloudBrowserTransportTest by testSuite {
         withCloudFetch("login-ok") { state ->
             val status = loginCloudSession(CloudTestOrigin, "device-token-123")
             assertTrue(status.authenticated)
-            assertEquals(BackendBusinessProtocol, status.businessProtocol)
+            assertEquals(TestBusinessProtocolVersion, status.businessProtocol)
             assertEquals("my-laptop", status.tokenLabel)
             assertEquals(1, cloudFetchCalls(state))
             assertTrue(cloudFetchClean(state))
@@ -96,10 +95,10 @@ internal val cloudBrowserTransportTest by testSuite {
 
     test("fetchCloudSession decodes the old protocol but the compatibility gate rejects it") {
         withCloudFetch("session-protocol-mismatch") { state ->
-            val status = fetchCloudSession(CloudTestOrigin)
+            val status = fetchCloudSession(CloudTestOrigin, TestBusinessProtocolVersion)
             assertTrue(status.authenticated)
             assertFailsWith<IllegalArgumentException> {
-                validateCloudBusinessProtocol(status.businessProtocol)
+                validateCloudBusinessProtocol(status.businessProtocol, TestBusinessProtocolVersion)
             }
             assertEquals(1, cloudFetchCalls(state))
         }
@@ -109,7 +108,7 @@ internal val cloudBrowserTransportTest by testSuite {
         for (code in listOf(401, 426)) {
             withCloudFetch("host-$code") { state ->
                 val failure = assertFailsWith<CloudSessionException> {
-                    fetchCloudSession(CloudTestOrigin)
+                    fetchCloudSession(CloudTestOrigin, TestBusinessProtocolVersion)
                 }
                 assertTrue(failure.hostManagedAuth)
                 assertEquals("Desktop relay rejected the session (HTTP $code).", failure.message)

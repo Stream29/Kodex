@@ -121,8 +121,8 @@ val twoConsumerStreamHandoffWireTest by testSuite(compartment = { TestCompartmen
     test("two CIO clients resume a physically closed HTTP/SSE response without losing typed output") {
         val backend = HandoffBackend()
         backend.withLoopback { url ->
-            withBearerBusinessHttpClient(url, "left", { HttpClient(CIO, it) }) { left ->
-                withBearerBusinessHttpClient(url, "right", { HttpClient(CIO, it) }) { right ->
+            withBearerBusinessHttpClient(url, "left", "9.8.7", { HttpClient(CIO, it) }) { left ->
+                withBearerBusinessHttpClient(url, "right", "9.8.7", { HttpClient(CIO, it) }) { right ->
                     exerciseHandoff(backend, left, right, commitFirst = true)
                 }
             }
@@ -393,7 +393,7 @@ private class HandoffBackend {
             it.frames.send(StreamingContentFrame.Snapshot(it.cursor, liveFrom.toULong()))
         }
 
-    fun memoryClient(side: String): BusinessHttpClient = businessHttpClient(InMemoryBusinessHttpTransport { request ->
+    fun memoryClient(side: String): BusinessHttpClient = businessHttpClient("9.8.7", InMemoryBusinessHttpTransport { request ->
         respond(side, request.target, request.method.name, request.requestId, request.body.orEmpty())
     })
 

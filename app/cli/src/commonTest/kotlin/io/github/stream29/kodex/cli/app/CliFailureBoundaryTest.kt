@@ -98,7 +98,7 @@ val cliFailureBoundaryTest by testSuite {
             val parserOutput = mutableListOf<Pair<String, Boolean>>()
             val output = mutableListOf<String>()
             var reported: Throwable? = null
-            val code = dispatchCli(arguments, { msg, err -> parserOutput += msg to err }, forward = { error("Not local") }) {
+            val code = dispatchLocalCli(arguments, { msg, err -> parserOutput += msg to err }) { _, _ ->
                 runCliSafely({ reported = it }, { output += it }) {
                     throw failure
                 }

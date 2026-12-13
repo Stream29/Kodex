@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
 import io.github.stream29.kodex.utils.redis.awaitRedisCancellable
@@ -81,6 +80,7 @@ internal suspend fun runReadinessChecks(
 }
 
 internal fun Routing.installCloudHttpRoutes(
+    protocolVersion: String,
     config: CloudBackendServerConfig,
     trustedProxies: TrustedProxyAllowlist,
     database: PostgresDatabase,
@@ -103,7 +103,7 @@ internal fun Routing.installCloudHttpRoutes(
                 HttpStatusCode.OK,
                 HealthzResponse(
                     status = "ok",
-                    businessProtocol = BackendBusinessProtocol,
+                    businessProtocol = protocolVersion,
                     backendInstanceId = activeHub.backendInstanceId.value,
                 ),
             )
@@ -128,7 +128,7 @@ internal fun Routing.installCloudHttpRoutes(
                 status,
                 ReadyzResponse(
                     status = if (ready) "ready" else "not_ready",
-                    businessProtocol = BackendBusinessProtocol,
+                    businessProtocol = protocolVersion,
                     postgres = pgOk,
                     redis = redisOk,
                     turnWakeupWorker = wakeupWorkerOk,
@@ -156,7 +156,7 @@ internal fun Routing.installCloudHttpRoutes(
             val admin = withContext(database.ioDispatcher) { adminStore.status() }
             val payload = CloudSessionAuthInfo(
                 authenticated = principal != null,
-                businessProtocol = BackendBusinessProtocol,
+                businessProtocol = protocolVersion,
                 tokenLabel = principal?.label,
                 backendInstanceId = activeHub.backendInstanceId.value.takeIf { principal != null },
                 setupRequired = admin.username == null,
@@ -168,10 +168,10 @@ internal fun Routing.installCloudHttpRoutes(
         }
 
         installCloudPasswordRoutes(
-            config, trustedProxies, database, tokenStore, agentCliRegistry, passwordAuth, activeHub.backendInstanceId,
+            protocolVersion, config, trustedProxies, database, tokenStore, agentCliRegistry, passwordAuth, activeHub.backendInstanceId,
         )
         installCloudPasskeyRoutes(
-            config, trustedProxies, database, tokenStore, agentCliRegistry, passkeyAuth, activeHub.backendInstanceId,
+            protocolVersion, config, trustedProxies, database, tokenStore, agentCliRegistry, passkeyAuth, activeHub.backendInstanceId,
         )
         installCloudDeviceAuthApi(config, trustedProxies, database, tokenStore, agentCliRegistry, deviceAuth)
 
@@ -211,7 +211,7 @@ internal fun Routing.installCloudHttpRoutes(
                 HttpStatusCode.OK,
                 CloudSessionAuthInfo(
                     authenticated = true,
-                    businessProtocol = BackendBusinessProtocol,
+                    businessProtocol = protocolVersion,
                     tokenLabel = record.label,
                     backendInstanceId = activeHub.backendInstanceId.value,
                 ),

@@ -24,6 +24,7 @@ internal suspend fun runDesktopFrontendWithLogin(
                 try {
                     withLauncherPreflight(config.backendUrl) {
                         withCloudDesktopFrontendHost(
+                            protocolVersion = GeneratedKodexApplicationVersion,
                             backendUrl = config.backendUrl,
                             token = config.token,
                             backendLabel = cloudBackendDisplayLabel(config.backendUrl),
@@ -44,6 +45,7 @@ internal suspend fun runDesktopFrontendWithLogin(
                     if (window) "Kodex App" else "Kodex Web",
                 )
                 withCloudDesktopConnectHost(
+                    protocolVersion = GeneratedKodexApplicationVersion,
                     defaultBackendUrl = defaultUrl,
                     login = DesktopConnectLogin(
                         withPassword = { url, username, password ->

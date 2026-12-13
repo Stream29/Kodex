@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
 import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeFailure
@@ -75,7 +74,7 @@ val desktopBusinessRelayBoundaryTest by testSuite {
             val upstream = embeddedServer(ServerCIO, host = "127.0.0.1", port = 0) {
                 routing {
                     get("/vendor/api/v1/auth/session") {
-                        call.respondText("""{"authenticated":true,"business_protocol":"$BackendBusinessProtocol"}""",
+                        call.respondText("""{"authenticated":true,"business_protocol":"$TestBusinessProtocolVersion"}""",
                             ContentType.Application.Json)
                     }
                     get("/vendor/api/agents/{agentId}/state") {
@@ -122,6 +121,7 @@ val desktopBusinessRelayBoundaryTest by testSuite {
                 val http = HttpClient(ClientCIO) { followRedirects = false }
                 try {
                     withCloudDesktopFrontendHost(
+                        TestBusinessProtocolVersion,
                         "http://127.0.0.1:$port/vendor", token, "test", ::newDesktopSecret,
                     ) { launch ->
                         val origin = launch.substringBefore("/launch")
@@ -162,14 +162,14 @@ val desktopBusinessRelayBoundaryTest by testSuite {
                         assertEquals(HttpStatusCode.Forbidden, http.post(command) { browser() }.status)
                         assertEquals(HttpStatusCode.BadRequest, http.post(command) {
                             browser()
-                            header("X-Kodex-Protocol", BackendBusinessProtocol)
+                            header("X-Kodex-Protocol", TestBusinessProtocolVersion)
                             header(BusinessCommandNonceHeader, nonce)
                             header(BusinessCommandNonceHeader, nonce)
                         }.status)
                         assertEquals(0, attempts.value)
                         val conflict = http.post(command) {
                             browser()
-                            header("X-Kodex-Protocol", BackendBusinessProtocol)
+                            header("X-Kodex-Protocol", TestBusinessProtocolVersion)
                             header(BusinessCommandNonceHeader, nonce)
                             header(HttpHeaders.XRequestId, requestId)
                             contentType(ContentType.Application.Json)
@@ -181,7 +181,7 @@ val desktopBusinessRelayBoundaryTest by testSuite {
                         assertEquals(1, attempts.value)
                         assertEquals(HttpStatusCode.PayloadTooLarge, http.post("$origin/api/directories/validate") {
                             browser()
-                            header("X-Kodex-Protocol", BackendBusinessProtocol)
+                            header("X-Kodex-Protocol", TestBusinessProtocolVersion)
                             contentType(ContentType.Application.Json)
                             setBody("x".repeat(DesktopBusinessMaxBodyBytes + 1))
                         }.status)
@@ -222,7 +222,7 @@ val desktopBusinessRelayBoundaryTest by testSuite {
 private data class UpstreamBehavior(
     val sessionStatus: MutableStateFlow<HttpStatusCode> = MutableStateFlow(HttpStatusCode.OK),
     val sessionBody: MutableStateFlow<String?> = MutableStateFlow(null),
-    val sessionProtocol: MutableStateFlow<String> = MutableStateFlow(BackendBusinessProtocol),
+    val sessionProtocol: MutableStateFlow<String> = MutableStateFlow(TestBusinessProtocolVersion),
     val sessionAuthenticated: MutableStateFlow<Boolean> = MutableStateFlow(true),
     val lastSessionAuthHeader: MutableStateFlow<String?> = MutableStateFlow(null),
     val lastSessionCookieHeader: MutableStateFlow<String?> = MutableStateFlow(null),
@@ -291,7 +291,7 @@ private suspend fun <R> withFakeUpstreamCloudBackend(
                 postRoute("$basePath$path") {
                     check(call.request.headers[HttpHeaders.Authorization] == "Bearer host-bearer-secret-token")
                     check(call.request.headers[HttpHeaders.Cookie] == null)
-                    check(call.request.headers["X-Kodex-Protocol"] == BackendBusinessProtocol)
+                    check(call.request.headers["X-Kodex-Protocol"] == TestBusinessProtocolVersion)
                     if (path.endsWith("/open-local")) {
                         check(call.request.headers[BusinessCommandNonceHeader] == "1700000000000.81ffeeb4-bbd5-44c5-a962-98d2f425f765")
                     }
@@ -326,6 +326,7 @@ val cloudDesktopFrontendHostTest by testSuite {
         withFakeUpstreamCloudBackend(behavior, basePath = "/kodex") { upstreamUrl ->
             var secretCount = 0
             withCloudDesktopFrontendHost(
+                protocolVersion = TestBusinessProtocolVersion,
                 backendUrl = upstreamUrl,
                 token = "host-bearer-secret-token",
                 backendLabel = "cloud.example.com",
@@ -375,7 +376,7 @@ val cloudDesktopFrontendHostTest by testSuite {
                     assertFalse(sessionBody.contains("host-bearer-secret-token"))
                     assertFalse(sessionBody.contains(cookie.substringAfter('=')))
                     assertEquals(true, sessionJson["authenticated"]?.jsonPrimitive?.booleanOrNull)
-                    assertEquals(BackendBusinessProtocol, sessionJson["business_protocol"]?.jsonPrimitive?.contentOrNull)
+                    assertEquals(TestBusinessProtocolVersion, sessionJson["business_protocol"]?.jsonPrimitive?.contentOrNull)
                     assertNull(sessionJson["working_directory"])
                     assertEquals(upstreamUrl, sessionJson["backend_url"]?.jsonPrimitive?.contentOrNull)
                     assertEquals("backend-inst-real-42", sessionJson["backend_instance_id"]?.jsonPrimitive?.contentOrNull)
@@ -386,7 +387,7 @@ val cloudDesktopFrontendHostTest by testSuite {
                     assertNull(behavior.lastSessionOriginHeader.value)
 
                     // Retired /rpc/v1 responds with 426 Upgrade Required on GET and WebSocket upgrade attempts.
-                    for (url in listOf("$origin/rpc/v1", "$origin/rpc/v1?protocol=$BackendBusinessProtocol")) {
+                    for (url in listOf("$origin/rpc/v1", "$origin/rpc/v1?protocol=$TestBusinessProtocolVersion")) {
                         val retiredGet = http.get(url) {
                             header(HttpHeaders.Cookie, cookie)
                             header(HttpHeaders.Origin, origin)
@@ -396,11 +397,11 @@ val cloudDesktopFrontendHostTest by testSuite {
                         val retiredJson = parseJsonObject(retiredGet.bodyAsText())
                         assertEquals(true, retiredJson["hostManagedAuth"]?.jsonPrimitive?.booleanOrNull)
                         val retiredError = retiredJson["error"]?.jsonPrimitive?.contentOrNull.orEmpty()
-                        assertTrue("retired" in retiredError && BackendBusinessProtocol in retiredError)
+                        assertTrue("retired" in retiredError && TestBusinessProtocolVersion in retiredError)
                     }
                     assertEquals(HttpStatusCode.UpgradeRequired, http.get("$origin/rpc/v1").status)
                     val wsUpgradeFailure = assertFailsWith<Throwable> {
-                        http.webSocketSession("ws://127.0.0.1:$port/rpc/v1?protocol=$BackendBusinessProtocol") {
+                        http.webSocketSession("ws://127.0.0.1:$port/rpc/v1?protocol=$TestBusinessProtocolVersion") {
                             header(HttpHeaders.Cookie, cookie)
                             header(HttpHeaders.Origin, origin)
                         }
@@ -452,7 +453,7 @@ val cloudDesktopFrontendHostTest by testSuite {
                         val relayed = http.post(origin + path) {
                             header(HttpHeaders.Cookie, cookie)
                             header(HttpHeaders.Origin, origin)
-                            header("X-Kodex-Protocol", BackendBusinessProtocol)
+                            header("X-Kodex-Protocol", TestBusinessProtocolVersion)
                             if (path.endsWith("/open-local")) {
                                 header(BusinessCommandNonceHeader, "1700000000000.81ffeeb4-bbd5-44c5-a962-98d2f425f765")
                             }
@@ -512,6 +513,7 @@ val cloudDesktopFrontendHostTest by testSuite {
         withContext(Dispatchers.Default) {
             withFakeUpstreamCloudBackend { backendUrl ->
                 withCloudDesktopFrontendHost(
+                    protocolVersion = TestBusinessProtocolVersion,
                     backendUrl = backendUrl,
                     token = TokenFixture,
                     backendLabel = "Fixture",
@@ -560,6 +562,7 @@ val cloudDesktopFrontendHostTest by testSuite {
             }
             val incompatible = assertFailsWith<IllegalStateException> {
                 withCloudDesktopFrontendHost(
+                    protocolVersion = TestBusinessProtocolVersion,
                     backendUrl = upstreamUrl,
                     token = "host-token",
                     backendLabel = "cloud.example.com",
@@ -571,10 +574,11 @@ val cloudDesktopFrontendHostTest by testSuite {
             assertFalse(incompatible is DesktopFrontendAuthenticationRequiredException)
             assertFalse(launched)
 
-            behavior.sessionProtocol.value = BackendBusinessProtocol
+            behavior.sessionProtocol.value = TestBusinessProtocolVersion
             behavior.sessionAuthenticated.value = false
             assertFailsWith<DesktopFrontendAuthenticationRequiredException> {
                 withCloudDesktopFrontendHost(
+                    protocolVersion = TestBusinessProtocolVersion,
                     backendUrl = upstreamUrl,
                     token = "host-token",
                     backendLabel = "cloud.example.com",
@@ -589,6 +593,7 @@ val cloudDesktopFrontendHostTest by testSuite {
             behavior.sessionStatus.value = HttpStatusCode.Unauthorized
             val rejected = assertFailsWith<DesktopFrontendAuthenticationRequiredException> {
                 withCloudDesktopFrontendHost(
+                    protocolVersion = TestBusinessProtocolVersion,
                     backendUrl = upstreamUrl,
                     token = "host-token",
                     backendLabel = "cloud.example.com",
@@ -731,6 +736,7 @@ val cloudDesktopConnectHostTest by testSuite {
                 val saving = CompletableDeferred<Unit>()
                 val finishSave = CompletableDeferred<Unit>()
                 withCloudDesktopConnectHost(
+                    protocolVersion = TestBusinessProtocolVersion,
                     defaultBackendUrl = null,
                     login = DesktopConnectLogin(
                         withPassword = { url, user, password ->
@@ -778,7 +784,7 @@ val cloudDesktopConnectHostTest by testSuite {
                         assertTrue("incompatible" in diagnostic && "HTTP 200" in diagnostic)
                         assertFalse(TokenFixture in diagnostic || PasswordFixture in diagnostic)
                         assertFalse(saving.isCompleted, "Do not save credentials after a protocol rejection.")
-                        upstream.sessionProtocol.value = BackendBusinessProtocol
+                        upstream.sessionProtocol.value = TestBusinessProtocolVersion
 
                         assertEquals(HttpStatusCode.Accepted, browser.post("start", input).status)
                         withTimeout(5.seconds) { saving.await() }
@@ -820,6 +826,7 @@ val cloudDesktopConnectHostTest by testSuite {
         withContext(Dispatchers.Default) {
             val backendUrl = "https://fixture.example"
             withCloudDesktopConnectHost(
+                protocolVersion = TestBusinessProtocolVersion,
                 defaultBackendUrl = backendUrl,
                 login = DesktopConnectLogin(
                     withPassword = { _, _, password ->
@@ -860,6 +867,7 @@ val cloudDesktopConnectHostTest by testSuite {
             val backendUrl = "https://kodex.example.com/kodex"
             val approvalUrl = "$backendUrl/auth/device?user_code=$PublicCodeFixture"
             withCloudDesktopConnectHost(
+                protocolVersion = TestBusinessProtocolVersion,
                 defaultBackendUrl = backendUrl,
                 login = DesktopConnectLogin(
                     withPassword = { _, _, _ -> error("Unexpected password login") },
@@ -917,6 +925,7 @@ val cloudDesktopConnectHostTest by testSuite {
                 val polled = CompletableDeferred<String>()
                 val saved = CompletableDeferred<Unit>()
                 withCloudDesktopConnectHost(
+                    protocolVersion = TestBusinessProtocolVersion,
                     defaultBackendUrl = backendUrl,
                     login = DesktopConnectLogin(
                         withPassword = { _, _, _ -> error("Unexpected password login") },
@@ -964,6 +973,7 @@ val cloudDesktopConnectHostTest by testSuite {
             val secondCancelled = CompletableDeferred<Unit>()
             val attempts = MutableStateFlow(0)
             withCloudDesktopConnectHost(
+                protocolVersion = TestBusinessProtocolVersion,
                 defaultBackendUrl = "https://kodex.example.com",
                 login = DesktopConnectLogin(
                     withPassword = { _, _, _ ->

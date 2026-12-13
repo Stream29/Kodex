@@ -1,5 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
+import io.github.stream29.kodex.cli.contract.CliCommandId
+import io.github.stream29.kodex.cli.contract.CliParseResult
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.ClientAgentDaemonOptions
 import io.github.stream29.kodex.clientagent.ClientAgentEnrollOptions
@@ -108,7 +110,8 @@ internal suspend fun writePrivateFileAtomically(
 }
 
 internal suspend fun executeCliConfigCommand(
-    command: ConfigLeafCommand,
+    command: CliParseResult.ParsedCommand,
+    stdin: String? = null,
     env: (String) -> String? = ::environmentVariable,
     defaultHome: () -> Path = { KodexHome },
     fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
@@ -121,18 +124,21 @@ internal suspend fun executeCliConfigCommand(
     writeStdout: (String) -> Unit = ::println,
     login: CliCloudLogin = CliCloudLogin(),
 ): Int {
-    val configPath = resolveClientConfigPath(command.configPath, env, defaultHome)
-    when (command) {
-        is ConfigLoginCommand -> {
-            val normalizedUrl = resolveClientLoginBackendUrl(command.backendUrl, configPath, env, fileSystem)
-                ?: login.promptForBackendUrl(command.login)
-            val validatedToken = command.token ?: login.login(
+    val configPath = resolveClientConfigPath(command.arguments.option("--config"), env, defaultHome)
+    when (command.staticId) {
+        CliCommandId.ConfigLogin -> {
+            val options = command.loginOptions(stdin)
+            val token = command.backend?.token
+            val noVerify = command.arguments.flag("--no-verify")
+            val normalizedUrl = resolveClientLoginBackendUrl(command.backend?.backendUrl, configPath, env, fileSystem)
+                ?: login.promptForBackendUrl(options)
+            val validatedToken = token ?: login.login(
                 normalizedUrl,
                 CloudDeviceLoginTarget(CloudDeviceLoginRole.Frontend, "Kodex CLI"),
-                command.login,
+                options,
             )
-            if (!command.noVerify) {
-                if (command.token != null) {
+            if (!noVerify) {
+                if (token != null) {
                     withLauncherPreflight(normalizedUrl) { verifyConnection(normalizedUrl, validatedToken) }
                 } else {
                     // Do not replay device/password sign-in or re-read password stdin.
@@ -147,12 +153,12 @@ internal suspend fun executeCliConfigCommand(
                         status = "logged_in",
                         backendUrl = normalizedUrl,
                         configPath = configPath.toString(),
-                        verified = !command.noVerify,
+                        verified = !noVerify,
                     ),
                 ),
             )
         }
-        is ConfigStatusCommand -> {
+        CliCommandId.ConfigStatus -> {
             val envUrl = env(KodexBackendUrlEnvironmentVariable)?.trim()?.takeIf(String::isNotEmpty)
                 ?.let(::parseCloudBackendUrl)
             val envToken = env(KodexBackendTokenEnvironmentVariable)?.trim()?.takeIf(String::isNotEmpty)
@@ -194,7 +200,7 @@ internal suspend fun executeCliConfigCommand(
                 ),
             )
         }
-        is ConfigLogoutCommand -> {
+        CliCommandId.ConfigLogout -> {
             val existed = fileSystem.exists(configPath)
             val removed = if (existed) {
                 val existingYaml = fileSystem.readString(configPath)
@@ -225,61 +231,73 @@ internal suspend fun executeCliConfigCommand(
                 ),
             )
         }
+        else -> error("Not a config command: ${command.staticId}")
     }
     return 0
 }
 
 internal suspend fun executeCliDaemonCommand(
-    command: DaemonLeafCommand,
+    command: CliParseResult.ParsedCommand,
+    stdin: String? = null,
     output: (message: String, error: Boolean) -> Unit = ::printCliMessage,
     env: ((String) -> String?)? = null,
     login: CliCloudLogin = CliCloudLogin(terminal = CliLoginTerminal(write = { output(it, true) })),
 ): Int {
+    val args = command.arguments
     val options = ClientAgentDaemonOptions(
-        backendUrl = command.daemon.backendUrl,
-        token = command.daemon.token,
-        envId = command.daemon.envId,
-        displayName = command.daemon.displayName,
-        expectedBackendInstanceId = command.daemon.expectedBackendInstanceId,
-        hostname = command.daemon.hostname,
-        configPath = command.daemon.configPath,
-        allowInsecureLocal = command.daemon.allowInsecureLocal,
-        reconnectDelayMillis = command.daemon.reconnectDelayMillis,
+        backendUrl = command.backend?.backendUrl,
+        token = command.backend?.token,
+        envId = args.option("--env-id"),
+        displayName = args.option("--name"),
+        expectedBackendInstanceId = args.option("--backend-id"),
+        hostname = args.option("--hostname"),
+        configPath = args.option("--config")?.trim(),
+        allowInsecureLocal = args.flag("--allow-insecure-local"),
+        reconnectDelayMillis = args.option("--reconnect-delay-ms")?.toLong(),
     )
-    return when (command) {
-        is DaemonRegisterCommand -> {
+    return when (command.staticId) {
+        CliCommandId.DaemonRegister -> {
+            val loginOptions = command.loginOptions(stdin)
             val effectiveEnv = env ?: ::environmentVariable
             val envHasToken = !effectiveEnv("KODEX_AGENT_TOKEN").isNullOrBlank()
-            val registration = if (options.token != null || (envHasToken && !command.login.requestsPassword)) {
+            val registration = if (options.token != null || (envHasToken && !loginOptions.requestsPassword)) {
                 options
             } else {
-                authorizeDaemonRegistration(options, command.login, effectiveEnv, login)
+                authorizeDaemonRegistration(options, loginOptions, effectiveEnv, login)
             }
             executeClientAgentRegister(registration, output = output, env = env)
         }
-        is DaemonRunCommand -> executeClientAgentRun(options, GeneratedKodexApplicationVersion, output = output, env = env)
+        CliCommandId.DaemonRun -> executeClientAgentRun(options, GeneratedKodexApplicationVersion, output = output, env = env)
+        else -> error("Not a daemon command: ${command.staticId}")
     }
 }
 
 internal suspend fun executeCliDaemonEnrollCommand(
-    command: DaemonEnrollCommand,
+    command: CliParseResult.ParsedCommand,
     output: (message: String, error: Boolean) -> Unit = ::printCliMessage,
     env: ((String) -> String?)? = null,
 ): Int = executeClientAgentEnroll(
     ClientAgentEnrollOptions(
-        backendUrl = command.backendUrl,
-        enrollmentToken = command.token,
-        displayName = command.displayName,
-        hostname = command.hostname,
-        configPath = command.configPath,
-        kodexBin = command.kodexBin,
-        foreground = command.foreground,
-        allowInsecureLocal = command.allowInsecureLocal,
+        backendUrl = checkNotNull(command.backend?.backendUrl).trim(),
+        enrollmentToken = checkNotNull(command.backend?.token),
+        displayName = command.arguments.option("--name")?.trim(),
+        hostname = command.arguments.option("--hostname")?.trim(),
+        configPath = command.arguments.option("--config")?.trim(),
+        kodexBin = command.arguments.option("--kodex-bin")?.trim(),
+        foreground = command.arguments.flag("--foreground"),
+        allowInsecureLocal = command.arguments.flag("--allow-insecure-local"),
     ),
     protocolVersion = GeneratedKodexApplicationVersion,
     output = output,
     env = env,
 )
+
+private fun CliParseResult.ParsedCommand.loginOptions(stdin: String?): CliDeviceLoginOptions =
+    CliDeviceLoginOptions(
+        password = arguments.flag("--password"),
+        username = arguments.option("--username")?.trim(),
+        stdinPassword = stdin?.let { if (it.endsWith("\r\n")) it.dropLast(2) else it.removeSuffix("\n") },
+    )
 
 private suspend fun authorizeDaemonRegistration(
     options: ClientAgentDaemonOptions,

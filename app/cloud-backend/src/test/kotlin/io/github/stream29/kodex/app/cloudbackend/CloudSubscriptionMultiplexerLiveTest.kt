@@ -337,6 +337,7 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                 withBearerBusinessHttpClient(
                     baseUrl = baseUrl,
                     token = "secret-bearer-token",
+                    protocolVersion = TestBusinessProtocolVersion,
                     createClient = { cfg ->
                         HttpClient(CIO) {
                             engine {
@@ -828,6 +829,7 @@ val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
                     withBearerBusinessHttpClient(
                         baseUrl = "http://127.0.0.1:$nodeAPort",
                         token = "token-owner",
+                        protocolVersion = TestBusinessProtocolVersion,
                         createClient = { cfg -> HttpClient(CIO) { cfg() } },
                         multiplexSubscriptions = true,
                     ) { http ->

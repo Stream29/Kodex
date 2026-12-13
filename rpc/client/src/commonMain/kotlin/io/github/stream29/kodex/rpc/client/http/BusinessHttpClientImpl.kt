@@ -19,9 +19,11 @@ import kotlin.time.Duration
 import kotlin.time.TimeSource
 import kotlin.uuid.Uuid
 
-public actual fun businessHttpClient(transport: BusinessHttpTransport): BusinessHttpClient = HttpBusinessClient(transport)
+public actual fun businessHttpClient(protocolVersion: String, transport: BusinessHttpTransport): BusinessHttpClient =
+    HttpBusinessClient(protocolVersion, transport)
 
 internal class HttpBusinessClient(
+    private val protocolVersion: String,
     private val transport: BusinessHttpTransport,
     private val mux: ClientSubscriptionMultiplexer? = null,
 ) : SessionHttpAttempts {
@@ -29,7 +31,7 @@ internal class HttpBusinessClient(
         route: BusinessHttpRoute<P, B, R>, parameters: P, body: B, mayRetry: () -> Boolean,
     ): R {
         require(route.response.event == null)
-        val prepared = prepare(route, parameters, body)
+        val prepared = prepare(protocolVersion, route, parameters, body)
         val canRetry = when (route.recovery) {
             BusinessRecovery.RetrySameQuery -> true
             else -> false
@@ -55,7 +57,7 @@ internal class HttpBusinessClient(
 
     override suspend fun <P, B, R> unaryOnce(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): R {
         require(route.response.event == null)
-        val request = prepare(route, parameters, body).request()
+        val request = prepare(protocolVersion, route, parameters, body).request()
         return sessionAttempt(route, request) { send(route, request) }
     }
 
@@ -64,7 +66,7 @@ internal class HttpBusinessClient(
     ): Flow<R> {
         require(route.response == BusinessHttpResponse.Snapshot && route.recovery == BusinessRecovery.RefreshSnapshot)
         return flow {
-            val prepared = prepare(route, parameters, body)
+            val prepared = prepare(protocolVersion, route, parameters, body)
             val request = prepared.request()
             sessionAttempt(route, request) {
                 stream(route, prepared, request, healthy) { deliver { emit(it) }; true }
@@ -102,7 +104,7 @@ internal class HttpBusinessClient(
         val single = route.recovery == BusinessRecovery.SingleSnapshot
         require(route.response == BusinessHttpResponse.Snapshot && (finite || single || route.recovery == BusinessRecovery.RefreshSnapshot))
         return flow {
-            val prepared = prepare(route, parameters, body)
+            val prepared = prepare(protocolVersion, route, parameters, body)
             if (finite || single) {
                 try {
                     stream(route, prepared, {}) { emit(it); !single }
@@ -123,12 +125,12 @@ internal class HttpBusinessClient(
     override fun oauthAttemptStates(ref: AttemptRef): Flow<OAuthAttemptState> = flow {
         val route = GlobalBusinessRoutes.observeOAuthAttempt
         val p = BusinessParameters.Attempt(ref)
-        val prepared = prepare(route, p, Unit)
+        val prepared = prepare(protocolVersion, route, p, Unit)
         recoverStream(route.id, mux) { reconnect, healthy ->
             if (reconnect) {
                 // Use a single GET inside the stream retry budget, not a second nested retry loop.
                 val read = GlobalBusinessRoutes.getOAuthAttempt
-                val current = send(read, prepare(read, p, Unit))
+                val current = send(read, prepare(protocolVersion, read, p, Unit))
                 deliver { emit(current) }
                 if (current is OAuthAttemptState.Terminal) return@recoverStream
             }
@@ -513,7 +515,12 @@ internal class PreparedRequest(
     fun request() = BusinessHttpRequest(method, target, body, accept, protocol, Uuid.random().toString(), commandNonce)
 }
 
-internal fun <P, B, R> prepare(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): PreparedRequest = try {
+internal fun <P, B, R> prepare(
+    protocolVersion: String,
+    route: BusinessHttpRoute<P, B, R>,
+    parameters: P,
+    body: B,
+): PreparedRequest = try {
     val fields = route.url.encode(parameters)
     val path = route.pathTemplate.split('/').joinToString("/") { segment ->
         if (segment.startsWith('{')) escape(fields.path.getValue(segment.substring(1, segment.length - 1))) else segment
@@ -528,7 +535,7 @@ internal fun <P, B, R> prepare(route: BusinessHttpRoute<P, B, R>, parameters: P,
     }
     PreparedRequest(
         route.method, target, payload, if (route.response.event == null) BusinessJsonContentType else "text/event-stream",
-        route.businessProtocol,
+        protocolVersion,
         if (route.recovery == BusinessRecovery.NeverReplay) "${Clock.System.now().toEpochMilliseconds()}.${Uuid.random()}" else null,
         pathParams = fields.path,
         queryParams = fields.query,

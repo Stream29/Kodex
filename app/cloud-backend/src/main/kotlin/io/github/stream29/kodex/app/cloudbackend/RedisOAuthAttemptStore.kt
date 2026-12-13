@@ -211,7 +211,7 @@ internal class RedisOAuthAttemptStore(
         return receipt == 1L || receipt == 2L
     }
 
-    suspend fun read(ref: AttemptRef, owner: OAuthAttemptOwner): OAuthAttemptState {
+    suspend fun read(ref: AttemptRef, owner: OAuthAttemptOwner, expectedTarget: OAuthTarget? = null): OAuthAttemptState {
         if (closed.get() || redis == null) throw redisOAuthUnavailable("OAuth Redis handoff store is closed or not configured.")
         val fields = try {
             beforeRead(ref)
@@ -230,6 +230,10 @@ internal class RedisOAuthAttemptStore(
         if (fields.isEmpty()) {
             val local = owner.lookupLocal(ref)
             if (local != null && local.state is OAuthAttemptState.Terminal) {
+                expectedTarget?.let {
+                    val (kind, digest) = oauthTargetKindAndDigest(local.target)
+                    requireResumeTarget(it, kind, digest)
+                }
                 val deadline = local.terminalDeadlineMs ?: 0L
                 if (nowMs > deadline) {
                     throw missingOAuthResult("Local OAuth result retention deadline elapsed.")
@@ -241,6 +245,7 @@ internal class RedisOAuthAttemptStore(
             }
             throw missingOAuthResult("No Redis handoff or retained local result for this OAuth attempt.")
         }
+        expectedTarget?.let { requireResumeTarget(it, fields["targetKind"], fields["targetDigest"]) }
 
         val ownerEpoch = fields["ownerEpoch"]
             ?: throw missingOAuthResult("Redis OAuth handoff has no ownerEpoch.")
@@ -348,10 +353,18 @@ internal class RedisOAuthAttemptStore(
     }
 }
 
+private fun requireResumeTarget(expected: OAuthTarget, kind: String?, digest: String?) {
+    val (expectedKind, expectedDigest) = oauthTargetKindAndDigest(expected)
+    if (kind != expectedKind || digest != expectedDigest) {
+        rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "OAuth cursor does not match the original attempt.")
+    }
+}
+
 internal fun oauthTargetKindAndDigest(target: OAuthTarget): Pair<String, String> {
     val (kind, raw) = when (target) {
         is OAuthTarget.OpenAi -> when (val inner = target.target) {
-            is OpenAiOAuthTarget.CreateNew -> "openai" to "openai:create:${inner.label ?: ""}"
+            // The optional creation label is not part of the public continuation target.
+            is OpenAiOAuthTarget.CreateNew -> "openai" to "openai:create"
             is OpenAiOAuthTarget.Relogin -> "openai" to "openai:relogin:${inner.credentialId}"
         }
         is OAuthTarget.Mcp -> "mcp" to "mcp:${target.serverName}"

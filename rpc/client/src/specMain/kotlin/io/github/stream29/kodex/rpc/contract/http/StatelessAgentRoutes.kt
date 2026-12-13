@@ -9,7 +9,6 @@ import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessControlAcceptedStatus
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
@@ -54,7 +53,6 @@ public class TurnControlRoute<P, B> internal constructor(
     public val businessMethod: String get() = operation.businessMethod
     public val domainErrors: Set<BusinessErrorCode> get() = operation.errors
     public val method: BusinessHttpMethod get() = BusinessHttpMethod.POST
-    public val businessProtocol: String get() = BackendBusinessProtocol
     public val status: Int get() = BusinessControlAcceptedStatus
     public val responseSerializer: KSerializer<TurnControlAccepted> get() = TurnControlAccepted.serializer()
 }

@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessJsonContentType
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -163,6 +162,7 @@ internal suspend fun <R> withTestBearerBusiness(
 ): R = withBearerBusinessHttpClient(
     baseUrl = origin,
     token = token,
+    protocolVersion = TestBusinessProtocolVersion,
     createClient = { cfg -> createTestBusinessHttpClient(trustCertFile, cfg) },
 ) { client ->
     block(TestBusinessPorts(client))
@@ -186,6 +186,7 @@ internal suspend fun <R> withTestCookieBusiness(
     return try {
         coroutineScope {
             val client = businessHttpClient(
+                TestBusinessProtocolVersion,
                 object : BusinessHttpTransport {
                     override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
                         val headers = CompletableDeferred<BusinessHttpReply>()
@@ -270,13 +271,13 @@ internal suspend fun assertRpcV1Retired426(
     baseWsUrl: String? = null,
     headers: HttpRequestBuilder.() -> Unit = {},
 ) {
-    val getReply = httpClient.get("$baseHttpUrl/rpc/v1?protocol=$BackendBusinessProtocol") {
+    val getReply = httpClient.get("$baseHttpUrl/rpc/v1?protocol=$TestBusinessProtocolVersion") {
         headers()
     }
     assertEquals(HttpStatusCode.UpgradeRequired, getReply.status)
     if (baseWsUrl != null) {
         val wsRejection = try {
-            httpClient.webSocketSession("$baseWsUrl/rpc/v1?protocol=$BackendBusinessProtocol") {
+            httpClient.webSocketSession("$baseWsUrl/rpc/v1?protocol=$TestBusinessProtocolVersion") {
                 headers()
             }
             fail("Expected WebSocket upgrade to /rpc/v1 to be rejected with HTTP 426.")

@@ -26,6 +26,7 @@ public class DesktopConnectLogin(
  * succeed, it moves the same browser document to the authenticated relay on the same origin.
  */
 public expect suspend fun <R> withCloudDesktopConnectHost(
+    protocolVersion: String,
     defaultBackendUrl: String?,
     login: DesktopConnectLogin,
     newSecret: () -> String,

@@ -12,10 +12,11 @@ import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.core.TurnWakeupSource
 import io.github.stream29.kodex.agentturn.core.TurnWakeupWorker
 import io.github.stream29.kodex.agentturn.core.TurnWatchdog
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
 import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliMediaGateway
+import io.github.stream29.kodex.app.cloudbackend.cli.core.DaemonCliMediaFiles
 import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliAgentSqlBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliAskWaitOwnership
@@ -83,6 +84,7 @@ private val serverLogger = KotlinLogging.logger {}
  * connections are still available.
  */
 public suspend fun <R> withCloudBackendServer(
+    protocolVersion: String,
     config: CloudBackendServerConfig,
     database: PostgresDatabase,
     tokenStore: PostgresDeviceTokenStore,
@@ -102,6 +104,7 @@ public suspend fun <R> withCloudBackendServer(
     acpBridges: AcpBridgeRegistry? = null,
     block: suspend CoroutineScope.(CloudBackendHandle) -> R,
 ): R = coroutineScope {
+    require(protocolVersion.isNotBlank()) { "Business protocol version is required." }
     services.controlSubmission.observeEnqueue = CloudTelemetry.active()?.controlObserver
     val trustedProxies = validateTransportConfig(config)
     val commandAdmission = CloudCommandAdmission(sharedRedis, config.commandAdmissionNamespace)
@@ -115,6 +118,7 @@ public suspend fun <R> withCloudBackendServer(
     val cliAssetService = CloudCliAssetService(
         cliAssetsDir = config.cliAssetsDir?.let(::File),
         releaseBaseUrl = config.cliReleaseBaseUrl,
+        version = protocolVersion,
     )
     val loadedTls = config.tls?.let(::loadPemKeyStore)
     val adminStore = CloudAdminStore(database)
@@ -174,7 +178,7 @@ public suspend fun <R> withCloudBackendServer(
     val askWaitScope = CoroutineScope(coroutineContext + askWaitJob)
     val businessSubscriptions = CloudBusinessSubscriptions(backgroundScope, config)
     val businessAuthentication = CloudBusinessAuthentication(
-        config, trustedProxies, database, tokenStore, effectiveRegistry, activeHub, activeTurnStore,
+        protocolVersion, config, trustedProxies, database, tokenStore, effectiveRegistry, activeHub, activeTurnStore,
         acpBridges, environmentTerminalStore,
     )
     val cliBackend = CloudCliBackend(
@@ -182,7 +186,8 @@ public suspend fun <R> withCloudBackendServer(
         resolvedBackendUrl::get, activeHub.clock,
         environmentBridge ?: CloudEnvironmentRuntimeBridge(initialHub = activeHub),
     )
-    val cliEngine = createCliCoreEngine(cliBackend, configureStreaming = {
+    val cliMedia = CliMediaGateway(cliBackend, DaemonCliMediaFiles(activeHub))
+    val cliEngine = createCliCoreEngine(cliBackend, media = cliMedia, configureStreaming = {
         registerCliEventAwaitCommand(awaitEvents, cliDraining, activeHub.clock)
         registerCliTerminalFollowCommand(
             environmentTerminalStore?.asCliTerminalFollowBackend(draining = cliDraining) ?: object : CliTerminalFollowBackend {
@@ -199,7 +204,7 @@ public suspend fun <R> withCloudBackendServer(
             cancelAskUser = { agentId, askId, reason -> services.agent.cancelAskUser(agentId, askId, reason) },
         )
         registerCliOAuthCommands(cliBackend)
-        registerCliImageCommand { agentId, arguments ->
+        registerCliImageCommand(cliMedia) { agentId, arguments ->
             if (agentId == null) services.providerTools.generateGlobalImage(arguments)
             else services.agent.generateImage(agentId, arguments)
         }
@@ -268,6 +273,7 @@ public suspend fun <R> withCloudBackendServer(
 
         routing {
             installCloudHttpRoutes(
+                protocolVersion = protocolVersion,
                 config = config,
                 trustedProxies = trustedProxies,
                 database = database,
@@ -300,14 +306,14 @@ public suspend fun <R> withCloudBackendServer(
                 terminalOperations?.let { registerEnvironmentTerminalDomains(it) }
                 registerSubscriptionMultiplexer(subscriptionMultiplexer)
             }
-            route(BusinessHttpPrefix) { installCloudCliRoute(businessAuthentication, cliEngine) }
+            route(BusinessHttpPrefix) { installCloudCliRoute(businessAuthentication, cliEngine, protocolVersion = protocolVersion) }
 
             route("/rpc/v1") {
                 install(NoStoreHeadersPlugin)
                 handle {
                     call.respond(
                         HttpStatusCode.UpgradeRequired,
-                        CloudErrorResponse("Frontend business protocol upgraded; /rpc/v1 is retired ($BackendBusinessProtocol)."),
+                        CloudErrorResponse("Frontend business protocol upgraded; /rpc/v1 is retired ($protocolVersion)."),
                     )
                 }
             }

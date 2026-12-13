@@ -368,7 +368,7 @@ private val responsesRunner = AgentRunnerSettings.Responses(
 
 /** A54 uses the real finite-stream reader; other fixture routes remain in memory. */
 private class TurnErrorWire : BusinessHttpTransport {
-    private val client = businessHttpClient(this)
+    private val client = businessHttpClient("9.8.7", this)
     val firstRead = CompletableDeferred<ByteArray>()
     var opens = 0
         private set

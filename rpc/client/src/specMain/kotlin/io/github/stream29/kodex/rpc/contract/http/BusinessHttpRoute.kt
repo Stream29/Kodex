@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.contract.http
 
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
 import io.github.stream29.kodex.backend.http.BusinessSseEvent
@@ -112,7 +111,6 @@ public class BusinessHttpRoute<P, B, R> internal constructor(
     public val successStatus: Int = response.status,
 ) {
     /** Existing business compatibility marker, not a transport selector. */
-    public val businessProtocol: String get() = BackendBusinessProtocol
     public val pathTemplate: String get() = BusinessHttpPrefix + relativePath
     public val requestBytes: Int get() = if (requestSerializer == null) 0 else budget.requestBytes
     public val positiveTestId: String get() = "$id+"

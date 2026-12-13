@@ -53,17 +53,19 @@ private const val MaxOrderedSubQueueSize: Int = 256
 private val ReconnectCoalesceWindow: Duration = 15.milliseconds
 
 public actual suspend fun <R> withMultiplexedBusinessHttpClient(
+    protocolVersion: String,
     transport: BusinessHttpTransport,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
-): R = withMultiplexedBusinessHttpClient(transport, TimeSource.Monotonic, block)
+): R = withMultiplexedBusinessHttpClient(protocolVersion, transport, TimeSource.Monotonic, block)
 
 internal suspend fun <R> withMultiplexedBusinessHttpClient(
+    protocolVersion: String,
     transport: BusinessHttpTransport,
     timeSource: TimeSource,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
 ): R = coroutineScope {
-    val controller = ClientSubscriptionMultiplexer(this, transport, timeSource)
-    val client = HttpBusinessClient(transport, controller)
+    val controller = ClientSubscriptionMultiplexer(this, protocolVersion, transport, timeSource)
+    val client = HttpBusinessClient(protocolVersion, transport, controller)
     try {
         coroutineScope {
             block(client)
@@ -144,12 +146,13 @@ private class StreamResetSignal(cause: Throwable) :
     Exception("Multiplexed stream reset after subscription update failed: ${cause.message}", cause)
 internal class ClientSubscriptionMultiplexer(
     parentScope: CoroutineScope,
+    private val protocolVersion: String,
     private val transport: BusinessHttpTransport,
     private val timeSource: TimeSource = TimeSource.Monotonic,
 ) {
     private val ownerJob = SupervisorJob(parentScope.coroutineContext[Job])
     private val muxScope = CoroutineScope(parentScope.coroutineContext + ownerJob)
-    private val controlClient = HttpBusinessClient(transport)
+    private val controlClient = HttpBusinessClient(protocolVersion, transport)
     private val mutex = Mutex()
     private val wakeup = Channel<Unit>(Channel.CONFLATED)
 
@@ -430,7 +433,7 @@ internal class ClientSubscriptionMultiplexer(
 
     private suspend fun runSingleStreamSession(current: StreamGeneration, initialItems: List<BusinessSubscriptionItem>) {
         val openRoute = GlobalBusinessRoutes.openSubscriptionStream
-        val request = prepare(openRoute, Unit, OpenSubscriptionStreamRequest(initialItems)).request()
+        val request = prepare(protocolVersion, openRoute, Unit, OpenSubscriptionStreamRequest(initialItems)).request()
         withReplyContext(openRoute.id, request) { readStreamSession(current, initialItems, openRoute, request) }
     }
 

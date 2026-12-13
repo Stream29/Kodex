@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessMaxUrlBytes
 import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
@@ -71,7 +70,7 @@ internal suspend fun <T> withDesktopTestBackend(
             get("/api/v1/auth/session") {
                 check(call.request.headers[HttpHeaders.Authorization] == "Bearer fixture-token")
                 call.respondText(
-                    """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol"}""", ContentType.Application.Json,
+                    """{"authenticated":true,"business_protocol":"$TestBusinessProtocolVersion"}""", ContentType.Application.Json,
                 )
             }
             routes()
@@ -106,7 +105,7 @@ val desktopGenericRelayTest by testSuite {
                 routes = {
                     postRoute(controlPath) {
                         check(call.request.headers[HttpHeaders.Authorization] == "Bearer fixture-token")
-                        check(call.request.headers[BusinessProtocolHeader] == "0.17.0")
+                        check(call.request.headers[BusinessProtocolHeader] == TestBusinessProtocolVersion)
                         check(call.receiveText() == controlBody)
                         call.respondText(receipt, ContentType.Application.Json, HttpStatusCode.Accepted)
                     }
@@ -114,7 +113,7 @@ val desktopGenericRelayTest by testSuite {
                 recordRequest = { uri -> upstreamRequests.update { it + uri } },
             ) { backend ->
                 HttpClient(ClientCIO) { followRedirects = false }.use { browser ->
-                    withCloudDesktopFrontendHost(backend, "fixture-token", "fixture", ::newDesktopSecret) { launch ->
+                    withCloudDesktopFrontendHost(TestBusinessProtocolVersion, backend, "fixture-token", "fixture", ::newDesktopSecret) { launch ->
                         val origin = launch.substringBefore(DesktopRelayLaunchRoute)
                         val cookie = launchDesktopTestSession(browser, launch)
                         fun HttpRequestBuilder.admit() {
@@ -128,7 +127,7 @@ val desktopGenericRelayTest by testSuite {
                         }
                         val beforeControl = upstreamRequests.value
                         assertTrue("/api/v1/auth/session" in beforeControl)
-                        val accepted = browser.post(origin + controlPath) { admit(); control("0.17.0") }
+                        val accepted = browser.post(origin + controlPath) { admit(); control(TestBusinessProtocolVersion) }
                         assertEquals(HttpStatusCode.Accepted, accepted.status)
                         assertEquals(ContentType.Application.Json, accepted.contentType()?.withoutParameters())
                         assertEquals(receipt, accepted.bodyAsText())
@@ -149,7 +148,7 @@ val desktopGenericRelayTest by testSuite {
                                 val response = browser.request(origin + target) {
                                     method = verb
                                     admit()
-                                    if (verb == HttpMethod.Post) control("0.17.0")
+                                    if (verb == HttpMethod.Post) control(TestBusinessProtocolVersion)
                                 }
                                 assertTrue(
                                     response.status == HttpStatusCode.Forbidden || response.status == HttpStatusCode.NotFound,
@@ -201,7 +200,7 @@ val desktopGenericRelayTest by testSuite {
                     }
                     postRoute {
                         visits.value++
-                        check(call.request.headers[BusinessProtocolHeader] == BackendBusinessProtocol)
+                        check(call.request.headers[BusinessProtocolHeader] == TestBusinessProtocolVersion)
                         check(call.receiveText() == """{"future":true}""")
                         if (call.request.headers[HttpHeaders.Accept] == "text/event-stream") {
                             call.respondText(FutureEvent, ContentType.Text.EventStream)
@@ -229,7 +228,7 @@ val desktopGenericRelayTest by testSuite {
                 }
             }) { backend ->
                 HttpClient(ClientCIO) { followRedirects = false }.use { browser ->
-                    withCloudDesktopFrontendHost(backend, "fixture-token", "fixture", ::newDesktopSecret) { launch ->
+                    withCloudDesktopFrontendHost(TestBusinessProtocolVersion, backend, "fixture-token", "fixture", ::newDesktopSecret) { launch ->
                         val origin = launch.substringBefore(DesktopRelayLaunchRoute)
                         val cookie = launchDesktopTestSession(browser, launch)
                         val future = origin + FuturePath
@@ -239,7 +238,7 @@ val desktopGenericRelayTest by testSuite {
                         }
                         fun HttpRequestBuilder.json(body: String = """{"future":true}""") {
                             admit()
-                            header(BusinessProtocolHeader, BackendBusinessProtocol)
+                            header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                             contentType(ContentType.Application.Json)
                             setBody(body)
                         }
@@ -276,14 +275,14 @@ val desktopGenericRelayTest by testSuite {
                             json(); header(HttpHeaders.ContentEncoding, "gzip")
                         })
                         assertLocal(HttpStatusCode.UnsupportedMediaType, browser.post(future) {
-                            admit(); header(BusinessProtocolHeader, BackendBusinessProtocol)
+                            admit(); header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                             contentType(ContentType.Text.Plain); setBody("unexpected")
                         })
                         assertLocal(HttpStatusCode.Forbidden, browser.post(future) {
                             admit(); header(BusinessProtocolHeader, "different")
                         })
                         assertLocal(HttpStatusCode.Forbidden, browser.post(future) {
-                            json(); header(BusinessProtocolHeader, BackendBusinessProtocol)
+                            json(); header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                         })
                         for (nonce in listOf("", "one,two")) {
                             assertLocal(HttpStatusCode.BadRequest, browser.get(future) {
@@ -309,7 +308,7 @@ val desktopGenericRelayTest by testSuite {
                         assertEquals("""{"forwarded":true}""", write.bodyAsText())
                         assertLocal(HttpStatusCode.NoContent, browser.post("$origin/api/sessions/37/archive") {
                             admit()
-                            header(BusinessProtocolHeader, BackendBusinessProtocol)
+                            header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                         })
                         val realPostSse = browser.post("$origin/api/subscriptions/streams") {
                             json("""{"subscriptions":[]}""")
@@ -365,7 +364,7 @@ val desktopGenericRelayTest by testSuite {
                 }
             }) { backend ->
                 HttpClient(ClientCIO) { followRedirects = false }.use { browser ->
-                    withCloudDesktopFrontendHost(backend, "fixture-token", "fixture", ::newDesktopSecret) { launch ->
+                    withCloudDesktopFrontendHost(TestBusinessProtocolVersion, backend, "fixture-token", "fixture", ::newDesktopSecret) { launch ->
                         val origin = launch.substringBefore(DesktopRelayLaunchRoute)
                         val cookie = launchDesktopTestSession(browser, launch)
                         suspend fun get(mode: String, sse: Boolean = false) = browser.get("$origin$FuturePath?mode=$mode") {
@@ -417,7 +416,7 @@ val desktopGenericRelayTest by testSuite {
                 }
             }) { backend ->
                 HttpClient(ClientCIO) { followRedirects = false }.use { browser ->
-                    withCloudDesktopFrontendHost(backend, "fixture-token", "fixture", ::newDesktopSecret) { launch ->
+                    withCloudDesktopFrontendHost(TestBusinessProtocolVersion, backend, "fixture-token", "fixture", ::newDesktopSecret) { launch ->
                         val origin = launch.substringBefore(DesktopRelayLaunchRoute)
                         val cookie = launchDesktopTestSession(browser, launch)
                         withTimeout(10.seconds) {

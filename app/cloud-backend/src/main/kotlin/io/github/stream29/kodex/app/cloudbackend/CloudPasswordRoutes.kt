@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.env.protocol.BackendInstanceId
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
@@ -87,6 +86,7 @@ internal suspend fun ApplicationCall.allowAuthFacadeRequest(
 }
 
 internal suspend fun ApplicationCall.finishAdminBrowserLogin(
+    protocolVersion: String,
     sessionId: String,
     backendId: BackendInstanceId,
     ttlSeconds: Long,
@@ -95,11 +95,12 @@ internal suspend fun ApplicationCall.finishAdminBrowserLogin(
     appendBrowserSessionCookie(sessionId, ttlSeconds.coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), origin.isSecure)
     respondNoStore(
         HttpStatusCode.OK,
-        CloudSessionAuthInfo(authenticated = true, businessProtocol = BackendBusinessProtocol, backendInstanceId = backendId.value),
+        CloudSessionAuthInfo(authenticated = true, businessProtocol = protocolVersion, backendInstanceId = backendId.value),
     )
 }
 
 internal fun Route.installCloudPasswordRoutes(
+    protocolVersion: String,
     config: CloudBackendServerConfig,
     proxies: TrustedProxyAllowlist,
     database: PostgresDatabase,
@@ -122,7 +123,7 @@ internal fun Route.installCloudPasswordRoutes(
                 passwordAuth.setup(clientIpRateLimitKey(call, proxies), input.bootstrapCode, input.username, password)
             }
             if (outcome == CloudPasswordAuth.Outcome.Allowed) {
-                call.respondNoStore(HttpStatusCode.Created, CloudSessionAuthInfo(false, BackendBusinessProtocol))
+                call.respondNoStore(HttpStatusCode.Created, CloudSessionAuthInfo(false, protocolVersion))
             } else {
                 call.respondPasswordRejection(outcome)
             }
@@ -144,7 +145,7 @@ internal fun Route.installCloudPasswordRoutes(
                 }
             }
             if (outcome == CloudPasswordAuth.Outcome.Allowed) {
-                call.finishAdminBrowserLogin(checkNotNull(sessionId), backendId, config.sessionTtlSeconds, origin)
+                call.finishAdminBrowserLogin(protocolVersion, checkNotNull(sessionId), backendId, config.sessionTtlSeconds, origin)
             } else {
                 call.respondPasswordRejection(outcome)
             }

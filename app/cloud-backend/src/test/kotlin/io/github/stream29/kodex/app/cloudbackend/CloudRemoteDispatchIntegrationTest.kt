@@ -287,6 +287,7 @@ internal suspend fun withStage404LiveServer(
                     turnKeyPrefix = turnPrefix,
                 )
                 withCloudBackendServer(
+                    protocolVersion = TestBusinessProtocolVersion,
                     config = serverConfig,
                     database = database,
                     tokenStore = tokenStore,

@@ -2,6 +2,8 @@
 
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
+import io.github.stream29.kodex.cli.contract.CliCommandId
+import io.github.stream29.kodex.cli.contract.CliContract
 import io.github.stream29.kodex.acp.contract.AcpAccountUsageState
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
@@ -20,7 +22,6 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
-import io.github.stream29.kodex.mcp.contract.McpCatalogTool
 import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
@@ -29,10 +30,8 @@ import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.mcp.contract.McpServerDraft
 import io.github.stream29.kodex.mcp.contract.McpStdioDraft
 import io.github.stream29.kodex.mcp.contract.McpStreamableHttpDraft
-import io.github.stream29.kodex.mcp.contract.ReservedMcpServerNames
 import io.github.stream29.kodex.mcp.contract.toConfiguration
 import io.github.stream29.kodex.mcp.contract.validatedName
-import io.github.stream29.kodex.openai.CallToolResult
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ProviderModelOverrideRule
@@ -42,13 +41,9 @@ import io.github.stream29.kodex.openai.validateModelOverrideRules
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
-import kotlinx.coroutines.flow.firstOrNull
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.schema.json.ObjectPropertyDefinition
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNamingStrategy
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.time.Duration
@@ -58,7 +53,7 @@ private val AcpCliJson = Json(CliJson) {
     namingStrategy = JsonNamingStrategy.SnakeCase
 }
 
-internal fun registerCliCoreCommands(registry: CliCommandRegistry, backend: CliCoreBackend) {
+internal fun registerCliCoreCommands(registry: CliHandlers, backend: CliCoreBackend) {
     registry.registerCoreSessionAndAgentCommands(backend)
     registry.registerShellCommands(backend)
     registry.registerAcpCommands(backend)
@@ -70,46 +65,33 @@ internal fun registerCliCoreCommands(registry: CliCommandRegistry, backend: CliC
 
 internal fun createCliCoreEngine(
     backend: CliCoreBackend,
-    configureStreaming: CliCommandRegistry.() -> Unit = {},
+    media: CliMediaGateway = CliMediaGateway(backend),
+    configureStreaming: CliHandlers.() -> Unit = {},
 ): CliEngine {
-    val registry = CliCommandRegistry()
+    val registry = CliHandlers()
     registerCliCoreCommands(registry, backend)
     registry.configureStreaming()
-    val dynamic = CliDynamicMcpCommands(backend, registry)
+    val dynamic = CliDynamicMcpCommands(backend, media)
     return CliEngine(registry, dynamic)
 }
 
 // --- ACP ---
 
-private fun CliCommandRegistry.registerAcpCommands(backend: CliCoreBackend) {
-    group("acp", summary = "Manage ACP client profiles and discover ACP-capable environments.")
-    group("acp", "client", summary = "Manage ACP client profiles.")
+private fun CliHandlers.registerAcpCommands(backend: CliCoreBackend) {
 
-    command("acp", "envs", summary = "Discover online environments for ACP client profiles.") { args ->
+    command(CliCommandId.AcpEnvs) { args ->
         args.operands(0)
         val envs = backend.listAcpEnvironments()
         CliResult.Text(AcpCliJson.encodeToString(ListSerializer(AcpEnvironmentSummary.serializer()), envs) + "\n")
     }
 
-    command("acp", "client", "list", summary = "List ACP client profiles.") { args ->
+    command(CliCommandId.AcpClientList) { args ->
         args.operands(0)
         val configs = backend.listAcpClientConfigs()
         CliResult.Text(AcpCliJson.encodeToString(ListSerializer(AcpClientConfig.serializer()), configs) + "\n")
     }
 
-    command(
-        "acp", "client", "add",
-        summary = "Create or update an ACP client profile.",
-        options = listOf(
-            CliOption("--id", "ID", "Update an existing profile ID. Omit to create a new profile."),
-            CliOption("--name", "NAME", "Client profile name."),
-            CliOption("--env", "ENV", "Target environment name or ID."),
-            CliOption("--command", "CMD", "ACP client executable."),
-            CliOption("--arg", "ARG", "Executable argument (repeatable).", repeatable = true),
-            CliOption("--default", "KEY=VALUE", "Default config option (repeatable).", repeatable = true),
-            CliOption("--probe", description = "Probe the saved profile and return its discovered config options."),
-        ),
-    ) { args ->
+    command(CliCommandId.AcpClientAdd) { args ->
         args.operands(0)
         val id = args.option("--id")?.also { if (it.isBlank()) cliUsage("ACP client profile ID must not be blank.") }
         val name = args.option("--name")?.also { if (it.isBlank()) cliUsage("Client profile name must not be blank.") }
@@ -136,14 +118,7 @@ private fun CliCommandRegistry.registerAcpCommands(backend: CliCoreBackend) {
         CliResult.Text(AcpCliJson.encodeToString(AcpClientConfig.serializer(), profile) + "\n")
     }
 
-    command(
-        "acp", "client", "probe",
-        summary = "Discover and cache an ACP client profile's config options.",
-        options = listOf(
-            CliOption("--id", "ID", "ACP client profile ID."),
-            CliOption("--cwd", "DIR", "Working directory on the target environment."),
-        ),
-    ) { args ->
+    command(CliCommandId.AcpClientProbe) { args ->
         args.operands(0)
         val id = args.option("--id")?.also { if (it.isBlank()) cliUsage("ACP client profile ID must not be blank.") }
             ?: cliUsage("Missing required --id.")
@@ -154,15 +129,7 @@ private fun CliCommandRegistry.registerAcpCommands(backend: CliCoreBackend) {
         CliResult.Text(AcpCliJson.encodeToString(AcpClientConfig.serializer(), probed) + "\n")
     }
 
-    command(
-        "acp", "client", "usage",
-        summary = "Read an ACP client's account quota as JSON.",
-        usage = "<id> [--cached | --max-age <seconds>]",
-        options = listOf(
-            CliOption("--cached", description = "Read cached usage without starting a refresh."),
-            CliOption("--max-age", "SECONDS", "Refresh only if the cached usage is at least this old."),
-        ),
-    ) { args ->
+    command(CliCommandId.AcpClientUsage) { args ->
         args.operands(1)
         val id = args.positionals.single().takeIf(String::isNotBlank) ?: cliUsage("ACP client ID must not be blank.")
         val cached = args.flag("--cached")
@@ -184,11 +151,7 @@ private fun CliCommandRegistry.registerAcpCommands(backend: CliCoreBackend) {
         cliJson(AcpAccountUsageState.serializer(), state, exitCode = if (ok) 0 else 1)
     }
 
-    command(
-        "acp", "client", "delete",
-        summary = "Delete an ACP client profile.",
-        options = listOf(CliOption("--id", "ID", "ACP client profile ID.")),
-    ) { args ->
+    command(CliCommandId.AcpClientDelete) { args ->
         args.operands(0)
         val id = args.option("--id")?.also { if (it.isBlank()) cliUsage("ACP client profile ID must not be blank.") }
             ?: cliUsage("Missing required --id.")
@@ -211,22 +174,17 @@ private fun resolveAcpEnvironmentId(environments: List<EnvironmentDescriptor>, s
 
 // --- MCP (non-OAuth; T17b registers `mcp login` and OAuth `mcp add --oauth`) ---
 
-private fun CliCommandRegistry.registerMcpCommands(backend: CliCoreBackend) {
-    group("mcp", summary = "Inspect, configure, or reconnect MCP servers.")
+private fun CliHandlers.registerMcpCommands(backend: CliCoreBackend) {
 
-    command("mcp", "list", summary = "List all configured MCP servers and their connection/auth states.") { args ->
+    command(CliCommandId.McpList) { args ->
         args.operands(0)
         val summaries = backend.getMcpServers().map { state ->
-            CliMcpServerSummary(state = state, reservedNameConflict = state.serverName in ReservedMcpServerNames)
+            CliMcpServerSummary(state = state, reservedNameConflict = state.serverName in CliContract.reservedTopLevelNames)
         }
         cliJson(ListSerializer(CliMcpServerSummary.serializer()), summaries)
     }
 
-    command(
-        "mcp", "status",
-        summary = "Show sanitized status and published tools for one configured MCP server.",
-        usage = "<server>",
-    ) { args ->
+    command(CliCommandId.McpStatus) { args ->
         args.operands(1)
         val serverName = args.operand(0, "server").trim().also { if (it.isEmpty()) cliUsage("MCP server name must not be blank.") }
         val state = backend.getMcpServers().firstOrNull { it.serverName == serverName }
@@ -236,25 +194,13 @@ private fun CliCommandRegistry.registerMcpCommands(backend: CliCoreBackend) {
             CliMcpServerDetail.serializer(),
             CliMcpServerDetail(
                 state = state,
-                reservedNameConflict = state.serverName in ReservedMcpServerNames,
+                reservedNameConflict = state.serverName in CliContract.reservedTopLevelNames,
                 tools = tools,
             ),
         )
     }
 
-    command(
-        "mcp", "add",
-        summary = "Add a non-OAuth Streamable HTTP or Stdio MCP server to backend settings.",
-        usage = "<server>",
-        options = listOf(
-            CliOption("--url", "URL", "Streamable HTTP MCP endpoint URL."),
-            CliOption("--env", "ENV_NAME", "Target client-agent environment name for a Stdio MCP server."),
-            CliOption("--command", "COMMAND", "Single-line shell command launching a Stdio MCP server."),
-            CliOption("--description", "TEXT", "Optional user-facing summary."),
-            CliOption("--disabled", description = "Add the server disabled instead of connecting immediately."),
-            CliOption("--header", "NAME=VALUE", "HTTP header for Streamable HTTP transport (repeatable).", repeatable = true),
-        ),
-    ) { args ->
+    command(CliCommandId.McpAdd) { args ->
         args.operands(1)
         val rawName = args.operand(0, "server")
         val url = args.option("--url")
@@ -329,11 +275,7 @@ private fun CliCommandRegistry.registerMcpCommands(backend: CliCoreBackend) {
         )
     }
 
-    command(
-        "mcp", "remove",
-        summary = "Remove a configured MCP server and any embedded credentials from backend settings.",
-        usage = "<server>",
-    ) { args ->
+    command(CliCommandId.McpRemove) { args ->
         args.operands(1)
         val name = args.operand(0, "server").trim().also { if (it.isEmpty()) cliUsage("An MCP server name must not be blank.") }
         val current = backend.getSettings()
@@ -345,11 +287,7 @@ private fun CliCommandRegistry.registerMcpCommands(backend: CliCoreBackend) {
         cliJson(CliMcpRemoveOutput.serializer(), CliMcpRemoveOutput(name = name, removed = true))
     }
 
-    command(
-        "mcp", "reconnect",
-        summary = "Reconnect an enabled MCP server and refresh its published tool catalog.",
-        usage = "<server>",
-    ) { args ->
+    command(CliCommandId.McpReconnect) { args ->
         args.operands(1)
         val name = args.operand(0, "server").trim().also { if (it.isEmpty()) cliUsage("An MCP server name must not be blank.") }
         backend.reconnectMcpServer(name)
@@ -358,33 +296,21 @@ private fun CliCommandRegistry.registerMcpCommands(backend: CliCoreBackend) {
         cliJson(McpManagedServerState.serializer(), state)
     }
 
-    command(
-        "mcp", "enable",
-        summary = "Enable a configured MCP server in backend settings.",
-        usage = "<server>",
-    ) { args ->
+    command(CliCommandId.McpEnable) { args ->
         args.operands(1)
         val name = args.operand(0, "server").trim().also { if (it.isEmpty()) cliUsage("An MCP server name must not be blank.") }
         val state = backend.setMcpServerEnabled(name, enabled = true)
         cliJson(McpManagedServerState.serializer(), state)
     }
 
-    command(
-        "mcp", "disable",
-        summary = "Disable a configured MCP server in backend settings while retaining its credentials.",
-        usage = "<server>",
-    ) { args ->
+    command(CliCommandId.McpDisable) { args ->
         args.operands(1)
         val name = args.operand(0, "server").trim().also { if (it.isEmpty()) cliUsage("An MCP server name must not be blank.") }
         val state = backend.setMcpServerEnabled(name, enabled = false)
         cliJson(McpManagedServerState.serializer(), state)
     }
 
-    command(
-        "mcp", "logout",
-        summary = "Clear stored OAuth credentials from a configured MCP server and close its connection.",
-        usage = "<server>",
-    ) { args ->
+    command(CliCommandId.McpLogout) { args ->
         args.operands(1)
         val name = args.operand(0, "server").trim().also { if (it.isEmpty()) cliUsage("An MCP server name must not be blank.") }
         backend.logoutMcpServer(name)
@@ -405,11 +331,9 @@ private fun parseMcpHeaders(entries: List<String>): Map<String, McpSecretDraft> 
 
 // --- Provider (non-OAuth; masked summaries only) ---
 
-private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend) {
-    group("provider", summary = "Manage configured LLM and tool Providers (ChatGPT OAuth and Codex API relays).")
-    group("provider", "models", summary = "Manage per-provider model catalogs.")
+private fun CliHandlers.registerProviderCommands(backend: CliCoreBackend) {
 
-    command("provider", "list", summary = "List all configured Providers and current Tool Routing bindings.") { args ->
+    command(CliCommandId.ProviderList) { args ->
         args.operands(0)
         val settings = backend.getSettings()
         val providers = backend.listProviders()
@@ -423,24 +347,7 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
         )
     }
 
-    command(
-        "provider", "add-codex-api",
-        summary = "Create a new Codex API / relay Provider using an API key and base URL.",
-        options = listOf(
-            CliOption("--label", "LABEL", "Unique Provider label."),
-            CliOption("--base-url", "URL", "Base URL of the Codex API / relay endpoint."),
-            CliOption("--api-key", "KEY", "API key secret (or pass --api-key-stdin)."),
-            CliOption("--api-key-stdin", description = "Read the API key secret from standard input."),
-            CliOption("--capability", "CAP", "Repeatable capability (llm, image). Defaults to llm.", repeatable = true),
-            CliOption("--compaction", "MODE", "Compaction strategy: local_summary (default), remote_v2, or disabled."),
-            CliOption("--summary-model", "MODEL", "Optional summary model slug for local_summary compaction."),
-            CliOption("--image-model", "MODEL", "Optional image generation model slug for this provider."),
-            CliOption("--extra-model", "ID", "Repeatable extra catalog model ID (no '*' wildcards).", repeatable = true),
-            CliOption("--model-override", "PATTERN:SPEC", "Repeatable model override rule, e.g. 'gpt-6*:ctx=256k,pct=95,auto_compact=200k'.", repeatable = true),
-            CliOption("--model-override-json", "JSON", "JSON array of ProviderModelOverrideRule objects."),
-            CliOption("--custom-model", "SPEC", "Retired: use --extra-model and --model-override instead.", repeatable = true),
-        ),
-    ) { args ->
+    command(CliCommandId.ProviderAddCodexApi) { args ->
         args.operands(0)
         if (args.values("--custom-model").isNotEmpty()) {
             cliUsage(
@@ -451,9 +358,9 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
         val label = args.option("--label")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Missing or blank --label.")
         val baseUrl = args.option("--base-url")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Missing or blank --base-url.")
         val inlineKey = args.option("--api-key")
-        val stdinKey = args.flag("--api-key-stdin")
-        if ((inlineKey == null) == !stdinKey) cliUsage("Provide exactly one of --api-key or --api-key-stdin.")
-        val secret = (if (stdinKey) args.stdin ?: cliUsage("--api-key-stdin requires standard input.") else inlineKey!!).trim()
+        val stdinKey = args.flag("--stdin")
+        if ((inlineKey == null) == !stdinKey) cliUsage("Provide exactly one of --api-key or --stdin.")
+        val secret = (if (stdinKey) args.stdin ?: cliUsage("--stdin requires standard input.") else inlineKey!!).trim()
         if (secret.isEmpty()) cliUsage("API key must not be blank.")
         val capabilities = args.values("--capability").map(::parseProviderCapability).toSet().ifEmpty { setOf(ProviderCapability.Llm) }
         val summaryModel = args.option("--summary-model")?.trim()?.also {
@@ -489,30 +396,7 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
         cliJson(ProviderSummary.serializer(), created)
     }
 
-    command(
-        "provider", "update",
-        summary = "Update an existing Provider's label, capabilities, compaction strategy, endpoint, API key, extra models, or model overrides.",
-        usage = "<id>",
-        options = listOf(
-            CliOption("--label", "LABEL", "New unique label."),
-            CliOption("--base-url", "URL", "New base URL (Codex API providers only)."),
-            CliOption("--api-key", "KEY", "New API key secret (Codex API providers only)."),
-            CliOption("--api-key-stdin", description = "Read the replacement API key from standard input."),
-            CliOption("--capability", "CAP", "Replace enabled capabilities (repeatable: llm, web_search, image).", repeatable = true),
-            CliOption("--compaction", "MODE", "Compaction strategy: local_summary, remote_v2, or disabled."),
-            CliOption("--summary-model", "MODEL", "Summary model slug when --compaction local_summary is specified."),
-            CliOption("--image-model", "MODEL", "Set image generation model slug."),
-            CliOption("--clear-image-model", description = "Clear custom image model override."),
-            CliOption("--extra-model", "ID", "Replace extra catalog model IDs (repeatable, no '*' wildcards).", repeatable = true),
-            CliOption("--clear-extra-models", description = "Clear all extra catalog model IDs."),
-            CliOption("--model-override", "PATTERN:SPEC", "Replace model override rules (repeatable, e.g. 'gpt-6*:ctx=256k,pct=95,auto_compact=200k').", repeatable = true),
-            CliOption("--model-override-json", "JSON", "Replace model override rules with a JSON array of ProviderModelOverrideRule objects."),
-            CliOption("--clear-model-overrides", description = "Clear all model override rules."),
-            CliOption("--expected-generation", "GEN", "Expected provider generation for CAS (defaults to current generation)."),
-            CliOption("--custom-model", "SPEC", "Retired: use --extra-model and --model-override instead.", repeatable = true),
-            CliOption("--clear-custom-models", description = "Retired: use --clear-extra-models and/or --clear-model-overrides instead."),
-        ),
-    ) { args ->
+    command(CliCommandId.ProviderUpdate) { args ->
         args.operands(1)
         if (args.values("--custom-model").isNotEmpty()) {
             cliUsage(
@@ -525,8 +409,8 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
         }
         val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         val inlineKey = args.option("--api-key")
-        val stdinKey = args.flag("--api-key-stdin")
-        if (inlineKey != null && stdinKey) cliUsage("Cannot combine --api-key with --api-key-stdin.")
+        val stdinKey = args.flag("--stdin")
+        if (inlineKey != null && stdinKey) cliUsage("Cannot combine --api-key with --stdin.")
         val imageModel = args.option("--image-model")
         val clearImageModel = args.flag("--clear-image-model")
         if (imageModel != null && clearImageModel) cliUsage("Cannot combine --image-model with --clear-image-model.")
@@ -551,7 +435,7 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
         }
         val strategy = parseCompactionStrategy(compactionRaw, summaryModel)
         val secret = when {
-            stdinKey -> (args.stdin ?: cliUsage("--api-key-stdin requires standard input.")).trim().also {
+            stdinKey -> (args.stdin ?: cliUsage("--stdin requires standard input.")).trim().also {
                 if (it.isEmpty()) cliUsage("API key must not be blank.")
             }
             inlineKey != null -> inlineKey.trim().also { if (it.isEmpty()) cliUsage("API key must not be blank.") }
@@ -600,36 +484,21 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
         cliJson(ProviderSummary.serializer(), updated)
     }
 
-    command(
-        "provider", "delete",
-        summary = "Delete a stored Provider and reconcile settings references.",
-        usage = "<id>",
-    ) { args ->
+    command(CliCommandId.ProviderDelete) { args ->
         args.operands(1)
         val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         val deleted = backend.deleteProvider(providerId)
         cliJson(CliProviderDeleteOutput.serializer(), CliProviderDeleteOutput(providerId = providerId, deleted = deleted))
     }
 
-    command(
-        "provider", "test",
-        summary = "Test connectivity and /models availability for a configured Provider.",
-        usage = "<id>",
-    ) { args ->
+    command(CliCommandId.ProviderTest) { args ->
         args.operands(1)
         val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         val result = backend.testProviderConnection(providerId)
         cliJson(TestProviderConnectionResult.serializer(), result, exitCode = if (result.ok) 0 else 1)
     }
 
-    command(
-        "provider", "routing",
-        summary = "Inspect or update global Tool Routing bindings (Web Search and Image Generation providers).",
-        options = listOf(
-            CliOption("--web-search", "ID|none", "Set Web Search provider ID, or 'none' to disable."),
-            CliOption("--image", "ID|none", "Set Image Generation provider ID, or 'none' to disable."),
-        ),
-    ) { args ->
+    command(CliCommandId.ProviderRouting) { args ->
         args.operands(0)
         val webSearch = args.option("--web-search")
         val image = args.option("--image")
@@ -658,11 +527,7 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
         cliJson(ToolRoutingSettings.serializer(), finalRouting)
     }
 
-    command(
-        "provider", "models", "refresh",
-        summary = "Refresh the cached model catalog for a specific Provider.",
-        usage = "<id>",
-    ) { args ->
+    command(CliCommandId.ProviderModelsRefresh) { args ->
         args.operands(1)
         val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         cliJson(ModelCatalogRefreshResult.serializer(), backend.refreshProviderModelCatalog(providerId))
@@ -794,22 +659,14 @@ private fun parseModelOverridesJson(rawJson: String): List<ProviderModelOverride
 
 // --- Settings ---
 
-private fun CliCommandRegistry.registerSettingsCommands(backend: CliCoreBackend) {
-    group("settings", summary = "Read or replace backend settings.")
+private fun CliHandlers.registerSettingsCommands(backend: CliCoreBackend) {
 
-    command("settings", "get", summary = "Print the backend settings JSON.") { args ->
+    command(CliCommandId.SettingsGet) { args ->
         args.operands(0)
         cliJson(BackendSettings.serializer(), backend.getSettings())
     }
 
-    command(
-        "settings", "set",
-        summary = "Replace the full backend settings snapshot if it has not changed since read.",
-        options = listOf(
-            CliOption("--json", "JSON", "Complete BackendSettings JSON, not a partial update."),
-            CliOption("--stdin", description = "Read complete BackendSettings JSON from standard input."),
-        ),
-    ) { args ->
+    command(CliCommandId.SettingsSet) { args ->
         args.operands(0)
         val raw = args.textInput("--json", required = true)!!
         val update = decodeStrictJson(BackendSettings.serializer(), raw, "Invalid BackendSettings JSON.")
@@ -823,14 +680,9 @@ private fun CliCommandRegistry.registerSettingsCommands(backend: CliCoreBackend)
 
 // --- Hooks ---
 
-private fun CliCommandRegistry.registerHookCommands(backend: CliCoreBackend) {
-    group("hook", summary = "Manage notification hooks bound to client-agent environments.")
+private fun CliHandlers.registerHookCommands(backend: CliCoreBackend) {
 
-    command(
-        "hook", "list",
-        summary = "List configured notification hooks and their target environments as JSON.",
-        options = listOf(CliOption("--scope", "all|backend|frontend", "Which hook section to list (default: all).")),
-    ) { args ->
+    command(CliCommandId.HookList) { args ->
         args.operands(0)
         val scope = args.option("--scope") ?: "all"
         if (scope !in setOf("all", "backend", "frontend")) cliUsage("Choose all, backend, or frontend for --scope.")
@@ -846,17 +698,7 @@ private fun CliCommandRegistry.registerHookCommands(backend: CliCoreBackend) {
         cliJson(ListSerializer(CliHookRow.serializer()), rows)
     }
 
-    command(
-        "hook", "add",
-        summary = "Add a notification hook bound to a registered client-agent environment by env_name.",
-        options = listOf(
-            CliOption("--name", "NAME", "Unique hook name within the selected scope."),
-            CliOption("--env", "ENV_NAME", "Target client-agent environment name."),
-            CliOption("--command", "COMMAND", "Shell command executed on the target client-agent."),
-            CliOption("--type", "TYPE", "Notification event type (repeatable).", repeatable = true),
-            CliOption("--scope", "backend|frontend", "Settings section to update (default: backend)."),
-        ),
-    ) { args ->
+    command(CliCommandId.HookAdd) { args ->
         args.operands(0)
         val trimmedName = args.option("--name")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Hook name must not be blank.")
         val envName = args.option("--env")?.takeIf { it.isNotBlank() } ?: cliUsage("Missing required --env.")
@@ -902,14 +744,7 @@ private fun CliCommandRegistry.registerHookCommands(backend: CliCoreBackend) {
         )
     }
 
-    command(
-        "hook", "remove",
-        summary = "Remove a configured notification hook by name.",
-        options = listOf(
-            CliOption("--name", "NAME", "Name of the hook to remove."),
-            CliOption("--scope", "backend|frontend", "Settings section to update (default: backend)."),
-        ),
-    ) { args ->
+    command(CliCommandId.HookRemove) { args ->
         args.operands(0)
         val trimmedName = args.option("--name")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Hook name must not be blank.")
         val scope = args.option("--scope") ?: "backend"
@@ -960,121 +795,6 @@ private fun NotificationHook.toCliRow(scope: String, environmentsById: Map<Strin
 
 // --- Dynamic MCP discovery and tool invocation ---
 
-private val DynamicMcpToolOptions: Map<String, CliOption> = linkedMapOf(
-    "--json" to CliOption("--json", "JSON", "Tool arguments JSON object matching the input schema (defaults to {})."),
-    "--stdin" to CliOption("--stdin", description = "Read JSON arguments object from standard input."),
-)
-
-internal class CliDynamicMcpCommands(
-    private val backend: CliCoreBackend,
-    private val registry: CliCommandRegistry,
-) : CliDynamicCommands {
-    override suspend fun discover(context: CliContext): List<Pair<String, String>> {
-        val builtIn = registry.root.children.keys
-        return backend.getMcpServers().asSequence()
-            .filterNot { it.serverName in ReservedMcpServerNames || it.serverName in builtIn }
-            .sortedBy { it.serverName }
-            .map { it.serverName to it.toolListSummary() }
-            .toList()
-    }
-
-    override suspend fun execute(context: CliContext): CliResult {
-        val args = context.request.args
-        val serverName = args.firstOrNull() ?: cliUsage("Unknown command.")
-        if (serverName in ReservedMcpServerNames || serverName in registry.root.children) {
-            return CliResult.Text("Unknown command '$serverName'. Run 'kodex --help' for built-in commands.\n", exitCode = 2)
-        }
-
-        val resolved = resolveHealthyServer(serverName)
-        if (resolved !is ResolvedMcpServer.Ready) {
-            return CliResult.Text((resolved as ResolvedMcpServer.Unavailable).diagnostic + "\n", exitCode = 1)
-        }
-
-        val serverNode = buildServerNode(serverName, resolved.tools)
-        val rest = args.drop(1)
-        if (rest.isEmpty() || rest.first() == "-h" || rest.first() == "--help") {
-            return CliResult.Text(renderHelp(serverNode, listOf(serverName)))
-        }
-
-        val toolName = rest.first()
-        val tool = resolved.tools.firstOrNull { it.toolName == toolName }
-        if (tool == null) {
-            return CliResult.Text(
-                "Unknown tool '$toolName' on MCP server '$serverName'.\n${renderHelp(serverNode, listOf(serverName))}",
-                exitCode = 2,
-            )
-        }
-
-        val toolNode = buildToolNode(tool)
-        val toolPath = listOf(serverName, toolName)
-        val parsed = try {
-            parseCliArguments(rest.drop(1), DynamicMcpToolOptions, context.request.stdin)
-        } catch (usage: CliUsageException) {
-            return CliResult.Text("${usage.message}\n${renderHelp(toolNode, toolPath)}", exitCode = 2)
-        }
-        if (parsed == null) {
-            return CliResult.Text(renderHelp(toolNode, toolPath))
-        }
-        if (parsed.positionals.isNotEmpty()) {
-            return CliResult.Text(
-                "Unexpected positional argument(s).\n${renderHelp(toolNode, toolPath)}",
-                exitCode = 2,
-            )
-        }
-        val arguments = try {
-            val raw = parsed.jsonInput(required = false)
-            when (raw) {
-                null -> JsonObject(emptyMap())
-                is JsonObject -> raw
-                else -> cliUsage("Tool arguments must be a JSON object.")
-            }
-        } catch (usage: CliUsageException) {
-            return CliResult.Text("${usage.message}\n${renderHelp(toolNode, toolPath)}", exitCode = 2)
-        }
-        val result = backend.callMcpTool(serverName, toolName, arguments)
-        return cliJson(CallToolResult.serializer(), result)
-    }
-
-    private sealed interface ResolvedMcpServer {
-        data class Ready(val tools: List<McpCatalogTool>) : ResolvedMcpServer
-        data class Unavailable(val diagnostic: String) : ResolvedMcpServer
-    }
-
-    private suspend fun resolveHealthyServer(serverName: String): ResolvedMcpServer {
-        var servers = backend.getMcpServers()
-        var state = servers.firstOrNull { it.serverName == serverName }
-        if (state.isStarting()) {
-            withTimeoutOrNull(backend.mcpConnectTimeout) {
-                backend.observeMcpServers().firstOrNull { snapshot ->
-                    servers = snapshot
-                    state = snapshot.firstOrNull { it.serverName == serverName }
-                    !state.isStarting()
-                }
-            }
-        }
-        if (state?.let { it.enabled && it.connection == McpClientState.Healthy } == true) {
-            val tools = backend.listMcpTools().filter { it.serverName == serverName }
-            if (tools.isNotEmpty()) return ResolvedMcpServer.Ready(tools)
-        }
-        return ResolvedMcpServer.Unavailable(
-            formatUnavailableMcpServerDiagnostic(serverName, state, servers, backend.mcpConnectTimeout),
-        )
-    }
-
-    private fun buildServerNode(serverName: String, tools: List<McpCatalogTool>): CliCommandNode = CliCommandNode().apply {
-        summary = tools.first().serverInstructions.ifBlank { "Invoke tools published by MCP server '$serverName'." }
-        for (tool in tools) {
-            children[tool.toolName] = buildToolNode(tool)
-        }
-    }
-
-    private fun buildToolNode(tool: McpCatalogTool): CliCommandNode = CliCommandNode().apply {
-        summary = tool.description.ifBlank { "Invoke MCP tool '${tool.toolName}' on '${tool.serverName}'." }
-        options.putAll(DynamicMcpToolOptions)
-        epilog = "Input JSON Schema:\n" + CliJson.encodeToString(ObjectPropertyDefinition.serializer(), tool.inputSchema)
-    }
-}
-
 internal fun McpManagedServerState.toolListSummary(): String = description.ifBlank {
     val status = if (!enabled) {
         "disabled"
@@ -1097,7 +817,7 @@ internal fun McpManagedServerState.toolListSummary(): String = description.ifBla
     "MCP server ($status$target)."
 }
 
-private fun McpManagedServerState?.isStarting(): Boolean =
+internal fun McpManagedServerState?.isStarting(): Boolean =
     this != null && enabled &&
         (connection == null || connection == McpClientState.Initializing || connection == McpClientState.Connecting)
 
@@ -1114,14 +834,14 @@ private fun McpAuthenticationState.describeForCli(): String = when (this) {
     is McpAuthenticationState.Failed -> "failed: $message"
 }
 
-private fun formatUnavailableMcpServerDiagnostic(
+internal fun formatUnavailableMcpServerDiagnostic(
     serverName: String,
     state: McpManagedServerState?,
     allServers: List<McpManagedServerState>,
     mcpConnectTimeout: Duration,
 ): String {
     if (state == null) {
-        val available = allServers.map { it.serverName }.filter { it !in ReservedMcpServerNames }.sorted()
+        val available = allServers.map { it.serverName }.filter { it !in CliContract.reservedTopLevelNames }.sorted()
         return if (available.isNotEmpty()) {
             "MCP server '$serverName' is not configured. Configured MCP servers: ${available.joinToString(", ")}. " +
                 "Run 'kodex mcp list' or 'kodex --help' for available commands."

@@ -4,14 +4,14 @@ package io.github.stream29.kodex.app.cloudbackend.cli.streaming
 
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.EnvironmentTerminalStore
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCommandRegistry
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliJson
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliOption
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
 import io.github.stream29.kodex.app.cloudbackend.cli.core.cliUsage
 import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
 import io.github.stream29.kodex.app.cloudbackend.requireChunk
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.CliResumeCursor
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
@@ -52,28 +52,18 @@ internal interface CliTerminalFollowBackend {
     fun follow(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame>
 }
 
-internal fun terminalFollowResumeArgs(ref: EnvironmentTerminalRef, nextOffset: ULong): List<String> =
-    listOf("terminal", "read", "--follow", "--offset", nextOffset.toString(), ref.value)
-
-/** Registers the `--follow` / `-f` streaming variant onto `kodex terminal read`. */
-internal fun CliCommandRegistry.registerCliTerminalFollowCommand(backend: CliTerminalFollowBackend) {
+internal fun CliHandlers.registerCliTerminalFollowCommand(backend: CliTerminalFollowBackend) {
     require(backend.segmentLimit.isFinite() && backend.segmentLimit.isPositive()) {
         "Terminal follow segmentLimit must be finite and positive."
     }
 
-    streaming(
-        "terminal", "read",
-        summary = "Non-destructively read or follow buffered output from an environment terminal.",
-        usage = "<terminal-id>",
-        options = listOf(
-            CliOption(
-                "--follow",
-                description = "Stream incremental UTF-8 chunks via SSE until the terminal exits or disconnects.",
-                aliases = listOf("-f"),
-            ),
-        ),
-        whenFlag = "--follow",
-    ) { args ->
+    suspend fun open(ref: EnvironmentTerminalRef, offset: ULong): CliResult.Stream {
+        if (backend.draining?.isCompleted == true) rejectBusiness(BusinessErrorCode.UNAVAILABLE)
+        backend.validateFollow(ref, offset)
+        return CliResult.Stream(flow { streamTerminalFollowSegment(backend, ref, offset) { emit(it) } })
+    }
+    resumeTerminal = { cursor -> open(parseStreamingTerminalRef(cursor.terminalId), cursor.offset) }
+    followTerminal = { args ->
         args.operands(1)
         val ref = parseStreamingTerminalRef(args.operand(0, "terminal-id"))
         if (args.option("--limit") != null) {
@@ -83,16 +73,7 @@ internal fun CliCommandRegistry.registerCliTerminalFollowCommand(backend: CliTer
             it.toULongOrNull() ?: cliUsage("Invalid --offset value.")
         } ?: 0uL
 
-        if (backend.draining?.isCompleted == true) {
-            rejectBusiness(BusinessErrorCode.UNAVAILABLE)
-        }
-        backend.validateFollow(ref, startOffset)
-
-        CliResult.Stream(
-            flow {
-                streamTerminalFollowSegment(backend, ref, startOffset) { frame -> emit(frame) }
-            },
-        )
+        open(ref, startOffset)
     }
 }
 
@@ -188,7 +169,7 @@ private suspend fun streamTerminalFollowSegment(
                     TerminalFollowStep.Reconnect -> {
                         emit(
                             CliStreamFrame.Reconnect(
-                                resumeArgs = terminalFollowResumeArgs(ref, cursor),
+                                cursor = CliResumeCursor.TerminalFollow(ref.value, cursor),
                                 remainingMs = null,
                             ),
                         )

@@ -731,7 +731,8 @@ private fun T21bBackendFixture.online(id: String): Boolean =
 
 private fun T21bBackendFixture.provider(peer: ResponsesPeer) =
     json(cli("provider", "add-codex-api", "--label", "T21b Responses", "--base-url", peer.url,
-        "--api-key", "test-loopback", "--compaction", "disabled", "--custom-model", "$Model:128000").ok()).text("id")
+        "--api-key", "test-loopback", "--compaction", "disabled",
+        "--extra-model", Model, "--model-override", "$Model:ctx=128000").ok()).text("id")
 
 private fun T21bBackendFixture.responses(env: FixtureEnvironment, peer: ResponsesPeer, provider: String = provider(peer)) =
     session(env, "--provider", provider, "--model", Model)

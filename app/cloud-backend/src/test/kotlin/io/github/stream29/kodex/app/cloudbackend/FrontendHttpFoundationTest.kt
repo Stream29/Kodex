@@ -9,7 +9,6 @@ import io.github.stream29.kodex.agentschedule.postgres.PostgresScheduleRepositor
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentturn.redis.RedisTurnStore
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
@@ -514,6 +513,7 @@ val frontendHttpFoundationTest by testSuite(
                             exec("UPDATE sessions SET name = 'Test session' WHERE root_agent_id = ${rootId.value}")
                         }
                         withCloudBackendServer(
+                            protocolVersion = TestBusinessProtocolVersion,
                             config = CloudBackendServerConfig(
                                 host = "127.0.0.1",
                                 port = 0,
@@ -623,7 +623,7 @@ val frontendHttpFoundationTest by testSuite(
                 val nonce = newNonce()
                 val path = "/api/access/browser-sessions/logout-all"
                 val request = JdkHttpRequest.newBuilder(URI(f.baseUrl + path)).header("Cookie", cookie)
-                    .header("Origin", f.baseUrl).header(BusinessCsrfHeader, BackendBusinessProtocol)
+                    .header("Origin", f.baseUrl).header(BusinessCsrfHeader, TestBusinessProtocolVersion)
                     .header(BusinessCommandNonceHeader, nonce).POST(JdkHttpRequest.BodyPublishers.noBody()).build()
                 f.control("drop-logout-all")
                 assertFailsWith<IOException> {
@@ -927,6 +927,7 @@ val frontendHttpFoundationTest by testSuite(
             withBearerBusinessHttpClient(
                 baseUrl = f.baseUrl,
                 token = bearer,
+                protocolVersion = TestBusinessProtocolVersion,
                 createClient = { cfg ->
                     HttpClient(CIO) {
                         engine {
@@ -1044,7 +1045,7 @@ private suspend fun FrontendHttpFixture.http(
     cookie?.let { header(HttpHeaders.Cookie, it) }
     origin?.let { header(HttpHeaders.Origin, it) }
     fetchSite?.let { header("Sec-Fetch-Site", it) }
-    if (csrf) header(BusinessCsrfHeader, BackendBusinessProtocol)
+    if (csrf) header(BusinessCsrfHeader, TestBusinessProtocolVersion)
     commandNonce?.let { header(BusinessCommandNonceHeader, it) }
     json?.let {
         header(HttpHeaders.ContentType, ContentType.Application.Json)

@@ -42,8 +42,8 @@ private val fixtureCursor = StreamingCursor(RevertClock(9_007_199_254_740_993L),
 
 internal val cloudBrowserBusinessTransportTest by testSuite {
     test("browser turn controls require 202 and the matching command ID") {
-        withBrowserFetch({ interceptBusinessFetch(tear = false) }) { fixture ->
-            withCloudBrowserBusinessClient { client ->
+        withBrowserFetch({ interceptBusinessFetch(tear = false, protocolVersion = TestBusinessProtocolVersion) }) { fixture ->
+            withCloudBrowserBusinessClient(TestBusinessProtocolVersion) { client ->
                 val agent = httpStatelessAgentBusiness(client)
                 val accepted = TurnControlRequests.Submit("cmd-accepted", emptyList())
                 assertEquals(TurnControlAccepted(accepted.commandId), agent.submit(fixtureAgent, accepted))
@@ -56,14 +56,14 @@ internal val cloudBrowserBusinessTransportTest by testSuite {
                 }
             }
             assertEquals(3, commandCount(fixture))
-            assertTrue(validBusinessRequests(fixture), "Expected same-origin 0.17.0 requests with command nonces only on mutations")
+            assertTrue(validBusinessRequests(fixture), "Expected the fixture version, same-origin requests, and command nonces only on mutations")
         }
     }
 
     test("five agent streams and independent catalog, ACP config, and terminals share browser SSE") {
-        withBrowserFetch({ interceptBusinessFetch(tear = false) }) { fixture ->
+        withBrowserFetch({ interceptBusinessFetch(tear = false, protocolVersion = TestBusinessProtocolVersion) }) { fixture ->
             withTimeout(8.seconds) {
-                withCloudBrowserBusinessClient { client ->
+                withCloudBrowserBusinessClient(TestBusinessProtocolVersion) { client ->
                     val agent = httpStatelessAgentBusiness(client)
                     val session = httpStatelessSessionBusiness(client)
                     val headFirst = CompletableDeferred<TimelineHead>()
@@ -110,10 +110,10 @@ internal val cloudBrowserBusinessTransportTest by testSuite {
     }
 
     test("browser streaming reconnects after a half frame at the next unapplied cursor") {
-        withBrowserFetch({ interceptBusinessFetch(tear = true) }) { fixture ->
+        withBrowserFetch({ interceptBusinessFetch(tear = true, protocolVersion = TestBusinessProtocolVersion) }) { fixture ->
             val applied = mutableListOf<StreamingContentFrame.Delta>()
             withTimeout(8.seconds) {
-                withCloudBrowserBusinessClient { client ->
+                withCloudBrowserBusinessClient(TestBusinessProtocolVersion) { client ->
                     httpStatelessAgentBusiness(client).followStreamingContent(fixtureAgent, fixtureCursor).collect { frame ->
                         applied += frame
                         if (applied.size == 1) tearBusinessStream(fixture)
@@ -137,7 +137,7 @@ internal val cloudBrowserBusinessTransportTest by testSuite {
     }
 }
 
-@JsFun("""(tear) => {
+@JsFun("""(tear, protocolVersion) => {
     const original = globalThis.fetch;
     const subscriptionsPath = '/api/subscriptions/streams';
     const streamRef = 'AAAAAAAAAAAAAAAAAAAAAA';
@@ -190,7 +190,7 @@ internal val cloudBrowserBusinessTransportTest by testSuite {
         const command = url.pathname === '/api/agents/37/messages';
         state.valid &&= init.method === 'POST' && init.mode === 'same-origin'
             && init.credentials === 'same-origin' && init.redirect === 'error'
-            && headers.get('x-kodex-protocol') === '0.17.0' && headers.has('x-request-id')
+            && headers.get('x-kodex-protocol') === protocolVersion && headers.has('x-request-id')
             && !headers.has('authorization') && headers.has('x-kodex-command-nonce') === command
             && headers.get('content-type') === 'application/json';
         const body = JSON.parse(init.body);
@@ -240,7 +240,7 @@ internal val cloudBrowserBusinessTransportTest by testSuite {
     globalThis.fetch = replacement;
     return state;
 }""")
-private external fun interceptBusinessFetch(tear: Boolean): JsAny
+private external fun interceptBusinessFetch(tear: Boolean, protocolVersion: String): JsAny
 
 @JsFun("(state) => state.commands")
 private external fun commandCount(state: JsAny): Int

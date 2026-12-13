@@ -2,7 +2,7 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.env.protocol.AgentConnectWebSocketPath
 import io.github.stream29.kodex.env.protocol.AuthenticatedTokenContext
 import io.github.stream29.kodex.env.protocol.EnvironmentId
@@ -136,22 +136,29 @@ internal val NoStoreHeadersPlugin = createRouteScopedPlugin("NoStoreHeaders") {
     }
 }
 
-internal val RpcProtocolVersionPlugin = createRouteScopedPlugin("RpcProtocolVersion") {
+internal class RpcProtocolVersionConfig {
+    lateinit var protocolVersion: String
+    var requireHeader: Boolean = false
+}
+
+internal val RpcProtocolVersionPlugin = createRouteScopedPlugin("RpcProtocolVersion", ::RpcProtocolVersionConfig) {
+    val expected = pluginConfig.protocolVersion
+    val requireHeader = pluginConfig.requireHeader
+    require(expected.isNotBlank()) { "Business protocol version is required." }
     onCall { call ->
-        val queryValues = call.request.queryParameters.getAll("protocol").orEmpty()
-        val headerValues = call.request.headers.getAll("X-Kodex-Protocol").orEmpty()
-        val hasAtLeastOne = queryValues.isNotEmpty() || headerValues.isNotEmpty()
-        val noDuplicates = queryValues.size <= 1 && headerValues.size <= 1
-        val queryProtocol = queryValues.singleOrNull()
-        val headerProtocol = headerValues.singleOrNull()
-        val protocolValid = hasAtLeastOne &&
-            noDuplicates &&
-            (queryProtocol == null || queryProtocol == BackendBusinessProtocol) &&
-            (headerProtocol == null || headerProtocol == BackendBusinessProtocol)
+        val headers = call.request.headers.getAll(BusinessProtocolHeader).orEmpty()
+        val protocolValid = if (requireHeader) {
+            headers.singleOrNull() == expected
+        } else {
+            val query = call.request.queryParameters.getAll("protocol").orEmpty()
+            (headers.isNotEmpty() || query.isNotEmpty()) &&
+                (headers.isEmpty() || headers.singleOrNull() == expected) &&
+                (query.isEmpty() || query.singleOrNull() == expected)
+        }
         if (!protocolValid) {
             call.respondNoStore(
                 HttpStatusCode.UpgradeRequired,
-                CloudErrorResponse("Incompatible business protocol. Expected $BackendBusinessProtocol."),
+                CloudErrorResponse("Incompatible business protocol. Expected $expected."),
             )
         }
     }

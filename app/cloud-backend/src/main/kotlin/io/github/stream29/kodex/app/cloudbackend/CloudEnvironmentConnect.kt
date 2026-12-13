@@ -2,7 +2,6 @@
 
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.env.protocol.EnvironmentCliCore
 import io.github.stream29.kodex.env.protocol.EnvironmentCliDownloadPrefix
 import io.github.stream29.kodex.env.protocol.EnvironmentCliLauncher
@@ -265,7 +264,7 @@ internal sealed interface CliAssetResolution {
 internal class CloudCliAssetService(
     private val cliAssetsDir: File?,
     private val releaseBaseUrl: String?,
-    private val version: String = CloudBackendBuildInfo.version,
+    private val version: String,
     private val httpClient: HttpClient = HttpClient.newBuilder()
         .followRedirects(HttpClient.Redirect.NORMAL)
         .connectTimeout(JavaDuration.ofSeconds(15))
@@ -328,7 +327,7 @@ internal class CloudCliAssetService(
             }
             val result = overrides.takeIf { it.isNotEmpty() }?.let {
                 val value = EnvironmentCliManifest(
-                    EnvironmentCliManifestSchemaVersion, version, BackendBusinessProtocol, embeddedTargets + it,
+                    EnvironmentCliManifestSchemaVersion, version, version, embeddedTargets + it,
                 )
                 Manifest(Json.encodeToString(value).encodeToByteArray())
             }

@@ -5,6 +5,7 @@ package io.github.stream29.kodex.cli.app
 import io.github.stream29.kodex.cli.app.logininterop.kodex_login_is_terminal
 import io.github.stream29.kodex.cli.app.logininterop.kodex_password_begin
 import io.github.stream29.kodex.cli.app.logininterop.kodex_password_end
+import io.github.stream29.kodex.cli.contract.StdinSpec
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginTarget
 import io.github.stream29.kodex.clientagent.awaitCloudDeviceLogin
@@ -23,8 +24,16 @@ import kotlinx.io.files.Path
 
 private val CliLoginInput = Dispatchers.IO.limitedParallelism(Int.MAX_VALUE, "Kodex.CliLoginInput")
 
+internal class CliDeviceLoginOptions(
+    val password: Boolean,
+    val username: String?,
+    val stdinPassword: String?,
+) {
+    val requestsPassword: Boolean get() = password || stdinPassword != null || username != null
+}
+
 internal class CliLoginTerminal(
-    val isInteractive: () -> Boolean = { kodex_login_is_terminal() != 0 },
+    val isInteractive: () -> Boolean = ::cliStdinIsTerminal,
     val prompt: suspend (String) -> String? = { message ->
         withContext(CliLoginInput) {
             printCliMessage(message, true)
@@ -32,29 +41,38 @@ internal class CliLoginTerminal(
         }
     },
     val readHiddenPassword: suspend () -> String? = ::readCliHiddenPassword,
-    val readStdinPassword: suspend () -> String = {
-        withContext(CliLoginInput) {
-            // Preserve password whitespace. Accept the conventional single trailing line ending.
-            val text = try {
-                readCliStdinTextStrict(limit = 64 * 1024)
-            } catch (_: IllegalArgumentException) {
-                error("Could not read a valid UTF-8 password from standard input (64 KiB maximum).")
-            } catch (_: kotlin.text.CharacterCodingException) {
-                error("Could not read a valid UTF-8 password from standard input.")
-            }
-            if (text.endsWith("\r\n")) text.dropLast(2) else text.removeSuffix("\n")
-        }
-    },
     val write: (String) -> Unit = { printCliMessage(it, true) },
 )
 
+internal fun cliStdinIsTerminal(): Boolean = kodex_login_is_terminal() != 0
+
+internal suspend fun readRequestedCliStdin(spec: StdinSpec): String = withContext(CliLoginInput) {
+    val tty = cliStdinIsTerminal()
+    readCliStdinWithMode(spec, tty, ::readCliStdinTextStrict, ::withCliStdinEchoDisabled)
+}
+
+internal fun readCliStdinWithMode(
+    spec: StdinSpec,
+    tty: Boolean,
+    read: (limit: Int, tty: Boolean) -> String,
+    withEchoDisabled: (() -> String) -> String,
+): String = if (spec.secret && tty) {
+    withEchoDisabled { read(spec.maxBytes, tty) }
+} else {
+    read(spec.maxBytes, tty)
+}
+
 private suspend fun readCliHiddenPassword(): String? = withContext(CliLoginInput) {
-    check(kodex_password_begin() != 0) {
-        "Could not disable terminal echo. Use browser sign-in or pipe the password with --password-stdin."
-    }
-    try {
+    withCliStdinEchoDisabled {
         printCliMessage("Password (input hidden):", true)
         readlnOrNull()
+    }
+}
+
+private fun <T> withCliStdinEchoDisabled(read: () -> T): T {
+    check(kodex_password_begin() != 0) { "Could not disable terminal echo. Pipe the input with --stdin instead." }
+    try {
+        return read()
     } finally {
         check(kodex_password_end() != 0) { "Could not restore terminal input mode." }
     }
@@ -71,7 +89,7 @@ internal class CliCloudLogin(
         ::loginCloudDeviceWithPassword,
 ) {
     suspend fun promptForBackendUrl(options: CliDeviceLoginOptions? = null): String {
-        check(options?.passwordStdin != true && terminal.isInteractive()) {
+        check(options?.stdinPassword == null && terminal.isInteractive()) {
             "Missing cloud backend URL. Pass --backend-url or set $KodexBackendUrlEnvironmentVariable."
         }
         val answer = terminal.prompt("Cloud backend URL:") ?: error("Sign-in cancelled.")
@@ -86,15 +104,13 @@ internal class CliCloudLogin(
     ): String {
         val password = options?.requestsPassword == true || choosePassword()
         if (!password) return browserLogin(backendUrl, target, allowInsecureLoopback)
-        val fromStdin = options?.passwordStdin == true
-        if (fromStdin) {
-            check(!terminal.isInteractive()) { "Pipe a password with --password-stdin, or use --password for hidden input." }
-        } else {
-            check(terminal.isInteractive()) { "Hidden password input requires a terminal. Use --password-stdin or browser sign-in." }
+        val stdin = options?.stdinPassword
+        if (stdin == null) {
+            check(terminal.isInteractive()) { "Hidden password input requires a terminal. Use --stdin or browser sign-in." }
         }
         val username = options?.username ?: terminal.prompt("Username:")?.trim()
         require(!username.isNullOrBlank()) { "Sign-in requires a username." }
-        val secret = if (fromStdin) terminal.readStdinPassword() else terminal.readHiddenPassword()
+        val secret = stdin ?: terminal.readHiddenPassword()
         require(!secret.isNullOrEmpty()) { "Sign-in requires a password." }
         return withCliCredentialDiagnostics("Password sign-in failed.", secret) {
             passwordLogin(backendUrl, username, secret, target, allowInsecureLoopback)

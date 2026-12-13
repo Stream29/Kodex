@@ -50,7 +50,6 @@ dependencies {
 // Only the production JAR needs either of the native executables.
 val cliPackaging = sourceSets.create("cliPackaging")
 dependencies {
-    add(cliPackaging.implementationConfigurationName, project(":app-rpc-protocol"))
     add(cliPackaging.implementationConfigurationName, project(":env-control-protocol"))
     add(cliPackaging.implementationConfigurationName, libs.kotlinx.serialization.json)
 }
@@ -314,6 +313,7 @@ dependencies {
     api(libs.kotlinx.coroutines.core)
     api(libs.kotlinx.serialization.json)
     implementation(project(":app-rpc-protocol"))
+    implementation(project(":app-cli-contract"))
     implementation(project(":acp-backend"))
     implementation(project(":agent-context-settings"))
     implementation(project(":agent-eventbus"))

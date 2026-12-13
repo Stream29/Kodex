@@ -5,10 +5,11 @@ import io.github.stream29.kodex.app.cloudbackend.AgentCliHostKey
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.CallerIdentity
 import io.github.stream29.kodex.app.cloudbackend.CloudBusinessAuthentication
+import io.github.stream29.kodex.app.cloudbackend.RpcProtocolVersionPlugin
 import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
 import io.github.stream29.kodex.app.cloudbackend.withClientDisconnectCancellation
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.backend.http.CliRequest
+import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.rpc.server.withAuthenticatedAgentCaller
@@ -16,6 +17,7 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.server.application.install
+import io.ktor.server.application.isHandled
 import io.ktor.server.http.HttpRequestLifecycle
 import io.ktor.server.request.contentType
 import io.ktor.server.request.receiveChannel
@@ -36,7 +38,7 @@ import java.nio.charset.CharacterCodingException
 
 internal class CliContext(
     val identity: CallerIdentity.Cli,
-    val request: CliRequest,
+    val request: CliInvocation,
     agentHeader: String? = null,
     invocationHeader: String? = null,
 ) {
@@ -88,9 +90,13 @@ internal fun CliArguments.requiredAgentId(): AgentId {
     return AgentId(id)
 }
 
-/** T20 installs this entry point; T17b adds handlers through [CliCommandRegistry.streaming]. */
-internal fun Route.installCloudCliRoute(authentication: CloudBusinessAuthentication, engine: CliEngine) {
+internal fun Route.installCloudCliRoute(
+    authentication: CloudBusinessAuthentication,
+    engine: CliEngine,
+    protocolVersion: String,
+) {
     post(CliWireProtocol.Path) {
+        if (call.isHandled) return@post
         var stream: CliResult.Stream? = null
         val result = try {
             val identity = authentication.authenticateCli(call)
@@ -180,6 +186,10 @@ internal fun Route.installCloudCliRoute(authentication: CloudBusinessAuthenticat
             }
         }
     }.apply {
+        install(RpcProtocolVersionPlugin) {
+            this.protocolVersion = protocolVersion
+            requireHeader = true
+        }
         install(HttpRequestLifecycle) { cancelCallOnClose = true }
     }
 }

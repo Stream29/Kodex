@@ -3,7 +3,6 @@ package io.github.stream29.kodex.app.cloudbackend
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.test.withInMemoryBackendServices
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
@@ -208,7 +207,7 @@ internal fun withWorkspaceHttp(block: suspend ApplicationTestBuilder.(Environmen
         val registry = hub.agentCliRegistry
         val config = CloudBackendServerConfig(insecureHttp = true)
         val auth = CloudBusinessAuthentication(
-            config, validateTransportConfig(config), registry,
+            TestBusinessProtocolVersion, config, validateTransportConfig(config), registry,
             resolvePrincipal = { call ->
                 when (call.request.headers[HttpHeaders.Authorization]) {
                     "Bearer operator" -> AuthenticatedPrincipal("operator-token", "Operator", TokenRole.FrontendClient, null, false)
@@ -341,7 +340,7 @@ private fun workspaceRequests(id: EnvironmentId) = listOf(
 private suspend fun HttpClient.workspacePost(path: String, body: String, token: String? = "operator", nonce: String? = null) =
     post(path) {
         contentType(ContentType.Application.Json)
-        header(BusinessProtocolHeader, BackendBusinessProtocol)
+        header(BusinessProtocolHeader, TestBusinessProtocolVersion)
         token?.let { header(HttpHeaders.Authorization, "Bearer $it") }
         nonce?.let { header(BusinessCommandNonceHeader, it) }
         setBody(body)

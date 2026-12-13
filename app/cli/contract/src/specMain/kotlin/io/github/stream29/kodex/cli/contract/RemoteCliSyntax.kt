@@ -1,0 +1,443 @@
+package io.github.stream29.kodex.cli.contract
+
+import com.github.ajalt.clikt.core.UsageError
+import io.github.stream29.kodex.cli.contract.CliCommandId.*
+
+internal val cliGroupHelp: Map<List<String>, String> = mapOf(
+    listOf("config") to "Manage persistent Cloud Backend client credentials (~/.kodex/auth.yml).",
+    listOf("daemon") to "Register, enroll, or run the local Client Agent execution daemon (~/.kodex/auth.yml).",
+    listOf("acp") to "Manage ACP client profiles and discover ACP-capable environments.",
+    listOf("acp", "client") to "Manage ACP client profiles.",
+    listOf("agent") to "Inspect and control a specific Agent.",
+    listOf("agent", "config") to "Read or change an Agent's execution configuration.",
+    listOf("ask") to "Create, inspect, or answer structured user-input questions for an Agent.",
+    listOf("environment") to "Inspect, connect, rename, or remove execution environments registered on the backend.",
+    listOf("event") to "Wait for events across terminals, Agents, and user questions.",
+    listOf("hook") to "Manage notification hooks.",
+    listOf("mcp") to "Inspect, configure, authenticate, or reconnect MCP servers.",
+    listOf("provider") to "Manage configured LLM and tool Providers (ChatGPT OAuth and Codex API relays).",
+    listOf("provider", "models") to "Manage per-provider model catalogs.",
+    listOf("schedule") to "Create, list, update, or delete persisted one-shot and recurring cron schedules.",
+    listOf("session") to "List and manage independent Sessions.",
+    listOf("settings") to "Read or replace backend settings.",
+    listOf("shell") to "Inspect, refresh, and configure per-environment shells.",
+    listOf("terminal") to "Spawn, inspect, read, write to, or terminate environment shell sessions.",
+    listOf("tool") to "Discover available Kodex CLI and MCP tool commands.",
+)
+
+private fun opt(name: String, value: String, help: String, short: String? = null, repeat: Boolean = false) =
+    CliOption("--$name", value, help, listOfNotNull(short?.let { "-$it" }), repeat)
+
+private fun flag(name: String, help: String, short: String? = null) =
+    CliOption("--$name", description = help, aliases = listOfNotNull(short?.let { "-$it" }))
+
+private fun operand(name: String, optional: Boolean = false) = listOf(CliOperand(name, optional))
+
+private val textStdin = StdinSpec(MaxCliStdinBytes, secret = false)
+private val secretStdin = StdinSpec(MaxCliStdinBytes, secret = true)
+private val smallTextStdin = StdinSpec(64 * 1024, secret = false)
+private val stdin = flag("stdin", "Read the payload from standard input.")
+private val json = opt("json", "JSON", "Inline JSON payload.")
+private val message = opt("message", "TEXT", "Inline UTF-8 message text.")
+private val agent = opt("agent", "ID", "Target Agent ID (defaults to KODEX_AGENT_ID).", "a")
+private val env = opt("env", "ENV", "Target environment name or ID.", "e")
+private val id = opt("id", "ID", "ACP client profile ID.")
+private val server = operand("SERVER")
+private val terminalId = listOf(CliOperand("TERMINAL-ID", help = "Opaque terminal reference. Use -- before a reference beginning with '-'."))
+private val askId = operand("ASK-ID")
+private val providerId = operand("ID")
+private val shellName = operand("NAME")
+private val legacySession = opt("session", "ID", "Removed; use --agent <root-agent-id> instead.").copy(hidden = true)
+private val spawn = listOf(
+    opt("cwd", "ENV:DIR", "Initial workspace <env_name>:<path> or path on the inherited/default environment."),
+    opt("provider", "ID", "Select a specific LLM provider ID for a built-in Responses session."),
+    opt("acp-client", "ID", "Select an ACP client profile ID."),
+    opt("acp-config", "KEY=VALUE", "Override an ACP config option (repeatable).", repeat = true),
+    opt("model", "MODEL", "Override the initial model."),
+    opt("reasoning-effort", "EFFORT", "Override the initial reasoning effort."),
+    opt("service-tier", "TIER", "Override the initial service tier."),
+    opt("request-user-input-mode", "MODE", "Override question mode: ask_user or no_question."),
+)
+private val scheduleTrigger = listOf(
+    opt("delay-seconds", "SECONDS", "One-shot delay in positive seconds."),
+    opt("at", "INSTANT", "One-shot ISO-8601 trigger instant."),
+    opt("cron", "EXPR", "Recurring 5-field cron expression in the backend time zone."),
+)
+private val description = opt("description", "TEXT", "Reminder description.", "d")
+private val shellEnv = opt("env", "ENV", "Target environment name or ID (defaults to current Agent environment or sole online environment).", "e")
+private val shellUpsert = listOf(
+    shellEnv,
+    opt("kind", "KIND", "Shell kind: sh, bash, zsh, fish, nu, powershell, cmd, python (optional for derived; defaults to base kind)."),
+    opt("description", "TEXT", "Optional human-readable description."),
+    opt("executable", "PATH", "Direct shell executable path."),
+    opt("arg", "ARG", "Direct shell executable argument (repeatable).", repeat = true),
+    opt("env-var", "KEY=VALUE", "Direct shell environment variable override (repeatable; KODEX_* forbidden).", repeat = true),
+    flag("login", "Force login initialization for a direct shell."),
+    flag("no-login", "Disable login initialization for a direct shell."),
+    opt("base", "SHELL", "Base shell name for a derived shell."),
+    opt("script", "SCRIPT", "Inline handoff/init script for a derived shell."),
+    flag("stdin", "Read derived shell handoff/init script from standard input."),
+)
+private val providerModelOptions = listOf(
+    opt("compaction", "MODE", "Compaction strategy: local_summary, remote_v2, or disabled."),
+    opt("summary-model", "MODEL", "Summary model slug for local_summary compaction."),
+    opt("image-model", "MODEL", "Optional image generation model slug."),
+    opt("extra-model", "ID", "Extra catalog model ID (repeatable; no '*' wildcards).", repeat = true),
+    opt("model-override", "PATTERN:SPEC", "Model override rule (repeatable), e.g. 'gpt-6*:ctx=256k,pct=95,auto_compact=200k'.", repeat = true),
+    opt("model-override-json", "JSON", "JSON array of ProviderModelOverrideRule objects."),
+    opt("custom-model", "SPEC", "Retired: use --extra-model and --model-override instead.", repeat = true).copy(hidden = true),
+)
+private val providerSecretOptions = listOf(
+    opt("api-key", "KEY", "API key secret. Use --stdin to avoid exposing it in process argv."),
+    flag("stdin", "Read the API key secret from standard input."),
+)
+private val mcpOAuthConfig = listOf(
+    opt("client-id", "ID", "Optional pre-registered OAuth client ID (defaults to dynamic registration)."),
+    opt("client-secret", "SECRET", "Optional pre-registered OAuth client secret (requires --client-id)."),
+    opt("redirect-uri", "URI", "Optional OAuth redirect URI (defaults to '<backend-url>/oauth/mcp/callback' when available)."),
+    opt("authorization-endpoint", "URL", "Optional explicit OAuth authorization endpoint URL."),
+    opt("token-endpoint", "URL", "Optional explicit OAuth token endpoint URL."),
+    opt("resource", "URI", "Optional explicit OAuth target resource URI."),
+    opt("scope", "SCOPE", "Optional OAuth scope (repeatable or comma-separated).", repeat = true),
+)
+
+internal val remoteCliLeaves: List<CliLeaf> = listOf(
+    CliLeaf(AcpEnvs, "Discover online environments for ACP client profiles."),
+    CliLeaf(AcpClientList, "List ACP client profiles."),
+    CliLeaf(AcpClientAdd, "Create or update an ACP client profile.", listOf(
+        opt("id", "ID", "Update an existing profile ID. Omit to create a new profile."),
+        opt("name", "NAME", "Client profile name."),
+        opt("env", "ENV", "Target environment name or ID."),
+        opt("command", "CMD", "ACP client executable."),
+        opt("arg", "ARG", "Executable argument (repeatable).", repeat = true),
+        opt("default", "KEY=VALUE", "Default config option (repeatable).", repeat = true),
+        flag("probe", "Probe the saved profile and return its discovered config options."),
+    )) { required("--name", "--env", "--command") },
+    CliLeaf(AcpClientProbe, "Discover and cache an ACP client profile's config options.", listOf(
+        id, opt("cwd", "DIR", "Working directory on the target environment."),
+    )) { required("--id") },
+    CliLeaf(AcpClientUsage, "Read an ACP client's account quota as JSON.", listOf(
+        flag("cached", "Read cached usage without starting a refresh."),
+        opt("max-age", "SECONDS", "Refresh only if the cached usage is at least this old."),
+    ), operand("ID")) { exclusive("--cached", "--max-age") },
+    CliLeaf(AcpClientDelete, "Delete an ACP client profile.", listOf(id)) { required("--id") },
+    CliLeaf(AgentSpawn, "Delegate one task as a new child of the calling Agent.", listOf(
+        opt("name", "NAME", "Child name shown in the parent's history."), message, stdin,
+    ) + spawn, stdin = textStdin) {
+        required("--name")
+        requireSyntax(option("--name")?.let { it.isNotBlank() && it.none(Char::isISOControl) } == true) {
+            "Name must be non-blank single-line text."
+        }
+        validateSpawnOptions()
+        either("--message", "--stdin")
+    },
+    CliLeaf(AgentStatus, "Read UTC time, Agent state, and remaining context-window budget.", listOf(agent)),
+    CliLeaf(AgentConfigGet, "Read the current execution workspace and runner configuration.", listOf(agent)),
+    CliLeaf(AgentConfigSet, "Validate and queue an execution configuration change.", listOf(agent) +
+        spawn.filterNot { it.name == "--request-user-input-mode" } +
+        opt("unset-acp-config", "KEY", "Remove an ACP config override (repeatable).", repeat = true)),
+    CliLeaf(AgentCommit, "Append a display-only progress note to the Agent's timeline.", listOf(
+        agent, message.copy(aliases = listOf("-m")), stdin,
+    ), stdin = smallTextStdin) { either("--message", "--stdin") },
+    CliLeaf(AgentSubmit, "Submit one text message; return when the backend accepts it.", listOf(agent, message, stdin), stdin = textStdin) {
+        required("--agent")
+        either("--message", "--stdin")
+    },
+    CliLeaf(AgentResume, "Continue without a new message; return on admission.", listOf(agent)) { required("--agent") },
+    CliLeaf(AgentStop, "Request cancellation of only the currently running turn.", listOf(agent)) { required("--agent") },
+    CliLeaf(AgentComplete, "Complete an Agent with a success or failure outcome.", listOf(
+        agent, flag("success", "Mark the Agent successful."), flag("failure", "Mark the Agent failed."),
+        opt("reason", "TEXT", "Explain why the Agent failed."), stdin,
+    ), stdin = textStdin) {
+        either("--success", "--failure")
+        exclusive("--reason", "--stdin")
+        requireSyntax(flag("--failure") || !(flag("--reason") || flag("--stdin"))) { "--reason and --stdin require --failure." }
+    },
+    CliLeaf(AgentReopen, "Reopen a completed Agent without starting a turn.", listOf(agent)),
+    CliLeaf(AgentFork, "Copy the Agent's current effective history into a new independent Session.", listOf(agent)) { required("--agent") },
+    CliLeaf(AgentCompact, "Enqueue context compaction and return its accepted command receipt.", listOf(agent)) { required("--agent") },
+    CliLeaf(AgentClearPending, "Enqueue interruption of pending tool calls and return its accepted command receipt.", listOf(agent)) {
+        required("--agent")
+    },
+    CliLeaf(AgentSql, "Execute bounded read-only SQL or describe the public query model.", listOf(
+        flag("stdin", "Read one UTF-8 SQL statement from standard input (maximum 64 KiB)."),
+        flag("schema", "Print public relations, functions, and query examples without running a query."),
+    ), stdin = smallTextStdin) { either("--stdin", "--schema") },
+    CliLeaf(AskCreate, "Create a user-input prompt and return its receipt or wait for its answer.", listOf(
+        agent, json, stdin, flag("wait", "Wait for and print the structured answer."),
+    ), stdin = textStdin) { either("--json", "--stdin") },
+    CliLeaf(AskList, "List all AskUserSnapshot entries for the target Agent.", listOf(agent)),
+    CliLeaf(AskGet, "Get one AskUserSnapshot entry by its local ask-id.", listOf(agent), askId) {
+        validateAskId(positionals.single())
+    },
+    CliLeaf(AskAnswer, "Submit a structured answer to an Agent question.", listOf(agent, json, stdin), askId, stdin = textStdin) {
+        validateAskId(positionals.single())
+        either("--json", "--stdin")
+    },
+    CliLeaf(AskWait, "Wait for an existing AskUser prompt to be answered.", listOf(
+        agent, opt("ask", "ID", "Existing AskUser ID to wait on."),
+    ), operand("ASK-ID", optional = true)) {
+        requireSyntax(positionals.isNotEmpty() != flag("--ask")) { "Specify either ASK-ID or --ask." }
+        validateAskId(option("--ask") ?: positionals.single())
+    },
+    CliLeaf(EnvironmentList, "List registered execution environments and their status as JSON."),
+    CliLeaf(EnvironmentConnect, "Generate a one-time onboarding command to install kodex and connect a new remote environment.", listOf(
+        opt("name", "NAME", "Optional initial display name for the newly connected environment."),
+        flag("foreground", "Run the remote daemon in the foreground instead of installing a background service."),
+    )),
+    CliLeaf(EnvironmentRename, "Rename an active execution environment identified by its current env_name.",
+        operands = listOf(CliOperand("NAME"), CliOperand("NEW-NAME"))),
+    CliLeaf(EnvironmentRemove, "Revoke and remove an execution environment identified by its env_name.", operands = operand("NAME")),
+    CliLeaf(EventAwait, "Wait until any listed event is satisfied or the optional timeout expires.", listOf(
+        opt("json", "JSON", "Inline JSON object with a nonempty events array."),
+        flag("stdin", "Read the same JSON object from standard input."),
+    ), epilog = """
+        Event fields:
+          terminal_exited: terminal_id (opaque base64url string)
+          agent_stopped: agent_id, optional expected_cache_nonce
+          ask_user_answered: agent_id, ask_id
+          timeout: duration_ms (positive integer)
+        Use JSON integers for numeric fields. List each event target at most once.
+        Specify at most one timeout. Omit timeout to wait indefinitely.
+    """.trimIndent(), stdin = textStdin) { either("--json", "--stdin") },
+    CliLeaf(HookList, "List configured notification hooks and their target environments as JSON.", listOf(
+        opt("scope", "all|backend|frontend", "Which hook section to list (default: all)."),
+    )),
+    CliLeaf(HookAdd, "Add a notification hook bound to a registered client-agent environment by env_name.", listOf(
+        opt("name", "NAME", "Unique hook name within the selected scope."),
+        opt("env", "ENV_NAME", "Target client-agent environment name."),
+        opt("command", "COMMAND", "Shell command executed on the target client-agent."),
+        opt("type", "TYPE", "Notification event type (repeatable).", repeat = true),
+        opt("scope", "backend|frontend", "Settings section to update (default: backend)."),
+    )) { required("--name", "--env", "--command") },
+    CliLeaf(HookRemove, "Remove a configured notification hook by name.", listOf(
+        opt("name", "NAME", "Name of the hook to remove."),
+        opt("scope", "backend|frontend", "Settings section to update (default: backend)."),
+    )) { required("--name") },
+    CliLeaf(Image, "Generate or edit a PNG or animated GIF image via the backend; no Agent required.", listOf(
+        opt("prompt", "PROMPT", "Image generation or edit prompt.", "p"),
+        opt("image", "PATH", "Daemon file path for a reference image (repeatable; optional ENV:PATH override).", "i", repeat = true),
+        env, agent,
+        flag("gif", "Request looping animated GIF output (2-16 frames; defaults to 9 frames, 200 ms/frame)."),
+        opt("frame-count", "N", "Animated GIF frame count (2-16; requires --gif)."),
+        opt("frame-duration-ms", "MS", "Animated GIF duration per frame in milliseconds (20-2000; requires --gif)."),
+    )) {
+        required("--prompt")
+        nonBlank("--prompt")
+        requireSyntax(flag("--gif") || !(flag("--frame-count") || flag("--frame-duration-ms"))) {
+            "--frame-count and --frame-duration-ms require --gif."
+        }
+        intRange("--frame-count", 2..16)
+        intRange("--frame-duration-ms", 20..2000)
+    },
+    CliLeaf(McpList, "List all configured MCP servers and their connection/auth states."),
+    CliLeaf(McpStatus, "Show sanitized status and published tools for one configured MCP server.", operands = server),
+    CliLeaf(McpAdd, "Add a Streamable HTTP or Stdio MCP server to backend settings, with optional OAuth for HTTP.", listOf(
+        opt("url", "URL", "Streamable HTTP MCP endpoint URL."),
+        opt("env", "ENV_NAME", "Target client-agent environment name for a Stdio MCP server."),
+        opt("command", "COMMAND", "Single-line shell command launching a Stdio MCP server."),
+        opt("description", "TEXT", "Optional user-facing summary."),
+        flag("disabled", "Add the server disabled instead of connecting immediately."),
+        opt("header", "NAME=VALUE", "HTTP header for Streamable HTTP transport (repeatable).", repeat = true),
+        flag("oauth", "Enable OAuth on a Streamable HTTP server and complete OAuth sign-in."),
+    ) + mcpOAuthConfig, server) {
+        val stdio = flag("--env") || flag("--command")
+        requireSyntax(stdio != flag("--url")) { "Specify --url or both --env and --command." }
+        if (stdio) required("--env", "--command")
+        if (flag("--oauth")) required("--url")
+        else requireSyntax(mcpOAuthConfig.none { flag(it.name) }) { "OAuth options require --oauth." }
+    },
+    CliLeaf(McpRemove, "Remove a configured MCP server and any embedded credentials from backend settings.", operands = server),
+    CliLeaf(McpReconnect, "Reconnect an enabled MCP server and refresh its published tool catalog.", operands = server),
+    CliLeaf(McpEnable, "Enable a configured MCP server in backend settings.", operands = server),
+    CliLeaf(McpDisable, "Disable a configured MCP server in backend settings while retaining its credentials.", operands = server),
+    CliLeaf(McpLogout, "Clear stored OAuth credentials from a configured MCP server and close its connection.", operands = server),
+    CliLeaf(McpLogin, "Authenticate a configured Streamable HTTP MCP server using OAuth.", operands = server),
+    CliLeaf(ProviderList, "List all configured Providers and current Tool Routing bindings."),
+    CliLeaf(ProviderAddCodexApi, "Create a new Codex API / relay Provider using an API key and base URL.", listOf(
+        opt("label", "LABEL", "Unique Provider label."),
+        opt("base-url", "URL", "Base URL of the Codex API / relay endpoint."),
+        opt("capability", "CAP", "Repeatable capability (llm, image). Defaults to llm.", repeat = true),
+    ) + providerSecretOptions + providerModelOptions, stdin = secretStdin) {
+        required("--label", "--base-url")
+        either("--api-key", "--stdin")
+    },
+    CliLeaf(ProviderUpdate, "Update Provider settings, capabilities, credentials, or model overrides.", listOf(
+        opt("label", "LABEL", "New unique label."),
+        opt("base-url", "URL", "New base URL (Codex API providers only)."),
+        opt("capability", "CAP", "Replace enabled capabilities (repeatable: llm, web_search, image).", repeat = true),
+        flag("clear-image-model", "Clear custom image model override."),
+        flag("clear-extra-models", "Clear all extra catalog model IDs."),
+        flag("clear-model-overrides", "Clear all model override rules."),
+        opt("expected-generation", "GEN", "Expected provider generation for CAS (defaults to current generation)."),
+        flag("clear-custom-models", "Retired: use --clear-extra-models and/or --clear-model-overrides instead.").copy(hidden = true),
+    ) + providerSecretOptions + providerModelOptions, providerId, stdin = secretStdin) {
+        exclusive("--api-key", "--stdin")
+        exclusive("--image-model", "--clear-image-model")
+        exclusive("--extra-model", "--clear-extra-models")
+        exclusive("--model-override", "--model-override-json", "--clear-model-overrides")
+    },
+    CliLeaf(ProviderDelete, "Delete a stored Provider and reconcile settings references.", operands = providerId),
+    CliLeaf(ProviderTest, "Test connectivity and /models availability for a configured Provider.", operands = providerId),
+    CliLeaf(ProviderRouting, "Inspect or update global Tool Routing bindings (Web Search and Image Generation providers).", listOf(
+        opt("web-search", "ID|none", "Set Web Search provider ID, or 'none' to disable."),
+        opt("image", "ID|none", "Set Image Generation provider ID, or 'none' to disable."),
+    )),
+    CliLeaf(ProviderModelsRefresh, "Refresh the cached model catalog for a specific Provider.", operands = providerId),
+    CliLeaf(ProviderLogin, "Add a new ChatGPT OAuth Provider or re-login an existing one via Device Code Flow.", listOf(
+        opt("label", "LABEL", "Optional unique label for a newly created ChatGPT OAuth Provider."),
+        opt("relogin", "ID", "Re-authenticate an existing ChatGPT OAuth Provider ID instead of creating a new entry."),
+    )) { exclusive("--label", "--relogin") },
+    CliLeaf(ScheduleCreate, "Create a persisted one-shot (--delay-seconds / --at) or recurring (--cron) schedule.",
+        listOf(agent, description) + scheduleTrigger) { either("--delay-seconds", "--at", "--cron") },
+    CliLeaf(ScheduleList, "List active persisted schedules for an Agent.", listOf(
+        agent, flag("all", "List the active schedule catalog."),
+    )),
+    CliLeaf(ScheduleUpdate, "Update a schedule's description or replace its one-shot/cron trigger by schedule ID.",
+        listOf(description.copy(description = "New reminder description.")) + scheduleTrigger, operand("SCHEDULE-ID")) {
+        exclusive("--delay-seconds", "--at", "--cron")
+    },
+    CliLeaf(ScheduleDelete, "Delete an active schedule by its schedule-id.", operands = operand("SCHEDULE-ID")),
+    CliLeaf(Search, "Execute web search or page inspection via the backend; no Agent required.", listOf(
+        agent,
+        opt("query", "QUERY", "Web search query (repeatable).", "q", repeat = true),
+        opt("domain", "DOMAIN", "Domain filter for -q/--query (repeatable).", repeat = true),
+        opt("recency", "DAYS", "Recency filter in days for -q/--query."),
+        json, stdin,
+    ), stdin = textStdin) {
+        either("--query", "--json", "--stdin")
+        requireSyntax(flag("--query") || !(flag("--domain") || flag("--recency"))) { "--domain and --recency require --query." }
+    },
+    CliLeaf(SessionList, "List the backend's Session catalog.", listOf(flag("include-archived", "Include archived Sessions."))),
+    CliLeaf(SessionSpawn, "Create an independent Session, optionally submitting its first message.",
+        spawn + listOf(message, stdin), stdin = textStdin) {
+        validateSpawnOptions()
+        exclusive("--message", "--stdin")
+    },
+    CliLeaf(SessionRename, "Update only the Session's title.", listOf(agent, legacySession, opt("name", "TEXT", "New Session title."))) {
+        rejectLegacySession()
+        required("--agent", "--name")
+    },
+    CliLeaf(SessionDelete, "Close and permanently delete the specified Session.", listOf(agent, legacySession)) {
+        rejectLegacySession()
+        required("--agent")
+    },
+    CliLeaf(SettingsGet, "Print the backend settings JSON."),
+    CliLeaf(SettingsSet, "Replace the full backend settings snapshot if it has not changed since read.", listOf(
+        opt("json", "JSON", "Complete BackendSettings JSON, not a partial update."),
+        flag("stdin", "Read complete BackendSettings JSON from standard input."),
+    ), stdin = textStdin) { either("--json", "--stdin") },
+    CliLeaf(ShellList, "List auto-detected and registered shells for an execution environment.", listOf(shellEnv)),
+    CliLeaf(ShellRefresh, "Re-probe built-in shells on a live execution environment and update its catalog.", listOf(shellEnv)),
+    CliLeaf(ShellAdd, "Register a new direct or derived shell on an execution environment.", shellUpsert, shellName, stdin = textStdin) {
+        validateShellUpsert()
+    },
+    CliLeaf(ShellUpdate, "Update an existing registered direct or derived shell on an execution environment.",
+        shellUpsert, shellName, stdin = textStdin) { validateShellUpsert() },
+    CliLeaf(ShellRemove, "Remove a registered shell from an execution environment.", listOf(shellEnv), shellName),
+    CliLeaf(ShellSetDefault, "Set or reset an execution environment's default shell override.", listOf(
+        shellEnv, flag("host-default", "Clear the override and restore the host auto-detected default shell."),
+    ), operand("NAME", optional = true)) {
+        requireSyntax(positionals.isNotEmpty() != flag("--host-default")) { "Specify either NAME or --host-default." }
+    },
+    CliLeaf(TerminalSpawn, "Execute a shell command on an environment and track its terminal.", listOf(
+        env, opt("cwd", "DIR", "Working directory on the target environment (defaults to '~')."),
+        opt("timeout", "SECONDS", "Seconds to wait for initial output (default 10; 0 returns immediately)."),
+        opt("max-output-tokens", "TOKENS", "Optional output token cap for initial response."),
+        opt("shell", "SHELL", "Shell name from the target environment's shell catalog (see 'kodex shell list')."),
+        stdin, flag("no-tty", "Disable PTY allocation and run with piped stdio."),
+        flag("no-login", "Disable login shell initialization."),
+        flag("no-notify", "Do not notify the owning agent when the terminal exits."),
+        opt("ttl", "SECONDS", "Optional maximum runtime lease before automatic termination."),
+    ), operand("COMMAND", optional = true), stdin = textStdin) {
+        requireSyntax(positionals.isNotEmpty() != flag("--stdin")) { "Specify either COMMAND or --stdin." }
+        option("--timeout")?.let { raw -> requireSyntax(raw.toLongOrNull()?.let { it >= 0 } == true) { "--timeout must be non-negative." } }
+        option("--ttl")?.let { raw -> requireSyntax(raw.toLongOrNull()?.let { it > 0 } == true) { "--ttl must be positive." } }
+        option("--max-output-tokens")?.let { raw -> requireSyntax(raw.toUIntOrNull() != null) { "--max-output-tokens must be non-negative." } }
+    },
+    CliLeaf(TerminalList, "List active and recently retained environment terminals.", listOf(env)),
+    CliLeaf(TerminalDetails, "Inspect metadata and lifecycle state for one environment terminal.", operands = terminalId),
+    CliLeaf(TerminalRead, "Non-destructively read or follow buffered output from an environment terminal.", listOf(
+        opt("offset", "BYTES", "Zero-based byte offset."),
+        opt("limit", "BYTES", "Maximum bytes to return."),
+        flag("follow", "Stream incremental UTF-8 chunks via SSE until the terminal exits or disconnects.", "f"),
+    ), terminalId) { exclusive("--limit", "--follow") },
+    CliLeaf(TerminalWrite, "Write UTF-8 text or stdin bytes to a running environment terminal.", listOf(
+        stdin, flag("eof", "Close process stdin after writing."),
+    ), terminalId + CliOperand("CHARS", optional = true), stdin = textStdin) {
+        val chars = positionals.size == 2
+        requireSyntax(!(chars && flag("--stdin"))) { "Cannot combine positional CHARS with --stdin." }
+        requireSyntax(chars || flag("--stdin") || flag("--eof")) { "Provide CHARS, --stdin, or --eof." }
+    },
+    CliLeaf(TerminalKill, "Request termination of a background environment terminal.", operands = terminalId),
+    CliLeaf(ToolList, "Print '<command>\\t<summary>' lines for built-in CLI tools and MCP servers."),
+)
+
+internal inline fun requireSyntax(condition: Boolean, message: () -> String) {
+    if (!condition) throw UsageError(message())
+}
+
+internal fun CliArguments.exclusive(vararg options: String) {
+    requireSyntax(options.count(::flag) <= 1) { "${options.joinToString(", ")} are mutually exclusive." }
+}
+
+private fun CliArguments.either(vararg options: String) {
+    requireSyntax(options.count(::flag) == 1) { "Specify exactly one of ${options.joinToString(", ")}." }
+}
+
+private fun CliArguments.required(vararg options: String) {
+    options.forEach { requireSyntax(flag(it)) { "$it is required." } }
+}
+
+internal fun CliArguments.nonBlank(option: String) {
+    requireSyntax(this.option(option)?.isNotBlank() != false) { "$option must not be blank." }
+}
+
+private fun CliArguments.intRange(option: String, range: IntRange) {
+    this.option(option)?.let { raw ->
+        requireSyntax(raw.trim().toIntOrNull()?.let { it in range } == true) {
+            "$option must be an integer between ${range.first} and ${range.last}."
+        }
+    }
+}
+
+private fun CliArguments.rejectLegacySession() {
+    requireSyntax(!flag("--session")) {
+        "Option --session has been removed; Session ID is now unified with root Agent ID. Use --agent <root-agent-id> instead."
+    }
+}
+
+private fun CliArguments.validateShellUpsert() {
+    exclusive("--login", "--no-login")
+    exclusive("--script", "--stdin")
+    val direct = listOf("--executable", "--arg", "--env-var", "--login", "--no-login").any(::flag)
+    val derived = flag("--base") || flag("--script") || flag("--stdin")
+    requireSyntax(!(direct && derived)) {
+        "Direct options (--executable, --arg, --env-var, --login, --no-login) cannot be combined with derived options (--base, --script, --stdin)."
+    }
+    requireSyntax(direct || derived) {
+        "Specify either direct options (--executable) or derived options (--base and --script/--stdin)."
+    }
+    if (direct) required("--executable")
+    if (derived) {
+        required("--base")
+        either("--script", "--stdin")
+    }
+}
+
+private fun CliArguments.validateSpawnOptions() {
+    val responses = listOf("--provider", "--model", "--reasoning-effort", "--service-tier").any(::flag)
+    val acp = flag("--acp-client") || flag("--acp-config")
+    requireSyntax(!(responses && acp)) { "Responses and ACP options are mutually exclusive." }
+    listOf("--cwd", "--provider", "--model", "--reasoning-effort", "--service-tier", "--acp-client").forEach { nonBlank(it) }
+    values("--acp-config").forEach { value ->
+        requireSyntax(value.contains('=') && value.substringBefore('=').isNotBlank()) { "--acp-config requires KEY=VALUE." }
+    }
+    requireSyntax(option("--request-user-input-mode") in setOf(null, "ask_user", "no_question")) {
+        "--request-user-input-mode must be ask_user or no_question."
+    }
+}
+
+private fun validateAskId(raw: String) {
+    requireSyntax(raw.toIntOrNull()?.let { it > 0 } == true) { "ASK-ID must be a positive integer." }
+}

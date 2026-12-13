@@ -3,7 +3,7 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentturn.contract.TurnStore
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.ktor.http.HttpHeaders
@@ -13,7 +13,7 @@ import io.ktor.server.routing.RoutingCall
 import kotlinx.coroutines.withContext
 import kotlin.time.Instant
 
-internal const val BusinessCsrfHeader = "X-Kodex-Protocol"
+internal const val BusinessCsrfHeader = BusinessProtocolHeader
 
 internal enum class BusinessCaller { OperatorBearer, OperatorCookie, AgentCli, EnvironmentAgent, Unauthenticated }
 
@@ -31,6 +31,7 @@ internal sealed interface CallerIdentity {
 
 /** A Cloud upstream request is never classified by a desktop page's loopback cookie. */
 internal class CloudBusinessAuthentication(
+    private val protocolVersion: String,
     private val config: CloudBackendServerConfig,
     private val proxies: TrustedProxyAllowlist,
     private val agentCli: AgentCliCredentialRegistry,
@@ -40,6 +41,7 @@ internal class CloudBusinessAuthentication(
     private val isLiveHost: suspend (AgentCliHostKey) -> Boolean,
 ) : BusinessAuthenticator {
     constructor(
+        protocolVersion: String,
         config: CloudBackendServerConfig,
         proxies: TrustedProxyAllowlist,
         database: PostgresDatabase,
@@ -50,11 +52,12 @@ internal class CloudBusinessAuthentication(
         acpBridges: AcpBridgeRegistry?,
         terminalStore: EnvironmentTerminalStore?,
     ) : this(
-        config, proxies, database, tokens, agentCli,
+        protocolVersion, config, proxies, database, tokens, agentCli,
         AgentCliHostLiveness(database, activeHub, turnStore, acpBridges, terminalStore)::isLiveHost,
     )
 
     constructor(
+        protocolVersion: String,
         config: CloudBackendServerConfig,
         proxies: TrustedProxyAllowlist,
         database: PostgresDatabase,
@@ -62,7 +65,7 @@ internal class CloudBusinessAuthentication(
         agentCli: AgentCliCredentialRegistry,
         isLiveHost: suspend (AgentCliHostKey) -> Boolean,
     ) : this(
-        config, proxies, agentCli,
+        protocolVersion, config, proxies, agentCli,
         { it.resolveOptionalSessionPrincipal(database, tokens, agentCli) },
         { id -> withContext(database.ioDispatcher) { tokens.verifyBrowserSession(id) != null } },
         { id -> withContext(database.ioDispatcher) { tokens.isTokenActive(id) } },
@@ -148,7 +151,7 @@ internal class CloudBusinessAuthentication(
         val supplied = headers.getAll(HttpHeaders.Origin)
         val sameOrigin = supplied?.singleOrNull()?.let { originsMatch(it, expected) } == true
         val allowed = if (call.request.httpMethod == HttpMethod.Post) {
-            sameOrigin && headers.getAll(BusinessCsrfHeader)?.singleOrNull() == BackendBusinessProtocol
+            sameOrigin && headers.getAll(BusinessCsrfHeader)?.singleOrNull() == protocolVersion
         } else {
             if (supplied != null) sameOrigin
             else headers.getAll("Sec-Fetch-Site")?.singleOrNull() == "same-origin"

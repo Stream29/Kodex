@@ -2,7 +2,6 @@ package io.github.stream29.kodex.backend.http
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.RequestUserInputMode
@@ -22,7 +21,7 @@ import kotlin.test.assertTrue
 class BusinessWireGoldenTest {
     @Test
     fun businessV015HeaderAndClassifiedRejections() {
-        assertEquals("X-Kodex-Protocol" to "0.17.0", BusinessProtocolHeader to BackendBusinessProtocol)
+        assertEquals("X-Kodex-Protocol", BusinessProtocolHeader)
         assertEquals(202, BusinessControlAcceptedStatus)
         assertEquals(409, BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT.status)
         assertEquals(409, BusinessErrorCode.REVERT_CLOCK_MISMATCH.status)

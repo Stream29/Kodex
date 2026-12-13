@@ -148,7 +148,7 @@ class HttpOAuthAttemptBusinessTest {
     private class Script(private val open: suspend (Int, BusinessHttpRequest) -> Reply) : BusinessHttpTransport {
         val seen = mutableListOf<BusinessHttpRequest>()
         val replies = mutableListOf<Reply>()
-        val http = businessHttpClient(this)
+        val http = businessHttpClient(TestBusinessProtocolVersion, this)
         override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
             val attempt = seen.size
             seen.add(request)

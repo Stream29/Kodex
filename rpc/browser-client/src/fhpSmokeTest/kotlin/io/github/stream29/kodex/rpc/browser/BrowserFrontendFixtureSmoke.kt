@@ -28,7 +28,7 @@ class BrowserFrontendFixtureSmoke {
         // Real backoff/deadlines for a real network run, not a TestCoroutineScheduler advancing
         // to the timeout while Chrome is still waiting on Netty.
         withContext(Dispatchers.Default) {
-            withCloudBrowserBusinessClient { client ->
+            withCloudBrowserBusinessClient(fixtureProtocolVersion()) { client ->
                 FrontendFixtureSmoke(client) { controlFixture(it).await().toString() }.run()
             }
         }
@@ -43,7 +43,7 @@ class BrowserFrontendFixtureSmoke {
 
     @Test fun credentialTerminalStops() = runTest(timeout = 25.seconds) {
         withContext(Dispatchers.Default) {
-            withCloudBrowserBusinessClient { client ->
+            withCloudBrowserBusinessClient(fixtureProtocolVersion()) { client ->
                 val first = CompletableDeferred<Unit>()
                 val completion = async {
                     assertFailsWith<BusinessCallException> {
@@ -69,3 +69,6 @@ private external fun controlFixture(command: String): Promise<JsString>
 
 @JsFun("() => window.location.origin")
 private external fun fixtureOrigin(): String
+
+@JsFun("() => globalThis.fhpProtocolVersion")
+private external fun fixtureProtocolVersion(): String

@@ -1,5 +1,8 @@
 package io.github.stream29.kodex.app.cloudbackend
 
+import io.github.stream29.kodex.backend.http.CliOAuthResumeTarget
+import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
+
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
@@ -278,6 +281,16 @@ internal class CloudCliBackend(
         if (agentId == null) services.providerTools.runGlobalWebSearch(commands) else agent.runWebSearch(agentId, commands)
 
     override suspend fun startOAuthAttempt(target: OAuthTarget) = oauthOutcome { oauth.start(target, oauthStore) }
+    override suspend fun validateOAuthResume(ref: AttemptRef, target: CliOAuthResumeTarget) {
+        val expected = when (target) {
+            is CliOAuthResumeTarget.ProviderLogin -> OAuthTarget.OpenAi(
+                target.reloginProviderId?.let { OpenAiOAuthTarget.Relogin(it) } ?: OpenAiOAuthTarget.CreateNew(),
+            )
+            is CliOAuthResumeTarget.McpLogin -> OAuthTarget.Mcp(target.serverName)
+            is CliOAuthResumeTarget.McpAdd -> OAuthTarget.Mcp(target.serverName)
+        }
+        oauthStore.read(ref, oauth, expectedTarget = expected)
+    }
     override suspend fun getOAuthAttempt(ref: AttemptRef) = oauthStore.read(ref, oauth)
     override fun observeOAuthAttempt(ref: AttemptRef) = oauthStore.observe(ref, oauth)
     override suspend fun releasePendingOAuthAttempt(ref: AttemptRef) = oauth.releasePending(ref, oauthStore)

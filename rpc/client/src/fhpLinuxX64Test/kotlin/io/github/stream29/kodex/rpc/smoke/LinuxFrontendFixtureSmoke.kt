@@ -26,7 +26,7 @@ class LinuxFrontendFixtureSmoke {
         require(Regex("http://127\\.0\\.0\\.1:[0-9]+").matches(baseUrl))
         val token = manifest.getValue("operator")
         createPlatformHttpClient { followRedirects = false }.use { control ->
-            withBearerBusinessHttpClient(baseUrl, token, { config ->
+            withBearerBusinessHttpClient(baseUrl, token, manifest.getValue("business_protocol"), { config ->
                 createPlatformHttpClient(config).also {
                     assertTrue(it.engine::class.simpleName?.contains("KodexCurl") == true, "Expected existing Linux engine")
                 }

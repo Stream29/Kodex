@@ -1,6 +1,9 @@
 package io.github.stream29.kodex.integrationtest
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
+import io.github.stream29.kodex.backend.http.CliInvocation
+import io.github.stream29.kodex.backend.http.CliWireProtocol
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -18,13 +21,31 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
-private const val CliHelp = """{"args":["--help"],"tty":false}"""
+private val CliHelp = CliWireProtocol.encodeRequest(CliInvocation.Command(listOf("--help"), tty = false)).decodeToString()
 private val InternalTables = listOf("pg_wakeup_outbox", "sessions", "schedules")
 
 val PostCliSecurityE2eTest by testSuite {
     test("the native CLI accepts a device bearer at the default backend origin") {
         T21bBackendFixture().use { fixture ->
-            assertTrue(fixture.cli("--help", env = mapOf("KODEX_BACKEND_URL" to fixture.baseUrl)).ok().isNotBlank())
+            assertTrue(fixture.cli("environment", "list", env = mapOf("KODEX_BACKEND_URL" to fixture.baseUrl)).ok().isNotBlank())
+        }
+    }
+
+    test("POST /cli rejects a missing or stale protocol before authentication and body decoding") {
+        T21bBackendFixture().use { fixture ->
+            for (version in listOf(null, "0.0.0")) {
+                val request = fixture.requestBuilder("/api/cli", token = null, version = version)
+                    .header("Content-Type", "application/json")
+                    .POST(HttpRequest.BodyPublishers.ofString("not-json")).build()
+                val response = fixture.client.send(request, HttpResponse.BodyHandlers.ofString())
+                assertEquals(426, response.statusCode(), response.body())
+                assertContains(response.body(), fixture.protocolVersion)
+            }
+            val discovery = fixture.request(
+                "POST", "/api/cli", CliWireProtocol.encodeRequest(CliInvocation.DiscoverDynamicCommands).decodeToString(),
+            )
+            assertEquals(200, discovery.statusCode(), discovery.body())
+            assertEquals(emptyList(), CliWireProtocol.decodeDynamicCommands(discovery.body()))
         }
     }
 
@@ -78,7 +99,7 @@ val PostCliSecurityE2eTest by testSuite {
                 assertNotEquals(URI.create(fixture.baseUrl).port, desktopUrl.port)
                 val response = fixture.client.send(
                     HttpRequest.newBuilder(desktopUrl.resolve("/api/cli")).timeout(Duration.ofSeconds(5))
-                        .header("Content-Type", "application/json").header("X-Kodex-Protocol", "0.17.0")
+                        .header("Content-Type", "application/json").header(BusinessProtocolHeader, fixture.protocolVersion)
                         .POST(HttpRequest.BodyPublishers.ofString(CliHelp)).build(),
                     HttpResponse.BodyHandlers.ofString(),
                 )

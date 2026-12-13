@@ -4,7 +4,8 @@ import io.github.oshai.kotlinlogging.DirectLoggerFactory
 import io.github.oshai.kotlinlogging.KotlinLoggingConfiguration
 import io.github.oshai.kotlinlogging.Level
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
-import io.github.stream29.kodex.backend.http.CliWireProtocol
+import io.github.stream29.kodex.cli.contract.CliCommandId
+import io.github.stream29.kodex.cli.contract.CliParseResult
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.osenvironment.processId
 import kotlinx.coroutines.runBlocking
@@ -16,23 +17,21 @@ public actual fun main(args: Array<String>) {
     initializeCliLogging()
     val result = runBlocking(CliCoroutineExceptionLogger + CliLauncherRecovery(args.asList())) {
         val home = KodexHome
-        dispatchCli(
-            arguments = args.asList(),
-            output = ::printCliMessage,
-            forward = { arguments ->
-                runCliSafely(reportFailure = { logCliFailure(it, home) }, output = { printCliMessage(it, true) }) {
-                    forwardCli(
-                        arguments = arguments,
-                        env = ::environmentVariable,
-                        tty = cliStdinIsTerminal(),
-                        readStdin = { readCliStdinTextStrict(CliWireProtocol.MaxStdinBytes).ifEmpty { null } },
-                        output = ::writeCliText,
-                        withHttp = { block -> withCliInterrupt { withCliHttpClient(block) } },
-                    )
-                }
-            },
-        ) { command ->
-            runLeafCommand(command, home)
+        runCliSafely(reportFailure = { logCliFailure(it, home) }, output = { printCliMessage(it, true) }) {
+            dispatchCli(
+                arguments = args.asList(),
+                output = { message, error ->
+                    writeCliText(if (message.endsWith('\n')) message else "$message\n", error)
+                },
+                remoteOutput = ::writeCliText,
+                remote = CliRemote(
+                    protocolVersion = GeneratedKodexApplicationVersion,
+                    env = ::environmentVariable,
+                    withInterrupt = ::withCliInterrupt,
+                ),
+            ) { command, stdin ->
+                runLocalCommand(command, stdin, home)
+            }
         }
     }
     if (result != 0) exitProcess(result)
@@ -45,64 +44,46 @@ internal fun initializeCliLogging() {
     KotlinLoggingConfiguration.direct.logLevel = Level.OFF
 }
 
-private suspend fun runLeafCommand(
-    command: KodexLeafCommand,
+private suspend fun runLocalCommand(
+    command: CliParseResult.ParsedCommand,
+    stdin: String?,
     home: Path,
-): Int {
-    var result = 0
-    return runCliSafely(
-        reportFailure = { logCliFailure(it, home) },
-        output = { printCliMessage(it, true) },
-    ) {
-        when (command) {
-            is TuiCommand -> {
-                withStartupInterrupt { releaseInterrupt ->
-                    val config = resolveTuiCloudBackendConfig(command.backend.resolve(), home, preflight = { url, token ->
-                        retryTuiStartup { preflightCloudBackendSession(url, token) }
-                    })
-                    if (SystemCoroutineFileSystem.exists(home)) {
-                        initializeTuiLogging(resolveCliLoggingHome(home)) { it == processId() }
-                    }
-                    retryTuiStartup { started ->
-                        withCloudNativeBusinessClient(config.backendUrl, config.token, multiplexSubscriptions = true) { http ->
-                            withFrontendApplication(httpFrontendServices(http), backendUrl = config.backendUrl) { application ->
-                                started()
-                                releaseInterrupt()
-                                runTuiApplication(application)
-                            }
-                        }
+): Int = when (command.staticId) {
+    CliCommandId.Tui -> {
+        withStartupInterrupt { releaseInterrupt ->
+            val config = resolveTuiCloudBackendConfig(command.backend.asHttpTarget(), home, preflight = { url, token ->
+                retryTuiStartup { preflightCloudBackendSession(url, token) }
+            })
+            if (SystemCoroutineFileSystem.exists(home)) {
+                initializeTuiLogging(resolveCliLoggingHome(home)) { it == processId() }
+            }
+            retryTuiStartup { started ->
+                withCloudNativeBusinessClient(config.backendUrl, config.token, multiplexSubscriptions = true) { http ->
+                    withFrontendApplication(httpFrontendServices(http), backendUrl = config.backendUrl) { application ->
+                        started()
+                        releaseInterrupt()
+                        runTuiApplication(application)
                     }
                 }
-            }
-            is WebCommand, is AppCommand -> {
-                val resolvedEngine = when (command) {
-                    is AppCommand -> resolveLocalAppEngine(
-                        when (command.engine) {
-                            CliAppEngine.Default -> LocalAppEngine.Default
-                            CliAppEngine.Chrome -> LocalAppEngine.Chrome
-                            CliAppEngine.System -> LocalAppEngine.System
-                        },
-                    )
-                    is WebCommand -> LocalAppEngine.Default
-                }
-                val target = when (command) {
-                    is WebCommand -> command.backend.resolve()
-                    is AppCommand -> command.backend.resolve()
-                }
-                result = runDesktopFrontendWithLogin(target, home, window = command is AppCommand, engine = resolvedEngine)
-            }
-            is ConfigLeafCommand -> {
-                result = executeCliConfigCommand(command, defaultHome = { home })
-            }
-            is DaemonLeafCommand -> {
-                result = executeCliDaemonCommand(command, output = ::printCliMessage)
-            }
-            is DaemonEnrollCommand -> {
-                result = executeCliDaemonEnrollCommand(command, output = ::printCliMessage)
             }
         }
-        result
+        0
     }
+    CliCommandId.Web, CliCommandId.App -> {
+        val window = command.staticId == CliCommandId.App
+        val requestedEngine = when (command.arguments.option("--engine")) {
+            "chrome" -> LocalAppEngine.Chrome
+            "system" -> LocalAppEngine.System
+            else -> LocalAppEngine.Default
+        }
+        val engine = if (window) resolveLocalAppEngine(requestedEngine) else requestedEngine
+        runDesktopFrontendWithLogin(command.backend.asHttpTarget(), home, window, engine)
+    }
+    CliCommandId.ConfigLogin, CliCommandId.ConfigStatus, CliCommandId.ConfigLogout ->
+        executeCliConfigCommand(command, stdin, defaultHome = { home })
+    CliCommandId.DaemonRegister, CliCommandId.DaemonRun -> executeCliDaemonCommand(command, stdin)
+    CliCommandId.DaemonEnroll -> executeCliDaemonEnrollCommand(command)
+    else -> error("Not a local CLI command: ${command.staticId}")
 }
 
 /** Retries only before the TUI takes ownership of the terminal, not after it has started. */

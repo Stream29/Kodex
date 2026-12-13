@@ -528,7 +528,7 @@ internal suspend fun <R> withFrontendHttpFixture(
                 val subscriptions = CloudBusinessSubscriptions(serviceScope, server, clock, frameBudget)
                 fixture.subscriptions = subscriptions
                 fixture.recheckNow = { subscriptions.reverifyActive() }
-                val authentication = CloudBusinessAuthentication(server, proxies, db, tokenStore, registry) { key ->
+                val authentication = CloudBusinessAuthentication(TestBusinessProtocolVersion, server, proxies, db, tokenStore, registry) { key ->
                     fixture.revocationChecks.incrementAndGet()
                     fixture.liveHostHook.get()(key)
                     key == fixture.liveHost.get()
@@ -550,7 +550,7 @@ internal suspend fun <R> withFrontendHttpFixture(
                     installCloudSecurityAndAuthPlugins(server, proxies, db, tokenStore, registry)
                     installFixtureFaults(fixture)
                     routing {
-                        installCloudHttpRoutes(server, proxies, db, tokenStore, registry, adminStore, password, passkey,
+                        installCloudHttpRoutes(TestBusinessProtocolVersion, server, proxies, db, tokenStore, registry, adminStore, password, passkey,
                             CloudDeviceAuth(), hub, CloudOAuthCallbackHub(), subscriptions::revokeBrowser, { true }, { true })
                         installCloudBusinessRoutes(authentication::authenticate, subscriptions, admission, access = { access },
                             timing, { observation ->
@@ -638,6 +638,7 @@ internal object FrontendHttpFixtureMain {
         withFrontendHttpFixture { fixture ->
             val contents = """
                 url=${fixture.baseUrl}
+                business_protocol=$TestBusinessProtocolVersion
                 web_root=${fixture.root.resolve("web")}
                 operator=${fixture.operator.plaintextToken}
                 agent_cli=${fixture.cli.plaintextToken}

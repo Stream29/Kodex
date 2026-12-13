@@ -32,7 +32,6 @@ import io.github.stream29.kodex.cli.settings.SubmitKey
 import io.github.stream29.kodex.app.ui.compose.BrowserSessionDisplay
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.cli.app.KodexApplication
 import io.github.stream29.kodex.cli.app.httpFrontendServices
 import io.github.stream29.kodex.cli.app.withFrontendApplication
@@ -60,6 +59,8 @@ import org.w3c.dom.HTMLTextAreaElement
 import kotlin.test.*
 
 private val sceneLock = Mutex()
+
+private const val TestBusinessProtocolVersion = "9.8.7"
 
 internal val cloudBrowserApplicationTest by testSuite {
     test("online wakes a temporary startup failure without pressing Retry") {
@@ -353,12 +354,12 @@ internal val cloudBrowserApplicationTest by testSuite {
             host.connect.complete(Unit)
             hostScene(host) { scene ->
                 val title = if (desktop) "Desktop Host Connection Unavailable" else "Cloud Connection Unavailable"
-                val expected = "Cloud backend business protocol (0.14.0) is incompatible with this Web client ($BackendBusinessProtocol)."
+                val expected = "Cloud backend business protocol (0.14.0) is incompatible with this Web client ($TestBusinessProtocolVersion)."
                 scene.await { scene.has(title) && scene.has(expected) }
                 scene.assertNoWorkspace()
                 assertTrue(host.lifecycle.isEmpty())
 
-                host.protocol = BackendBusinessProtocol
+                host.protocol = TestBusinessProtocolVersion
                 scene.click("Retry")
                 scene.await { scene.has("Test workspace") }
                 assertEquals(listOf("open"), host.lifecycle)
@@ -378,7 +379,7 @@ private class HostFixture(private val desktop: Boolean = false) : CloudBrowserHo
     val toasts = MutableStateFlow<List<FrontendToast>>(emptyList())
     var signInReason: String? = null
     var authenticated = true
-    var protocol: String = BackendBusinessProtocol
+    var protocol: String = TestBusinessProtocolVersion
     val lifecycle = mutableListOf<String>()
     val logoutRequests = mutableListOf<CompletableDeferred<Unit>>()
     var visibleSession: BrowserSessionDisplay? = null
@@ -452,9 +453,9 @@ private suspend fun hostScene(
             scene.setContent {
                 WithBrowserComponentRenderers {
                     if (offscreenEditor) {
-                        WithUiRenderer(OffscreenHostUiRenderer) { MaterialTheme { CloudBrowserApplication(host) } }
+                        WithUiRenderer(OffscreenHostUiRenderer) { MaterialTheme { CloudBrowserApplication(host, TestBusinessProtocolVersion) } }
                     } else {
-                        MaterialTheme { CloudBrowserApplication(host) }
+                        MaterialTheme { CloudBrowserApplication(host, TestBusinessProtocolVersion) }
                     }
                 }
             }
@@ -533,7 +534,7 @@ private suspend fun subscriptionViewport(host: SubscriptionHost, test: suspend (
             try {
                 ComposeViewport(surface) {
                     WithBrowserComponentRenderers {
-                        MaterialTheme { if (mounted) CloudBrowserApplication(host) }
+                        MaterialTheme { if (mounted) CloudBrowserApplication(host, TestBusinessProtocolVersion) }
                     }
                 }
                 test(surface)
@@ -574,10 +575,10 @@ private class SubscriptionHost : CloudBrowserHost {
     var unmounts = 0
 
     override fun isHostManaged() = false
-    override suspend fun fetchSession() = CloudSessionStatus(authenticated = true, businessProtocol = BackendBusinessProtocol)
+    override suspend fun fetchSession() = CloudSessionStatus(authenticated = true, businessProtocol = TestBusinessProtocolVersion)
     override suspend fun withWorkspace(status: CloudSessionStatus, show: suspend (CloudWorkspace) -> Unit) {
         try {
-            withCloudBrowserBusinessClient { http ->
+            withCloudBrowserBusinessClient(TestBusinessProtocolVersion) { http ->
                 withFrontendApplication(httpFrontendServices(http)) { application ->
                     mounts++
                     app = application

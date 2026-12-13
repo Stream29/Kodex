@@ -533,6 +533,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                             ),
                         )
                         withCloudBackendServer(
+                            protocolVersion = TestBusinessProtocolVersion,
                             config = serverConfig,
                             database = database,
                             tokenStore = tokenStore,

@@ -30,7 +30,7 @@ class BuiltInSessionObservationTest {
         var closed = 0
         val route = StatelessAgentRoutes.headChanges
         val frame = BusinessSse.frame(BusinessSseEvent.Snapshot, route.responseSerializer, TimelineHead(RevertClock(123), -1))
-        val client = businessHttpClient(object : BusinessHttpTransport {
+        val client = businessHttpClient(TestBusinessProtocolVersion, object : BusinessHttpTransport {
             override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
                 requests += request
                 val number = requests.size

@@ -96,7 +96,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
                 }
                 val envTerminalStore = checkNotNull(hub.terminalStore)
                 // This listener checks residency; CLI requests use the production listener's host liveness checks.
-                val authentication = CloudBusinessAuthentication(config, proxies, database, tokens, registry) { host ->
+                val authentication = CloudBusinessAuthentication(TestBusinessProtocolVersion, config, proxies, database, tokens, registry) { host ->
                     val owner = services.sessionRepository.openSessions.value[host.agentId]
                     owner != null && owner.isActive && owner.runtime.invocationId == host.invocationId &&
                         (host.connectionGeneration == null || hub.activeGeneration(host.environmentId) == host.connectionGeneration) &&
@@ -146,7 +146,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
                         }
                     }
                     routing {
-                        installCloudHttpRoutes(config, proxies, database, tokens, registry, admin, password, passkey,
+                        installCloudHttpRoutes(TestBusinessProtocolVersion, config, proxies, database, tokens, registry, admin, password, passkey,
                             CloudDeviceAuth(), hub, CloudOAuthCallbackHub(), subscriptions::revokeBrowser, { true }, { true })
                         installCloudBusinessRoutes(authentication, subscriptions, admission, access = { access }, observe = { event ->
                             observations.add(event)
@@ -221,7 +221,7 @@ internal class GlobalLiveFixture(
         token: String = operator,
         multiplexSubscriptions: Boolean = false,
         block: suspend CoroutineScope.(GlobalBusiness) -> R,
-    ): R = withBearerBusinessHttpClient(origin, token, { HttpClient(CIO, it) }, multiplexSubscriptions) {
+    ): R = withBearerBusinessHttpClient(origin, token, TestBusinessProtocolVersion, { HttpClient(CIO, it) }, multiplexSubscriptions) {
         block(httpGlobalBusiness(it, NoTestOAuth))
     }
 

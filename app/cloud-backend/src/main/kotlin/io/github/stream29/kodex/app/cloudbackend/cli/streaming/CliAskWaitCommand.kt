@@ -9,10 +9,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.EventWaitFrame
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.eventWaitSegment
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCommandRegistry
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliContext
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCoreBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliJson
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliOption
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
 import io.github.stream29.kodex.app.cloudbackend.cli.core.agentOrDefaultTarget
 import io.github.stream29.kodex.app.cloudbackend.cli.core.cliUsage
@@ -21,7 +21,9 @@ import io.github.stream29.kodex.app.cloudbackend.cli.core.requireJsonObject
 import io.github.stream29.kodex.app.cloudbackend.cli.core.selfOrOperatorTarget
 import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.CliResumeCursor
 import io.github.stream29.kodex.backend.http.CliStreamFrame
+import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
@@ -40,7 +42,7 @@ import kotlin.time.Duration.Companion.seconds
 
 private val askWaitLogger = KotlinLogging.logger {}
 
-internal fun CliCommandRegistry.registerCliAskWaitCommands(
+internal fun CliHandlers.registerCliAskWaitCommands(
     backend: CliCoreBackend,
     awaitAnswer: suspend (AgentId, AskId) -> RequestUserInputResponse,
     draining: Deferred<Unit>,
@@ -66,7 +68,7 @@ internal fun CliCommandRegistry.registerCliAskWaitCommands(
             }
         }
         val reconnect = CliStreamFrame.Reconnect(
-            listOf("ask", "wait", "--agent", agentId.value.toString(), "--ask", askId.value.toString()), null,
+            CliResumeCursor.AskWait(agentId.value, askId.value), null,
         )
         return CliResult.Stream(flow {
             suspend fun result(answer: RequestUserInputResponse) {
@@ -113,12 +115,7 @@ internal fun CliCommandRegistry.registerCliAskWaitCommands(
         }, onSettled = { finish(cancel = false) })
     }
 
-    streaming(
-        "ask", "create",
-        summary = "Create a user-input prompt and optionally wait for the answer.",
-        options = listOf(CliOption("--wait", description = "Wait for and print the structured answer.")),
-        whenFlag = "--wait",
-    ) { args ->
+    createAskAndWait = { args ->
         args.operands(0)
         val target = selfOrOperatorTarget(args)
         val parsed = decodeStrictJson(RequestUserInputArgs.serializer(), requireJsonObject(args), "Invalid AskUser question JSON.")
@@ -140,24 +137,22 @@ internal fun CliCommandRegistry.registerCliAskWaitCommands(
             }
         }
     }
-    streaming(
-        "ask", "wait",
-        summary = "Wait for an existing AskUser prompt to be answered.",
-        usage = "[<ask-id>]",
-        options = listOf(
-            CliOption("--agent", "ID", "Target Agent ID (defaults to KODEX_AGENT_ID).", aliases = listOf("-a")),
-            CliOption("--ask", "ID", "Existing AskUser ID to wait on."),
-        ),
-    ) { args ->
+    suspend fun CliContext.waitForExisting(target: AgentId, askId: AskId): CliResult.Stream {
+        requireAgentTarget(target.value)
+        val existing = backend.listAskUsers(target).firstOrNull { it.askId == askId }
+            ?: rejectBusiness(BusinessErrorCode.ASK_NOT_FOUND)
+        return segment(target, existing)
+    }
+    resumeAsk = { cursor ->
+        if (cursor.agentId < 0 || cursor.askId <= 0) cliUsage("Invalid AskUser cursor.")
+        waitForExisting(AgentId(cursor.agentId), AskId(cursor.askId))
+    }
+    command(CliCommandId.AskWait) { args ->
         val rawAskId = args.option("--ask")?.also { args.operands(0) } ?: run {
             args.operands(1)
             args.operand(0, "ask-id")
         }
         val askId = AskId(rawAskId.toIntOrNull()?.takeIf { it > 0 } ?: cliUsage("ask-id must be a positive integer."))
-        val target = agentOrDefaultTarget(args)
-        requireAgentTarget(target.value)
-        val existing = backend.listAskUsers(target).firstOrNull { it.askId == askId }
-            ?: rejectBusiness(BusinessErrorCode.ASK_NOT_FOUND)
-        segment(target, existing)
+        waitForExisting(agentOrDefaultTarget(args), askId)
     }
 }

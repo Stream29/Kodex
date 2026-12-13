@@ -2,18 +2,20 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCommandRegistry
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliContext
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliEngine
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
 import io.github.stream29.kodex.app.cloudbackend.cli.core.installCloudCliRoute
 import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliEventAwaitCommand
-import io.github.stream29.kodex.backend.http.CliRequest
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
+import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
 import io.ktor.client.request.bearerAuth
+import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
@@ -50,7 +52,7 @@ private val operatorCliIdentity = CallerIdentity.OperatorBearer(
     BusinessCredential(BusinessCredentialKey.Device("op"), "op", null) { true },
 )
 
-private fun eventAwaitEngine(): CliEngine = CliEngine(CliCommandRegistry().apply {
+private fun eventAwaitEngine(): CliEngine = CliEngine(CliHandlers().apply {
     registerCliEventAwaitCommand(
         AwaitEventsCoordinator(observe = { error("The rejected request must not read any target.") }),
         CompletableDeferred(),
@@ -60,14 +62,17 @@ private fun eventAwaitEngine(): CliEngine = CliEngine(CliCommandRegistry().apply
 val awaitEventLintRegressionTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("CLI rejects duplicate semantic keys as usage errors and documents unique targets") {
         val engine = eventAwaitEngine()
+        val help = assertIs<CliResult.Text>(engine.execute(CliContext(
+            operatorCliIdentity, CliInvocation.Command(listOf("event", "await", "--help"), tty = false),
+        )))
+        assertContains(help.body, "List each event target at most once.")
+        assertContains(help.body, "Specify at most one timeout.")
+        assertFalse("shortest" in help.body)
         for (payload in duplicateInputs) {
-            val request = CliRequest(args = listOf("event", "await", "--json", payload), tty = false)
+            val request = CliInvocation.Command(args = listOf("event", "await", "--json", payload), tty = false)
             val result = assertIs<CliResult.Text>(engine.execute(CliContext(operatorCliIdentity, request)))
             assertEquals(2, result.exitCode, payload)
             assertContains(result.body, "Invalid event await JSON.")
-            assertContains(result.body, "each (agent_id, ask_id) pair at most once")
-            assertContains(result.body, "Specify at most one timeout.")
-            assertFalse("shortest" in result.body)
         }
     }
 
@@ -76,6 +81,7 @@ val awaitEventLintRegressionTest by testSuite(compartment = { TestCompartment.Re
         val operator = DeviceTokenRecord("op", "operator", createdAt = Clock.System.now())
         val registry = AgentCliCredentialRegistry()
         val authentication = CloudBusinessAuthentication(
+            protocolVersion = TestBusinessProtocolVersion,
             config = config,
             proxies = validateTransportConfig(config),
             agentCli = registry,
@@ -94,12 +100,13 @@ val awaitEventLintRegressionTest by testSuite(compartment = { TestCompartment.Re
         testApplication {
             application {
                 installCloudSessionCredentials(config)
-                routing { installCloudCliRoute(authentication, engine) }
+                routing { installCloudCliRoute(authentication, engine, protocolVersion = TestBusinessProtocolVersion) }
             }
             for (payload in duplicateInputs) {
-                val request = CliRequest(args = listOf("event", "await", "--stdin"), tty = false, stdin = payload)
+                val request = CliInvocation.Command(args = listOf("event", "await", "--stdin"), tty = false, stdin = payload)
                 val response = client.post(CliWireProtocol.Path) {
                     bearerAuth("operator")
+                    header(BusinessProtocolHeader, TestBusinessProtocolVersion)
                     contentType(ContentType.Application.Json)
                     setBody(CliWireProtocol.encodeRequest(request))
                 }

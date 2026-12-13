@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.rpc.browser
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -14,14 +13,14 @@ internal val cloudBrowserValidationTest by testSuite {
             """
             {
               "authenticated": true,
-              "business_protocol": "$BackendBusinessProtocol",
+              "business_protocol": "$TestBusinessProtocolVersion",
               "backend_url": "https://ignored.example.com",
               "token_label": "my-laptop"
             }
             """.trimIndent(),
         )
         assertTrue(authenticated.authenticated)
-        assertEquals(BackendBusinessProtocol, authenticated.businessProtocol)
+        assertEquals(TestBusinessProtocolVersion, authenticated.businessProtocol)
         assertNull(authenticated.backendUrl)
         assertEquals("my-laptop", authenticated.tokenLabel)
         assertFalse(authenticated.hostManagedAuth)
@@ -30,7 +29,7 @@ internal val cloudBrowserValidationTest by testSuite {
             """
             {
               "authenticated": true,
-              "business_protocol": "$BackendBusinessProtocol",
+              "business_protocol": "$TestBusinessProtocolVersion",
               "backend_url": "https://kodex.example.com:8443/base",
               "token_label": "kodex.example.com:8443",
               "hostManagedAuth": true
@@ -38,25 +37,25 @@ internal val cloudBrowserValidationTest by testSuite {
             """.trimIndent(),
         )
         assertTrue(desktopHostManaged.authenticated)
-        assertEquals(BackendBusinessProtocol, desktopHostManaged.businessProtocol)
+        assertEquals(TestBusinessProtocolVersion, desktopHostManaged.businessProtocol)
         assertEquals("https://kodex.example.com:8443/base", desktopHostManaged.backendUrl)
         assertEquals("kodex.example.com:8443", desktopHostManaged.tokenLabel)
         assertTrue(desktopHostManaged.hostManagedAuth)
 
         val hostManagedNull = parseCloudSessionStatus(
-            """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol","hostManagedAuth":null}""",
+            """{"authenticated":true,"business_protocol":"$TestBusinessProtocolVersion","hostManagedAuth":null}""",
         )
         assertFalse(hostManagedNull.hostManagedAuth)
 
         val unauthenticatedOmitted = parseCloudSessionStatus(
-            """{"authenticated":false,"business_protocol":"$BackendBusinessProtocol"}""",
+            """{"authenticated":false,"business_protocol":"$TestBusinessProtocolVersion"}""",
         )
         assertFalse(unauthenticatedOmitted.authenticated)
-        assertEquals(BackendBusinessProtocol, unauthenticatedOmitted.businessProtocol)
+        assertEquals(TestBusinessProtocolVersion, unauthenticatedOmitted.businessProtocol)
         assertNull(unauthenticatedOmitted.tokenLabel)
 
         val unauthenticatedExplicitNulls = parseCloudSessionStatus(
-            """{"authenticated":false,"business_protocol":"$BackendBusinessProtocol","token_label":null,"extra_field":123}""",
+            """{"authenticated":false,"business_protocol":"$TestBusinessProtocolVersion","token_label":null,"extra_field":123}""",
         )
         assertFalse(unauthenticatedExplicitNulls.authenticated)
         assertNull(unauthenticatedExplicitNulls.tokenLabel)
@@ -67,14 +66,14 @@ internal val cloudBrowserValidationTest by testSuite {
             "",
             "not json",
             "[]",
-            """{"business_protocol":"$BackendBusinessProtocol"}""",
-            """{"authenticated":"true","business_protocol":"$BackendBusinessProtocol"}""",
+            """{"business_protocol":"$TestBusinessProtocolVersion"}""",
+            """{"authenticated":"true","business_protocol":"$TestBusinessProtocolVersion"}""",
             """{"authenticated":true}""",
             """{"authenticated":true,"business_protocol":""}""",
             """{"authenticated":true,"business_protocol":8}""",
-            """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol","token_label":true}""",
-            """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol","hostManagedAuth":"true"}""",
-            """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol","hostManagedAuth":1}""",
+            """{"authenticated":true,"business_protocol":"$TestBusinessProtocolVersion","token_label":true}""",
+            """{"authenticated":true,"business_protocol":"$TestBusinessProtocolVersion","hostManagedAuth":"true"}""",
+            """{"authenticated":true,"business_protocol":"$TestBusinessProtocolVersion","hostManagedAuth":1}""",
         )) {
             assertFailsWith<IllegalStateException> { parseCloudSessionStatus(invalid) }
         }
@@ -109,10 +108,10 @@ internal val cloudBrowserValidationTest by testSuite {
             }
         }
 
-        validateCloudBusinessProtocol("0.17.0")
+        validateCloudBusinessProtocol(TestBusinessProtocolVersion, TestBusinessProtocolVersion)
         for (wrongProtocol in listOf("", "0.14.0", "0.15.0", "0.15.1", "0.16.1", "1.0.0")) {
             assertFailsWith<IllegalArgumentException> {
-                validateCloudBusinessProtocol(wrongProtocol)
+                validateCloudBusinessProtocol(wrongProtocol, TestBusinessProtocolVersion)
             }
         }
     }
@@ -120,7 +119,7 @@ internal val cloudBrowserValidationTest by testSuite {
     test("onboarding uses the direct origin or the public upstream base, never a desktop relay origin") {
         val relayOrigin = "http://127.0.0.1:8049"
         val directOrigin = "https://direct.example.com"
-        val session = CloudSessionStatus(authenticated = true, businessProtocol = BackendBusinessProtocol)
+        val session = CloudSessionStatus(authenticated = true, businessProtocol = TestBusinessProtocolVersion)
         assertEquals(directOrigin, cloudBackendUrlForOnboarding(directOrigin, session))
         val upstreamBase = "https://upstream.example.com:8443/base"
         val relay = session.copy(hostManagedAuth = true, backendUrl = upstreamBase)
@@ -132,7 +131,7 @@ internal val cloudBrowserValidationTest by testSuite {
             "\"https://upstream.example.com/base?ticket=secret\"", "\"https://upstream.example.com/#secret\"",
         )) {
             val parsed = parseCloudSessionStatus(
-                """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol","hostManagedAuth":true,"backend_url":$metadata}""",
+                """{"authenticated":true,"business_protocol":"$TestBusinessProtocolVersion","hostManagedAuth":true,"backend_url":$metadata}""",
             )
             assertTrue(parsed.authenticated)
             assertTrue(parsed.hostManagedAuth)

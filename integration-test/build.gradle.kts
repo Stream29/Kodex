@@ -4,6 +4,7 @@ plugins {
 }
 
 dependencies {
+    testImplementation(project(":app-rpc-protocol"))
     testImplementation(project(":agent-runtime-composition"))
     testImplementation(project(":agent-state-core"))
     testImplementation(project(":agent-state-test"))

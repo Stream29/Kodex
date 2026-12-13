@@ -3,7 +3,9 @@ package io.github.stream29.kodex.backend.http
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 
 /** Standalone UTF-8 JSON request and text/SSE response contract for the thin CLI. */
 public object CliWireProtocol {
@@ -20,59 +22,50 @@ public object CliWireProtocol {
     public const val AgentIdHeader: String = "KODEX_AGENT_ID"
     public const val InvocationIdHeader: String = "KODEX_INVOCATION_ID"
 
-    public const val MaxRequestBytes: Int = 20 * 1024 * 1024
+    // The body cap allows JSON escaping of every byte in a maximal stdin payload.
+    public const val MaxRequestBytes: Int = 8 * 1024 * 1024
     public const val MaxStdinBytes: Int = 1024 * 1024
-    public const val MaxInputFiles: Int = 16
-    /** Total ASCII bytes of padded Base64 across all input files, not decoded bytes. */
-    public const val MaxInputFilesBase64Bytes: Int = 10 * 1024 * 1024
-    public const val MaxFileOutputBase64Bytes: Int = 10 * 1024 * 1024
 
     public const val StdoutEvent: String = "stdout"
     public const val StderrEvent: String = "stderr"
-    public const val FileOutputEvent: String = "file_output"
     public const val ReconnectEvent: String = "reconnect"
     public const val ExitEvent: String = "exit"
 
     /** Validates a constructed request without serializing it. Command-specific checks follow at dispatch. */
-    public fun validateRequest(request: CliRequest) {
-        require(request.inputFiles.size <= MaxInputFiles) { "Too many CLI input files (max $MaxInputFiles)." }
-        request.stdin?.let {
+    public fun validateRequest(request: CliInvocation) {
+        (request as? CliInvocation.Command)?.stdin?.let {
             require(it.length <= MaxStdinBytes && utf8ByteCount(it) <= MaxStdinBytes) {
                 "CLI stdin exceeds $MaxStdinBytes UTF-8 bytes."
             }
         }
-
-        var remaining = MaxInputFilesBase64Bytes
-        for (file in request.inputFiles) {
-            require(file.dataBase64.length <= remaining) {
-                "CLI input files exceed $MaxInputFilesBase64Bytes Base64 bytes in total."
-            }
-            requireCanonicalBase64(file.dataBase64)
-            remaining -= file.dataBase64.length
-        }
     }
 
     /** Encodes a validated request as UTF-8 for HTTP. */
-    public fun encodeRequest(request: CliRequest): ByteArray {
+    public fun encodeRequest(request: CliInvocation): ByteArray {
         validateRequest(request)
-        val bytes = Json.encodeToString(CliRequest.serializer(), request).encodeToByteArray(throwOnInvalidSequence = true)
+        val bytes = Json.encodeToString(CliInvocation.serializer(), request).encodeToByteArray(throwOnInvalidSequence = true)
         require(bytes.size <= MaxRequestBytes) { "CLI request exceeds $MaxRequestBytes wire bytes." }
         return bytes
     }
 
     /** HTTP adapters must also cap the body at [MaxRequestBytes] while reading it. */
-    public fun decodeRequest(bytes: ByteArray): CliRequest {
+    public fun decodeRequest(bytes: ByteArray): CliInvocation {
         require(bytes.size <= MaxRequestBytes) { "CLI request exceeds $MaxRequestBytes wire bytes." }
         val text = bytes.decodeToString(throwOnInvalidSequence = true)
-        return Json.decodeFromString(CliRequest.serializer(), text).also(::validateRequest)
+        return Json.decodeFromString(CliInvocation.serializer(), text).also(::validateRequest)
     }
+
+    public fun encodeDynamicCommands(commands: List<CliDynamicCommand>): String =
+        Json.encodeToString(ListSerializer(CliDynamicCommand.serializer()), commands)
+
+    public fun decodeDynamicCommands(text: String): List<CliDynamicCommand> =
+        Json.decodeFromString(ListSerializer(CliDynamicCommand.serializer()), text)
 
     /** Writes one complete SSE event. Each `data:` value is a compact JSON variant payload. */
     public fun encodeSseFrame(frame: CliStreamFrame): String {
         val (event, data) = when (frame) {
             is CliStreamFrame.Stdout -> StdoutEvent to Json.encodeToString(CliStreamFrame.Stdout.serializer(), frame)
             is CliStreamFrame.Stderr -> StderrEvent to Json.encodeToString(CliStreamFrame.Stderr.serializer(), frame)
-            is CliStreamFrame.FileOutput -> FileOutputEvent to Json.encodeToString(CliStreamFrame.FileOutput.serializer(), frame)
             is CliStreamFrame.Reconnect -> ReconnectEvent to Json.encodeToString(CliStreamFrame.Reconnect.serializer(), frame)
             is CliStreamFrame.Exit -> ExitEvent to Json.encodeToString(CliStreamFrame.Exit.serializer(), frame)
         }
@@ -83,7 +76,6 @@ public object CliWireProtocol {
     public fun decodeSseEvent(event: String, data: String): CliStreamFrame = when (event) {
         StdoutEvent -> Json.decodeFromString(CliStreamFrame.Stdout.serializer(), data)
         StderrEvent -> Json.decodeFromString(CliStreamFrame.Stderr.serializer(), data)
-        FileOutputEvent -> Json.decodeFromString(CliStreamFrame.FileOutput.serializer(), data)
         ReconnectEvent -> Json.decodeFromString(CliStreamFrame.Reconnect.serializer(), data)
         ExitEvent -> Json.decodeFromString(CliStreamFrame.Exit.serializer(), data)
         else -> throw SerializationException("Unknown CLI SSE event.")
@@ -92,30 +84,87 @@ public object CliWireProtocol {
     private fun utf8ByteCount(text: String): Int = text.encodeToByteArray(throwOnInvalidSequence = true).size
 }
 
-/**
- * [args] are argv without the executable name; empty argv requests help. [tty] means the client
- * has a terminal; it does not request a server PTY. Trace context is carried only by the headers.
- *
- * [inputFiles] are only for `kodex image`, one entry per `-i` path argument in argument order.
- * The server rejects missing or extra attachments and must never open an argv path on its host.
- */
 @Serializable
-public data class CliRequest(
-    public val args: List<String>,
-    public val tty: Boolean,
-    public val stdin: String? = null,
-    @SerialName("input_files") public val inputFiles: List<CliInputFile> = emptyList(),
-)
+public sealed interface CliInvocation {
+    /** [args] excludes the executable name and transport credentials. [tty] does not request a PTY. */
+    @Serializable
+    @SerialName("command")
+    public data class Command(
+        public val args: List<String>,
+        public val tty: Boolean,
+        public val stdin: String? = null,
+    ) : CliInvocation {
+        override fun toString(): String = "CliInvocation.Command(tty=$tty, argc=${args.size}, hasStdin=${stdin != null})"
+    }
 
-/** Uploaded bytes as standard, padded Base64. No filesystem path is carried in this object. */
+    /** Resume an existing operation; authenticate and authorize this request independently. */
+    @Serializable
+    @SerialName("resume")
+    public data class Resume(public val cursor: CliResumeCursor) : CliInvocation
+
+    @Serializable
+    @SerialName("discover_dynamic_commands")
+    public data object DiscoverDynamicCommands : CliInvocation
+}
+
+/** Server-issued continuation data, not argv and not an authorization credential. */
 @Serializable
-public data class CliInputFile(
-    @SerialName("data_base64") public val dataBase64: String,
+public sealed interface CliResumeCursor {
+    @Serializable
+    @SerialName("terminal_follow")
+    public data class TerminalFollow(
+        @SerialName("terminal_id") public val terminalId: String,
+        public val offset: ULong,
+    ) : CliResumeCursor
+
+    /** Event selection payload with the timeout, if any, reduced to the remaining wait budget. */
+    @Serializable
+    @SerialName("event_await")
+    public data class EventAwait(public val request: JsonObject) : CliResumeCursor
+
+    @Serializable
+    @SerialName("ask_wait")
+    public data class AskWait(
+        @SerialName("agent_id") public val agentId: Int,
+        @SerialName("ask_id") public val askId: Int,
+    ) : CliResumeCursor
+
+    @Serializable
+    @SerialName("oauth_attempt")
+    public data class OAuthAttempt(
+        @SerialName("attempt_ref") public val attemptRef: String,
+        public val target: CliOAuthResumeTarget,
+    ) : CliResumeCursor
+}
+
+/** The original OAuth operation, used to validate the attempt binding and project its result. */
+@Serializable
+public sealed interface CliOAuthResumeTarget {
+    @Serializable
+    @SerialName("provider_login")
+    public data class ProviderLogin(
+        @SerialName("relogin_provider_id") public val reloginProviderId: String? = null,
+    ) : CliOAuthResumeTarget
+
+    @Serializable
+    @SerialName("mcp_login")
+    public data class McpLogin(@SerialName("server_name") public val serverName: String) : CliOAuthResumeTarget
+
+    @Serializable
+    @SerialName("mcp_add")
+    public data class McpAdd(@SerialName("server_name") public val serverName: String) : CliOAuthResumeTarget
+}
+
+/** Entry in the text response to [CliInvocation.DiscoverDynamicCommands]. */
+@Serializable
+public data class CliDynamicCommand(
+    public val name: String,
+    public val summary: String,
 )
 
 /**
  * Stream frames for `event await`, `terminal read --follow`, `ask create --wait`, and OAuth
- * `provider login` / `mcp add`. Image commands also use SSE when returning files.
+ * `provider login` / `mcp add` / `mcp login`.
  *
  * A segment ends with either [Reconnect] or [Exit]. EOF without either is an interruption,
  * not success; only [Exit] supplies a business exit code. Never replay the original argv on EOF.
@@ -132,37 +181,17 @@ public sealed interface CliStreamFrame {
     @SerialName(CliWireProtocol.StderrEvent)
     public data class Stderr(public val text: String) : CliStreamFrame
 
-    /** The client chooses a safe local destination, then prints the resulting local path to stdout. */
-    @Serializable
-    @SerialName(CliWireProtocol.FileOutputEvent)
-    public data class FileOutput(
-        @SerialName("suggested_file_name") public val suggestedFileName: String,
-        @SerialName("media_type") public val mediaType: String,
-        @SerialName("data_base64") public val dataBase64: String,
-    ) : CliStreamFrame {
-        init {
-            require(dataBase64.length <= CliWireProtocol.MaxFileOutputBase64Bytes) {
-                "CLI file output exceeds ${CliWireProtocol.MaxFileOutputBase64Bytes} Base64 bytes."
-            }
-            requireCanonicalBase64(dataBase64)
-        }
-    }
-
     /**
-     * On a connection time limit or graceful shutdown, the server may end the segment with
-     * explicit [resumeArgs] for the same operation: the original select group, next terminal
-     * byte offset, existing ask IDs, or existing OAuth attempt. Reuse only those args, never
-     * the original argv, stdin, or files. [remainingMs] is the remaining wait budget, or `null`
-     * if no budget applies; reconnecting must not restart the original timeout.
+     * Reconnect with [CliInvocation.Resume] using [cursor], never with original argv or stdin.
+     * [remainingMs] is the remaining wait budget, or `null` if no budget applies.
      */
     @Serializable
     @SerialName(CliWireProtocol.ReconnectEvent)
     public data class Reconnect(
-        @SerialName("resume_args") public val resumeArgs: List<String>,
+        public val cursor: CliResumeCursor,
         @SerialName("remaining_ms") public val remainingMs: Long?,
     ) : CliStreamFrame {
         init {
-            require(resumeArgs.isNotEmpty()) { "CLI reconnect requires server-issued resume args." }
             require(remainingMs == null || remainingMs >= 0) { "CLI reconnect budget must not be negative." }
         }
     }
@@ -191,33 +220,4 @@ public enum class CliAuthPolicy(public val rejectionStatus: Int?) {
      */
     OverrideWithVerifiedIdentityHost(null),
     Forbidden(403),
-}
-
-private fun requireCanonicalBase64(text: String) {
-    if (text.isEmpty()) return
-    require(text.length % 4 == 0) { "CLI file bytes must use padded Base64." }
-    val padding = when {
-        text.endsWith("==") -> 2
-        text.endsWith("=") -> 1
-        else -> 0
-    }
-    val end = text.length - padding
-    var last = 0
-    for (i in 0 until end) {
-        last = when (val ch = text[i]) {
-            in 'A'..'Z' -> ch - 'A'
-            in 'a'..'z' -> ch - 'a' + 26
-            in '0'..'9' -> ch - '0' + 52
-            '+' -> 62
-            '/' -> 63
-            else -> throw IllegalArgumentException("CLI file bytes contain invalid Base64.")
-        }
-    }
-    // A tail of 1 or 2 source bytes leaves 4 or 2 unused low bits, respectively.
-    val unusedBitMask = when (padding) {
-        2 -> 0x0f
-        1 -> 0x03
-        else -> 0
-    }
-    require(last and unusedBitMask == 0) { "CLI file bytes contain non-canonical Base64 padding." }
 }

@@ -42,7 +42,7 @@ class InMemoryBusinessHttpTransportTest {
             jsonResponse(request)
         }
 
-        assertEquals(OAuthAttemptState.Processing, businessHttpClient(transport).readAttempt())
+        assertEquals(OAuthAttemptState.Processing, businessHttpClient("9.8.7", transport).readAttempt())
     }
 
     @Test
@@ -134,7 +134,7 @@ class InMemoryBusinessHttpTransportTest {
 
     // Separate the reply owner's lifetime from the coroutine waiting for headers or reading the body.
     private fun InMemoryBusinessHttpTransport.clientWithOwner(replyOwner: CoroutineScope): BusinessHttpClient =
-        businessHttpClient(object : BusinessHttpTransport {
+        businessHttpClient("9.8.7", object : BusinessHttpTransport {
             override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply =
                 this@clientWithOwner.open(replyOwner, request)
         })

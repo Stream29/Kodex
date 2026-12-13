@@ -1,13 +1,19 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
-import io.github.stream29.kodex.backend.http.CliRequest
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
+import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
+import io.github.stream29.kodex.cli.contract.CliBackendOptions
+import io.github.stream29.kodex.cli.contract.DynamicMcpCommand
+import io.github.stream29.kodex.cli.contract.StdinSpec
 import io.github.stream29.kodex.utils.ktorclientext.createPlatformHttpClient
 import io.ktor.client.HttpClient
 import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.plugins.expectSuccess
+import io.ktor.client.plugins.timeout
+import io.ktor.client.request.HttpRequestBuilder
 import io.ktor.client.request.accept
 import io.ktor.client.request.header
 import io.ktor.client.request.preparePost
@@ -17,15 +23,18 @@ import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import io.ktor.utils.io.ByteReadChannel
+import io.ktor.utils.io.readBuffer
 import io.ktor.utils.io.readLineStrict
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.io.files.Path
+import kotlinx.io.readByteArray
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
@@ -38,8 +47,7 @@ internal fun newCliHttpClient(): HttpClient = createPlatformHttpClient {
     install(HttpTimeout) { connectTimeoutMillis = 10_000 }
 }
 
-internal suspend fun withCliHttpClient(block: suspend (HttpClient) -> Int): Int {
-    val client = newCliHttpClient()
+private suspend fun <T> withCliHttpClient(client: HttpClient, block: suspend (HttpClient) -> T): T {
     try {
         return block(client)
     } finally {
@@ -50,43 +58,81 @@ internal suspend fun withCliHttpClient(block: suspend (HttpClient) -> Int): Int 
     }
 }
 
-internal suspend fun forwardCli(
-    arguments: List<String>,
-    env: (String) -> String?,
-    tty: Boolean,
-    readStdin: () -> String?,
-    output: (text: String, error: Boolean) -> Unit,
-    resolveBackend: suspend (CliBackendTarget?) -> CloudBackendConfig = { resolveCloudBackendConfig(it, env) },
-    files: CliFileBridge = CliFileBridge(
-        outputDirectory = {
-            val home = env("KODEX_HOME")?.trim()?.takeIf { it.isNotEmpty() && '\u0000' !in it }
-            Path(home?.let(::Path) ?: KodexHome, "media", "generated", "global")
-        },
-        mcpMediaRoot = {
-            val home = env("KODEX_HOME")?.trim()?.takeIf { it.isNotEmpty() && '\u0000' !in it }
-            Path(home?.let(::Path) ?: KodexHome, "media", "mcp")
-        },
-    ),
-    withHttp: suspend (suspend (HttpClient) -> Int) -> Int = ::withCliHttpClient,
-): Int {
-    val invocation = splitCliInvocation(arguments)
-    val config = resolveBackend(invocation.backend)
-    val request = CliRequest(
-        args = invocation.args,
-        tty = tty,
-        stdin = if (tty) null else readStdin(),
-        inputFiles = files.readInputs(invocation.imagePaths),
-    )
-    return withHttp { http ->
-        postCli(
-            http = http,
-            config = config,
-            request = request,
-            context = CliContextHeaders(env),
-            output = output,
-            writeFile = files::writeOutput,
-            materializeMcpResult = files::materializeMcpResult,
+internal class CliRemote(
+    private val protocolVersion: String,
+    private val env: (String) -> String?,
+    private val resolveBackend: suspend (CliBackendTarget?) -> CloudBackendConfig = { resolveCloudBackendConfig(it, env) },
+    private val newHttpClient: () -> HttpClient = ::newCliHttpClient,
+    private val isTerminal: (hasStdin: Boolean) -> Boolean = ::cliInvocationIsTerminal,
+    private val withInterrupt: suspend (suspend () -> Int) -> Int = { it() },
+) {
+    suspend fun execute(
+        args: List<String>,
+        backend: CliBackendOptions?,
+        stdinSpec: StdinSpec?,
+        readStdin: suspend (StdinSpec) -> String,
+        output: (text: String, error: Boolean) -> Unit,
+    ): Int {
+        val config = resolveBackend(backend.asHttpTarget())
+        val tty = isTerminal(stdinSpec != null)
+        val request = CliInvocation.Command(
+            args = args,
+            tty = tty,
+            stdin = stdinSpec?.let { readStdin(it) },
         )
+        return try {
+            withInterrupt {
+                withCliHttpClient(newHttpClient()) { http ->
+                    postCli(http, config, request, CliContextHeaders(env), protocolVersion, output)
+                }
+            }
+        } catch (upgrade: CliUpgradeRequired) {
+            currentCoroutineContext()[CliLauncherRecovery]?.retry(config.backendUrl, request.stdin, tty) ?: throw upgrade
+        }
+    }
+
+    suspend fun discover(backend: CliBackendOptions?): List<DynamicMcpCommand>? =
+        probe(backend) { _, response ->
+            if (response.status != HttpStatusCode.OK || response.headers[CliWireProtocol.ExitCodeHeader] != "0") {
+                return@probe null
+            }
+            val limit = CliWireProtocol.MaxRequestBytes
+            val bytes = response.bodyAsChannel().readBuffer(limit + 1L).readByteArray()
+            if (bytes.size > limit) return@probe null
+            CliWireProtocol.decodeDynamicCommands(bytes.decodeToString(throwOnInvalidSequence = true)).map {
+                DynamicMcpCommand(it.name, it.summary)
+            }
+        }
+
+    suspend fun retryIfOutdated(backend: CliBackendOptions?): Int? {
+        val outdated = probe(backend) { config, response ->
+            config.backendUrl.takeIf { response.status == HttpStatusCode.UpgradeRequired }
+        } ?: return null
+        return currentCoroutineContext()[CliLauncherRecovery]?.retry(outdated)
+    }
+
+    private suspend fun <T> probe(
+        backend: CliBackendOptions?,
+        result: suspend (CloudBackendConfig, HttpResponse) -> T?,
+    ): T? = try {
+        withTimeoutOrNull(DiscoveryTimeoutMillis) {
+            val config = resolveBackend(backend.asHttpTarget())
+            withCliHttpClient(newHttpClient()) { http ->
+                http.preparePost(config.backendUrl + CliEndpointPath) {
+                    cliRequest(config, CliContextHeaders(env), protocolVersion, DiscoverDynamicCommandsPayload)
+                    timeout {
+                        connectTimeoutMillis = DiscoveryTimeoutMillis
+                        requestTimeoutMillis = DiscoveryTimeoutMillis
+                        socketTimeoutMillis = DiscoveryTimeoutMillis
+                    }
+                }.execute { result(config, it) }
+            }
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        // Discovery is optional. Unavailable config/transport must not hide offline help/usage.
+        null
     }
 }
 
@@ -96,18 +142,44 @@ internal class CliContextHeaders(env: (String) -> String?) {
 }
 
 private const val CliEndpointPath = BusinessHttpPrefix + CliWireProtocol.Path
+private const val DiscoveryTimeoutMillis = 1_750L
+private val DiscoverDynamicCommandsPayload = CliWireProtocol.encodeRequest(CliInvocation.DiscoverDynamicCommands)
+
+private fun HttpRequestBuilder.cliRequest(
+    config: CloudBackendConfig,
+    context: CliContextHeaders,
+    protocolVersion: String,
+    payload: ByteArray,
+) {
+    expectSuccess = false
+    contentType(ContentType.parse(CliWireProtocol.RequestContentType))
+    accept(ContentType.Text.EventStream)
+    accept(ContentType.Text.Plain)
+    accept(ContentType.Application.Json)
+    header(HttpHeaders.Authorization, "Bearer ${config.token}")
+    header(BusinessProtocolHeader, protocolVersion)
+    context.agentId?.let { header(CliWireProtocol.AgentIdHeader, it) }
+    context.invocationId?.let { header(CliWireProtocol.InvocationIdHeader, it) }
+    setBody(payload)
+}
+
+private class CliUpgradeRequired(summary: String, protocolVersion: String, credential: String) :
+    CliCredentialFailure(
+        "$summary Backend does not accept CLI protocol $protocolVersion. Update Kodex for this backend.",
+        null,
+        credential,
+    )
 
 internal suspend fun postCli(
     http: HttpClient,
     config: CloudBackendConfig,
-    request: CliRequest,
+    request: CliInvocation.Command,
     context: CliContextHeaders,
+    protocolVersion: String,
     output: (text: String, error: Boolean) -> Unit,
-    writeFile: suspend (CliStreamFrame.FileOutput) -> Path,
     clock: TimeSource = TimeSource.Monotonic,
-    materializeMcpResult: suspend (serverName: String, body: String) -> String = { _, body -> body },
 ): Int {
-    var segmentRequest = request
+    var segmentRequest: CliInvocation = request
     var receiptDeadline: TimeMark? = null
     while (true) {
         val payload = CliWireProtocol.encodeRequest(segmentRequest)
@@ -115,23 +187,21 @@ internal suspend fun postCli(
         var streaming = false
         val segment = try {
             suspend fun receive(): CliStreamFrame = http.preparePost(config.backendUrl + CliEndpointPath) {
-                expectSuccess = false
-                contentType(ContentType.parse(CliWireProtocol.RequestContentType))
-                accept(ContentType.Text.EventStream)
-                accept(ContentType.Text.Plain)
-                accept(ContentType.Application.Json)
-                header(HttpHeaders.Authorization, "Bearer ${config.token}")
-                context.agentId?.let { header(CliWireProtocol.AgentIdHeader, it) }
-                context.invocationId?.let { header(CliWireProtocol.InvocationIdHeader, it) }
-                setBody(payload)
+                cliRequest(config, context, protocolVersion, payload)
             }.execute { response ->
                 val status = response.status.value
                 val requestId = response.headers["X-Request-Id"]?.let { " (requestId=$it)" }.orEmpty()
                 val summary = "POST $CliEndpointPath returned HTTP $status$requestId."
                     .redactCliDiagnostic(listOf(config.token))
                 responseSummary = summary
+                if (response.status == HttpStatusCode.UpgradeRequired) {
+                    val upgrade = CliUpgradeRequired(summary, protocolVersion, config.token)
+                    // Only the initial version rejection proves the original operation did not start.
+                    if (segmentRequest is CliInvocation.Command) throw upgrade
+                    throw CliOutcomeUnknown(upgrade, config.token, summary)
+                }
                 streaming = status in 200..299 && response.contentType()?.withoutParameters() == ContentType.Text.EventStream
-                if (streaming) return@execute readCliStream(response, summary, config.token, output, writeFile)
+                if (streaming) return@execute readCliStream(response, summary, config.token, output)
 
                 val exitHeader = response.headers[CliWireProtocol.ExitCodeHeader]
                 val code = exitHeader?.toIntOrNull()
@@ -144,14 +214,14 @@ internal suspend fun postCli(
                     else -> null
                 }
                 if (httpFailure || problem != null) {
-                    val context = if (problem == null) summary else "$summary $problem"
+                    val failureSummary = if (problem == null) summary else "$summary $problem"
                     val failure = try {
-                        val detail = context.withCliResponseDetail(response.readCliDiagnosticBody(), config.token)
+                        val detail = failureSummary.withCliResponseDetail(response.readCliDiagnosticBody(), config.token)
                         CliCredentialFailure(detail, null, config.token)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (failure: Exception) {
-                        CliCredentialFailure("$context Could not read response body.", failure, config.token)
+                        CliCredentialFailure("$failureSummary Could not read response body.", failure, config.token)
                     }
                     if (problem != null) throw failure
                     // The backend can report a nonzero CLI exit with an HTTP error status.
@@ -160,12 +230,7 @@ internal suspend fun postCli(
                     return@execute CliStreamFrame.Exit(checkNotNull(code))
                 }
 
-                val rawBody = response.bodyAsText()
-                val body = if (code == 0 && rawBody.isNotEmpty() && isMcpToolInvocation(segmentRequest.args)) {
-                    materializeMcpResult(segmentRequest.args[0], rawBody)
-                } else {
-                    rawBody
-                }
+                val body = response.bodyAsText()
                 if (body.isNotEmpty()) output(body, code != 0)
                 CliStreamFrame.Exit(checkNotNull(code))
             }
@@ -196,9 +261,8 @@ internal suspend fun postCli(
         when (segment) {
             is CliStreamFrame.Exit -> return segment.code
             is CliStreamFrame.Reconnect -> {
-                segmentRequest = CliRequest(args = segment.resumeArgs, tty = request.tty)
-                // The args identify the server-side wait/deadline. Do not invent a timeout
-                // option or reset the local budget on subsequent segments.
+                segmentRequest = CliInvocation.Resume(segment.cursor)
+                // Honor the existing wait budget without resetting it on subsequent segments.
                 segment.remainingMs?.let { remaining ->
                     val nextDeadline = clock.markNow() + remaining.milliseconds
                     val nextReceiptDeadline = nextDeadline + ResumeReceiptGrace
@@ -212,31 +276,6 @@ internal suspend fun postCli(
         }
     }
 }
-
-private val BuiltInCliNamespaces: Set<String> = setOf(
-    "acp",
-    "agent",
-    "ask",
-    "auth",
-    "daemon",
-    "environment",
-    "event",
-    "image",
-    "mcp",
-    "provider",
-    "schedule",
-    "search",
-    "session",
-    "terminal",
-    "tool",
-    "tui",
-    "web",
-)
-
-private fun isMcpToolInvocation(args: List<String>): Boolean =
-    args.size >= 2 &&
-        !args[0].startsWith("-") &&
-        args[0] !in BuiltInCliNamespaces
 
 private val ResumeReceiptGrace: Duration = 5.seconds
 
@@ -263,7 +302,6 @@ private suspend fun readCliStream(
     summary: String,
     credential: String,
     output: (text: String, error: Boolean) -> Unit,
-    writeFile: suspend (CliStreamFrame.FileOutput) -> Path,
 ): CliStreamFrame {
     val channel = receiveCliStreamPart(summary, credential) { response.bodyAsChannel() }
     while (true) {
@@ -271,7 +309,6 @@ private suspend fun readCliStream(
             is CliStreamFrame.Exit, is CliStreamFrame.Reconnect -> return frame
             is CliStreamFrame.Stdout -> output(frame.text, false)
             is CliStreamFrame.Stderr -> output(frame.text, true)
-            is CliStreamFrame.FileOutput -> output("${writeFile(frame)}\n", false)
         }
     }
 }

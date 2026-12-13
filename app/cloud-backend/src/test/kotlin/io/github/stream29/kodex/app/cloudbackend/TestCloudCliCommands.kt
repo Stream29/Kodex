@@ -4,7 +4,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliMcpServerDetail
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessHttpPrefix
-import io.github.stream29.kodex.backend.http.CliRequest
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
+import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.openai.CallToolResult
@@ -39,12 +40,13 @@ internal class TestCloudCliCommands(
     suspend fun run(vararg args: String, source: SessionSpawnSource? = null): TestCloudCliReply {
         val response = client.post(baseUrl + BusinessHttpPrefix + CliWireProtocol.Path) {
             bearerAuth(bearer)
+            header(BusinessProtocolHeader, TestBusinessProtocolVersion)
             source?.let {
                 header(CliWireProtocol.AgentIdHeader, it.agentId.value.toString())
                 header(CliWireProtocol.InvocationIdHeader, it.invocationId)
             }
             contentType(ContentType.Application.Json)
-            setBody(CliWireProtocol.encodeRequest(CliRequest(args.toList(), tty = false)))
+            setBody(CliWireProtocol.encodeRequest(CliInvocation.Command(args.toList(), tty = false)))
         }
         return TestCloudCliReply(
             response.status,

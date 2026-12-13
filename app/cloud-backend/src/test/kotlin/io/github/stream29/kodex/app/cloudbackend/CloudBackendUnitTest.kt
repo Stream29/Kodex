@@ -11,7 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.rpc.models.OAuthTarget
@@ -513,6 +513,7 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
     }
 
     test("ContentNegotiation, RequestBodyLimit, NoStoreHeadersPlugin, and RpcProtocolVersionPlugin enforce wire contracts") {
+        var cliHandled = 0
         testApplication {
             application {
                 installCloudJsonAndStatusPages()
@@ -534,9 +535,19 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
                     }
                     route("/rpc/v1") {
                         install(NoStoreHeadersPlugin)
-                        install(RpcProtocolVersionPlugin)
+                        install(RpcProtocolVersionPlugin) { protocolVersion = TestBusinessProtocolVersion }
                         get {
                             call.respond(HttpStatusCode.OK, CloudErrorResponse("ok"))
+                        }
+                    }
+                    route("/api/cli") {
+                        install(RpcProtocolVersionPlugin) {
+                            protocolVersion = TestBusinessProtocolVersion
+                            requireHeader = true
+                        }
+                        post {
+                            cliHandled++
+                            call.respond(HttpStatusCode.NoContent)
                         }
                     }
                 }
@@ -561,12 +572,29 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
             assertEquals("no-store", badProtoQuery.headers[HttpHeaders.CacheControl])
 
             val badProtoHeader = client.get("/rpc/v1") {
-                header("X-Kodex-Protocol", "0.0.1")
+                header(BusinessProtocolHeader, "0.0.1")
             }
             assertEquals(HttpStatusCode.UpgradeRequired, badProtoHeader.status)
 
-            val okProto = client.get("/rpc/v1?protocol=$BackendBusinessProtocol")
+            val okProto = client.get("/rpc/v1?protocol=$TestBusinessProtocolVersion")
             assertEquals(HttpStatusCode.OK, okProto.status)
+
+            val cliUrl = "/api/cli?protocol=$TestBusinessProtocolVersion"
+            val queryOnly = client.post(cliUrl)
+            assertEquals(HttpStatusCode.UpgradeRequired, queryOnly.status)
+            assertEquals("no-store", queryOnly.headers[HttpHeaders.CacheControl])
+            assertEquals(HttpStatusCode.UpgradeRequired, client.post(cliUrl) {
+                header(BusinessProtocolHeader, "0.0.1")
+            }.status)
+            assertEquals(HttpStatusCode.UpgradeRequired, client.post(cliUrl) {
+                header(BusinessProtocolHeader, TestBusinessProtocolVersion)
+                header(BusinessProtocolHeader, TestBusinessProtocolVersion)
+            }.status)
+            assertEquals(0, cliHandled)
+            assertEquals(HttpStatusCode.NoContent, client.post("/api/cli") {
+                header(BusinessProtocolHeader, TestBusinessProtocolVersion)
+            }.status)
+            assertEquals(1, cliHandled)
         }
     }
 

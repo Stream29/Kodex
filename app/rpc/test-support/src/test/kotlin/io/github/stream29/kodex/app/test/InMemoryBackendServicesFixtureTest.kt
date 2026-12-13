@@ -130,7 +130,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                 ) { backend ->
                     // Stateless: zero resident sessions.
                     assertTrue(backend.sessionRepository.openSessions.value.isEmpty())
-                    val httpClient = businessHttpClient(inMemoryBackendBusinessTransport(backend))
+                    val httpClient = businessHttpClient("9.8.7", inMemoryBackendBusinessTransport(backend))
                     val global = httpGlobalBusiness(httpClient, httpOAuthAttemptBusiness(httpClient))
                     val agent = httpAgentBusiness(httpClient, httpAgentPreview(httpClient))
                     val stateless = httpStatelessAgentBusiness(httpClient)
@@ -248,7 +248,7 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                     },
                     createClient = { client },
                 ) { backend ->
-                    val httpClient = businessHttpClient(inMemoryBackendBusinessTransport(backend))
+                    val httpClient = businessHttpClient("9.8.7", inMemoryBackendBusinessTransport(backend))
                     val global = httpGlobalBusiness(httpClient, httpOAuthAttemptBusiness(httpClient))
                     val stateless = httpStatelessAgentBusiness(httpClient)
 

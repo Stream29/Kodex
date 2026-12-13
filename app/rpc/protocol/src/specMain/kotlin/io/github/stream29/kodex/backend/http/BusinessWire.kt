@@ -13,7 +13,7 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
 public const val BusinessHttpPrefix: String = "/api"
-/** Request header carrying BackendBusinessProtocol. */
+/** Request header carrying the client's Kodex release version for business compatibility. */
 public const val BusinessProtocolHeader: String = "X-Kodex-Protocol"
 public const val BusinessJsonContentType: String = "application/json"
 public const val BusinessSseContentType: String = "text/event-stream; charset=utf-8"

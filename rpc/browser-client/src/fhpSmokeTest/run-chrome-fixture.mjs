@@ -14,6 +14,7 @@ const record = Object.fromEntries((await readFile(manifestFile, 'utf8')).trimEnd
     return [line.slice(0, i), line.slice(i + 1)];
 }));
 if (!/^http:\/\/127\.0\.0\.1:[0-9]+$/.test(record.url) || !record.operator) throw Error('Not an isolated fixture');
+if (!record.business_protocol) throw Error('Missing fixture business protocol');
 const testFile = 'Kodex-rpc-browser-client-test.mjs';
 const staticDir = join(record.web_root, 'fhp03-test');
 const profile = await mkdtemp(join(tmpdir(), 'fhp03-chrome-'));
@@ -133,11 +134,12 @@ try {
         });
         if (!r.ok) return false;
         const session = await r.json();
-        return session.authenticated === true && session.business_protocol === '0.17.0';
+        return session.authenticated === true && session.business_protocol === ${JSON.stringify(record.business_protocol)};
     })()`);
     if (!loggedIn) throw Error('Standalone fixture Cookie login failed');
     await send('Runtime.addBinding', { name: 'fhpExternalControl' });
     const registered = await evaluate(`(async () => {
+        globalThis.fhpProtocolVersion = ${JSON.stringify(record.business_protocol)};
         const pending = new Map();
         let seq = 0;
         globalThis.fhpControl = action => new Promise((resolve, reject) => {
@@ -201,7 +203,7 @@ try {
     }
     if ([...requests.values()].some(item => item.bearer)) throw Error('Browser unexpectedly sent a business Bearer credential');
     if ([...requests.values()].some(item => item.nonce !== item.command)) throw Error('Browser command nonce header placement mismatch');
-    if ([...requests.values()].some(item => item.business && item.version !== '0.17.0')) throw Error('Browser business protocol header mismatch');
+    if ([...requests.values()].some(item => item.business && item.version !== record.business_protocol)) throw Error('Browser business protocol header mismatch');
     if (protocols.size !== 1 || !protocols.has('http/1.1')) throw Error('Expected real HTTP/1.1 exchanges');
     console.log(`ChromeHeadless business protocol: ${[...protocols].join(',')}; direct Netty origin; ${requests.size} API requests`);
     if (results.some(row => row.failure)) process.exitCode = 1;

@@ -12,7 +12,6 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.grantReadOnlySqlRole
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -186,7 +185,7 @@ val cloudEnvironmentConnectAssetsTest by testSuite(compartment = { TestCompartme
                 val decoded = Json.decodeFromString<EnvironmentCliManifest>(body.decodeToString())
                 assertEquals(1, decoded.schemaVersion)
                 assertEquals("0.9.1", decoded.version)
-                assertEquals(BackendBusinessProtocol, decoded.businessProtocol)
+                assertEquals(decoded.version, decoded.businessProtocol)
                 assertEquals(setOf("linux-x64", "windows-x64"), decoded.targets.keys)
                 val linux = decoded.targets.getValue("linux-x64")
                 assertEquals("$EnvironmentCliDownloadPrefix/$core", linux.core.path)
@@ -241,7 +240,7 @@ val cloudEnvironmentConnectAssetsTest by testSuite(compartment = { TestCompartme
                 routing {
                     installCloudEnvironmentConnectRoutes(
                         CloudBackendServerConfig(insecureHttp = true), TrustedProxyAllowlist(emptyList()), null,
-                        CloudCliAssetService(null, null),
+                        CloudCliAssetService(null, null, TestBusinessProtocolVersion),
                     )
                 }
             }
@@ -346,6 +345,7 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                             },
                         ) { services ->
                             withCloudBackendServer(
+                                protocolVersion = TestBusinessProtocolVersion,
                                 config = CloudBackendServerConfig(host = "127.0.0.1", port = 0, insecureHttp = true),
                                 database = database,
                                 tokenStore = tokenStore,
@@ -364,7 +364,7 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                                     install(WebSockets)
                                 }
                                 try {
-                                    withBearerBusinessHttpClient(baseUrl, operatorToken, { HttpClient(CIO, it) }) { businessClient ->
+                                    withBearerBusinessHttpClient(baseUrl, operatorToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { businessClient ->
                                         val global = httpGlobalBusiness(businessClient, ConnectNoOAuth)
                                         val issued = global.createEnvironmentConnectCommand(
                                             EnvironmentConnectRequest(displayName = "Remote Studio", foreground = true),
@@ -402,7 +402,7 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                                         assertTrue(redeemed.clientToken.isNotBlank())
 
                                         // 1:1 paired clientToken authenticates as FrontendClient on frontend business routes
-                                        withBearerBusinessHttpClient(baseUrl, redeemed.clientToken, { HttpClient(CIO, it) }) { pairedHttp ->
+                                        withBearerBusinessHttpClient(baseUrl, redeemed.clientToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { pairedHttp ->
                                             val pairedGlobal = httpGlobalBusiness(pairedHttp, ConnectNoOAuth)
                                             assertNotNull(pairedGlobal.getEnvironments())
                                         }
@@ -414,7 +414,7 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                                             setBody("{}")
                                         }
                                         assertEquals(HttpStatusCode.Forbidden, forbiddenRaw.status)
-                                        withBearerBusinessHttpClient(baseUrl, redeemed.agentToken, { HttpClient(CIO, it) }) { agentHttp ->
+                                        withBearerBusinessHttpClient(baseUrl, redeemed.agentToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { agentHttp ->
                                             val agentGlobal = httpGlobalBusiness(agentHttp, ConnectNoOAuth)
                                             assertFailsWith<BusinessCallException> {
                                                 agentGlobal.createEnvironmentConnectCommand(EnvironmentConnectRequest())
@@ -462,7 +462,7 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                                                         checkNotNull(online.connectionGeneration),
                                                     ),
                                                 )
-                                                withBearerBusinessHttpClient(baseUrl, cliCred.plaintextToken, { HttpClient(CIO, it) }) { cliHttp ->
+                                                withBearerBusinessHttpClient(baseUrl, cliCred.plaintextToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { cliHttp ->
                                                     val cliGlobal = httpGlobalBusiness(cliHttp, ConnectNoOAuth)
                                                     assertTrue(cliGlobal.getEnvironments().any { it.environmentId == redeemed.environmentId })
                                                     val cliIssued = cliGlobal.createEnvironmentConnectCommand(
@@ -483,7 +483,7 @@ val cloudEnvironmentConnectIntegrationTest by testSuite(
                                         }
 
                                         // Revoking the environment also revokes its 1:1 paired clientToken, while unbound operatorToken remains valid
-                                        withBearerBusinessHttpClient(baseUrl, redeemed.clientToken, { HttpClient(CIO, it) }) { revokedClientHttp ->
+                                        withBearerBusinessHttpClient(baseUrl, redeemed.clientToken, TestBusinessProtocolVersion, { HttpClient(CIO, it) }) { revokedClientHttp ->
                                             val revokedClientGlobal = httpGlobalBusiness(revokedClientHttp, ConnectNoOAuth)
                                             assertFailsWith<BusinessCallException> {
                                                 revokedClientGlobal.getEnvironments()

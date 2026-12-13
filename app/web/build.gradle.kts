@@ -50,6 +50,15 @@ kotlin {
 }
 
 val releaseVersion = kodexReleaseVersion
+val generateWebVersion = tasks.register<GenerateKodexVersion>("generateWebVersion") {
+    applicationVersion.set(releaseVersion)
+    packageName.set("io.github.stream29.kodex.app.web")
+    outputFile.set(layout.buildDirectory.file("generated/version/WebVersion.kt"))
+}
+kotlin.sourceSets.named("wasmJsMain") {
+    kotlin.srcDir(generateWebVersion.map { it.outputFile.get().asFile.parentFile })
+}
+
 val webVersion = tasks.register("webVersion") {
     val directory = layout.buildDirectory.dir("generated/web-version")
     val applicationVersion = releaseVersion

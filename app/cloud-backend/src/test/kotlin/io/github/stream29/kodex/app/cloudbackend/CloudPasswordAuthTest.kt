@@ -76,6 +76,7 @@ val cloudPasswordAuthTest by testSuite(compartment = { TestCompartment.RealTime 
                     installCloudJsonAndStatusPages()
                     routing {
                         installCloudPasswordRoutes(
+                            TestBusinessProtocolVersion,
                             CloudBackendServerConfig(publicBaseUrl = "https://kodex.test", insecureHttp = true),
                             TrustedProxyAllowlist(emptyList()), db, tokens, registry, auth, BackendInstanceId("test"),
                         )

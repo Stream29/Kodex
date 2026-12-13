@@ -1,12 +1,11 @@
 package io.github.stream29.kodex.integrationtest
 
+import io.github.stream29.kodex.backend.http.BusinessProtocolHeader
+import io.github.stream29.kodex.backend.http.CliInvocation
+import io.github.stream29.kodex.backend.http.CliWireProtocol
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.put
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -36,6 +35,7 @@ internal data class T21bCliResult(val exitCode: Int, val stdout: String, val std
 internal class T21bBackendFixture : AutoCloseable {
     private val root = generateSequence(Path.of("").absolute()) { it.parent }
         .first { it.resolve("settings.gradle.kts").exists() }
+    val protocolVersion = root.resolve("version.txt").readText().trim()
     private val jar = artifact("KODEX_T21B_BACKEND_JAR", "app/cloud-backend/build/libs", "-dev.jar")
     val cliBin = artifact("KODEX_T21B_CLI", "app/cli/build/bin/macosArm64/releaseExecutable", ".kexe")
     private val id = "kodex-t21b-${UUID.randomUUID()}"
@@ -113,10 +113,16 @@ internal class T21bBackendFixture : AutoCloseable {
         command(backendCommand("user", "init", "--username", "admin", "--password-stdin"), "$password\n", backendEnv).ok()
     }
 
-    fun requestBuilder(path: String, token: String? = deviceToken, cookie: String? = null): HttpRequest.Builder {
+    fun requestBuilder(
+        path: String,
+        token: String? = deviceToken,
+        cookie: String? = null,
+        version: String? = protocolVersion,
+    ): HttpRequest.Builder {
         require(path.startsWith("/") && !path.startsWith("//"))
         return HttpRequest.newBuilder(URI.create(baseUrl + path)).timeout(Duration.ofSeconds(150))
-            .header("X-Kodex-Protocol", "0.17.0").apply {
+            .apply {
+                if (version != null) header(BusinessProtocolHeader, version)
                 if (token != null) header("Authorization", "Bearer $token")
                 if (cookie != null) header("Cookie", cookie)
             }
@@ -139,10 +145,7 @@ internal class T21bBackendFixture : AutoCloseable {
 
     fun cliRequest(vararg args: String): HttpRequest.Builder =
         requestBuilder("/api/cli").header("Content-Type", "application/json").POST(
-            HttpRequest.BodyPublishers.ofString(buildJsonObject {
-                put("args", JsonArray(args.map(::JsonPrimitive)))
-                put("tty", false)
-            }.toString()),
+            HttpRequest.BodyPublishers.ofByteArray(CliWireProtocol.encodeRequest(CliInvocation.Command(args.toList(), tty = false))),
         )
 
     fun restart() {

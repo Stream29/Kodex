@@ -2,6 +2,13 @@
 
 package io.github.stream29.kodex.app.cloudbackend.cli.streaming
 
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import kotlin.test.assertContentEquals
+import io.github.stream29.kodex.backend.http.CliResumeCursor
+import io.github.stream29.kodex.backend.http.CliOAuthResumeTarget
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliMediaGateway
+import io.github.stream29.kodex.app.cloudbackend.cli.core.RecordingCliMediaFiles
+import io.github.stream29.kodex.app.cloudbackend.cli.core.operatorContext
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -9,7 +16,7 @@ import io.github.stream29.kodex.app.cloudbackend.BusinessCredential
 import io.github.stream29.kodex.app.cloudbackend.BusinessCredentialKey
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
 import io.github.stream29.kodex.app.cloudbackend.CallerIdentity
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCommandRegistry
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliContext
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliEngine
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
@@ -17,8 +24,7 @@ import io.github.stream29.kodex.app.cloudbackend.cli.core.FakeCliCoreBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.core.agentContext
 import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
-import io.github.stream29.kodex.backend.http.CliInputFile
-import io.github.stream29.kodex.backend.http.CliRequest
+import io.github.stream29.kodex.backend.http.CliInvocation
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
@@ -58,7 +64,6 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.boolean
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.io.encoding.Base64
 import kotlin.test.assertContains
@@ -133,7 +138,7 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         for (context in listOf(operatorCtx(args), agentContext(FakeCliCoreBackend.SampleHost, args))) {
             val conflict = assertIs<CliResult.Text>(engine.execute(context))
             assertEquals(2, conflict.exitCode)
-            assertContains(conflict.body, "--label cannot be combined with --relogin.")
+            assertContains(conflict.body, "--label, --relogin are mutually exclusive.")
         }
         assertTrue(oauth.startedTargets.isEmpty())
     }
@@ -309,15 +314,15 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         assertEquals(2, seg1Frames.size)
         assertIs<CliStreamFrame.Stderr>(seg1Frames[0])
         val reconnect = assertIs<CliStreamFrame.Reconnect>(seg1Frames[1])
-        assertEquals(listOf("mcp", "add", "rec-mcp", "--oauth", "--resume-attempt", recRef.value), reconnect.resumeArgs)
+        assertEquals(CliResumeCursor.OAuthAttempt(recRef.value, CliOAuthResumeTarget.McpAdd("rec-mcp")), reconnect.cursor)
         assertTrue(oauthReconnect.releasedRefs.isEmpty(), "Segment reconnect must NOT release pending OAuth attempt")
         assertEquals(1, oauthReconnect.settingsCasCount)
         assertEquals(1, oauthReconnect.startedTargets.size)
 
-        // Now complete attempt and resume using exact server-issued resumeArgs
+        // Complete the attempt and reconnect with the server-issued cursor.
         recState.value = OAuthAttemptState.Committed
         val seg2 = assertIs<CliResult.Stream>(
-            reconnectEngine.execute(operatorCtx(reconnect.resumeArgs)),
+            reconnectEngine.execute(operatorContext(CliInvocation.Resume(reconnect.cursor))),
         )
         val seg2Frames = seg2.frames.toList()
         assertEquals(2, seg2Frames.size)
@@ -337,7 +342,7 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         )
         oauth.statesByRef[ref] = MutableStateFlow<OAuthAttemptState>(OAuthAttemptState.WaitingForCallback)
 
-        val registry = CliCommandRegistry()
+        val registry = CliHandlers()
         registry.registerCliOAuthCommands(oauth, segmentDuration = 120.milliseconds, keepaliveInterval = 30.milliseconds)
         val engine = CliEngine(registry)
 
@@ -368,128 +373,74 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
     }
 
     // =========================================================================
-    // 2. kodex image: bounded input_files only -> file_output, zero host disk I/O
-    // =========================================================================
+    // 2. kodex image: Daemon VFS requests and path-only output
+    // ==========================================================================
 
-    test("kodex image consumes only uploaded input_files bytes, never reads cloud host disk paths, and emits file_output") {
-        // Create a REAL file on the host disk with secret sentinel bytes to prove the server NEVER reads it.
-        val hostSecretFile = Files.createTempFile("kodex-host-secret-", ".png")
-        try {
-            Files.write(hostSecretFile, "CLOUD_HOST_SECRET_DISK_BYTES_MUST_NEVER_BE_READ".encodeToByteArray())
-
-            val fakePngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02)
-            val fakeJpegBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x10)
-            val generatedPngBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x7F, 0x42)
-
-            var capturedAgentId: AgentId? = null
-            var capturedArgs: ImageGenToolArguments? = null
-            val imageBackend = CliImageBackend { agentId, args ->
-                capturedAgentId = agentId
-                capturedArgs = args
-                GeneratedImagePayload(
-                    base64 = Base64.Default.encode(generatedPngBytes),
-                    mimeType = "image/png",
-                )
-            }
-
-            val engine = buildStreamingEngine(image = imageBackend)
-            val result = assertIs<CliResult.Stream>(
-                engine.execute(
-                    operatorCtx(
-                        args = listOf(
-                            "image",
-                            "-p", "blend these two references",
-                            "-i", hostSecretFile.toAbsolutePath().toString(),
-                            "--image", "/etc/passwd",
-                            "-a", "42",
-                        ),
-                        inputFiles = listOf(
-                            CliInputFile(Base64.Default.encode(fakePngBytes)),
-                            CliInputFile(Base64.Default.encode(fakeJpegBytes)),
-                        ),
-                    ),
-                ),
-            )
-
-            val frames = result.frames.toList()
-            assertEquals(2, frames.size)
-            val fileOut = assertIs<CliStreamFrame.FileOutput>(frames[0])
-            assertEquals("image.png", fileOut.suggestedFileName)
-            assertEquals("image/png", fileOut.mediaType)
-            assertEquals(Base64.Default.encode(generatedPngBytes), fileOut.dataBase64)
-            assertEquals(CliStreamFrame.Exit(0), frames[1])
-
-            assertEquals(AgentId(42), capturedAgentId)
-            val args = assertNotNull(capturedArgs)
-            assertNull(args.referencedImagePaths, "Backend must NEVER forward host filesystem paths")
-            assertEquals(2, args.referencedImages.size)
-            assertEquals(Base64.Default.encode(fakePngBytes), args.referencedImages[0].base64)
-            assertEquals("image/png", args.referencedImages[0].mimeType)
-            assertEquals("input-1.png", args.referencedImages[0].fileName)
-            assertEquals(Base64.Default.encode(fakeJpegBytes), args.referencedImages[1].base64)
-            assertEquals("image/jpeg", args.referencedImages[1].mimeType)
-            assertEquals("input-2.jpg", args.referencedImages[1].fileName)
-            // Verify host secret bytes never entered the backend payload
-            assertFalse(args.referencedImages.any {
-                Base64.Default.decode(it.base64).decodeToString().contains("CLOUD_HOST_SECRET")
-            })
-        } finally {
-            Files.deleteIfExists(hostSecretFile)
-        }
+    test("kodex image uses explicit destination, recognizes Windows drives and per-file environments, and returns the saved path") {
+        val core = FakeCliCoreBackend()
+        val defaultId = EnvironmentId("env-raw-1")
+        val referenceId = EnvironmentId("reference-env")
+        core.environments += core.environments.first { it.environmentId == defaultId }.copy(
+            environmentId = referenceId, displayName = "reference",
+        )
+        val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte())
+        val windowsPath = "C:\\Images\\ref.png"
+        val files = RecordingCliMediaFiles { _, path, _ -> if (path == windowsPath) png else jpeg }
+        var captured: ImageGenToolArguments? = null
+        val engine = buildStreamingEngine(media = CliMediaGateway(core, files), image = CliImageBackend { agent, args ->
+            assertEquals(AgentId(42), agent)
+            captured = args
+            GeneratedImagePayload("AQID")
+        })
+        val result = assertIs<CliResult.Text>(engine.execute(operatorCtx(listOf(
+            "image", "-p", "edit", "-a", "42", "-e", "reference",
+            "-i", windowsPath, "-i", "workstation:input.jpg", "-i", "c:/Images/slash.png",
+        ))))
+        assertEquals(0, result.exitCode)
+        assertEquals(
+            listOf(referenceId to windowsPath, defaultId to "input.jpg", referenceId to "c:/Images/slash.png"),
+            files.reads.map { it.target.environmentId to it.path },
+        )
+        assertTrue(files.reads.all { it.target.workingDirectory == "~" })
+        assertEquals(listOf(10L * 1024 * 1024, 10L * 1024 * 1024 - png.size, 10L * 1024 * 1024 - png.size - jpeg.size),
+            files.reads.map { it.maxBytes })
+        val arguments = assertNotNull(captured)
+        assertNull(arguments.referencedImagePaths)
+        assertEquals(listOf("image/png", "image/jpeg", "image/jpeg"), arguments.referencedImages.map { it.mimeType })
+        val saved = files.writes.single()
+        assertEquals(referenceId, saved.target.environmentId)
+        assertTrue(saved.path.startsWith("media/generated/global/") && saved.path.endsWith("-image.png"))
+        assertContentEquals(byteArrayOf(1, 2, 3), saved.bytes)
+        assertEquals("/daemon-kodex-home/${saved.path}\n", result.body)
     }
 
-    test("kodex image rejects host path without input_files, extra input_files, count overflow, and provider failures") {
-        val hostFile = Files.createTempFile("kodex-no-upload-", ".png")
-        try {
-            Files.write(hostFile, byteArrayOf(1, 2, 3, 4))
-            var backendCalls = 0
-            var failProvider = false
-            val imageBackend = CliImageBackend { _, _ ->
-                backendCalls++
-                if (failProvider) throw CliImageFailure("upstream 502", HttpStatusCode.BadGateway)
-                GeneratedImagePayload(base64 = Base64.Default.encode(byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)))
-            }
-            val engine = buildStreamingEngine(image = imageBackend)
-
-            // 1. -i pointing to real host file with NO uploaded input_files -> rejected (exit 2), zero backend calls
-            val missingUpload = assertIs<CliResult.Text>(
-                engine.execute(operatorCtx(listOf("image", "-p", "edit", "-i", hostFile.toAbsolutePath().toString()))),
-            )
-            assertEquals(2, missingUpload.exitCode)
-            assertContains(missingUpload.body, "never reads host filesystem paths")
-            assertEquals(0, backendCalls)
-
-            // 2. Extra uploaded input_files without matching -i -> rejected (exit 2)
-            val extraUpload = assertIs<CliResult.Text>(
-                engine.execute(
-                    operatorCtx(
-                        args = listOf("image", "-p", "generate"),
-                        inputFiles = listOf(CliInputFile(Base64.Default.encode(byteArrayOf(1, 2, 3)))),
-                    ),
-                ),
-            )
-            assertEquals(2, extraUpload.exitCode)
-            assertEquals(0, backendCalls)
-
-            // 3. Exceeding CliImageMaxReferenceImages -> rejected (exit 2)
-            val tooManyArgs = buildList {
-                add("image"); add("-p"); add("too many")
-                repeat(CliImageMaxReferenceImages + 1) { add("-i"); add("img-$it.png") }
-            }
-            val tooManyFiles = List(CliImageMaxReferenceImages + 1) { CliInputFile(Base64.Default.encode(byteArrayOf(1, 2, 3))) }
-            val tooMany = assertIs<CliResult.Text>(engine.execute(operatorCtx(tooManyArgs, inputFiles = tooManyFiles)))
-            assertEquals(2, tooMany.exitCode)
-            assertEquals(0, backendCalls)
-
-            // 4. Provider failure -> clean exit 1 (BadGateway)
-            failProvider = true
-            val failed = assertIs<CliResult.Text>(engine.execute(operatorCtx(listOf("image", "-p", "generate"))))
-            assertEquals(1, failed.exitCode)
-            assertEquals(HttpStatusCode.BadGateway, failed.status)
-            assertEquals(1, backendCalls)
-        } finally {
-            Files.deleteIfExists(hostFile)
-        }
+    test("kodex image uses the sole online environment and bounds VFS reads before generation") {
+        val core = FakeCliCoreBackend()
+        val files = RecordingCliMediaFiles { _, _, _ -> null }
+        var backendCalls = 0
+        val engine = buildStreamingEngine(media = CliMediaGateway(core, files), image = CliImageBackend { _, _ ->
+            backendCalls++
+            GeneratedImagePayload("AQID")
+        })
+        suspend fun run(vararg args: String) = assertIs<CliResult.Text>(engine.execute(operatorCtx(args.toList())))
+        assertEquals(0, run("image", "-p", "generate").exitCode)
+        assertEquals("env-raw-1", files.writes.single().target.environmentId.value)
+        assertEquals("~", files.writes.single().target.workingDirectory)
+        val tooLarge = run("image", "-p", "edit", "-i", "large.png")
+        assertEquals(2, tooLarge.exitCode)
+        assertContains(tooLarge.body, "combined")
+        assertEquals(10L * 1024 * 1024, files.reads.single().maxBytes)
+        val tooMany = run("image", "-p", "edit", *List(CliImageMaxReferenceImages + 1) {
+            listOf("-i", "image-$it.png")
+        }.flatten().toTypedArray())
+        assertEquals(2, tooMany.exitCode)
+        assertEquals(1, files.reads.size)
+        assertEquals(1, backendCalls)
+        core.environments.clear()
+        val offline = run("image", "-p", "generate")
+        assertEquals(HttpStatusCode.ServiceUnavailable, offline.status)
+        assertContains(offline.body, "No online execution environment")
     }
 
     test("kodex image --gif forwards GIF options, validates flags, and emits image.gif") {
@@ -502,28 +453,21 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
                 mimeType = "image/gif",
             )
         }
-        val engine = buildStreamingEngine(image = imageBackend)
+        val files = RecordingCliMediaFiles()
+        val engine = buildStreamingEngine(image = imageBackend, media = CliMediaGateway(FakeCliCoreBackend(), files))
 
         // 1. --gif with defaults
-        val defaultFrames = assertIs<CliResult.Stream>(
+        val defaultOutput = assertIs<CliResult.Text>(
             engine.execute(operatorCtx(listOf("image", "-p", "spinning coin", "--gif"))),
-        ).frames.toList()
-        val defaultFile = assertIs<CliStreamFrame.FileOutput>(defaultFrames[0])
-        assertEquals("image.gif", defaultFile.suggestedFileName)
-        assertEquals("image/gif", defaultFile.mediaType)
-        assertEquals(Base64.Default.encode(gifBytes), defaultFile.dataBase64)
-        assertEquals(CliStreamFrame.Exit(0), defaultFrames[1])
+        )
+        assertTrue(defaultOutput.body.trim().endsWith("-image.gif"))
+        assertContentEquals(gifBytes, files.writes.single().bytes)
         assertEquals(ImageGifOptions(), capturedArgs.last().gif)
 
-        // 2. --gif with explicit frame count and frame duration
-        val customFrames = assertIs<CliResult.Stream>(
-            engine.execute(
-                operatorCtx(
-                    listOf("image", "-p", "wave", "--gif", "--frame-count", "12", "--frame-duration-ms", "120"),
-                ),
-            ),
-        ).frames.toList()
-        assertEquals("image.gif", assertIs<CliStreamFrame.FileOutput>(customFrames[0]).suggestedFileName)
+        val customOutput = assertIs<CliResult.Text>(engine.execute(operatorCtx(
+            listOf("image", "-p", "wave", "--gif", "--frame-count", "12", "--frame-duration-ms", "120"),
+        )))
+        assertTrue(customOutput.body.trim().endsWith("-image.gif"))
         assertEquals(ImageGifOptions(frameCount = 12, frameDurationMs = 120), capturedArgs.last().gif)
 
         // 3. Invalid GIF flag usage -> rejected with exit 2 and zero additional backend calls
@@ -643,7 +587,7 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             delay(500)
             AgentSqlQueryResult(elapsedMillis = 500, columns = listOf("x"), rows = emptyList(), truncated = false, engine = "postgresql")
         }
-        val timeoutRegistry = CliCommandRegistry().apply {
+        val timeoutRegistry = CliHandlers().apply {
             registerCliAgentSqlCommand(
                 backend = slowBackend,
                 queryDeadline = 50.milliseconds,
@@ -730,19 +674,19 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
 
         val engine = buildStreamingEngine(oauth = oauth, oauthSegmentDuration = 40.milliseconds)
 
-        // Segment 1 times out and emits reconnect with --resume-attempt and --relogin
+        // Segment 1 times out and emits a reconnect cursor targeting the existing provider.
         val seg1Frames = assertIs<CliResult.Stream>(
             engine.execute(operatorCtx(listOf("provider", "login", "--relogin", "prov-42"))),
         ).frames.toList()
         assertEquals(2, seg1Frames.size)
         assertContains(assertIs<CliStreamFrame.Stderr>(seg1Frames[0]).text, "RELG-5555")
         val reconnect = assertIs<CliStreamFrame.Reconnect>(seg1Frames[1])
-        assertEquals(listOf("provider", "login", "--resume-attempt", ref.value, "--relogin", "prov-42"), reconnect.resumeArgs)
+        assertEquals(CliResumeCursor.OAuthAttempt(ref.value, CliOAuthResumeTarget.ProviderLogin("prov-42")), reconnect.cursor)
         assertTrue(oauth.releasedRefs.isEmpty())
 
         // Segment 2 resumes same attempt without restarting
         state.value = OAuthAttemptState.Committed
-        val seg2Frames = assertIs<CliResult.Stream>(engine.execute(operatorCtx(reconnect.resumeArgs))).frames.toList()
+        val seg2Frames = assertIs<CliResult.Stream>(engine.execute(operatorContext(CliInvocation.Resume(reconnect.cursor)))).frames.toList()
         val stdoutJson = Json.parseToJsonElement(assertIs<CliStreamFrame.Stdout>(seg2Frames[0]).text).jsonObject
         assertEquals("committed", stdoutJson["status"]?.jsonPrimitive?.content)
         assertEquals("prov-42", stdoutJson["relogin_provider_id"]?.jsonPrimitive?.content)
@@ -770,7 +714,7 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         assertEquals(2, stdioOAuth.exitCode)
     }
 
-    test("SSE wire protocol round-trips OAuth stderr/stdout/reconnect/exit and image file_output/exit frames cleanly") {
+    test("OAuth uses SSE while image generation returns only the saved path") {
         val oauth = FakeCliOAuthBackend()
         val ref = testAttemptRef(8)
         oauth.nextStarted = OAuthAttemptStarted(
@@ -800,20 +744,12 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             assertEquals(oauthFrames[index], CliWireProtocol.decodeSseEvent(event, data))
         }
 
-        // 2. Image file_output SSE frames encode & decode cleanly via CliWireProtocol
-        val imageFrames = assertIs<CliResult.Stream>(
+        val image = assertIs<CliResult.Text>(
             engine.execute(operatorCtx(listOf("image", "-p", "draw a cat"))),
-        ).frames.toList()
-        val encodedImage = imageFrames.map { CliWireProtocol.encodeSseFrame(checkNotNull(it)) }
-        assertContains(encodedImage[0], "event: file_output\n")
-        assertContains(encodedImage[0], Base64.Default.encode(pngBytes))
-        assertContains(encodedImage[1], "event: exit\n")
-        for ((index, raw) in encodedImage.withIndex()) {
-            val lines = raw.trimEnd().lines()
-            val event = lines[0].removePrefix("event: ")
-            val data = lines[1].removePrefix("data: ")
-            assertEquals(imageFrames[index], CliWireProtocol.decodeSseEvent(event, data))
-        }
+        )
+        assertEquals(0, image.exitCode)
+        assertTrue(image.body.trim().endsWith("-image.png"))
+        assertFalse(Base64.Default.encode(pngBytes) in image.body)
 
         // 3. Agent SQL missing RO pool returns 503 + exit code 1 + UNAVAILABLE JSON
         val sqlResp = assertIs<CliResult.Text>(
@@ -837,11 +773,12 @@ private fun buildStreamingEngine(
     oauth: CliOAuthBackend = FakeCliOAuthBackend(),
     oauthSegmentDuration: Duration? = null,
     image: CliImageBackend = CliImageBackend { _, _ -> GeneratedImagePayload("AQID") },
+    media: CliMediaGateway = CliMediaGateway(FakeCliCoreBackend(), RecordingCliMediaFiles()),
     sql: CliAgentSqlBackend = FakeCliAgentSqlBackend(hasReadOnlyPool = true),
 ): CliEngine {
-    val registry = CliCommandRegistry()
+    val registry = CliHandlers()
     registry.registerCliOAuthCommands(oauth, segmentDuration = oauthSegmentDuration)
-    registry.registerCliImageCommand(image)
+    registry.registerCliImageCommand(media, image)
     registry.registerCliAgentSqlCommand(sql)
     return CliEngine(registry)
 }
@@ -849,12 +786,11 @@ private fun buildStreamingEngine(
 private fun operatorCtx(
     args: List<String>,
     stdin: String? = null,
-    inputFiles: List<CliInputFile> = emptyList(),
 ): CliContext = CliContext(
     identity = CallerIdentity.OperatorBearer(
         BusinessCredential(BusinessCredentialKey.Device("op-test"), null, null) { true },
     ),
-    request = CliRequest(args = args, tty = false, stdin = stdin, inputFiles = inputFiles),
+    request = CliInvocation.Command(args = args, tty = false, stdin = stdin),
 )
 
 private class FakeCliOAuthBackend(
@@ -885,6 +821,10 @@ private class FakeCliOAuthBackend(
         startRejection?.let { throw BusinessRejected(it) }
         startedTargets += target
         return nextStarted
+    }
+
+    override suspend fun validateOAuthResume(ref: AttemptRef, target: CliOAuthResumeTarget) {
+        if (ref !in statesByRef) throw BusinessRejected(BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE)
     }
 
     override suspend fun getOAuthAttempt(ref: AttemptRef): OAuthAttemptState =

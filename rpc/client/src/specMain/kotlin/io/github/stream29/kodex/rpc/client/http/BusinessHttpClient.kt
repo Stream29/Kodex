@@ -96,7 +96,7 @@ public class BusinessTransportUnavailable(
     cause: Throwable? = null,
 ) : Exception(message, cause)
 
-public expect fun businessHttpClient(transport: BusinessHttpTransport): BusinessHttpClient
+public expect fun businessHttpClient(protocolVersion: String, transport: BusinessHttpTransport): BusinessHttpClient
 
 /** Observes validated call failures before a domain adapter can translate them. Never retries or changes the outcome. */
 public expect fun BusinessHttpClient.withFailureObserver(onFailure: (BusinessCallException) -> Unit): BusinessHttpClient
@@ -106,6 +106,7 @@ public expect fun BusinessHttpClient.withFailureObserver(onFailure: (BusinessCal
  * scoped to [block] via canonical routes G82 and G83.
  */
 public expect suspend fun <R> withMultiplexedBusinessHttpClient(
+    protocolVersion: String,
     transport: BusinessHttpTransport,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
 ): R

@@ -77,6 +77,7 @@ val cloudPasskeyAuthTest by testSuite(compartment = { TestCompartment.RealTime }
                     installCloudJsonAndStatusPages()
                     routing {
                         installCloudPasskeyRoutes(
+                            TestBusinessProtocolVersion,
                             CloudBackendServerConfig(publicBaseUrl = rp.origin, insecureHttp = true),
                             TrustedProxyAllowlist(emptyList()), db, tokens, registry, auth, backendId,
                         )

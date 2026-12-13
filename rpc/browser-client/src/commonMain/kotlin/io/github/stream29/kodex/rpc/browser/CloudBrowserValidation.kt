@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.browser
 
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
@@ -57,8 +56,8 @@ internal fun canonicalCloudOrigin(origin: String): String {
     return origin
 }
 
-internal fun validateCloudBusinessProtocol(protocol: String) {
-    require(protocol == BackendBusinessProtocol) { CloudProtocolMismatchMessage }
+internal fun validateCloudBusinessProtocol(protocol: String, protocolVersion: String) {
+    require(protocol == protocolVersion) { CloudProtocolMismatchMessage }
 }
 
 internal fun cloudBackendUrlForOnboarding(origin: String, session: CloudSessionStatus): String? =

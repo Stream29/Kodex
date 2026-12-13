@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.rpc.browser
 
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.js.Js
 import io.ktor.client.engine.js.JsError
@@ -64,7 +63,7 @@ private suspend fun readOptionalCloudErrorDetails(response: HttpResponse): Cloud
 private suspend fun readOptionalCloudError(response: HttpResponse): String? =
     readOptionalCloudErrorDetails(response).message
 
-private suspend fun fetchCloudSessionWithClient(http: HttpClient, baseOrigin: String): CloudSessionStatus {
+private suspend fun fetchCloudSessionWithClient(http: HttpClient, baseOrigin: String, protocolVersion: String): CloudSessionStatus {
     return try {
         http.prepareGet("$baseOrigin$CloudSessionPath").execute { reply ->
             when (val status = reply.status.value) {
@@ -82,7 +81,7 @@ private suspend fun fetchCloudSessionWithClient(http: HttpClient, baseOrigin: St
                     parsed?.copy(authenticated = false, hostManagedAuth = parsed.hostManagedAuth || details.hostManagedAuth)
                         ?: CloudSessionStatus(
                             authenticated = false,
-                            businessProtocol = BackendBusinessProtocol,
+                            businessProtocol = protocolVersion,
                             tokenLabel = null,
                             hostManagedAuth = details.hostManagedAuth,
                         )
@@ -114,11 +113,11 @@ private suspend fun fetchCloudSessionWithClient(http: HttpClient, baseOrigin: St
     }
 }
 
-public actual suspend fun fetchCloudSession(origin: String): CloudSessionStatus {
+public actual suspend fun fetchCloudSession(origin: String, protocolVersion: String): CloudSessionStatus {
     val baseOrigin = canonicalCloudOrigin(origin)
     val http = newCloudHttpClient()
     return try {
-        fetchCloudSessionWithClient(http, baseOrigin)
+        fetchCloudSessionWithClient(http, baseOrigin, protocolVersion)
     } finally {
         http.close()
     }

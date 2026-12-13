@@ -27,7 +27,6 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.app.settings.contract.UpdateProviderRequest
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessCommandNonceHeader
@@ -1048,7 +1047,7 @@ private suspend fun GlobalLiveFixture.request(
     cookie?.let {
         header(HttpHeaders.Cookie, it)
         header(HttpHeaders.Origin, origin)
-        header("X-Kodex-Protocol", BackendBusinessProtocol)
+        header("X-Kodex-Protocol", TestBusinessProtocolVersion)
     }
     nonce?.let { header(BusinessCommandNonceHeader, it) }
     body?.let { contentType(ContentType.Application.Json); setBody(it) }

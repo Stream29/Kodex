@@ -126,7 +126,8 @@ public actual class FakeBackendServices internal constructor(
         scope, response, search, globals.backendSettings, globals.acpClientsFlow, globals.environmentsFlow,
         globals::validateDirectory,
     )
-    private val routes = FakeBusinessRoutes().also {
+    private val protocolVersion = "9.8.7"
+    private val routes = FakeBusinessRoutes(protocolVersion).also {
         globals.registerGlobalRoutes(it, kernel)
         kernel.registerAgentRoutes(it)
         it.unary(GlobalBusinessRoutes.startOAuthAttempt) { _, _ -> rejectFakeRoute(BusinessErrorCode.UNAVAILABLE) }
@@ -136,7 +137,8 @@ public actual class FakeBackendServices internal constructor(
         it.unary(GlobalBusinessRoutes.cancelOAuthAttempt) { _, _ -> }
     }
 
-    public actual val client: BusinessHttpClient = businessHttpClient(InMemoryBusinessHttpTransport(routes::respond))
+    public actual val client: BusinessHttpClient =
+        businessHttpClient(protocolVersion, InMemoryBusinessHttpTransport(routes::respond))
     public actual val global: GlobalBusiness = httpGlobalBusiness(client, httpOAuthAttemptBusiness(client))
     public actual val agent: StatelessAgentBusiness = httpStatelessAgentBusiness(client)
     public actual val session: StatelessSessionBusiness = httpStatelessSessionBusiness(client)

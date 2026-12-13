@@ -3,16 +3,16 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.streaming
 
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliArguments
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCommandRegistry
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliJson
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliMcpAddOutput
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliOption
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
 import io.github.stream29.kodex.app.cloudbackend.cli.core.cliJson
 import io.github.stream29.kodex.app.cloudbackend.cli.core.cliUsage
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.CliOAuthResumeTarget
+import io.github.stream29.kodex.backend.http.CliResumeCursor
 import io.github.stream29.kodex.backend.http.CliStreamFrame
+import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.mcp.contract.DefaultMcpOAuthRedirectUri
 import io.github.stream29.kodex.mcp.contract.McpOAuthDraft
 import io.github.stream29.kodex.mcp.contract.McpSecretDraft
@@ -60,6 +60,7 @@ internal interface CliOAuthBackend {
     suspend fun compareAndSetSettings(expect: BackendSettings, update: BackendSettings): Boolean
 
     suspend fun startOAuthAttempt(target: OAuthTarget): OAuthAttemptStarted
+    suspend fun validateOAuthResume(ref: AttemptRef, target: CliOAuthResumeTarget)
     suspend fun getOAuthAttempt(ref: AttemptRef): OAuthAttemptState
     fun observeOAuthAttempt(ref: AttemptRef): Flow<OAuthAttemptState>
     suspend fun releasePendingOAuthAttempt(ref: AttemptRef)
@@ -79,9 +80,9 @@ internal data class CliMcpLoginOutput(
 
 /**
  * Registers streaming OAuth CLI handlers (`provider login`, `mcp add --oauth`, and `mcp login`)
- * onto [CliCommandRegistry].
+ * onto [CliHandlers].
  */
-internal fun CliCommandRegistry.registerCliOAuthCommands(
+internal fun CliHandlers.registerCliOAuthCommands(
     backend: CliOAuthBackend,
     segmentDuration: Duration? = DefaultOAuthSegmentDuration,
     keepaliveInterval: Duration? = DefaultOAuthKeepaliveInterval,
@@ -92,156 +93,66 @@ internal fun CliCommandRegistry.registerCliOAuthCommands(
     require(keepaliveInterval == null || (keepaliveInterval.isPositive() && keepaliveInterval.isFinite())) {
         "keepaliveInterval must be null or positive and finite."
     }
-    registerProviderLoginCommand(backend, segmentDuration, keepaliveInterval)
-    registerMcpOAuthCommands(backend, segmentDuration, keepaliveInterval)
-}
+    fun stream(target: CliOAuthResumeTarget, label: String? = null, existingRef: AttemptRef? = null): CliResult.Stream {
+        val oauthTarget = when (target) {
+            is CliOAuthResumeTarget.ProviderLogin -> OAuthTarget.OpenAi(
+                target.reloginProviderId?.let { OpenAiOAuthTarget.Relogin(it) } ?: OpenAiOAuthTarget.CreateNew(label),
+            )
+            is CliOAuthResumeTarget.McpLogin -> OAuthTarget.Mcp(target.serverName)
+            is CliOAuthResumeTarget.McpAdd -> OAuthTarget.Mcp(target.serverName)
+        }
+        val mcpName = (oauthTarget as? OAuthTarget.Mcp)?.serverName
+        return streamOAuthAttempt(
+            backend = backend,
+            target = oauthTarget,
+            existingRef = existingRef,
+            subjectLabel = if (mcpName == null) "ChatGPT OAuth sign-in" else "MCP OAuth login for '$mcpName'",
+            unconfirmedHint = if (mcpName == null) "check 'kodex provider list'" else "check 'kodex mcp status $mcpName'",
+            segmentDuration = segmentDuration,
+            keepaliveInterval = keepaliveInterval,
+            resumeTarget = target,
+            committedStdout = {
+                when (target) {
+                    is CliOAuthResumeTarget.ProviderLogin -> cliJson(
+                        CliProviderLoginOutput.serializer(), CliProviderLoginOutput("committed", target.reloginProviderId),
+                    )
+                    is CliOAuthResumeTarget.McpLogin -> cliJson(
+                        CliMcpLoginOutput.serializer(), CliMcpLoginOutput(target.serverName, "committed"),
+                    )
+                    is CliOAuthResumeTarget.McpAdd -> cliJson(
+                        CliMcpAddOutput.serializer(),
+                        CliMcpAddOutput(target.serverName, "streamable_http", enabled = true, oauthEnabled = true),
+                    )
+                }.body
+            },
+        )
+    }
 
-private fun CliCommandRegistry.registerProviderLoginCommand(
-    backend: CliOAuthBackend,
-    segmentDuration: Duration?,
-    keepaliveInterval: Duration?,
-) {
-    group("provider", summary = "Manage configured LLM and tool Providers (ChatGPT OAuth and Codex API relays).")
-
-    streaming(
-        "provider", "login",
-        summary = "Add a new ChatGPT OAuth Provider or re-login an existing one via Device Code Flow.",
-        options = listOf(
-            CliOption("--label", "LABEL", "Optional unique label for a newly created ChatGPT OAuth Provider."),
-            CliOption("--relogin", "ID", "Re-authenticate an existing ChatGPT OAuth Provider ID instead of creating a new entry."),
-            CliOption("--resume-attempt", "REF", "Resume observing an existing OAuth attempt after SSE reconnect."),
-        ),
-    ) { args ->
-        args.operands(0)
-
-        val resumeRef = parseOptionalAttemptRef(args)
+    resumeOAuth = { cursor ->
+        val ref = try {
+            AttemptRef(cursor.attemptRef)
+        } catch (_: IllegalArgumentException) {
+            cliUsage("Invalid OAuth attempt reference.")
+        }
+        backend.validateOAuthResume(ref, cursor.target)
+        stream(cursor.target, existingRef = ref)
+    }
+    command(CliCommandId.ProviderLogin) { args ->
         val label = args.option("--label")?.trim()?.also {
             if (it.isEmpty()) cliUsage("Provider label must not be blank.")
         }
         val reloginId = args.option("--relogin")?.trim()?.also {
             if (it.isEmpty()) cliUsage("Provider ID must not be blank.")
         }
-        if (label != null && reloginId != null) {
-            cliUsage("--label cannot be combined with --relogin.")
-        }
-        if (resumeRef != null && label != null) {
-            cliUsage("--resume-attempt cannot be combined with --label.")
-        }
-
-        val target = OAuthTarget.OpenAi(
-            reloginId?.let { OpenAiOAuthTarget.Relogin(it) } ?: OpenAiOAuthTarget.CreateNew(label = label),
-        )
-
-        streamOAuthAttempt(
-            backend = backend,
-            target = target,
-            existingRef = resumeRef,
-            subjectLabel = "ChatGPT OAuth sign-in",
-            unconfirmedHint = "check 'kodex provider list'",
-            segmentDuration = segmentDuration,
-            keepaliveInterval = keepaliveInterval,
-            buildResumeArgs = { ref ->
-                buildList {
-                    add("provider")
-                    add("login")
-                    add("--resume-attempt")
-                    add(ref.value)
-                    if (reloginId != null) {
-                        add("--relogin")
-                        add(reloginId)
-                    }
-                }
-            },
-            committedStdout = {
-                CliJson.encodeToString(
-                    CliProviderLoginOutput.serializer(),
-                    CliProviderLoginOutput(status = "committed", reloginProviderId = reloginId),
-                ) + "\n"
-            },
-        )
+        stream(CliOAuthResumeTarget.ProviderLogin(reloginId), label)
     }
-}
-
-private fun CliCommandRegistry.registerMcpOAuthCommands(
-    backend: CliOAuthBackend,
-    segmentDuration: Duration?,
-    keepaliveInterval: Duration?,
-) {
-    group("mcp", summary = "Inspect, configure, authenticate, or reconnect MCP servers.")
-
-    val existingMcpAddNode = root.children["mcp"]?.children?.get("add")
-    val existingMcpAddOptions = existingMcpAddNode?.options.orEmpty()
-    val baseAddOptions = listOf(
-        CliOption("--url", "URL", "Streamable HTTP MCP endpoint URL."),
-        CliOption("--env", "ENV_NAME", "Target client-agent environment name for a Stdio MCP server."),
-        CliOption("--command", "COMMAND", "Single-line shell command launching a Stdio MCP server."),
-        CliOption("--description", "TEXT", "Optional user-facing summary."),
-        CliOption("--disabled", description = "Add the server disabled instead of connecting immediately."),
-        CliOption("--header", "NAME=VALUE", "HTTP header for Streamable HTTP transport (repeatable).", repeatable = true),
-    ).filterNot { it.name in existingMcpAddOptions }
-
-    if (existingMcpAddNode?.handler == null) {
-        command(
-            "mcp", "add",
-            summary = "Add a Streamable HTTP MCP server with OAuth and authenticate it.",
-            usage = "<server>",
-            options = baseAddOptions,
-        ) { _ ->
-            cliUsage("Specify --oauth to add and authenticate an OAuth Streamable HTTP MCP server.")
-        }
+    command(CliCommandId.McpLogin) { args ->
+        val name = args.operand(0, "server").trim()
+        if (name.isEmpty()) cliUsage("An MCP server name must not be blank.")
+        stream(CliOAuthResumeTarget.McpLogin(name))
     }
-
-    val oauthAddOptions = listOf(
-        CliOption("--oauth", description = "Enable OAuth on a Streamable HTTP server and complete OAuth sign-in."),
-        CliOption("--client-id", "ID", "Optional pre-registered OAuth client ID (defaults to dynamic registration)."),
-        CliOption("--client-secret", "SECRET", "Optional pre-registered OAuth client secret (requires --client-id)."),
-        CliOption("--redirect-uri", "URI", "Optional OAuth redirect URI (defaults to '<backend-url>/oauth/mcp/callback' when available)."),
-        CliOption("--authorization-endpoint", "URL", "Optional explicit OAuth authorization endpoint URL."),
-        CliOption("--token-endpoint", "URL", "Optional explicit OAuth token endpoint URL."),
-        CliOption("--resource", "URI", "Optional explicit OAuth target resource URI."),
-        CliOption("--scope", "SCOPE", "Optional OAuth scope (repeatable or comma-separated).", repeatable = true),
-        CliOption("--resume-attempt", "REF", "Resume observing an existing OAuth attempt after SSE reconnect."),
-    )
-
-    streaming(
-        "mcp", "add",
-        summary = "Add a Streamable HTTP MCP server with OAuth and authenticate it.",
-        usage = "<server>",
-        options = if (existingMcpAddNode?.handler == null) oauthAddOptions else baseAddOptions + oauthAddOptions,
-        whenFlag = "--oauth",
-    ) { args ->
-        args.operands(1)
-
+    addMcpWithOAuth = add@ { args ->
         val rawName = args.operand(0, "server")
-        val resumeRef = parseOptionalAttemptRef(args)
-        if (resumeRef != null) {
-            val name = rawName.trim().also { if (it.isEmpty()) cliUsage("An MCP server name must not be blank.") }
-            return@streaming streamOAuthAttempt(
-                backend = backend,
-                target = OAuthTarget.Mcp(name),
-                existingRef = resumeRef,
-                subjectLabel = "MCP OAuth login for '$name'",
-                unconfirmedHint = "check 'kodex mcp status $name'",
-                segmentDuration = segmentDuration,
-                keepaliveInterval = keepaliveInterval,
-                buildResumeArgs = { ref ->
-                    listOf("mcp", "add", name, "--oauth", "--resume-attempt", ref.value)
-                },
-                committedStdout = {
-                    CliJson.encodeToString(
-                        CliMcpAddOutput.serializer(),
-                        CliMcpAddOutput(
-                            name = name,
-                            transport = "streamable_http",
-                            enabled = true,
-                            envName = null,
-                            oauthEnabled = true,
-                        ),
-                    ) + "\n"
-                },
-            )
-        }
-
         val url = args.option("--url")
         val hasStdio = args.option("--env") != null || args.option("--command") != null
         if (hasStdio) {
@@ -298,18 +209,18 @@ private fun CliCommandRegistry.registerMcpOAuthCommands(
 
         val current = backend.getSettings()
         if (name in current.mcpServers) {
-            return@streaming CliResult.Text("MCP server '$name' already exists.\n", exitCode = 1)
+            return@add CliResult.Text("MCP server '$name' already exists.\n", exitCode = 1)
         }
         val updated = current.copy(mcpServers = current.mcpServers + (name to configuration))
         if (!backend.compareAndSetSettings(current, updated)) {
-            return@streaming CliResult.Text(
+            return@add CliResult.Text(
                 "Settings conflict: settings changed concurrently; retry 'kodex mcp add'.\n",
                 exitCode = 1,
             )
         }
 
         if (disabled) {
-            return@streaming cliJson(
+            return@add cliJson(
                 CliMcpAddOutput.serializer(),
                 CliMcpAddOutput(
                     name = name,
@@ -321,65 +232,7 @@ private fun CliCommandRegistry.registerMcpOAuthCommands(
             )
         }
 
-        streamOAuthAttempt(
-            backend = backend,
-            target = OAuthTarget.Mcp(name),
-            existingRef = null,
-            subjectLabel = "MCP OAuth login for '$name'",
-            unconfirmedHint = "check 'kodex mcp status $name'",
-            segmentDuration = segmentDuration,
-            keepaliveInterval = keepaliveInterval,
-            buildResumeArgs = { ref ->
-                listOf("mcp", "add", name, "--oauth", "--resume-attempt", ref.value)
-            },
-            committedStdout = {
-                CliJson.encodeToString(
-                    CliMcpAddOutput.serializer(),
-                    CliMcpAddOutput(
-                        name = name,
-                        transport = "streamable_http",
-                        enabled = true,
-                        envName = null,
-                        oauthEnabled = true,
-                    ),
-                ) + "\n"
-            },
-        )
-    }
-
-    streaming(
-        "mcp", "login",
-        summary = "Authenticate a configured Streamable HTTP MCP server using OAuth.",
-        usage = "<server>",
-        options = listOf(
-            CliOption("--resume-attempt", "REF", "Resume observing an existing OAuth attempt after SSE reconnect."),
-        ),
-    ) { args ->
-        args.operands(1)
-
-        val name = args.operand(0, "server").trim().also {
-            if (it.isEmpty()) cliUsage("An MCP server name must not be blank.")
-        }
-        val resumeRef = parseOptionalAttemptRef(args)
-
-        streamOAuthAttempt(
-            backend = backend,
-            target = OAuthTarget.Mcp(name),
-            existingRef = resumeRef,
-            subjectLabel = "MCP OAuth login for '$name'",
-            unconfirmedHint = "check 'kodex mcp status $name'",
-            segmentDuration = segmentDuration,
-            keepaliveInterval = keepaliveInterval,
-            buildResumeArgs = { ref ->
-                listOf("mcp", "login", name, "--resume-attempt", ref.value)
-            },
-            committedStdout = {
-                CliJson.encodeToString(
-                    CliMcpLoginOutput.serializer(),
-                    CliMcpLoginOutput(name = name, status = "committed"),
-                ) + "\n"
-            },
-        )
+        stream(CliOAuthResumeTarget.McpAdd(name))
     }
 }
 
@@ -391,7 +244,7 @@ private fun streamOAuthAttempt(
     unconfirmedHint: String,
     segmentDuration: Duration?,
     keepaliveInterval: Duration?,
-    buildResumeArgs: (AttemptRef) -> List<String>,
+    resumeTarget: CliOAuthResumeTarget,
     committedStdout: () -> String,
 ): CliResult.Stream = CliResult.Stream(
     channelFlow<CliStreamFrame?> {
@@ -436,7 +289,7 @@ private fun streamOAuthAttempt(
             when (outcome) {
                 is OAuthSegmentOutcome.TimedOut -> {
                     handedOffForReconnect = true
-                    send(CliStreamFrame.Reconnect(resumeArgs = buildResumeArgs(ref), remainingMs = null))
+                    send(CliStreamFrame.Reconnect(CliResumeCursor.OAuthAttempt(ref.value, resumeTarget), remainingMs = null))
                     return@channelFlow
                 }
                 is OAuthSegmentOutcome.Settled -> {
@@ -539,15 +392,6 @@ private fun shouldReleaseOnFailure(code: BusinessErrorCode): Boolean =
     code != BusinessErrorCode.OAUTH_RESULT_UNAVAILABLE &&
         code != BusinessErrorCode.UNAUTHENTICATED &&
         code != BusinessErrorCode.FORBIDDEN
-
-private fun parseOptionalAttemptRef(args: CliArguments): AttemptRef? =
-    args.option("--resume-attempt")?.let { raw ->
-        try {
-            AttemptRef(raw)
-        } catch (_: IllegalArgumentException) {
-            cliUsage("Invalid --resume-attempt value.")
-        }
-    }
 
 private fun formatOAuthChallenge(challenge: OAuthChallenge): String = when (challenge) {
     is OAuthChallenge.DeviceCode ->

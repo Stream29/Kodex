@@ -1,6 +1,5 @@
 package io.github.stream29.kodex.cli.app
 
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
 import io.github.stream29.kodex.env.protocol.HttpUpgradeRejection
 import io.github.stream29.kodex.env.protocol.BackendPreflightProtocolMismatch
 import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeStatus
@@ -113,11 +112,11 @@ private class SessionProbe(
 ) {
     val context: String get() = "HTTP $status" + (requestId?.let { ", requestId: $it" } ?: "")
 
-    fun rejection(): String {
+    fun rejection(protocolVersion: String): String {
         val headline = when (classifyHttpUpgradeStatus(status)) {
             HttpUpgradeRejection.Unauthorized -> "Cloud backend rejected host authentication"
             HttpUpgradeRejection.Forbidden -> "Cloud backend refused host access"
-            HttpUpgradeRejection.UpgradeRequired -> "Cloud backend protocol mismatch; expected $BackendBusinessProtocol"
+            HttpUpgradeRejection.UpgradeRequired -> "Cloud backend protocol mismatch; expected $protocolVersion"
             null -> "Cloud backend rejected the session probe"
         }
         return "$headline ($context)" + if (bodyDiagnostic.isEmpty()) "." else ": $bodyDiagnostic"
@@ -181,15 +180,15 @@ private suspend fun probeRelayBackend(
     }
 }
 
-private suspend fun preflightRelayBackend(http: HttpClient, backend: RelayBackend) {
+private suspend fun preflightRelayBackend(http: HttpClient, backend: RelayBackend, protocolVersion: String) {
     val probe = probeRelayBackend(http, backend)
     classifyHttpUpgradeStatus(probe.status)?.let { rejection ->
-        val message = probe.rejection()
+        val message = probe.rejection(protocolVersion)
         if (rejection == HttpUpgradeRejection.Unauthorized) throw DesktopFrontendAuthenticationRequiredException(message)
         if (rejection == HttpUpgradeRejection.UpgradeRequired) throw BackendPreflightProtocolMismatch(message)
         throw IllegalStateException(message)
     }
-    check(probe.status in 200..299) { probe.rejection() }
+    check(probe.status in 200..299) { probe.rejection(protocolVersion) }
     val root = checkNotNull(probe.root) { "Cloud backend preflight (${probe.context}): ${probe.bodyDiagnostic}" }
     if (root.sessionAuthenticated == false) {
         throw DesktopFrontendAuthenticationRequiredException(
@@ -198,10 +197,10 @@ private suspend fun preflightRelayBackend(http: HttpClient, backend: RelayBacken
     }
     check(root.sessionAuthenticated == true) { "Cloud backend preflight (${probe.context}): ${probe.bodyDiagnostic}" }
     val protocol = (root["business_protocol"] as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()
-    if (protocol != BackendBusinessProtocol) {
+    if (protocol != protocolVersion) {
         val observed = protocol?.redactDesktopCredentials(listOf(backend.token)) ?: "missing"
         throw BackendPreflightProtocolMismatch(
-            "Cloud backend business protocol ($observed) is incompatible with this client ($BackendBusinessProtocol) (${probe.context}).",
+            "Cloud backend business protocol ($observed) is incompatible with this client ($protocolVersion) (${probe.context}).",
         )
     }
 }
@@ -228,22 +227,25 @@ private fun mergeHostManagedSessionJson(
 }.toString()
 
 public actual suspend fun <R> withCloudDesktopFrontendHost(
+    protocolVersion: String,
     backendUrl: String,
     token: String,
     backendLabel: String,
     newSecret: () -> String,
     localStore: ClientLocalStore?,
     block: suspend CoroutineScope.(privateLaunchUrl: String) -> R,
-): R = withDesktopRelay(RelayBackend(backendUrl, token, backendLabel), null, newSecret, localStore, block)
+): R = withDesktopRelay(protocolVersion, RelayBackend(backendUrl, token, backendLabel), null, newSecret, localStore, block)
 
 public actual suspend fun <R> withCloudDesktopConnectHost(
+    protocolVersion: String,
     defaultBackendUrl: String?,
     login: DesktopConnectLogin,
     newSecret: () -> String,
     block: suspend CoroutineScope.(privateLaunchUrl: String) -> R,
-): R = withDesktopRelay(null, DesktopConnectOptions(defaultBackendUrl, login), newSecret, null, block)
+): R = withDesktopRelay(protocolVersion, null, DesktopConnectOptions(defaultBackendUrl, login), newSecret, null, block)
 
 private suspend fun <R> withDesktopRelay(
+    protocolVersion: String,
     configuredBackend: RelayBackend?,
     connectOptions: DesktopConnectOptions?,
     newSecret: () -> String,
@@ -293,7 +295,7 @@ private suspend fun <R> withDesktopRelay(
             activateRelay = { endpoint, token ->
                 val backend = RelayBackend(endpoint, token, parseNormalizedBackendEndpoint(endpoint).authority)
                 try {
-                    preflightRelayBackend(probeHttp, backend)
+                    preflightRelayBackend(probeHttp, backend, protocolVersion)
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (failure: Exception) {
@@ -346,7 +348,7 @@ private suspend fun <R> withDesktopRelay(
                 }
             }
             installDesktopBusinessRoutes(
-                businessHttp, ::newDesktopUpstreamHttpClient,
+                protocolVersion, businessHttp, ::newDesktopUpstreamHttpClient,
                 secureResponse = { desktopSecurityHeaders(effectivePort()) },
             ) {
                 val port = effectivePort()
@@ -458,7 +460,7 @@ private suspend fun <R> withDesktopRelay(
                     }
                     call.respondDesktopJson(
                         status,
-                        desktopErrorJson(probe.rejection()),
+                        desktopErrorJson(probe.rejection(protocolVersion)),
                     )
                     return@get
                 }
@@ -501,7 +503,7 @@ private suspend fun <R> withDesktopRelay(
                     call.respondDesktopJson(
                         HttpStatusCode.UpgradeRequired,
                         desktopErrorJson(
-                            "Desktop frontend business protocol upgraded; /rpc/v1 is retired ($BackendBusinessProtocol).",
+                            "Desktop frontend business protocol upgraded; /rpc/v1 is retired ($protocolVersion).",
                         ),
                     )
                 }
@@ -538,7 +540,7 @@ private suspend fun <R> withDesktopRelay(
     try {
         // With configured credentials, preflight before listening or opening the window.
         if (configuredBackend != null) {
-            preflightRelayBackend(probeHttp, configuredBackend)
+            preflightRelayBackend(probeHttp, configuredBackend, protocolVersion)
             relayBackend.value = configuredBackend
         }
         engine.startSuspend()

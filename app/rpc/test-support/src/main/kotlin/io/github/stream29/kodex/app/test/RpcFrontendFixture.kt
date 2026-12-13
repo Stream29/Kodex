@@ -183,7 +183,7 @@ public suspend fun startRpcFrontendFixture(
                 additionalDaemons = additionalDaemons,
                 seed = { repository -> seed(repository, resolvedRoot) },
             ) { backend ->
-                val httpClient = businessHttpClient(inMemoryBackendBusinessTransport(backend))
+                val httpClient = businessHttpClient("9.8.7", inMemoryBackendBusinessTransport(backend))
                 val oauth = httpOAuthAttemptBusiness(httpClient)
                 val globalBusiness = httpGlobalBusiness(httpClient, oauth)
                 val agentBusiness = httpAgentBusiness(httpClient, httpAgentPreview(httpClient))

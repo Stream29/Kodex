@@ -31,6 +31,7 @@ private suspend inline fun <T : Any> ApplicationCall.passkeyVerification(
 }
 
 internal fun Route.installCloudPasskeyRoutes(
+    protocolVersion: String,
     config: CloudBackendServerConfig,
     proxies: TrustedProxyAllowlist,
     database: PostgresDatabase,
@@ -81,7 +82,9 @@ internal fun Route.installCloudPasskeyRoutes(
         val sessionId = call.passkeyVerification(HttpStatusCode.Unauthorized) {
             withContext(database.ioDispatcher) { credentialOperation("Authenticating browser passkey") { auth.login(rp, input, config.sessionTtlSeconds) } }
         } ?: return@post
-        call.finishAdminBrowserLogin(sessionId, backendId, config.sessionTtlSeconds, resolveEffectiveOrigin(call, config, proxies))
+        call.finishAdminBrowserLogin(
+            protocolVersion, sessionId, backendId, config.sessionTtlSeconds, resolveEffectiveOrigin(call, config, proxies),
+        )
     }
     post("/auth/passkey/register/options") {
         val rp = call.relyingParty(requireOperator = true) ?: return@post

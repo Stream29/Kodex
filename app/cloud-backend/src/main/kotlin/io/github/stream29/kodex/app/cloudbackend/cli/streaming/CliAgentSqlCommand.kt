@@ -2,14 +2,14 @@
 
 package io.github.stream29.kodex.app.cloudbackend.cli.streaming
 
+import io.github.stream29.kodex.cli.contract.CliCommandId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSql
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSqlError
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSqlQueryResult
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentSqlSchemaResult
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCommandRegistry
-import io.github.stream29.kodex.app.cloudbackend.cli.core.CliOption
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliHandlers
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
 import io.github.stream29.kodex.app.cloudbackend.cli.core.cliUsage
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -123,9 +123,9 @@ internal interface CliAgentSqlBackend {
 }
 
 /**
- * Registers `kodex agent sql` (`--stdin` / `--schema`) onto [CliCommandRegistry].
+ * Registers `kodex agent sql` (`--stdin` / `--schema`) onto [CliHandlers].
  */
-internal fun CliCommandRegistry.registerCliAgentSqlCommand(
+internal fun CliHandlers.registerCliAgentSqlCommand(
     backend: CliAgentSqlBackend,
     queryDeadline: Duration = AgentSqlDeadlineMillis.milliseconds,
     outerTimeoutGrace: Duration = 250.milliseconds,
@@ -137,16 +137,8 @@ internal fun CliCommandRegistry.registerCliAgentSqlCommand(
         "outerTimeoutGrace must be non-negative and finite."
     }
 
-    group("agent", summary = "Inspect and control a specific Agent.")
 
-    command(
-        "agent", "sql",
-        summary = "Execute bounded read-only SQL or describe the public query model.",
-        options = listOf(
-            CliOption("--stdin", description = "Read one UTF-8 SQL statement from standard input (maximum 64 KiB)."),
-            CliOption("--schema", description = "Print public relations, functions, and query examples without running a query."),
-        ),
-    ) { args ->
+    command(CliCommandId.AgentSql) { args ->
         args.operands(0)
         val useStdin = args.flag("--stdin")
         val useSchema = args.flag("--schema")

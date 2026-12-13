@@ -94,7 +94,7 @@ class MultiplexedBusinessHttpClientTest {
                 return StreamingReply(200, BusinessSseContentType, request.requestId, frames)
             }
         }
-        withMultiplexedBusinessHttpClient(transport) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport) { http ->
             val failure = assertFailsWith<BusinessCallException> {
                 (http as SessionHttpAttempts).observeOnce(route, BusinessParameters.Agent(agentId), Unit) {}.toList()
             }
@@ -122,7 +122,7 @@ class MultiplexedBusinessHttpClientTest {
                 return StreamingReply(200, BusinessSseContentType, request.requestId, frames)
             }
         }
-        withMultiplexedBusinessHttpClient(transport) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport) { http ->
             val attempts = http as SessionHttpAttempts
             val first = async {
                 assertFailsWith<BusinessCallException> {
@@ -162,7 +162,7 @@ class MultiplexedBusinessHttpClientTest {
         val first = output(1uL, TerminalLifecycle.Running)
         val second = output(2uL, TerminalLifecycle.Running)
         val last = output(3uL, TerminalLifecycle.Exited(7))
-        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport, testScheduler.timeSource) { http ->
             val seen = mutableListOf<EnvironmentTerminalOutputFrame>()
             val interrupted = async {
                 assertFailsWith<BusinessCallException> {
@@ -303,7 +303,7 @@ class MultiplexedBusinessHttpClientTest {
             }
         }
 
-        withMultiplexedBusinessHttpClient(transport) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport) { http ->
             val groupWaiters = (1..8).map {
                 async {
                     http.snapshots(
@@ -416,7 +416,7 @@ class MultiplexedBusinessHttpClientTest {
             }
         }
 
-        withMultiplexedBusinessHttpClient(transport) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport) { http ->
             val jobs = (0 until 6).map { idx ->
                 launch {
                     http.snapshots(
@@ -502,7 +502,7 @@ class MultiplexedBusinessHttpClientTest {
             }
         }
 
-        withMultiplexedBusinessHttpClient(transport) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport) { http ->
             val attempts = http as SessionHttpAttempts
             val idleFirst = CompletableDeferred<Unit>()
             val idleSecond = CompletableDeferred<Unit>()
@@ -575,7 +575,7 @@ class MultiplexedBusinessHttpClientTest {
             }
         }
 
-        withMultiplexedBusinessHttpClient(transport) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport) { http ->
             val attempts = http as SessionHttpAttempts
             val received = mutableListOf<Int>()
             val failure = assertFailsWith<BusinessCallException> {
@@ -595,7 +595,7 @@ class MultiplexedBusinessHttpClientTest {
         val attempts = mutableListOf<Long>()
         var healthy = 0
         var missingHealthy = 0
-        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport, testScheduler.timeSource) { http ->
             val ready = launch {
                 (http as SessionHttpAttempts).observeOnce(headChanges, BusinessParameters.Agent(agentId), Unit) {
                     healthy++
@@ -661,7 +661,7 @@ class MultiplexedBusinessHttpClientTest {
         val transport = ControlledMux()
         val states = listOf(agentId, badAgentId)
         val initial = mutableListOf<AgentId>()
-        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport, testScheduler.timeSource) { http ->
             val observations = states.map { id ->
                 async {
                     assertFailsWith<BusinessCallException> {
@@ -708,7 +708,7 @@ class MultiplexedBusinessHttpClientTest {
         val transport = ControlledMux(sendOpened = false)
         val route = GlobalBusinessRoutes.openSubscriptionStream
         val deadline = route.wait + BusinessHttpClientDeadlineGrace
-        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport, testScheduler.timeSource) { http ->
             val observed = async {
                 assertFailsWith<BusinessCallException> {
                     // Finite flow has no first-value deadline of its own to mask the G82 deadline.
@@ -741,7 +741,7 @@ class MultiplexedBusinessHttpClientTest {
     fun cancellingTheLastOpeningSubscriptionReleasesItBeforeTheNextGeneration() = runTest {
         val transport = ControlledMux(sendOpened = false)
         val route = GlobalBusinessRoutes.unifiedSessionCatalogNonce
-        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport, testScheduler.timeSource) { http ->
             val first = launch { http.snapshots(route, Unit, Unit).collect {} }
             val opening = transport.nextOpen()
             first.cancelAndJoin()
@@ -768,7 +768,7 @@ class MultiplexedBusinessHttpClientTest {
             if (++attempts == 1) StaticReply(503, "text/plain", request.requestId, "proxy unavailable".encodeToByteArray())
             else null
         })
-        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport, testScheduler.timeSource) { http ->
             val original = launch { http.snapshots(headChanges, BusinessParameters.Agent(agentId), Unit).collect {} }
             val stream = transport.nextOpen()
             stream.head(stream.item(headChanges.id, agentId), 1)
@@ -796,7 +796,7 @@ class MultiplexedBusinessHttpClientTest {
     fun missingUpdateReceiptsRetryExactlyOneRevisionBeforeResettingTheGeneration() = runTest {
         val transport = ControlledMux(updateReply = { awaitCancellation() })
         val updateDeadline = GlobalBusinessRoutes.updateSubscriptionStream.wait + BusinessHttpClientDeadlineGrace
-        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport, testScheduler.timeSource) { http ->
             val attempts = http as SessionHttpAttempts
             val seen = CompletableDeferred<TimelineHead>()
             val original = async {
@@ -851,7 +851,7 @@ class MultiplexedBusinessHttpClientTest {
             StaticReply(401, BusinessJsonContentType, request.requestId,
                 BusinessJson.encode(BusinessError.serializer(), error).encodeToByteArray())
         })
-        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport, testScheduler.timeSource) { http ->
             val original = async {
                 assertFailsWith<BusinessCallException> {
                     http.snapshots(headChanges, BusinessParameters.Agent(agentId), Unit).toList()
@@ -885,7 +885,7 @@ class MultiplexedBusinessHttpClientTest {
         val event = TurnError("one", "resume", "turn_busy", "First error")
         val values = mutableListOf<TurnError>()
         val state = mutableListOf<Long>()
-        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport, testScheduler.timeSource) { http ->
             val slow = async {
                 assertFailsWith<BusinessCallException> {
                     http.snapshots(route, BusinessParameters.Agent(agentId), Unit).collect {
@@ -933,7 +933,7 @@ class MultiplexedBusinessHttpClientTest {
             TurnError("one", "resume", "turn_busy", "First error"),
             TurnError("two", "compact", "turn_busy", "Second error"),
         )
-        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport, testScheduler.timeSource) { http ->
             val finite = launch {
                 httpStatelessAgentBusiness(http).observeTurnErrors(agentId).collect { values += it }
             }
@@ -989,11 +989,11 @@ class MultiplexedBusinessHttpClientTest {
         val route = BusinessOperation(BusinessFamily.Agent, "TestText", "testText", "/test-text", BusinessScope.ActiveOutput, emptySet())
             .get(noUrl, String.serializer(), BusinessBudget.T, BusinessHttpResponse.Text)
         val transport = ControlledMux()
-        val hub = ClientSubscriptionMultiplexer(this, transport, testScheduler.timeSource)
+        val hub = ClientSubscriptionMultiplexer(this, TestBusinessProtocolVersion, transport, testScheduler.timeSource)
         try {
             val values = mutableListOf<String>()
             val observed = async {
-                val prepared = prepare(route, Unit, Unit)
+                val prepared = prepare(TestBusinessProtocolVersion, route, Unit, Unit)
                 assertFailsWith<BusinessTransportUnavailable> {
                     hub.stream(route, prepared, prepared.request().requestId, {}) { text ->
                         values += text
@@ -1030,7 +1030,7 @@ class MultiplexedBusinessHttpClientTest {
         val expected = TurnError("one", "resume", "turn_busy", "First error")
         val finiteValues = mutableListOf<TurnError>()
         val stateValues = mutableListOf<Long>()
-        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport, testScheduler.timeSource) { http ->
             val finite = async {
                 assertFailsWith<BusinessCallException> {
                     httpStatelessAgentBusiness(http).observeTurnErrors(agentId).collect { finiteValues += it }
@@ -1084,7 +1084,7 @@ class MultiplexedBusinessHttpClientTest {
     fun shortLivedGenerationsDoNotResetConsecutiveFailures() = runTest {
         val transport = ControlledMux()
         val values = mutableListOf<Long>()
-        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport, testScheduler.timeSource) { http ->
             val outcome = async {
                 assertFailsWith<BusinessCallException> {
                     http.snapshots(headChanges, BusinessParameters.Agent(agentId), Unit).collect {
@@ -1114,7 +1114,7 @@ class MultiplexedBusinessHttpClientTest {
     fun quietEstablishedStateDoesNotExhaustRetriesAcrossNonconsecutiveFailures() = runTest {
         val transport = ControlledMux()
         val values = mutableListOf<Long>()
-        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+        withMultiplexedBusinessHttpClient(TestBusinessProtocolVersion, transport, testScheduler.timeSource) { http ->
             val observed = launch {
                 http.snapshots(headChanges, BusinessParameters.Agent(agentId), Unit).collect {
                     values += it.revertClock.value

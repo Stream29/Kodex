@@ -2,7 +2,8 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.cli.contract.CliParseResult
+import io.github.stream29.kodex.cli.contract.StdinSpec
 import io.github.stream29.kodex.clientagent.ClientAgentConfigStore
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginRole
 import io.github.stream29.kodex.clientagent.CloudDeviceLoginTarget
@@ -28,7 +29,6 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertIs
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.test.fail
@@ -43,7 +43,7 @@ class TuiStartupRecoveryTest {
         val output = mutableListOf<String>()
         retryTuiStartup(output::add) { started ->
             if (++calls == 1) {
-                checkCloudBackendSessionResponse(503, IssuedToken, "retry-id") { "gateway down" }
+                checkCloudBackendSessionResponse(503, TestCliProtocolVersion, IssuedToken, "retry-id") { "gateway down" }
             }
             started()
         }
@@ -53,7 +53,7 @@ class TuiStartupRecoveryTest {
         assertContains(output.single(), "Retrying in 1s")
         assertFailsWith<CloudBackendAuthenticationRequiredException> {
             retryTuiStartup({ error("Must not auto-retry authentication") }) {
-                checkCloudBackendSessionResponse(401, IssuedToken) { "sign-in required" }
+                checkCloudBackendSessionResponse(401, TestCliProtocolVersion, IssuedToken) { "sign-in required" }
             }
         }
     }
@@ -96,9 +96,9 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
             )
             repeat(2) {
                 val stdout = mutableListOf<String>()
-                assertEquals(0, parseLoginCommand(listOf("config", "login")) {
+                assertEquals(0, parseLoginCommand(listOf("config", "login")) { command, _ ->
                     executeCliConfigCommand(
-                        assertIs<ConfigLoginCommand>(it),
+                        command,
                         env = env::get,
                         defaultHome = { fail("KODEX_AUTH_CONFIG must take precedence") },
                         verifyConnection = { url, token ->
@@ -128,7 +128,6 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
                     isInteractive = { false },
                     prompt = { fail("Non-interactive password sign-in must not prompt") },
                     readHiddenPassword = { fail("Non-interactive password sign-in must not read a console") },
-                    readStdinPassword = { passwordReads++; secret },
                 ),
                 browserLogin = { _, _, _ -> fail("Explicit password sign-in must not start browser authorization") },
                 passwordLogin = { url, user, password, target, _ ->
@@ -142,9 +141,15 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
             )
             suspend fun run(vararg options: String): Int = parseLoginCommand(
                 listOf("config", "login", "--no-verify", "--backend-url", BackendUrl) + options,
-            ) {
+                readStdin = { spec ->
+                    assertTrue(spec.secret)
+                    passwordReads++
+                    "$secret\r\n"
+                },
+            ) { command, stdin ->
                 executeCliConfigCommand(
-                    assertIs<ConfigLoginCommand>(it),
+                    command,
+                    stdin,
                     env = { null },
                     defaultHome = { sandbox },
                     writeStdout = { out -> assertFalse(IssuedToken in out || secret in out) },
@@ -155,7 +160,7 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
             assertEquals(0, passwordReads)
             assertEquals(0, issuances)
             assertFalse(SystemCoroutineFileSystem.exists(path))
-            assertEquals(0, run("--password-stdin", "--username", "admin"))
+            assertEquals(0, run("--stdin", "--username", "admin"))
             assertEquals(1, passwordReads)
             assertEquals(1, issuances)
             assertEquals(PartialClientConfig(BackendUrl, IssuedToken), ClientConfigStore.load(path))
@@ -171,7 +176,6 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
                 if (prompts.size == 1) "p" else "admin"
             },
             readHiddenPassword = { "hidden-secret" },
-            readStdinPassword = { fail("Interactive password login must not use stdin mode") },
         )
         val target = CloudDeviceLoginTarget(CloudDeviceLoginRole.Frontend, "Test")
         val result = CliCloudLogin(
@@ -240,18 +244,14 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
             val before = fs.readBytes(path)
             for (name in listOf("app", "web")) {
                 val errors = mutableListOf<String>()
-                val exit = parseLoginCommand(listOf(name, "--backend-url", BackendUrl, "--token", explicitToken)) { command ->
-                    val target = when (command) {
-                        is AppCommand -> command.backend.resolve()
-                        is WebCommand -> command.backend.resolve()
-                        else -> fail("Not a desktop frontend command")
-                    }
+                val exit = parseLoginCommand(listOf(name, "--backend-url", BackendUrl, "--token", explicitToken)) { command, _ ->
+                    val target = command.backend.asHttpTarget()
                     runCliSafely({}, errors::add) {
                         serveDesktopFrontendWithLogin(
                             target, sandbox, env = { null },
                             openConfigured = {
                                 assertEquals(CloudBackendConfig(BackendUrl, explicitToken), it)
-                                checkCloudBackendSessionResponse(401, it.token, "explicit-req") {
+                                checkCloudBackendSessionResponse(401, TestCliProtocolVersion, it.token, "explicit-req") {
                                     """{"message":"Token was revoked: $explicitToken","cause":"device revoked by operator"}"""
                                 }
                                 fail("Authenticated with a rejected token")
@@ -351,7 +351,7 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
 
     test("preflight distinguishes an explicit 401 or false session from network and protocol errors") {
         val rejected = assertFailsWith<CloudBackendAuthenticationRequiredException> {
-            checkCloudBackendSessionResponse(401, credential = "fixture-secret", requestId = "req-1") {
+            checkCloudBackendSessionResponse(401, TestCliProtocolVersion, credential = "fixture-secret", requestId = "req-1") {
                 """{"error":"Token was revoked: fixture-secret","cookie":"sid=private-cookie; csrf=private-csrf"}"""
             }
         }
@@ -359,33 +359,35 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
         for (detail in listOf("HTTP 401", "req-1", "Token was revoked")) assertContains(diagnostic, detail)
         assertFalse(listOf("fixture-secret", "private-cookie", "private-csrf").any { it in diagnostic })
         val sessionRejected = assertFailsWith<CloudBackendAuthenticationRequiredException> {
-            checkCloudBackendSessionResponse(200) { """{"authenticated":false,"detail":"operator revoked access"}""" }
+            checkCloudBackendSessionResponse(200, TestCliProtocolVersion) { """{"authenticated":false,"detail":"operator revoked access"}""" }
         }
         assertContains(sessionRejected.message.orEmpty(), "operator revoked access")
         for (status in listOf(302, 403, 426, 500)) {
             val failure = assertFailsWith<IllegalStateException> {
-                checkCloudBackendSessionResponse(status) { """{"error":"Preflight detail for $status"}""" }
+                checkCloudBackendSessionResponse(status, TestCliProtocolVersion) { """{"error":"Preflight detail for $status"}""" }
             }
             assertFalse(failure is CloudBackendAuthenticationRequiredException)
             assertContains(failure.message.orEmpty(), "HTTP $status")
             assertContains(failure.message.orEmpty(), "Preflight detail for $status")
         }
         for (body in listOf("{}", """{"authenticated":"false"}""")) {
-            val failure = assertFailsWith<IllegalStateException> { checkCloudBackendSessionResponse(200) { body } }
+            val failure = assertFailsWith<IllegalStateException> { checkCloudBackendSessionResponse(200, TestCliProtocolVersion) { body } }
             assertFalse(failure is CloudBackendAuthenticationRequiredException)
             assertContains(failure.message.orEmpty(), "boolean 'authenticated'")
         }
         val parserFailure = assertFailsWith<IllegalStateException> {
-            checkCloudBackendSessionResponse(200) { """{"authenticated":true,"token":"private-data","unfinished":[}""" }
+            checkCloudBackendSessionResponse(200, TestCliProtocolVersion) { """{"authenticated":true,"token":"private-data","unfinished":[}""" }
         }.cliDiagnostic()
         assertContains(parserFailure, "JsonDecodingException")
         assertFalse("private-data" in parserFailure)
         val mismatch = assertFailsWith<BackendPreflightProtocolMismatch> {
-            checkCloudBackendSessionResponse(200) { """{"authenticated":true,"business_protocol":"incompatible-v42"}""" }
+            checkCloudBackendSessionResponse(200, TestCliProtocolVersion) { """{"authenticated":true,"business_protocol":"incompatible-v42"}""" }
         }
         assertContains(mismatch.message.orEmpty(), "incompatible-v42")
-        assertContains(mismatch.message.orEmpty(), BackendBusinessProtocol)
-        checkCloudBackendSessionResponse(200) { """{"authenticated":true,"business_protocol":"$BackendBusinessProtocol"}""" }
+        assertContains(mismatch.message.orEmpty(), TestCliProtocolVersion)
+        checkCloudBackendSessionResponse(200, TestCliProtocolVersion) {
+            """{"authenticated":true,"business_protocol":"$TestCliProtocolVersion"}"""
+        }
     }
 
     test("preflight startup network error preserves the original cause and hides the request token") {
@@ -394,7 +396,9 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
         val engine = MockEngine { throw networkFailure }
         val http = HttpClient(engine)
         try {
-            val failure = assertFailsWith<IllegalStateException> { checkCloudBackendSession(http, BackendUrl, fixture) }
+            val failure = assertFailsWith<IllegalStateException> {
+                checkCloudBackendSession(http, BackendUrl, fixture, TestCliProtocolVersion)
+            }
             assertSame(networkFailure, failure.cause)
             val diagnostic = failure.cliDiagnostic()
             assertContains(diagnostic, "Could not reach cloud backend at $BackendUrl")
@@ -424,8 +428,8 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
             )
             suspend fun register(vararg options: String, envId: String = "workstation-01"): Int = parseLoginCommand(
                 listOf("daemon", "register", "--backend-url", "ws://127.0.0.1:8443/base/agent/v1/connect", "--env-id", envId) + options,
-            ) {
-                executeCliDaemonCommand(assertIs<DaemonRegisterCommand>(it), { msg, err -> messages += msg to err }, env::get, login)
+            ) { command, stdin ->
+                executeCliDaemonCommand(command, stdin, { msg, err -> messages += msg to err }, env::get, login)
             }
             assertFailsWith<IllegalArgumentException> { register() }
             assertFailsWith<IllegalArgumentException> { register("--allow-insecure-local", envId = " workstation-01") }
@@ -456,11 +460,15 @@ val cliCloudLoginTest by testSuite(compartment = { TestCompartment.RealTime }) {
     }
 }
 
-private suspend fun parseLoginCommand(args: List<String>, execute: suspend (KodexLeafCommand) -> Int): Int =
-    dispatchCli(
+private suspend fun parseLoginCommand(
+    args: List<String>,
+    readStdin: suspend (StdinSpec) -> String = { fail("Unexpected stdin read") },
+    execute: suspend (CliParseResult.ParsedCommand, String?) -> Int,
+): Int =
+    dispatchLocalCli(
         arguments = args,
         output = { message, _ -> fail("Unexpected parser output: $message") },
-        forward = { fail("Unexpected business dispatch") },
+        readStdin = readStdin,
         execute = execute,
     )
 

@@ -122,7 +122,7 @@ val desktopWebCacheTest by testSuite {
                 try {
                     HttpClient(ClientCIO) { followRedirects = false }.use { browser ->
                         var firstOrigin = ""
-                        withCloudDesktopFrontendHost("$backend/", "fixture-token", "test", ::newDesktopSecret) { launch ->
+                        withCloudDesktopFrontendHost(TestBusinessProtocolVersion, "$backend/", "fixture-token", "test", ::newDesktopSecret) { launch ->
                             firstOrigin = launch.substringBefore(DesktopRelayLaunchRoute)
                             val cookie = launchDesktopTestSession(browser, launch)
                             assertEquals(HttpStatusCode.Forbidden, browser.get("$firstOrigin/").status)
@@ -190,7 +190,7 @@ val desktopWebCacheTest by testSuite {
                         assertTrue(fs.list(directory).none { it.name.startsWith(".tmp-") })
 
                         requests.value = emptyList()
-                        withCloudDesktopFrontendHost(backend, "fixture-token", "test", ::newDesktopSecret) { launch ->
+                        withCloudDesktopFrontendHost(TestBusinessProtocolVersion, backend, "fixture-token", "test", ::newDesktopSecret) { launch ->
                             val secondOrigin = launch.substringBefore(DesktopRelayLaunchRoute)
                             assertNotEquals(firstOrigin, secondOrigin)
                             val cookie = launchDesktopTestSession(browser, launch)
@@ -460,7 +460,7 @@ private suspend fun withStreamingFixture(
             followRedirects = false
             engine { requestTimeout = 0 }
         }.use { browser ->
-            withCloudDesktopFrontendHost(upstream, "fixture-token", "test", ::newDesktopSecret) { launch ->
+            withCloudDesktopFrontendHost(TestBusinessProtocolVersion, upstream, "fixture-token", "test", ::newDesktopSecret) { launch ->
                 val origin = launch.substringBefore(DesktopRelayLaunchRoute)
                 block(browser, origin, launchDesktopTestSession(browser, launch), directory)
             }

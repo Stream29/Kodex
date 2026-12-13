@@ -21,8 +21,9 @@ import kotlinx.coroutines.job
 import kotlin.js.Promise
 
 public actual suspend fun <R> withCloudBrowserBusinessClient(
+    protocolVersion: String,
     block: suspend CoroutineScope.(BusinessHttpClient) -> R,
-): R = withMultiplexedBusinessHttpClient(BrowserBusinessTransport, block)
+): R = withMultiplexedBusinessHttpClient(protocolVersion, BrowserBusinessTransport, block)
 
 private object BrowserBusinessTransport : BusinessHttpTransport {
     override suspend fun open(owner: CoroutineScope, request: BusinessHttpRequest): BusinessHttpReply {
