@@ -7,14 +7,8 @@ val storageEnvNames = testPgKeys.map { "KODEX_TEST_PG_$it" } +
     testPgKeys.map { "KODEX_TEST_CLOUD_PG_$it" } +
     listOf("KODEX_TEST_CLOUD_REDIS_URI", "KODEX_TEST_CLOUD_CLI")
 val missingStorageEnv = storageEnvNames.filter { providers.environmentVariable(it).orNull.isNullOrBlank() }
-val storagePreflight = tasks.register("checkStorageTestEnvironment") {
-    doFirst {
-        if (missingStorageEnv.isNotEmpty()) {
-            throw GradleException("testStorageIntegration requires PostgreSQL 17, Redis 7, and the native CLI. Missing environment variables:\n" +
-                missingStorageEnv.joinToString("\n") { "  $it" })
-        }
-    }
-}
+val storagePreflight = tasks.register("checkStorageTestEnvironment")
+storagePreflight.checkMissingStorageEnvOnExecute(missingStorageEnv)
 
 plugins.apply(ProductTestOutcomeTrackingPlugin::class.java)
 val outcomeServiceProvider = gradle.sharedServices.registerIfAbsent(
@@ -55,6 +49,7 @@ val live = testLane("testLiveProbes", "Runs live provider probes and any explici
 
 val fixtureSmoke = providers.gradleProperty("fhpFixtureSmoke").isPresent
 val desktopSmoke = providers.gradleProperty("fhpDesktopSmoke").isPresent
+val wasmTestShards = resolveWasmTestShardsCount()
 val hostOs = System.getProperty("os.name").lowercase()
 val hostArch = System.getProperty("os.arch").lowercase()
 val nativeTarget = when {
@@ -65,24 +60,9 @@ val nativeTarget = when {
     else -> null
 }
 
-native.configure {
-    doFirst {
-        if (nativeTarget == null) throw GradleException("No Native test target supports $hostOs/$hostArch.")
-        if (fixtureSmoke || desktopSmoke) throw GradleException("Use testLiveProbes for FHP smoke tests.")
-    }
-}
-web.configure {
-    doFirst {
-        if (fixtureSmoke || desktopSmoke) throw GradleException("Use testLiveProbes for FHP smoke tests.")
-    }
-}
-live.configure {
-    doFirst {
-        if ((fixtureSmoke || desktopSmoke) && nativeTarget != "linuxX64") {
-            throw GradleException("The FHP smoke tests require a Linux x64 host.")
-        }
-    }
-}
+native.configureNativeLaneGuards(nativeTarget, hostOs, hostArch, fixtureSmoke, desktopSmoke)
+web.configureWebLaneGuards(fixtureSmoke, desktopSmoke)
+live.configureLiveLaneGuards(nativeTarget, fixtureSmoke, desktopSmoke)
 
 val storageProjects = setOf(":agent-storage-postgres", ":agent-session-postgres", ":agent-schedule-postgres", ":agent-turn-redis")
 val liveProject = ":integration-test"
@@ -144,26 +124,32 @@ gradle.projectsEvaluated {
                 lane.addTest(candidate, taskName)
             }
         }
+        val rendererShardedTask = if (candidate.path == RENDERER_PROJECT_PATH) {
+            candidate.configureRendererWasmSharding(wasmTestShards)
+        } else {
+            null
+        }
         addTarget(fast, "jvm", "jvmTest")
         if (!fixtureSmoke && !desktopSmoke) {
             nativeTarget?.let { addTarget(native, it, "${it}Test") }
-            addTarget(web, "wasmJs", "wasmJsBrowserTest")
+            if (rendererShardedTask != null && wasmTestShards > 1) {
+                web.addShardedWasmTest(candidate, rendererShardedTask)
+            } else {
+                addTarget(web, "wasmJs", "wasmJsBrowserTest")
+            }
         }
     }
 }
 
+fun TaskProvider<ProductTestLane>.addShardedWasmTest(
+    project: Project,
+    shardedTask: TaskProvider<WasmJsBrowserShardedTestTask>,
+) {
+    attachShardedWasmTestTask(project, shardedTask)
+}
+
 fun TaskProvider<ProductTestLane>.addTest(project: Project, taskName: String) {
-    val test = project.tasks.named<AbstractTestTask>(taskName)
-    test.configure {
-        cleanJunitXmlReportOnExecute()
-    }
-    val taskPath = if (project.path == ":") ":$taskName" else "${project.path}:$taskName"
-    val reportDir = test.flatMap { it.reports.junitXml.outputLocation }.map { it.asFile.absolutePath }
-    configure {
-        dependsOn(test)
-        reportDirectories.add(reportDir)
-        expectedTestTasks.put(taskPath, reportDir)
-    }
+    attachAbstractTestTask(project, taskName)
 }
 
 // Explicit paths also allow the producer to register its task later in project configuration.

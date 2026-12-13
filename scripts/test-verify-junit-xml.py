@@ -1,4 +1,5 @@
 """Self-tests for scripts/verify-junit-xml.py."""
+from __future__ import annotations
 
 from pathlib import Path
 import subprocess

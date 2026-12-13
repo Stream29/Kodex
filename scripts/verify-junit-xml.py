@@ -9,6 +9,7 @@ Manifest formats (UTF-8; blank lines and lines starting with '#' are ignored):
   --expected-cases:  <classname><TAB><name>
   --expected-suites: <suite-name>
 """
+from __future__ import annotations
 
 import argparse
 from collections import Counter
