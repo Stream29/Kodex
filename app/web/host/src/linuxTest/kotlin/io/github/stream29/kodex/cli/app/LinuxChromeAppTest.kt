@@ -9,19 +9,23 @@ import kotlinx.cinterop.alloc
 import kotlinx.cinterop.convert
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.ptr
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
+import kotlinx.serialization.json.JsonObject
 import platform.posix.chmod
 import platform.posix.kill
 import platform.posix.stat
 import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.test.assertFailsWith
 
@@ -66,6 +70,38 @@ val linuxChromeAppTest by testSuite(compartment = { TestCompartment.RealTime }) 
                     "Chrome app argument did not preserve the expected URL.",
                 )
             }
+        }
+    }
+
+    test("Chrome sees the repaired window placement as soon as it starts") {
+        chromeFixture { root, executable ->
+            val profile = Path(root, "chrome-profile")
+            val defaultDir = Path(profile, "Default")
+            val captured = Path(root, "startup-preferences")
+            val leaf = """{"left":-10,"top":12,"right":902,"bottom":656,"maximized":true}"""
+            SystemCoroutineFileSystem.createDirectories(defaultDir)
+            SystemCoroutineFileSystem.writeString(
+                Path(defaultDir, "Preferences"),
+                """{"browser":{"app_window_placement":{"127":{"0":{"0":{"1_/kodex-launch":$leaf}}}}}}""",
+            )
+            writeExecutable(executable, """
+                #!/bin/sh
+                for arg in "${'$'}@"; do
+                    case "${'$'}arg" in --user-data-dir=*) profile=${'$'}{arg#*=};; esac
+                done
+                cat "${'$'}{profile:?}/Default/Preferences" > "$captured"
+            """.trimIndent())
+
+            val url = "http://127.0.0.1:12345/launch?ticket=${"a".repeat(64)}"
+            assertEquals(0, runLinuxChromeApp(url, { false }, executable.toString(), profile))
+            val observed = assertIs<JsonObject>(
+                DesktopDiagnosticJson.parseToJsonElement(SystemCoroutineFileSystem.readString(captured)),
+            )
+            val browser = assertIs<JsonObject>(observed["browser"])
+            assertEquals(
+                DesktopDiagnosticJson.parseToJsonElement("""{"127.0.0.1_/kodex-launch":$leaf}"""),
+                browser["app_window_placement"],
+            )
         }
     }
 
@@ -163,16 +199,22 @@ val linuxChromeAppTest by testSuite(compartment = { TestCompartment.RealTime }) 
     }
 }
 
-private suspend fun chromeFixture(block: suspend (Path, Path) -> Unit) {
+internal suspend fun chromeFixture(block: suspend (Path, Path) -> Unit) {
     val root = Path(SystemTemporaryDirectory, "kodex-chrome-test-${Random.nextLong().toULong()}")
     SystemCoroutineFileSystem.createDirectories(root, mustCreate = true)
-    check(chmod(root.toString(), 0x1c0.convert()) == 0)
     try {
+        check(chmod(root.toString(), 0x1c0.convert()) == 0)
         block(root, Path(root, "fake-chrome"))
     } finally {
-        SystemCoroutineFileSystem.list(root).forEach { SystemCoroutineFileSystem.delete(it, mustExist = false) }
-        SystemCoroutineFileSystem.delete(root, mustExist = false)
+        withContext(NonCancellable) { deleteChromeFixture(root) }
     }
+}
+
+private suspend fun deleteChromeFixture(path: Path) {
+    if (SystemCoroutineFileSystem.metadataOrNull(path)?.isDirectory == true) {
+        SystemCoroutineFileSystem.list(path).forEach { deleteChromeFixture(it) }
+    }
+    SystemCoroutineFileSystem.delete(path, mustExist = false)
 }
 
 private suspend fun writeExecutable(path: Path, script: String) {

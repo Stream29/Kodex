@@ -63,6 +63,7 @@ internal suspend fun withLinuxChromeApp(
                 check(SystemFileSystem.metadataOrNull(profile)?.isDirectory == true &&
                     chmod(path, 0x1c0.convert()) == 0
                 ) { "Cannot secure the Chrome profile." }
+                repairLinuxChromeWindowPlacement(profile)
                 launchLinuxChromeApp(url, stopRequested, executable, path)
             }
         }
