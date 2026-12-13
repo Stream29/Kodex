@@ -28,8 +28,9 @@ public interface HistoryItemRenderer : HistoryContentRenderer {
     )
     /**
      * Show the complete multiline note for a leaf or expanded commit, and an ellipsized single
-     * line when collapsed or loading. A null [disclosure] marks a leaf: show only the bold note,
-     * with no disclosure indicator or action metadata.
+     * line when collapsed or loading. A null [disclosure] marks a non-interactive leaf: align its
+     * bold note with the disclosure rows and omit action metadata. Open commits show the current
+     * committed and pending action count; elapsed time is shown only after work is committed.
      */
     @Composable public fun MessageCommitHeading(
         item: MessageCommitHistoryItemViewModel,
@@ -37,16 +38,10 @@ public interface HistoryItemRenderer : HistoryContentRenderer {
         onToggle: () -> Unit,
     ) {
         if (disclosure == null) {
-            Text(item.message, HistoryTextStyle.Bold)
+            Text("• ${item.message}", HistoryTextStyle.Bold)
             return
         }
-        val count = "${item.workItemCount} ${if (item.workItemCount == 1) "action" else "actions"}"
-        val status = when (disclosure) {
-            HistoryDisclosureState.Collapsed -> "Show $count"
-            HistoryDisclosureState.Loading -> "Loading $count"
-            HistoryDisclosureState.Expanded -> "Hide $count"
-        }
-        Collapsed(item.message, status, item.elapsed, onToggle)
+        Collapsed(item.message, messageCommitMetadata(item), Duration.ZERO, onToggle)
     }
 
     /** Called once per nesting level to mount a group's children. */
@@ -79,6 +74,13 @@ public interface HistoryItemRenderer : HistoryContentRenderer {
         shellSessions: AgentShellSessionRegistry?,
     )
 }
+
+/** Action count and committed elapsed time, or an empty string when no actions exist. */
+@Composable
+public expect fun messageCommitMetadata(
+    item: MessageCommitHistoryItemViewModel,
+    formatElapsed: (Duration) -> String = Duration::historyElapsedSuffix,
+): String
 
 /** Reads the exact committed child, including WorkGroup children; no cache, I/O or owner disposal. */
 @Composable

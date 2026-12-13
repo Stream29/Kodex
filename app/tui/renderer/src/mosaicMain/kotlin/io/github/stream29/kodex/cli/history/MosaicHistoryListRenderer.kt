@@ -186,6 +186,9 @@ internal class MosaicHistoryListRenderer(
         }
         HistoryItemContent(item, MosaicHistoryItemRenderer(item, generation, focus, onOpenEntryContextMenu), shellSessions)
     }
+    @Composable override fun NestedRow(depth: Int, content: @Composable () -> Unit) {
+        HistoryNestedRow(depth, content)
+    }
     @Composable override fun Marker(value: String, failed: Boolean) {
         WrappedHistoryText(
             if (failed) value.terminalDiagnosticText() else value,
@@ -224,13 +227,20 @@ internal fun HistoryNestedItems(content: @Composable () -> Unit) {
     }
 }
 
+@Composable
+private fun HistoryNestedRow(depth: Int, content: @Composable () -> Unit) {
+    if (depth > 0) HistoryNestedItems { HistoryNestedRow(depth - 1, content) } else content()
+}
+
 private class MosaicHistoryListScope(private val original: io.github.stream29.kodex.cli.components.LazyListScope) : HistoryListScope {
     override fun Row(key: Any, contentType: Any, content: @Composable () -> Unit) { original.item(key, contentType, content) }
     override fun Committed(
         window: HistoryItemWindow, contentType: (HistoryItemViewModel) -> Any,
         content: @Composable (HistoryItemViewModel) -> Unit,
     ) {
-        original.items(window.size, window::keyAt, { contentType(window.peek(it)) }) { content(window[it]) }
+        original.items(window.size, window::keyAt, { contentType(window.peek(it)) }) { position ->
+            HistoryNestedRow(window.nestingDepthAt(position)) { content(window[position]) }
+        }
     }
 }
 

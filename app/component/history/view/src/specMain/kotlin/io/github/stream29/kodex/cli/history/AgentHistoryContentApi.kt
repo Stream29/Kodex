@@ -28,6 +28,8 @@ public interface HistoryListRenderer : HistoryContentRenderer {
     @Composable public fun StoredItem(
         item: HistoryItemViewModel, generation: Long, shellSessions: AgentShellSessionRegistry?,
     )
+    /** Wraps one virtualized live-tail row in [depth] structural guides. */
+    @Composable public fun NestedRow(depth: Int, content: @Composable () -> Unit) { content() }
     /** An optional frontend-only wrapper for one exact streaming row. */
     @Composable public fun StreamingItem(
         model: AgentHistoryViewModel, generation: Long, item: HistoryStreamingItem,

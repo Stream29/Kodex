@@ -49,7 +49,10 @@ internal data class LoadedHistoryChunk(
     val nextOlderIndex: Int?,
     val openMessageIndex: Int? = null,
     val sealedThrough: Int = -1,
+    val openMessageSummary: OpenMessageCommitSummary? = null,
 )
+
+internal data class OpenMessageCommitSummary(val commitIndex: Int, val workItemCount: Int, val elapsed: Duration)
 
 private val IndependentRowTypes = AgentCommitType.IndexTypes + setOf(AgentCommitType.Retry, AgentCommitType.Error)
 
@@ -164,9 +167,8 @@ private suspend fun KodexAgentStorage.projectPage(
     val ordered = if (backward) ascending.asReversed() else ascending
     val budget = size + if (overlap.isEmpty()) 0 else ordered.count { it in overlap }
     val indexes = ordered.take(budget).sorted()
-    if (indexes.isEmpty()) return LoadedHistoryChunk(emptyList(), null, latestMessage?.index, openFrom - 1)
-
-    val precedingAnchor = if (indexes.first() > 0 && indexes.first() <= (latestAnchor?.index ?: -1)) {
+    val precedingAnchor = if (indexes.isEmpty()) null
+    else if (indexes.first() > 0 && indexes.first() <= (latestAnchor?.index ?: -1)) {
         getLastCommitsIn(0 until indexes.first(), AgentCommitType.IndexTypes, 1, clock).lastOrNull()
     } else latestAnchor?.takeIf { it.index < indexes.first() }
     val anchorRanges = buildMap<Int, WorkIntervalRange> {
@@ -184,10 +186,20 @@ private suspend fun KodexAgentStorage.projectPage(
         messageCommitSpans(messages + listOfNotNull(successor), latestMessage.index)
             .filter { it.row.index in indexes && it.row.index < latestMessage.index }
     }
-    val ranges = anchorRanges.values.toList() + messageSpans.mapNotNull { it.interval }
+    val openRange = latestMessage?.takeIf { it.index < snapshotIndex }
+        ?.let { WorkIntervalRange(it.index + 1, snapshotIndex) }
+    val sealedRanges = anchorRanges.values.toList() + messageSpans.mapNotNull { it.interval }
+    val ranges = sealedRanges + listOfNotNull(openRange)
     val summaries = if (ranges.isEmpty()) emptyList() else summarizeWorkIntervals(ranges)
+    val openSummary = latestMessage?.let {
+        val summary = openRange?.let { summaries.getOrNull(sealedRanges.size) }
+        OpenMessageCommitSummary(it.index, summary?.itemCount ?: 0, elapsedBetween(it.createdAt, summary?.lastCreatedAt))
+    }
+    if (indexes.isEmpty()) return LoadedHistoryChunk(emptyList(), null, latestMessage?.index, openFrom - 1, openSummary)
     val groupSummaries = anchorRanges.keys.zip(summaries.take(anchorRanges.size)).toMap()
-    val messageGroups = messageSpans.toGroups(summaries.drop(anchorRanges.size)).associateBy { it.key }
+    val messageGroups = messageSpans
+        .toGroups(summaries.drop(anchorRanges.size).take(sealedRanges.size - anchorRanges.size))
+        .associateBy { it.key }
 
     var previousIndexTime = precedingAnchor?.createdAt
     val precedingMessage = latestMessage?.takeIf { it.index < indexes.first() }
@@ -261,6 +273,7 @@ private suspend fun KodexAgentStorage.projectPage(
         ordered.getOrNull(budget),
         latestMessage?.index,
         openFrom - 1,
+        openSummary,
     )
 }
 

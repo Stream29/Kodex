@@ -17,10 +17,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -43,8 +46,10 @@ import io.github.stream29.kodex.cli.history.AgentHistoryContent
 import io.github.stream29.kodex.cli.history.AgentHistorySource
 import io.github.stream29.kodex.cli.history.createAgentHistoryViewModel
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessagePhase
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -116,13 +121,26 @@ val offscreenHistoryTest by testSuite {
                 assertTrue(assertNotNull(rendered.text(value).config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(result))
             }.single()
             rendered.settle { rendered.hasDescription(group) && rendered.hasText(tail) && rendered.hasText("Flat tail action") }
-            assertFalse(rendered.hasDescription("History commit: $tail"), "The unsealed tail note must not have a chevron.")
+            val tailDescription = "History commit: $tail"
+            fun tailDisclosure() = rendered.nodes().single {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(tailDescription) == true
+            }.config.getOrNull(SemanticsProperties.StateDescription)
+            assertEquals("Expanded", tailDisclosure())
+            assertTrue(rendered.hasText("1 action +1s"))
+            assertEquals(1, guideCount("history-open-commit-guide"))
             assertFalse(rendered.hasText(message))
             assertEquals(0, guideCount("history-workgroup-guide"))
+            rendered.clickDescription(tailDescription)
+            rendered.settle { tailDisclosure() == "Collapsed" && !rendered.hasText("Flat tail action") }
+            assertEquals(0, guideCount("history-open-commit-guide"))
+            rendered.clickDescription(tailDescription)
+            rendered.settle { tailDisclosure() == "Expanded" && rendered.hasText("Flat tail action") }
             rendered.contextText(tail)
             rendered.settle { menuTargets.size == 1 }
             assertEquals(unsealed.index, menuTargets.single().first)
-            assertEquals(MessageCommitHistoryItemState.Leaf, assertIs<MessageCommitHistoryItemViewModel>(menuTargets.single().second).state.value)
+            assertTrue(assertIs<MessageCommitHistoryItemState.Open>(
+                assertIs<MessageCommitHistoryItemViewModel>(menuTargets.single().second).state.value,
+            ).expanded)
             rendered.escape()
             rendered.settle { menu == null }
 
@@ -135,7 +153,8 @@ val offscreenHistoryTest by testSuite {
             }.boundsInRoot.left
             assertEquals(16f, heading().boundsInRoot.left - rootLeft, 1f)
             fun indicatorBounds() = rendered.nodes().single {
-                it.config.getOrNull(SemanticsProperties.TestTag) == "history-message-commit-disclosure"
+                it.config.getOrNull(SemanticsProperties.TestTag) == "history-message-commit-disclosure" &&
+                    it.boundsInRoot.left > rootLeft + 16f
             }.boundsInRoot
             val indicator = indicatorBounds()
             assertEquals(12f, indicator.width, 1f)
@@ -162,7 +181,7 @@ val offscreenHistoryTest by testSuite {
             assertTrue(expanded.lineCount > 2, "The explicit second line should also soft-wrap at this width.")
             assertFalse(expanded.hasVisualOverflow)
             assertEquals(indicatorBounds().center.y, rendered.text(metadata).boundsInRoot.center.y, 1f)
-            assertEquals(32f, rendered.text(firstWork).boundsInRoot.left - rendered.text("Flat tail action").boundsInRoot.left, 1f)
+            assertEquals(16f, rendered.text(firstWork).boundsInRoot.left - rendered.text("Flat tail action").boundsInRoot.left, 1f)
             assertTrue(rendered.text(message).boundsInRoot.bottom <= rendered.text(firstWork).boundsInRoot.top)
 
             // The heading and each child keep separate anchors, even after disclosure.
@@ -189,6 +208,80 @@ val offscreenHistoryTest by testSuite {
         } finally {
             scene?.close()
             model.close()
+            owner.coroutineContext.job.cancelAndJoin()
+        }
+    } }
+
+    test("open note guides nest pending and nonfinal output but not final output, retries or read failures") { offscreenTest {
+        val stored = initializedTestStorage()
+        val note = stored.appendMessageCommit("Current step")
+        stored.commit(StableFallbackJsonTool(
+            "stored", name = "Stored action", arguments = JsonObject(emptyMap()), result = JsonPrimitive("Done"),
+        ))
+        stored.commit(StableRetry(1, "Independent retry"))
+        val owner = CoroutineScope(currentCoroutineContext() + Job(currentCoroutineContext()[Job]))
+        val base = createAgentHistoryViewModel(
+            AgentHistorySource(stored, MutableStateFlow(stored.latestIndex())), owner, MutableStateFlow(false),
+        )
+        val stream = TurnStream(RevertClock(0), TurnClock(1), "open-note", note.index)
+        val streaming = MutableStateFlow<HistoryStreamingItem?>(HistoryStreamingItem.Started)
+        val displayed = object : AgentHistoryViewModel by base {
+            override val presentation = null
+            override val streamingItem = streaming
+            override val pendingTools = MutableStateFlow<List<PendingRecord>>(
+                listOf(PendingAcpToolCall("pending", title = "Pending action", kind = "execute")),
+            )
+            override val pendingToolsFailure = MutableStateFlow(
+                HistoryReadFailure(IllegalStateException("Read diagnostic")),
+            )
+        }
+        var scene: OffscreenScene? = null
+        try {
+            withTimeout(5_000) { base.loadState.first { it == AgentHistoryLoadState.Ready } }
+            val rendered = OffscreenScene.create(width = 500, height = 500) {
+                AgentHistoryContent(displayed, rememberComposeHistoryListRenderer(remember { ComposeHistoryViewState() }))
+            }.also { scene = it }
+            val description = "History commit: Current step"
+            val diagnostic = "Could not read pending tools: Read diagnostic"
+            val pending = "History tool: Pending action"
+            fun guides() = rendered.nodes().filter {
+                it.config.getOrNull(SemanticsProperties.TestTag) == "history-open-commit-guide"
+            }.map { it.id }.toSet()
+            fun hasGuide(value: String) = generateSequence(rendered.text(value)) { it.parent }.any { it.id in guides() }
+            rendered.settle { rendered.hasText("Starting response…") && rendered.hasDescription(pending) &&
+                rendered.hasText(diagnostic) && rendered.hasText("Independent retry") && rendered.hasText("Stored action") }
+            assertEquals(3, guides().size)
+            assertTrue(hasGuide("Stored action"))
+            assertTrue(hasGuide("Starting response…"))
+            assertFalse(hasGuide("Independent retry"))
+            assertFalse(hasGuide(diagnostic))
+            rendered.clickDescription(description)
+            rendered.settle { !rendered.hasText("Stored action") && !rendered.hasDescription(pending) &&
+                !rendered.hasText("Starting response…") }
+            assertTrue(rendered.hasText("Independent retry"))
+            assertTrue(rendered.hasText(diagnostic))
+            assertEquals(0, guides().size)
+
+            streaming.value = HistoryStreamingItem.Output(
+                HistoryStreamingKind.Message, MutableSharedFlow(),
+                HistoryStreamingOutput(stream, listOf(HistoryStreamingPart.Message(0u, MessagePhase.FinalAnswer, "Visible final reply"))),
+            )
+            rendered.settle { rendered.hasText("Visible final reply") }
+            assertFalse(hasGuide("Visible final reply"))
+            rendered.clickDescription(description)
+            rendered.settle { rendered.hasDescription(pending) && rendered.hasText("Stored action") }
+            assertEquals(2, guides().size)
+            assertFalse(hasGuide("Visible final reply"))
+            streaming.value = HistoryStreamingItem.Output(
+                HistoryStreamingKind.Message, MutableSharedFlow(),
+                HistoryStreamingOutput(stream, listOf(HistoryStreamingPart.Message(0u, MessagePhase.Commentary, "Nested commentary"))),
+            )
+            rendered.settle { rendered.hasText("Nested commentary") }
+            assertEquals(3, guides().size)
+            assertTrue(hasGuide("Nested commentary"))
+        } finally {
+            scene?.close()
+            base.close()
             owner.coroutineContext.job.cancelAndJoin()
         }
     } }

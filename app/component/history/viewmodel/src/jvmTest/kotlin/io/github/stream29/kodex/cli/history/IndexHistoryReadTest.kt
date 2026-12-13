@@ -31,12 +31,47 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Duration
 import kotlin.time.Instant
 import kotlin.time.TimeSource
 
 val indexHistoryReadTest by testSuite {
+    test("open notes report the full live interval, sharing sealed summaries in one batch") {
+        val storage = historyStorage()
+        fun at(seconds: Long) = Instant.fromEpochSeconds(seconds)
+        val note = storage.appendMessageCommit("opening", timestamp = at(10)).index
+        val observed = CountingHistoryStorage(storage)
+        assertEquals(OpenMessageCommitSummary(note, 0, Duration.ZERO), observed.readHistoryPage(note, note).openMessageSummary)
+        assertEquals(0, observed.summarizeWorkIntervalsCalls)
+
+        val first = storage.commit(historyWork(1), timestamp = at(12))
+        storage.commit(StableRetry(1, "independent"), timestamp = at(13))
+        val second = storage.commit(historyWork(2), timestamp = at(15))
+        val increment = assertNotNull(observed.readNewerHistoryPage(first, second, previousOpenMessage = note))
+        assertEquals(OpenMessageCommitSummary(note, 2, 5.seconds), increment.openMessageSummary)
+        assertEquals(1, observed.summarizeWorkIntervalsCalls)
+        assertEquals(listOf(WorkIntervalRange(note + 1, second)), observed.summaryBatches.single())
+
+        val successor = storage.appendMessageCommit("successor", timestamp = at(16)).index
+        val last = storage.commit(historyWork(3), timestamp = at(17))
+        val folded = assertNotNull(observed.readNewerHistoryPage(second, last, previousOpenMessage = note))
+        val sealed = folded.items.filterIsInstance<HistoryProjectionItem.MessageCommitGroup>().single()
+        assertEquals(2, sealed.workItemCount)
+        assertEquals(5.seconds, sealed.elapsed)
+        assertEquals(OpenMessageCommitSummary(successor, 1, 1.seconds), folded.openMessageSummary)
+        assertEquals(2, observed.summarizeWorkIntervalsCalls)
+        assertEquals(
+            listOf(WorkIntervalRange(note + 1, successor - 1), WorkIntervalRange(successor + 1, last)),
+            observed.summaryBatches.last(),
+        )
+        val end = storage.commit(historyAssistant("done"), timestamp = at(18))
+        assertNull(observed.readHistoryPage(end, end).openMessageSummary)
+        assertEquals(3, observed.summarizeWorkIntervalsCalls)
+    }
+
     test("an open span folds sealed notes across page boundaries without reading their actions") {
         val storage = historyStorage()
         val leading = storage.commit(historyWork(1))
@@ -387,11 +422,13 @@ private class CountingHistoryStorage(
     val indexTimeline = CountingHistoryTimeline()
     val workTimeline = CountingHistoryTimeline()
     var summarizeWorkIntervalsCalls: Int = 0
+    val summaryBatches = mutableListOf<List<WorkIntervalRange>>()
 
     override suspend fun summarizeWorkIntervals(
         ranges: List<WorkIntervalRange>,
     ): List<WorkIntervalSummary> {
         summarizeWorkIntervalsCalls += 1
+        summaryBatches += ranges
         return delegate.summarizeWorkIntervals(ranges)
     }
 

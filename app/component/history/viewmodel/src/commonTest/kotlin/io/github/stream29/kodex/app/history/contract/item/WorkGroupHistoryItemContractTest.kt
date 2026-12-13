@@ -10,6 +10,24 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 
 val workGroupHistoryItemContractTest by testSuite {
+    test("an open note requires owned work or a live tail and nonnegative finite metadata") {
+        val live = MessageCommitHistoryItemState.Open(hasLiveTail = true)
+        assertEquals(true, live.expanded)
+        assertEquals(0, live.committedWorkCount)
+        assertEquals(1, MessageCommitHistoryItemState.Open(pendingWorkCount = 1).pendingWorkCount)
+        assertEquals(false, MessageCommitHistoryItemState.Open(expanded = false, committedWorkCount = 1).expanded)
+        assertFailsWith<IllegalArgumentException> { MessageCommitHistoryItemState.Open() }
+        assertFailsWith<IllegalArgumentException> {
+            MessageCommitHistoryItemState.Open(committedWorkCount = -1, hasLiveTail = true)
+        }
+        assertFailsWith<IllegalArgumentException> {
+            MessageCommitHistoryItemState.Open(pendingWorkCount = -1, hasLiveTail = true)
+        }
+        for (elapsed in listOf((-1).milliseconds, Duration.INFINITE)) {
+            assertFailsWith<IllegalArgumentException> { MessageCommitHistoryItemState.Open(hasLiveTail = true, elapsed = elapsed) }
+        }
+    }
+
     test("work groups accept notes while note expansions contain only actual actions") {
         val note = object : MessageCommitHistoryItemViewModel {
             override val commitIndex = 9

@@ -30,6 +30,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborte
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.openai.ReasoningItemContent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
@@ -37,12 +38,21 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpTool
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
+import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
 import io.github.stream29.kodex.app.history.contract.HistoryRowKey
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingPart
+import io.github.stream29.kodex.app.history.contract.belongsToOpenMessageCommit
+import io.github.stream29.kodex.app.history.contract.OpenMessageCommitTailState
 import io.github.stream29.kodex.app.history.contract.item.ContextCompactionHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
@@ -68,8 +78,10 @@ import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemSt
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemState
+import io.github.stream29.kodex.history.testing.HistoryTestStorage
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.UpdatePlanArgs
@@ -83,13 +95,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
+import io.github.stream29.kodex.rpc.models.StreamingContentFrame
+import io.github.stream29.kodex.rpc.models.StreamingDelta
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNotSame
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
@@ -893,6 +909,110 @@ val agentHistoryModelsTest by testSuite {
                 assertIs<ToolHistoryItemState.Expanded>(committed.state.value)
                 committed.collapse()
                 assertFalse(pending.toolCallId in checkNotNull(model.pendingAcpExpansion).value)
+            } finally {
+                model.close()
+            }
+        }
+    }
+
+    test("open notes count live tools only at the newest edge and retain the heading while folded") {
+        coroutineScope {
+            val storage = HistoryTestStorage()
+            val note = storage.appendMessageCommit("pending tool transition", timestamp = Instant.fromEpochSeconds(10)).index
+            val model = createAgentHistoryViewModel(
+                AgentHistorySource(storage, storage.latestIndexFlow, head = storage.head), supervisorChildScope(), MutableStateFlow(false),
+            )
+            val first = PendingAcpToolCall("a", title = "First pending", kind = "execute")
+            val second = PendingAcpToolCall("b", title = "Second pending", kind = "execute")
+            try {
+                val initial = model.awaitHistoryItems { it.size == 1 }
+                val item = assertIs<MessageCommitHistoryItemViewModel>(initial.peek(0))
+                assertEquals(MessageCommitHistoryItemState.Leaf, item.state.value)
+                storage.commit(UnstableSnapshot(listOf(first)))
+                suspend fun openState(predicate: (MessageCommitHistoryItemState.Open) -> Boolean) =
+                    assertIs<MessageCommitHistoryItemState.Open>(awaitState(item.state) {
+                        it is MessageCommitHistoryItemState.Open && predicate(it)
+                    })
+                assertEquals(MessageCommitHistoryItemState.Open(pendingWorkCount = 1, hasLiveTail = true), openState { it.pendingWorkCount == 1 })
+                item.toggle()
+                model.awaitHistoryItems { it.openMessageCommitTailState == OpenMessageCommitTailState.Collapsed }
+                storage.commit(UnstableSnapshot(listOf(first, second)))
+                assertFalse(openState { it.pendingWorkCount == 2 }.expanded)
+                val work = storage.commit(listOf(
+                    StableAcpToolCall(first.toolCallId, first.title, first.kind),
+                    UnstableSnapshot(listOf(second)),
+                ), timestamp = Instant.fromEpochSeconds(12))
+                val afterCommit = openState { it.committedWorkCount == 1 && it.pendingWorkCount == 1 }
+                assertFalse(afterCommit.expanded)
+                assertEquals(2.seconds, afterCommit.elapsed)
+                val current = model.awaitHistoryItems { it !== initial && model.contains(it.generation, work) }
+                assertEquals(1, current.size)
+                assertSame(item, current.peek(0))
+                assertEquals(HistoryRowKey(note, 0), current.keyAt(0))
+
+                model.setFollowsLatest(current, false)
+                storage.commit(StableRetry(1, "newer observation"))
+                val away = model.awaitHistoryItems { it.hasNewer }
+                assertEquals(OpenMessageCommitTailState.None, away.openMessageCommitTailState)
+                assertEquals(0, openState { it.pendingWorkCount == 0 }.pendingWorkCount)
+                assertFalse(assertIs<MessageCommitHistoryItemState.Open>(item.state.value).hasLiveTail)
+            } finally {
+                model.close()
+            }
+        }
+    }
+
+    test("a folded open note keeps final output independent and resumes folding the next owned stream") {
+        coroutineScope {
+            val storage = HistoryTestStorage()
+            val note = storage.appendMessageCommit("stream owner")
+            val stream = TurnStream(RevertClock(0), TurnClock(1), "owned-to-final", note.index)
+            val turn = MutableStateFlow<TurnState>(TurnState.Active(
+                TurnLeaseId("open-test"), TurnClock(1), TurnPhase.RequestLlm(stream),
+            ))
+            val finish = CompletableDeferred<Unit>()
+            val model = createAgentHistoryViewModel(
+                AgentHistorySource(
+                    storage, storage.latestIndexFlow, head = storage.head,
+                    streaming = HistoryStreamingSource(turn) { cursor ->
+                        flow {
+                            emit(StreamingContentFrame.Snapshot(cursor, 5uL))
+                            val deltas = listOf(
+                                StreamingDelta.PartStarted(0u),
+                                StreamingDelta.MessageDelta(0u, MessagePhase.Commentary, "owned"),
+                                StreamingDelta.PartEnded(0u),
+                                StreamingDelta.PartStarted(1u),
+                                StreamingDelta.MessageDelta(1u, MessagePhase.FinalAnswer, "independent"),
+                            )
+                            for (offset in cursor.offset.toInt() until deltas.size) {
+                                if (offset >= 2) finish.await()
+                                emit(StreamingContentFrame.Delta(cursor.copy(offset = offset.toULong()), deltas[offset]))
+                            }
+                            awaitCancellation()
+                        }
+                    },
+                ), supervisorChildScope(), MutableStateFlow(false),
+            )
+            try {
+                val initial = model.awaitHistoryItems { it.size == 1 }
+                val item = assertIs<MessageCommitHistoryItemViewModel>(initial.peek(0))
+                awaitState(model.streamingItem) {
+                    it is HistoryStreamingItem.Output && it.typed?.parts?.size == 1 && it.belongsToOpenMessageCommit()
+                }
+                assertTrue(assertIs<MessageCommitHistoryItemState.Open>(item.state.value).hasLiveTail)
+                item.toggle()
+                model.awaitHistoryItems { it.openMessageCommitTailState == OpenMessageCommitTailState.Collapsed }
+                finish.complete(Unit)
+                val final = awaitState(model.streamingItem) {
+                    (it as? HistoryStreamingItem.Output)?.typed?.parts?.lastOrNull()
+                        ?.let { part -> part is HistoryStreamingPart.Message && part.phase == MessagePhase.FinalAnswer } == true
+                }
+                assertFalse(assertNotNull(final).belongsToOpenMessageCommit())
+                assertEquals(MessageCommitHistoryItemState.Leaf, item.state.value)
+                turn.value = TurnState.Active(TurnLeaseId("open-test"), TurnClock(1), TurnPhase.Compacting)
+                val reopened = awaitState(item.state) { it is MessageCommitHistoryItemState.Open }
+                assertFalse(assertIs<MessageCommitHistoryItemState.Open>(reopened).expanded)
+                assertSame(item, model.historyItems.value.peek(0))
             } finally {
                 model.close()
             }

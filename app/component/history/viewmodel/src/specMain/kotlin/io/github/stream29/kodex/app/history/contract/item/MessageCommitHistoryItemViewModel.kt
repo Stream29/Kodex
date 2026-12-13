@@ -6,7 +6,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Duration
 
-/** A progress note at its real commit index, optionally owning a sealed span of actions. */
+/** A progress note at its real commit index, optionally owning a span of actions. */
 public interface MessageCommitHistoryItemViewModel : WorkGroupChildHistoryItemViewModel {
     public val commitIndex: Int
     override val index: Int get() = commitIndex
@@ -20,8 +20,25 @@ public interface MessageCommitHistoryItemViewModel : WorkGroupChildHistoryItemVi
 }
 
 public sealed interface MessageCommitHistoryItemState {
-    /** No actions are folded here (the message is unsealed or its sealed span is empty). */
+    /** No committed actions or owned live tail; there is nothing to disclose. */
     public data object Leaf : MessageCommitHistoryItemState
+
+    /** An unsealed group whose actions are separate virtualized rows, not [Expanded.children]. */
+    public data class Open(
+        public val expanded: Boolean = true,
+        public val committedWorkCount: Int = 0,
+        public val pendingWorkCount: Int = 0,
+        public val hasLiveTail: Boolean = false,
+        public val elapsed: Duration = Duration.ZERO,
+    ) : MessageCommitHistoryItemState {
+        init {
+            require(committedWorkCount >= 0 && pendingWorkCount >= 0)
+            require(committedWorkCount > 0 || pendingWorkCount > 0 || hasLiveTail) {
+                "An open message commit without committed work or live tail must use Leaf."
+            }
+            requireHistoryItemElapsed(elapsed)
+        }
+    }
     public data object Collapsed : MessageCommitHistoryItemState
     public data class Expanding(public val loadingJob: Job) : MessageCommitHistoryItemState
 

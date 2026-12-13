@@ -158,7 +158,10 @@ internal class MosaicHistoryItemRenderer(
                 onSecondaryClick = secondary,
                 modifier = Modifier.fillMaxWidth().tuiPopupAnchor(anchor),
             ) {
-                WrappedHistoryText(item.message, TextStyle.Bold)
+                Row(Modifier.fillMaxWidth()) {
+                    Text("• ", textStyle = TextStyle.Dim)
+                    Box(Modifier.weight(1f)) { WrappedHistoryText(item.message, TextStyle.Bold) }
+                }
             }
             return
         }
@@ -170,9 +173,7 @@ internal class MosaicHistoryItemRenderer(
                 selected = focused, hovered = hovered, pressed = pressed,
                 idleTextStyle = TextStyle.Bold,
             )
-            val count = item.workItemCount
-            val actions = if (count == 1) "action" else "actions"
-            val metadata = " $count $actions${item.elapsed.historyElapsedSuffix()}"
+            val metadata = messageCommitMetadata(item)
             val metadataStyle = style + TextStyle.Dim
             when (disclosure) {
                 HistoryDisclosureState.Collapsed, HistoryDisclosureState.Loading -> {
@@ -180,7 +181,7 @@ internal class MosaicHistoryItemRenderer(
                     EllipsizedTextWithTrailingContent(
                         "$marker${item.message}", Modifier.fillMaxWidth(), textStyle = style,
                     ) {
-                        Text(metadata, textStyle = metadataStyle)
+                        if (metadata.isNotEmpty()) Text(" $metadata", textStyle = metadataStyle)
                     }
                 }
                 HistoryDisclosureState.Expanded -> {
@@ -189,7 +190,7 @@ internal class MosaicHistoryItemRenderer(
                         Box(Modifier.weight(1f, fill = false)) {
                             WrappedHistoryText(item.message, style)
                         }
-                        Text(metadata, textStyle = metadataStyle)
+                        if (metadata.isNotEmpty()) Text(" $metadata", textStyle = metadataStyle)
                     }
                 }
             }

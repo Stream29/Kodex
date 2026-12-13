@@ -22,7 +22,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCom
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
+import io.github.stream29.kodex.agentturn.contract.TurnStream
 import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
@@ -31,6 +34,11 @@ import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
 import io.github.stream29.kodex.app.history.contract.HistoryScrollEffect
 import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingKind
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingOutput
+import io.github.stream29.kodex.app.history.contract.HistoryStreamingPart
+import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
+import io.github.stream29.kodex.app.history.contract.OpenMessageCommitTailState
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
@@ -48,6 +56,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import io.github.stream29.kodex.cli.components.ScrollInputSource
 import io.github.stream29.kodex.cli.components.ScrollInteraction
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CompletableDeferred
@@ -58,6 +67,7 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -75,7 +85,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val agentHistoryRendererStateTest by testSuite {
-    test("a real sealed group nests its actions while the unsealed tail stays flat") {
+    test("sealed and open groups nest their actions and support independent disclosure") {
         fun action(name: String) = StableFallbackJsonTool(
             callId = name, name = name, arguments = JsonObject(emptyMap()), result = JsonPrimitive("ok"),
         )
@@ -91,18 +101,42 @@ val agentHistoryRendererStateTest by testSuite {
             val window = withContext(Dispatchers.Default) { withTimeout(5.seconds) { model.historyItems.first { it.size == 4 } } }
             val group = (0 until window.size).map(window::peek).filterIsInstance<WorkGroupHistoryItemViewModel>().single()
             val tail = assertIs<MessageCommitHistoryItemViewModel>(window.peek(1))
-            assertIs<MessageCommitHistoryItemState.Leaf>(tail.state.value)
+            assertTrue(assertIs<MessageCommitHistoryItemState.Open>(tail.state.value).expanded)
             runMosaicTest {
                 val initial = setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                         Column(Modifier.width(44).height(20)) { AgentHistoryView(model, RendererShellSessions) }
                     }
                 }
-                val collapsed = settleRendererFrames() ?: initial
-                assertTrue("\nUnsealed tail\nMore to come\n" in collapsed, collapsed)
-                assertFalse("(0 actions)" in collapsed, collapsed)
-                assertTrue("\n> Tail action" in collapsed, collapsed)
-                assertFalse("Sealed note" in collapsed || "Folded action" in collapsed, collapsed)
+                val opened = settleRendererFrames() ?: initial
+                assertTrue(opened.lines().single { it.startsWith("v Unsealed tail") }.trimEnd().endsWith("1 action +1s"), opened)
+                assertTrue("\n  More to come\n" in opened, opened)
+                assertFalse("(0 actions)" in opened, opened)
+                assertTrue("\n│ > Tail action" in opened, opened)
+                assertFalse("Sealed note" in opened || "Folded action" in opened, opened)
+
+                val tailRow = opened.lines().indexOfFirst { it.startsWith("v Unsealed tail") }
+                sendMouseEvent(MouseEvent(12, tailRow, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                sendMouseEvent(MouseEvent(12, tailRow, MouseEvent.Type.Release))
+                val collapsed = withTimeout(5.seconds) {
+                    var output = awaitSnapshot()
+                    while (output.lines().none { it.startsWith("> Unsealed tail") } || "Tail action" in output) output = awaitSnapshot()
+                    output
+                }
+                assertEquals(OpenMessageCommitTailState.Collapsed, model.historyItems.value.openMessageCommitTailState)
+                assertTrue(collapsed.lines().any { it.startsWith("> Unsealed tail More to come") }, collapsed)
+                assertFalse("Tail action" in collapsed, collapsed)
+
+                val collapsedRow = collapsed.lines().indexOfFirst { it.startsWith("> Unsealed tail") }
+                sendMouseEvent(MouseEvent(12, collapsedRow, MouseEvent.Type.Press, MouseEvent.Button.Left))
+                sendMouseEvent(MouseEvent(12, collapsedRow, MouseEvent.Type.Release))
+                val reopened = withTimeout(5.seconds) {
+                    var output = awaitSnapshot()
+                    while ("│ > Tail action" !in output) output = awaitSnapshot()
+                    output
+                }
+                assertEquals(OpenMessageCommitTailState.Expanded, model.historyItems.value.openMessageCommitTailState)
+                assertTrue("\n│ > Tail action" in reopened, reopened)
 
                 group.expand()
                 val note = withContext(Dispatchers.Default) {
@@ -121,12 +155,53 @@ val agentHistoryRendererStateTest by testSuite {
                 }
                 val expanded = settleRendererFrames() ?: awaitSnapshot()
                 assertTrue("│ │ > Folded action" in expanded, expanded)
-                assertTrue("\nUnsealed tail\nMore to come\n" in expanded, expanded)
+                assertTrue("\nv Unsealed tail" in expanded, expanded)
                 assertFalse("(0 actions)" in expanded, expanded)
-                assertTrue("\n> Tail action" in expanded, expanded)
+                assertTrue("\n│ > Tail action" in expanded, expanded)
             }
         } finally {
             model.close()
+        }
+    }
+
+    test("open-tail guides and collapse apply only to owned Mosaic live rows") {
+        val seed = RendererHistoryModel(RendererWindow(emptyList()))
+        val streaming = seed.streamingItem
+        streaming.value = HistoryStreamingItem.Started
+        seed.pendingTools.value = listOf(PendingAcpToolCall("call", title = "Pending work"))
+        fun window(tail: OpenMessageCommitTailState) = object : HistoryItemWindow by seed.historyItems.value {
+            override val openMessageCommitTailState = tail
+        }
+        val windows = MutableStateFlow<HistoryItemWindow>(window(OpenMessageCommitTailState.Expanded))
+        val model = object : AgentHistoryViewModel by seed {
+            override val historyItems = windows
+            override val pendingToolsFailure = MutableStateFlow(HistoryReadFailure(IllegalStateException("read diagnostic")))
+        }
+        val stream = TurnStream(RevertClock(0), TurnClock(1), "final-mosaic", 0)
+        runMosaicTest {
+            val initial = setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                    Column(Modifier.width(70).height(16)) { AgentHistoryView(model, RendererShellSessions) }
+                }
+            }
+            val opened = settleRendererFrames() ?: initial
+            assertTrue("│ Starting response…" in opened, opened)
+            assertTrue("│ > Pending work" in opened, opened)
+            assertTrue(opened.lines().any { it.startsWith("Could not read pending tools: read diagnostic") }, opened)
+
+            windows.value = window(OpenMessageCommitTailState.Collapsed)
+            streaming.value = HistoryStreamingItem.Output(
+                HistoryStreamingKind.Message, MutableSharedFlow(),
+                HistoryStreamingOutput(stream, listOf(HistoryStreamingPart.Message(0u, MessagePhase.FinalAnswer, "Independent reply"))),
+            )
+            val closed = withTimeout(5.seconds) {
+                var output = awaitSnapshot()
+                while ("Independent reply" !in output || "Pending work" in output) output = awaitSnapshot()
+                output
+            }
+            assertTrue(closed.lines().none { it.startsWith("│") }, closed)
+            assertFalse("Starting response…" in closed, closed)
+            assertTrue("read diagnostic" in closed, closed)
         }
     }
 

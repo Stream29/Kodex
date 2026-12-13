@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,10 +10,14 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.RowScope
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.ButtonDefaults
@@ -94,6 +99,7 @@ internal class DisclosureFocusOwner(private val item: HistoryItemViewModel) {
 
 internal val LocalDisclosureFocusOwner = staticCompositionLocalOf<DisclosureFocusOwner?> { null }
 internal val LocalPrimaryEntryFocus = staticCompositionLocalOf<FocusRequester?> { null }
+internal val LocalHistoryOpenCommitRow = staticCompositionLocalOf { false }
 
 @Composable
 internal fun HistoryDisclosureButton(
@@ -310,7 +316,11 @@ private class ComposeHistoryItemRenderer(
                     Box(
                         Modifier.fillMaxWidth()
                             .historyNestingGuides(depth, colors.outlineVariant.copy(alpha = HistoryGuideLineAlpha))
-                            .testTag(if (depth == 1) "history-workgroup-guide" else "history-message-commit-guide"),
+                            .testTag(when {
+                                LocalHistoryOpenCommitRow.current -> "history-open-commit-guide"
+                                depth == 1 -> "history-workgroup-guide"
+                                else -> "history-message-commit-guide"
+                            }),
                         content = { row() },
                     )
                 }
@@ -339,16 +349,30 @@ private class ComposeHistoryItemRenderer(
     @Composable override fun MessageCommitHeading(
         item: MessageCommitHistoryItemViewModel, disclosure: HistoryDisclosureState?, onToggle: () -> Unit,
     ) {
-        if (disclosure == null) {
-            Text(item.message, HistoryTextStyle.Bold)
-            return
-        }
         val colors = MaterialTheme.colorScheme
         val messageStyle = MaterialTheme.typography.bodyLarge
         val firstLineHeight = with(LocalDensity.current) { messageStyle.lineHeight.toDp() }
+        if (disclosure == null) {
+            Box(
+                Modifier.fillMaxWidth().defaultMinSize(minHeight = 32.dp).padding(horizontal = 8.dp, vertical = 4.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top) {
+                    Box(
+                        Modifier.width(12.dp).height(firstLineHeight).testTag("history-message-commit-leaf-marker"),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(Modifier.size(6.dp).background(colors.outline, CircleShape))
+                    }
+                    SelectionContainer(Modifier.weight(1f).padding(start = 4.dp, end = 8.dp)) {
+                        Text(item.message, color = colors.onSurface, fontWeight = FontWeight.Bold, style = messageStyle)
+                    }
+                }
+            }
+            return
+        }
         val expanded = disclosure == HistoryDisclosureState.Expanded
-        val count = item.workItemCount
-        val actions = if (count == 1) "action" else "actions"
+        val metadata = messageCommitMetadata(item, Duration::formatWebElapsedSuffix)
         val primaryFocus = LocalPrimaryEntryFocus.current
         CompactTextButton(
             onToggle,
@@ -375,9 +399,9 @@ private class ComposeHistoryItemRenderer(
                     fontWeight = FontWeight.Bold,
                     style = messageStyle,
                 )
-                Box(Modifier.height(firstLineHeight), contentAlignment = Alignment.CenterEnd) {
+                if (metadata.isNotEmpty()) Box(Modifier.height(firstLineHeight), contentAlignment = Alignment.CenterEnd) {
                     Text(
-                        text = "$count $actions${item.elapsed.formatWebElapsedSuffix()}",
+                        text = metadata,
                         modifier = Modifier.avoidSkikoTightTextOverflow(),
                         color = colors.onSurfaceVariant,
                         style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),

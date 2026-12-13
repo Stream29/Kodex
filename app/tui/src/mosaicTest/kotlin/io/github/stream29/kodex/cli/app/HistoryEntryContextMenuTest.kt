@@ -44,7 +44,7 @@ import kotlin.time.Duration
 import kotlin.time.Instant
 
 val historyEntryContextMenuTest by testSuite {
-    test("the runtime host routes Revert and Fork from a flat note beside a pending terminal") {
+    test("the runtime host routes Revert and Fork from a bullet note beside a pending terminal") {
         val fixture = SessionViewModelTestFixture.create(this)
         try {
             val tab = fixture.persistedSession("Mailbox")
@@ -111,12 +111,12 @@ val historyEntryContextMenuTest by testSuite {
                     }
                 }
                 val screen = draw().render(AnsiLevel.NONE, supportsKittyUnderlines = false)
-                assertTrue("\nOpen note\nStill working\n" in screen, screen)
+                assertTrue("\n• Open note\n  Still working\n" in screen, screen)
                 assertFalse("(0 actions)" in screen, screen)
                 assertTrue("> Check output" in screen, screen)
                 var historyScreen = screen
                 for ((moveDown, action) in listOf("revert", "fork").withIndex()) {
-                    val row = historyScreen.lines().indexOfFirst { it == "Open note" }
+                    val row = historyScreen.lines().indexOfFirst { it == "• Open note" }
                     assertTrue(row >= 0, historyScreen)
                     sendMouseEvent(MouseEvent(1, row, MouseEvent.Type.Press, MouseEvent.Button.Right))
                     sendMouseEvent(MouseEvent(1, row, MouseEvent.Type.Release))
@@ -130,7 +130,7 @@ val historyEntryContextMenuTest by testSuite {
                         awaitSnapshot()
                     }
                     sendKeyEvent(KeyboardEvent(13))
-                    historyScreen = awaitSnapshotContaining("\nOpen note\nStill working\n")
+                    historyScreen = awaitSnapshotContaining("\n• Open note\n  Still working\n")
                     val (selectedAction, target) = checkNotNull(selection)
                     assertEquals(action, selectedAction)
                     assertEquals(window.generation, target.generation)

@@ -23,8 +23,12 @@ public actual fun AgentHistoryContent(
     // The live tail belongs after the newest committed item, not before a bounded
     // window whose newer pages have not been loaded yet.
     val showLiveTail = !window.hasNewer
-    val visibleStreaming = streaming.takeIf { showLiveTail }
-    val pending = if (showLiveTail) pendingTools.asReversed() else emptyList()
+    val tailState = if (showLiveTail) window.openMessageCommitTailState else OpenMessageCommitTailState.None
+    val collapsed = tailState == OpenMessageCommitTailState.Collapsed
+    val liveTailDepth = if (tailState == OpenMessageCommitTailState.Expanded) 1 else 0
+    val ownedStream = streaming?.belongsToOpenMessageCommit() == true
+    val visibleStreaming = streaming.takeIf { showLiveTail && !(collapsed && ownedStream) }
+    val pending = if (showLiveTail && !collapsed) pendingTools.asReversed() else emptyList()
     val visiblePendingFailure = pendingFailure.takeIf { showLiveTail }
     val pendingFailureKey = visiblePendingFailure?.let {
         HistoryMarkerKey(window.generation, HistoryMarker.PendingFailure)
@@ -46,8 +50,10 @@ public actual fun AgentHistoryContent(
     renderer.List(model, window, follows, effect, prefix, latestKey) { list ->
         visibleStreaming?.let { output ->
             list.Row(output.historyIdentity(), output.historyContentType()) {
-                renderer.StreamingItem(model, window.generation, output) {
-                    HistoryStreamingContent(output, renderer) { renderer.streamingContentChanged(model) }
+                renderer.NestedRow(if (ownedStream) liveTailDepth else 0) {
+                    renderer.StreamingItem(model, window.generation, output) {
+                        HistoryStreamingContent(output, renderer) { renderer.streamingContentChanged(model) }
+                    }
                 }
             }
         }
@@ -63,8 +69,10 @@ public actual fun AgentHistoryContent(
                     val expanded = event.toolCallId in pendingExpansion.collectAsState().value
                     PendingAcpDisclosure(expanded) { model.setPendingAcpExpanded(window.generation, event.toolCallId, !expanded) }
                 } else null
-                CompositionLocalProvider(LocalPendingAcpDisclosure provides disclosure) {
-                    HistoryEventContent(event, renderer, shellSessions)
+                renderer.NestedRow(liveTailDepth) {
+                    CompositionLocalProvider(LocalPendingAcpDisclosure provides disclosure) {
+                        HistoryEventContent(event, renderer, shellSessions)
+                    }
                 }
             }
         }

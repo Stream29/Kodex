@@ -22,6 +22,7 @@ internal class MessageCommitHistoryItemViewModelImpl(
     override val elapsed: Duration,
     private val context: HistoryItemLoadContext,
     private val workIndexRange: IntRange = IntRange.EMPTY,
+    private val onToggleOpen: (() -> Unit)? = null,
     private val childFactory: suspend () -> List<Pair<HistoryRowKey, WorkGroupChildHistoryItemViewModel>>,
 ) : MessageCommitHistoryItemViewModel, ReleasableHistoryItem {
     init {
@@ -35,12 +36,28 @@ internal class MessageCommitHistoryItemViewModelImpl(
     private val mutableState = MutableStateFlow<MessageCommitHistoryItemState>(restingState)
     override val state: StateFlow<MessageCommitHistoryItemState> = mutableState.asStateFlow()
 
+    private var openThrough = commitIndex
+
     fun containsStableIndex(index: Int): Boolean =
-        index == commitIndex || (workItemCount > 0 && index in workIndexRange)
+        index in commitIndex..openThrough || (workItemCount > 0 && index in workIndexRange)
+
+    fun updateOpenState(
+        expanded: Boolean, committedWorkCount: Int, pendingWorkCount: Int, hasLiveTail: Boolean,
+        elapsed: Duration, snapshotIndex: Int,
+    ) {
+        checkNotNull(onToggleOpen)
+        openThrough = maxOf(commitIndex, snapshotIndex)
+        mutableState.value = if (committedWorkCount == 0 && pendingWorkCount == 0 && !hasLiveTail) {
+            MessageCommitHistoryItemState.Leaf
+        } else {
+            MessageCommitHistoryItemState.Open(expanded, committedWorkCount, pendingWorkCount, hasLiveTail, elapsed)
+        }
+    }
 
     override fun toggle() {
         when (val current = mutableState.value) {
             MessageCommitHistoryItemState.Leaf -> Unit
+            is MessageCommitHistoryItemState.Open -> if (context.isCurrent()) onToggleOpen?.invoke() else Unit
             MessageCommitHistoryItemState.Collapsed, is MessageCommitHistoryItemState.Failed -> expand(current)
             is MessageCommitHistoryItemState.Expanding, is MessageCommitHistoryItemState.Expanded -> {
                 if (mutableState.compareAndSet(current, restingState)) current.releaseChildren()

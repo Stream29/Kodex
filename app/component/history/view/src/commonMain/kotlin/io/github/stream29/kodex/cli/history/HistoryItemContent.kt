@@ -10,6 +10,7 @@ import androidx.compose.runtime.setValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.item.*
+import kotlin.time.Duration
 
 @Composable
 public actual fun HistoryItemContent(
@@ -84,6 +85,8 @@ private fun MessageCommitContent(
                     MessageCommitHistoryItemState.Collapsed, is MessageCommitHistoryItemState.Failed -> HistoryDisclosureState.Collapsed
                     is MessageCommitHistoryItemState.Expanding -> HistoryDisclosureState.Loading
                     is MessageCommitHistoryItemState.Expanded -> HistoryDisclosureState.Expanded
+                    is MessageCommitHistoryItemState.Open ->
+                        if (current.expanded) HistoryDisclosureState.Expanded else HistoryDisclosureState.Collapsed
                 },
                 item::toggle,
             )
@@ -97,6 +100,21 @@ private fun MessageCommitContent(
             }
         }
     }
+}
+
+@Composable
+public actual fun messageCommitMetadata(
+    item: MessageCommitHistoryItemViewModel,
+    formatElapsed: (Duration) -> String,
+): String {
+    val state by item.state.collectAsState()
+    if (state == MessageCommitHistoryItemState.Leaf) return ""
+    val open = state as? MessageCommitHistoryItemState.Open
+    val committed = open?.committedWorkCount ?: item.workItemCount
+    val count = committed.toLong() + (open?.pendingWorkCount ?: 0)
+    if (count == 0L) return ""
+    val elapsed = if (committed > 0) formatElapsed(open?.elapsed ?: item.elapsed) else ""
+    return "$count ${if (count == 1L) "action" else "actions"}$elapsed"
 }
 
 @Composable

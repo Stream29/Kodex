@@ -131,7 +131,7 @@ val agentHistoryEntryInteractionTest by testSuite {
         }
     }
 
-    test("narrow commit headings keep loading cancellable and leaves as plain multiline text") {
+    test("narrow commit headings keep loading cancellable and align bullet leaves with disclosures") {
         val loading = Job()
         val note = FoldingNote(24, listOf(FakeTool(25))).apply {
             state.value = MessageCommitHistoryItemState.Expanding(loading)
@@ -151,7 +151,7 @@ val agentHistoryEntryInteractionTest by testSuite {
                 val loadingHeading = initialLines.first()
                 assertTrue(loadingHeading.startsWith("~ First line"), initial)
                 assertTrue(loadingHeading.endsWith("... 1 action +2s"), initial)
-                assertEquals(listOf("Open note", "Still working"), initialLines.drop(1))
+                assertEquals(listOf("• Open note", "  Still working"), initialLines.drop(1))
 
                 suspend fun clickHeadingAndAwait(matches: (String) -> Boolean): String {
                     // Click near the trailing edge, not on the disclosure indicator.
@@ -176,6 +176,42 @@ val agentHistoryEntryInteractionTest by testSuite {
             }
         } finally {
             loading.cancel()
+        }
+    }
+
+    test("keyboard disclosure toggles an open heading without mounting inline children") {
+        val note = FoldingNote(24, emptyList(), message = "Current step\nContinuation").apply {
+            state.value = MessageCommitHistoryItemState.Open(pendingWorkCount = 1, hasLiveTail = true)
+        }
+        runMosaicTest {
+            val initial = setContentAndSnapshot {
+                io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
+                    Column(Modifier.width(42)) {
+                        Text("Before history", Modifier.focusable(autoFocus = true))
+                        HistoryItemContent(note, MosaicHistoryItemRenderer(note, 12, null, null))
+                    }
+                }
+            }
+            val initialHeading = initial.lines().single { it.startsWith("v Current step") }.trimEnd()
+            assertTrue(initialHeading.endsWith(" 1 action"), initial)
+            assertFalse("+0s" in initial, initial)
+            suspend fun snapshotWith(matches: (String) -> Boolean): String = withTimeout(5.seconds) {
+                var output = awaitSnapshot()
+                while (!matches(output)) output = awaitSnapshot()
+                output
+            }
+            sendKeyEvent(KeyboardEvent(9))
+            sendKeyEvent(KeyboardEvent(13))
+            val collapsed = snapshotWith { output ->
+                output.lines().any { it.startsWith("> Current step Continuation") && it.trimEnd().endsWith(" 1 action") }
+            }
+            assertFalse("\n  Continuation" in collapsed, collapsed)
+            sendKeyEvent(KeyboardEvent(32))
+            val expanded = snapshotWith { output ->
+                output.lines().any { it.startsWith("v Current step") && it.trimEnd().endsWith(" 1 action") }
+            }
+            assertTrue("\n  Continuation" in expanded, expanded)
+            assertFalse("│" in expanded, expanded)
         }
     }
 
@@ -699,6 +735,7 @@ private class FoldingNote(
                 MessageCommitHistoryItemState.Collapsed
             }
             is MessageCommitHistoryItemState.Expanded -> MessageCommitHistoryItemState.Collapsed
+            is MessageCommitHistoryItemState.Open -> current.copy(expanded = !current.expanded)
             else -> MessageCommitHistoryItemState.Expanded(actions)
         }
     }

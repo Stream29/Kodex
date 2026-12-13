@@ -19,8 +19,11 @@ import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
 import io.github.stream29.kodex.app.history.contract.HistoryScrollEffect
 import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
+import io.github.stream29.kodex.app.history.contract.OpenMessageCommitTailState
+import io.github.stream29.kodex.app.history.contract.belongsToOpenMessageCommit
 import io.github.stream29.kodex.app.history.contract.item.ContextCompactionHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
+import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
@@ -199,7 +202,7 @@ internal class AgentHistoryViewModelImpl(
             }
         }
         scope.launch {
-            val legacyNonce = agentState.cacheNonce ?: (agentState.storage as? ObservableKodexAgentStorage)?.cacheNonce
+            val legacyNonce = pendingLegacyNonce
             val timeline = atomicHead?.map { it.headIndex to it.revertClock.value }
                 ?: if (legacyNonce == null) agentState.latestIndex.map { it to null }
                 else combine(agentState.latestIndex, legacyNonce) { index, nonce -> index to nonce }
@@ -211,7 +214,7 @@ internal class AgentHistoryViewModelImpl(
                 val (latestIndex, nonce) = position
                 if (pendingGeneration != nonce) {
                     pendingGeneration = nonce
-                    publishPendingTools(emptyList())
+                    commands.send(HistoryCommand.PendingToolsChanged(emptyList(), latestIndex, nonce, epoch))
                     mutablePendingToolsFailure.value = null
                 }
                 if (agentState.readEpoch != null && epoch == null) return@collectLatest
@@ -222,7 +225,7 @@ internal class AgentHistoryViewModelImpl(
                 try {
                     val pending = loadPendingTools(latestIndex, nonce, epoch)
                     if (isCurrentRead()) {
-                        publishPendingTools(pending)
+                        commands.send(HistoryCommand.PendingToolsChanged(pending, latestIndex, nonce, epoch))
                         mutablePendingToolsFailure.value = null
                     }
                 } catch (cancelled: CancellationException) {
@@ -291,6 +294,9 @@ internal class AgentHistoryViewModelImpl(
         }
     }
 
+    private val pendingLegacyNonce
+        get() = agentState.cacheNonce ?: (agentState.storage as? ObservableKodexAgentStorage)?.cacheNonce
+
     private fun registerOlderDemand(window: HistoryItemWindowImpl) {
         if (
             !closed && mutableHistoryItems.value === window &&
@@ -332,10 +338,11 @@ internal class AgentHistoryViewModelImpl(
     }
 
     private fun needsOlder(window: HistoryItemWindowImpl): Boolean =
-        accessRange(window.items)?.let { window.size - 1 - it.last < HistoryPaging.PrefetchDistance } == true
+        window.size == 0 || accessRange(window.items)?.let { window.size - 1 - it.last < HistoryPaging.PrefetchDistance } == true
 
     private fun needsNewer(window: HistoryItemWindowImpl): Boolean =
-        accessRange(window.items)?.let { it.first < HistoryPaging.PrefetchDistance } == true
+        (window.size == 0 && !window.hasOlder) ||
+            accessRange(window.items)?.let { it.first < HistoryPaging.PrefetchDistance } == true
 
     private fun scheduleAccessDemand() {
         val window = mutableHistoryItems.value
@@ -505,6 +512,7 @@ internal class AgentHistoryViewModelImpl(
 
             HistoryItemKind.MessageCommit -> MessageCommitHistoryItemViewModelImpl(
                 descriptor.index, (descriptor.event as StableMessageCommit).message, 0, descriptor.elapsed, context,
+                onToggleOpen = { commands.trySend(HistoryCommand.ToggleOpenMessageCommit(descriptor.key, generation)) },
             ) { emptyList() }
 
             HistoryItemKind.Reasoning -> {
@@ -659,10 +667,12 @@ internal class AgentHistoryViewModelImpl(
         }
     }
 
-    private fun pruneCaches(items: List<HistoryProjectionItem>) {
+    private fun pruneCaches(items: List<HistoryProjectionItem>, openMessageIndex: Int?) {
         val retainedIndexes = items.mapNotNullTo(mutableSetOf()) { item ->
             (item as? HistoryProjectionItem.Stable)?.descriptor?.key
         }
+        // Keep the one active note across page eviction, but do not pin any of its action rows.
+        if (openMessageIndex != null) retainedIndexes += HistoryRowKey(openMessageIndex, 0)
         itemCache.keys
             .filterNot(retainedIndexes::contains)
             .forEach { index -> itemCache.remove(index)?.release() }
@@ -772,10 +782,59 @@ internal class AgentHistoryViewModelImpl(
         var activeTurnStart: Instant? = null
         var chunks: List<HistoryWindowChunk> = emptyList()
         var openMessageIndex: Int? = null
+        var openMessageSummary: OpenMessageCommitSummary? = null
+        var collapsedOpenMessageIndex: Int? = null
         var windowSnapshotIndex = -1
         var typedOutput: HistoryStreamingOutput? = null
         var lastInvalidatingIndex = -1
         var lastFailedAction: FailedHistoryAction? = null
+        var publishedStructure: HistoryWindowStructure? = null
+
+        fun updateOpenMessage(batch: LoadedHistoryChunk?) {
+            if (openMessageIndex != batch?.openMessageIndex) collapsedOpenMessageIndex = null
+            openMessageIndex = batch?.openMessageIndex
+            openMessageSummary = batch?.openMessageSummary
+        }
+
+        fun publish(
+            publishedChunks: List<HistoryWindowChunk> = chunks,
+            generation: Long = activeGeneration,
+            hasOlder: Boolean = nextOlderIndex != null,
+            hasNewer: Boolean,
+            streaming: HistoryStreamingItem? = mutableStreamingItem.value,
+        ) {
+            if (closed || sourceGeneration != generation) return
+            val index = openMessageIndex
+            val collapsed = index != null && collapsedOpenMessageIndex == index
+            val pendingCount = if (hasNewer) 0 else mutablePendingTools.value.size
+            if (index != null) {
+                val summary = openMessageSummary
+                val openItem = itemCache[HistoryRowKey(index, 0)] as? MessageCommitHistoryItemViewModelImpl
+                openItem?.updateOpenState(
+                    expanded = !collapsed,
+                    committedWorkCount = summary?.workItemCount ?: 0,
+                    pendingWorkCount = pendingCount,
+                    hasLiveTail = pendingCount > 0 || (!hasNewer && streaming?.belongsToOpenMessageCommit() == true),
+                    elapsed = summary?.elapsed ?: Duration.ZERO,
+                    snapshotIndex = if (hasNewer) {
+                        publishedChunks.firstOrNull()?.newestStorageIndex ?: index
+                    } else windowSnapshotIndex,
+                )
+            }
+            val tailState = when {
+                hasNewer || index == null -> OpenMessageCommitTailState.None
+                collapsed -> OpenMessageCommitTailState.Collapsed
+                else -> OpenMessageCommitTailState.Expanded
+            }
+            val structure = HistoryWindowStructure(publishedChunks, generation, hasOlder, hasNewer, index, collapsed, tailState)
+            // Stream tokens and pending changes update the heading without walking virtualized rows.
+            if (structure == publishedStructure) {
+                publishStreamingItem(streaming)
+            } else {
+                publishHistoryItems(structure, streaming)
+                publishedStructure = structure
+            }
+        }
 
         fun visibleStream(generation: Long): HistoryStreamingItem? {
             val source = agentState.streaming ?: return mutableStreamingItem.value
@@ -850,9 +909,9 @@ internal class AgentHistoryViewModelImpl(
             streaming: HistoryStreamingItem? = mutableStreamingItem.value,
         ) {
             val groupsToExpand = findGroupsToAutoExpand(nextChunks)
-            pruneCaches(nextChunks.flatMap { chunk -> chunk.projections })
-            publishHistoryItems(
-                chunks = nextChunks,
+            pruneCaches(nextChunks.flatMap { chunk -> chunk.projections }, openMessageIndex)
+            publish(
+                publishedChunks = nextChunks,
                 generation = generation,
                 hasOlder = hasOlder,
                 hasNewer = hasNewer,
@@ -881,6 +940,9 @@ internal class AgentHistoryViewModelImpl(
             }
             if (invalidate) {
                 mutablePendingAcpExpansion.value = emptySet()
+                mutablePendingTools.value = emptyList()
+                collapsedOpenMessageIndex = null
+                updateOpenMessage(null)
                 withdrawNavigation(preserveGeneration = replacementGeneration.takeIf {
                     observedGeneration != null && it != currentGeneration
                 })
@@ -891,8 +953,7 @@ internal class AgentHistoryViewModelImpl(
                 lastInvalidatingIndex = -1
                 releaseAllCachedItems()
                 chunks = emptyList()
-                publishHistoryItems(
-                    chunks = chunks,
+                publish(
                     generation = replacementGeneration,
                     hasOlder = false,
                     hasNewer = false,
@@ -915,7 +976,7 @@ internal class AgentHistoryViewModelImpl(
             if (invalidating != null) lastInvalidatingIndex = invalidating
             observedLatestIndex = latestIndex
             windowSnapshotIndex = latestIndex
-            openMessageIndex = batch.openMessageIndex
+            updateOpenMessage(batch)
             nextOlderIndex = batch.nextOlderIndex
             hasNewer = false
             initialized = true
@@ -954,8 +1015,7 @@ internal class AgentHistoryViewModelImpl(
                 if (invalidating != null) lastInvalidatingIndex = invalidating
                 observedLatestIndex = latestIndex
                 hasNewer = true
-                publishHistoryItems(
-                    chunks = chunks,
+                publish(
                     hasOlder = nextOlderIndex != null,
                     hasNewer = hasNewer,
                     streaming = visibleStream(activeGeneration),
@@ -981,9 +1041,9 @@ internal class AgentHistoryViewModelImpl(
             observedLatestIndex = latestIndex
             windowSnapshotIndex = latestIndex
             val previousOpenMessage = openMessageIndex
-            openMessageIndex = batch.openMessageIndex
+            updateOpenMessage(batch)
             if (batch.items.isEmpty()) {
-                publishStreamingItem(visibleStream(activeGeneration))
+                publish(hasNewer = hasNewer, streaming = visibleStream(activeGeneration))
                 refreshActiveTurnStart()
                 return
             }
@@ -1100,7 +1160,7 @@ internal class AgentHistoryViewModelImpl(
                     chunks = combined
                     hasNewer = loaded.first().newestStorageIndex < maxOf(observedLatestIndex, latestIndex)
                     windowSnapshotIndex = observedLatestIndex
-                    openMessageIndex = batch.openMessageIndex
+                    updateOpenMessage(batch)
                 }
                 commitAndPublish(
                     nextChunks = chunks,
@@ -1161,7 +1221,7 @@ internal class AgentHistoryViewModelImpl(
             visibleItems = emptyList()
             observedLatestIndex = snapshotIndex
             windowSnapshotIndex = snapshotIndex
-            openMessageIndex = batch.openMessageIndex
+            updateOpenMessage(batch)
             nextOlderIndex = batch.nextOlderIndex
             hasNewer = newer
             initialized = true
@@ -1220,6 +1280,25 @@ internal class AgentHistoryViewModelImpl(
                     is HistoryCommand.LoadNewer -> {
                         if (isCurrent(command.window) && needsNewer(command.window)) loadNewer()
                         else newerDemandPending.value = false
+                    }
+                    is HistoryCommand.ToggleOpenMessageCommit -> {
+                        val item = itemCache[command.key] as? MessageCommitHistoryItemViewModelImpl
+                        if (command.generation == activeGeneration && command.key.commitIndex == openMessageIndex &&
+                            item?.state?.value is MessageCommitHistoryItemState.Open &&
+                            mutableHistoryItems.value.items.any { it === item }
+                        ) {
+                            collapsedOpenMessageIndex = openMessageIndex.takeUnless { it == collapsedOpenMessageIndex }
+                            publish(hasNewer = hasNewer)
+                        }
+                    }
+                    is HistoryCommand.PendingToolsChanged -> {
+                        val nonce = agentState.head?.value?.revertClock?.value ?: pendingLegacyNonce?.value
+                        if (command.index == latestIndex && command.nonce == nonce && command.epoch === agentState.readEpoch?.value &&
+                            mutablePendingTools.value != command.pending
+                        ) {
+                            mutablePendingTools.value = command.pending
+                            publish(hasNewer = hasNewer)
+                        }
                     }
                     HistoryCommand.Navigate -> Unit
                     HistoryCommand.Retry -> {
@@ -1287,7 +1366,7 @@ internal class AgentHistoryViewModelImpl(
                             if (durable.revertClock.value == activeGeneration) refresh(durable.headIndex)
                             typedOutput = null
                         }
-                        publishStreamingItem(visibleStream(activeGeneration))
+                        publish(hasNewer = hasNewer, streaming = visibleStream(activeGeneration))
                     }
                     is HistoryCommand.StreamOutput -> {
                         val stream = command.output.stream
@@ -1296,7 +1375,7 @@ internal class AgentHistoryViewModelImpl(
                             stream.revertClock.value == activeGeneration && stream.mainTrackIndex >= lastInvalidatingIndex
                         ) {
                             typedOutput = command.output
-                            publishStreamingItem(visibleStream(activeGeneration))
+                            publish(hasNewer = hasNewer, streaming = visibleStream(activeGeneration))
                         }
                     }
 
@@ -1395,20 +1474,35 @@ internal class AgentHistoryViewModelImpl(
     }
 
     private fun publishHistoryItems(
-        chunks: List<HistoryWindowChunk>,
-        generation: Long = mutableHistoryItems.value.generation,
-        hasOlder: Boolean,
-        hasNewer: Boolean,
-        streaming: HistoryStreamingItem? = mutableStreamingItem.value,
+        structure: HistoryWindowStructure,
+        streaming: HistoryStreamingItem?,
     ) {
+        val (chunks, generation, hasOlder, hasNewer, openMessageIndex, openMessageCollapsed, tailState) = structure
         if (closed || sourceGeneration != generation) return
-        val items = chunks.flatMap { chunk -> chunk.items }
+        val items = mutableListOf<HistoryItemViewModel>()
+        val keys = mutableListOf<HistoryRowKey>()
+        val depths = mutableListOf<Int>()
+        val hiddenWorkIndexes = mutableSetOf<Int>()
+        for (chunk in chunks) for ((position, row) in chunk.projections.withIndex()) {
+            val owned = openMessageIndex != null && row is HistoryProjectionItem.Stable &&
+                row.descriptor.source == HistoryItemSource.Work && row.descriptor.index > openMessageIndex
+            if (owned && openMessageCollapsed) {
+                hiddenWorkIndexes += row.rowKey.commitIndex
+            } else {
+                items += chunk.items[position]
+                keys += row.rowKey
+                depths += if (owned) 1 else 0
+            }
+        }
         val current = mutableHistoryItems.value
         if (
             current.generation == generation &&
             current.items.sameIdentities(items) &&
             current.hasOlder == hasOlder &&
-            current.hasNewer == hasNewer
+            current.hasNewer == hasNewer &&
+            current.depths == depths &&
+            current.openMessageCommitTailState == tailState &&
+            current.hiddenWorkIndexes == hiddenWorkIndexes
         ) {
             publishStreamingItem(streaming)
             return
@@ -1417,7 +1511,10 @@ internal class AgentHistoryViewModelImpl(
         mutableHistoryItems.value = HistoryItemWindowImpl(
             generation = generation,
             items = items,
-            keys = chunks.flatMap { chunk -> chunk.projections.map { it.rowKey } },
+            keys = keys,
+            depths = depths,
+            openMessageCommitTailState = tailState,
+            hiddenWorkIndexes = hiddenWorkIndexes,
             hasOlder = hasOlder,
             hasNewer = hasNewer,
             onAccess = ::registerAccess,
@@ -1436,11 +1533,6 @@ internal class AgentHistoryViewModelImpl(
                 mutablePendingScrollEffect.compareAndSet(effect, null)
             }
         }
-    }
-
-    private fun publishPendingTools(pending: List<PendingRecord>) {
-        if (mutablePendingTools.value == pending) return
-        mutablePendingTools.value = pending
     }
 
     private fun publishStreamingItem(item: HistoryStreamingItem?) {
@@ -1489,6 +1581,10 @@ private sealed interface HistoryCommand {
     data class Refresh(val latestIndex: Int) : HistoryCommand
     data class LoadOlder(val window: HistoryItemWindowImpl) : HistoryCommand
     data class LoadNewer(val window: HistoryItemWindowImpl) : HistoryCommand
+    data class ToggleOpenMessageCommit(val key: HistoryRowKey, val generation: Long) : HistoryCommand
+    data class PendingToolsChanged(
+        val pending: List<PendingRecord>, val index: Int, val nonce: Long?, val epoch: Any?,
+    ) : HistoryCommand
     data object Navigate : HistoryCommand
     data object Retry : HistoryCommand
     data object TurnChanged : HistoryCommand
@@ -1528,11 +1624,15 @@ private class HistoryItemWindowImpl(
     override val hasNewer: Boolean,
     private val onAccess: (HistoryItemWindowImpl, Int) -> Unit,
     private val keys: List<HistoryRowKey> = emptyList(),
+    val depths: List<Int> = emptyList(),
+    override val openMessageCommitTailState: OpenMessageCommitTailState = OpenMessageCommitTailState.None,
+    val hiddenWorkIndexes: Set<Int> = emptySet(),
 ) : HistoryItemWindow {
     override val size: Int = items.size
 
     override fun peek(index: Int): HistoryItemViewModel = items[index]
     override fun keyAt(index: Int): HistoryRowKey = keys[index]
+    override fun nestingDepthAt(index: Int): Int = depths[index]
 
     override fun get(index: Int): HistoryItemViewModel {
         val item = items[index]
@@ -1541,7 +1641,7 @@ private class HistoryItemWindowImpl(
     }
 
     fun containsStableIndex(index: Int): Boolean =
-        items.any { item ->
+        index in hiddenWorkIndexes || items.any { item ->
             when (item) {
                 is WorkGroupHistoryItemViewModel -> index in item.indexRange
                 is MessageCommitHistoryItemViewModelImpl -> item.containsStableIndex(index)
@@ -1562,6 +1662,16 @@ private data class HistoryWindowChunk(
 
     val newestStorageIndex: Int = projections.first().rowKey.commitIndex
 }
+
+private data class HistoryWindowStructure(
+    val chunks: List<HistoryWindowChunk>,
+    val generation: Long,
+    val hasOlder: Boolean,
+    val hasNewer: Boolean,
+    val openMessageIndex: Int?,
+    val openMessageCollapsed: Boolean,
+    val tailState: OpenMessageCommitTailState,
+)
 
 private fun List<HistoryWindowChunk>.newestOpenWork(): HistoryItemDescriptor? =
     asSequence().flatMap { it.projections.asSequence() }

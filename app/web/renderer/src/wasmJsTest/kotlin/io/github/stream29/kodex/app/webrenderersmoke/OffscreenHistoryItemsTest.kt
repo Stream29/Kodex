@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.webrenderersmoke
 import androidx.compose.runtime.*
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
@@ -10,6 +11,7 @@ import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.input.key.Key
@@ -29,6 +31,7 @@ import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
 import io.github.stream29.kodex.app.history.contract.item.*
 import io.github.stream29.kodex.app.ui.UiTheme
 import io.github.stream29.kodex.app.ui.compose.ComposeHistoryViewState
+import io.github.stream29.kodex.app.ui.compose.LocalHistoryNestingDepth
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryItemRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryListRenderer
 import io.github.stream29.kodex.cli.history.*
@@ -340,6 +343,82 @@ val offscreenHistoryItemsTest by testSuite {
     } }
 
     for (dark in listOf(false, true)) for (fontScale in listOf(1f, 1.5f)) {
+        test("commit transitions keep row geometry and show only applicable metadata dark=$dark font=$fontScale") { offscreenTest {
+            val item = object : MessageCommitHistoryItemViewModel {
+                override val commitIndex = 1
+                override val message = "Step"
+                override val workItemCount = 2
+                override val elapsed = 2.seconds
+                override val state = MutableStateFlow<MessageCommitHistoryItemState>(MessageCommitHistoryItemState.Leaf)
+                override fun toggle() = Unit
+            }
+            var depth by mutableStateOf(0)
+            val scheme = if (dark) darkColorScheme() else lightColorScheme()
+            val scene = OffscreenScene.create(width = 550, height = 220) {
+                UiTheme {
+                    MaterialTheme(colorScheme = scheme) {
+                        CompositionLocalProvider(LocalDensity provides Density(1f, fontScale), LocalHistoryNestingDepth provides depth) {
+                            Column(Modifier.fillMaxWidth()) {
+                                Box(Modifier.fillMaxWidth().testTag("commit-geometry-row")) {
+                                    HistoryItemContent(item, rememberComposeHistoryItemRenderer())
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            val phases = listOf(
+                Triple(MessageCommitHistoryItemState.Leaf, null, null),
+                Triple(MessageCommitHistoryItemState.Open(hasLiveTail = true), "Expanded", null),
+                Triple(MessageCommitHistoryItemState.Open(pendingWorkCount = 1, hasLiveTail = true), "Expanded", "1 action"),
+                Triple(MessageCommitHistoryItemState.Open(committedWorkCount = 1, pendingWorkCount = 1, elapsed = 2.seconds), "Expanded", "2 actions +2s"),
+                Triple(MessageCommitHistoryItemState.Open(expanded = false, committedWorkCount = 2, elapsed = 2.seconds), "Collapsed", "2 actions +2s"),
+                Triple(MessageCommitHistoryItemState.Collapsed, "Collapsed", "2 actions +2s"),
+                Triple(MessageCommitHistoryItemState.Expanded(listOf(
+                    ReasoningHistoryItemViewModel(3, Duration.ZERO), ReasoningHistoryItemViewModel(2, Duration.ZERO),
+                )), "Expanded", "2 actions +2s"),
+            )
+            try {
+                fun tag(value: String) = scene.nodes().single {
+                    it.config.getOrNull(SemanticsProperties.TestTag) == value
+                }
+                fun heading() = scene.nodes().singleOrNull {
+                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("History commit: Step") == true
+                }
+                for (nestedDepth in 0..1) {
+                    depth = nestedDepth
+                    var leafHeight = 0f
+                    for ((state, disclosure, metadata) in phases) {
+                        item.state.value = state
+                        val marker = if (disclosure == null) "history-message-commit-leaf-marker" else "history-message-commit-disclosure"
+                        scene.settle {
+                            scene.hasText(item.message) && heading()?.config?.getOrNull(SemanticsProperties.StateDescription) == disclosure &&
+                                (metadata == null || scene.hasText(metadata)) &&
+                                scene.nodes().any { it.config.getOrNull(SemanticsProperties.TestTag) == marker &&
+                                    it.boundsInRoot.center.x >= 14f + 16f * nestedDepth - 1f }
+                        }
+                        val root = tag("commit-geometry-row").boundsInRoot
+                        val indicator = tag(marker).boundsInRoot
+                        val text = scene.text(item.message)
+                        assertEquals(14f + 16f * nestedDepth, indicator.center.x - root.left, 1f)
+                        assertEquals(24f + 16f * nestedDepth, text.boundsInRoot.left - root.left, 1f)
+                        val height = heading()?.boundsInRoot?.height ?: root.height
+                        if (disclosure == null) leafHeight = height
+                        assertEquals(leafHeight, height, 1f)
+                        if (fontScale == 1f) assertEquals(32f, height, 1f) else assertTrue(height >= 32f)
+                        val labels = scene.nodes().flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty() }
+                            .map { it.text }.filter { "action" in it }
+                        assertEquals(listOfNotNull(metadata), labels)
+                        val layout = mutableListOf<TextLayoutResult>()
+                        assertTrue(assertNotNull(text.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layout))
+                        assertEquals(FontWeight.Bold, layout.single().layoutInput.style.fontWeight)
+                        assertEquals(fontScale, layout.single().layoutInput.density.fontScale)
+                        scene.assertNoHistoryMiddleDot()
+                    }
+                }
+            } finally { scene.close() }
+        } }
+
         test("commit title keeps bold body typography and keyboard focus at 560dp dark=$dark font=$fontScale") { offscreenTest {
             val message = "Short\nSecond line"
             val foldedMessage = "Short Second line"

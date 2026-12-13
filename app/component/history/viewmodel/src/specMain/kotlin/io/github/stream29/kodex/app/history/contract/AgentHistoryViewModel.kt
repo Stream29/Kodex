@@ -16,6 +16,16 @@ public expect fun defaultHistoryCanRevertAndForkState(): StateFlow<Boolean>
 /** Stable committed-row identity within a history generation. Ordinal -1 denotes a virtual Work Group. */
 public data class HistoryRowKey(public val commitIndex: Int, public val ordinal: Int)
 
+/** Ownership and disclosure of live rows at the newest edge of the history window. */
+public enum class OpenMessageCommitTailState {
+    /** No open commit owns the live tail. */
+    None,
+    /** An open commit owns the live tail and displays it nested. */
+    Expanded,
+    /** An open commit owns the live tail and hides it. */
+    Collapsed,
+}
+
 /**
  * One immutable newest-first snapshot of the materialized history-item window.
  *
@@ -47,6 +57,13 @@ public interface HistoryItemWindow {
 
     /** Use as the lazy row key; older renderers may still use [peek] for viewport identity. */
     public fun keyAt(index: Int): Any = peek(index)
+
+    /** Structural nesting depth of the top-level row at [index]. */
+    public fun nestingDepthAt(index: Int): Int = 0
+
+    /** Ownership and disclosure of the live tail at this window's newest edge. */
+    public val openMessageCommitTailState: OpenMessageCommitTailState
+        get() = OpenMessageCommitTailState.None
 
     /**
      * Returns that same child and submits an access hint for two-sided prefetch.
@@ -129,6 +146,9 @@ public sealed interface HistoryStreamingItem {
     /** Render the transient compaction indicator. */
     public data object Compacting : HistoryStreamingItem
 }
+
+/** Whether this stream belongs under the open note rather than to a top-level final reply. */
+public expect fun HistoryStreamingItem.belongsToOpenMessageCommit(): Boolean
 
 /** Complete accumulated parts of one flow, in part-index order. */
 public data class HistoryStreamingOutput(public val stream: TurnStream, public val parts: List<HistoryStreamingPart>)

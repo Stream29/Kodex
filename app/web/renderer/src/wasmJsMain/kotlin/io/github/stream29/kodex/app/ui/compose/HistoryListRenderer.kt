@@ -32,6 +32,7 @@ import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.onPointerEvent
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
@@ -375,11 +376,21 @@ private class ComposeHistoryListRenderer(
         }
         val messageIndex = message?.index
         CompositionLocalProvider(
-            LocalHistoryNestingDepth provides 0,
             LocalWorkspaceHistoryGeneration provides generation,
             LocalAssistantMarkdownRaw provides (messageIndex != null && state.markdownModes.storedIsRaw(generation, messageIndex)),
         ) {
             HistoryItemContent(item, rememberComposeHistoryItemRenderer(callback), shellSessions)
+        }
+    }
+    @Composable override fun NestedRow(depth: Int, content: @Composable () -> Unit) {
+        if (depth == 0) {
+            content()
+        } else {
+            Box(
+                Modifier.fillMaxWidth()
+                    .historyNestingGuides(depth, MaterialTheme.colorScheme.outlineVariant.copy(alpha = HistoryGuideLineAlpha))
+                    .testTag("history-open-commit-guide"),
+            ) { content() }
         }
     }
     @Composable override fun StreamingItem(
@@ -520,7 +531,12 @@ private class ComposeHistoryListScope(private val original: androidx.compose.fou
             // In reverseLayout, index pos + 1 is the immediately preceding older committed item.
             val older = if (pos + 1 < window.size) window.peek(pos + 1) else null
             val olderIsAssistant = ((older as? MessageHistoryItemViewModel)?.state?.collectAsState()?.value as? MessageHistoryItemState.Ready)?.event is StableAssistantMessage
-            CompositionLocalProvider(LocalSuppressAssistantHeading provides olderIsAssistant) {
+            val depth = window.nestingDepthAt(pos)
+            CompositionLocalProvider(
+                LocalSuppressAssistantHeading provides olderIsAssistant,
+                LocalHistoryNestingDepth provides depth,
+                LocalHistoryOpenCommitRow provides (depth > 0),
+            ) {
                 content(current)
             }
         }
