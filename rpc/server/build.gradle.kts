@@ -10,6 +10,7 @@ dependencies {
     api(project(":app-backend-settings"))
     api(project(":agent-eventbus"))
     api(project(":agent-schedule-contract"))
+    implementation(project(":scheduler-contract"))
     api(project(":agent-session-contract"))
     api(project(":agent-storage-clean-models"))
     api(project(":agent-storage-core"))

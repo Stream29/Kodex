@@ -9,7 +9,9 @@ import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
-import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
+import io.github.stream29.kodex.scheduler.contract.CronExpression
+import io.github.stream29.kodex.scheduler.contract.nextCronTriggerAt
+import kotlinx.datetime.TimeZone
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
@@ -552,7 +554,9 @@ internal class TestInMemoryBackendPersistence(
                             if (cron == null) {
                                 schedules.delete(record.scheduleId)
                             } else {
-                                val nextAt = runCatching { nextCronTriggerAt(cron, maxOf(now, record.triggerAt)) }.getOrNull()
+                                val nextAt = runCatching {
+                                    nextCronTriggerAt(CronExpression(cron), maxOf(now, record.triggerAt), TimeZone.currentSystemDefault())
+                                }.getOrNull()
                                 if (nextAt == null) schedules.delete(record.scheduleId) else schedules.advance(record.scheduleId, nextAt)
                             }
                         }

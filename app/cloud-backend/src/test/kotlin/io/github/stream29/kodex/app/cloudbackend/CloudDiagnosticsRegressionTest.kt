@@ -1,6 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
+import io.github.stream29.kodex.scheduler.contract.CronExpression
 import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessError
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -53,7 +53,6 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
-import kotlin.time.Instant
 
 class CloudDiagnosticsRegressionTest {
     @Test
@@ -192,7 +191,7 @@ class CloudDiagnosticsRegressionTest {
     @Test
     fun invalidCronDoesNotBecomeAnAbsentTrigger() {
         val failure = assertFailsWith<IllegalArgumentException> {
-            nextCronTriggerAt("*/bad * * * *", Instant.parse("2026-12-11T00:00:00Z"))
+            CronExpression("*/bad * * * *")
         }
         val error = classifyBusinessException(BusinessRejected(BusinessErrorCode.INVALID_SCHEDULE, cause = failure), "cron")
         assertEquals(BusinessErrorCode.INVALID_SCHEDULE, error.code)

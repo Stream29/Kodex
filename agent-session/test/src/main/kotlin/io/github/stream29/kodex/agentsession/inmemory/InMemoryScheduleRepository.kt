@@ -4,7 +4,9 @@ package io.github.stream29.kodex.agentsession.inmemory
 
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
-import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
+import io.github.stream29.kodex.scheduler.contract.CronExpression
+import io.github.stream29.kodex.scheduler.contract.nextCronTriggerAt
+import kotlinx.datetime.TimeZone
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -107,5 +109,5 @@ public class InMemoryScheduleRepository(
     }
 
     private fun normalizeCron(cron: String?, createdAt: Instant): String? =
-        cron?.trim()?.also { nextCronTriggerAt(it, createdAt) }
+        cron?.trim()?.also { nextCronTriggerAt(CronExpression(it), createdAt, TimeZone.currentSystemDefault()) }
 }

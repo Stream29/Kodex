@@ -2,7 +2,9 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
-import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
+import io.github.stream29.kodex.scheduler.contract.CronExpression
+import io.github.stream29.kodex.scheduler.contract.nextCronTriggerAt
+import kotlinx.datetime.TimeZone
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -362,7 +364,7 @@ internal class FrontendHttpFixture(
                     is ScheduleTriggerSpec.At -> trigger.triggerAt
                     is ScheduleTriggerSpec.DelaySeconds -> now + trigger.seconds.seconds
                     is ScheduleTriggerSpec.Cron -> try {
-                        nextCronTriggerAt(trigger.expression, now)
+                        nextCronTriggerAt(CronExpression(trigger.expression), now, TimeZone.currentSystemDefault())
                     } catch (_: IllegalArgumentException) {
                         throw BusinessRejected(BusinessErrorCode.INVALID_SCHEDULE)
                     }

@@ -18,7 +18,9 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
-import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
+import io.github.stream29.kodex.scheduler.contract.CronExpression
+import io.github.stream29.kodex.scheduler.contract.nextCronTriggerAt
+import kotlinx.datetime.TimeZone
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
@@ -170,7 +172,7 @@ internal class TestScheduleRepository(
         createdAt: Instant,
     ): ScheduleRecord {
         if (isChildAgent(agentId)) throw NonRootScheduleTargetException(agentId)
-        if (cron != null) nextCronTriggerAt(cron, createdAt)
+        if (cron != null) nextCronTriggerAt(CronExpression(cron), createdAt, TimeZone.currentSystemDefault())
         return mutex.withLock {
             val record = ScheduleRecord(nextId++, agentId, triggerAt, cron, description, createdAt)
             rows[record.scheduleId] = record
@@ -197,7 +199,7 @@ internal class TestScheduleRepository(
         mutex.withLock {
             val existing = rows[scheduleId] ?: return@withLock null
             val edited = edit(existing)
-            edited.cron?.let { nextCronTriggerAt(it, existing.createdAt) }
+            edited.cron?.let { nextCronTriggerAt(CronExpression(it), existing.createdAt, TimeZone.currentSystemDefault()) }
             val updated = existing.copy(
                 triggerAt = edited.triggerAt,
                 cron = edited.cron,
@@ -1026,7 +1028,11 @@ internal class InMemoryBackendPersistence(
                                 scheduleRepository.delete(record.scheduleId)
                             } else {
                                 val nextAt = try {
-                                    nextCronTriggerAt(cronExpr, maxOf(fireTime, record.triggerAt))
+                                    nextCronTriggerAt(
+                                        CronExpression(cronExpr),
+                                        maxOf(fireTime, record.triggerAt),
+                                        TimeZone.currentSystemDefault(),
+                                    )
                                 } catch (cancellation: CancellationException) {
                                     throw cancellation
                                 } catch (_: Exception) {

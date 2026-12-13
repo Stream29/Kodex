@@ -319,6 +319,7 @@ dependencies {
     implementation(project(":agent-eventbus"))
     implementation(project(":agent-runtime-contract"))
     implementation(project(":agent-schedule-contract"))
+    testImplementation(project(":scheduler-contract"))
     implementation(project(":agent-session-contract"))
     implementation(project(":agent-state-contract"))
     implementation(project(":agent-state-core"))

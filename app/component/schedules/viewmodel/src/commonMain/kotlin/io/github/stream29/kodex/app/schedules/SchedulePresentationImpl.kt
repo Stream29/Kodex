@@ -1,10 +1,9 @@
 package io.github.stream29.kodex.app.schedules
 
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
-import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
+import io.github.stream29.kodex.scheduler.contract.CronExpression
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
-import kotlin.time.Clock
 import kotlin.time.Instant
 
 public actual fun ScheduleEditDraft.Companion.from(record: ScheduleItem): ScheduleEditDraft = ScheduleEditDraft(
@@ -45,7 +44,7 @@ private fun ScheduleEditDraft.parseTrigger(): ScheduleTriggerSpec = when (mode) 
     )
     ScheduleEditMode.Cron -> ScheduleTriggerSpec.Cron(cron.trim()).also {
         // Validate the expression, not the next due time; only the backend chooses the cron time zone.
-        nextCronTriggerAt(it.expression, Clock.System.now(), TimeZone.UTC)
+        CronExpression(it.expression)
     }
 }
 

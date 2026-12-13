@@ -31,6 +31,7 @@ kotlin {
             implementation(project(":agent-storage-in-memory"))
             implementation(project(":app-rpc-protocol"))
             implementation(project(":rpc-in-memory"))
+            implementation(project(":scheduler-contract"))
             implementation(project(":tool-request-user-input"))
             implementation(project(":utils-rpc-exception"))
             implementation(project(":utils-shell-client"))

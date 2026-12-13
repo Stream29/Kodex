@@ -260,6 +260,12 @@ moduleTree("rpc") {
     module("server")
 }
 
+moduleTree("scheduler") {
+    module("contract")
+    module("postgres")
+    module("in-memory")
+}
+
 moduleTree("tool") {
     module("apply-patch")
     module("await-event")

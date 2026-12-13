@@ -6,7 +6,9 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerStore
-import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
+import io.github.stream29.kodex.scheduler.contract.CronExpression
+import io.github.stream29.kodex.scheduler.contract.nextCronTriggerAt
+import kotlinx.datetime.TimeZone
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
@@ -110,7 +112,7 @@ public class PostgresScheduleRepository internal constructor(
         createdAt: Instant,
     ): ScheduleRecord {
         val normalizedCron = cron?.trim()?.also { expr ->
-            nextCronTriggerAt(expr, createdAt)
+            nextCronTriggerAt(CronExpression(expr), createdAt, TimeZone.currentSystemDefault())
         }
         return checkNotNull(
             write {
@@ -162,7 +164,9 @@ public class PostgresScheduleRepository internal constructor(
                 ?.let(::decodeScheduleRow)
                 ?: return@write null
             val updated = edit(current)
-            val normalizedCron = updated.cron?.trim()?.also { nextCronTriggerAt(it, current.createdAt) }
+            val normalizedCron = updated.cron?.trim()?.also {
+                nextCronTriggerAt(CronExpression(it), current.createdAt, TimeZone.currentSystemDefault())
+            }
             val count = SchedulesTable.update({ SchedulesTable.scheduleId eq scheduleId }) {
                 it[triggerAt] = updated.triggerAt
                 it[cron] = normalizedCron
@@ -193,7 +197,7 @@ public class PostgresScheduleRepository internal constructor(
 
         val currentTrigger = (SchedulesTable.scheduleId eq claimed.scheduleId) and
             (SchedulesTable.triggerAt eq claimed.triggerAt) and (SchedulesTable.cron eq claimed.cron)
-        val nextAt = claimed.cron?.let { nextCronTriggerAt(it, now) }
+        val nextAt = claimed.cron?.let { nextCronTriggerAt(CronExpression(it), now, TimeZone.currentSystemDefault()) }
         val settled = if (nextAt == null) {
             SchedulesTable.deleteWhere { currentTrigger }
         } else {

@@ -12,7 +12,9 @@ import io.github.stream29.kodex.agentcontext.contract.ContextPathEvaluation
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
-import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
+import io.github.stream29.kodex.scheduler.contract.CronExpression
+import io.github.stream29.kodex.scheduler.contract.nextCronTriggerAt
+import kotlinx.datetime.TimeZone
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -963,7 +965,8 @@ internal class FakeGlobalBackend(
             when (trigger) {
                 is ScheduleTriggerSpec.At -> trigger.triggerAt to null
                 is ScheduleTriggerSpec.DelaySeconds -> (now + trigger.seconds.seconds) to null
-                is ScheduleTriggerSpec.Cron -> nextCronTriggerAt(trigger.expression, now) to trigger.expression
+                is ScheduleTriggerSpec.Cron ->
+                    nextCronTriggerAt(CronExpression(trigger.expression), now, TimeZone.UTC) to trigger.expression
             }
         } catch (_: IllegalArgumentException) {
             rejectFakeRoute(BusinessErrorCode.INVALID_SCHEDULE)

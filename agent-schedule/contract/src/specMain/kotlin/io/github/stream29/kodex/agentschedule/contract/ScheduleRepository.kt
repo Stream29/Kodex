@@ -4,7 +4,6 @@ package io.github.stream29.kodex.agentschedule.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.datetime.TimeZone
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Clock
@@ -117,15 +116,3 @@ public interface ScheduleTriggerStore {
      */
     public suspend fun claimAndFireDue(now: Instant): Boolean
 }
-
-/**
- * Validates [cron] as a standard 5-field cron expression (`minute hour day-of-month month day-of-week`)
- * and returns the earliest trigger [Instant] strictly after [after] in [timeZone].
- *
- * @throws IllegalArgumentException if [cron] is invalid.
- */
-public expect fun nextCronTriggerAt(
-    cron: String,
-    after: Instant,
-    timeZone: TimeZone = TimeZone.currentSystemDefault(),
-): Instant

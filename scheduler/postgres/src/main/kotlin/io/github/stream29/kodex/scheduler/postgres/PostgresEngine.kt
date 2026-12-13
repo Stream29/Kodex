@@ -1,0 +1,223 @@
+package io.github.stream29.kodex.scheduler.postgres
+
+import io.github.oshai.kotlinlogging.KotlinLogging
+import io.github.stream29.kodex.scheduler.contract.EngineOptions
+import io.github.stream29.kodex.scheduler.contract.Firing
+import io.github.stream29.kodex.scheduler.contract.JobDefinition
+import io.github.stream29.kodex.scheduler.contract.JobKind
+import io.github.stream29.kodex.scheduler.contract.PermanentJobFailure
+import io.github.stream29.kodex.scheduler.contract.RetryPolicy
+import io.github.stream29.kodex.scheduler.contract.SchedulerEngine
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import javax.sql.DataSource
+import kotlin.time.Duration
+
+private val logger = KotlinLogging.logger {}
+private const val ExpiredBatchSize = 64
+
+internal class PostgresEngine(
+    private val transactions: PgTransactionRunner,
+    connections: DataSource,
+    schema: String,
+    private val options: EngineOptions,
+    private val diagnostics: (SchedulerDiagnostic) -> Unit,
+    private val handlers: HandlerRegistry,
+) : SchedulerEngine {
+    private val running = AtomicBoolean()
+    private val listener = SchedulerListener(connections, schema, options.rescan) {
+        report(SchedulerDiagnostic.ListenerStatusChanged(it))
+    }
+    val listenerStatus: StateFlow<SchedulerListenerStatus> get() = listener.status
+
+    override suspend fun run() {
+        check(running.compareAndSet(false, true)) { "This scheduler is already running" }
+        try {
+            coroutineScope {
+                Channel<Unit>(Channel.CONFLATED).useWakeups { wakeups ->
+                    val inFlight = AtomicInteger()
+                    val listening = launch { listener.run { wakeups.trySend(Unit) } }
+                    try {
+                        var expiredFirst = true
+                        while (isActive) {
+                            val available = options.capacity - inFlight.get()
+                            val wait = try {
+                                val dead = transactions.write { JobStore(this).expireExhausted(ExpiredBatchSize) }
+                                dead.forEach { report(SchedulerDiagnostic.DeadLettered(it)) }
+                                val claims = if (available == 0) {
+                                    emptyList()
+                                } else {
+                                    transactions.write { JobStore(this).claim(available, expiredFirst, options.lease) }.also {
+                                        expiredFirst = !expiredFirst
+                                    }
+                                }
+                                for (claim in claims) {
+                                    inFlight.incrementAndGet()
+                                    launch {
+                                        try {
+                                            execute(claim)
+                                        } finally {
+                                            inFlight.decrementAndGet()
+                                            wakeups.trySend(Unit)
+                                        }
+                                    }
+                                }
+                                when {
+                                    dead.size == ExpiredBatchSize -> Duration.ZERO
+                                    options.capacity == inFlight.get() -> options.rescan
+                                    else -> transactions.write { JobStore(this).nextWakeIn() }
+                                        ?.takeIf { it > Duration.ZERO }?.coerceAtMost(options.rescan) ?: options.rescan
+                                }
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                logger.warn { "Could not scan or claim PostgreSQL scheduler jobs; will rescan." }
+                                options.rescan
+                            }
+                            if (wait > Duration.ZERO) withTimeoutOrNull(wait) { wakeups.receive() }
+                        }
+                    } finally {
+                        withContext(NonCancellable) { listening.cancelAndJoin() }
+                    }
+                }
+            }
+        } finally {
+            running.set(false)
+        }
+    }
+
+    private suspend fun execute(claim: Claim) {
+        val handler = handlers[claim.id.kind]
+        try {
+            try {
+                if (handler == null) throw JobExecutionFailure("UNBOUND_JOB_KIND", permanent = true)
+                val effect = prepareWithHeartbeat(claim, handler)
+                val context = currentCoroutineContext()
+                transactions.write { JobStore(this).succeed(claim, effect, context::ensureActive) }
+            } catch (_: LeaseLost) {
+                return
+            } catch (_: HeartbeatLost) {
+                return
+            } catch (failure: JobExecutionFailure) {
+                val record = transactions.write { JobStore(this).fail(claim, handler?.retry, failure) }
+                if (record != null) report(SchedulerDiagnostic.DeadLettered(record))
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            // A transaction failure can have an unknown commit outcome; the persisted lease decides recovery.
+            logger.warn { "Could not finish a PostgreSQL scheduler transaction; recovery will follow the lease." }
+        }
+    }
+
+    private suspend fun prepareWithHeartbeat(claim: Claim, handler: BoundHandler): PgEffect = supervisorScope {
+        val work = async { handler.prepare(claim) }
+        val heartbeatLost = AtomicBoolean()
+        val heartbeat = launch {
+            while (isActive) {
+                delay(options.heartbeat)
+                val renewed = try {
+                    transactions.write { JobStore(this).renew(claim, options.lease) }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    logger.warn { "Could not renew a PostgreSQL scheduler lease; abandoning local preparation." }
+                    false
+                }
+                if (!renewed) {
+                    heartbeatLost.set(true)
+                    work.cancel(HeartbeatLost())
+                    return@launch
+                }
+            }
+        }
+        val prepared = try {
+            Result.success(work.await())
+        } catch (failure: Exception) {
+            Result.failure(failure)
+        } finally {
+            withContext(NonCancellable) { heartbeat.cancelAndJoin() }
+        }
+        currentCoroutineContext().ensureActive()
+        if (heartbeatLost.get()) throw HeartbeatLost()
+        prepared.getOrElse { failure ->
+            if (failure is CancellationException) throw failure.asJobFailure("PREPARE_FAILED")
+            throw failure
+        }
+    }
+
+    private fun report(event: SchedulerDiagnostic) {
+        try {
+            diagnostics(event)
+        } catch (_: Throwable) {
+            logger.warn { "A PostgreSQL scheduler diagnostic callback failed." }
+        }
+    }
+}
+
+private inline fun <T> Channel<Unit>.useWakeups(block: (Channel<Unit>) -> T): T =
+    try {
+        block(this)
+    } finally {
+        cancel()
+    }
+
+internal class HandlerRegistry : PgHandlers {
+    private val handlers = mutableMapOf<JobKind, BoundHandler>()
+
+    override fun <P : Any> bind(def: JobDefinition<P>, prepare: suspend (Firing<P>) -> PgEffect) {
+        check(def.kind !in handlers) { "Duplicate scheduler job kind" }
+        handlers[def.kind] = BoundHandler(def.retry) { claim ->
+            val payload = try {
+                def.codec.decode(claim.payload)
+            } catch (cancelled: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                throw JobExecutionFailure("INVALID_PAYLOAD", permanent = true)
+            } catch (_: Exception) {
+                throw JobExecutionFailure("INVALID_PAYLOAD", permanent = true)
+            }
+            try {
+                prepare(Firing(claim.id, claim.due, payload))
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                throw failure.asJobFailure("PREPARE_FAILED")
+            }
+        }
+    }
+
+    operator fun get(kind: JobKind): BoundHandler? = handlers[kind]
+}
+
+internal class BoundHandler(val retry: RetryPolicy, val prepare: suspend (Claim) -> PgEffect)
+
+internal class LeaseLost : RuntimeException()
+
+private class HeartbeatLost : CancellationException("Scheduler lease no longer belongs to this worker")
+
+internal class JobExecutionFailure(val code: String, val permanent: Boolean) : RuntimeException(code)
+
+internal fun Exception.asEffectFailure(): JobExecutionFailure = asJobFailure("EFFECT_FAILED")
+
+private fun Exception.asJobFailure(fallback: String): JobExecutionFailure {
+    if (this !is PermanentJobFailure) return JobExecutionFailure(fallback, permanent = false)
+    val token = code.takeIf {
+        it.length in 1..64 && it[0] in 'A'..'Z' && it.all { char -> char in 'A'..'Z' || char in '0'..'9' || char == '_' }
+    }
+    return JobExecutionFailure(token ?: "PERMANENT_JOB_FAILURE", permanent = true)
+}

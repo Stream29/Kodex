@@ -23,6 +23,7 @@ dependencies {
     implementation(project(":agent-runtime-composition"))
     implementation(project(":agent-runtime-contract"))
     implementation(project(":agent-schedule-contract"))
+    implementation(project(":scheduler-contract"))
     implementation(project(":agent-session-test"))
     implementation(project(":agent-state-contract"))
     implementation(project(":agent-storage-core"))

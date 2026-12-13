@@ -5,6 +5,7 @@ plugins {
 
 dependencies {
     api(project(":agent-schedule-contract"))
+    implementation(project(":scheduler-contract"))
     api(project(":app-rpc-protocol"))
     api(project(":agent-session-contract"))
     api(project(":agent-storage-in-memory"))

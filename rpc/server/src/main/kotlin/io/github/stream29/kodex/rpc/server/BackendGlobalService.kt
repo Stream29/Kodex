@@ -12,7 +12,9 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.NonRootScheduleTargetException
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
-import io.github.stream29.kodex.agentschedule.contract.nextCronTriggerAt
+import io.github.stream29.kodex.scheduler.contract.CronExpression
+import io.github.stream29.kodex.scheduler.contract.nextCronTriggerAt
+import kotlinx.datetime.TimeZone
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -655,7 +657,7 @@ public class BackendGlobalService internal constructor(
             is ScheduleTriggerSpec.DelaySeconds -> (now + trigger.seconds.seconds) to null
             is ScheduleTriggerSpec.Cron -> {
                 val next = try {
-                    nextCronTriggerAt(trigger.expression, now)
+                    nextCronTriggerAt(CronExpression(trigger.expression), now, TimeZone.currentSystemDefault())
                 } catch (failure: IllegalArgumentException) {
                     throw globalRejection(
                         BusinessErrorCode.INVALID_SCHEDULE, failure.message ?: "Invalid schedule expression.",

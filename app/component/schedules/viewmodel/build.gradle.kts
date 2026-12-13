@@ -14,6 +14,7 @@ kotlin {
             api(libs.kotlinx.coroutines.core)
         }
         commonMain.dependencies {
+            implementation(project(":scheduler-contract"))
             implementation(libs.kotlinx.datetime)
         }
         commonTest.dependencies {
