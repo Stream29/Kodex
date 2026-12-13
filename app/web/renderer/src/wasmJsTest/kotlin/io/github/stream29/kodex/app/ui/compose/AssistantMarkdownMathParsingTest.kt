@@ -14,7 +14,6 @@ import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.flavours.gfm.GFMElementTypes
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes
 import org.intellij.markdown.parser.CancellationToken
-import org.intellij.markdown.parser.EmptyStreamingMarkdownFile
 import org.intellij.markdown.parser.MarkdownParser
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -25,31 +24,38 @@ import kotlin.test.assertTrue
 
 val assistantMarkdownMathParsingTest by testSuite {
     test("invalid inline closers do not consume the opener of a real formula") {
-        val text = listOf(
-            "价格 \$5，公式 \$x^2\$。",
-            "\$100 和 \$50 / \$5 or \$10",
-            "Total: \$100\$; wrong: \$x\$2; valid: \$y\$",
-            "\$ not math\$ and \$leading\nnewline\$.",
-        ).joinToString("\n\n")
-        val frame = parseFrame(text)
-        assertEquals(listOf("x^2", "100", "y"), frame.math.map { it.tex })
-        assertEquals(
-            frame.math.map { it.node },
-            frame.markdownState.node.descendantsOf(GFMElementTypes.INLINE_MATH),
-        )
-        assertTrue(frame.math.all { frame.inlineMath(it.node) === it })
-        assertTrue(frame.math.all { it.source == text.substring(it.startOffset, it.endOffset) })
+        for ((sample, expected) in listOf(
+            "价格§5（§x^2§）" to listOf("x^2"),
+            "价格 §5，公式§x^2§" to listOf("x^2"),
+            """价格 §5，公式§\frac{1}{2}§""" to listOf("""\frac{1}{2}"""),
+            "Cost §5 (§x^2§)" to listOf("x^2"),
+            "价格 §5，§(a+b)§" to listOf("(a+b)"),
+            "公式§x^2§和§y^2§" to listOf("x^2", "y^2"),
+            "(§100§)" to listOf("100"),
+            "§n§th" to listOf("n"),
+            "价格 §5，公式 §x^2§。" to listOf("x^2"),
+            "§100 和 §50 / §5 or §10" to emptyList(),
+            "Total: §100§; wrong: §x§2; valid: §y§" to listOf("100", "y"),
+            "§ not math§ and §leading\nnewline§." to emptyList(),
+        )) {
+            val text = sample.replace('§', '$')
+            val frame = parseFrame(text)
+            assertEquals(expected, frame.math.map { it.tex }, text)
+            assertEquals(frame.math.map { it.node }, frame.markdownState.node.descendantsOf(GFMElementTypes.INLINE_MATH))
+            assertTrue(frame.math.all { frame.inlineMath(it.node) === it })
+            assertTrue(frame.math.all { it.source == text.substring(it.startOffset, it.endOffset) })
+        }
     }
 
     test("code, escapes, links, images and unsupported delimiters keep their Markdown semantics") {
         val text = """
-            `§code§` §x `code` § and §good§.
+            `§code§` §x `\(code\)` § and §good§.
 
             \§escaped§
 
             \\§even§
 
-            §outer [page](https://example.org/§url§) § and ![§alt§](photo.png)
+            §outer [page \(literal\)](https://example.org/§url§\(z\)) § and ![§alt§](photo.png)
 
             §§same line§§ and §§§three§§§; \(a\); \[a\]; § partial
 
@@ -60,13 +66,13 @@ val assistantMarkdownMathParsingTest by testSuite {
                 §indented code§
         """.trimIndent().replace('§', '$')
         val frame = parseFrame(text)
-        assertEquals(listOf("good", "even"), frame.math.map { it.tex })
+        assertEquals(listOf("good", "even", "a"), frame.math.map { it.tex })
         val body = frame.markdownState.node
         assertEquals(2, body.descendantsOf(MarkdownElementTypes.CODE_SPAN).size)
         assertEquals(1, body.descendantsOf(MarkdownElementTypes.CODE_FENCE).size)
         assertEquals(1, body.descendantsOf(MarkdownElementTypes.CODE_BLOCK).size)
         assertEquals(
-            listOf("https://example.org/\$url\$", "photo.png"),
+            listOf("https://example.org/\$url\$\\(z\\)", "photo.png"),
             body.descendantsOf(MarkdownElementTypes.LINK_DESTINATION).map { text.substring(it.startOffset, it.endOffset) },
         )
         assertEquals(1, body.descendantsOf(MarkdownElementTypes.IMAGE).size)
@@ -92,39 +98,100 @@ val assistantMarkdownMathParsingTest by testSuite {
         assertEquals(5, frame.math.map { it.startOffset }.distinct().size)
     }
 
-    test("only standalone display delimiters in a paragraph qualify, with container-aware TeX") {
-        val text = """
-            §§
-            \sqrt[3]{x}
-            §§
+    test("both display delimiters interrupt paragraphs and strip only native container prefixes") {
+        for ((open, close) in listOf("$$" to "$$", "\\[" to "\\]")) {
+            val single = "${open}x^2$close"
+            for (prefix in listOf("", "Before\n", "Before\n\n")) {
+                for (suffix in listOf("", "\nAfter", "\n\nAfter")) {
+                    val frame = parseFrame(prefix + single + suffix)
+                    val block = frame.math.single()
+                    assertEquals(listOf(GFMElementTypes.BLOCK_MATH), frame.markdownState.node
+                        .descendantsOf(GFMElementTypes.BLOCK_MATH).map { it.type })
+                    assertSame(block.node, block.host)
+                    assertEquals("x^2", block.tex)
+                    assertEquals(single, block.source)
+                    assertEquals(prefix.length, block.startOffset)
+                    assertEquals(prefix.length + single.length, block.endOffset)
+                }
+            }
+            assertEquals(listOf("x^2", "y"), parseFrame("$single\n${open}y$close").math.map { it.tex })
+            val listed = parseFrame("- [x] item\n  $open\n  \\sum_i x_i\n  $close\n- next")
+            assertEquals("\\sum_i x_i", listed.math.single().tex)
+            assertEquals(1, listed.markdownState.node.descendantsOf(GFMTokenTypes.CHECK_BOX).size)
+            assertEquals("$open\n\\sum_i x_i\n$close", listed.math.single().source)
+            for (quote in listOf("> ", "> > ", "> [!NOTE]\n> ")) {
+                val continuation = quote.substringAfterLast('\n')
+                val frame = parseFrame("$quote$open\n${continuation} x > y\n$continuation\\quad z\n$continuation$close")
+                assertEquals(" x > y\n\\quad z", frame.math.single().tex, quote)
+                if ("NOTE" in quote) assertEquals(1, frame.markdownState.node.descendantsOf(GFMElementTypes.ALERT).size)
+            }
+            val signs = "$open\nx\n\n-\n>\n---\ny\n$close"
+            assertEquals("x\n\n-\n>\n---\ny", parseFrame(signs).math.single().tex)
+            assertEquals("\\sum_i i", parseFrame("$open\r\n\\sum_i i\r\n$close").math.single().tex)
+            val interrupted = parseFrame("> $open\n> x\n\nbody")
+            assertTrue(interrupted.math.isEmpty())
+            val raw = interrupted.markdownState.node.descendantsOf(UNCLOSED_BLOCK_MATH).single()
+            assertEquals("$open\nx", displayMathSource(interrupted.source, raw))
+        }
+    }
 
-            - §§
-              \sum_i x_i
-              §§
+    test("display bodies isolate Markdown syntax without stealing non-math or code") {
+        val examples = listOf(
+            "§§\\begin{aligned}\na&=b\\\\\nc&=d\n\\end{aligned}§§" to "\\begin{aligned}\na&=b\\\\\nc&=d\n\\end{aligned}",
+            "\\[\\begin{cases}\nx&x>0\\\\\n0&x=0\n\\end{cases}\\]" to "\\begin{cases}\nx&x>0\\\\\n0&x=0\n\\end{cases}",
+            "§§E = E_{\\text{Edit}} \\;\\sqcup\\; E_{\\text{Local}}§§" to "E = E_{\\text{Edit}} \\;\\sqcup\\; E_{\\text{Local}}",
+            "§§x+\\text{E4****}§§" to "x+\\text{E4****}",
+        )
+        for ((source, tex) in examples) {
+            val frame = parseFrame("Before\n" + source.replace('§', '$') + "\nAfter")
+            assertEquals(tex, frame.math.single().tex)
+            assertEquals(AssistantMarkdownMathMode.Block, frame.math.single().mode)
+            assertTrue(frame.markdownState.node.descendantsOf(MarkdownElementTypes.EMPH, MarkdownElementTypes.STRONG).isEmpty())
+        }
+        for (source in listOf(
+            "§§ is PID\nwith **bold**", "§§§three§§§", "§§§§", "\\[\\]", "§§\n§§", "\\[\n\\]",
+            "text §§a§§ text", "text \\[a\\] text", "\\\\[x\\]", "\\[note\n\nnext\\]",
+            "    §§code§§\n    \\[code\\]", "```math\n§§code§§\n\\[code\\]\n```",
+            "§§note\n```\nends§§\n```", "§§note\n\nends§§",
+        )) {
+            val frame = parseFrame(source.replace('§', '$'))
+            assertTrue(frame.math.isEmpty(), source)
+            assertTrue(frame.markdownState.node.descendantsOf(GFMElementTypes.BLOCK_MATH).isEmpty(), source)
+        }
+        assertEquals(1, parseFrame("$$ is PID\nwith **bold**").markdownState.node.descendantsOf(MarkdownElementTypes.STRONG).size)
+        for (source in listOf("§§x^2§§\n---", "§§P(Y | C)§§\n---", "§§P(Y | C)§§\n--- | ---")) {
+            val frame = parseFrame(source.replace('§', '$'))
+            assertEquals(1, frame.math.size)
+            assertTrue(frame.markdownState.node.descendantsOf(MarkdownElementTypes.SETEXT_2, GFMElementTypes.TABLE).isEmpty())
+        }
+    }
 
-            > > §§
-            > >  x > y
-            > > \quad z
-            > > §§
-
-            prose
-            §§
-            x
-            §§
-
-            §§
-            x
-            §§ prose
-
-            §§
-            §§
-        """.trimIndent().replace('§', '$')
-        val frame = parseFrame(text)
-        assertEquals(listOf("\\sqrt[3]{x}", "  \\sum_i x_i", " x > y\n\\quad z"), frame.math.map { it.tex })
-        assertTrue(frame.math.all { it.mode == AssistantMarkdownMathMode.Block })
-        assertTrue(frame.math.all { frame.blockMath(it.host) === it })
-        assertTrue(frame.math.all { it.source == text.substring(it.startOffset, it.endOffset) })
-        assertTrue(parseFrame("\$\$\r\n\\sum_i i\r\n\$\$").math.single().tex == "\\sum_i i")
+    test("paren math shares inline hosts, requires valid TeX, and does not cross an earlier opener or a GFM gap") {
+        for ((source, tex) in listOf(
+            """中文\(H\)中文""" to "H",
+            """\([0, a]\)""" to "[0, a]",
+            """\([a + 1, \text{snapshotIndex}]\)""" to """[a + 1, \text{snapshotIndex}]""",
+            """\( x^2 + 1 \)""" to "x^2 + 1",
+            """\(f(x)\)""" to "f(x)",
+            """\(a\)2""" to "a",
+            """$5 与 \(x^2\)""" to "x^2",
+            """\(partial \(a\)""" to "a",
+            """\\\(a\)""" to "a",
+        )) {
+            val match = parseFrame(source).math.single()
+            assertEquals(tex, match.tex, source)
+            assertEquals(AssistantMarkdownMathMode.Inline, match.mode)
+            assertEquals(match.source, source.substring(match.startOffset, match.endOffset))
+        }
+        for (source in listOf(
+            """`\(a\)`""", """\\(not math\\)""", """\(   \)""", "\\(a\nb\\)", """\(x^2""",
+            """\(a `code` b\)""", """\(a [link](https://example.test/) b\)""",
+            """\(\notARealCommand{a}\)""", """\(\frac{1}\)""",
+        )) {
+            val frame = parseFrame(source)
+            assertTrue(frame.math.isEmpty(), source)
+            assertTrue(frame.markdownState.node.descendantsOf(GFMElementTypes.INLINE_MATH).isEmpty(), source)
+        }
     }
 
     test("the mutable upstream buffer is not the frame and a replacement cannot display its old tree") {
@@ -169,25 +236,35 @@ val assistantMarkdownMathParsingTest by testSuite {
     }
 
     test("fragmented delimiters converge with a single append and stable formulas retain identity") {
-        val text = "Price \$5, formula \$x^2\$.\n\n\$\$\n\\sum_i i\n\$\$\n\n| \$h\$ |\n| --- |\n| \$c\$ |"
-        val whole = parseFrame(text)
-        val frames = AssistantMarkdownFrames(0, ParserStreamingState())
-        for (end in 1..text.length) assertTrue(frames.append(text.substring(0, end)))
-        val streamed = assertNotNull(frames.frameFor(text))
-        fun AssistantMarkdownFrame.occurrences() = math.map { Triple(it.startOffset, it.endOffset, it.tex) }
-        assertEquals(whole.occurrences(), streamed.occurrences())
-        val direct = MarkdownParser(AssistantMarkdownFlavour, cancellationToken = CancellationToken.NonCancellable)
-            .buildMarkdownTreeFromString(text as CharSequence)
-        assertEquals(
-            direct.descendantsOf(GFMElementTypes.INLINE_MATH, GFMElementTypes.BLOCK_MATH).map { it.startOffset },
-            streamed.math.map { it.startOffset },
-        )
-        val extension = "$text\n\nAnother \$n\$."
-        val stable = streamed.math.first()
-        assertTrue(frames.append(extension))
-        val extended = assertNotNull(frames.frameFor(extension))
-        assertSame(stable, extended.math.first())
-        assertEquals("n", extended.math.last().tex)
+        val parser = MarkdownParser(AssistantMarkdownFlavour, cancellationToken = CancellationToken.NonCancellable)
+        val types = arrayOf(GFMElementTypes.INLINE_MATH, GFMElementTypes.BLOCK_MATH, UNCLOSED_BLOCK_MATH, EMPTY_BLOCK_MATH)
+        fun ASTNode.occurrences() = descendantsOf(*types).map { Triple(it.type, it.startOffset, it.endOffset) }
+        fun AssistantMarkdownFrame.formulas() = math.map { listOf(it.startOffset, it.endOffset, it.mode, it.tex, it.source) }
+        for (sample in listOf(
+            "Before\n§§x§§\n\\[y\\]\nAfter",
+            "§§\nx\n\n> y\n§§",
+            "\\[\nx\n\ny\n\\]",
+            "Before\n§§\\begin{aligned}\nx&=1\n\\end{aligned}§§\n\\[a\nb\\]",
+            "> > \\[\n> > x\n> >\n> > y\n> > \\]\n\n- §a§\n  §§b§§",
+            "§§\nx\n\ny", "\\[\n\n\\]", "Inline \\(x^2\\) and §y_1§",
+            "| §h§ |\n| --- |\n| \\(c\\) |",
+        )) {
+            val prefix = "Stable \$s\$\n\n"
+            val text = prefix + sample.replace('§', '$')
+            val frames = AssistantMarkdownFrames.start(prefix, 0)
+            val stable = assertNotNull(frames.frameFor(prefix)).math.single()
+            for (end in prefix.length + 1..text.length) {
+                // Compare every partial frame too: closing after an internal blank must not
+                // make the block disappear before the next external blank arrives.
+                val partial = text.substring(0, end)
+                assertTrue(frames.append(partial))
+                val streamed = assertNotNull(frames.frameFor(partial))
+                val direct = parser.buildMarkdownTreeFromString(partial as CharSequence)
+                assertEquals(direct.occurrences(), streamed.markdownState.node.occurrences(), partial)
+                assertEquals(parseAssistantMarkdown(partial).formulas(), streamed.formulas(), partial)
+                assertSame(stable, streamed.math.first())
+            }
+        }
     }
 
     test("an upstream failure leaves raw text and never reuses the mutated append buffer") {
@@ -209,16 +286,13 @@ val assistantMarkdownMathParsingTest by testSuite {
     }
 }
 
-private suspend fun parseFrame(source: String, revision: Int = 0): AssistantMarkdownFrame {
-    val frames = AssistantMarkdownFrames(revision, ParserStreamingState())
-    assertTrue(frames.append(source))
-    return assertNotNull(frames.frameFor(source))
-}
+private fun parseFrame(source: String, revision: Int = 0): AssistantMarkdownFrame =
+    parseAssistantMarkdown(source, revision)
 
 private class ParserStreamingState(
     private val beforePublish: suspend (String) -> Unit = {},
 ) : StreamingMarkdownState {
-    private val file = EmptyStreamingMarkdownFile(AssistantMarkdownFlavour)
+    private val file = AssistantMarkdownStream()
     override val content = StringBuilder()
     override val snapshot = MutableStateFlow(StreamingMarkdownState.Snapshot(emptyList(), emptyList()))
     override val links = MutableStateFlow(emptyMap<String, String?>())
@@ -227,9 +301,7 @@ private class ParserStreamingState(
     override suspend fun append(chunk: String): StreamingMarkdownState.Snapshot {
         content.append(chunk)
         beforePublish(chunk)
-        file.append(chunk)
-        return StreamingMarkdownState.Snapshot(file.stableChildren.toList(), file.unstableTail.toList())
-            .also { snapshot.value = it }
+        return file.append(chunk).also { snapshot.value = it }
     }
 }
 

@@ -33,8 +33,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.mikepenz.markdown.annotator.annotatorSettings
 import com.mikepenz.markdown.compose.LocalMarkdownAnnotator
+import com.mikepenz.markdown.compose.LocalMarkdownComponents
 import com.mikepenz.markdown.compose.LocalMarkdownInlineContent
 import com.mikepenz.markdown.compose.Markdown
+import com.mikepenz.markdown.compose.MarkdownElement
 import com.mikepenz.markdown.compose.components.CurrentComponentsBridge
 import com.mikepenz.markdown.compose.components.MarkdownComponent
 import com.mikepenz.markdown.compose.components.MarkdownComponents
@@ -57,14 +59,27 @@ import org.intellij.markdown.ast.findChildOfType
 import org.intellij.markdown.ast.getTextInNode
 import org.intellij.markdown.MarkdownElementTypes
 import org.intellij.markdown.MarkdownTokenTypes
+import org.intellij.markdown.flavours.gfm.GFMElementTypes.BLOCK_MATH
 import org.intellij.markdown.flavours.gfm.GFMElementTypes.INLINE_MATH
 import org.intellij.markdown.flavours.gfm.GFMElementTypes.HEADER
 import org.intellij.markdown.flavours.gfm.GFMElementTypes.ROW
+import org.intellij.markdown.flavours.gfm.GFMTokenTypes
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes.CELL
 
 internal val LocalAssistantMarkdownRaw = staticCompositionLocalOf { false }
 internal val LocalAssistantStreamEligibility = staticCompositionLocalOf<(Boolean?) -> Unit> { {} }
 internal val LocalAssistantMarkdownCache = staticCompositionLocalOf<AssistantMarkdownCache?> { null }
+
+private val assistantMarkdownBaseAnnotator = markdownAnnotator { source, node ->
+    when (node.type) {
+        // Keep literal delimiters in code and links, and keep a streaming prefix readable.
+        INLINE_MATH_PAREN_OPEN, INLINE_MATH_PAREN_CLOSE, RAW_INLINE_MATH_PARENS, GFMTokenTypes.DOLLAR -> {
+            append(node.getTextInNode(source))
+            true
+        }
+        else -> false
+    }
+}
 
 internal fun isSafeAssistantMarkdownUrl(value: String): Boolean {
     val prefix = when {
@@ -178,6 +193,7 @@ internal fun AssistantMarkdownText(value: String, streamingHost: AssistantStream
                         tableCornerSize = 8.dp,
                     ),
                     components = rememberAssistantMarkdownComponents(math),
+                    annotator = assistantMarkdownBaseAnnotator,
                     modifier = Modifier.fillMaxWidth(),
                     imageTransformer = NoOpImageTransformerImpl(),
                 )
@@ -195,7 +211,7 @@ private data class AssistantMarkdownMathItem(
 
 private data class AssistantMarkdownMathContent(
     val inlineByHost: Map<ASTNode, List<AssistantMarkdownMathItem>>,
-    val blockByParagraph: Map<ASTNode, AssistantMarkdownMathItem>,
+    val blockByNode: Map<ASTNode, AssistantMarkdownMathItem>,
     val layouts: Map<AssistantMarkdownMathSpec, AssistantMarkdownMathLayout>,
 )
 
@@ -224,22 +240,22 @@ private fun rememberAssistantMarkdownMath(
             )
         }
     }
-    val blockByParagraph = remember(frame, typography) {
+    val blockByNode = remember(frame, typography) {
         frame.math.asSequence().filter { it.mode == AssistantMarkdownMathMode.Block }.associate { math ->
-            math.host to AssistantMarkdownMathItem(
+            math.node to AssistantMarkdownMathItem(
                 math, AssistantMarkdownMathSpec(math.tex, true, typography.paragraph.fontSize),
             )
         }
     }
-    val specs = remember(inlineByHost, blockByParagraph) {
+    val specs = remember(inlineByHost, blockByNode) {
         buildSet {
             inlineByHost.values.forEach { items -> items.forEach { add(it.spec) } }
-            blockByParagraph.values.forEach { add(it.spec) }
+            blockByNode.values.forEach { add(it.spec) }
         }
     }
     val layouts = if (specs.isEmpty()) emptyMap() else rememberAssistantMarkdownMathLayouts(specs)
-    return remember(inlineByHost, blockByParagraph, layouts) {
-        AssistantMarkdownMathContent(inlineByHost, blockByParagraph, layouts)
+    return remember(inlineByHost, blockByNode, layouts) {
+        AssistantMarkdownMathContent(inlineByHost, blockByNode, layouts)
     }
 }
 
@@ -288,14 +304,11 @@ private fun WithAssistantInlineMath(
 }
 
 private fun AssistantMarkdownMathContent.textComponent(fallback: MarkdownComponent): MarkdownComponent = { model ->
-    val block = blockByParagraph[model.node]
-    val blockLayout = block?.let { layouts[it.spec] }
     val textHost = model.node.findChildOfType(MarkdownTokenTypes.ATX_CONTENT)
         ?: model.node.findChildOfType(MarkdownTokenTypes.SETEXT_CONTENT)
         ?: model.node
     val items = inlineByHost[textHost].orEmpty()
     when {
-        block != null && blockLayout != null -> AssistantMarkdownMathBlock(blockLayout, block.math.source)
         items.none { it.spec in layouts } -> fallback(model)
         else -> BoxWithConstraints {
             WithAssistantInlineMath(items, layouts, constraints.maxWidth) { fallback(model) }
@@ -333,6 +346,26 @@ private fun rememberAssistantMarkdownComponents(math: AssistantMarkdownMathConte
                     style = model.typography.table,
                     math = math,
                 )
+            },
+            custom = { type, model ->
+                if (type == BLOCK_MATH || type == UNCLOSED_BLOCK_MATH || type == EMPTY_BLOCK_MATH) {
+                    val item = math.blockByNode[model.node]
+                    val layout = item?.let { math.layouts[it.spec] }
+                    if (item != null && layout != null) {
+                        AssistantMarkdownMathBlock(layout, item.math.source)
+                    } else {
+                        val source = item?.math?.source ?: remember(model.node, model.content) {
+                            displayMathSource(model.content, model.node)
+                        }
+                        Text(source, style = model.typography.paragraph, color = MaterialTheme.colorScheme.onSurface)
+                    }
+                } else {
+                    // In 0.45.0 the non-null custom callback consumes every unknown type.
+                    val components = LocalMarkdownComponents.current
+                    model.node.children.forEach { child ->
+                        MarkdownElement(child, components, model.content, includeSpacer = false)
+                    }
+                }
             },
         )
     }

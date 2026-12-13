@@ -11,20 +11,56 @@ import com.mikepenz.markdown.utils.getUnescapedTextInNode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import org.intellij.markdown.IElementType
+import org.intellij.markdown.MarkdownElementType
 import org.intellij.markdown.MarkdownElementTypes
 import org.intellij.markdown.MarkdownTokenTypes
 import org.intellij.markdown.ast.ASTNode
 import org.intellij.markdown.ast.findChildOfType
+import org.intellij.markdown.flavours.commonmark.CommonMarkMarkerProcessor
+import org.intellij.markdown.flavours.gfm.GFMConstraints
 import org.intellij.markdown.flavours.gfm.GFMElementTypes
 import org.intellij.markdown.flavours.gfm.GFMFlavourDescriptor
 import org.intellij.markdown.flavours.gfm.GFMTokenTypes
-import org.intellij.markdown.parser.EmptyStreamingMarkdownFile
-import org.intellij.markdown.parser.StreamingMarkdownFile
+import org.intellij.markdown.flavours.gfm.alert.GitHubAlertMarkerProvider
+import org.intellij.markdown.flavours.gfm.table.GitHubTableMarkerProvider
+import org.intellij.markdown.lexer.GeneratedLexer
+import org.intellij.markdown.lexer.MarkdownLexer
+import org.intellij.markdown.parser.CancellationToken
+import org.intellij.markdown.parser.LookaheadText
+import org.intellij.markdown.parser.MarkdownParser
+import org.intellij.markdown.parser.MarkerProcessor
+import org.intellij.markdown.parser.MarkerProcessorFactory
+import org.intellij.markdown.parser.ProductionHolder
+import org.intellij.markdown.parser.constraints.MarkdownConstraints
+import org.intellij.markdown.parser.constraints.applyToNextLineAndAddModifiers
+import org.intellij.markdown.parser.constraints.extendsPrev
+import org.intellij.markdown.parser.constraints.getCharsEaten
+import org.intellij.markdown.parser.markerblocks.MarkerBlock
+import org.intellij.markdown.parser.markerblocks.MarkerBlock.ClosingAction
+import org.intellij.markdown.parser.markerblocks.MarkerBlock.ProcessingResult
+import org.intellij.markdown.parser.markerblocks.MarkerBlockImpl
+import org.intellij.markdown.parser.markerblocks.MarkerBlockProvider
+import org.intellij.markdown.parser.markerblocks.providers.CodeFenceProvider
 import org.intellij.markdown.parser.sequentialparsers.SequentialParser
 import org.intellij.markdown.parser.sequentialparsers.SequentialParserManager
 import org.intellij.markdown.parser.sequentialparsers.TokensCache
 
+internal val INLINE_MATH_PAREN_OPEN = IElementType("INLINE_MATH_PAREN_OPEN")
+internal val INLINE_MATH_PAREN_CLOSE = IElementType("INLINE_MATH_PAREN_CLOSE")
+internal val RAW_INLINE_MATH_PARENS = IElementType("RAW_INLINE_MATH_PARENS")
+internal val UNCLOSED_BLOCK_MATH = MarkdownElementType("UNCLOSED_BLOCK_MATH")
+internal val EMPTY_BLOCK_MATH = MarkdownElementType("EMPTY_BLOCK_MATH")
+private val DISPLAY_MATH_LINE = MarkdownElementType("DISPLAY_MATH_LINE", isToken = true)
+
 internal object AssistantMarkdownFlavour : GFMFlavourDescriptor() {
+    override val markerProcessorFactory = object : MarkerProcessorFactory {
+        override fun createMarkerProcessor(productionHolder: ProductionHolder): MarkerProcessor<*> =
+            AssistantMarkdownMarkerProcessor(productionHolder)
+    }
+
+    override fun createInlinesLexer(): MarkdownLexer = MarkdownLexer(MathParenLexer(super.createInlinesLexer()))
+
     // GFM 0.7.9: autolink, code, math, image, inline link, reference link, emphasis.
     // Use the public sequence instead of importing the dependency's implementation classes.
     private val parsers = super.sequentialParserManager.getParserSequence().let { gfm ->
@@ -38,11 +74,245 @@ internal object AssistantMarkdownFlavour : GFMFlavourDescriptor() {
     }
 }
 
+private class AssistantMarkdownMarkerProcessor(productionHolder: ProductionHolder) :
+    CommonMarkMarkerProcessor(productionHolder, GFMConstraints.BASE) {
+    private val providers = buildList<MarkerBlockProvider<MarkerProcessor.StateInfo>> {
+        val alert = GitHubAlertMarkerProvider()
+        val table = GitHubTableMarkerProvider()
+        add(alert)
+        val common = super.getMarkerBlockProviders()
+        val afterFence = common.indexOfFirst { it is CodeFenceProvider } + 1
+        check(afterFence > 0) { "Review display math precedence after upgrading CommonMark" }
+        addAll(common.take(afterFence))
+        add(DisplayMathBlockProvider(common + table))
+        addAll(common.drop(afterFence))
+        add(table)
+    }
+
+    override fun getMarkerBlockProviders(): List<MarkerBlockProvider<MarkerProcessor.StateInfo>> = providers
+
+    // Match GFMMarkerProcessor's checkbox tokens, delegating all ordinary prefixes to CommonMark.
+    override fun populateConstraintsTokens(
+        pos: LookaheadText.Position,
+        constraints: MarkdownConstraints,
+        productionHolder: ProductionHolder,
+    ) {
+        val line = pos.currentLine
+        val checkbox = if (constraints is GFMConstraints && constraints.hasCheckbox()) {
+            line.indexOf('[', pos.offsetInCurrentLine)
+        } else -1
+        if (checkbox < 0) {
+            super.populateConstraintsTokens(pos, constraints, productionHolder)
+            return
+        }
+        val type = when (constraints.types.lastOrNull()) {
+            '>' -> MarkdownTokenTypes.BLOCK_QUOTE
+            '.', ')' -> MarkdownTokenTypes.LIST_NUMBER
+            else -> MarkdownTokenTypes.LIST_BULLET
+        }
+        val lineStart = pos.offset - pos.offsetInCurrentLine
+        val middle = lineStart + checkbox
+        val end = minOf(lineStart + constraints.getCharsEaten(line), pos.nextLineOrEofOffset)
+        productionHolder.addProduction(
+            listOf(
+                SequentialParser.Node(pos.offset..middle, type),
+                SequentialParser.Node(middle..end, GFMTokenTypes.CHECK_BOX),
+            ),
+        )
+    }
+}
+
+private enum class DisplayMathDelimiter(val open: String, val close: String) {
+    Dollars("$$", "$$"),
+    Brackets("\\[", "\\]");
+
+    fun matches(line: CharSequence, index: Int, start: Int, text: String): Boolean =
+        index >= start && line.startsWith(text, index) && !line.isEscaped(index, start) &&
+            (this != Dollars || (line.getOrNull(index - 1) != '$' && line.getOrNull(index + text.length) != '$'))
+}
+
+private class DisplayMathBlockProvider(
+    private val paragraphProviders: List<MarkerBlockProvider<MarkerProcessor.StateInfo>>,
+) : MarkerBlockProvider<MarkerProcessor.StateInfo> {
+    override fun createMarkerBlocks(
+        pos: LookaheadText.Position,
+        productionHolder: ProductionHolder,
+        stateInfo: MarkerProcessor.StateInfo,
+    ): List<MarkerBlock> {
+        val constraints = stateInfo.currentConstraints
+        val opening = openingAt(pos, constraints) ?: return emptyList()
+        return listOf(DisplayMathMarkerBlock(constraints, productionHolder, pos, opening))
+    }
+
+    override fun interruptsParagraph(pos: LookaheadText.Position, constraints: MarkdownConstraints): Boolean =
+        openingAt(pos, constraints) != null
+
+    private fun openingAt(pos: LookaheadText.Position, constraints: MarkdownConstraints): DisplayMathOpening? {
+        if (!MarkerBlockProvider.isStartOfLineWithConstraints(pos, constraints)) return null
+        val line = pos.currentLine
+        val start = MarkerBlockProvider.passSmallIndent(line, pos.offsetInCurrentLine)
+        val delimiter = DisplayMathDelimiter.entries.firstOrNull { it.matches(line, start, start, it.open) } ?: return null
+        val body = start + delimiter.open.length
+        val end = line.mathLineEnd()
+        if (end == body) return DisplayMathOpening(delimiter)
+        val close = end - delimiter.close.length
+        if (delimiter.matches(line, close, body, delimiter.close)) {
+            if (!line.hasMathContent(body, close)) return null
+            return DisplayMathOpening(delimiter, pos.nextLineOrEofOffset)
+        }
+
+        var next = pos.nextLinePosition()
+        var previous = constraints
+        while (next != null) {
+            val nextConstraints = previous.applyToNextLineAndAddModifiers(next)
+            // A quote marker or a new item is not TeX in this provisional, paragraph-shaped form.
+            if (!nextConstraints.extendsPrev(constraints) || nextConstraints.types.size != constraints.types.size) break
+            val nextLine = next.currentLine
+            val prefix = nextConstraints.getCharsEaten(nextLine)
+            val lineEnd = nextLine.mathLineEnd()
+            if (prefix >= lineEnd) break
+            val nextContent = next.nextPosition(1 + prefix) ?: break
+            if (paragraphProviders.any { it.interruptsParagraph(nextContent, nextConstraints) }) break
+            val nextStart = MarkerBlockProvider.passSmallIndent(nextLine, prefix)
+            // A new opening line must not be stolen by an earlier unmatched opener.
+            if (DisplayMathDelimiter.entries.any { candidate ->
+                    candidate.matches(nextLine, nextStart, prefix, candidate.open) &&
+                        (candidate != delimiter || candidate != DisplayMathDelimiter.Dollars ||
+                            nextStart + candidate.open.length < lineEnd)
+                }
+            ) break
+            if (delimiter.matches(nextLine, lineEnd - delimiter.close.length, prefix, delimiter.close)) {
+                return DisplayMathOpening(delimiter, next.nextLineOrEofOffset)
+            }
+            previous = nextConstraints
+            next = next.nextLinePosition()
+        }
+        return null
+    }
+}
+
+/** A null closing offset means a standalone opening line, whose body may contain blank lines. */
+private class DisplayMathOpening(val delimiter: DisplayMathDelimiter, val closingOffset: Int? = null)
+
+private class DisplayMathMarkerBlock(
+    constraints: MarkdownConstraints,
+    private val productionHolder: ProductionHolder,
+    openingPosition: LookaheadText.Position,
+    private val opening: DisplayMathOpening,
+) : MarkerBlockImpl(constraints, productionHolder.mark()) {
+    private var closed = opening.closingOffset == openingPosition.nextLineOrEofOffset
+    private var hasContent = opening.closingOffset != null
+
+    init {
+        emitLine(openingPosition.offset, openingPosition.nextLineOrEofOffset)
+    }
+
+    override fun allowsSubBlocks(): Boolean = false
+    override fun isInterestingOffset(pos: LookaheadText.Position): Boolean = true
+    override fun calcNextInterestingOffset(pos: LookaheadText.Position): Int = pos.nextLineOrEofOffset
+    override fun getDefaultAction(): ClosingAction = ClosingAction.DONE
+    override fun getDefaultNodeType(): IElementType = when {
+        !closed -> UNCLOSED_BLOCK_MATH
+        !hasContent -> EMPTY_BLOCK_MATH
+        else -> GFMElementTypes.BLOCK_MATH
+    }
+
+    override fun doProcessToken(
+        pos: LookaheadText.Position,
+        currentConstraints: MarkdownConstraints,
+    ): ProcessingResult {
+        if (closed) return ProcessingResult.DEFAULT
+        if (pos.offsetInCurrentLine != -1) return ProcessingResult.CANCEL
+        val nextConstraints = constraints.applyToNextLine(pos)
+        if (!nextConstraints.extendsPrev(constraints)) return ProcessingResult.DEFAULT
+        val line = pos.currentLine
+        val start = nextConstraints.getCharsEaten(line)
+        val end = pos.nextLineOrEofOffset
+        emitLine(pos.offset + 1 + start, end)
+        val delimiter = opening.delimiter
+        val close = MarkerBlockProvider.passSmallIndent(line, start)
+        closed = if (opening.closingOffset != null) opening.closingOffset == end else
+            delimiter.matches(line, close, start, delimiter.close) && close + delimiter.close.length == line.mathLineEnd()
+        if (!closed && line.hasMathContent(start, line.length)) {
+            hasContent = true
+        }
+        return ProcessingResult.CANCEL
+    }
+
+    private fun emitLine(start: Int, end: Int) {
+        if (start < end) productionHolder.addProduction(listOf(SequentialParser.Node(start..end, DISPLAY_MATH_LINE)))
+    }
+}
+
+private fun CharSequence.mathLineEnd(): Int {
+    var end = if (lastOrNull() == '\r') length - 1 else length
+    while (end > 0 && this[end - 1].isHorizontalSpace()) end--
+    return end
+}
+
+private fun CharSequence.hasMathContent(start: Int, end: Int): Boolean =
+    (start until end).any { !this[it].isWhitespace() }
+
+private class MathParenLexer(private val upstream: MarkdownLexer) : GeneratedLexer {
+    private var buffer: CharSequence = ""
+    private var lowerBound = 0
+    private var cursor = 0
+    private var scanFrom = 0
+    override var tokenStart = 0
+        private set
+    override var tokenEnd = 0
+        private set
+    override val state: Int get() = upstream.state
+
+    override fun reset(buffer: CharSequence, start: Int, end: Int, initialState: Int) {
+        this.buffer = buffer
+        lowerBound = start
+        upstream.start(buffer, start, end, initialState)
+        cursor = start
+        scanFrom = start
+        tokenStart = start
+        tokenEnd = start
+    }
+
+    override fun advance(): IElementType? {
+        val type = upstream.type ?: return null
+        val end = upstream.tokenEnd
+        tokenStart = cursor
+        if (type == MarkdownTokenTypes.TEXT) {
+            while (scanFrom + 1 < end) {
+                val index = scanFrom
+                val paren = when (buffer[index + 1]) {
+                    '(' -> INLINE_MATH_PAREN_OPEN
+                    ')' -> INLINE_MATH_PAREN_CLOSE
+                    else -> null
+                }
+                if (paren != null && buffer[index] == '\\' && !buffer.isEscaped(index, lowerBound)) {
+                    if (index > cursor) {
+                        tokenEnd = index
+                        cursor = index
+                        return type
+                    }
+                    finish(index + 2, end)
+                    return paren
+                }
+                scanFrom++
+            }
+        }
+        finish(end, end)
+        return type
+    }
+
+    private fun finish(offset: Int, end: Int) {
+        tokenEnd = offset
+        if (offset == end) upstream.advance()
+        cursor = offset
+        scanFrom = offset
+    }
+}
+
 private object StrictMathParser : SequentialParser {
     override fun parse(tokens: TokensCache, rangesToGlue: List<IntRange>): SequentialParser.ParsingResult {
         val result = SequentialParser.ParsingResultBuilder()
-        displayMath(tokens, rangesToGlue)?.let { return result.withNode(it) }
-
         val remaining = buildList {
             for (range in rangesToGlue) {
                 // Do not pair across a GFM gap (code/link/image/autolink or a quote prefix).
@@ -51,20 +321,31 @@ private object StrictMathParser : SequentialParser {
                 var open: TokensCache.Iterator? = null
                 for (index in range.first..last) {
                     val token = tokens.Iterator(index)
-                    when {
-                        token.isDelimiter(tokens, 1) -> {
-                            val start = open
-                            if (start != null && closesInline(tokens, start, token)) {
-                                if (unclaimedStart < start.index) add(unclaimedStart until start.index)
-                                result.withNode(SequentialParser.Node(start.index..index + 1, GFMElementTypes.INLINE_MATH))
-                                unclaimedStart = index + 1
-                                open = null
-                            } else {
-                                // An invalid closer can open the next pair; don't search past it.
-                                open = token.takeIf { !tokens.getRawCharAt(it.end).isWhitespace() }
-                            }
+                    val start = open
+                    val dollar = token.isDollarDelimiter(tokens)
+                    val paren = token.type == INLINE_MATH_PAREN_CLOSE
+                    val closes = start != null && when {
+                        dollar && start.type == GFMTokenTypes.DOLLAR -> closesInline(tokens, start, token)
+                        paren && start.type == INLINE_MATH_PAREN_OPEN ->
+                            tokens.originalText.hasMathContent(start.end, token.start) &&
+                                (start.end until token.start).none { tokens.originalText[it].isLineBreak() }
+                        else -> false
+                    }
+                    if (start != null && closes) {
+                        if (unclaimedStart < start.index) add(unclaimedStart until start.index)
+                        val type = if (paren && !validParenTex(tokens, start.end, token.start)) RAW_INLINE_MATH_PARENS
+                        else GFMElementTypes.INLINE_MATH
+                        result.withNode(SequentialParser.Node(start.index..index + 1, type))
+                        unclaimedStart = index + 1
+                        open = null
+                    } else {
+                        open = when {
+                            // An invalid dollar closer can open the next pair.
+                            dollar -> token.takeIf { !tokens.getRawCharAt(it.end).isWhitespace() }
+                            token.type == INLINE_MATH_PAREN_OPEN -> token
+                            paren || token.type == MarkdownTokenTypes.EOL || token.type == GFMTokenTypes.DOLLAR -> null
+                            else -> open
                         }
-                        token.type == MarkdownTokenTypes.EOL || token.type == GFMTokenTypes.DOLLAR -> open = null
                     }
                 }
                 if (unclaimedStart <= last) add(unclaimedStart..last)
@@ -73,50 +354,23 @@ private object StrictMathParser : SequentialParser {
         return result.withFurtherProcessing(remaining)
     }
 
-    private fun closesInline(tokens: TokensCache, open: TokensCache.Iterator, close: TokensCache.Iterator): Boolean =
-        open.end < close.start &&
-            !tokens.getRawCharAt(close.start - 1).isWhitespace() &&
-            tokens.getRawCharAt(close.end) !in '0'..'9' &&
+    private fun closesInline(tokens: TokensCache, open: TokensCache.Iterator, close: TokensCache.Iterator): Boolean {
+        val before = tokens.getRawCharAt(close.start - 1)
+        val after = tokens.getRawCharAt(close.end)
+        return open.end < close.start && !before.isWhitespace() && before !in "([{（「『【《“‘，。、；：！？" &&
+            after !in '0'..'9' && after != '\\' &&
+            !((after in 'a'..'z' || after in 'A'..'Z') && before.code > 127) &&
             (open.end until close.start).none { tokens.originalText[it].isLineBreak() }
-
-    private fun displayMath(
-        tokens: TokensCache,
-        ranges: List<IntRange>,
-    ): SequentialParser.Node? {
-        val start = tokens.RangesListIterator(ranges)
-        if (!start.isDelimiter(tokens, 2) || start.index != 0) return null
-        val openLineEnd = tokens.originalTextRange.firstLineBreak(tokens.originalText, start.end) ?: return null
-        if (!(start.end until openLineEnd).isHorizontalSpace(tokens.originalText)) return null
-
-        var previous = start
-        var candidate = start.advance()
-        while (candidate.type != null) {
-            // GFM excludes quote tokens from its inline ranges, but nothing else may have a
-            // higher-priority claim on this paragraph if the whole paragraph is display math.
-            if ((previous.index + 1 until candidate.index).any {
-                    tokens.filteredTokens[it].type != MarkdownTokenTypes.BLOCK_QUOTE
-                }
-            ) return null
-            if (candidate.isDelimiter(tokens, 2)) {
-                if (candidate.index != tokens.filteredTokens.lastIndex) return null
-                val lineStart = tokens.originalTextRange.lineStart(tokens.originalText, candidate.start)
-                if (lineStart <= openLineEnd ||
-                    !(lineStart until candidate.start).all {
-                        tokens.originalText[it].let { ch -> ch == '>' || ch.isHorizontalSpace() }
-                    } ||
-                    !(candidate.end..tokens.originalTextRange.last).isHorizontalSpace(tokens.originalText) ||
-                    (openLineEnd until lineStart).none { !tokens.originalText[it].isWhitespace() && tokens.originalText[it] != '>' }
-                ) return null
-                return SequentialParser.Node(start.index..candidate.index + 1, GFMElementTypes.BLOCK_MATH)
-            }
-            previous = candidate
-            candidate = candidate.advance()
-        }
-        return null
     }
 
-    private fun TokensCache.Iterator.isDelimiter(tokens: TokensCache, width: Int): Boolean =
-        type == GFMTokenTypes.DOLLAR && length == width &&
+    private fun validParenTex(tokens: TokensCache, start: Int, end: Int): Boolean =
+        end - start <= AssistantMarkdownMathMaxInputChars &&
+            parseAssistantMarkdownOrNull {
+                describeAssistantMarkdownMath(tokens.originalText.subSequence(start, end).toString().trim())
+            } != null
+
+    private fun TokensCache.Iterator.isDollarDelimiter(tokens: TokensCache): Boolean =
+        type == GFMTokenTypes.DOLLAR && length == 1 &&
             tokens.getRawCharAt(start - 1) != '$' && tokens.getRawCharAt(end) != '$' &&
             !tokens.originalText.isEscaped(start, tokens.originalTextRange.first)
 }
@@ -129,14 +383,6 @@ private fun CharSequence.isEscaped(offset: Int, lowerBound: Int): Boolean {
 
 private fun Char.isLineBreak() = this == '\n' || this == '\r'
 private fun Char.isHorizontalSpace() = this == ' ' || this == '\t'
-private fun IntRange.isHorizontalSpace(text: CharSequence) = all { text[it].isHorizontalSpace() }
-private fun IntRange.firstLineBreak(text: CharSequence, start: Int) =
-    (start..last).firstOrNull { text[it].isLineBreak() }
-private fun IntRange.lineStart(text: CharSequence, offset: Int): Int {
-    var start = offset
-    while (start > first && !text[start - 1].isLineBreak()) start--
-    return start
-}
 
 internal enum class AssistantMarkdownMathMode { Inline, Block }
 
@@ -191,16 +437,15 @@ internal class AssistantMarkdownFrames private constructor(
 
     companion object {
         fun start(value: String, revision: Int): AssistantMarkdownFrames {
-            val file = EmptyStreamingMarkdownFile(AssistantMarkdownFlavour)
-            return AssistantMarkdownFrames(revision, value, file.appendSnapshot(value)) { file.appendSnapshot(it) }
+            val file = AssistantMarkdownStream()
+            return AssistantMarkdownFrames(revision, value, file.append(value)) { file.append(it) }
         }
     }
 }
 
 /** Parse a complete, already-available document synchronously for its first measured frame. */
 internal fun parseAssistantMarkdown(value: String, revision: Int = 0): AssistantMarkdownFrame {
-    val file = EmptyStreamingMarkdownFile(AssistantMarkdownFlavour)
-    return AssistantMarkdownFrameIndex(revision).frame(value, file.appendSnapshot(value))
+    return AssistantMarkdownFrameIndex(revision).frame(value, AssistantMarkdownStream().append(value))
 }
 
 internal inline fun <T> parseAssistantMarkdownOrNull(parse: () -> T): T? = try {
@@ -211,9 +456,30 @@ internal inline fun <T> parseAssistantMarkdownOrNull(parse: () -> T): T? = try {
     null
 }
 
-private fun StreamingMarkdownFile.appendSnapshot(chunk: String): StreamingMarkdownState.Snapshot {
-    append(chunk)
-    return StreamingMarkdownState.Snapshot(stableChildren.toList(), unstableTail.toList())
+// Markdown 0.7.9 can cut a closed multiline block at a blank line *inside* that block.
+// Keep its open-marker and blank-line policy but only commit whole top-level nodes.
+internal class AssistantMarkdownStream {
+    private val parser = MarkdownParser(AssistantMarkdownFlavour, cancellationToken = CancellationToken.NonCancellable)
+    private val pending = StringBuilder()
+    private val stable = mutableListOf<ASTNode>()
+    private var baseOffset = 0
+    private var snapshot = StreamingMarkdownState.Snapshot(emptyList(), emptyList())
+
+    @Suppress("INVISIBLE_REFERENCE", "INVISIBLE_MEMBER")
+    fun append(chunk: String): StreamingMarkdownState.Snapshot {
+        if (chunk.isEmpty()) return snapshot
+        pending.append(chunk)
+        val (tree, unstableStart) = parser.parseStreaming(MarkdownElementTypes.MARKDOWN_FILE, pending, true, baseOffset)
+        val children = tree.children
+        val boundary = children.firstOrNull { it.startOffset < unstableStart && it.endOffset > unstableStart }
+            ?.startOffset ?: unstableStart
+        val stableCount = children.indexOfFirst { it.endOffset > boundary }.let { if (it < 0) children.size else it }
+        stable.addAll(children.take(stableCount))
+        pending.deleteRange(0, boundary - baseOffset)
+        baseOffset = boundary
+        snapshot = StreamingMarkdownState.Snapshot(stable.toList(), children.drop(stableCount))
+        return snapshot
+    }
 }
 
 private class AssistantMarkdownFrameIndex(private val revision: Int) {
@@ -322,11 +588,6 @@ internal class AssistantMarkdownFrame(
     fun inlineMath(node: ASTNode): AssistantMarkdownMath? =
         mathAt(node.startOffset)?.takeIf { it.mode == AssistantMarkdownMathMode.Inline && it.node === node }
 
-    fun blockMath(paragraph: ASTNode): AssistantMarkdownMath? {
-        val first = paragraph.children.firstOrNull { it.type == GFMElementTypes.BLOCK_MATH } ?: return null
-        return mathAt(first.startOffset)?.takeIf { it.mode == AssistantMarkdownMathMode.Block && it.host === paragraph }
-    }
-
     private fun mathAt(start: Int): AssistantMarkdownMath? =
         math.binarySearchBy(start) { it.startOffset }.let { math.getOrNull(it) }
 }
@@ -341,9 +602,8 @@ private fun collectMath(root: ASTNode, source: String, result: MutableList<Assis
             MarkdownElementTypes.IMAGE, MarkdownElementTypes.INLINE_LINK, MarkdownElementTypes.AUTOLINK,
             MarkdownElementTypes.FULL_REFERENCE_LINK, MarkdownElementTypes.SHORT_REFERENCE_LINK -> Unit
 
-            GFMElementTypes.INLINE_MATH, GFMElementTypes.BLOCK_MATH -> {
-                if (host != null) extractMath(source, node, host)?.let(result::add)
-            }
+            GFMElementTypes.INLINE_MATH -> if (host != null) extractInlineMath(source, node, host)?.let(result::add)
+            GFMElementTypes.BLOCK_MATH -> extractDisplayMath(source, node)?.let(result::add)
 
             else -> {
                 val nextHost = when (node.type) {
@@ -357,67 +617,41 @@ private fun collectMath(root: ASTNode, source: String, result: MutableList<Assis
     }
 }
 
-private fun extractMath(text: String, node: ASTNode, host: ASTNode): AssistantMarkdownMath? {
+private fun extractInlineMath(text: String, node: ASTNode, host: ASTNode): AssistantMarkdownMath? {
     val start = node.startOffset
     val end = node.endOffset
-    if (start < 0 || end > text.length || start >= end) return null
-    val inline = node.type == GFMElementTypes.INLINE_MATH
-    val tex = if (inline) {
-        if (end - start < 3) return null
-        text.substring(start + 1, end - 1)
-    } else {
-        if (host.type != MarkdownElementTypes.PARAGRAPH || node.parent !== host ||
-            host.children.any { it !== node && !text.substring(it.startOffset, it.endOffset).isBlank() }
-        ) return null
-        extractBlockBody(text, node) ?: return null
-    }
+    val width = if (text[start] == '$') 1 else 2
+    val tex = text.substring(start + width, end - width).let { if (width == 2) it.trim() else it }
     if (tex.isBlank()) return null
-    return AssistantMarkdownMath(
-        node = node,
-        host = host,
-        mode = if (inline) AssistantMarkdownMathMode.Inline else AssistantMarkdownMathMode.Block,
-        source = text.substring(start, end),
-        tex = tex,
-    )
+    return AssistantMarkdownMath(node, host, AssistantMarkdownMathMode.Inline, text.substring(start, end), tex)
 }
 
-private fun extractBlockBody(text: String, node: ASTNode): String? {
-    val span = node.startOffset until node.endOffset
-    val openBreak = span.firstLineBreak(text, node.startOffset + 2) ?: return null
-    val bodyStart = text.afterLineBreak(openBreak)
-    val closeLine = span.lineStart(text, node.endOffset - 2)
-    if (closeLine <= bodyStart) return null
-    val bodyEnd = closeLine - if (text[closeLine - 1] == '\n' && text[closeLine - 2] == '\r') 2 else 1
-
-    val quoteDepth = generateSequence(node.parent) { it.parent }.count { it.type == MarkdownElementTypes.BLOCK_QUOTE }
-    if (quoteDepth == 0) return text.substring(bodyStart, bodyEnd)
-    // Strip exactly the enclosing quote markers, not a leading '>' that belongs to the TeX.
-    // If a continuation doesn't carry the expected markers, leave the whole occurrence raw.
-    fun afterQuotePrefix(line: Int, end: Int): Int? {
-        var content = line
-        repeat(quoteDepth) {
-            while (content < end && text[content].isHorizontalSpace()) content++
-            if (content >= end || text[content++] != '>') return null
-            if (content < end && text[content].isHorizontalSpace()) content++
-        }
-        return content
+private fun extractDisplayMath(text: String, node: ASTNode): AssistantMarkdownMath? {
+    val source = displayMathSource(text, node)
+    val start = MarkerBlockProvider.passSmallIndent(source) + 2
+    val end = source.mathLineEnd() - 2
+    if (start > end) return null
+    var bodyStart = start
+    var bodyEnd = end
+    val firstBreak = source.indexOf('\n', start)
+    val lastBreak = source.lastIndexOf('\n', end - 1)
+    // Drop only the line break next to a standalone delimiter, preserving TeX indentation.
+    if (firstBreak in start until end && source.substring(start, firstBreak).isBlank()) bodyStart = firstBreak + 1
+    if (lastBreak >= bodyStart && source.substring(lastBreak + 1, end).isBlank()) {
+        bodyEnd = if (source.getOrNull(lastBreak - 1) == '\r') lastBreak - 1 else lastBreak
     }
-    val close = node.endOffset - 2
-    val closePrefixEnd = afterQuotePrefix(closeLine, close) ?: return null
-    if (!(closePrefixEnd until close).isHorizontalSpace(text)) return null
-    return buildString {
-        var line = bodyStart
-        while (line <= bodyEnd) {
-            val nextBreak = (line until bodyEnd).firstLineBreak(text, line) ?: bodyEnd
-            val content = afterQuotePrefix(line, nextBreak) ?: return null
-            append(text, content, nextBreak)
-            if (nextBreak == bodyEnd) break
-            val nextLine = text.afterLineBreak(nextBreak)
-            append(text, nextBreak, nextLine)
-            line = nextLine
+    val tex = source.substring(bodyStart, bodyEnd)
+    if (tex.isBlank()) return null
+    return AssistantMarkdownMath(node, node, AssistantMarkdownMathMode.Block, source, tex)
+}
+
+internal fun displayMathSource(text: String, node: ASTNode): String = buildString {
+    // At EOF an unclosed block can own a trailing newline. Keep it in raw fallback.
+    node.children.forEach { child ->
+        // DISPLAY_MATH_LINE has the per-line container prefix already removed by the marker.
+        // Retain actual line breaks (and CR, which belongs to the preceding line token).
+        if (child.type == DISPLAY_MATH_LINE || child.type == MarkdownTokenTypes.EOL) {
+            append(text, child.startOffset, child.endOffset)
         }
     }
 }
-
-private fun String.afterLineBreak(offset: Int) =
-    if (this[offset] == '\r' && getOrNull(offset + 1) == '\n') offset + 2 else offset + 1

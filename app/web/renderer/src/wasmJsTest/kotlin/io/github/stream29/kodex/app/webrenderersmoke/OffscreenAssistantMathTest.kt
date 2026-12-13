@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.width
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -13,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
@@ -24,9 +26,12 @@ import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingKind
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingOutput
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingPart
+import io.github.stream29.kodex.app.ui.browser.BrowserTheme
 import io.github.stream29.kodex.app.ui.compose.AssistantMarkdownText
+import io.github.stream29.kodex.app.ui.compose.AssistantStreamingMarkdownHost
 import io.github.stream29.kodex.app.ui.compose.HistoryReasoningDetail
 import io.github.stream29.kodex.app.ui.compose.LocalAssistantMarkdownRaw
+import io.github.stream29.kodex.app.ui.compose.describeAssistantMarkdownMath
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryContentRenderer
 import io.github.stream29.kodex.cli.history.HistoryStreamingContent
 import io.github.stream29.kodex.openai.MessagePhase
@@ -213,9 +218,111 @@ val offscreenAssistantMathTest by testSuite {
         // Nothing in this scene draws a background or prose; the painted formula ink changes.
         assertFalse(raster(false).contentEquals(raster(true)))
     } }
+
+    test("adjacent display formulas, paren formulas and CJK use the real Markdown renderer") { offscreenTest {
+        val textMode = """p = \text{上下文先验}"""
+        val cjk = """f(任务类型) \rightarrow 模型"""
+        val listed = """\begin{equation*}p_N p_S\end{equation*}"""
+        val alert = """\sigma(s) = \text{split}(s, \text{'.'})"""
+        val source = """
+            Storage precedes ${parenMath("H")} without an empty line.
+            ${displayMath(cjk)}
+            ${displayMath(textMode)}
+            Body follows directly.
+
+            - Shared miss
+              \[$listed\]
+
+            > [!NOTE]
+            > ${displayMath(alert)}
+
+            | Result | Meaning |
+            | --- | --- |
+            | Cell ${parenMath("""a_1""")} | Count |
+        """.trimIndent()
+        val scene = OffscreenScene.create(width = 680, height = 550) {
+            BrowserTheme { AssistantMarkdownText(source) }
+        }
+        try {
+            val descriptions = listOf(cjk, textMode, listed, alert).map { assertNotNull(describeAssistantMarkdownMath(it)) }
+            scene.settle("mixed Markdown formula rendering") {
+                descriptions.all(scene::hasDescription) &&
+                    scene.mathPlaceholders("Storage") == 1 && scene.mathPlaceholders("Cell") == 1
+            }
+            assertTrue(scene.hasText("Body follows directly."))
+            assertTrue(scene.hasText("Shared miss"))
+            assertFalse(scene.hasText(displayMath(cjk)))
+        } finally { scene.close() }
+    } }
+
+    test("unfinished math and invalid TeX show selectable source while other Markdown survives custom blocks") { offscreenTest {
+        val partialDollars = "$$\nx_1\n\n+ y"
+        val partialBrackets = "\\[\nz^2"
+        val invalidDisplay = displayMath("""\notARealCommand{*a*}""")
+        val invalidInline = parenMath("""\notARealCommand{_a_}""")
+        val code = parenMath("code")
+        val linkText = parenMath("label")
+        val url = "https://example.test/ref"
+        var raw by mutableStateOf(false)
+        var streaming by mutableStateOf("""Open \(x^2""")
+        val host = AssistantStreamingMarkdownHost()
+        val markdown = """
+            [ref]: $url
+
+            <!-- an inert HTML block -->
+
+            [Reference][ref] and [ordinary $linkText](https://example.test/).
+
+            - [x] an ordinary list item
+
+            Code `$code`; invalid $invalidInline.
+
+            Not a display: ${displayMath("x")} here.
+
+            > $invalidDisplay
+        """.trimIndent()
+        val scene = OffscreenScene.create(width = 650, height = 640) {
+            CompositionLocalProvider(LocalAssistantMarkdownRaw provides raw) {
+                Column {
+                    AssistantMarkdownText(partialDollars)
+                    AssistantMarkdownText(partialBrackets)
+                    AssistantMarkdownText(streaming, host)
+                    AssistantMarkdownText(markdown)
+                }
+            }
+        }
+        try {
+            scene.settle("literal formula and Markdown fallbacks") {
+                scene.hasText(partialDollars) && scene.hasText(partialBrackets) &&
+                    scene.hasText(streaming) && scene.hasText(invalidDisplay) &&
+                    scene.hasText("Reference and ordinary $linkText.") &&
+                    scene.hasText("an ordinary list item")
+            }
+            val links = scene.text("Reference and ordinary $linkText.").config
+                .getOrNull(SemanticsProperties.Text).orEmpty()
+                .flatMap { it.getLinkAnnotations(0, it.length) }
+                .map { (it.item as LinkAnnotation.Url).url }
+            assertEquals(listOf(url, "https://example.test/"), links)
+            assertFalse(scene.hasText("<!-- an inert HTML block -->"))
+            assertFalse(scene.hasText("[ref]: $url"))
+            assertTrue(scene.hasText("Not a display: ${displayMath("x")} here."))
+            val codeAndInvalid = assertNotNull(scene.mathTextLayout("Code")).layoutInput.text.text
+            assertTrue(code in codeAndInvalid)
+            assertTrue(invalidInline in codeAndInvalid)
+            assertEquals(0, scene.mathPlaceholders("Open"))
+            streaming += """\)"""
+            scene.settle("streamed paren formula closes") { scene.mathPlaceholders("Open") == 1 }
+            raw = true
+            scene.settle("Raw keeps literal source including the quote and reference") {
+                scene.hasText(markdown) && scene.hasText(streaming) && scene.mathPlaceholders("Open") == 0
+            }
+        } finally { scene.close() }
+    } }
 }
 
 private fun math(tex: String) = "\$$tex\$"
+private fun parenMath(tex: String) = "\\($tex\\)"
+private fun displayMath(tex: String) = "\$\$$tex\$\$"
 
 internal fun OffscreenScene.mathPlaceholders(prefix: String): Int =
     mathTextLayout(prefix)?.placeholderRects?.count { it != null } ?: 0

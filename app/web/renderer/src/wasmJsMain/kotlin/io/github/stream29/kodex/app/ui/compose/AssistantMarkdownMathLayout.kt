@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import com.hrm.latex.parser.LatexParser
 import com.hrm.latex.parser.ParseDiagnostic
 import com.hrm.latex.parser.model.LatexNode
+import com.hrm.latex.parser.model.SourceRange
 import com.hrm.latex.parser.tokenizer.LatexToken
 import com.hrm.latex.parser.tokenizer.LatexTokenizer
 import com.hrm.latex.parser.visitor.AccessibilityVisitor
@@ -181,7 +182,12 @@ private fun measureAssistantMarkdownMath(
     return try {
         val description = describeAssistantMarkdownMath(spec.tex) ?: return null
         val input = if (spec.displayMode) spec.tex else "\\textstyle ${spec.tex}"
-        val config = baseConfig.copy(fontSize = spec.fontSize)
+        // Direct Skia ink measurement in 1.6.3 sees only the KaTeX face, not glyphs
+        // resolved by Compose's fallback (Noto Sans SC in BrowserTheme).
+        val families = if (spec.tex.any { it.needsEastAsianFontFallback() }) {
+            baseConfig.fontFamilies?.copy(mainBytes = null, mathBytes = null)
+        } else baseConfig.fontFamilies
+        val config = baseConfig.copy(fontSize = spec.fontSize, fontFamilies = families)
         // inlineContent measures once and captures the reusable drawing; measure() then
         // reads the exact dimensions from the same bounded upstream cache.
         val measured = measurer.inlineContent(input, config, isDark) ?: return null
@@ -195,6 +201,10 @@ private fun measureAssistantMarkdownMath(
         null
     }
 }
+
+private fun Char.needsEastAsianFontFallback(): Boolean =
+    this in '\u2e80'..'\u9fff' || this in '\uac00'..'\ud7ff' || this in '\uf900'..'\ufaff' ||
+        this in '\uff00'..'\uffef' || this in '\ud800'..'\udbff'
 
 internal fun assistantMarkdownMathDimensionsFit(box: LatexDimensions): Boolean =
     box.widthPx.isFinite() && box.widthPx > 0f && box.widthPx <= MaxWidthPx &&
@@ -271,20 +281,49 @@ internal fun describeAssistantMarkdownMath(tex: String): String? {
     if (tex.length > AssistantMarkdownMathMaxInputChars || tex.isBlank()) return null
     if (!LatexTokenizer(tex).tokenize().withinAssistantMathLimits()) return null
     val parse = LatexParser().parseWithDiagnostics(tex)
-    if (parse.diagnostics.any { it.severity != ParseDiagnostic.Severity.INFO }) return null
+    val significant = parse.diagnostics.filter { it.severity != ParseDiagnostic.Severity.INFO }
+    if (significant.any {
+            it.severity != ParseDiagnostic.Severity.WARNING ||
+                it.category != ParseDiagnostic.Category.UNEXPECTED_TOKEN || it.message != "Prime requires a base"
+        }
+    ) return null
     // Unknown control words and missing required arguments can be represented as recovery
     // nodes without a diagnostic in 1.6.3. Reject them before measuring the recovered tree.
+    val textRanges = mutableListOf<SourceRange>()
+    val environments = mutableListOf<LatexNode.Environment>()
     var nodes = 0
     fun valid(node: LatexNode, depth: Int): Boolean {
         if (++nodes > MaxAstNodes || depth > MaxAstDepth) return false
         when (node) {
             is LatexNode.Error, is LatexNode.Command -> return false
             is LatexNode.Text -> if (node.content.isEmpty() && node.sourceRange == null) return false
+            is LatexNode.TextMode -> if (significant.isNotEmpty()) node.sourceRange?.let(textRanges::add)
+            is LatexNode.Environment -> {
+                if (node.name !in displayMathEnvironments) return false
+                environments.add(node)
+            }
             is LatexNode.Multicolumn -> if (node.columnCount !in 1..MaxColumnsPerCell) return false
             else -> Unit
         }
         return node.children().all { valid(it, depth + 1) }
     }
     if (!valid(parse.document, 0)) return null
-    return AccessibilityVisitor.describe(parse.document).takeIf(String::isNotBlank)
+    // The parser reconstructs the apostrophes as text, but may warn before that conversion.
+    if (significant.any { diagnostic ->
+            textRanges.none { diagnostic.range.start > it.start && diagnostic.range.end < it.end }
+        }
+    ) return null
+    val description = AccessibilityVisitor.describe(parse.document)
+    if (environments.isEmpty()) return description.takeIf(String::isNotBlank)
+    // AccessibilityVisitor 1.6.3 walks Environment children but discards their descriptions.
+    return buildList {
+        if (description.isNotBlank()) add(description)
+        environments.forEach { environment ->
+            environment.content.forEach { child ->
+                AccessibilityVisitor.describe(child).takeIf(String::isNotBlank)?.let(::add)
+            }
+        }
+    }.joinToString(" ").takeIf(String::isNotBlank)
 }
+
+private val displayMathEnvironments = setOf("equation", "equation*", "displaymath")

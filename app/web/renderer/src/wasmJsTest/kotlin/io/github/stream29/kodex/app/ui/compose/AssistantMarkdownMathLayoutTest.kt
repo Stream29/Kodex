@@ -7,6 +7,9 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -18,6 +21,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.hrm.latex.renderer.measure.LatexDimensions
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.app.ui.browser.BrowserTheme
 import io.github.stream29.kodex.app.webrenderersmoke.OffscreenScene
 import io.github.stream29.kodex.app.webrenderersmoke.offscreenTest
 import kotlin.math.abs
@@ -69,6 +73,52 @@ val assistantMarkdownMathLayoutTest by testSuite {
             assertFalse(assistantMarkdownMathDimensionsFit(invalid))
         }
     }
+
+    test("only supported generic environments get descriptions and only text primes suppress warnings") {
+        for (environment in listOf("equation", "equation*", "displaymath")) {
+            val tex = "\\begin{$environment}x^2+1\\end{$environment}"
+            assertTrue(assertNotNull(describeAssistantMarkdownMath(tex)).contains("x"))
+        }
+        assertNull(describeAssistantMarkdownMath("""\begin{tikzpicture}x\end{tikzpicture}"""))
+        for (tex in listOf(
+            """\sigma(s) = \text{split}(s, \text{'.'})""",
+            """\text{join}(\text{NestedPath}, \text{'.'}) = \text{FlatKey}""",
+        )) {
+            assertTrue(assertNotNull(describeAssistantMarkdownMath(tex)).contains("'.'"))
+        }
+        assertNull(describeAssistantMarkdownMath("'x"))
+        assertNull(describeAssistantMarkdownMath("""'x + \text{'.'}"""))
+        assertNull(describeAssistantMarkdownMath("""\text{'.'} + \frac{1}"""))
+    }
+
+    test("CJK text and math have bounded dimensions and distinct glyph ink through the browser font fallback") { offscreenTest {
+        val specs = listOf(
+            """\text{上下文先验}""", """\text{甲乙丙丁戊}""",
+            """f(任务类型) \rightarrow 模型""", """f(甲乙丙丁) \rightarrow 戊己""",
+        ).map { AssistantMarkdownMathSpec(it, displayMode = true, fontSize = 24.sp) }
+        var spec by mutableStateOf(specs.first())
+        var measured: AssistantMarkdownMathLayout? = null
+        val scene = OffscreenScene.create(width = 380, height = 150) {
+            BrowserTheme {
+                val layout = rememberAssistantMarkdownMathLayouts(specs)[spec]
+                SideEffect { measured = layout }
+                if (layout != null) AssistantMarkdownMathBlock(layout, spec.tex)
+            }
+        }
+        try {
+            val rasters = specs.map { next ->
+                spec = next
+                val description = assertNotNull(describeAssistantMarkdownMath(next.tex))
+                scene.settle("CJK formula has measured glyphs") { measured != null && scene.hasDescription(description) }
+                assertTrue(assistantMarkdownMathDimensionsFit(assertNotNull(measured).dimensions))
+                scene.frame()
+            }
+            // Same surrounding formula and same number of Han characters: identical pixels
+            // would indicate missing glyph boxes rather than rendered fallback glyphs.
+            assertFalse(rasters[0].contentEquals(rasters[1]))
+            assertFalse(rasters[2].contentEquals(rasters[3]))
+        } finally { scene.close() }
+    } }
 
     test("deduplicates specifications, caches rejections, and evicts inactive entries before the prefix") {
         val cache = AssistantMarkdownMathLayoutCache()
