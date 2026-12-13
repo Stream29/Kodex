@@ -163,7 +163,6 @@ private fun CliCommandRegistry.registerAcpCommands(backend: CliCoreBackend) {
             CliOption("--max-age", "SECONDS", "Refresh only if the cached usage is at least this old."),
         ),
     ) { args ->
-        requireOperator()
         args.operands(1)
         val id = args.positionals.single().takeIf(String::isNotBlank) ?: cliUsage("ACP client ID must not be blank.")
         val cached = args.flag("--cached")
@@ -256,7 +255,6 @@ private fun CliCommandRegistry.registerMcpCommands(backend: CliCoreBackend) {
             CliOption("--header", "NAME=VALUE", "HTTP header for Streamable HTTP transport (repeatable).", repeatable = true),
         ),
     ) { args ->
-        requireOperator()
         args.operands(1)
         val rawName = args.operand(0, "server")
         val url = args.option("--url")
@@ -336,7 +334,6 @@ private fun CliCommandRegistry.registerMcpCommands(backend: CliCoreBackend) {
         summary = "Remove a configured MCP server and any embedded credentials from backend settings.",
         usage = "<server>",
     ) { args ->
-        requireOperator()
         args.operands(1)
         val name = args.operand(0, "server").trim().also { if (it.isEmpty()) cliUsage("An MCP server name must not be blank.") }
         val current = backend.getSettings()
@@ -388,7 +385,6 @@ private fun CliCommandRegistry.registerMcpCommands(backend: CliCoreBackend) {
         summary = "Clear stored OAuth credentials from a configured MCP server and close its connection.",
         usage = "<server>",
     ) { args ->
-        requireOperator()
         args.operands(1)
         val name = args.operand(0, "server").trim().also { if (it.isEmpty()) cliUsage("An MCP server name must not be blank.") }
         backend.logoutMcpServer(name)
@@ -407,14 +403,13 @@ private fun parseMcpHeaders(entries: List<String>): Map<String, McpSecretDraft> 
     }
 }
 
-// --- Provider (non-OAuth; operator-only; masked summaries only) ---
+// --- Provider (non-OAuth; masked summaries only) ---
 
 private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend) {
     group("provider", summary = "Manage configured LLM and tool Providers (ChatGPT OAuth and Codex API relays).")
     group("provider", "models", summary = "Manage per-provider model catalogs.")
 
     command("provider", "list", summary = "List all configured Providers and current Tool Routing bindings.") { args ->
-        requireOperator()
         args.operands(0)
         val settings = backend.getSettings()
         val providers = backend.listProviders()
@@ -446,7 +441,6 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
             CliOption("--custom-model", "SPEC", "Retired: use --extra-model and --model-override instead.", repeatable = true),
         ),
     ) { args ->
-        requireOperator()
         args.operands(0)
         if (args.values("--custom-model").isNotEmpty()) {
             cliUsage(
@@ -519,7 +513,6 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
             CliOption("--clear-custom-models", description = "Retired: use --clear-extra-models and/or --clear-model-overrides instead."),
         ),
     ) { args ->
-        requireOperator()
         args.operands(1)
         if (args.values("--custom-model").isNotEmpty()) {
             cliUsage(
@@ -612,7 +605,6 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
         summary = "Delete a stored Provider and reconcile settings references.",
         usage = "<id>",
     ) { args ->
-        requireOperator()
         args.operands(1)
         val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         val deleted = backend.deleteProvider(providerId)
@@ -624,7 +616,6 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
         summary = "Test connectivity and /models availability for a configured Provider.",
         usage = "<id>",
     ) { args ->
-        requireOperator()
         args.operands(1)
         val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         val result = backend.testProviderConnection(providerId)
@@ -639,7 +630,6 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
             CliOption("--image", "ID|none", "Set Image Generation provider ID, or 'none' to disable."),
         ),
     ) { args ->
-        requireOperator()
         args.operands(0)
         val webSearch = args.option("--web-search")
         val image = args.option("--image")
@@ -673,7 +663,6 @@ private fun CliCommandRegistry.registerProviderCommands(backend: CliCoreBackend)
         summary = "Refresh the cached model catalog for a specific Provider.",
         usage = "<id>",
     ) { args ->
-        requireOperator()
         args.operands(1)
         val providerId = args.operand(0, "id").trim().also { if (it.isEmpty()) cliUsage("Provider ID must not be blank.") }
         cliJson(ModelCatalogRefreshResult.serializer(), backend.refreshProviderModelCatalog(providerId))
@@ -803,13 +792,12 @@ private fun parseModelOverridesJson(rawJson: String): List<ProviderModelOverride
     return rules
 }
 
-// --- Settings (operator-only) ---
+// --- Settings ---
 
 private fun CliCommandRegistry.registerSettingsCommands(backend: CliCoreBackend) {
     group("settings", summary = "Read or replace backend settings.")
 
     command("settings", "get", summary = "Print the backend settings JSON.") { args ->
-        requireOperator()
         args.operands(0)
         cliJson(BackendSettings.serializer(), backend.getSettings())
     }
@@ -822,7 +810,6 @@ private fun CliCommandRegistry.registerSettingsCommands(backend: CliCoreBackend)
             CliOption("--stdin", description = "Read complete BackendSettings JSON from standard input."),
         ),
     ) { args ->
-        requireOperator()
         args.operands(0)
         val raw = args.textInput("--json", required = true)!!
         val update = decodeStrictJson(BackendSettings.serializer(), raw, "Invalid BackendSettings JSON.")
@@ -834,7 +821,7 @@ private fun CliCommandRegistry.registerSettingsCommands(backend: CliCoreBackend)
     }
 }
 
-// --- Hooks (operator-only) ---
+// --- Hooks ---
 
 private fun CliCommandRegistry.registerHookCommands(backend: CliCoreBackend) {
     group("hook", summary = "Manage notification hooks bound to client-agent environments.")
@@ -844,7 +831,6 @@ private fun CliCommandRegistry.registerHookCommands(backend: CliCoreBackend) {
         summary = "List configured notification hooks and their target environments as JSON.",
         options = listOf(CliOption("--scope", "all|backend|frontend", "Which hook section to list (default: all).")),
     ) { args ->
-        requireOperator()
         args.operands(0)
         val scope = args.option("--scope") ?: "all"
         if (scope !in setOf("all", "backend", "frontend")) cliUsage("Choose all, backend, or frontend for --scope.")
@@ -871,7 +857,6 @@ private fun CliCommandRegistry.registerHookCommands(backend: CliCoreBackend) {
             CliOption("--scope", "backend|frontend", "Settings section to update (default: backend)."),
         ),
     ) { args ->
-        requireOperator()
         args.operands(0)
         val trimmedName = args.option("--name")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Hook name must not be blank.")
         val envName = args.option("--env")?.takeIf { it.isNotBlank() } ?: cliUsage("Missing required --env.")
@@ -925,7 +910,6 @@ private fun CliCommandRegistry.registerHookCommands(backend: CliCoreBackend) {
             CliOption("--scope", "backend|frontend", "Settings section to update (default: backend)."),
         ),
     ) { args ->
-        requireOperator()
         args.operands(0)
         val trimmedName = args.option("--name")?.trim()?.takeIf { it.isNotEmpty() } ?: cliUsage("Hook name must not be blank.")
         val scope = args.option("--scope") ?: "backend"

@@ -112,7 +112,6 @@ private fun CliCommandRegistry.registerProviderLoginCommand(
             CliOption("--resume-attempt", "REF", "Resume observing an existing OAuth attempt after SSE reconnect."),
         ),
     ) { args ->
-        requireOperator()
         args.operands(0)
 
         val resumeRef = parseOptionalAttemptRef(args)
@@ -211,7 +210,6 @@ private fun CliCommandRegistry.registerMcpOAuthCommands(
         options = if (existingMcpAddNode?.handler == null) oauthAddOptions else baseAddOptions + oauthAddOptions,
         whenFlag = "--oauth",
     ) { args ->
-        requireOperator()
         args.operands(1)
 
         val rawName = args.operand(0, "server")
@@ -357,7 +355,6 @@ private fun CliCommandRegistry.registerMcpOAuthCommands(
             CliOption("--resume-attempt", "REF", "Resume observing an existing OAuth attempt after SSE reconnect."),
         ),
     ) { args ->
-        requireOperator()
         args.operands(1)
 
         val name = args.operand(0, "server").trim().also {

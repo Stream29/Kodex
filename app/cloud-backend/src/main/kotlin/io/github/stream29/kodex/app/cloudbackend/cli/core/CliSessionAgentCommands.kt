@@ -188,7 +188,6 @@ private fun CliCommandRegistry.registerEnvironmentCommands(backend: CliCoreBacke
         summary = "Rename an active execution environment identified by its current env_name.",
         usage = "<name> <new_name>",
     ) { args ->
-        requireOperator()
         args.operands(2)
         val currentName = args.operand(0, "name").also { if (it.isBlank()) cliUsage("Environment name must not be blank.") }
         val newName = try {
@@ -213,7 +212,6 @@ private fun CliCommandRegistry.registerEnvironmentCommands(backend: CliCoreBacke
         summary = "Revoke and remove an execution environment identified by its env_name.",
         usage = "<name>",
     ) { args ->
-        requireOperator()
         args.operands(1)
         val targetName = args.operand(0, "name").also { if (it.isBlank()) cliUsage("Environment name must not be blank.") }
         val target = try {

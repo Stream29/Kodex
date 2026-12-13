@@ -47,10 +47,6 @@ internal class CliContext(
     val agentId: Int? = host?.agentId?.value ?: agentHeader?.trim()?.toIntOrNull()?.takeIf { it >= 0 }
     val invocationId: String? = host?.invocationId ?: invocationHeader?.takeIf { it.isNotBlank() }
 
-    fun requireOperator() {
-        if (identity !is CallerIdentity.OperatorBearer) rejectBusiness(BusinessErrorCode.FORBIDDEN)
-    }
-
     fun requireAgentTarget(agentId: Int) {
         if (host != null && host.agentId.value != agentId) rejectBusiness(BusinessErrorCode.FORBIDDEN)
     }

@@ -41,7 +41,14 @@ val cliAcpUsageTest by testSuite {
         calls.clear()
         val snapshot = AcpAccountUsageSnapshot(Instant.fromEpochMilliseconds(0), groups = emptyList())
         state = AcpAccountUsageState.Available(snapshot)
-        assertResult(0, usage("agy-1"))
+        val operator = usage("agy-1")
+        assertResult(0, operator)
+        assertEquals(listOf("refresh:agy-1:null", "read:agy-1"), calls)
+        calls.clear()
+        val agent = assertIs<CliResult.Text>(
+            engine.execute(agentContext(FakeCliCoreBackend.SampleHost, listOf("acp", "client", "usage", "agy-1"))),
+        )
+        assertEquals(operator, agent)
         assertEquals(listOf("refresh:agy-1:null", "read:agy-1"), calls)
         calls.clear()
         state = AcpAccountUsageState.Failed("HTTP 502 from quota endpoint", snapshot)

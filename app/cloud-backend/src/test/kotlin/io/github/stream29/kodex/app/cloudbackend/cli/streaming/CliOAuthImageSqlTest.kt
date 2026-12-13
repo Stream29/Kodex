@@ -5,7 +5,6 @@ package io.github.stream29.kodex.app.cloudbackend.cli.streaming
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.cloudbackend.AgentCliHostKey
 import io.github.stream29.kodex.app.cloudbackend.BusinessCredential
 import io.github.stream29.kodex.app.cloudbackend.BusinessCredentialKey
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
@@ -15,14 +14,13 @@ import io.github.stream29.kodex.app.cloudbackend.cli.core.CliContext
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliEngine
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
 import io.github.stream29.kodex.app.cloudbackend.cli.core.FakeCliCoreBackend
+import io.github.stream29.kodex.app.cloudbackend.cli.core.agentContext
 import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.CliInputFile
 import io.github.stream29.kodex.backend.http.CliRequest
 import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
-import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.mcp.contract.McpServerConfiguration
 import io.github.stream29.kodex.rpc.server.defaultBackendSettings
 import io.github.stream29.kodex.rpc.models.AgentSqlColumn
@@ -78,7 +76,7 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
     // 1. OAuth Streaming: provider login, mcp add --oauth, mcp login
     // =========================================================================
 
-    test("provider login streams device code on stderr, awaits committed terminal state, and never releases after commit") {
+    test("AgentCli provider login streams the device code and completes without releasing the committed attempt") {
         val oauth = FakeCliOAuthBackend()
         val ref = testAttemptRef(1)
         val stateFlow = MutableStateFlow<OAuthAttemptState>(OAuthAttemptState.WaitingForCallback)
@@ -93,7 +91,7 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
 
         val engine = buildStreamingEngine(oauth = oauth)
         val result = assertIs<CliResult.Stream>(
-            engine.execute(operatorCtx(listOf("provider", "login", "--label", "work-chatgpt"))),
+            engine.execute(agentContext(FakeCliCoreBackend.SampleHost, listOf("provider", "login", "--label", "work-chatgpt"))),
         )
 
         val frames = mutableListOf<CliStreamFrame>()
@@ -128,21 +126,15 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         assertEquals(CliStreamFrame.Exit(0), frames[2])
     }
 
-    test("provider login enforces operator-only access and rejects conflicting --label and --relogin") {
+    test("provider login rejects conflicting --label and --relogin for both CLI credentials") {
         val oauth = FakeCliOAuthBackend()
         val engine = buildStreamingEngine(oauth = oauth)
-
-        val agentDenied = assertIs<CliResult.Text>(
-            engine.execute(agentCtx(listOf("provider", "login"))),
-        )
-        assertEquals(HttpStatusCode.Forbidden, agentDenied.status)
-        assertEquals(1, agentDenied.exitCode)
-        assertTrue(oauth.startedTargets.isEmpty())
-
-        val conflict = assertIs<CliResult.Text>(
-            engine.execute(operatorCtx(listOf("provider", "login", "--label", "a", "--relogin", "p1"))),
-        )
-        assertEquals(2, conflict.exitCode)
+        val args = listOf("provider", "login", "--label", "a", "--relogin", "p1")
+        for (context in listOf(operatorCtx(args), agentContext(FakeCliCoreBackend.SampleHost, args))) {
+            val conflict = assertIs<CliResult.Text>(engine.execute(context))
+            assertEquals(2, conflict.exitCode)
+            assertContains(conflict.body, "--label cannot be combined with --relogin.")
+        }
         assertTrue(oauth.startedTargets.isEmpty())
     }
 
@@ -182,7 +174,7 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         assertEquals(listOf(ref), oauth.releasedRefs, "Early client disconnect must immediately release pending attempt")
     }
 
-    test("mcp add --oauth persists OAuth config, streams browser redirect URL on stderr, and coexists with non-OAuth mcp add") {
+    test("AgentCli can add an OAuth MCP server and log in again, alongside non-OAuth mcp add") {
         val core = FakeCliCoreBackend()
         val oauth = FakeCliOAuthBackend(
             publicBackendUrl = "https://cloud.example.test/kodex",
@@ -210,7 +202,8 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         // 2. OAuth `mcp add --oauth` routes to T17b streaming variant
         val streamResult = assertIs<CliResult.Stream>(
             engine.execute(
-                operatorCtx(
+                agentContext(
+                    FakeCliCoreBackend.SampleHost,
                     listOf(
                         "mcp", "add", "secure-mcp",
                         "--url", "https://secure.example.test/mcp",
@@ -235,9 +228,9 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         }
 
         val saved = assertIs<McpServerConfiguration.StreamableHttp>(oauth.settings.mcpServers["secure-mcp"])
-        assertNotNull(saved.oauth)
-        assertEquals("https://cloud.example.test/kodex/oauth/mcp/callback", saved.oauth!!.client.redirectUri)
-        assertEquals(listOf("read", "write"), saved.oauth!!.scopes)
+        val savedOAuth = assertNotNull(saved.oauth)
+        assertEquals("https://cloud.example.test/kodex/oauth/mcp/callback", savedOAuth.client.redirectUri)
+        assertEquals(listOf("read", "write"), savedOAuth.scopes)
         assertEquals<List<OAuthTarget>>(listOf(OAuthTarget.Mcp("secure-mcp")), oauth.startedTargets)
         assertTrue(oauth.releasedRefs.isEmpty())
 
@@ -249,6 +242,22 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         assertEquals("streamable_http", json["transport"]?.jsonPrimitive?.content)
         assertEquals(true, json["oauth_enabled"]?.jsonPrimitive?.boolean)
         assertEquals(CliStreamFrame.Exit(0), frames[2])
+
+        val loginRef = testAttemptRef(9)
+        val loginUrl = "https://idp.example.test/authorize?state=relogin"
+        oauth.nextStarted = OAuthAttemptStarted(loginRef, OAuthChallenge.BrowserRedirect(loginUrl))
+        oauth.statesByRef[loginRef] = MutableStateFlow(OAuthAttemptState.Committed)
+        val login = assertIs<CliResult.Stream>(
+            engine.execute(agentContext(FakeCliCoreBackend.SampleHost, listOf("mcp", "login", "secure-mcp"))),
+        ).frames.toList()
+        assertEquals(3, login.size)
+        assertContains(assertIs<CliStreamFrame.Stderr>(login.first()).text, loginUrl)
+        val loginJson = Json.parseToJsonElement(assertIs<CliStreamFrame.Stdout>(login[1]).text).jsonObject
+        assertEquals("secure-mcp", loginJson["name"]?.jsonPrimitive?.content)
+        assertEquals("committed", loginJson["status"]?.jsonPrimitive?.content)
+        assertEquals(CliStreamFrame.Exit(0), login.last())
+        assertEquals<List<OAuthTarget>>(List(2) { OAuthTarget.Mcp("secure-mcp") }, oauth.startedTargets)
+        assertTrue(oauth.releasedRefs.isEmpty())
     }
 
     test("mcp add --oauth immediately calls releasePendingOAuthAttempt on early disconnect and supports zero-duplicate segment reconnect") {
@@ -621,7 +630,9 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         """.trimIndent()
         val okOp = assertIs<CliResult.Text>(engine.execute(operatorCtx(listOf("agent", "sql", "--stdin"), stdin = validQuery)))
         assertEquals(0, okOp.exitCode)
-        val okAgent = assertIs<CliResult.Text>(engine.execute(agentCtx(listOf("agent", "sql", "--stdin"), stdin = validQuery)))
+        val okAgent = assertIs<CliResult.Text>(
+            engine.execute(agentContext(FakeCliCoreBackend.SampleHost, listOf("agent", "sql", "--stdin"), stdin = validQuery)),
+        )
         assertEquals(0, okAgent.exitCode)
         assertEquals(2, sqlBackend.queryCalls)
     }
@@ -668,7 +679,8 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         )
         val clippedParsed = AgentSqlResultJson.decodeFromString(AgentSqlQueryResult.serializer(), clippedRes.body)
         assertEquals(true, clippedParsed.truncated)
-        assertTrue(clippedParsed.rows!!.isNotEmpty() && clippedParsed.rows!!.size < 500)
+        val clippedRows = assertNotNull(clippedParsed.rows)
+        assertTrue(clippedRows.isNotEmpty() && clippedRows.size < 500)
 
         // 3. Direct row cap at 1000 rows
         val cappedByRows = enforceAgentSqlResultBudget(
@@ -843,24 +855,6 @@ private fun operatorCtx(
         BusinessCredential(BusinessCredentialKey.Device("op-test"), null, null) { true },
     ),
     request = CliRequest(args = args, tty = false, stdin = stdin, inputFiles = inputFiles),
-)
-
-private fun agentCtx(
-    args: List<String>,
-    stdin: String? = null,
-    agentId: Int = 7,
-    invocationId: String = "inv-test-7",
-): CliContext = CliContext(
-    identity = CallerIdentity.AgentCli(
-        credential = BusinessCredential(BusinessCredentialKey.AgentCli("agent-test"), null, null) { true },
-        host = AgentCliHostKey(
-            environmentId = EnvironmentId("env-1"),
-            connectionGeneration = ConnectionGeneration(1L),
-            agentId = AgentId(agentId),
-            invocationId = invocationId,
-        ),
-    ),
-    request = CliRequest(args = args, tty = false, stdin = stdin),
 )
 
 private class FakeCliOAuthBackend(

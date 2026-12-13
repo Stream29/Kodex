@@ -4,7 +4,6 @@ package io.github.stream29.kodex.app.cloudbackend.cli.core
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.cloudbackend.AgentCliCredentialRegistry
@@ -26,13 +25,13 @@ import io.github.stream29.kodex.backend.http.CliInputFile
 import io.github.stream29.kodex.backend.http.CliRequest
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
-import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.TokenRole
 import io.github.stream29.kodex.mcp.contract.McpAuthenticationState
 import io.github.stream29.kodex.mcp.contract.McpClientFailureReason
 import io.github.stream29.kodex.mcp.contract.McpClientState
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.mcp.contract.McpTransportKind
+import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
 import io.ktor.client.request.header
 import io.ktor.client.request.post
@@ -47,18 +46,13 @@ import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.int
-import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
-import kotlin.test.assertNotEquals
-import kotlin.test.assertTrue
+import kotlin.test.assertNull
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Instant
@@ -266,12 +260,12 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
     test("AgentCli forged KODEX_AGENT_ID and KODEX_INVOCATION_ID headers are unconditionally overridden by identity.host") {
         val fixture = CliRouteSecurityFixture()
         fixture.withCliRoute {
-            suspend fun postAgentCli(args: List<String>, stdin: String? = null) = client.post(CliWireProtocol.Path) {
+            suspend fun postAgentCli(args: List<String>) = client.post(CliWireProtocol.Path) {
                 contentType(ContentType.Application.Json)
                 header(HttpHeaders.Authorization, fixture.agentBearer)
                 header(CliWireProtocol.AgentIdHeader, "999")
                 header(CliWireProtocol.InvocationIdHeader, "spoofed-invocation")
-                setBody(CliWireProtocol.encodeRequest(CliRequest(args = args, tty = false, stdin = stdin)))
+                setBody(CliWireProtocol.encodeRequest(CliRequest(args = args, tty = false)))
             }
 
             // agent spawn uses identity.host (7, inv-host-7), NEVER forged (999, spoofed-invocation)
@@ -303,13 +297,20 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
             assertEquals(HttpStatusCode.OK, askResp.status)
             assertEquals(fixture.host.agentId, fixture.fake.lastAskCreateAgent)
 
-            // ask create --agent 999 (foreign agent) -> 403 FORBIDDEN for AgentCli
-            val foreignAsk = postAgentCli(
+            val foreignTargetCommands = listOf(
                 listOf("ask", "create", "--agent", "999", "--json", """{"questions":[{"id":"q1","header":"H","question":"Q?"}]}"""),
+                listOf("agent", "config", "set", "--agent", "999", "--model", "gpt-5"),
+                listOf("agent", "commit", "--agent", "999", "-m", "not my timeline"),
             )
-            assertEquals(HttpStatusCode.Forbidden, foreignAsk.status)
-            assertEquals("1", foreignAsk.headers[CliWireProtocol.ExitCodeHeader])
-            assertContains(foreignAsk.bodyAsText(), "FORBIDDEN")
+            for (args in foreignTargetCommands) {
+                val response = postAgentCli(args)
+                assertEquals(HttpStatusCode.Forbidden, response.status, "HTTP status for $args")
+                assertEquals("1", response.headers[CliWireProtocol.ExitCodeHeader], "Exit code for $args")
+                assertContains(response.bodyAsText(), "FORBIDDEN")
+            }
+            assertEquals(fixture.host.agentId, fixture.fake.lastAskCreateAgent)
+            assertNull(fixture.fake.lastConfigChange)
+            assertNull(fixture.fake.lastMessageCommit)
 
             // terminal spawn binds identity.host
             val termResp = postAgentCli(listOf("terminal", "spawn", "echo ok"))
@@ -318,64 +319,96 @@ val cliCoreMcpAndSecurityTest by testSuite(compartment = { TestCompartment.RealT
         }
     }
 
-    test("AgentCli cannot escalate to operator-only commands and forbidden/non-existent commands are rejected") {
+    test("AgentCli and OperatorBearer have equal access to user CLI commands") {
+        val operator = CliRouteSecurityFixture()
+        val agent = CliRouteSecurityFixture()
+        val initial = operator.fake.settings
+        val updatedRouting = initial.toolRouting.copy(webSearchProviderId = null)
+        val settingsJson = CliJson.encodeToString(BackendSettings.serializer(), initial.copy(toolRouting = updatedRouting))
+        val settingsSet = listOf("settings", "set", "--stdin")
+        val commands = listOf(
+            listOf("settings", "get"),
+            settingsSet,
+            listOf("hook", "add", "--name", "notify", "--env", "workstation", "--command", "true"),
+            listOf("hook", "list"),
+            listOf("hook", "remove", "--name", "notify"),
+            listOf("provider", "list"),
+            listOf("provider", "add-codex-api", "--label", "relay", "--base-url", "https://relay.example.test/v1", "--api-key", "test-key"),
+            listOf("provider", "update", "prov-1", "--label", "updated"),
+            listOf("provider", "test", "prov-1"),
+            listOf("provider", "routing"),
+            listOf("provider", "routing", "--image", "prov-1"),
+            listOf("provider", "models", "refresh", "prov-1"),
+            listOf("provider", "delete", "prov-1"),
+            listOf("environment", "rename", "workstation", "renamed"),
+            listOf("environment", "remove", "renamed"),
+            listOf("mcp", "add", "parity-mcp", "--url", "https://mcp.example.test", "--disabled"),
+            listOf("mcp", "logout", "parity-mcp"),
+            listOf("mcp", "remove", "parity-mcp"),
+            listOf("acp", "client", "usage", "agy-1", "--cached"),
+        )
+
+        // Use independent backend state so the first credential's writes cannot affect the second.
+        fun runCommands(fixture: CliRouteSecurityFixture, bearer: String): Map<List<String>, String> {
+            val bodies = mutableMapOf<List<String>, String>()
+            fixture.withCliRoute {
+                for (args in commands) {
+                    val response = client.post(CliWireProtocol.Path) {
+                        contentType(ContentType.Application.Json)
+                        header(HttpHeaders.Authorization, bearer)
+                        val stdin = settingsJson.takeIf { args == settingsSet }
+                        setBody(CliWireProtocol.encodeRequest(CliRequest(args = args, tty = false, stdin = stdin)))
+                    }
+                    val body = response.bodyAsText()
+                    assertEquals(HttpStatusCode.OK, response.status, "HTTP status for $args: $body")
+                    assertEquals("0", response.headers[CliWireProtocol.ExitCodeHeader], "Exit code for $args: $body")
+                    if (args == settingsSet) assertEquals(updatedRouting, fixture.fake.settings.toolRouting)
+                    bodies[args] = body
+                }
+            }
+            assertEquals(updatedRouting.copy(imageProviderId = "prov-1"), fixture.fake.settings.toolRouting)
+            return bodies
+        }
+
+        val operatorBodies = runCommands(operator, "Bearer operator")
+        val agentBodies = runCommands(agent, agent.agentBearer)
+        for (args in commands) {
+            assertEquals(operatorBodies.getValue(args), agentBodies.getValue(args), "Response body for $args")
+        }
+    }
+
+    test("account security, local-only and nonexistent commands stay outside the CLI route") {
         val fixture = CliRouteSecurityFixture()
         fixture.withCliRoute {
-            suspend fun postAs(bearer: String, args: List<String>, stdin: String? = null) = client.post(CliWireProtocol.Path) {
+            suspend fun postAs(bearer: String, args: List<String>) = client.post(CliWireProtocol.Path) {
                 contentType(ContentType.Application.Json)
                 header(HttpHeaders.Authorization, bearer)
-                setBody(CliWireProtocol.encodeRequest(CliRequest(args = args, tty = false, stdin = stdin)))
+                setBody(CliWireProtocol.encodeRequest(CliRequest(args = args, tty = false)))
             }
 
-            // Operator-only commands MUST return 403 FORBIDDEN to AgentCli
-            val operatorOnlyCases = listOf(
-                listOf("settings", "get"),
-                listOf("settings", "set", "--json", "{}"),
-                listOf("hook", "list"),
-                listOf("hook", "add", "--name", "h", "--env", "workstation", "--command", "true"),
-                listOf("hook", "remove", "--name", "h"),
-                listOf("provider", "list"),
-                listOf("provider", "add-codex-api", "--label", "x", "--base-url", "https://x", "--api-key", "k"),
-                listOf("provider", "update", "prov-1", "--label", "y"),
-                listOf("provider", "delete", "prov-1"),
-                listOf("provider", "test", "prov-1"),
-                listOf("provider", "routing"),
-                listOf("provider", "models", "refresh", "prov-1"),
-                listOf("environment", "rename", "workstation", "other"),
-                listOf("environment", "remove", "workstation"),
-                listOf("mcp", "add", "evil", "--url", "https://evil.invalid"),
-                listOf("mcp", "remove", "docs-mcp"),
-                listOf("mcp", "logout", "docs-mcp"),
-            )
-            for (args in operatorOnlyCases) {
-                val resp = postAs(fixture.agentBearer, args)
-                assertEquals(HttpStatusCode.Forbidden, resp.status, "Expected 403 for AgentCli on $args")
-                assertEquals("1", resp.headers[CliWireProtocol.ExitCodeHeader], "Expected exit 1 on $args")
-                assertContains(resp.bodyAsText(), "FORBIDDEN")
-            }
-
-            // Non-existent `agent revert` must NOT exist even for OperatorBearer
-            val revertResp = postAs("Bearer operator", listOf("agent", "revert", "--agent", "7"))
-            assertEquals("2", revertResp.headers[CliWireProtocol.ExitCodeHeader])
-            assertContains(revertResp.bodyAsText(), "Unknown command 'revert'.")
-
-            // Account security and local-only host commands must NOT exist in POST /cli command tree
-            val forbiddenTopLevel = listOf(
+            val absentAccountCommands = listOf(
                 listOf("password", "change"),
                 listOf("passkey", "list"),
                 listOf("access", "device-tokens"),
                 listOf("device-token", "revoke"),
                 listOf("logout-all"),
-                listOf("tui"),
-                listOf("web"),
-                listOf("app"),
-                listOf("config"),
-                listOf("daemon"),
             )
-            for (args in forbiddenTopLevel) {
-                val resp = postAs("Bearer operator", args)
-                val exit = resp.headers[CliWireProtocol.ExitCodeHeader]?.toIntOrNull()
-                assertNotEquals(0, exit, "Expected non-zero exit for absent command $args")
+            val localCommands = listOf("tui", "web", "app", "config", "daemon")
+            for (bearer in listOf("Bearer operator", fixture.agentBearer)) {
+                val revert = postAs(bearer, listOf("agent", "revert", "--agent", "7"))
+                assertEquals("2", revert.headers[CliWireProtocol.ExitCodeHeader])
+                assertContains(revert.bodyAsText(), "Unknown command 'revert'.")
+
+                for (args in absentAccountCommands) {
+                    val response = postAs(bearer, args)
+                    assertEquals("1", response.headers[CliWireProtocol.ExitCodeHeader], "Exit code for $args")
+                    assertContains(response.bodyAsText(), "MCP server '${args.first()}' is not configured")
+                }
+                for (command in localCommands) {
+                    val response = postAs(bearer, listOf(command))
+                    assertEquals("2", response.headers[CliWireProtocol.ExitCodeHeader], "Exit code for $command")
+                    assertContains(response.bodyAsText(), "Unknown command '$command'.")
+                }
             }
         }
     }
