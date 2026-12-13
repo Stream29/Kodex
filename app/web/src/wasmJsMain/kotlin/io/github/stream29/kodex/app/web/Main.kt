@@ -22,6 +22,7 @@ import io.github.stream29.kodex.app.ui.compose.BrowserSignOutAction
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.app.ui.compose.FrontendToastOverlay
 import io.github.stream29.kodex.app.ui.compose.openBrowserExternalUrl
+import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.FrontendToast
 import io.github.stream29.kodex.cli.app.httpFrontendServices
 import io.github.stream29.kodex.cli.app.isRetryableFrontendReadFailure
@@ -90,6 +91,7 @@ internal class CloudWorkspace(
     val authenticationExpired: StateFlow<String?>,
     val toasts: StateFlow<List<FrontendToast>>,
     val dismissToast: (Long) -> Unit,
+    val viewModel: ApplicationViewModel? = null,
     val content: @Composable (SettingsHostCapabilities, BrowserSessionDisplay) -> Unit,
 )
 
@@ -110,7 +112,7 @@ private class BrowserCloudHost(private val protocolVersion: String) : CloudBrows
                 httpFrontendServices(http, onlineWakeups, workspaceFiles = ::BrowserWorkspaceFilesPort),
             ) { app ->
                 show(CloudWorkspace(
-                    app.authenticationExpired, app.toasts, app::dismissToast,
+                    app.authenticationExpired, app.toasts, app::dismissToast, app.viewModel,
                 ) { capabilities, session ->
                     ComposeApplicationScreen(
                         app.viewModel, app.newLineKey, app.sidebarSettings, app.reportUnhandledError,
@@ -142,7 +144,11 @@ private fun Throwable.browserDiagnostic(): String = buildString {
 }
 
 @Composable
-internal fun CloudBrowserApplication(host: CloudBrowserHost, protocolVersion: String) {
+internal fun CloudBrowserApplication(
+    host: CloudBrowserHost,
+    protocolVersion: String,
+    openLocalStore: () -> ClientLocalStore = ::openWebClientLocalStore,
+) {
     val scope = rememberCoroutineScope()
     var phase by remember { mutableStateOf(CloudAuthPhase.CheckingSession) }
     var retry by remember { mutableStateOf(0) }
@@ -285,8 +291,11 @@ internal fun CloudBrowserApplication(host: CloudBrowserHost, protocolVersion: St
             val authenticatedApp = app
             when {
                 authenticatedApp != null -> {
-                    val localStore = remember { openWebClientLocalStore() }
+                    val localStore = remember(authenticatedApp) { openLocalStore() }
                     DisposableEffect(localStore) { onDispose { localStore.close() } }
+                    authenticatedApp.viewModel?.let { viewModel ->
+                        BindBrowserLocalPersistence(viewModel, localStore)
+                    }
                     CompositionLocalProvider(LocalClientLocalStore provides localStore) {
                         Box(Modifier.weight(1f).fillMaxWidth()) {
                             authenticatedApp.content(
