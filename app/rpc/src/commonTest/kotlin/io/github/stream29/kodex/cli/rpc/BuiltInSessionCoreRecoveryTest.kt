@@ -290,7 +290,6 @@ private class CoreTransport : BusinessHttpTransport {
             turnErrors = TurnErrorSubscription { _, onReady -> turnErrors.onStart { onReady() } },
             scope = scope,
             agentId = AgentId(id),
-            unarchiveIfNeeded = {},
             invalidate = onInvalid,
         )
 

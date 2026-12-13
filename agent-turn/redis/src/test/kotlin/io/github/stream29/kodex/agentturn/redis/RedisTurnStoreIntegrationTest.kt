@@ -141,6 +141,40 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
     val redis = testFixture { RedisFixture.open() } closeWith { close() }
     val contract = TurnStoreContractTests
 
+    test("active lease snapshot uses one EVAL for a thousand candidates and excludes expired or missing leases") {
+        val clock = AtomicLong(1_000_000L)
+        val keys = uniqueKeys()
+        redis().openClient().use { client ->
+            client.connectStrings().use { connection ->
+                val redis = connection.async()
+                suspend fun scriptCalls(section: String): Long =
+                    Regex("""(?m)^cmdstat_$section:calls=(\d+)""")
+                        .find(redis.info("commandstats").awaitRedisCancellable())?.groupValues?.get(1)?.toLong() ?: 0
+
+                RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, nowMs = clock::get).use { store ->
+                    val ids = (1..1_000).map(::AgentId)
+                    val (expired, running, missingKey) = ids
+                    val lease = TurnLeaseId("catalog")
+                    val deadline = store.startTurn(expired, lease).deadlineEpochMs
+                    clock.incrementAndGet()
+                    store.startTurn(running, lease)
+                    store.startTurn(missingKey, lease)
+                    store.signalCancel(running, lease)
+                    redis.del(keys.turnKey(missingKey)).awaitRedisCancellable()
+                    clock.set(deadline)
+
+                    val eval = scriptCalls("eval")
+                    val evalsha = scriptCalls("evalsha")
+                    assertEquals(setOf(running), store.listActiveAgents(ids))
+                    assertEquals(1L, scriptCalls("eval") - eval)
+                    assertEquals(0L, scriptCalls("evalsha") - evalsha)
+                    assertEquals(ids.filter { store.getTurnState(it) is TurnState.Active }.toSet(), store.listActiveAgents())
+                    assertEquals(emptySet(), store.listActiveAgents(listOf(expired, missingKey)))
+                }
+            }
+        }
+    }
+
     test("admission fingerprint ignores observations and survives dequeue") {
         redis().withStore(block = contract::testAdmissionFingerprint)
     }

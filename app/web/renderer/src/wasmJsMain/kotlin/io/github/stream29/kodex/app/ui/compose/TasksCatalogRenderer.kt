@@ -30,9 +30,13 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 
 @Composable
 internal fun ComposeTasksCatalog(
-    viewModel: TasksCatalogViewModel, selected: AgentId?, endInset: Dp, onFailure: (Throwable) -> Unit,
+    viewModel: TasksCatalogViewModel, selected: AgentId?, endInset: Dp,
+    runningRootAgentIds: Set<AgentId> = emptySet(), onCopyId: ((AgentId) -> Unit)? = null,
+    onCollapse: (() -> Unit)? = null,
+    onFailure: (Throwable) -> Unit,
 ) {
-    TasksCatalogContent(viewModel, selected, rememberComposeSessionGroupsRenderer(endInset), onFailure)
+    TasksCatalogContent(viewModel, selected, rememberComposeSessionGroupsRenderer(endInset, runningRootAgentIds),
+        onFailure, onCopyId, onCollapse)
 }
 
 @Composable
@@ -92,7 +96,7 @@ internal fun TaskEnvironmentHeaderRow(
         CompactTextButton(
             { onToggleTaskEnvironment(header.key) },
             Modifier.fillMaxWidth().semantics {
-                testTag = "task-env-header-${header.status.name}-${header.environmentId}"
+                testTag = "task-env-header-${header.status.name}"
                 contentDescription = "${header.title} (${header.status.displayTitle})"
                 stateDescription = buildList {
                     add(if (header.expanded) "Expanded" else "Collapsed")

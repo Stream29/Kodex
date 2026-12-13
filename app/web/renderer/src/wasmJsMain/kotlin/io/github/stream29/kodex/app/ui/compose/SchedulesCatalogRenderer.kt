@@ -27,6 +27,7 @@ import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.ui.*
 import kotlinx.coroutines.Deferred
+import kotlin.time.Clock
 
 @Composable
 internal fun ComposeSchedulesCatalog(
@@ -35,6 +36,9 @@ internal fun ComposeSchedulesCatalog(
     onFailure: (Throwable) -> Unit,
     selected: AgentId? = null,
     environmentLabels: Map<String, String> = emptyMap(),
+    onCopyId: ((String, String) -> Unit)? = null,
+    deleteEnabled: (AgentId) -> Boolean = { true },
+    onCollapse: (() -> Unit)? = null,
 ) = key(viewModel) {
     val collapsedEnvironments = remember { mutableStateMapOf<String, Unit>() }
     val collapsedDirectories = remember { mutableStateMapOf<SessionGroupKey, Unit>() }
@@ -42,13 +46,18 @@ internal fun ComposeSchedulesCatalog(
     val scope = rememberCoroutineScope()
     val restoration = remember(scope) { RowMenuFocusRestoration(scope) }
     var dialog by remember { mutableStateOf<ScheduleDialog?>(null) }
+    val mayRestore = LocalSidebarFocusRestoreAllowed.current
 
-    SchedulesCatalogContent(viewModel, onFailure) { state, actions ->
+    SchedulesCatalogContent(viewModel, onFailure, onCopyId, deleteEnabled) { state, actions ->
         val colors = MaterialTheme.colorScheme
+        CompositionLocalProvider(LocalSidebarFocusRestoreAllowed provides { dialog == null && mayRestore() }) {
         Column(Modifier.fillMaxSize().background(colors.surfaceContainerLow)) {
             SidebarCatalogHeader("Schedules", endInset) {
                 SidebarFilterOptions("Schedules options", fallback, restoration,
                     listOf(SidebarFilter("Show archived", state.showArchived, actions::showArchived)))
+                if (onCollapse != null) {
+                    ToolWindowIconButton("Collapse left sidebar", ToolWindowIcon.Collapse, onCollapse)
+                }
             }
             if (state.loadError != null) {
                 UiAction("Retry", actions::refresh)
@@ -68,10 +77,10 @@ internal fun ComposeSchedulesCatalog(
                 if (!state.loading && state.groups.isEmpty() && state.loadError == null) item { CatalogListNotice("No schedules") }
                 for (environment in state.groups) {
                     val envId = environment.environmentId
+                    val environmentName = environmentLabels[envId]?.takeUnless(String::isBlank) ?: "Unknown"
                     val envExpanded = envId !in collapsedEnvironments
                     item(key = "env:$envId") {
-                        val label = environmentLabels[envId]?.takeUnless(String::isBlank) ?: envId.ifBlank { "Unbound environment" }
-                        ScheduleGroupHeading(label, envExpanded) {
+                        ScheduleGroupHeading(environmentName, envExpanded) {
                             if (envExpanded) collapsedEnvironments[envId] = Unit else collapsedEnvironments.remove(envId)
                         }
                     }
@@ -91,7 +100,8 @@ internal fun ComposeSchedulesCatalog(
                         for (session in directory.sessions) {
                             item(key = "session:${session.rootAgentId}") {
                                 Box(Modifier.sidebarTreeGuides(2, colors.outline).padding(start = SidebarLevel3Indent)) {
-                                    ScheduleSessionRow(session, session.rootAgentId == selected, actions, fallback, restoration)
+                                    ScheduleSessionRow(session, session.rootAgentId == selected, actions, fallback, restoration,
+                                        environmentName)
                                 }
                             }
                             if (!session.expanded) continue
@@ -110,6 +120,7 @@ internal fun ComposeSchedulesCatalog(
                     }
                 }
             }
+        }
         }
         dialog?.let { opening -> key(opening) {
             val session = state.groups.asSequence().flatMap { it.directories.asSequence() }
@@ -167,28 +178,47 @@ private fun ScheduleGroupHeading(
 @Composable
 private fun ScheduleSessionRow(
     session: ScheduleSessionGroup, selected: Boolean, actions: SchedulesCatalogActions,
-    fallback: FocusRequester, restoration: RowMenuFocusRestoration,
+    fallback: FocusRequester, restoration: RowMenuFocusRestoration, environmentName: String,
 ) {
-    var menu by remember { mutableStateOf<ComposeCatalogOrigin?>(null) }
+    var menu by remember(session.rootAgentId) { mutableStateOf<ComposeCatalogOrigin?>(null) }
     val toggle = { actions.toggleSession(session.rootAgentId) }
     val toggleLabel = if (session.expanded) "Collapse schedules" else "Expand schedules"
     SidebarMenuRow(
         title = session.title, identity = session.rootAgentId, fallback = fallback, selected = selected,
         onOpen = { actions.openSession(session.rootAgentId) }, onMenu = { menu = it },
+        semantics = {
+            stateDescription = listOfNotNull(
+                session.completionLabel,
+                "Running".takeIf { session.running },
+                "Awaiting reply".takeIf { session.hasPendingAsk },
+                "Offline".takeUnless { session.environmentOnline },
+            ).joinToString("; ")
+        },
         leading = {
             ToolWindowIconButton("$toggleLabel for ${session.title}", disclosureIcon(session.expanded), toggle, size = 22.dp)
         },
     ) {
-        val count = session.scheduleCount
-        SidebarSessionTitle(session.title, session.running, if (!session.expanded) "$count" else null)
-        SidebarSessionStatus(session.hasPendingAsk, session.archived, offline = !session.environmentOnline,
+        val time = session.updatedAt?.takeUnless { session.running }?.let { sidebarRelativeTime(it, Clock.System.now()) }
+        val count = session.scheduleCount.takeUnless { session.expanded }?.toString()
+        SidebarSessionTitle(session.title, session.running, listOfNotNull(count, time).joinToString("  ").takeIf { it.isNotEmpty() })
+        SidebarCompletionLabel(session.completionLabel, session.completionStatus)
+        SidebarSessionStatus(session.hasPendingAsk, false, offline = !session.environmentOnline,
             modifier = Modifier.fillMaxWidth(), alignment = Alignment.End)
     }
-    ScheduleRowMenu(menu, restoration, { menu = null }) { first, run ->
-        SidebarMenuAction(toggleLabel, { run(toggle) }, first)
-        SessionMenuActions(session.archived, null, { run { actions.renameSession(session.rootAgentId) } },
-            { run { actions.archiveSession(session.rootAgentId, !session.archived) } },
-            if (session.running) null else { { run { actions.deleteSession(session.rootAgentId) } } })
+    menu?.let { opening ->
+        val projection = actions.sessionMenu(session, environmentName)
+        ScheduleRowMenu(opening, restoration, { if (menu === opening) menu = null },
+            projection.actions.filter { it.enabled }.map { it.key }) { focus, run ->
+            projection.lines.forEachIndexed { index, line ->
+                UiText(line, if (index == 0) UiTextRole.Title else UiTextRole.Supporting)
+            }
+            projection.actions.forEach { action ->
+                key(action.key) {
+                    SidebarMenuAction(action.label, { if (action.enabled) run(action.onClick) },
+                        focus(action.key), action.destructive, action.enabled)
+                }
+            }
+        }
     }
 }
 
@@ -214,20 +244,23 @@ private fun ScheduleChildRow(
                 overflow = TextOverflow.Ellipsis)
         }
     }
-    ScheduleRowMenu(menu, restoration, { menu = null }) { first, run ->
-        SidebarMenuAction("Edit…", { run(edit) }, first)
-        SidebarMenuAction("Delete…", { run(delete) }, destructive = true)
+    menu?.let { opening ->
+        ScheduleRowMenu(opening, restoration, { if (menu === opening) menu = null },
+            listOf("edit", "delete")) { focus, run ->
+            SidebarMenuAction("Edit…", { run(edit) }, focus("edit"))
+            SidebarMenuAction("Delete…", { run(delete) }, focus("delete"), destructive = true)
+        }
     }
 }
 
 @Composable
 private fun ScheduleRowMenu(
-    origin: ComposeCatalogOrigin?, restoration: RowMenuFocusRestoration, onDismiss: () -> Unit,
-    content: @Composable (FocusRequester, (() -> Unit) -> Unit) -> Unit,
+    origin: ComposeCatalogOrigin, restoration: RowMenuFocusRestoration, onDismiss: () -> Unit,
+    enabledKeys: List<String>,
+    content: @Composable ((String) -> Modifier, (() -> Unit) -> Unit) -> Unit,
 ) {
-    if (origin == null) return
     val valid = origin.isPlaced
-    restoration.Track(origin, origin.fallback, LocalSidebarFocusRestoreAllowed.current) { origin.isPlaced }
+    restoration.Track(origin, origin.fallback, LocalSidebarFocusRestoreAllowed.current, rowFocus = origin.focus) { origin.isPlaced }
     LaunchedEffect(origin, valid) { if (!valid) onDismiss() }
     if (!valid) return
     var available by remember(origin) { mutableStateOf(true) }
@@ -239,8 +272,8 @@ private fun ScheduleRowMenu(
             command()
         }
     }
-    CatalogMenuPopup(origin, checkNotNull(origin.bounds), origin.point, { admit {} }) { first ->
-        content(first, ::admit)
+    CatalogMenuPopup(origin, checkNotNull(origin.bounds), origin.point, { admit {} }, enabledKeys) { focus ->
+        content(focus, ::admit)
     }
 }
 
@@ -308,3 +341,5 @@ private fun ScheduleMutationDialog(
         }
     }
 }
+
+private fun ScheduleItem.scheduleDisplayTitle(): String = description.ifBlank { "Schedule #$scheduleId" }

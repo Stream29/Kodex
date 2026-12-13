@@ -225,6 +225,12 @@ public class InMemoryTurnStore(
     override suspend fun getTurnState(agentId: AgentId): TurnState =
         access { liveState(agentId, nowMs()) ?: TurnState.NotActive }
 
+    override suspend fun listActiveAgents(agentIds: Collection<AgentId>?): Set<AgentId> = access {
+        val now = nowMs()
+        val filter = agentIds?.toHashSet()
+        watchdog.keys.filterTo(hashSetOf()) { (filter == null || it in filter) && liveState(it, now) != null }
+    }
+
     override fun subscribeTurnState(agentId: AgentId): Flow<TurnState> =
         subscribe(agentId, AgentSlot::states) { liveState(agentId, nowMs()) ?: TurnState.NotActive }
 

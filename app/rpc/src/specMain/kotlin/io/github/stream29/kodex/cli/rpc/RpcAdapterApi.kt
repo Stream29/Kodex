@@ -175,8 +175,7 @@ public expect class RpcSessionViews : PersistedSessionViewModelRegistry, AutoClo
 
     /** Also cancels a tab that is still initializing and has not returned a view to its caller. */
     override suspend fun release(rootAgentId: AgentId): Unit
-    override suspend fun archive(rootAgentId: AgentId): Unit
-    override suspend fun unarchive(rootAgentId: AgentId): Unit
+    override suspend fun reopenAgent(agentId: AgentId): Unit
     override suspend fun completeAgent(
         agentId: AgentId, outcome: io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome,
     ): Unit
@@ -204,6 +203,8 @@ public expect class RpcSessionView : PersistedSessionViewModel {
     override val environmentId: StateFlow<String>
     override val name: StateFlow<String>
     override val lifecycle: StateFlow<PersistedSessionLifecycleState>
+    override val completionStatus: StateFlow<io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome?>
+    override val parentNameFlow: StateFlow<String?>
 
     public fun current(): RpcSessionBinding
     override suspend fun readCreatedAt(): Instant?

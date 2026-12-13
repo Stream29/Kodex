@@ -5,11 +5,11 @@ package io.github.stream29.kodex.app.sessioncatalog
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.*
@@ -97,7 +97,7 @@ val sessionCatalogStateTruthTableTest by testSuite(compartment = { TestCompartme
             assertTrue(manualExpanded.isDirectoryExpanded(g4.key, null))
         }
 
-        test("visibleEntries respects visibleGroups membership and 5-row page limit unless expandedLimitGroups contains key") {
+        test("visibleEntries respects visibleGroups membership and the current page budget") {
             val visibleGroup = groupSummary("env", "/visible")
             val archivedOnlyGroup = UnifiedSessionGroupSummary(
                 "env", "/archived", null, false,
@@ -117,7 +117,7 @@ val sessionCatalogStateTruthTableTest by testSuite(compartment = { TestCompartme
             assertEquals(rows7.take(5), state.visibleEntries(visibleGroup.key))
             assertEquals(emptyList(), state.visibleEntries(archivedOnlyGroup.key))
 
-            val expanded = state.copy(expandedLimitGroups = setOf(visibleGroup.key), showArchived = true)
+            val expanded = state.copy(pageLimits = mapOf(visibleGroup.key to 30), showArchived = true)
             assertEquals(rows7, expanded.visibleEntries(visibleGroup.key))
             assertEquals(archivedRows, expanded.visibleEntries(archivedOnlyGroup.key))
         }
@@ -129,9 +129,9 @@ val sessionCatalogStateTruthTableTest by testSuite(compartment = { TestCompartme
             assertEquals("My Session", row(AgentId(7), "/r", "e", name = "My Session").title)
 
             assertEquals("MacBook", row(AgentId(1), "/r", uuid, envDisplayName = "MacBook").environmentDisplayLabel)
-            assertEquals("12345678…", row(AgentId(1), "/r", uuid, envDisplayName = "  ").environmentDisplayLabel)
-            assertEquals("workstation", row(AgentId(1), "/r", "workstation", envDisplayName = null).environmentDisplayLabel)
-            assertNull(row(AgentId(1), "/r", "   ", envDisplayName = null).environmentDisplayLabel)
+            assertEquals("Unknown", row(AgentId(1), "/r", uuid, envDisplayName = "  ").environmentDisplayLabel)
+            assertEquals("Unknown", row(AgentId(1), "/r", "workstation", envDisplayName = null).environmentDisplayLabel)
+            assertEquals("Unknown", row(AgentId(1), "/r", "   ", envDisplayName = null).environmentDisplayLabel)
         }
 
         test("TasksCatalogState displays exact status titles and defaults all TaskEnvironmentKeys to expanded") {
@@ -178,7 +178,7 @@ val sessionCatalogGroupingTruthTableTest by testSuite {
                 backgroundScope.launch { vm.observeGroups(flowOf(null)) { throw it } }
                 runCurrent()
 
-                val ordered = assertNotNull(vm.state.value.groups).map { it.key }
+                val ordered = assertNotNull(vm.state.value.visibleGroups).map { it.key }
                 assertEquals(
                     listOf(
                         SessionGroupKey("env-a", "/alpha"),
@@ -260,7 +260,7 @@ val sessionCatalogGroupingTruthTableTest by testSuite {
         }
     }
 
-    test("Tasks isolates environment toggles across all four statuses and caps reconnect backoff at 8s") {
+    test("Tasks isolates environment toggles across all four statuses without restarting G87") {
         runTest {
             val reads = GroupingReads(
                 summaries = emptyList(),
@@ -274,7 +274,6 @@ val sessionCatalogGroupingTruthTableTest by testSuite {
             var attempts = 0
             reads.customNonceFlow = flow {
                 attempts++
-                if (attempts <= 5) error("disconnect #$attempts")
                 emit(1L)
                 kotlinx.coroutines.awaitCancellation()
             }
@@ -283,14 +282,6 @@ val sessionCatalogGroupingTruthTableTest by testSuite {
                 backgroundScope.launch { vm.observeTasks { failures += it.message } }
                 runCurrent()
                 assertEquals(1, attempts)
-
-                // 1s -> 2s -> 4s -> 8s -> 8s capped.
-                for ((expectedAttempt, delayMs) in listOf(2 to 1_000L, 3 to 2_000L, 4 to 4_000L, 5 to 8_000L, 6 to 8_000L)) {
-                    advanceTimeBy(delayMs - 1); runCurrent()
-                    assertEquals(expectedAttempt - 1, attempts)
-                    advanceTimeBy(1); runCurrent()
-                    assertEquals(expectedAttempt, attempts)
-                }
 
                 val groups = assertNotNull(vm.state.value.groups)
                 assertEquals(TaskSessionStatus.entries, groups.map { it.status })
@@ -305,6 +296,8 @@ val sessionCatalogGroupingTruthTableTest by testSuite {
                 assertTrue(vm.state.value.isEnvironmentExpanded(TaskEnvironmentKey(TaskSessionStatus.AwaitingReply, "mac")))
                 assertTrue(vm.state.value.isEnvironmentExpanded(TaskEnvironmentKey(TaskSessionStatus.AwaitingEvent, "mac")))
                 assertTrue(vm.state.value.isEnvironmentExpanded(TaskEnvironmentKey(TaskSessionStatus.Idle, "mac")))
+                assertEquals(1, attempts)
+                assertTrue(failures.isEmpty())
             }
 
             // Closed VM rejects suspended actions with CancellationException.
@@ -312,7 +305,7 @@ val sessionCatalogGroupingTruthTableTest by testSuite {
             closedVm.close()
             assertFailsWith<CancellationException> { closedVm.open(AgentId(1)) }
             assertFailsWith<CancellationException> { closedVm.rename(AgentId(1)) }
-            assertFailsWith<CancellationException> { closedVm.setArchived(AgentId(1), true) }
+            assertFailsWith<CancellationException> { closedVm.setCompletion(AgentId(1), AgentCompletionOutcome.Success) }
             assertFailsWith<CancellationException> { closedVm.requestDelete(AgentId(1)) }
         }
     }
@@ -396,7 +389,7 @@ private class GroupingReads(
         pageQueries += query
         pageOverride?.let { return it }
         val matched = entries.filter { it.environmentId == query.environmentId && it.cwd == query.cwd }
-        val page = matched.take(query.limit ?: matched.size)
+        val page = matched.take(checkNotNull(query.limit))
         return UnifiedSessionGroupPage(query.environmentId, page, matched.size - page.size)
     }
     override suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot {
@@ -409,7 +402,7 @@ private class GroupingActions : SessionGroupActions {
     val creations = mutableListOf<Pair<String?, String?>>()
     override suspend fun open(row: SessionCatalogRow) = Unit
     override suspend fun rename(row: SessionCatalogRow) = Unit
-    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) = Unit
+    override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) = Unit
     override suspend fun requestDelete(row: SessionCatalogRow) = Unit
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) {
         creations += environmentId to cwd

@@ -21,7 +21,8 @@ import io.github.stream29.kodex.app.application.contract.ApplicationTab
 import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.application.contract.FakeWorkspaceFilesPort
 import io.github.stream29.kodex.app.application.contract.DocumentPreviewMode
-import io.github.stream29.kodex.app.application.contract.SubagentGroupKind
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.application.contract.SubagentsCatalogEvent
 import io.github.stream29.kodex.app.application.contract.SubagentsCatalogPort
 import io.github.stream29.kodex.app.application.contract.SubagentsSidebarState
@@ -56,6 +57,7 @@ import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.SubagentSummary
+import io.github.stream29.kodex.rpc.models.SubagentsQuery
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import kotlinx.coroutines.CompletableDeferred
@@ -195,16 +197,18 @@ class UnifiedApplicationViewModelTest {
         val rootTab = FakePersistedSession(root, settings)
         val childTab = FakeAgentTab(child, settings)
         val registry = FakeSessionRegistry(mapOf(root to rootTab), mapOf(root to rootTab, child to childTab))
-        val port = TestSubagentsPort { id ->
+        val port = TestSubagentsPort { id, _ ->
             when (id) {
                 root -> SubagentsSnapshot(
                     listOf(
                         subagent(8, name = "Work", completed = true),
-                        subagent(6, name = "Work", status = TaskSessionStatus.Running),
+                        subagent(6, name = "Work", status = TaskSessionStatus.Running)
+                            .copy(online = false, createdAt = Instant.parse("2026-12-01T00:00:00Z")),
                         subagent(4, status = TaskSessionStatus.AwaitingEvent),
                         subagent(2, name = " ", status = TaskSessionStatus.AwaitingReply),
                         subagent(7, status = TaskSessionStatus.Idle),
-                        subagent(3, name = "Work", status = TaskSessionStatus.Running, completed = true),
+                        subagent(3, name = "Work", status = TaskSessionStatus.Running, completed = true)
+                            .copy(updatedAt = Instant.parse("2026-12-10T00:00:00Z")),
                         subagent(10, parent = 3),
                     ), null,
                 )
@@ -221,13 +225,14 @@ class UnifiedApplicationViewModelTest {
             vm.openSession(root)
             runCurrent()
             val ready = assertIs<SubagentsSidebarState.Ready>(sidebar.state.value)
-            assertEquals(SubagentGroupKind.entries, ready.groups.map { it.kind })
+            assertEquals(TaskSessionStatus.entries, ready.groups.map { it.status })
             assertNull(ready.parent)
             assertEquals("Agent #2", ready.groups[0].rows.single().title)
             assertEquals(listOf("Work #3", "Work #6"), ready.groups[1].rows.map { it.title })
-            assertTrue(ready.groups[1].rows.first().completedBadge)
-            assertFalse(ready.groups.last().rows.single().completedBadge)
-            assertEquals("Work", ready.groups.last().rows.single().title)
+            assertEquals(AgentCompletionOutcome.Success, ready.groups[1].rows.first().completionStatus)
+            assertTrue(ready.groups[1].rows.last().offline)
+            assertEquals(Instant.parse("2026-12-01T00:00:00Z"), ready.groups[1].rows.last().createdAt)
+            assertEquals(listOf("Work #8", "Agent #7"), ready.groups.last().rows.map { it.title })
             assertEquals(listOf(rootTab), vm.navigation.value.builtInTabs)
             assertFalse(sidebar.activate(ready, AgentId(10)))
             assertTrue(sidebar.activate(ready, child))
@@ -236,7 +241,7 @@ class UnifiedApplicationViewModelTest {
             assertEquals(root, vm.navigation.value.parentAgentIds[child])
             val next = assertIs<SubagentsSidebarState.Ready>(sidebar.state.value)
             assertEquals("Main", next.parent?.title)
-            assertEquals(AgentId(10), next.groups.single().rows.single().agentId)
+            assertEquals(AgentId(10), next.groups.last().rows.single().rootAgentId)
             assertTrue(sidebar.activate(next, root))
             assertSame(rootTab, vm.navigation.value.selectedTab)
             assertEquals(2, vm.navigation.value.builtInTabs.size)
@@ -246,7 +251,7 @@ class UnifiedApplicationViewModelTest {
     }
 
     @Test
-    fun completedSubagentsLeaveBothWaitingGroupsOnCatalogRefresh() = runTest {
+    fun subagentsTreatCompletionAndActivityAsIndependentAndRefreshWithoutClearingRows() = runTest {
         val root = AgentId(1)
         val registry = FakeSessionRegistry(mapOf(root to FakePersistedSession(root, subagentSettings())))
         val waiting = listOf(
@@ -254,7 +259,15 @@ class UnifiedApplicationViewModelTest {
             subagent(3, status = TaskSessionStatus.AwaitingEvent),
         )
         var children = waiting
-        val port = TestSubagentsPort { SubagentsSnapshot(children, null) }
+        var pending: CompletableDeferred<Unit>? = null
+        val port = TestSubagentsPort { _, query ->
+            val snapshot = SubagentsSnapshot(
+                children.filter { query.includeArchived || !it.completed }, null,
+                hiddenIdleCount = 17,
+            )
+            pending?.await()
+            snapshot
+        }
         val vm = sidebarApplication(registry, port, backgroundScope)
         try {
             val sidebar = assertNotNull(vm.subagentsSidebar)
@@ -262,18 +275,41 @@ class UnifiedApplicationViewModelTest {
             sidebar.setVisible(true)
             runCurrent()
             val before = assertIs<SubagentsSidebarState.Ready>(sidebar.state.value)
-            assertEquals(listOf(SubagentGroupKind.AwaitingReply, SubagentGroupKind.AwaitingEvent), before.groups.map { it.kind })
+            assertEquals(TaskSessionStatus.entries, before.groups.map { it.status })
+            assertTrue(before.showArchived)
+            assertEquals(20, port.queries.single().idleLimit)
+            assertEquals(17, before.hiddenIdleCount)
+            val collapsed = TaskEnvironmentKey(TaskSessionStatus.AwaitingReply, "env-1")
+            sidebar.toggleEnvironment(collapsed)
+            runCurrent()
+            assertEquals(1, port.queries.size)
+            assertEquals(setOf(collapsed), assertIs<SubagentsSidebarState.Ready>(sidebar.state.value).collapsedEnvironments)
 
-            // Completion arrives before the wait statuses have cleared.
             children = waiting.map {
-                it.copy(completionStatus = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Success)
+                it.copy(completionStatus = AgentCompletionOutcome.Success)
             }
             port.frames.emit(SubagentsCatalogEvent.Refresh)
             runCurrent()
-            val group = assertIs<SubagentsSidebarState.Ready>(sidebar.state.value).groups.single()
-            assertEquals(SubagentGroupKind.Completed, group.kind)
-            assertEquals(waiting.map { it.agentId }, group.rows.map { it.agentId })
-            assertTrue(group.rows.none { it.running || it.completedBadge })
+            val completion = assertIs<SubagentsSidebarState.Ready>(sidebar.state.value)
+            assertEquals(waiting.map { it.agentId }, completion.groups.flatMap { it.rows }.map { it.rootAgentId })
+            assertTrue(completion.groups.flatMap { it.rows }.all { !it.running && it.completionStatus == AgentCompletionOutcome.Success })
+
+            val latch = CompletableDeferred<Unit>()
+            pending = latch
+            sidebar.showMoreIdle()
+            runCurrent()
+            assertEquals(45, port.queries.last().idleLimit)
+            sidebar.showMoreIdle()
+            runCurrent()
+            assertEquals(70, port.queries.last().idleLimit)
+            sidebar.showLessIdle()
+            sidebar.setShowArchived(false)
+            runCurrent()
+            assertEquals(SubagentsQuery(includeArchived = false, idleLimit = 20), port.queries.last())
+            assertEquals(completion.groups, assertIs<SubagentsSidebarState.Ready>(sidebar.state.value).groups)
+            latch.complete(Unit)
+            runCurrent()
+            assertTrue(assertIs<SubagentsSidebarState.Ready>(sidebar.state.value).groups.all { it.rows.isEmpty() })
         } finally {
             vm.shutdown()
         }
@@ -291,7 +327,7 @@ class UnifiedApplicationViewModelTest {
         var firstAttempt = true
         var fail = true
         var reconnecting = false
-        val port = TestSubagentsPort { id ->
+        val port = TestSubagentsPort { id, _ ->
             when {
                 id == first && firstAttempt -> {
                     firstAttempt = false
@@ -321,23 +357,25 @@ class UnifiedApplicationViewModelTest {
             fail = false
             sidebar.retry()
             runCurrent()
-            assertEquals(SubagentsSidebarState.Ready(second, null, emptyList()), sidebar.state.value)
+            val empty = assertIs<SubagentsSidebarState.Ready>(sidebar.state.value)
+            assertEquals(second, empty.agentId)
+            assertTrue(empty.groups.all { it.rows.isEmpty() })
             reconnecting = true
             port.frames.emit(SubagentsCatalogEvent.Refresh)
             runCurrent()
             val interrupted = IllegalStateException("subscription down", IllegalArgumentException("catalog nonce unavailable"))
             port.frames.emit(SubagentsCatalogEvent.Interrupted(interrupted))
             runCurrent()
-            val disconnected = sidebar.state.value as SubagentsSidebarState.Failed
+            val disconnected = assertNotNull(assertIs<SubagentsSidebarState.Ready>(sidebar.state.value).failure)
             assertEquals(interrupted, disconnected.cause)
             assertTrue("catalog nonce unavailable" in disconnected.message)
             reconnecting = false
             port.frames.emit(SubagentsCatalogEvent.Refresh)
             runCurrent()
-            assertEquals(SubagentsSidebarState.Ready(second, null, emptyList()), sidebar.state.value)
+            assertEquals(empty, sidebar.state.value)
             refreshing.complete(SubagentsSnapshot(listOf(subagent(9, parent = 2)), null))
             runCurrent()
-            assertEquals(SubagentsSidebarState.Ready(second, null, emptyList()), sidebar.state.value)
+            assertEquals(empty, sidebar.state.value)
             sidebar.setVisible(false)
             runCurrent()
             assertEquals(SubagentsSidebarState.Closed, sidebar.state.value)
@@ -361,7 +399,7 @@ class UnifiedApplicationViewModelTest {
             override suspend fun openAgent(agentId: AgentId): AgentTabViewModel = opening.await()
             override suspend fun releaseAgent(target: AgentTabViewModel) { released += target }
         }
-        val vm = sidebarApplication(registry, TestSubagentsPort { SubagentsSnapshot(listOf(subagent(3)), null) }, backgroundScope)
+        val vm = sidebarApplication(registry, TestSubagentsPort { _, _ -> SubagentsSnapshot(listOf(subagent(3)), null) }, backgroundScope)
         try {
             vm.openSession(root)
             val sidebar = assertNotNull(vm.subagentsSidebar)
@@ -611,13 +649,15 @@ private fun subagent(
     subagentSettings().runner.providerConfig, status, status == TaskSessionStatus.Running, completed, null, true,
 )
 
-private class TestSubagentsPort(private val load: suspend (AgentId) -> SubagentsSnapshot) : SubagentsCatalogPort {
+private class TestSubagentsPort(private val load: suspend (AgentId, SubagentsQuery) -> SubagentsSnapshot) : SubagentsCatalogPort {
     val frames = MutableSharedFlow<SubagentsCatalogEvent>()
     val reads = mutableListOf<AgentId>()
+    val queries = mutableListOf<SubagentsQuery>()
     override fun changes() = frames.onSubscription { emit(SubagentsCatalogEvent.Refresh) }
-    override suspend fun read(agentId: AgentId): SubagentsSnapshot {
+    override suspend fun listSubagents(agentId: AgentId, query: SubagentsQuery): SubagentsSnapshot {
         reads += agentId
-        return load(agentId)
+        queries += query
+        return load(agentId, query)
     }
 }
 
@@ -842,7 +882,6 @@ private class FakeAgent(initialSettings: KodexAgentSettings) : AgentViewModel {
     override fun cancel() = Unit
     override fun clearPending() = Unit
     override fun forceCompact() = Unit
-    override suspend fun rename(name: String) = Unit
     override fun requestHistoryRevert(untilExclusive: Int, expectedGeneration: Long) = 0L
     override suspend fun forkHistory(untilExclusive: Int, expectedGeneration: Long) = AgentId(0)
     override suspend fun revertHistory(untilExclusive: Int, expectedGeneration: Long) = Unit
@@ -896,8 +935,8 @@ private class FakeSessionRegistry(
     override suspend fun openAgent(agentId: AgentId) = agents.getValue(agentId)
     override suspend fun releaseAgent(target: AgentTabViewModel) = Unit
     override suspend fun release(rootAgentId: AgentId) = Unit
-    override suspend fun archive(rootAgentId: AgentId) = Unit
-    override suspend fun unarchive(rootAgentId: AgentId) = Unit
+    override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) = Unit
+    override suspend fun reopenAgent(agentId: AgentId) = Unit
     override suspend fun delete(rootAgentId: AgentId) = true
     override suspend fun shutdown() = Unit
 }

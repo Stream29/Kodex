@@ -20,7 +20,7 @@ internal fun SessionCatalogRow.sessionBrowserLabel(
 ): AnnotatedString {
     val label = completionLabel?.let { "[$it] $title" } ?: title
     val title = if (running) runningFrame + label.visiblePathText() else label.visiblePathText()
-    val envPart = environmentId.takeIf { showEnvironmentTag && it.isNotBlank() }?.let { " [$it]" }.orEmpty()
+    val envPart = if (showEnvironmentTag) " [$environmentDisplayLabel]" else ""
     val timePart = visibleUpdatedAt?.relativeTimeFrom(now)?.let { " $it" }.orEmpty()
     val offlinePart = if (offline) " (Offline)" else ""
     val metadata = envPart + timePart

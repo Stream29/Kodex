@@ -2,15 +2,23 @@
 
 package io.github.stream29.kodex.app.webrenderersmoke
 
+import androidx.compose.foundation.layout.height
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.Modifier
+import androidx.compose.runtime.collectAsState
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.app.application.contract.FrontendToastHost
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.app.ui.compose.ComposeTasksCatalog
+import io.github.stream29.kodex.app.ui.compose.FrontendToastOverlay
+import io.github.stream29.kodex.app.ui.compose.rememberBrowserIdCopy
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSessionGroupsRenderer
 import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupsContent
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
@@ -42,9 +50,9 @@ val offscreenUnifiedCatalogsTest by testSuite {
                     archived = true, scheduled = true, runnerKind = SessionRunnerKind.Acp),
             )
             val fixture = UnifiedCatalogFixture(entries)
-            if (!tasks) fixture.environments.value = listOf(EnvironmentDescriptor(
+            fixture.environments.value = listOf(EnvironmentDescriptor(
                 environmentId = EnvironmentId("fixture-host"),
-                displayName = "fixture-host",
+                displayName = "Fixture host",
                 osPlatform = OsPlatform.Linux,
                 hostname = "fixture-host",
                 capabilities = EnvironmentCapabilities(),
@@ -53,10 +61,15 @@ val offscreenUnifiedCatalogsTest by testSuite {
             val scope = CoroutineScope(currentCoroutineContext())
             val groups = createSessionGroupsViewModel(scope, fixture, fixture)
             val taskCatalog = createTasksCatalogViewModel(scope, fixture, fixture)
+            val toastHost = FrontendToastHost(scope)
+            val clipboard = mutableListOf<String>()
             val scene = OffscreenScene.create(width = 360, height = 750) {
-                if (tasks) ComposeTasksCatalog(taskCatalog, acp, 0.dp) { throw it }
+                val copy = rememberBrowserIdCopy(toastHost) { clipboard += it; true }
+                val onCopy: (AgentId) -> Unit = { copy(it.value.toString(), "Session ID copied") }
+                if (tasks) ComposeTasksCatalog(taskCatalog, acp, 0.dp, runningRootAgentIds = setOf(builtIn), onCopyId = onCopy) { throw it }
                 else SessionGroupsContent(groups, SessionGroupFocus(SessionGroupKey("fixture-host", "/work/project"), acp),
-                    rememberComposeSessionGroupsRenderer(), onFailure = { throw it })
+                    rememberComposeSessionGroupsRenderer(runningRootAgentIds = setOf(builtIn)), onFailure = { throw it }, onCopyId = onCopy)
+                FrontendToastOverlay(toastHost.toasts.collectAsState().value, toastHost::dismissToast, Modifier.height(44.dp))
             }
             try {
                 scene.settle { scene.hasText("Review pending") && scene.hasText("Run build") && scene.hasText("Read notes") }
@@ -79,16 +92,16 @@ val offscreenUnifiedCatalogsTest by testSuite {
                     val headings = scene.nodes().filter { it.config.getOrNull(SemanticsProperties.Heading) != null }
                         .flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty().map { label -> label.text } }
                     assertEquals(listOf("Tasks", "Awaiting reply", "Running", "Awaiting event", "Idle"), headings)
-                    assertTrue(scene.hasText("Offline") && scene.hasText("project") && scene.hasText("fixture-host"))
-                    assertTrue(scene.hasDescription("fixture-host (Awaiting reply)"))
-                    assertTrue(scene.hasDescription("fixture-host (Running)"))
+                    assertTrue(scene.hasText("Offline") && scene.hasText("project") && scene.hasText("Fixture host"))
+                    assertTrue(scene.hasDescription("Fixture host (Awaiting reply)"))
+                    assertTrue(scene.hasDescription("Fixture host (Running)"))
                     val runRowTexts = scene.nodes()
                         .first { it.config.getOrNull(SemanticsProperties.TestTag) == "session-catalog-row-$builtIn" }
                         .collectDescendantTexts()
                     assertTrue("project" in runRowTexts, "Task row must show folder name: $runRowTexts")
-                    assertFalse("fixture-host" in runRowTexts, "Task row must not repeat environment name: $runRowTexts")
+                    assertFalse("Fixture host" in runRowTexts, "Task row must not repeat environment name: $runRowTexts")
                 } else {
-                    scene.clickDescription("New session in fixture-host")
+                    scene.clickDescription("New session in Fixture host")
                     scene.clickDescription("New session in /work/project")
                     scene.settle { fixture.newSessions.size == 2 }
                     assertEquals(listOf<Pair<String?, String?>>("fixture-host" to null, "fixture-host" to "/work/project"), fixture.newSessions)
@@ -109,9 +122,28 @@ val offscreenUnifiedCatalogsTest by testSuite {
                 scene.click("Rename")
                 scene.settle { fixture.renamed == listOf(acp) && !scene.hasText("Rename") }
                 scene.contextText("Run build")
-                scene.settle { scene.hasText("Complete as successful") && scene.hasText("Complete as failed") }
+                scene.settle { scene.overlayTextFocused("Copy session ID") && scene.hasText("Complete as failed") }
+                scene.click("Delete")
+                assertTrue(scene.hasText("Copy session ID") && fixture.deleted.isEmpty())
+                scene.key(Key.MoveEnd)
+                scene.settle { scene.overlayTextFocused("Complete as failed") }
+                fixture.entries = fixture.entries.map { if (it.rootAgentId == builtIn) it.copy(name = "Run refreshed") else it }
+                fixture.bumpNonce()
+                scene.settle {
+                    scene.nodes().count { it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == "Run refreshed" } == true } == 2
+                }
+                assertTrue(scene.overlayTextFocused("Complete as failed"), "G87 must keep the menu and its focused action")
+                scene.key(Key.MoveHome)
+                scene.settle { scene.overlayTextFocused("Copy session ID") }
+                scene.key(Key.Enter)
+                scene.settle {
+                    clipboard == listOf(builtIn.value.toString()) && scene.hasText("Session ID copied") &&
+                        scene.overlayTextFocused("Run refreshed")
+                }
+                scene.key(Key.F10, shift = true)
+                scene.settle { scene.overlayTextFocused("Copy session ID") }
                 scene.click("Complete as successful")
-                scene.settle { fixture.archived == listOf(builtIn to true) }
+                scene.settle { fixture.completions == listOf(builtIn to AgentCompletionOutcome.Success) }
 
                 val panel = if (tasks) "Tasks" else "Sessions"
                 scene.toggleCatalogFilter(panel, "Show archived")
@@ -313,13 +345,18 @@ val offscreenUnifiedCatalogsTest by testSuite {
                             it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { t -> t.text.startsWith("Updated at: ") }
                         },
                     )
-                    assertFalse(scene.hasText("Delete"))
+                    fun deleteDisabled() = generateSequence(scene.text("Delete")) { it.parent }
+                        .any { SemanticsProperties.Disabled in it.config }
+                    assertTrue(scene.hasText("Delete"))
+                    assertTrue(deleteDisabled(), "Running row must show disabled Delete action")
                     fixture.entries = fixture.entries.map {
                         if (it.rootAgentId == awaitingAcp) it.copy(running = false, updatedAt = Clock.System.now() - 4.minutes)
                         else it
                     }
                     fixture.bumpNonce()
-                    scene.settle(waitForIdle = false) { scene.hasText("Delete") }
+                    scene.settle(waitForIdle = false) {
+                        scene.hasText("Delete") && !deleteDisabled()
+                    }
                     assertTrue(scene.hasText("Rename"), "Refreshing the same row must not close its menu")
                     scene.click("Rename")
                     scene.settle(waitForIdle = false) { !scene.hasText("Rename") }
@@ -406,7 +443,7 @@ internal class UnifiedCatalogFixture(var entries: List<UnifiedSessionEntry>) : S
     override val environments = MutableStateFlow<List<EnvironmentDescriptor>>(emptyList())
     val opened = mutableListOf<AgentId>()
     val renamed = mutableListOf<AgentId>()
-    val archived = mutableListOf<Pair<AgentId, Boolean>>()
+    val completions = mutableListOf<Pair<AgentId, AgentCompletionOutcome?>>()
     val deleted = mutableListOf<AgentId>()
     val newSessions = mutableListOf<Pair<String?, String?>>()
     private val nonce = MutableStateFlow(1L)
@@ -421,17 +458,20 @@ internal class UnifiedCatalogFixture(var entries: List<UnifiedSessionEntry>) : S
     override suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
         val matching = entries.filter { it.environmentId == query.environmentId && it.cwd == query.cwd &&
             (query.includeArchived || !it.archived) && (query.includeScheduled || !it.hasSchedule) }
-        val visible = matching.take(query.limit ?: matching.size)
+        val visible = matching.take(query.limit ?: 5)
         return UnifiedSessionGroupPage(query.environmentId, visible, matching.size - visible.size)
     }
 
-    override suspend fun listTaskSessions(query: UnifiedTasksQuery) = UnifiedTasksSnapshot(
-        entries.filter { (query.includeArchived || !it.archived) && (query.includeScheduled || !it.hasSchedule) },
-    )
+    override suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot {
+        val matching = entries.filter { (query.includeArchived || !it.archived) && (query.includeScheduled || !it.hasSchedule) }
+        val (idle, active) = matching.partition { it.taskStatus == TaskSessionStatus.Idle }
+        val page = idle.take(query.idleLimit ?: 20)
+        return UnifiedTasksSnapshot(active + page, idle.size - page.size)
+    }
 
     override suspend fun open(row: SessionCatalogRow) { opened += row.rootAgentId }
     override suspend fun rename(row: SessionCatalogRow) { renamed += row.rootAgentId }
-    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { this.archived += rootAgentId to archived }
+    override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) { completions += agentId to outcome }
     override suspend fun requestDelete(row: SessionCatalogRow) { deleted += row.rootAgentId }
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) { newSessions += environmentId to cwd }
 }

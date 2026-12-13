@@ -49,7 +49,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -173,30 +172,22 @@ public actual class RpcSessionBinding private constructor(
             turnErrors: TurnErrorSubscription,
             scope: CoroutineScope,
             agentId: AgentId,
-            unarchiveIfNeeded: suspend () -> Unit,
             invalidate: (Throwable) -> Unit,
             reconnectNotifications: RpcReconnectNotifications = RpcReconnectNotifications(),
             onSessionRenamed: () -> Unit = {},
         ): RpcSessionBinding {
             val owner = requireNotNull(scope.coroutineContext[Job])
             val terminalOwner = Job(owner)
-            val httpBinding = coroutineScope {
-                val unarchive = async { unarchiveIfNeeded() }
-                val binding = async {
-                    scope.bindHttpRuntime(
-                        agentId,
-                        client,
-                        turnErrors,
-                        { reason ->
-                            terminalOwner.cancel()
-                            invalidate(reason)
-                        },
-                        reconnectNotifications,
-                    )
-                }
-                unarchive.await()
-                binding.await()
-            }
+            val httpBinding = scope.bindHttpRuntime(
+                agentId,
+                client,
+                turnErrors,
+                { reason ->
+                    terminalOwner.cancel()
+                    invalidate(reason)
+                },
+                reconnectNotifications,
+            )
             val core = httpBinding.core
             val storage = httpBinding.storage
             val latest = storage.latestIndexFlow

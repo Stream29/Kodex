@@ -117,9 +117,6 @@ private fun testStreams(
     RegisteredBusinessStream(GlobalBusinessRoutes.getSchedulesFlow) { _, _ ->
         flow { emit(emptyList()); awaitCancellation() }
     },
-    RegisteredBusinessStream(GlobalBusinessRoutes.getSessionGroupsNonceFlow) { _, _ ->
-        flow { emit(110L); awaitCancellation() }
-    },
     RegisteredBusinessStream(GlobalBusinessRoutes.unifiedSessionCatalogNonce) { _, _ ->
         fastCounterOpened?.incrementAndGet()
         flow {
@@ -362,7 +359,7 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                             add(launch {
                                 openStreamTerminations[i].complete(runCatching {
                                     http.snapshots(
-                                        GlobalBusinessRoutes.getSessionGroupsNonceFlow,
+                                        GlobalBusinessRoutes.unifiedSessionCatalogNonce,
                                         Unit,
                                         Unit,
                                     ).collect { groupReady[i].complete(it) }
@@ -392,7 +389,7 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
 
                     try {
                         withTimeout(8.seconds) {
-                            assertEquals(List(9) { 110L }, groupReady.map { it.await() })
+                            assertEquals(List(9) { 1L }, groupReady.map { it.await() })
                             assertEquals(0, modelsReady.await())
                             assertEquals(0, envsReady.await())
                             assertEquals(1, subscriptions.snapshot().open)
@@ -876,9 +873,9 @@ val cloudSubscriptionMultiplexerRedisLiveTest by testSuite(
 
                                 // G83 on node B still succeeds because periodic TTL refresh kept the Redis key alive.
                                 assertEquals(
-                                    listOf(110L),
+                                    listOf(1L),
                                     http.snapshots(
-                                        GlobalBusinessRoutes.getSessionGroupsNonceFlow,
+                                        GlobalBusinessRoutes.unifiedSessionCatalogNonce,
                                         Unit,
                                         Unit,
                                     ).take(1).toList(),

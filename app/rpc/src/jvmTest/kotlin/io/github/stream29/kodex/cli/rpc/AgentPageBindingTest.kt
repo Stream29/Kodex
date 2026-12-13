@@ -201,27 +201,25 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
             val agent = assertIs<RpcAgentViewModel>(session.rootAgent.value)
             val owner = CoroutineScope(coroutineContext + Job(coroutineContext[Job]))
             val source = RpcSessionSettingsSource(agent, owner, { true }, canRenameSession = true, sessionNameFlow = session.name)
-            val catalog = RpcApplicationSessionCatalog(
-                services = services,
-                views = views,
+            val catalog = io.github.stream29.kodex.cli.app.rpcApplicationSessionCatalog(
+                global = services.global,
                 reads = RpcCatalogReads(owner, services.global, global.environments),
+                openEntry = { id, name, environment, outcome -> views.openImmediate(id, name, environment, outcome) },
+                renameEntry = services.agent::renameSession,
             )
             try {
                 session.rename("Renamed via Session")
                 session.name.first { it == "Renamed via Session" }
 
-                agent.rename("Renamed via Agent")
-                session.name.first { it == "Renamed via Agent" }
-
                 val snap = source.state.filterIsInstance<SessionSettingsDataState.Available>()
-                    .first { it.snapshot.sessionName == "Renamed via Agent" }.snapshot
+                    .first { it.snapshot.sessionName == "Renamed via Session" }.snapshot
                 assertTrue(source.tryRenameSession(snap.revision, "Renamed via Settings"))
                 session.name.first { it == "Renamed via Settings" }
 
                 catalog.rename(rootId, "Renamed via Catalog")
                 session.name.first { it == "Renamed via Catalog" }
 
-                assertEquals(4, renameCalls.size)
+                assertEquals(3, renameCalls.size)
                 assertEquals(0, casCalls)
             } finally {
                 source.close()

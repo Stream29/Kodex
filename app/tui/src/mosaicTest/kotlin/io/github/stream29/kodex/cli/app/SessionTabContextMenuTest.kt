@@ -12,16 +12,21 @@ import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Column
+import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.Text
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabBarCallbacks
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabBarContent
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabBarState
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabIdentity
+import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabPresentation
 import io.github.stream29.kodex.cli.sessiontabbar.rememberMosaicSessionTabBarRenderer
 import io.github.stream29.kodex.cli.components.TuiPopupHost
+import io.github.stream29.kodex.cli.components.TuiTheme
 import io.github.stream29.kodex.cli.components.rememberTuiPopupAnchor
 import io.github.stream29.kodex.cli.components.tuiPopupAnchor
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.withTimeoutOrNull
 import de.infix.testBalloon.framework.core.testSuite
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -40,8 +45,8 @@ val sessionTabContextMenuTest by testSuite {
                 setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     val anchor = rememberTuiPopupAnchor()
-                    TuiPopupHost(modifier = Modifier.width(48).height(8)) {
-                        Column(modifier = Modifier.width(48).height(8)) {
+                    TuiPopupHost(modifier = Modifier.width(48).height(14)) {
+                        Column(modifier = Modifier.width(48).height(14)) {
                             Text("session tab", modifier = Modifier.tuiPopupAnchor(anchor))
                             Text("selection=$selection")
                         }
@@ -74,7 +79,7 @@ val sessionTabContextMenuTest by testSuite {
             }
 
             assertEquals("close-and-archive", selection)
-            assertTrue("Session #${target.rootAgentId}" in menuSnapshot, menuSnapshot)
+            assertTrue("Session #${target.rootAgentId.value}" in menuSnapshot, menuSnapshot)
             assertTrue("Created at: 2026-09-08 09:02:03 UTC+08:00" in menuSnapshot, menuSnapshot)
             assertTrue("Updated at: 2026-09-08 10:02:03 UTC+08:00" in menuSnapshot, menuSnapshot)
             assertTrue("Rename" in menuSnapshot, menuSnapshot)
@@ -83,6 +88,71 @@ val sessionTabContextMenuTest by testSuite {
             assertTrue("Delete" in menuSnapshot, menuSnapshot)
         } finally {
             fixture.close()
+        }
+    }
+
+    test("disabled Delete is red and keyboard selection skips it") {
+        var action = ""
+        runMosaicTest {
+            setContentAndSnapshot {
+                TuiTheme(colorScheme = TuiTheme.colorScheme.copy(error = Color(171, 31, 47))) {
+                    TuiPopupHost(Modifier.width(52).height(14)) {
+                        val anchor = rememberTuiPopupAnchor()
+                        Text("Tab origin", Modifier.tuiPopupAnchor(anchor))
+                        MosaicApplicationMenuRenderer(this).Tab(
+                            io.github.stream29.kodex.cli.sessiontabbar.MosaicSessionTabMenuPlacement(anchor, null),
+                            applicationTabMenuEntries(
+                                AgentId(17), "Running root", isRoot = true, openReady = true,
+                                completionStatus = null, createdAt = null, updatedAt = null, deleteEnabled = false,
+                                onCopyText = null, onRename = {}, onClose = {},
+                                onCompleteAndClose = { action = it.name }, onReopen = {}, onDelete = { action = "delete" },
+                            ),
+                            onDismiss = {},
+                        )
+                    }
+                }
+            }
+            awaitSnapshotContaining("Delete")
+            val colored = draw().render(AnsiLevel.TRUECOLOR, false)
+            assertTrue(colored.lines().any { "38;2;171;31;47" in it && "Delete" in it }, colored)
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.End))
+            withTimeoutOrNull(100) { awaitSnapshot() }
+            sendKeyEvent(KeyboardEvent(13))
+            withTimeoutOrNull(100) { awaitSnapshot() }
+            assertEquals("Failure", action)
+        }
+    }
+
+    test("right click on the close control opens the exact tab menu and close gestures use the shared callback") {
+        val first = SessionTabIdentity("first")
+        val last = SessionTabIdentity("last")
+        val closed = mutableListOf<SessionTabIdentity>()
+        val menus = mutableListOf<SessionTabIdentity>()
+        runMosaicTest {
+            val screen = setContentAndSnapshot {
+                SessionTabBarContent(
+                    state = SessionTabBarState(listOf(
+                        SessionTabPresentation(first, "First"),
+                        SessionTabPresentation(last, "Last"),
+                    ), first),
+                    callbacks = object : SessionTabBarCallbacks {
+                        override fun select(identity: SessionTabIdentity) = error("Unexpected selection: $identity")
+                        override fun close(identity: SessionTabIdentity) { closed += identity }
+                    },
+                    renderer = rememberMosaicSessionTabBarRenderer(48, mutableStateOf("")),
+                    onOpenTabMenu = { menus += it.identity },
+                )
+            }
+            fun click(column: Int, button: MouseEvent.Button) {
+                sendMouseEvent(MouseEvent(column, 0, MouseEvent.Type.Press, button))
+                sendMouseEvent(MouseEvent(column, 0, MouseEvent.Type.Release))
+            }
+            click(screen.indexOf('×'), MouseEvent.Button.Right)
+            click(screen.lastIndexOf('×'), MouseEvent.Button.Left)
+            click(screen.indexOf("First") + 1, MouseEvent.Button.Middle)
+            withTimeoutOrNull(100) { awaitSnapshot() }
+            assertEquals(listOf(first), menus)
+            assertEquals(listOf(last, first), closed)
         }
     }
 

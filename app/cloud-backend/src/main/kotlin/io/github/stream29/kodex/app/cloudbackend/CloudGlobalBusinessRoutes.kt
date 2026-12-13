@@ -29,7 +29,6 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     unary(G.openWorkspaceFileLocally) { _, query -> daemon { global.openWorkspaceFileLocally(query) } }
     unary(G.evaluateContextPaths) { _, query -> global.evaluateContextPaths(query) }
 
-    stream(G.getSessionGroupsNonceFlow) { _, _ -> global.getSessionGroupsNonceFlow() }
     stream(G.unifiedSessionCatalogNonce) { _, _ ->
         requireCatalogOperator()
         global.unifiedSessionCatalogNonce()
@@ -44,11 +43,11 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
     }
     unary(G.listTaskSessions) { _, b ->
         requireCatalogOperator()
-        global.listTaskSessions(b)
+        globalOutcome { global.listTaskSessions(b) }
     }
-    unary(G.listSubagents) { p, _ ->
+    unary(G.listSubagents) { p, query ->
         requireCatalogOperator()
-        globalOutcome { global.listSubagents(p.agentId) }
+        globalOutcome { global.listSubagents(p.agentId, query) }
     }
 
     unary(G.listDeviceTokens) { _, _ -> access.listDeviceTokens() }

@@ -12,6 +12,7 @@ import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpConfigChoice
 import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.app.runtimeconfiguration.RuntimeMenuSelection
 import io.github.stream29.kodex.app.application.contract.*
@@ -88,8 +89,8 @@ val offscreenNewSessionTest by testSuite {
                 override suspend fun openAgent(agentId: AgentId): Nothing = error("Unexpected openAgent")
                 override suspend fun releaseAgent(target: AgentTabViewModel) = error("Unexpected releaseAgent")
                 override suspend fun release(rootAgentId: AgentId) = error("Unexpected release")
-                override suspend fun archive(rootAgentId: AgentId) = error("Unexpected archive")
-                override suspend fun unarchive(rootAgentId: AgentId) = error("Unexpected unarchive")
+                override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) = error("Unexpected completeAgent")
+                override suspend fun reopenAgent(agentId: AgentId) = error("Unexpected reopenAgent")
                 override suspend fun delete(rootAgentId: AgentId): Nothing = error("Unexpected delete")
                 override suspend fun shutdown() = Unit
             }

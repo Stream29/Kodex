@@ -2,9 +2,12 @@ package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.application.contract.SubagentsCatalogEvent
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.rpc.models.SubagentsQuery
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.shareIn
 import kotlinx.coroutines.flow.take
@@ -12,12 +15,14 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertSame
 
 class RpcSubagentsSidebarTest {
     @Test
     fun equalNonceAfterReconnectStillRefreshesAndSubscriptionIsCold() = runTest {
         var subscriptions = 0
-        var requested: AgentId? = null
+        var requested: Pair<AgentId, SubagentsQuery>? = null
+        val environments = MutableStateFlow(emptyList<EnvironmentDescriptor>())
         val notifications = RpcReconnectNotifications(onFailure = { _, _ -> })
         val shared = resilientRpcFlow("Session catalog", {
             flow {
@@ -31,9 +36,10 @@ class RpcSubagentsSidebarTest {
             }
         }, notifications).shareIn(backgroundScope, SharingStarted.WhileSubscribed())
         val catalog = RpcSubagentsSidebar(
-            list = { id -> requested = id; SubagentsSnapshot(emptyList(), null) },
+            list = { id, query -> requested = id to query; SubagentsSnapshot(emptyList(), null, hiddenIdleCount = 2) },
             nonce = { shared },
             notifications = notifications,
+            environments = environments,
         )
         val events = catalog.changes()
         assertEquals(0, subscriptions)
@@ -43,7 +49,10 @@ class RpcSubagentsSidebarTest {
         )
         assertEquals(2, subscriptions)
         assertEquals(null, requested)
-        catalog.read(AgentId(7))
-        assertEquals(AgentId(7), requested)
+        assertSame(environments, catalog.observeEnvironments())
+        val query = SubagentsQuery(includeArchived = false, idleLimit = 45)
+        val snapshot = catalog.listSubagents(AgentId(7), query)
+        assertEquals(AgentId(7) to query, requested)
+        assertEquals(2, snapshot.hiddenIdleCount)
     }
 }

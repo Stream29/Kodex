@@ -11,9 +11,11 @@ import com.jakewharton.mosaic.terminal.Terminal
 import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Box
+import com.jakewharton.mosaic.ui.Color
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.schedules.ScheduleDirectoryGroup
 import io.github.stream29.kodex.app.schedules.ScheduleEnvironmentGroup
 import io.github.stream29.kodex.app.schedules.ScheduleItem
@@ -23,7 +25,9 @@ import io.github.stream29.kodex.app.schedules.SchedulesCatalogState
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 import io.github.stream29.kodex.app.schedules.scheduleTriggerTimeLabel
 import io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers
+import io.github.stream29.kodex.cli.app.terminalClipboardControlSequence
 import io.github.stream29.kodex.cli.components.TuiPopupHost
+import io.github.stream29.kodex.cli.components.TuiTheme
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.withTimeoutOrNull
@@ -39,12 +43,12 @@ val mosaicSchedulesCatalogTest by testSuite {
         val second = schedule(11, "Later trigger", cron = "0 9 * * *")
         val other = schedule(12, "Other trigger")
         val release = group(1, "Release", first, second).copy(running = true, hasPendingAsk = true, environmentOnline = false)
-        val archived = group(2, "Old project", other).copy(archived = true)
+        val archived = group(2, "Old project", other).copy(completionStatus = AgentCompletionOutcome.Failure)
         val catalog = RecordingSchedulesCatalog(release, archived)
         runMosaicTest {
             state.size.value = Terminal.Size(90, 28)
             val screen = setContentAndSnapshot { CatalogScene(catalog) }
-            for (label in listOf("Schedules", "workstation", "/workspace", "Release", "Once", "Daily 09:00", "Awaiting reply", "Offline")) {
+            for (label in listOf("Schedules", "Unknown", "/workspace", "Release", "Once", "Daily 09:00", "Awaiting reply", "Offline")) {
                 assertTrue(label in screen, screen)
             }
             val lines = screen.lines()
@@ -55,8 +59,9 @@ val mosaicSchedulesCatalogTest by testSuite {
             assertFalse("Awaiting reply" in lines.drop(titleRow).joinToString("\n"), screen)
             assertFalse("Other trigger" in screen, screen)
 
-            clickText(screen, "workstation")
-            clickText(awaitText("▸ workstation", absent = "Release"), "workstation")
+            assertFalse("internal-workstation" in screen, screen)
+            clickText(screen, "Unknown")
+            clickText(awaitText("▸ Unknown", absent = "Release"), "Unknown")
             clickText(awaitText("Release"), "/workspace")
             clickText(awaitText("▸ /workspace", absent = "Release"), "/workspace")
             clickText(awaitText("Release"), "[▾]")
@@ -71,8 +76,12 @@ val mosaicSchedulesCatalogTest by testSuite {
             clickText(awaitText("[…]"), "[…]")
             clickText(awaitText("Show archived"), "Show archived")
             val filtered = awaitText("Other trigger")
-            assertTrue("Archived" in filtered, filtered)
+            assertTrue("Failed" in filtered, filtered)
             assertTrue(catalog.state.value.showArchived)
+            clickText(filtered, "Old project", MouseEvent.Button.Right)
+            val failed = awaitText("Reopen")
+            assertTrue("Environment: Unknown" in failed, failed)
+            assertFalse("Complete as successful" in failed, failed)
         }
     }
 
@@ -96,13 +105,37 @@ val mosaicSchedulesCatalogTest by testSuite {
             assertEquals(listOf(profile.rootAgentId), catalog.renamed)
 
             clickText(awaitText("Planning"), "Planning", MouseEvent.Button.Right)
-            clickText(awaitText("Rename"), "Archive")
-            awaitText("Planning", absent = "Rename", ready = { catalog.archived.isNotEmpty() })
-            assertEquals(listOf(builtIn.rootAgentId to true), catalog.archived)
+            clickText(awaitText("Rename"), "Complete as successful")
+            awaitText("Planning", absent = "Rename", ready = { catalog.completions.isNotEmpty() })
+            assertEquals(listOf<Pair<AgentId, AgentCompletionOutcome?>>(builtIn.rootAgentId to AgentCompletionOutcome.Success), catalog.completions)
             clickText(awaitText("Review"), "Review", MouseEvent.Button.Right)
             clickText(awaitText("Rename"), "Delete")
             awaitText("Review", absent = "Rename", ready = { catalog.requestedDelete.isNotEmpty() })
             assertEquals(listOf(profile.rootAgentId), catalog.requestedDelete)
+        }
+    }
+
+    test("copies the raw session number and keeps disabled Delete visibly destructive") {
+        val session = group(8, "Planning", schedule(10, "Morning check"))
+        val catalog = RecordingSchedulesCatalog(session)
+        val copies = mutableListOf<Pair<String, String>>()
+        runMosaicTest {
+            state.size.value = Terminal.Size(90, 28)
+            val screen = setContentAndSnapshot {
+                CatalogScene(catalog, deleteEnabled = { false }) { text, toast ->
+                    copies += terminalClipboardControlSequence(text) to toast
+                }
+            }
+            clickText(screen, "Planning", MouseEvent.Button.Right)
+            val menu = awaitText("Copy session ID")
+            val colored = draw().render(AnsiLevel.TRUECOLOR, false)
+            assertTrue(colored.lines().any { "38;2;171;31;47" in it && "Delete" in it }, colored)
+            clickText(menu, "Delete")
+            awaitText("Copy session ID")
+            assertTrue(catalog.requestedDelete.isEmpty())
+            clickText(menu, "Copy session ID")
+            awaitText("Planning", absent = "Copy session ID", ready = { copies.isNotEmpty() })
+            assertEquals(listOf("\u001B]52;c;OA==\u0007" to "Session ID copied"), copies)
         }
     }
 
@@ -179,12 +212,20 @@ val mosaicSchedulesCatalogTest by testSuite {
 }
 
 @Composable
-private fun CatalogScene(catalog: SchedulesCatalogViewModel) {
+private fun CatalogScene(
+    catalog: SchedulesCatalogViewModel,
+    deleteEnabled: (AgentId) -> Boolean = { true },
+    onCopyId: ((String, String) -> Unit)? = null,
+) {
     WithMosaicComponentRenderers {
-        TuiPopupHost(Modifier.width(90).height(28)) {
-            val renderer = rememberMosaicSchedulesCatalog(catalog) { throw it }
-            Box(Modifier.width(36).height(24)) { renderer.Content(36) }
-            renderer.Overlays()
+        TuiTheme(colorScheme = TuiTheme.colorScheme.copy(error = Color(171, 31, 47))) {
+            TuiPopupHost(Modifier.width(90).height(28)) {
+                val renderer = rememberMosaicSchedulesSidebar(
+                    catalog, emptyList(), null, onFailure = { throw it }, onCopyId = onCopyId, deleteEnabled = deleteEnabled,
+                )
+                Box(Modifier.width(36).height(24)) { renderer.Content(36) }
+                renderer.Overlays()
+            }
         }
     }
 }
@@ -225,7 +266,7 @@ private fun schedule(
 
 private fun group(id: Int, title: String, vararg items: ScheduleItem): ScheduleSessionGroup = ScheduleSessionGroup(
     AgentId(id), title, expanded = true, running = false, hasPendingAsk = false,
-    archived = false, environmentOnline = true, items = items.toList(),
+    completionStatus = null, environmentOnline = true, items = items.toList(),
 )
 
 private data class ScheduleUpdate(val id: Long, val trigger: ScheduleTriggerSpec?, val description: String?)
@@ -235,7 +276,7 @@ private class RecordingSchedulesCatalog(vararg initial: ScheduleSessionGroup) : 
     private var groups = initial.toList()
     val opened = mutableListOf<AgentId>()
     val renamed = mutableListOf<AgentId>()
-    val archived = mutableListOf<Pair<AgentId, Boolean>>()
+    val completions = mutableListOf<Pair<AgentId, AgentCompletionOutcome?>>()
     val requestedDelete = mutableListOf<AgentId>()
     val deleted = mutableListOf<Long>()
     val updated = mutableListOf<ScheduleUpdate>()
@@ -251,7 +292,7 @@ private class RecordingSchedulesCatalog(vararg initial: ScheduleSessionGroup) : 
         val visible = groups.filter { enabled || !it.archived }
         state.value = state.value.copy(
             groups = if (visible.isEmpty()) emptyList()
-                else listOf(ScheduleEnvironmentGroup("workstation", listOf(ScheduleDirectoryGroup("/workspace", visible)))),
+                else listOf(ScheduleEnvironmentGroup("internal-workstation", listOf(ScheduleDirectoryGroup("/workspace", visible)))),
             showArchived = enabled,
         )
     }
@@ -260,19 +301,15 @@ private class RecordingSchedulesCatalog(vararg initial: ScheduleSessionGroup) : 
     }
     override suspend fun open(rootAgentId: AgentId) { opened += rootAgentId }
     override suspend fun rename(rootAgentId: AgentId) { renamed += rootAgentId }
-    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { this.archived += rootAgentId to archived }
+    override suspend fun setCompletion(rootAgentId: AgentId, outcome: AgentCompletionOutcome?) { completions += rootAgentId to outcome }
     override suspend fun requestDelete(rootAgentId: AgentId) { requestedDelete += rootAgentId }
     override fun clearActionError() { state.value = state.value.copy(actionError = null) }
     override fun submitScheduleMutation(rootAgentId: AgentId, scheduleId: Long, mutation: ScheduleMutation) =
         CompletableDeferred<String?>(value = null).also {
             when (mutation) {
-                is ScheduleMutation.Edit -> updateSchedule(scheduleId, mutation.trigger, mutation.description)
-                ScheduleMutation.Delete -> deleteSchedule(scheduleId)
+                is ScheduleMutation.Edit -> updated += ScheduleUpdate(scheduleId, mutation.trigger, mutation.description)
+                ScheduleMutation.Delete -> deleted += scheduleId
             }
         }
-    override fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) {
-        updated += ScheduleUpdate(scheduleId, trigger, description)
-    }
-    override fun deleteSchedule(scheduleId: Long) { deleted += scheduleId }
     override fun close() = Unit
 }

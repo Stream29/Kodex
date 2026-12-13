@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
 import io.github.stream29.kodex.openai.ContentItem
 import kotlinx.coroutines.CoroutineStart
@@ -35,6 +36,26 @@ private class FakeClock(var currentMs: Long = 1_000_000L) {
 val inMemoryTurnStoreTest by testSuite(
     testConfig = TestConfig.testScope(isEnabled = false),
 ) {
+    test("active lease snapshot matches per-agent observations at the deadline") {
+        val clock = FakeClock()
+        InMemoryTurnStore(nowMs = clock::now).use { store ->
+            val ids = (1..1_000).map(::AgentId)
+            val expired = ids.first()
+            val running = ids.last()
+            val lease = TurnLeaseId("lease")
+            val deadline = store.startTurn(expired, lease).deadlineEpochMs
+            clock.advance(1)
+            store.startTurn(running, lease)
+            store.signalCancel(running, lease)
+            clock.currentMs = deadline
+            assertEquals(setOf(running), ids.filter { store.getTurnState(it) is TurnState.Active }.toSet())
+            assertEquals(setOf(running), store.listActiveAgents())
+            assertEquals(setOf(running), store.listActiveAgents(ids))
+            assertEquals(emptySet(), store.listActiveAgents(listOf(expired)))
+            assertEquals(emptySet(), store.listActiveAgents(emptyList()))
+        }
+    }
+
     test("fingerprint deduplication ignores queue observations and survives dequeue") {
         InMemoryTurnStore().use { TurnStoreContractTests.testAdmissionFingerprint(it) }
     }

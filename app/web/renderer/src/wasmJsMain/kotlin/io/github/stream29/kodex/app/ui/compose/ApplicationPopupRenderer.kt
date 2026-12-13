@@ -13,6 +13,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.paneTitle
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.app.application.contract.FrontendToastHost
+import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.ui.compose.EditorDialog as Dialog
 import io.github.stream29.kodex.app.sessiondelete.SessionDeleteContent
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
@@ -31,16 +33,19 @@ import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryContent
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.github.stream29.kodex.utils.externalurl.OpenExternalUrlResult
 import io.github.stream29.kodex.utils.externalurl.openExternalUrl
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
 
 @Composable
 internal fun rememberComposeApplicationPopupRenderer(
     browserSession: BrowserSessionDisplay? = null,
+    onOperationFailure: (Throwable) -> Unit = { throw it },
     openExternalUrl: suspend (String) -> Boolean,
 ): ApplicationPopupRenderer {
     val open = rememberUpdatedState(openExternalUrl)
-    val settings = rememberComposeSettingsRootRenderer(browserSession)
+    val settings = rememberComposeSettingsRootRenderer(browserSession, onOperationFailure)
     val directory = rememberComposeDirectoryPickerRenderer()
     return remember(open, settings, directory) { ComposeApplicationPopups(open, settings, directory) }
 }
@@ -101,6 +106,24 @@ internal suspend fun copyBrowserText(value: String): Boolean =
     suspendCancellableCoroutine { continuation ->
         copyWebClipboard(value) { ok -> if (continuation.isActive) continuation.resume(ok) }
     }
+
+@Composable
+internal fun rememberBrowserIdCopy(
+    toastHost: FrontendToastHost?,
+    writeText: suspend (String) -> Boolean = ::copyBrowserText,
+): (String, String) -> Unit {
+    val scope = rememberCoroutineScope()
+    val write = rememberUpdatedState(writeText)
+    return remember<(String, String) -> Unit>(scope, toastHost) {
+        { text, copied ->
+            // Start the Clipboard API call in the input dispatch to preserve browser user activation.
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                if (write.value(text)) toastHost?.show(copied, FrontendToastSeverity.Info)
+                else toastHost?.show("Could not copy ID", FrontendToastSeverity.Error)
+            }
+        }
+    }
+}
 
 @JsFun(
     """(value, done) => {

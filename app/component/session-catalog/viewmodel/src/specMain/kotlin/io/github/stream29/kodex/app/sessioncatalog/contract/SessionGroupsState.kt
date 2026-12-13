@@ -57,6 +57,7 @@ public data class SessionCatalogRow(
     public val clientConfigId: String? = null,
     public val environmentDisplayName: String? = null,
     public val completionStatus: AgentCompletionOutcome? = AgentCompletionOutcome.Success.takeIf { archived },
+    public val isChild: Boolean = false,
 ) {
     public val completionLabel: String? get() = when (completionStatus) {
         AgentCompletionOutcome.Success -> "Completed"
@@ -65,15 +66,12 @@ public data class SessionCatalogRow(
     }
     /** For display only. Actions and keys must use [rootAgentId]. */
     public val displayId: Int get() = rootAgentId.value
-    public val title: String get() = name?.takeIf { it.isNotBlank() } ?: "Session $displayId"
+    public val title: String get() = name?.takeIf { it.isNotBlank() } ?: if (isChild) "Agent #$displayId" else "Session $displayId"
     /** Row-only display projection: hides relative updated time while the session is running. */
     public val visibleUpdatedAt: Instant? get() = if (running) null else updatedAt
-    public val environmentDisplayLabel: String?
-        get() = environmentDisplayName?.takeIf(String::isNotBlank)
-            ?: environmentId.takeIf(String::isNotBlank)?.let { if (EnvironmentUuid.matches(it)) "${it.take(8)}…" else it }
+    public val environmentDisplayLabel: String
+        get() = environmentDisplayName?.takeIf(String::isNotBlank) ?: "Unknown"
 }
-
-private val EnvironmentUuid = Regex("[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 
 public data class SessionGroupFocus(public val key: SessionGroupKey?, public val rootAgentId: AgentId)
 
@@ -84,15 +82,34 @@ public data class SessionGroupsState(
     public val groups: List<UnifiedSessionGroupSummary>? = null,
     public val pages: Map<SessionGroupKey, SessionGroupRows> = emptyMap(),
     public val manualExpansion: Map<SessionGroupKey, Boolean> = emptyMap(),
-    public val expandedLimitGroups: Set<SessionGroupKey> = emptySet(),
+    public val pageLimits: Map<SessionGroupKey, Int> = emptyMap(),
     public val showArchived: Boolean = false,
     public val showScheduled: Boolean = false,
     public val manualEnvironmentExpansion: Map<String, Boolean> = emptyMap(),
+    public val failure: Throwable? = null,
 ) {
-    public val visibleGroups: List<UnifiedSessionGroupSummary>? = groups?.filter {
-        it.hasDefaultVisible || (showArchived && it.hasArchivedOnly) ||
-            (showScheduled && it.hasScheduledOnly) || (showArchived && showScheduled && it.hasArchivedAndScheduled)
-    }
+    public val visibleGroups: List<UnifiedSessionGroupSummary>? = groups?.mapNotNull { summary ->
+        if (summary.partitions.isNotEmpty()) {
+            val visible = summary.partitions.filter { (showArchived || !it.archived) && (showScheduled || !it.scheduled) }
+            summary.takeIf { visible.isNotEmpty() }?.copy(
+                hasRunning = visible.any { it.hasRunning },
+                latestUpdatedAt = visible.mapNotNull { it.latestUpdatedAt }.maxOrNull(),
+            )
+        } else {
+            // A legacy aggregate is safe to display only if none of its partitions are hidden.
+            val visible = summary.hasDefaultVisible || (showArchived && summary.hasArchivedOnly) ||
+                (showScheduled && summary.hasScheduledOnly) ||
+                (showArchived && showScheduled && summary.hasArchivedAndScheduled)
+            val hidden = (!showArchived && summary.hasArchivedOnly) || (!showScheduled && summary.hasScheduledOnly) ||
+                ((!showArchived || !showScheduled) && summary.hasArchivedAndScheduled)
+            summary.takeIf { visible }?.let { if (hidden) it.copy(hasRunning = false, latestUpdatedAt = null) else it }
+        }
+    }?.sortedWith(
+        compareBy<UnifiedSessionGroupSummary> { it.cwd == null }.thenByDescending { it.latestUpdatedAt }
+            .thenBy { it.environmentId }.thenBy { it.cwd },
+    )
+
+    private val visibleKeys = visibleGroups.orEmpty().mapTo(hashSetOf()) { it.key }
 
     public fun isEnvironmentExpanded(environmentId: String, focus: SessionGroupFocus?): Boolean =
         manualEnvironmentExpansion[environmentId] ?: (focus?.key?.environmentId == environmentId ||
@@ -101,10 +118,13 @@ public data class SessionGroupsState(
     public fun isDirectoryExpanded(key: SessionGroupKey, focus: SessionGroupFocus?): Boolean =
         manualExpansion[key] ?: (focus?.key == key || visibleGroups.orEmpty().take(2).any { it.key == key })
 
+    public fun pageLimit(key: SessionGroupKey): Int = pageLimits[key] ?: 5
+
     public fun visibleEntries(key: SessionGroupKey): List<SessionCatalogRow> {
-        if (visibleGroups.orEmpty().none { it.key == key }) return emptyList()
-        val entries = pages[key]?.entries.orEmpty()
-        return if (key in expandedLimitGroups) entries else entries.take(5)
+        if (key !in visibleKeys) return emptyList()
+        return pages[key]?.entries.orEmpty().asSequence()
+            .filter { (showArchived || it.completionStatus == null) && (showScheduled || !it.hasSchedule) }
+            .take(pageLimit(key)).toList()
     }
 }
 
@@ -134,6 +154,9 @@ public data class TasksCatalogState(
     public val showArchived: Boolean = false,
     public val showScheduled: Boolean = false,
     public val manualEnvironmentExpansion: Map<TaskEnvironmentKey, Boolean> = emptyMap(),
+    public val idleLimit: Int = 20,
+    public val hiddenIdleCount: Int = 0,
+    public val failure: Throwable? = null,
 ) {
     public fun isEnvironmentExpanded(key: TaskEnvironmentKey): Boolean =
         manualEnvironmentExpansion[key] ?: true

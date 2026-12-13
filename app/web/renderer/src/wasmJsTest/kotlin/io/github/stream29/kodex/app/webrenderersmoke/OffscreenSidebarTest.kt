@@ -13,7 +13,6 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
@@ -39,7 +38,6 @@ import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.utils.shellclient.Shell
-import io.github.stream29.kodex.utils.shellclient.ShellType
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
@@ -48,7 +46,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.transformWhile
-import kotlinx.io.files.Path
 import kotlin.test.*
 import kotlin.time.Instant
 
@@ -656,7 +653,6 @@ internal open class SidebarTestAgent(
     override fun cancel(): Unit = unused()
     override fun clearPending(): Unit = unused()
     override fun forceCompact(): Unit = unused()
-    override suspend fun rename(name: String): Unit = unused()
     override fun requestHistoryRevert(untilExclusive: Int, expectedGeneration: Long): Long = unused()
     override suspend fun forkHistory(untilExclusive: Int, expectedGeneration: Long): io.github.stream29.kodex.agentstorage.cleanmodels.AgentId = unused()
     override suspend fun revertHistory(untilExclusive: Int, expectedGeneration: Long): Unit = unused()

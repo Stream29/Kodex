@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.CancellationException
@@ -17,6 +18,8 @@ public actual fun SessionGroupsContent(
     focus: SessionGroupFocus?,
     renderer: SessionGroupsRenderer,
     onFailure: (Throwable) -> Unit,
+    onCopyId: ((AgentId) -> Unit)?,
+    onCollapse: (() -> Unit)?,
 ): Unit = key(viewModel) {
     val focused = rememberUpdatedState(focus)
     val failure = rememberUpdatedState(onFailure)
@@ -25,11 +28,14 @@ public actual fun SessionGroupsContent(
     LaunchedEffect(viewModel) { viewModel.observeGroups(snapshotFlow { focused.value }) { failure.value(it) } }
     SessionCatalogPanel(
         "Sessions", remember(state, focus, environments) { state.rows(focus, environments) },
-        state.showArchived, state.showScheduled, viewModel::setShowArchived, viewModel::setShowScheduled,
-        renderer, viewModel, onFailure, viewModel::requestNewSession,
+        state.showArchived, viewModel::setShowArchived, renderer, onFailure, viewModel::open, viewModel::setCompletion,
+        showScheduled = state.showScheduled, onShowScheduled = viewModel::setShowScheduled,
+        onRename = viewModel::rename, onDelete = viewModel::requestDelete, onCopyId = onCopyId,
+        newSession = viewModel::requestNewSession,
         onToggleGroup = { viewModel.toggleGroup(it, focused.value) },
         onToggleEnvironment = { viewModel.toggleEnvironment(it, focused.value) },
-        onToggleLimit = viewModel::toggleLimit,
+        onLimit = { if (it.hiddenCount == null) viewModel.showLess(it.key) else viewModel.showMore(it.key) },
+        onRetry = viewModel::refresh, onCollapse = onCollapse,
         current = { row -> viewModel.state.value.let {
             it.isEnvironmentExpanded(row.environmentId, focused.value) && it.isDirectoryExpanded(row.key, focused.value) &&
                 it.visibleEntries(row.key).any { entry -> entry.rootAgentId == row.entry.rootAgentId }
@@ -38,21 +44,29 @@ public actual fun SessionGroupsContent(
 }
 
 @Composable
-internal fun SessionCatalogPanel(
+public actual fun SessionCatalogPanel(
     title: String,
     rows: List<SessionGroupRow>,
     showArchived: Boolean,
-    showScheduled: Boolean,
     onShowArchived: (Boolean) -> Unit,
-    onShowScheduled: (Boolean) -> Unit,
     renderer: SessionGroupsRenderer,
-    actions: SessionRowActions,
     onFailure: (Throwable) -> Unit,
-    newSession: (suspend (String?, String?) -> Unit)? = null,
-    onToggleGroup: (SessionGroupKey) -> Unit = {},
-    onToggleEnvironment: (String) -> Unit = {},
-    onToggleLimit: (SessionGroupKey) -> Unit = {},
-    onToggleTaskEnvironment: (TaskEnvironmentKey) -> Unit = {},
+    onOpen: suspend (AgentId) -> Unit,
+    onSetCompletion: suspend (AgentId, AgentCompletionOutcome?) -> Unit,
+    showScheduled: Boolean,
+    onShowScheduled: ((Boolean) -> Unit)?,
+    onRename: (suspend (AgentId) -> Unit)?,
+    onDelete: (suspend (AgentId) -> Unit)?,
+    onCopyId: ((AgentId) -> Unit)?,
+    copyIdLabel: String,
+    newSession: (suspend (String?, String?) -> Unit)?,
+    onToggleGroup: (SessionGroupKey) -> Unit,
+    onToggleEnvironment: (String) -> Unit,
+    onLimit: (SessionGroupRow.Limit) -> Unit,
+    onToggleTaskEnvironment: (TaskEnvironmentKey) -> Unit,
+    onIdleLimit: (SessionGroupRow.IdleLimit) -> Unit,
+    onRetry: () -> Unit,
+    onCollapse: (() -> Unit)?,
     current: (SessionGroupRow.Entry) -> Boolean,
 ) {
     val scope = rememberCoroutineScope()
@@ -70,11 +84,11 @@ internal fun SessionCatalogPanel(
         rows, title, showArchived, showScheduled, onShowArchived, onShowScheduled,
         newSession?.let { action -> { runCommand { action(null, null) } } },
         onToggleGroup, { key -> runCommand { newSession?.invoke(key.environmentId, key.cwd) } },
-        onToggleLimit,
-        { row -> runCommand { if (isCurrent(row)) { menu = null; actions.open(row.entry.rootAgentId) } } },
+        onLimit,
+        { row -> runCommand { if (isCurrent(row)) { menu = null; onOpen(row.entry.rootAgentId) } } },
         { row, origin -> if (origin.isPlaced && isCurrent(row)) menu = SessionGroupMenu(row.entry.rootAgentId, origin) },
         onToggleEnvironment, { id -> runCommand { newSession?.invoke(id, null) } },
-        onToggleTaskEnvironment,
+        onToggleTaskEnvironment, onIdleLimit, onRetry, onCollapse,
     )
     menu?.let { captured ->
         val row = rows.firstNotNullOfOrNull { (it as? SessionGroupRow.Entry)?.takeIf { row -> row.entry.rootAgentId == captured.id } }
@@ -88,10 +102,14 @@ internal fun SessionCatalogPanel(
                 runCommand { if (isCurrent(row)) command(row.entry.rootAgentId) }
             }
             renderer.ContextMenu(row, captured.origin, ::dismiss,
-                onRename = { consume(actions::rename) },
-                onToggleArchived = { consume { actions.setArchived(it, !row.entry.archived) } },
-                onCompleteFailed = { consume(actions::completeFailed) },
-                onDelete = if (canDeleteSession(row.entry.running)) ({ consume(actions::requestDelete) }) else null,
+                onRename = onRename?.let { action -> { consume(action) } },
+                onDelete = onDelete?.let { action -> { if (canDeleteSession(row.entry.running)) consume(action) } },
+                deleteEnabled = canDeleteSession(row.entry.running),
+                onCopyId = onCopyId?.let { copy -> { id -> if (id == row.entry.rootAgentId) consume { copy(it) } } },
+                copyIdLabel = copyIdLabel,
+                onSetCompletion = { id, outcome ->
+                    if (id == row.entry.rootAgentId) consume { onSetCompletion(it, outcome) }
+                },
             )
         }
     }

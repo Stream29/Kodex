@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.unit.dp
@@ -24,7 +25,11 @@ import io.github.stream29.kodex.app.application.contract.RenameSessionPopupViewM
 import io.github.stream29.kodex.app.sessionrename.createSessionRenameViewModel
 import io.github.stream29.kodex.app.sessionrename.contract.SessionRenameViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
+import io.github.stream29.kodex.app.ui.UiAction
+import io.github.stream29.kodex.app.ui.UiActions
 import io.github.stream29.kodex.app.ui.compose.*
+import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogPanel
+import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
 import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexMenuAction
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexMenuOpening
@@ -36,6 +41,37 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 
 val offscreenApplicationOverlaysTest by testSuite {
+    test("catalog menu dismissal cannot steal focus from the root dialog its action opened") { offscreenTest {
+        var dialog by mutableStateOf(false)
+        val entry = catalogFixtureRow(AgentId(88), "Dialog source")
+        val scene = OffscreenScene.create {
+            val focusManager = LocalFocusManager.current
+            CompositionLocalProvider(LocalSidebarFocusRestoreAllowed provides { !dialog }) {
+                SessionCatalogPanel(
+                    "Sessions", listOf(SessionGroupRow.Entry(null, entry, false)), false, {},
+                    rememberComposeSessionGroupsRenderer(), { throw it }, onOpen = {}, onSetCompletion = { _, _ -> },
+                    onRename = {
+                        dialog = true
+                        focusManager.clearFocus()
+                    }, current = { true },
+                )
+                if (dialog) ApplicationDialog("Rename root", { dialog = false }) {
+                    UiActions { UiAction("Dismiss dialog", { dialog = false }, autoFocus = true) }
+                }
+            }
+        }
+        try {
+            scene.settle { scene.hasText("Dialog source") }
+            scene.contextText("Dialog source")
+            scene.settle { scene.overlayTextFocused("Rename") && scene.overlayTextFocused("Dialog source") }
+            scene.click("Rename")
+            scene.settle { !scene.hasText("Rename") && scene.overlayTextFocused("Dismiss dialog") }
+            scene.advance()
+            assertTrue(scene.overlayTextFocused("Dismiss dialog"))
+            assertFalse(scene.overlayTextFocused("Dialog source"))
+        } finally { scene.close() }
+    } }
+
     test("ACP Index mutating actions require a ready idle binding and recheck retained callbacks") { offscreenTest {
         val firstIndex = IndexRenderFixture(listOf(3))
         val otherIndex = IndexRenderFixture(listOf(3))

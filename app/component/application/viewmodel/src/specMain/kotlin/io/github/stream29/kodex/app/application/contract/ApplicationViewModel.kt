@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.application.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 import io.github.stream29.kodex.app.agent.contract.ExecutionSettingsEditor
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -74,15 +75,15 @@ public interface ApplicationViewModel : AutoCloseable {
     public val popup: StateFlow<ApplicationPopupState>
 
     /**
-     * Opens or reuses one Session child, unarchives it, and selects its tab.
+     * Opens or reuses one Session child and selects its tab without changing persisted completion.
      * @throws IllegalStateException if the Application is closed or the registry
      * violates stable-handle reuse.
-     * @throws Exception if opening/unarchiving fails; navigation remains unchanged.
+     * @throws Exception if opening fails; navigation remains unchanged.
      * @throws kotlinx.coroutines.CancellationException if the caller is cancelled.
      */
     public suspend fun openSession(rootAgentId: AgentId): PersistedSessionViewModel
 
-    /** Opens or reuses an exact Agent, with no Session archive/unarchive side effect. */
+    /** Opens or reuses an exact Agent without changing persisted completion. */
     public suspend fun openAgent(agentId: AgentId): AgentTabViewModel
 
     /** Validates the exact creation row both before and after opening its child. */
@@ -141,13 +142,16 @@ public interface ApplicationViewModel : AutoCloseable {
     public suspend fun closeTab(target: AgentTabViewModel): Boolean
 
     /**
-     * Archives one exact persisted child and closes its tab after Archive succeeds.
-     * Returns false when [target] is no longer owned; Archive is not Stop or Delete.
+     * Completes an exact owned root or subagent and closes its tab only after completion succeeds.
+     * Returns false when [target] is no longer owned.
      * @throws IllegalStateException if the Application is closed.
-     * @throws Exception if archive or local release fails.
+     * @throws Exception if completion or local release fails.
      * @throws kotlinx.coroutines.CancellationException if caller waiting is cancelled.
      */
-    public suspend fun closeAndArchiveSession(target: PersistedSessionViewModel): Boolean
+    public suspend fun completeAndCloseAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean
+
+    /** Reopens an exact owned Agent. Neither success nor failure releases the current binding. */
+    public suspend fun reopenAgent(target: AgentTabViewModel): Boolean
 
     /**
      * Submits the singleton's exact composer revision, then appends/selects the result.
@@ -214,15 +218,19 @@ public interface ApplicationViewModel : AutoCloseable {
         target: PersistedSessionViewModel,
     ): ApplicationPopupState.RenameSession
 
+    /** True unless an open tab in this root's subtree holds an active Turn. */
+    public fun canDeleteOpenRoot(rootAgentId: AgentId): Boolean
+
     /**
-     * Opens a Delete child for the captured persisted index, even without an open tab.
+     * Opens a Delete child for the captured persisted index, even without an open root tab.
+     * Returns null if an open tab in the subtree holds an active Turn.
      * @throws IllegalStateException if the Application is closed.
      * @throws Exception if child creation fails, preserving the current popup.
      * @throws kotlinx.coroutines.CancellationException if cancelled during admission.
      */
     public suspend fun openDeleteSessionPopup(
         rootAgentId: AgentId,
-    ): ApplicationPopupState.DeleteSession
+    ): ApplicationPopupState.DeleteSession?
 
     /** Opens Delete only for the captured root tab, not for a same-index replacement. */
     public suspend fun openDeleteSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.DeleteSession?

@@ -5,15 +5,20 @@ import com.jakewharton.mosaic.focus.focusCursor
 import com.jakewharton.mosaic.focus.focusable
 import com.jakewharton.mosaic.layout.background
 import com.jakewharton.mosaic.layout.height
+import com.jakewharton.mosaic.layout.onPlaced
+import com.jakewharton.mosaic.layout.onPointerEvent
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
+import com.jakewharton.mosaic.terminal.MouseEvent
 import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
-import io.github.stream29.kodex.app.application.contract.ApplicationTab
+import com.jakewharton.mosaic.ui.unit.IntSize
+import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
 import io.github.stream29.kodex.cli.app.ApplicationTabBarProjection
+import io.github.stream29.kodex.cli.app.ApplicationTabBarContent
 import io.github.stream29.kodex.cli.app.ApplicationTabMenuTarget
 import io.github.stream29.kodex.cli.components.*
 import io.github.stream29.kodex.utils.terminaltext.terminalCellWidth
@@ -23,6 +28,7 @@ import kotlinx.coroutines.launch
 @Composable
 public actual fun MosaicApplicationTabBar(
     viewModel: ApplicationViewModel,
+    navigation: ApplicationNavigationState,
     tabs: ApplicationTabBarProjection,
     columns: Int,
     onOperationFailure: (Throwable) -> Unit,
@@ -30,44 +36,18 @@ public actual fun MosaicApplicationTabBar(
 ) {
     val scope = rememberCoroutineScope()
     val report by rememberUpdatedState(onOperationFailure)
-    val projection by rememberUpdatedState(tabs)
-    fun targetFor(identity: SessionTabIdentity): ApplicationTab? =
-        projection.applicationTargetFor(identity)?.takeIf { target -> viewModel.navigation.value.tabs.any { it === target } }
     val runningFrame = rememberRunningIndicatorFrame(tabs.state.tabs.any { it.running })
-    SessionTabBarContent(
-        tabs.state,
-        object : SessionTabBarCallbacks {
-            override val leadingAction: @Composable () -> Unit = {
-                TuiButton("+", onClick = {
-                    scope.launch {
-                        try { viewModel.openNewSession() }
-                        catch (cancelled: CancellationException) { throw cancelled }
-                        catch (failure: Exception) { report(failure) }
-                    }
-                })
-            }
-            override fun select(identity: SessionTabIdentity) {
-                val target = targetFor(identity) ?: return
+    ApplicationTabBarContent(
+        viewModel, navigation, tabs, rememberMosaicSessionTabBarRenderer(columns, runningFrame),
+        onOperationFailure, onOpenTabMenu,
+        leadingAction = {
+            TuiButton("+", onClick = {
                 scope.launch {
-                    try {
-                        when (target) {
-                            is ApplicationTab.BuiltInAgent -> viewModel.selectTab(target.tab)
-                        }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (failure: Throwable) {
-                        report(failure)
-                    }
+                    try { viewModel.openNewSession() }
+                    catch (cancelled: CancellationException) { throw cancelled }
+                    catch (failure: Exception) { report(failure) }
                 }
-            }
-        },
-        rememberMosaicSessionTabBarRenderer(columns, runningFrame),
-        onOpenTabMenu = { request ->
-            when (val target = targetFor(request.identity)) {
-                is ApplicationTab.BuiltInAgent ->
-                    onOpenTabMenu(ApplicationTabMenuTarget(target.tab, request.label, request.placement))
-                null -> Unit
-            }
+            })
         },
     )
 }
@@ -128,17 +108,52 @@ private class MosaicSessionTabBarRenderer(
     @Composable
     override fun Tab(
         tab: SessionTabPresentation, selected: Boolean, first: Boolean,
-        onSelect: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,
+        onSelect: () -> Unit, onClose: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,
     ) {
         if (!first) Text(" ")
         val anchor = rememberTuiPopupAnchor()
-        TuiButton(
-            label = terminalTabLabel(tab, runningIndicatorFrame.value),
-            modifier = Modifier.background(SessionTopBarBackground).tuiPopupAnchor(anchor),
-            color = SessionForeground, selected = selected, onClick = onSelect,
-            onSecondaryClick = { position -> onMenu(MosaicSessionTabMenuPlacement(anchor, position)) },
-        )
+        val closeAnchor = rememberTuiPopupAnchor()
+        val interaction = remember { TabPointerInteraction() }
+        Row(
+            Modifier.background(SessionTopBarBackground)
+                .onPlaced { interaction.size = it.size }
+                .onPointerEvent { event ->
+                    when {
+                        event.type == MouseEvent.Type.Press && event.button == MouseEvent.Button.Middle -> {
+                            interaction.middlePressed = true
+                            true
+                        }
+                        event.type == MouseEvent.Type.Drag && interaction.middlePressed -> true
+                        event.type == MouseEvent.Type.Release && interaction.middlePressed -> {
+                            interaction.middlePressed = false
+                            if (event.position.x in 0 until interaction.size.width &&
+                                event.position.y in 0 until interaction.size.height
+                            ) onClose()
+                            true
+                        }
+                        else -> false
+                    }
+                },
+        ) {
+            TuiButton(
+                label = terminalTabLabel(tab, runningIndicatorFrame.value),
+                modifier = Modifier.tuiPopupAnchor(anchor),
+                color = SessionForeground, selected = selected, onClick = onSelect,
+                onSecondaryClick = { position -> onMenu(MosaicSessionTabMenuPlacement(anchor, position)) },
+            )
+            TuiButton(
+                label = "×",
+                modifier = Modifier.tuiPopupAnchor(closeAnchor),
+                color = SessionForeground, selected = selected, onClick = onClose,
+                onSecondaryClick = { position -> onMenu(MosaicSessionTabMenuPlacement(closeAnchor, position)) },
+            )
+        }
     }
+}
+
+private class TabPointerInteraction {
+    var size = IntSize(0, 0)
+    var middlePressed = false
 }
 
 private fun terminalTabLabel(tab: SessionTabPresentation, frame: String): String =
@@ -160,7 +175,7 @@ internal fun ScrollState.ensureSessionTabRangeVisible(bounds: SessionTabBounds) 
 }
 
 private const val MaximumTabLabelColumns: Int = 20
-private const val TabBracketsColumns: Int = 2
+private const val TabBracketsColumns: Int = 5 // Label brackets plus [×].
 private const val TabSpacingColumns: Int = 1
 private const val LeadingActionColumns: Int = 4
 

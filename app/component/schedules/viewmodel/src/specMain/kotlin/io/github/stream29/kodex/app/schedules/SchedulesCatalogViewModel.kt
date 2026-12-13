@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.schedules
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRowActions
 import kotlinx.coroutines.CoroutineScope
@@ -26,10 +27,18 @@ public data class ScheduleSessionGroup(
     public val expanded: Boolean,
     public val running: Boolean,
     public val hasPendingAsk: Boolean,
-    public val archived: Boolean,
+    public val completionStatus: AgentCompletionOutcome?,
     public val environmentOnline: Boolean,
     public val items: List<ScheduleItem>,
+    public val createdAt: Instant? = null,
+    public val updatedAt: Instant? = null,
 ) {
+    public val archived: Boolean get() = completionStatus != null
+    public val completionLabel: String? get() = when (completionStatus) {
+        AgentCompletionOutcome.Success -> "Completed"
+        AgentCompletionOutcome.Failure -> "Failed"
+        null -> null
+    }
     public val scheduleCount: Int get() = items.size
 }
 
@@ -85,8 +94,6 @@ public interface SchedulesCatalogViewModel : SessionRowActions, AutoCloseable {
      * is the full failure diagnostic for this request. Only live snapshots change the rows.
      */
     public fun submitScheduleMutation(rootAgentId: AgentId, scheduleId: Long, mutation: ScheduleMutation): Deferred<String?>
-    public fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?)
-    public fun deleteSchedule(scheduleId: Long)
 }
 
 public expect fun createSchedulesCatalogViewModel(

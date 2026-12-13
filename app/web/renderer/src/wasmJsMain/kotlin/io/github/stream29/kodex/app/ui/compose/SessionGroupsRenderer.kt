@@ -44,6 +44,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.canStartSessionIn
@@ -67,15 +69,20 @@ internal fun Modifier.sidebarTreeGuides(depth: Int, color: Color): Modifier = dr
 }
 
 @Composable
-internal fun rememberComposeSessionGroupsRenderer(endControlInset: Dp = 0.dp): SessionGroupsRenderer {
+internal fun rememberComposeSessionGroupsRenderer(
+    endControlInset: Dp = 0.dp,
+    runningRootAgentIds: Set<AgentId> = emptySet(),
+): SessionGroupsRenderer {
     val scope = rememberCoroutineScope()
     val inset = rememberUpdatedState(endControlInset)
-    return remember(scope) { ComposeSessionGroupsRenderer(RowMenuFocusRestoration(scope), inset) }
+    val runningRoots = rememberUpdatedState(runningRootAgentIds)
+    return remember(scope) { ComposeSessionGroupsRenderer(RowMenuFocusRestoration(scope), inset, runningRoots) }
 }
 
 private class ComposeSessionGroupsRenderer(
     private val restoration: RowMenuFocusRestoration,
     private val endControlInset: State<Dp>,
+    private val runningRoots: State<Set<AgentId>>,
 ) : SessionGroupsRenderer {
     private val groupHover = mutableStateOf<Any?>(null)
 
@@ -86,16 +93,19 @@ private class ComposeSessionGroupsRenderer(
         showArchived: Boolean,
         showScheduled: Boolean,
         onShowArchived: (Boolean) -> Unit,
-        onShowScheduled: (Boolean) -> Unit,
+        onShowScheduled: ((Boolean) -> Unit)?,
         onNewSession: (() -> Unit)?,
         onToggleGroup: (SessionGroupKey) -> Unit,
         onNewInGroup: (SessionGroupKey) -> Unit,
-        onToggleLimit: (SessionGroupKey) -> Unit,
+        onLimit: (SessionGroupRow.Limit) -> Unit,
         onOpen: (SessionGroupRow.Entry) -> Unit,
         onContextMenu: (SessionGroupRow.Entry, SessionCatalogMenuOrigin) -> Unit,
         onToggleEnvironment: (String) -> Unit,
         onNewInEnvironment: (String) -> Unit,
         onToggleTaskEnvironment: (TaskEnvironmentKey) -> Unit,
+        onIdleLimit: (SessionGroupRow.IdleLimit) -> Unit,
+        onRetry: () -> Unit,
+        onCollapse: (() -> Unit)?,
     ) {
         val fallback = remember { FocusRequester() }
         val colors = MaterialTheme.colorScheme
@@ -107,11 +117,17 @@ private class ComposeSessionGroupsRenderer(
                 SidebarFilterOptions(
                     "$title options", if (onNewSession == null) fallback else remember { FocusRequester() },
                     restoration, onOpen = { groupHover.value = null },
-                    filters = listOf(
-                        SidebarFilter("Show archived", showArchived, onShowArchived),
-                        SidebarFilter("Show scheduled", showScheduled, onShowScheduled),
-                    ),
+                    filters = buildList {
+                        add(SidebarFilter("Show archived", showArchived, onShowArchived))
+                        onShowScheduled?.let { add(SidebarFilter("Show scheduled", showScheduled, it)) }
+                    },
                 )
+                if (onCollapse != null) {
+                    ToolWindowIconButton(
+                        "Collapse ${if (title == "Subagents") "right" else "left"} sidebar",
+                        ToolWindowIcon.Collapse, onCollapse,
+                    )
+                }
             }
             LazyColumn(
                 Modifier.weight(1f).fillMaxWidth(),
@@ -122,6 +138,9 @@ private class ComposeSessionGroupsRenderer(
                     when (row) {
                         SessionGroupRow.Loading -> CatalogListNotice(if (title == "Tasks") "Loading tasks…" else "Loading sessions…")
                         SessionGroupRow.Empty -> CatalogListNotice(if (title == "Tasks") "No tasks" else "No persisted sessions")
+                        is SessionGroupRow.Notice -> CatalogListNotice(row.message)
+                        is SessionGroupRow.Failed -> CatalogListNotice(row.message, failed = true)
+                        SessionGroupRow.Retry -> CompactTextButton(onRetry, Modifier.padding(start = 8.dp)) { Text("Retry") }
                         is SessionGroupRow.TaskHeader -> TaskGroupHeading(row.title, row.count, endControlInset.value)
                         is SessionGroupRow.EnvironmentHeader -> SessionEnvironmentHeader(
                             row, onToggleEnvironment, onNewInEnvironment, endControlInset.value,
@@ -162,11 +181,12 @@ private class ComposeSessionGroupsRenderer(
                                 .sidebarTreeGuides(depth = 2, color = colors.outline)
                                 .padding(start = SidebarLevel3Indent, end = endControlInset.value),
                         ) {
-                            CompactTextButton(
-                                { onToggleLimit(row.key) }, Modifier.fillMaxWidth(),
-                            ) {
-                                Text(row.hiddenCount?.let { "Show more ($it)" } ?: "Show less", Modifier.weight(1f))
-                            }
+                            CatalogLimitButton(row.hiddenCount) { onLimit(row) }
+                        }
+                        is SessionGroupRow.IdleLimit -> Box(
+                            Modifier.fillMaxWidth().padding(start = SidebarLevel2Indent, end = endControlInset.value),
+                        ) {
+                            CatalogLimitButton(row.hiddenCount) { onIdleLimit(row) }
                         }
                     }
                 }
@@ -179,23 +199,33 @@ private class ComposeSessionGroupsRenderer(
         row: SessionGroupRow.Entry,
         origin: SessionCatalogMenuOrigin,
         onDismiss: () -> Unit,
-        onRename: () -> Unit,
-        onToggleArchived: () -> Unit,
-        onCompleteFailed: () -> Unit,
+        onRename: (() -> Unit)?,
         onDelete: (() -> Unit)?,
+        deleteEnabled: Boolean,
+        onCopyId: ((AgentId) -> Unit)?,
+        copyIdLabel: String,
+        onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
     ) = CatalogContextMenu(
-        row.entry, origin, restoration, onDismiss, onToggleArchived, onDelete,
-        onRename = onRename, mayRestore = LocalSidebarFocusRestoreAllowed.current, onCompleteFailed = onCompleteFailed,
+        row, origin, restoration, onDismiss, onRename, onDelete, deleteEnabled && row.entry.rootAgentId !in runningRoots.value,
+        onCopyId, copyIdLabel, onSetCompletion,
     )
 
 }
 
 @Composable
-internal fun CatalogListNotice(text: String) {
+internal fun CatalogListNotice(text: String, failed: Boolean = false) {
     Text(
         text, Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-        color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall,
+        color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.bodySmall,
     )
+}
+
+@Composable
+private fun CatalogLimitButton(hiddenCount: Int?, onClick: () -> Unit) {
+    CompactTextButton(onClick, Modifier.fillMaxWidth()) {
+        Text(hiddenCount?.let { "Show more ($it)" } ?: "Show less", Modifier.weight(1f))
+    }
 }
 
 @Composable
@@ -480,11 +510,12 @@ internal fun SidebarFilterOptions(
         fun isPlaced() = bounds?.let { it.width > 0 && it.height > 0 } == true
         fun dismiss() { if (opening === request) opening = null }
         val placed = isPlaced()
-        restoration.Track(request, fallback, LocalSidebarFocusRestoreAllowed.current, ::isPlaced)
+        restoration.Track(request, null, LocalSidebarFocusRestoreAllowed.current, rowFocus = fallback, isValid = ::isPlaced)
         LaunchedEffect(request, placed) { if (!placed) dismiss() }
         if (placed) {
-            CatalogMenuPopup(request, checkNotNull(bounds), point = null, onDismiss = ::dismiss) { first ->
-                filters.forEachIndexed { index, filter ->
+            CatalogMenuPopup(request, checkNotNull(bounds), point = null, onDismiss = ::dismiss,
+                enabledKeys = filters.map { it.label }) { focus ->
+                filters.forEach { filter ->
                     CompactTextButton(
                         onClick = {
                             if (opening === request && isPlaced()) {
@@ -493,7 +524,7 @@ internal fun SidebarFilterOptions(
                             }
                         },
                         modifier = Modifier.fillMaxWidth()
-                            .then(if (index == 0) Modifier.focusRequester(first) else Modifier)
+                            .then(focus(filter.label))
                             .semantics {
                                 role = Role.Checkbox
                                 toggleableState = if (filter.checked) ToggleableState.On else ToggleableState.Off
@@ -514,11 +545,15 @@ private fun SessionGroupRow.lazyKey(): String {
     return when (this) {
         SessionGroupRow.Loading -> "loading"
         SessionGroupRow.Empty -> "empty"
+        is SessionGroupRow.Notice -> "notice"
+        is SessionGroupRow.Failed -> "failed"
+        SessionGroupRow.Retry -> "retry"
         is SessionGroupRow.EnvironmentHeader -> "env:$environmentId"
         is SessionGroupRow.TaskEnvironmentHeader -> "taskEnv:${status.name}:${environmentId.length}:$environmentId"
         is SessionGroupRow.Header -> "header:${groupKey(key)}"
         is SessionGroupRow.LoadingEntries -> "loadingEntries:${groupKey(key)}"
-        is SessionGroupRow.Limit -> "limit:${groupKey(key)}"
+        is SessionGroupRow.Limit -> "limit:${groupKey(key)}:${hiddenCount != null}"
+        is SessionGroupRow.IdleLimit -> "idleLimit:${hiddenCount != null}"
         is SessionGroupRow.Entry -> "entry:${entry.rootAgentId}"
         is SessionGroupRow.TaskHeader -> "task:${status.name}"
     }

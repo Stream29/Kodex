@@ -199,9 +199,6 @@ public object GlobalBusinessRoutes {
         errors = arrayOf(INVALID_REQUEST))
         .post(EnvironmentConnectRequest.serializer(), EnvironmentConnectCommand.serializer(), W)
     // Root-session workspace refresh still uses this signal, separately from the unified catalog.
-    public val getSessionGroupsNonceFlow: BusinessHttpRoute<Unit, Unit, Long> =
-        g("G39", GlobalBusiness::getSessionGroupsNonceFlow, "/session-groups/changes", Global)
-        .watch(noUrl, Long.serializer())
     public val isRootAgent: BusinessHttpRoute<BusinessParameters.Agent, Unit, Boolean> =
         g("G43", GlobalBusiness::isRootAgent, "/agents/{agentId}/is-root", PersistentAgent)
         .get(agentUrl, Boolean.serializer(), Q)
@@ -297,16 +294,17 @@ public object GlobalBusinessRoutes {
             legacy = null, errors = arrayOf(INVALID_REQUEST))
         .post(UnifiedSessionGroupQuery.serializer(), UnifiedSessionGroupPage.serializer(), QX)
     public val listTaskSessions: BusinessHttpRoute<Unit, UnifiedTasksQuery, UnifiedTasksSnapshot> =
-        g("G86", GlobalBusiness::listTaskSessions, "/session-catalog/tasks/query", Global, legacy = null)
+        g("G86", GlobalBusiness::listTaskSessions, "/session-catalog/tasks/query", Global,
+            legacy = null, errors = arrayOf(INVALID_REQUEST))
         .post(UnifiedTasksQuery.serializer(), UnifiedTasksSnapshot.serializer(), QX)
     public val unifiedSessionCatalogNonce: BusinessHttpRoute<Unit, Unit, Long> =
         g("G87", GlobalBusiness::unifiedSessionCatalogNonce, "/session-catalog/changes", Global, legacy = null)
         .watch(noUrl, Long.serializer())
 
-    public val listSubagents: BusinessHttpRoute<BusinessParameters.Agent, Unit, SubagentsSnapshot> =
+    public val listSubagents: BusinessHttpRoute<BusinessParameters.Agent, SubagentsQuery, SubagentsSnapshot> =
         g("G106", GlobalBusiness::listSubagents, "/session-catalog/agents/{agentId}/subagents", Global,
-            legacy = null, errors = arrayOf(AGENT_NOT_FOUND))
-        .get(agentUrl, SubagentsSnapshot.serializer(), QX)
+            legacy = null, errors = arrayOf(AGENT_NOT_FOUND, INVALID_REQUEST))
+        .post(agentUrl, SubagentsQuery.serializer(), SubagentsSnapshot.serializer(), QX)
 
     // G107–G109 target the requested environment directly; no workspace root is sent.
     public val listWorkspaceEntries: BusinessHttpRoute<Unit, WorkspaceEntriesQuery, WorkspaceEntriesResult> =
@@ -380,7 +378,7 @@ public object GlobalBusinessRoutes {
         startOAuthAttempt, reportFrontendError, cancelOAuthAttempt,
         getMcpServers, getMcpServersFlow, setMcpServerEnabled, reconnectMcpServer, logoutMcpServer,
         getEnvironments, getEnvironmentsFlow, revokeEnvironment, renameEnvironment, createEnvironmentConnectCommand,
-        getSessionGroupsNonceFlow, isRootAgent,
+        isRootAgent,
         spawnSession, queryAgentSql, getAgentSqlSchema, deleteSchedule,
         forkAgentHistory, deleteSession,
         spawnEnvironmentTerminal, listEnvironmentTerminals, getEnvironmentTerminalDetails, readEnvironmentTerminalOutput,

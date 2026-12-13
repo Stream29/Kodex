@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.session.contract.*
@@ -28,7 +29,7 @@ val sessionTreeCliViewModelTest by testSuite {
             assertSame(target, vm.newSession)
         }
     }
-    test("opening a persisted session reuses its tab and unarchives it") {
+    test("opening a completed session is read-only; explicit reopen keeps the binding") {
         applicationFixture { app, _ ->
             val vm = app.viewModel
             val session = vm.submitTestSession()
@@ -38,13 +39,21 @@ val sessionTreeCliViewModelTest by testSuite {
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
                 catalog.setShowArchived(true)
                 catalog.state.first { it.pages[key]?.entries?.size == 1 }
-                catalog.setArchived(row.rootAgentId, true)
-                val archived = catalog.state.first { it.pages[key]?.entries?.singleOrNull()?.archived == true }
+                catalog.setCompletion(row.rootAgentId, AgentCompletionOutcome.Failure)
+                val archived = catalog.state.first {
+                    it.pages[key]?.entries?.singleOrNull()?.completionStatus == AgentCompletionOutcome.Failure
+                }
                     .pages.getValue(key).entries.single()
+                session.completionStatus.first { it == AgentCompletionOutcome.Failure }
+                val binding = assertNotNull(session.agent.value)
                 vm.openNewSession()
                 catalog.open(archived.rootAgentId)
                 assertSame(session, vm.navigation.value.selectedSession)
+                assertEquals(AgentCompletionOutcome.Failure, session.completionStatus.value)
+                assertTrue(vm.reopenAgent(session))
                 catalog.state.first { it.pages[key]?.entries?.singleOrNull()?.archived == false }
+                session.completionStatus.first { it == null }
+                assertSame(binding, session.agent.value)
                 assertSame(catalog, vm.sessionCatalog)
             }
         }
@@ -53,22 +62,23 @@ val sessionTreeCliViewModelTest by testSuite {
         applicationFixture { app, _ ->
             val vm = app.viewModel
             val session = vm.submitTestSession()
-            assertTrue(vm.closeAndArchiveSession(session))
+            assertTrue(vm.completeAndCloseAgent(session, AgentCompletionOutcome.Success))
             assertEquals(PersistedSessionLifecycleState.Closed, session.lifecycle.value)
             vm.withMountedCatalog { catalog ->
-                val cwd = catalog.state.value.groups!!.single().cwd
-                val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = cwd)
                 catalog.setShowArchived(true)
+                val group = catalog.state.first { it.visibleGroups?.size == 1 }.visibleGroups!!.single()
+                val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = group.cwd)
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
-                assertTrue(row.archived)
+                assertEquals(AgentCompletionOutcome.Success, row.completionStatus)
             }
-            assertFalse(vm.closeAndArchiveSession(session))
+            assertFalse(vm.completeAndCloseAgent(session, AgentCompletionOutcome.Failure))
+            assertFalse(vm.reopenAgent(session))
         }
     }
     test("popup dismissal compares the exact handle") {
         applicationFixture { app, _ ->
-            val first = app.viewModel.openDeleteSessionPopup(AgentId(91))
-            val next = app.viewModel.openDeleteSessionPopup(AgentId(92))
+            val first = assertNotNull(app.viewModel.openDeleteSessionPopup(AgentId(91)))
+            val next = assertNotNull(app.viewModel.openDeleteSessionPopup(AgentId(92)))
             assertFalse(app.viewModel.dismissPopup(first))
             assertSame(next, app.viewModel.popup.value)
             assertTrue(app.viewModel.dismissPopup(next))
@@ -80,7 +90,7 @@ val sessionTreeCliViewModelTest by testSuite {
             val vm = app.viewModel
             val session = vm.submitTestSession()
             vm.openNewSession()
-            val popup = vm.openDeleteSessionPopup(AgentId(92))
+            val popup = assertNotNull(vm.openDeleteSessionPopup(AgentId(92)))
             vm.withMountedCatalog { catalog ->
                 val cwd = session.settings.value.cwd.path
                 val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = cwd)

@@ -64,7 +64,7 @@ public interface PersistedSessionViewModel : AgentSettingsViewModel, AgentTabVie
      * @throws Exception if the timeline/cache/storage/transport read fails.
      * @throws kotlinx.coroutines.CancellationException if caller waiting or owner is cancelled.
      */
-    public suspend fun readCreatedAt(): Instant?
+    override suspend fun readCreatedAt(): Instant?
 
     /**
      * Reads the current timeline's latest timestamp on demand, not a permanent menu cache.
@@ -73,7 +73,7 @@ public interface PersistedSessionViewModel : AgentSettingsViewModel, AgentTabVie
      * @throws Exception if the timeline/cache/storage/transport read fails.
      * @throws kotlinx.coroutines.CancellationException if caller waiting or owner is cancelled.
      */
-    public suspend fun readUpdatedAt(): Instant?
+    override suspend fun readUpdatedAt(): Instant?
 
     /**
      * Closes the owning RPC view first, then the local projection owner, and

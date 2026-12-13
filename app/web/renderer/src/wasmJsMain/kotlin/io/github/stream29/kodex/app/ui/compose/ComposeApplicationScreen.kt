@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -26,6 +27,7 @@ import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
+import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.ui.UiEditorOverlay
 import io.github.stream29.kodex.app.ui.rememberUiEditorFocusHandle
@@ -41,7 +43,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
-import kotlinx.io.files.Path
 import kotlin.math.ceil
 
 @Composable
@@ -103,6 +104,7 @@ private fun GraphicalApplication(
     val composerFocus = key(GraphicalRootOwnerKey(frame.selectedAgent)) { rememberUiEditorFocusHandle() }
     val report by rememberUpdatedState(onOperationFailure)
     val scope = rememberCoroutineScope()
+    val copyId = rememberBrowserIdCopy(viewModel.toastHost)
     val settingsFocus = remember { SettingsEntryFocus() }
     settingsFocus.RestoreOnClose(frame.popup)
     var rightMounted by remember { mutableStateOf(false) }
@@ -165,24 +167,26 @@ private fun GraphicalApplication(
         onOpenIndexMenu = { overlays.openMenu(ApplicationOverlayMenu.Index(rightSide, it)) },
     )
 
-    val popupForFocus = rememberUpdatedState(frame.popup)
     val indexNavigation = rememberApplicationIndexNavigation(viewModel, frame, onOperationFailure)
     Surface(Modifier.fillMaxSize()) {
         CompositionLocalProvider(
             LocalSidebarFocusRestoreAllowed provides {
-                overlays.menu == null && popupForFocus.value == ApplicationPopupState.Closed
+                overlays.menu == null && viewModel.popup.value == ApplicationPopupState.Closed
             },
             LocalHistoryIndexNavigation provides indexNavigation,
             LocalSettingsEntryFocus provides settingsFocus,
         ) {
         Box(Modifier.fillMaxSize()) {
             Column(Modifier.fillMaxSize()) {
-                ComposeApplicationTabBar(
-                    viewModel, frame.tabs,
-                    command = { command(it) },
-                    onOpenTabMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
-                    onOpenSettings = { openSettings { viewModel.openSettingsPopup(null, SettingsPage.General) } },
-                )
+                WorkspaceTopBar({ openSettings { viewModel.openSettingsPopup(null, SettingsPage.General) } }) { tabMaximum ->
+                    ApplicationTabBarContent(
+                        viewModel, frame.navigation, frame.tabs, rememberComposeSessionTabBarRenderer(tabMaximum),
+                        onOperationFailure, onOpenTabMenu = { overlays.openMenu(ApplicationOverlayMenu.Tab(it)) },
+                        leadingAction = {
+                            ToolWindowIconButton("New session", ToolWindowIcon.New, { command { viewModel.openNewSession() } })
+                        },
+                    )
+                }
                 BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().onGloballyPositioned {
                     htmlPlacement.workspaceOrigin = it.positionInRoot()
                 }) {
@@ -326,7 +330,9 @@ private fun GraphicalApplication(
                                 val catalog = viewModel.tasksCatalog
                                 if (catalog != null) {
                                     ComposeTasksCatalog(catalog, frame.navigation.selectedRootAgentId,
-                                        leftControlInset, onOperationFailure)
+                                        leftControlInset, frame.tabs.runningRootAgentIds,
+                                        onCopyId = { copyId(it.value.toString(), "Session ID copied") },
+                                        onCollapse = { collapsePanel(ToolWindowSide.Left) }, onFailure = onOperationFailure)
                                 } else {
                                     Text("Tasks unavailable", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
                                 }
@@ -341,6 +347,9 @@ private fun GraphicalApplication(
                                     }
                                     ComposeSchedulesCatalog(
                                         catalog, leftControlInset, onOperationFailure, frame.navigation.selectedRootAgentId, labels,
+                                        onCopyId = copyId,
+                                        deleteEnabled = { it !in frame.tabs.runningRootAgentIds },
+                                        onCollapse = { collapsePanel(ToolWindowSide.Left) },
                                     )
                                 } else {
                                     Text("Schedules unavailable", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall)
@@ -351,8 +360,10 @@ private fun GraphicalApplication(
                             if (catalog != null) {
                                 val focus = collectSessionGroupFocus(viewModel, frame)
                                 SessionGroupsContent(
-                                    catalog, focus, rememberComposeSessionGroupsRenderer(leftControlInset),
+                                    catalog, focus, rememberComposeSessionGroupsRenderer(leftControlInset, frame.tabs.runningRootAgentIds),
                                     onFailure = onOperationFailure,
+                                    onCopyId = { copyId(it.value.toString(), "Session ID copied") },
+                                    onCollapse = { collapsePanel(ToolWindowSide.Left) },
                                 )
                             } else {
                                 Row(
@@ -371,10 +382,20 @@ private fun GraphicalApplication(
                             if (rightTool == ToolWindowId.Preview) {
                                 if (!enlargedHtml) previewPanel()
                             } else if (rightTool == ToolWindowId.Subagents) {
-                                rightRenderer.Frame(rightSide, {
-                                    rightRenderer.Header(rightSide, rightContent, "Subagents", onCollapse)
-                                }) {
-                                    SubagentsSidebarRenderer(viewModel.subagentsSidebar, onOperationFailure, onCollapse)
+                                val catalog = viewModel.subagentsSidebar
+                                if (catalog != null) {
+                                    SubagentsSidebarContent(
+                                        catalog, rememberComposeSessionGroupsRenderer(), onOperationFailure,
+                                        onCopyId = { copyId(it.value.toString(), "Agent ID copied") },
+                                        onCollapse = onCollapse,
+                                    )
+                                } else {
+                                    Column {
+                                        SidebarCatalogHeader("Subagents", 0.dp) {
+                                            ToolWindowIconButton("Collapse right sidebar", ToolWindowIcon.Collapse, onCollapse)
+                                        }
+                                        CatalogListNotice("Subagents are unavailable.")
+                                    }
                                 }
                             } else if (rightTool == ToolWindowId.SessionConfig) {
                                 rightRenderer.Frame(
@@ -526,8 +547,13 @@ private fun GraphicalApplication(
                                         }
                                         }
                                     }, status = { detail, onRetry ->
+                                        val lifecycle = frame.navigation.selectedTab?.lifecycle?.collectAsState()?.value
                                         Column(Modifier.verticalScroll(rememberScrollState()).padding(16.dp)) {
-                                            Text(detail)
+                                            if (lifecycle is PersistedSessionLifecycleState.Failed) {
+                                                SelectionContainer { Text(detail, color = MaterialTheme.colorScheme.error) }
+                                            } else {
+                                                Text(detail)
+                                            }
                                             if (onRetry != null) Button(onClick = onRetry) { Text("Retry") }
                                         }
                                     })
@@ -645,6 +671,8 @@ private fun GraphicalApplication(
                 },
                 focusEditedComposer = { owner -> if (frame.selectedAgent === owner) composerFocus.requestFocus() },
                 onOperationFailure = onOperationFailure,
+                onCopyText = copyId,
+                tabs = frame.tabs,
             )
             val streamingMenu = overlays.menu as? ApplicationOverlayMenu.StreamingHistory
             if (streamingMenu != null) {
@@ -677,7 +705,7 @@ private fun GraphicalApplication(
                 }
             }
             ApplicationPopupContent(
-                viewModel, frame.popup, rememberComposeApplicationPopupRenderer(browserSession, openExternalUrl),
+                viewModel, frame.popup, rememberComposeApplicationPopupRenderer(browserSession, onOperationFailure, openExternalUrl),
                 onOperationFailure, openExternalUrl,
             )
         }

@@ -17,6 +17,7 @@ import com.jakewharton.mosaic.layout.fillMaxHeight
 import com.jakewharton.mosaic.layout.fillMaxWidth
 import com.jakewharton.mosaic.layout.height
 import com.jakewharton.mosaic.layout.onPointerHover
+import com.jakewharton.mosaic.layout.onKeyEvent
 import com.jakewharton.mosaic.layout.padding
 import com.jakewharton.mosaic.layout.width
 import com.jakewharton.mosaic.modifier.Modifier
@@ -28,6 +29,8 @@ import com.jakewharton.mosaic.ui.SubcomposeLayout
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
 import com.jakewharton.mosaic.ui.unit.IntSize
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.canStartSessionIn
@@ -54,6 +57,7 @@ import io.github.stream29.kodex.cli.components.rememberLazyListState
 import io.github.stream29.kodex.cli.components.rememberRunningIndicatorFrame
 import io.github.stream29.kodex.cli.components.rememberTuiPopupAnchor
 import io.github.stream29.kodex.cli.components.runningIndicatorLabel
+import io.github.stream29.kodex.cli.components.terminalDiagnosticText
 import io.github.stream29.kodex.cli.components.tuiInteractionTextStyle
 import io.github.stream29.kodex.cli.components.tuiPopupAnchor
 import io.github.stream29.kodex.cli.components.wrapToTerminalWidth
@@ -66,16 +70,19 @@ import kotlinx.datetime.TimeZone
 public actual fun BoxScope.rememberMosaicSessionGroupsRenderer(
     columns: Int,
     modifier: Modifier,
+    deleteEnabled: (AgentId) -> Boolean,
 ): MosaicSessionGroupsRenderer {
     val width = rememberUpdatedState(columns.coerceAtLeast(0))
     val panelModifier = rememberUpdatedState(modifier)
-    return remember(this) { MosaicSessionGroupsRendererImpl(this, width, panelModifier) }
+    val canDelete = rememberUpdatedState(deleteEnabled)
+    return remember(this) { MosaicSessionGroupsRendererImpl(this, width, panelModifier, canDelete) }
 }
 
 private class MosaicSessionGroupsRendererImpl(
     private val host: BoxScope,
     private val columns: State<Int>,
     private val panelModifier: State<Modifier>,
+    private val canDelete: State<(AgentId) -> Boolean>,
 ) : MosaicSessionGroupsRenderer {
     private val entryMenu = HostOverlaySlot()
     private var archiveMenu by mutableStateOf<ArchiveMenu?>(null)
@@ -88,16 +95,19 @@ private class MosaicSessionGroupsRendererImpl(
         showArchived: Boolean,
         showScheduled: Boolean,
         onShowArchived: (Boolean) -> Unit,
-        onShowScheduled: (Boolean) -> Unit,
+        onShowScheduled: ((Boolean) -> Unit)?,
         onNewSession: (() -> Unit)?,
         onToggleGroup: (SessionGroupKey) -> Unit,
         onNewInGroup: (SessionGroupKey) -> Unit,
-        onToggleLimit: (SessionGroupKey) -> Unit,
+        onLimit: (SessionGroupRow.Limit) -> Unit,
         onOpen: (SessionGroupRow.Entry) -> Unit,
         onContextMenu: (SessionGroupRow.Entry, SessionCatalogMenuOrigin) -> Unit,
         onToggleEnvironment: (String) -> Unit,
         onNewInEnvironment: (String) -> Unit,
         onToggleTaskEnvironment: (TaskEnvironmentKey) -> Unit,
+        onIdleLimit: (SessionGroupRow.IdleLimit) -> Unit,
+        onRetry: () -> Unit,
+        onCollapse: (() -> Unit)?,
     ) {
         val width = columns.value
         if (width == 0) return
@@ -127,12 +137,18 @@ private class MosaicSessionGroupsRendererImpl(
                 pathHover = null
             }
         }
-        Column(panelModifier.value.width(width).fillMaxHeight().background(TuiTheme.colorScheme.surfaceContainer)) {
-            SessionsPanelHeader(title, width, onNewSession, panelMenuAnchor) {
+        Column(
+            panelModifier.value.width(width).fillMaxHeight().background(TuiTheme.colorScheme.surfaceContainer)
+                .onKeyEvent { event ->
+                    if (onCollapse == null || event.key != "Escape" || event.alt || event.ctrl || event.shift) false
+                    else { onCollapse(); true }
+                },
+        ) {
+            SessionsPanelHeader(title, width, onNewSession, panelMenuAnchor, onCollapse) {
                 if (panelMenuAnchor.isPlaced) {
                     pathHover = null
-                    archiveMenu = ArchiveMenu(panelMenuAnchor, archived, scheduled,
-                        { toggleArchived.value(!archived.value) }, { toggleScheduled.value(!scheduled.value) })
+                    archiveMenu = ArchiveMenu(panelMenuAnchor, archived, scheduled, toggleScheduled,
+                        { toggleArchived.value(!archived.value) })
                 }
             }
             LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f), state = listState) {
@@ -143,6 +159,12 @@ private class MosaicSessionGroupsRendererImpl(
                             if (title == "Tasks") "No tasks" else "No persisted sessions",
                             color = TuiTheme.colorScheme.onSurface,
                         )
+                        is SessionGroupRow.Notice -> EllipsizedText(row.message, color = TuiTheme.colorScheme.onSurfaceVariant)
+                        is SessionGroupRow.Failed -> Text(
+                            row.message.terminalDiagnosticText().wrapToTerminalWidth(width).joinToString("\n"),
+                            color = TuiTheme.colorScheme.error,
+                        )
+                        SessionGroupRow.Retry -> PanelAction("Retry", 0, onRetry)
                         is SessionGroupRow.TaskHeader -> EllipsizedText(
                             "${row.title} (${row.count})", textStyle = TuiTheme.typography.headline,
                         )
@@ -181,19 +203,8 @@ private class MosaicSessionGroupsRendererImpl(
                                 )
                             }
                         }
-                        is SessionGroupRow.Limit -> {
-                            val label = row.hiddenCount?.let { "Show more ($it)" } ?: "Show less"
-                            TuiPressable(
-                                modifier = Modifier.fillMaxWidth().height(1).padding(left = SessionGroupIndent),
-                                onClick = { onToggleLimit(row.key) },
-                            ) { _, hovered, pressed ->
-                                EllipsizedText(
-                                    value = label,
-                                    color = TuiTheme.colorScheme.onSurfaceVariant,
-                                    textStyle = tuiInteractionTextStyle(hovered = hovered, pressed = pressed),
-                                )
-                            }
-                        }
+                        is SessionGroupRow.Limit -> PanelAction(limitLabel(row.hiddenCount), SessionGroupIndent) { onLimit(row) }
+                        is SessionGroupRow.IdleLimit -> PanelAction(limitLabel(row.hiddenCount), SessionGroupIndent) { onIdleLimit(row) }
                     }
                 }
             }
@@ -293,7 +304,7 @@ private class MosaicSessionGroupsRendererImpl(
     ) {
         val colors = TuiTheme.colorScheme
         val pathAnchor = rememberTuiPopupAnchor()
-        val envName = row.environmentLabel?.takeIf(String::isNotBlank) ?: row.environmentId.takeIf(String::isNotBlank)
+        val envName = row.environmentLabel?.takeIf(String::isNotBlank) ?: "Unknown".takeIf { row.environmentId.isNotBlank() }
         fun isVisible(): Boolean = listState.contains(row)
         fun clearHover() {
             if (pathHover?.anchor === pathAnchor) pathHover = null
@@ -306,7 +317,7 @@ private class MosaicSessionGroupsRendererImpl(
                 if (pathAnchor.isPlaced && isVisible() &&
                     archiveMenu == null && !entryMenu.isPublished
                 ) {
-                    val hoverText = if (envName != null) "${envName.visiblePathText()}:$cwd" else cwd
+                    val hoverText = if (envName == null) cwd else "${envName.visiblePathText()}:$cwd"
                     pathHover = GroupPathHover(pathAnchor, hoverText, ::isVisible)
                 }
             }
@@ -393,10 +404,12 @@ private class MosaicSessionGroupsRendererImpl(
         row: SessionGroupRow.Entry,
         origin: SessionCatalogMenuOrigin,
         onDismiss: () -> Unit,
-        onRename: () -> Unit,
-        onToggleArchived: () -> Unit,
-        onCompleteFailed: () -> Unit,
+        onRename: (() -> Unit)?,
         onDelete: (() -> Unit)?,
+        deleteEnabled: Boolean,
+        onCopyId: ((AgentId) -> Unit)?,
+        copyIdLabel: String,
+        onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
     ) {
         val native = origin as MosaicCatalogOrigin
         entryMenu.Publish {
@@ -411,10 +424,13 @@ private class MosaicSessionGroupsRendererImpl(
                         updatedAt = row.entry.updatedAt?.let { formatPopupTimestamp(it, timeZone) },
                         onDismissRequest = onDismiss,
                         onRename = onRename,
-                        onArchive = onToggleArchived,
-                        onUnarchive = onToggleArchived,
-                        onCompleteFailed = onCompleteFailed,
-                        onDelete = onDelete,
+                        onDelete = onDelete?.let { delete ->
+                            { if (canDelete.value(row.entry.rootAgentId)) delete() }
+                        },
+                        deleteEnabled = deleteEnabled && canDelete.value(row.entry.rootAgentId),
+                        onCopyId = onCopyId,
+                        copyIdLabel = copyIdLabel,
+                        onSetCompletion = onSetCompletion,
                     )
                 }
             }
@@ -473,9 +489,13 @@ private class MosaicSessionGroupsRendererImpl(
                             if (groupMenu.isPlaced && dismissArchiveMenu(groupMenu)) groupMenu.onArchive()
                         },
                     ) { Text((if (groupMenu.archived.value) "[x] " else "[ ] ") + "Show archived") }
-                    TuiPopupMenuItem(key = "show-scheduled", dismissOnClick = false, onClick = {
-                        if (groupMenu.isPlaced && dismissArchiveMenu(groupMenu)) groupMenu.onSchedule()
-                    }) { Text((if (groupMenu.scheduled.value) "[x] " else "[ ] ") + "Show scheduled") }
+                    if (groupMenu.toggleSchedule.value != null) {
+                        TuiPopupMenuItem(key = "show-scheduled", dismissOnClick = false, onClick = {
+                            if (groupMenu.isPlaced && dismissArchiveMenu(groupMenu)) {
+                                groupMenu.toggleSchedule.value?.invoke(!groupMenu.scheduled.value)
+                            }
+                        }) { Text((if (groupMenu.scheduled.value) "[x] " else "[ ] ") + "Show scheduled") }
+                    }
                 }
             }
         }
@@ -526,8 +546,8 @@ private class ArchiveMenu(
     val anchor: TuiPopupAnchor,
     val archived: State<Boolean>,
     val scheduled: State<Boolean>,
+    val toggleSchedule: State<((Boolean) -> Unit)?>,
     val onArchive: () -> Unit,
-    val onSchedule: () -> Unit,
 ) {
     val isPlaced: Boolean get() = anchor.isPlaced
 }
@@ -546,6 +566,7 @@ private fun SessionsPanelHeader(
     width: Int,
     onNewSession: (() -> Unit)?,
     menuAnchor: TuiPopupAnchor,
+    onCollapse: (() -> Unit)?,
     onOptions: () -> Unit,
 ) {
     val colors = TuiTheme.colorScheme
@@ -556,27 +577,51 @@ private fun SessionsPanelHeader(
             color = colors.onSurface,
             textStyle = TuiTheme.typography.headline,
         )
-        if (width >= 6 && onNewSession != null) TuiButton(label = "+", color = colors.onSurface, onClick = onNewSession)
-        if (width >= 3) {
+        val collapse = onCollapse?.takeIf { width >= 3 }
+        val available = width - if (collapse != null) 3 else 0
+        if (available >= 6 && onNewSession != null) TuiButton(label = "+", color = colors.onSurface, onClick = onNewSession)
+        if (available >= 3) {
             TuiButton(label = "…", color = colors.onSurface, modifier = Modifier.tuiPopupAnchor(menuAnchor), onClick = onOptions)
         }
+        if (collapse != null) TuiButton(label = "—", color = colors.onSurface, onClick = collapse)
     }
 }
 
 private const val SessionDirectoryIndent = 1
 private const val SessionGroupIndent = 2
 
-private enum class GroupRowType { Loading, Empty, TaskHeader, EnvironmentHeader, TaskEnvironmentHeader, Header, LoadingEntries, Entry, Limit }
+@Composable
+private fun PanelAction(label: String, indent: Int, onClick: () -> Unit) {
+    TuiPressable(modifier = Modifier.fillMaxWidth().height(1).padding(left = indent), onClick = onClick) { focused, hovered, pressed ->
+        EllipsizedText(
+            value = label,
+            color = TuiTheme.colorScheme.onSurfaceVariant,
+            textStyle = tuiInteractionTextStyle(hovered = hovered, pressed = pressed, focused = focused),
+        )
+    }
+}
+
+private fun limitLabel(hiddenCount: Int?): String = hiddenCount?.let { "Show more ($it)" } ?: "Show less"
+
+private enum class GroupRowType {
+    Loading, Empty, Notice, Failed, Retry, TaskHeader, EnvironmentHeader, TaskEnvironmentHeader, Header, LoadingEntries, Entry,
+    Limit, IdleLimit,
+}
 
 private data class EnvRowKey(val environmentId: String)
 
 private data class TaskEnvRowKey(val key: TaskEnvironmentKey)
 
 private data class CwdRowKey(val type: GroupRowType, val key: SessionGroupKey)
+private data class LimitRowKey(val key: SessionGroupKey, val showMore: Boolean)
+private data class IdleLimitRowKey(val showMore: Boolean)
 
 private fun SessionGroupRow.mosaicType(): GroupRowType = when (this) {
     SessionGroupRow.Loading -> GroupRowType.Loading
     SessionGroupRow.Empty -> GroupRowType.Empty
+    is SessionGroupRow.Notice -> GroupRowType.Notice
+    is SessionGroupRow.Failed -> GroupRowType.Failed
+    SessionGroupRow.Retry -> GroupRowType.Retry
     is SessionGroupRow.TaskHeader -> GroupRowType.TaskHeader
     is SessionGroupRow.EnvironmentHeader -> GroupRowType.EnvironmentHeader
     is SessionGroupRow.TaskEnvironmentHeader -> GroupRowType.TaskEnvironmentHeader
@@ -584,17 +629,20 @@ private fun SessionGroupRow.mosaicType(): GroupRowType = when (this) {
     is SessionGroupRow.LoadingEntries -> GroupRowType.LoadingEntries
     is SessionGroupRow.Entry -> GroupRowType.Entry
     is SessionGroupRow.Limit -> GroupRowType.Limit
+    is SessionGroupRow.IdleLimit -> GroupRowType.IdleLimit
 }
 
 private fun SessionGroupRow.mosaicKey(): Any = when (this) {
-    SessionGroupRow.Loading, SessionGroupRow.Empty -> mosaicType()
+    SessionGroupRow.Loading, SessionGroupRow.Empty, is SessionGroupRow.Notice,
+    is SessionGroupRow.Failed, SessionGroupRow.Retry -> mosaicType()
     is SessionGroupRow.TaskHeader -> status
     is SessionGroupRow.EnvironmentHeader -> EnvRowKey(environmentId)
     is SessionGroupRow.TaskEnvironmentHeader -> TaskEnvRowKey(key)
     is SessionGroupRow.Header -> CwdRowKey(GroupRowType.Header, key)
     is SessionGroupRow.LoadingEntries -> CwdRowKey(GroupRowType.LoadingEntries, key)
     is SessionGroupRow.Entry -> entry.rootAgentId
-    is SessionGroupRow.Limit -> CwdRowKey(GroupRowType.Limit, key)
+    is SessionGroupRow.Limit -> LimitRowKey(key, hiddenCount != null)
+    is SessionGroupRow.IdleLimit -> IdleLimitRowKey(hiddenCount != null)
 }
 
 private fun LazyListState.contains(row: SessionGroupRow): Boolean {

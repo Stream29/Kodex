@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
@@ -189,23 +190,11 @@ internal class ApplicationViewModelImpl(
             }
         }
 
-        override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) {
+        override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) {
             commandMutex.withLock {
                 ensureOpen()
-                check(sessionGroups?.isCurrentRoot(rootAgentId) != false) { "The original Session no longer exists." }
-                if (archived) sessions.completeAgent(
-                    rootAgentId, io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Success,
-                ) else sessions.reopenAgent(rootAgentId)
-            }
-        }
-
-        override suspend fun completeFailed(rootAgentId: AgentId) {
-            commandMutex.withLock {
-                ensureOpen()
-                check(sessionGroups?.isCurrentRoot(rootAgentId) != false) { "The original Session no longer exists." }
-                sessions.completeAgent(
-                    rootAgentId, io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Failure,
-                )
+                check(sessionGroups?.isCurrentRoot(agentId) != false) { "The original Session no longer exists." }
+                if (outcome == null) sessions.reopenAgent(agentId) else sessions.completeAgent(agentId, outcome)
             }
         }
 
@@ -473,17 +462,25 @@ internal class ApplicationViewModelImpl(
         closeTabLocked(target)
     }
 
-    override suspend fun closeAndArchiveSession(
-        target: PersistedSessionViewModel,
+    override suspend fun completeAndCloseAgent(
+        target: AgentTabViewModel,
+        outcome: AgentCompletionOutcome,
     ): Boolean = commandMutex.withLock {
         ensureOpen()
         if (mutableNavigation.value.builtInTabs.none { child -> child === target }) {
             return@withLock false
         }
-        sessions.archive(target.rootAgentId)
+        sessions.completeAgent(target.agentId, outcome)
         check(closeTabLocked(target)) {
-            "Persisted Session tab disappeared during a serialized close-and-archive command."
+            "Agent tab disappeared during a serialized complete-and-close command."
         }
+        true
+    }
+
+    override suspend fun reopenAgent(target: AgentTabViewModel): Boolean = commandMutex.withLock {
+        ensureOpen()
+        if (navigation.value.builtInTabs.none { it === target }) return@withLock false
+        sessions.reopenAgent(target.agentId)
         true
     }
 
@@ -641,8 +638,9 @@ internal class ApplicationViewModelImpl(
 
     override suspend fun openDeleteSessionPopup(
         rootAgentId: AgentId,
-    ): ApplicationPopupState.DeleteSession = commandMutex.withLock {
+    ): ApplicationPopupState.DeleteSession? = commandMutex.withLock {
         ensureOpen()
+        if (!canDeleteOpenRoot(rootAgentId)) return@withLock null
         val target = mutableNavigation.value.builtInTabs
             .filterIsInstance<PersistedSessionViewModel>()
             .firstOrNull { child -> child.rootAgentId == rootAgentId }
@@ -846,11 +844,12 @@ internal class ApplicationViewModelImpl(
         return true
     }
 
-    private fun canDeleteOpenRoot(rootAgentId: AgentId): Boolean {
-        val root = navigation.value.builtInTabs.filterIsInstance<PersistedSessionViewModel>()
-            .firstOrNull { it.rootAgentId == rootAgentId }
-        val turn = root?.agent?.value?.turnState?.value
-        return canDeleteSession(turn != null && turn != TurnState.NotActive)
+    override fun canDeleteOpenRoot(rootAgentId: AgentId): Boolean {
+        val current = navigation.value
+        return current.builtInTabs.none { tab ->
+            val turn = tab.agent.value?.turnState?.value
+            turn != null && turn != TurnState.NotActive && current.rootAgentIdOf(tab) == rootAgentId
+        }
     }
 
     private fun ApplicationNavigationState.afterRemoval(

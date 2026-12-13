@@ -25,4 +25,6 @@ public expect fun ApplicationMenusContent(
     admitHistory: (ApplicationHistoryMenuOpening) -> Boolean,
     focusEditedComposer: (AgentViewModel) -> Unit,
     onOperationFailure: (Throwable) -> Unit,
+    onCopyText: ((text: String, toast: String) -> Unit)? = null,
+    tabs: ApplicationTabBarProjection? = null,
 ): Unit

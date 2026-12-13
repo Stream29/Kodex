@@ -10,6 +10,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertNotNull
 import kotlin.time.Instant
 
 val sessionCatalogContractTest by testSuite {
@@ -17,6 +18,31 @@ val sessionCatalogContractTest by testSuite {
     val serializer = SessionCatalogEntry.serializer()
     val cwd = AgentCwd("fixture", "/work")
     val provider = AgentProviderConfig.Acp("fixture-acp")
+
+    test("hidden G84 partitions do not change the group's running state or sort timestamp") {
+        val dates = (1..4).map { Instant.parse("2026-01-0${it}T00:00:00Z") }
+        val mixed = UnifiedSessionGroupSummary(
+            "env", "/mixed", dates[3], true, true, true, true, true,
+            partitions = listOf(
+                UnifiedSessionGroupPartition(false, false, false, dates[0]),
+                UnifiedSessionGroupPartition(true, false, true, dates[1]),
+                UnifiedSessionGroupPartition(false, true, false, dates[2]),
+                UnifiedSessionGroupPartition(true, true, true, dates[3]),
+            ),
+        )
+        val second = mixed.copy(cwd = "/other", partitions = listOf(
+            UnifiedSessionGroupPartition(false, false, false, dates[1]),
+        ))
+        for ((index, filters) in listOf(false to false, true to false, false to true, true to true).withIndex()) {
+            val visible = assertNotNull(SessionGroupsState(
+                groups = listOf(mixed, second), showArchived = filters.first, showScheduled = filters.second,
+            ).visibleGroups)
+            val group = visible.single { it.key == mixed.key }
+            assertEquals(dates[index], group.latestUpdatedAt)
+            assertEquals(filters.first, group.hasRunning)
+            assertEquals(if (index == 0) second.key else mixed.key, visible.first().key)
+        }
+    }
 
     test("entryKeepsPersistedIdentityAndValidatesDisplayName") {
         val entry = SessionCatalogEntry(

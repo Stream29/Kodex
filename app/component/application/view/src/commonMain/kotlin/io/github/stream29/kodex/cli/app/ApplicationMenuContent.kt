@@ -4,6 +4,7 @@ import androidx.compose.runtime.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -16,8 +17,6 @@ import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.app.agent.contract.editableHistoryText
-import io.github.stream29.kodex.agentturn.contract.TurnState
-import io.github.stream29.kodex.app.sessioncatalog.contract.canDeleteSession
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 import kotlinx.datetime.TimeZone
@@ -25,21 +24,51 @@ import kotlin.coroutines.coroutineContext
 import kotlin.time.Instant
 
 public actual fun applicationTabMenuEntries(
-    rootAgentId: AgentId, createdAt: String?, updatedAt: String?,
-    onRename: () -> Unit, onClose: () -> Unit, onCloseAndArchive: () -> Unit, onDelete: () -> Unit,
-    sessionName: String?, canDelete: Boolean,
-): List<ApplicationMenuEntry> = listOf(
-    ApplicationMenuEntry.Information("session-index-information", buildList {
-        sessionName?.let(::add)
-        add("Session #$rootAgentId")
-        createdAt?.let { add("Created at: $it") }
-        updatedAt?.let { add("Updated at: $it") }
-    }),
-    ApplicationMenuEntry.Action("rename", "Rename", onClick = onRename),
-    ApplicationMenuEntry.Action("close", "Close tab", onClick = onClose),
-    ApplicationMenuEntry.Action("close-and-archive", "Archive", onClick = onCloseAndArchive),
-    ApplicationMenuEntry.Action("delete", "Delete", enabled = canDelete, destructive = true, onClick = onDelete),
-)
+    agentId: AgentId,
+    title: String,
+    isRoot: Boolean,
+    openReady: Boolean,
+    completionStatus: AgentCompletionOutcome?,
+    createdAt: String?,
+    updatedAt: String?,
+    deleteEnabled: Boolean,
+    onCopyText: ((text: String, toast: String) -> Unit)?,
+    onRename: () -> Unit,
+    onClose: () -> Unit,
+    onCompleteAndClose: (AgentCompletionOutcome) -> Unit,
+    onReopen: () -> Unit,
+    onDelete: () -> Unit,
+): List<ApplicationMenuEntry> = buildList {
+    val kind = if (isRoot) "Session" else "Agent"
+    add(ApplicationMenuEntry.Information("tab-information", buildList {
+        add(title)
+        add("$kind #${agentId.value}")
+        if (openReady) {
+            createdAt?.let { add("Created at: $it") }
+            updatedAt?.let { add("Updated at: $it") }
+        }
+    }))
+    add(ApplicationMenuEntry.Action("copy-id", "Copy ${kind.lowercase()} ID", enabled = onCopyText != null) {
+        onCopyText?.invoke(agentId.value.toString(), "$kind ID copied")
+    })
+    if (isRoot && openReady) add(ApplicationMenuEntry.Action("rename", "Rename", onClick = onRename))
+    add(ApplicationMenuEntry.Action("close", "Close tab", onClick = onClose))
+    if (!openReady) return@buildList
+    if (completionStatus == null) {
+        add(ApplicationMenuEntry.Action(
+            if (isRoot) "close-and-archive" else "complete-success",
+            if (isRoot) "Archive and close" else "Complete as successful and close",
+        ) { onCompleteAndClose(AgentCompletionOutcome.Success) })
+        add(ApplicationMenuEntry.Action("complete-failure", "Complete as failed and close", destructive = true) {
+            onCompleteAndClose(AgentCompletionOutcome.Failure)
+        })
+    } else {
+        add(ApplicationMenuEntry.Action("reopen", "Reopen", onClick = onReopen))
+    }
+    if (isRoot) add(ApplicationMenuEntry.Action("delete", "Delete", enabled = deleteEnabled, destructive = true) {
+        if (deleteEnabled) onDelete()
+    })
+}
 
 public actual fun applicationHistoryMenuEntries(
     messageIndex: Int?, timestamp: String?, onRevert: () -> Unit, onFork: (() -> Unit)?,
@@ -74,14 +103,17 @@ public actual fun ApplicationTabMenuContent(
     renderer: ApplicationMenuRenderer,
     onDismiss: (ApplicationTabMenuTarget) -> Unit,
     onClose: (ApplicationTabMenuTarget) -> Unit,
-    onCloseAndArchive: (ApplicationTabMenuTarget) -> Unit,
+    onCompleteAndClose: (ApplicationTabMenuTarget, AgentCompletionOutcome) -> Unit,
+    onReopen: (ApplicationTabMenuTarget) -> Unit,
     onRename: (ApplicationTabMenuTarget) -> Unit,
     onDelete: (ApplicationTabMenuTarget) -> Unit,
+    deleteEnabled: Boolean,
+    onCopyText: ((ApplicationTabMenuTarget, text: String, toast: String) -> Unit)?,
 ) {
     val current = opening ?: return
     val lifecycle = current.target.lifecycle.collectAsState().value
     val binding = current.target.agent.collectAsState().value
-    // Bind a popup to its original Agent generation; failed/loading tabs expose only Close tab, never stale Agent actions.
+    // Loading and failed tabs can still be copied/closed, without admitting binding-dependent actions.
     val openedOn = remember(current) { binding }
     val openedLifecycle = remember(current) { lifecycle }
     val openReady = lifecycle == PersistedSessionLifecycleState.Open && binding != null
@@ -96,30 +128,21 @@ public actual fun ApplicationTabMenuContent(
             current.target.lifecycle.value == openedLifecycle && current.target.agent.value == null
         }
     val name = current.target.name.collectAsState().value
-    val root = current.target as? PersistedSessionViewModel
-    val entries = if (root == null || !openReady) listOf(
-        ApplicationMenuEntry.Information(
-            "agent-name-information",
-            listOf(name, if (root != null) "Session #${root.rootAgentId}" else "Agent #${current.target.agentId}"),
-        ),
-        ApplicationMenuEntry.Action("close", "Close tab") { if (isCurrent()) onClose(current) },
+    val completion = current.target.completionStatus.collectAsState().value
+    val created = if (openReady) rememberApplicationMenuTimestamp(current) { current.target.readCreatedAt() } else null
+    val updated = if (openReady) rememberApplicationMenuTimestamp(current) { current.target.readUpdatedAt() } else null
+    val entries = applicationTabMenuEntries(
+        current.target.agentId, name, current.target is PersistedSessionViewModel, openReady,
+        completion, created, updated, deleteEnabled,
+        onCopyText = onCopyText?.let { copy -> { text, toast -> if (isCurrent()) copy(current, text, toast) } },
+        onRename = { if (isCurrent()) onRename(current) },
+        onClose = { if (isCurrent()) onClose(current) },
+        onCompleteAndClose = { outcome ->
+            if (isCurrent() && current.target.completionStatus.value == null) onCompleteAndClose(current, outcome)
+        },
+        onReopen = { if (isCurrent() && current.target.completionStatus.value != null) onReopen(current) },
+        onDelete = { if (isCurrent()) onDelete(current) },
     )
-        else {
-            val turn = key(ApplicationChildKey(binding)) { binding.turnState.collectAsState().value }
-            val created = rememberApplicationMenuTimestamp(current) { root.readCreatedAt() }
-            val updated = rememberApplicationMenuTimestamp(current) { root.readUpdatedAt() }
-            applicationTabMenuEntries(
-                root.rootAgentId, created, updated,
-                onRename = { if (isCurrent()) onRename(current) }, onClose = { if (isCurrent()) onClose(current) },
-                onCloseAndArchive = { if (isCurrent()) onCloseAndArchive(current) },
-                onDelete = {
-                    val liveTurn = root.agent.value?.turnState?.value
-                    if (isCurrent() && canDeleteSession(liveTurn != null && liveTurn != TurnState.NotActive)) onDelete(current)
-                },
-                sessionName = name,
-                canDelete = canDeleteSession(turn != TurnState.NotActive),
-            )
-        }
     key(current) { renderer.Tab(current.placement, entries) { onDismiss(current) } }
 }
 

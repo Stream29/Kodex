@@ -7,6 +7,8 @@ import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.rpc.RpcCall
+import kotlinx.rpc.RpcClient
 import kotlin.test.*
 
 val fileSystemSessionViewModelOwnershipTest by testSuite {
@@ -40,15 +42,24 @@ val fileSystemSessionViewModelOwnershipTest by testSuite {
             requireNotNull(fresh.rootAgent.value).state.first { it == AgentStateValue.AssistantMessage }
         }
     }
-    test("archive opening fork and delete retain their repository semantics over RPC") {
-        frontend {
+    test("create, completed open and fork never issue Reopen") {
+        var reopenCalls = 0
+        frontend(decorate = { delegate ->
+            object : RpcClient by delegate {
+                override suspend fun <T> call(call: RpcCall): T {
+                    if (call.callableName == "reopenAgent") reopenCalls++
+                    return delegate.call(call)
+                }
+            }
+        }) {
             val session = create("source")
-            views.archive(session.rootAgentId)
+            views.completeAgent(session.rootAgentId, io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Failure)
             assertTrue(services.global.getSessionCatalog(true).single().archived)
             assertSame(session, views.open(session.rootAgentId))
-            assertFalse(services.global.getSessionCatalog(true).single().archived)
+            assertTrue(services.global.getSessionCatalog(true).single().archived)
             val fork = services.global.forkAgent(session.agentId)
             views.open(fork).name.first { it == "[fork] source" }
+            assertEquals(0, reopenCalls)
             assertTrue(views.delete(session.rootAgentId))
             assertEquals(PersistedSessionLifecycleState.Closed, session.lifecycle.value)
             assertFalse(views.delete(session.rootAgentId))

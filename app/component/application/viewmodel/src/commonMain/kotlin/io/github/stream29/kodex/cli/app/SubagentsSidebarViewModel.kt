@@ -4,8 +4,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionGroup
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.rpc.models.SubagentSummary
+import io.github.stream29.kodex.rpc.models.SubagentsQuery
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -14,6 +20,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 internal class SubagentsSidebarViewModelImpl(
@@ -25,13 +33,19 @@ internal class SubagentsSidebarViewModelImpl(
 ) : SubagentsSidebarViewModel {
     private val mutableState = MutableStateFlow<SubagentsSidebarState>(SubagentsSidebarState.Closed)
     override val state = mutableState.asStateFlow()
+    override val environments = catalog.observeEnvironments()
     private var visible = false
     private var observed: Observation? = null
+    private val queryState = MutableStateFlow(SubagentsQuery(idleLimit = 20))
+    private val query: SubagentsQuery get() = queryState.value
+    override val showArchived = queryState.map { it.includeArchived }.distinctUntilChanged()
+    private var collapsedEnvironments = emptySet<TaskEnvironmentKey>()
 
     private class Observation(val tab: AgentTabViewModel) {
         var subscription: Job? = null
         var read: Job? = null
         var connection = 0L
+        var hasFrame = false
     }
 
     override fun setVisible(visible: Boolean) {
@@ -63,7 +77,10 @@ internal class SubagentsSidebarViewModelImpl(
                 catalog.changes().collect { event ->
                     if (!isCurrent(observation)) return@collect
                     when (event) {
-                        SubagentsCatalogEvent.Refresh -> refresh(observation)
+                        SubagentsCatalogEvent.Refresh -> {
+                            observation.hasFrame = true
+                            refresh(observation)
+                        }
                         SubagentsCatalogEvent.Disconnected -> disconnect(observation)
                         is SubagentsCatalogEvent.Interrupted -> disconnect(observation, event.cause)
                     }
@@ -80,13 +97,25 @@ internal class SubagentsSidebarViewModelImpl(
     private fun disconnect(observation: Observation, cause: Throwable? = null) {
         if (!isCurrent(observation)) return
         observation.connection++
+        observation.hasFrame = false
         observation.read?.cancel()
         // A clean end must not overwrite an interruption already reported by this subscription.
-        if (cause == null && (state.value as? SubagentsSidebarState.Failed)?.cause != null) return
-        mutableState.value = SubagentsSidebarState.Failed(
+        if (cause == null && failure()?.cause != null) return
+        publishFailure(SubagentsSidebarState.Failed(
             if (cause == null) "Subagent updates disconnected." else "Subagent updates interrupted: ${describeFrontendFailure(cause)}",
             cause,
-        )
+        ))
+    }
+
+    private fun failure() = when (val shown = state.value) {
+        is SubagentsSidebarState.Failed -> shown
+        is SubagentsSidebarState.Ready -> shown.failure
+        else -> null
+    }
+
+    private fun publishFailure(failure: SubagentsSidebarState.Failed) {
+        val ready = state.value as? SubagentsSidebarState.Ready
+        mutableState.value = ready?.copy(failure = failure) ?: failure
     }
 
     private fun isCurrent(observation: Observation): Boolean =
@@ -95,43 +124,72 @@ internal class SubagentsSidebarViewModelImpl(
     private fun refresh(observation: Observation) {
         observation.read?.cancel()
         if (state.value !is SubagentsSidebarState.Ready) mutableState.value = SubagentsSidebarState.Loading
+        val requested = query
         // Cancel without waiting: a superseded transport read must not delay the next one.
         observation.read = scope.launch(start = CoroutineStart.LAZY) {
             val result = try {
-                catalog.read(observation.tab.agentId).sidebarState(observation.tab.agentId)
+                catalog.listSubagents(observation.tab.agentId, requested).sidebarState(observation.tab.agentId, requested)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                SubagentsSidebarState.Failed("Could not load subagents: ${describeFrontendFailure(failure)}", failure)
+                ensureActive()
+                if (isCurrent(observation) && query == requested) publishFailure(
+                    SubagentsSidebarState.Failed("Could not load subagents: ${describeFrontendFailure(failure)}", failure),
+                )
+                return@launch
             }
             ensureActive()
-            if (isCurrent(observation)) mutableState.value = result
+            if (isCurrent(observation) && query == requested) {
+                mutableState.value = result.copy(collapsedEnvironments = collapsedEnvironments)
+            }
         }
         observation.read?.start()
     }
 
     override fun retry() {
         val current = observed ?: return
-        if (!isCurrent(current) || state.value !is SubagentsSidebarState.Failed) return
-        if (current.subscription?.isActive == true) refresh(current)
-        else {
-            mutableState.value = SubagentsSidebarState.Loading
+        if (!isCurrent(current) || failure() == null) return
+        if (current.subscription?.isActive == true) {
+            if (current.hasFrame) refresh(current)
+        } else {
+            if (state.value !is SubagentsSidebarState.Ready) mutableState.value = SubagentsSidebarState.Loading
             observeCatalog(current)
         }
+    }
+
+    override fun setShowArchived(enabled: Boolean) = updateQuery(query.copy(includeArchived = enabled))
+    override fun showMoreIdle() = updateQuery(query.copy(idleLimit = (query.idleLimit ?: 20).coerceAtMost(Int.MAX_VALUE - 25) + 25))
+    override fun showLessIdle() = updateQuery(query.copy(idleLimit = 20))
+
+    private fun updateQuery(next: SubagentsQuery) {
+        if (query == next) return
+        queryState.value = next
+        updateReady { it.copy(showArchived = next.includeArchived, idleLimit = next.idleLimit ?: 20) }
+        observed?.takeIf { it.hasFrame && isCurrent(it) }?.let(::refresh)
+    }
+
+    override fun toggleEnvironment(key: TaskEnvironmentKey) {
+        collapsedEnvironments =
+            if (key in collapsedEnvironments) collapsedEnvironments - key else collapsedEnvironments + key
+        updateReady { it.copy(collapsedEnvironments = collapsedEnvironments) }
+    }
+
+    private inline fun updateReady(transform: (SubagentsSidebarState.Ready) -> SubagentsSidebarState.Ready) {
+        val ready = state.value as? SubagentsSidebarState.Ready ?: return
+        mutableState.value = transform(ready)
     }
 
     override suspend fun activate(from: SubagentsSidebarState.Ready, target: AgentId): Boolean {
         val current = observed ?: return false
         if (state.value !== from || current.tab.agentId != from.agentId || target == from.agentId) return false
         val connection = current.connection
-        val returning = from.parent?.agentId == target
-        if (!returning && from.groups.none { group -> group.rows.any { it.agentId == target } }) return false
+        val returning = from.parent?.rootAgentId == target
+        if (!returning && from.visibleRow(target) == null) return false
         val relation = if (returning) from.agentId to target else target to from.agentId
         return navigate(current.tab, target, relation) {
             val latest = state.value as? SubagentsSidebarState.Ready
             isCurrent(current) && current.connection == connection && latest?.agentId == from.agentId &&
-                if (returning) latest.parent?.agentId == target
-                else latest.groups.any { group -> group.rows.any { it.agentId == target } }
+                if (returning) latest.parent?.rootAgentId == target else latest.visibleRow(target) != null
         }
     }
 
@@ -140,40 +198,51 @@ internal class SubagentsSidebarViewModelImpl(
     ) {
         val current = observed ?: return
         if (!isCurrent(current) || state.value !== from) return
-        val row = from.groups.asSequence().flatMap { it.rows.asSequence() }.firstOrNull { it.agentId == target } ?: return
+        val row = from.visibleRow(target) ?: return
         if ((row.completionStatus == null) != (outcome != null)) return
         changeCompletion(target, outcome)
     }
 }
 
-internal fun SubagentsSnapshot.sidebarState(agentId: AgentId): SubagentsSidebarState.Ready {
-    val byKind = children.filter { it.parentAgentId == agentId && it.agentId != agentId }
-        .sortedBy { it.agentId }
-        .groupBy { it.groupKind() }
-    val groups = SubagentGroupKind.entries.mapNotNull { kind ->
-        val siblings = byKind[kind] ?: return@mapNotNull null
-        val nameCounts = siblings.groupingBy { it.title() }.eachCount()
-        SubagentSidebarGroup(kind, siblings.map { child ->
-            val name = child.title()
-            child.toRow(if (nameCounts.getValue(name) > 1) "$name #${child.agentId.value}" else name)
+private fun SubagentsSidebarState.Ready.visibleRow(target: AgentId): SessionCatalogRow? =
+    groups.asSequence().flatMap { group ->
+        group.rows.asSequence().filter { TaskEnvironmentKey(group.status, it.environmentId) !in collapsedEnvironments }
+    }.firstOrNull { it.rootAgentId == target }
+
+internal fun SubagentsSnapshot.sidebarState(agentId: AgentId, query: SubagentsQuery): SubagentsSidebarState.Ready {
+    val siblings = children.filter { it.parentAgentId == agentId && it.agentId != agentId }
+        .sortedWith(compareByDescending<SubagentSummary> { it.updatedAt }.thenByDescending { it.agentId.value })
+    val nameCounts = siblings.groupingBy { it.title() }.eachCount()
+    val byStatus = siblings.groupBy { it.status }
+    val groups = TaskSessionStatus.entries.map { status ->
+        TaskSessionGroup(status, byStatus[status].orEmpty().map { child ->
+            val title = child.title()
+            child.toRow(if (nameCounts.getValue(title) > 1) "$title #${child.agentId.value}" else title)
         })
     }
-    return SubagentsSidebarState.Ready(agentId, parent?.takeUnless { it.agentId == agentId }?.let { it.toRow(it.title()) }, groups)
+    return SubagentsSidebarState.Ready(
+        agentId, parent?.takeUnless { it.agentId == agentId }?.let { it.toRow(it.title()) }, groups,
+        showArchived = query.includeArchived, idleLimit = query.idleLimit ?: 20, hiddenIdleCount = hiddenIdleCount,
+    )
 }
 
-private fun SubagentSummary.groupKind(): SubagentGroupKind {
-    // A self-completing child can finish its current turn. Wait status may lag completion.
-    if (completed) return if (running) SubagentGroupKind.Running else SubagentGroupKind.Completed
-    return when (status) {
-        TaskSessionStatus.AwaitingReply -> SubagentGroupKind.AwaitingReply
-        TaskSessionStatus.Running -> SubagentGroupKind.Running
-        TaskSessionStatus.AwaitingEvent -> SubagentGroupKind.AwaitingEvent
-        TaskSessionStatus.Idle -> SubagentGroupKind.Idle
-    }
-}
+private fun SubagentSummary.title(): String = name?.takeIf(String::isNotBlank)
+    ?: if (parentAgentId == null) "Session ${agentId.value}" else "Agent #${agentId.value}"
 
-private fun SubagentSummary.title(): String = name?.takeIf(String::isNotBlank) ?: "Agent #${agentId.value}"
-
-private fun SubagentSummary.toRow(title: String) = SubagentSidebarRow(
-    agentId, title, cwd.path.takeIf(String::isNotBlank), updatedAt, running, completed && running, completionStatus,
+private fun SubagentSummary.toRow(title: String) = SessionCatalogRow(
+    rootAgentId = agentId,
+    name = title,
+    cwd = cwd.path.takeIf(String::isNotBlank),
+    environmentId = cwd.environmentId,
+    archived = completed,
+    hasSchedule = false,
+    running = running,
+    hasPendingAsk = status == TaskSessionStatus.AwaitingReply,
+    offline = !online,
+    updatedAt = updatedAt,
+    createdAt = createdAt,
+    runnerKind = if (providerConfig is AgentProviderConfig.Acp) SessionRunnerKind.Acp else SessionRunnerKind.Responses,
+    clientConfigId = (providerConfig as? AgentProviderConfig.Acp)?.clientConfigId,
+    completionStatus = completionStatus,
+    isChild = parentAgentId != null,
 )

@@ -8,11 +8,23 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
 
+@Serializable
+public data class SubagentsQuery(
+    public val includeArchived: Boolean = true,
+    /** Null uses the server's default Idle page size (20). */
+    public val idleLimit: Int? = null,
+    /** Reads the selected Agent and its immediate parent without querying children. */
+    public val metadataOnly: Boolean = false,
+)
+
 /** Direct children of the selected Agent, plus its immediate parent when it has one. */
 @Serializable
 public data class SubagentsSnapshot(
     public val children: List<SubagentSummary>,
     public val parent: SubagentSummary?,
+    public val hiddenIdleCount: Int = 0,
+    /** Metadata for the selected Agent when requested without its children. */
+    public val selected: SubagentSummary? = null,
 )
 
 /** Completion is independent of activity: a completed Agent can still have an active status. */
@@ -29,6 +41,7 @@ public data class SubagentSummary(
     public val completionStatus: AgentCompletionOutcome?,
     public val updatedAt: Instant?,
     public val online: Boolean,
+    public val createdAt: Instant? = null,
 ) {
     public val completed: Boolean get() = completionStatus != null
 

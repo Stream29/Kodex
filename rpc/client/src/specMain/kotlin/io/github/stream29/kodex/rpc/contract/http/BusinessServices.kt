@@ -141,14 +141,13 @@ public interface GlobalBusiness {
     public suspend fun deleteEnvironmentShell(request: DeleteEnvironmentShellRequest): EnvironmentShellCatalog
     public suspend fun setEnvironmentDefaultShell(request: SetEnvironmentDefaultShellRequest): EnvironmentShellCatalog
     public suspend fun refreshEnvironmentShells(environmentId: EnvironmentId): EnvironmentShellCatalog
-    public fun getSessionGroupsNonceFlow(): Flow<Long>
     public fun unifiedSessionCatalogNonce(): Flow<Long>
     public suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary>
     public suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage
     public suspend fun listTaskSessions(query: UnifiedTasksQuery = UnifiedTasksQuery()): UnifiedTasksSnapshot
 
     /** Reads direct children and the immediate parent without opening an Agent. Refresh on [unifiedSessionCatalogNonce]. */
-    public suspend fun listSubagents(agentId: AgentId): SubagentsSnapshot =
+    public suspend fun listSubagents(agentId: AgentId, query: SubagentsQuery = SubagentsQuery()): SubagentsSnapshot =
         throw UnsupportedOperationException("Subagent catalog is not available.")
     public suspend fun isRootAgent(agentId: AgentId): Boolean
     public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult

@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.State
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
+import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabBarRenderer
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabMenuPlacement
 import io.github.stream29.kodex.cli.app.ApplicationTabBarProjection
@@ -25,6 +26,7 @@ public expect fun rememberMosaicSessionTabBarRenderer(
 @Composable
 public expect fun MosaicApplicationTabBar(
     viewModel: ApplicationViewModel,
+    navigation: ApplicationNavigationState,
     tabs: ApplicationTabBarProjection,
     columns: Int,
     onOperationFailure: (Throwable) -> Unit,

@@ -136,6 +136,24 @@ internal val LUA_HEARTBEAT_TURN = turnScript("""
 
 internal val LUA_GET_TURN = turnScript("return {liveTurn()}")
 
+internal val LUA_LIST_ACTIVE_AGENTS = RedisLuaScript("""
+    $CLOCK
+    local now = nowMs(ARGV[1])
+    local filter = nil
+    if #ARGV > 2 then
+      filter = {}
+      for i = 3, #ARGV do filter[ARGV[i]] = true end
+    end
+    local result = {}
+    local live = redis.call('ZRANGEBYSCORE', KEYS[1], '(' .. string.format('%.0f', now), '+inf')
+    for _, member in ipairs(live) do
+      if (not filter or filter[member]) and redis.call('EXISTS', ARGV[2] .. ':{' .. member .. '}:turn') == 1 then
+        result[#result + 1] = member
+      end
+    end
+    return result
+""".trimIndent())
+
 internal val LUA_TRANSITION_TURN = turnScript("""
     local current = liveTurn()
     if not current or current ~= ARGV[7] then return 0 end

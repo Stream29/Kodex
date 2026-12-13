@@ -91,7 +91,7 @@ public interface BackendPersistence {
     public suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary>
     public suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage
     public suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot
-    public suspend fun listSubagents(agentId: AgentId): SubagentsSnapshot? =
+    public suspend fun listSubagents(agentId: AgentId, query: io.github.stream29.kodex.rpc.models.SubagentsQuery): SubagentsSnapshot? =
         throw UnsupportedOperationException("Subagent catalog is not available.")
     public fun sessionGroupNonce(cwd: AgentCwd): Flow<Long>
     public suspend fun listSessionGroups(): List<BackendSessionGroupSummary>

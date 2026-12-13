@@ -498,20 +498,15 @@ public class BackendGlobalService internal constructor(
     public suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> =
         sessions.getSessionCatalog(includeArchived)
 
-    public fun getSessionGroupsNonceFlow(): Flow<Long> = flow {
-        ensureAdmission()
-        emitAll(persistence.sessionGroupsNonce)
-    }
-
     public fun unifiedSessionCatalogNonce(): Flow<Long> = flow {
         ensureAdmission()
         emitAll(persistence.unifiedSessionCatalogNonce)
     }
 
     public suspend fun listSessionGroupHeads(): List<UnifiedSessionGroupSummary> =
-        inBackend { persistence.listSessionGroupHeads() }
+        inBackend(cancelWithCaller = true) { persistence.listSessionGroupHeads() }
 
-    public suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage = inBackend {
+    public suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage = inBackend(cancelWithCaller = true) {
         if ((query.limit ?: 0) < 0 || query.cwd == "" || query.environmentId.isBlank()) {
             throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Invalid session group query.")
         }
@@ -519,10 +514,19 @@ public class BackendGlobalService internal constructor(
     }
 
     public suspend fun listTaskSessions(query: UnifiedTasksQuery = UnifiedTasksQuery()): UnifiedTasksSnapshot =
-        inBackend { persistence.listTaskSessions(query) }
+        inBackend(cancelWithCaller = true) {
+            requireIdleLimit(query.idleLimit)
+            persistence.listTaskSessions(query)
+        }
 
-    public suspend fun listSubagents(agentId: AgentId): SubagentsSnapshot = inBackend(cancelWithCaller = true) {
-        persistence.listSubagents(agentId) ?: throw AgentNotFound()
+    public suspend fun listSubagents(agentId: AgentId, query: io.github.stream29.kodex.rpc.models.SubagentsQuery =
+        io.github.stream29.kodex.rpc.models.SubagentsQuery()): SubagentsSnapshot = inBackend(cancelWithCaller = true) {
+        requireIdleLimit(query.idleLimit)
+        persistence.listSubagents(agentId, query) ?: throw AgentNotFound()
+    }
+
+    private fun requireIdleLimit(limit: Int?) {
+        if (limit != null && limit < 0) throw globalRejection(BusinessErrorCode.INVALID_REQUEST, "Idle limit must not be negative.")
     }
 
     public suspend fun listSessionGroups(): List<SessionGroupSummary> {

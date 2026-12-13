@@ -3,10 +3,15 @@ package io.github.stream29.kodex.app.application.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionGroup
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.rpc.models.SubagentsQuery
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
-import kotlin.time.Instant
+import kotlinx.coroutines.flow.emptyFlow
 
 public sealed interface SubagentsCatalogEvent {
     public data object Refresh : SubagentsCatalogEvent
@@ -16,40 +21,15 @@ public sealed interface SubagentsCatalogEvent {
     public data class Interrupted(public val cause: Throwable) : SubagentsCatalogEvent
 }
 
-public interface SubagentsCatalogPort {
+public interface SubagentsSidebarPort {
     /** Independent SessionCatalog invalidations, not a sixth per-Agent kernel stream. */
     public fun changes(): Flow<SubagentsCatalogEvent>
-    public suspend fun read(agentId: AgentId): SubagentsSnapshot
+    public suspend fun listSubagents(agentId: AgentId, query: SubagentsQuery = SubagentsQuery()): SubagentsSnapshot
+    public fun observeEnvironments(): Flow<List<EnvironmentDescriptor>> = emptyFlow()
 }
 
-public enum class SubagentGroupKind(public val label: String) {
-    AwaitingReply("Awaiting reply"),
-    Running("Running"),
-    AwaitingEvent("Awaiting event"),
-    Idle("Idle"),
-    Completed("Completed"),
-}
-
-public data class SubagentSidebarRow(
-    public val agentId: AgentId,
-    public val title: String,
-    public val cwd: String?,
-    public val updatedAt: Instant?,
-    public val running: Boolean,
-    public val completedBadge: Boolean,
-    public val completionStatus: AgentCompletionOutcome? = null,
-) {
-    public val completionLabel: String? get() = when (completionStatus) {
-        AgentCompletionOutcome.Failure -> "Failed"
-        AgentCompletionOutcome.Success -> "Completed"
-        null -> "Completed".takeIf { completedBadge }
-    }
-}
-
-public data class SubagentSidebarGroup(
-    public val kind: SubagentGroupKind,
-    public val rows: List<SubagentSidebarRow>,
-)
+/** The application injects this port for the whole sidebar lifecycle. */
+public interface SubagentsCatalogPort : SubagentsSidebarPort
 
 public sealed interface SubagentsSidebarState {
     public data object Closed : SubagentsSidebarState
@@ -62,20 +42,31 @@ public sealed interface SubagentsSidebarState {
     ) : SubagentsSidebarState
     public data class Ready(
         public val agentId: AgentId,
-        public val parent: SubagentSidebarRow?,
-        public val groups: List<SubagentSidebarGroup>,
+        public val parent: SessionCatalogRow?,
+        public val groups: List<TaskSessionGroup>,
+        public val showArchived: Boolean = true,
+        public val idleLimit: Int = 20,
+        public val hiddenIdleCount: Int = 0,
+        public val collapsedEnvironments: Set<TaskEnvironmentKey> = emptySet(),
+        public val failure: Failed? = null,
     ) : SubagentsSidebarState
 }
 
 public interface SubagentsSidebarViewModel {
     public val state: StateFlow<SubagentsSidebarState>
+    public val environments: Flow<List<EnvironmentDescriptor>>
+    public val showArchived: Flow<Boolean>
     public fun setVisible(visible: Boolean)
     public fun retry()
+    public fun setShowArchived(enabled: Boolean)
+    public fun showMoreIdle()
+    public fun showLessIdle()
+    public fun toggleEnvironment(key: TaskEnvironmentKey)
 
     /** Activates a row from the displayed snapshot. True only if the target tab was selected. */
     public suspend fun activate(from: SubagentsSidebarState.Ready, target: AgentId): Boolean
 
     public suspend fun setCompletion(
         from: SubagentsSidebarState.Ready, target: AgentId, outcome: AgentCompletionOutcome?,
-    ): Unit = error("Changing subagent completion is unavailable.")
+    )
 }

@@ -56,8 +56,8 @@ internal const val localState = "/api/agents/37/turn/state/changes"
 internal const val localSchedules = "/api/schedules/changes"
 internal val localTerminalRef = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
 internal val localTerminalFollow = "/api/environments/terminals/${localTerminalRef.value}/output/follow?offset=0"
-internal const val localSidebar = "/api/session-groups/changes"
 internal const val localUnifiedCatalog = "/api/session-catalog/changes"
+internal const val localSidebar = localUnifiedCatalog
 
 internal class LocalBusinessSseFixture(
     val subscriptions: CloudBusinessSubscriptions,
@@ -90,7 +90,6 @@ internal class LocalBusinessSseFixture(
     fun register(routes: CloudBusinessRoutes) = with(routes) {
         unary(GlobalBusinessRoutes.getProviderCatalogs) { _, _ -> emptyList() }
         stream(GlobalBusinessRoutes.getProviderCatalogsFlow) { _, _ -> flow { emit(emptyList()); awaitCancellation() } }
-        stream(GlobalBusinessRoutes.getSessionGroupsNonceFlow) { _, _ -> tick }
         stream(GlobalBusinessRoutes.unifiedSessionCatalogNonce) { _, _ -> tick }
         stream(GlobalBusinessRoutes.getSchedulesFlow) { _, _ ->
             flow { tick.collect { emit(emptyList()) } }

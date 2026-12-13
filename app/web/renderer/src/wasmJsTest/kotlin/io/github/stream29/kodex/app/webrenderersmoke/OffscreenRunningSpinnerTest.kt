@@ -37,11 +37,12 @@ val offscreenRunningSpinnerTest by testSuite {
                 onNewSession = {},
                 onToggleGroup = {},
                 onNewInGroup = {},
-                onToggleLimit = {},
+                onLimit = {},
                 onOpen = {},
                 onContextMenu = { _, _ -> },
                 onToggleEnvironment = {},
                 onNewInEnvironment = {},
+                onToggleTaskEnvironment = {}, onIdleLimit = {}, onRetry = {}, onCollapse = null,
             )
         }
         try {
@@ -67,7 +68,7 @@ val offscreenRunningSpinnerTest by testSuite {
         val scene = OffscreenScene.create(width = 320, height = 240) {
             rememberComposeSessionTabBarRenderer().Tab(
                 SessionTabPresentation(SessionTabIdentity("spinner-tab"), "tab spinner", running),
-                true, true, {}, {},
+                true, true, {}, {}, {},
             )
         }
         try {

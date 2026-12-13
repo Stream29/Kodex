@@ -32,32 +32,35 @@ public actual fun SessionDeleteContent(
     val id = viewModel.rootAgentId.value
     val title = viewModel.name?.takeIf { it.isNotBlank() } ?: "Session $id"
     var deleting by remember(viewModel) { mutableStateOf(false) }
-    var notDeleted by remember(viewModel) { mutableStateOf(false) }
+    var error by remember(viewModel) { mutableStateOf<String?>(null) }
     DisposableEffect(viewModel) { onDispose(viewModel::close) }
     frame {
         UiColumn {
             UiText("Delete $title?", UiTextRole.Title)
             UiText("This removes Kodex's session record and history, not workspace files.", UiTextRole.Supporting)
-            if (notDeleted) {
-                UiText("Session #$id was not deleted. It may no longer exist.", UiTextRole.Error)
-            }
+            error?.let { UiText(it, UiTextRole.Error) }
             UiActions {
                 UiAction("Cancel", onClick = onCancel, autoFocus = true)
                 UiAction("Delete", role = UiActionRole.Destructive, enabled = !deleting, onClick = {
                     if (!deleting && viewModel.isActive) {
                         deleting = true
-                        notDeleted = false
+                        error = null
                         scope.launch {
                             try {
                                 val result = viewModel.delete()
                                 if (viewModel.isActive) {
-                                    notDeleted = !result
+                                    if (!result) error = "Session #$id was not deleted. It may no longer exist."
                                     currentOnResult(result)
                                 }
                             } catch (cancelled: CancellationException) {
                                 throw cancelled
                             } catch (failure: Exception) {
-                                report(failure)
+                                if (viewModel.isActive) {
+                                    val detail = failure.message?.takeIf(String::isNotBlank)
+                                    error = if (detail == null) "Could not delete Session #$id."
+                                    else "Could not delete Session #$id: $detail"
+                                    report(failure)
+                                }
                             } finally { deleting = false }
                         }
                     }

@@ -19,6 +19,8 @@ public actual fun TasksCatalogContent(
     selected: AgentId?,
     renderer: SessionGroupsRenderer,
     onFailure: (Throwable) -> Unit,
+    onCopyId: ((AgentId) -> Unit)?,
+    onCollapse: (() -> Unit)?,
 ): Unit = key(viewModel) {
     val state by viewModel.state.collectAsState()
     val environments by viewModel.environments.collectAsState()
@@ -28,9 +30,13 @@ public actual fun TasksCatalogContent(
         state.rows(selected, environments)
     }
     SessionCatalogPanel(
-        "Tasks", rows, state.showArchived, state.showScheduled, viewModel::setShowArchived, viewModel::setShowScheduled,
-        renderer, viewModel, onFailure,
+        "Tasks", rows, state.showArchived, viewModel::setShowArchived, renderer, onFailure,
+        viewModel::open, viewModel::setCompletion,
+        showScheduled = state.showScheduled, onShowScheduled = viewModel::setShowScheduled,
+        onRename = viewModel::rename, onDelete = viewModel::requestDelete, onCopyId = onCopyId,
         onToggleTaskEnvironment = viewModel::toggleEnvironment,
+        onIdleLimit = { if (it.hiddenCount == null) viewModel.showLessIdle() else viewModel.showMoreIdle() },
+        onRetry = viewModel::refresh, onCollapse = onCollapse,
         current = { row ->
             val currentState = viewModel.state.value
             val status = row.taskStatus

@@ -10,6 +10,7 @@ import io.github.stream29.kodex.cli.rpc.RpcCatalogReads
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginDependencies
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.createAccessSettingsViewModel
+import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.settings.createOpenAiLoginViewModel
 import io.github.stream29.kodex.cli.auth.KodexAuthLoginAttempt
 import io.github.stream29.kodex.cli.rpc.RpcAccessSettingsDataSource
@@ -73,15 +74,21 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
         newLineKey = settings.frontend.settings.projectState { it.newLineKey },
         sidebarSettings = createSidebarSettingsViewModel(settings, scope, applicationWidth != null),
         recentEnvironment = recent.orEmpty(),
-        catalog = { openEntry, renameEntry ->
-            object : ApplicationSessionCatalog, SessionGroupReads by reads {
-                override suspend fun isCurrentRoot(id: AgentId) = global.isRootAgent(id)
-                override suspend fun open(id: AgentId, name: String?, environmentId: String) =
-                    openEntry(id, name, environmentId, false)
-                override suspend fun open(id: AgentId, name: String?, environmentId: String, completionStatus: AgentCompletionOutcome?) =
-                    openEntry(id, name, environmentId, completionStatus != null)
-                override suspend fun rename(id: AgentId, name: String) = renameEntry(id, name)
-            }
-        },
+        catalogChanges = reads.unifiedSessionCatalogNonce(),
+        catalog = { openEntry, renameEntry -> rpcApplicationSessionCatalog(global, reads, openEntry, renameEntry) },
     )
+}
+
+internal fun rpcApplicationSessionCatalog(
+    global: GlobalBusiness,
+    reads: SessionGroupReads,
+    openEntry: suspend (AgentId, String?, String, AgentCompletionOutcome?) -> PersistedSessionViewModel,
+    renameEntry: suspend (AgentId, String) -> Unit,
+): ApplicationSessionCatalog = object : ApplicationSessionCatalog, SessionGroupReads by reads {
+    override suspend fun isCurrentRoot(id: AgentId) = global.isRootAgent(id)
+    override suspend fun open(id: AgentId, name: String?, environmentId: String) = openEntry(id, name, environmentId, null)
+    override suspend fun open(
+        id: AgentId, name: String?, environmentId: String, completionStatus: AgentCompletionOutcome?,
+    ) = openEntry(id, name, environmentId, completionStatus)
+    override suspend fun rename(id: AgentId, name: String) = renameEntry(id, name)
 }

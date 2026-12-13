@@ -224,7 +224,7 @@ internal fun SidebarMenuPopup(
     content: @Composable ColumnScope.() -> Unit,
 ) {
     val mayRestore = LocalSidebarFocusRestoreAllowed.current
-    restoration.Track(opening, origin.fallback, mayRestore, isOriginValid)
+    restoration.Track(opening, origin.fallback, mayRestore, isValid = isOriginValid)
     if (dismissWhenUnplaced) {
         LaunchedEffect(opening, origin.isPlaced) { if (!origin.isPlaced) onDismiss() }
         if (!origin.isPlaced) return

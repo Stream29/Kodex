@@ -9,6 +9,15 @@ import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import kotlin.test.*
 
 val sessionTabRegistryStateTest by testSuite {
+    test("an open grandchild retains root identity without either ancestor tab") {
+        withOpenedFixtureGrandchild { vm, root, grandchild ->
+            assertEquals(root.rootAgentId, vm.navigation.value.selectedRootAgentId)
+            assertTrue(vm.closeTab(root))
+            assertEquals(listOf(grandchild), vm.navigation.value.builtInTabs)
+            assertEquals(root.rootAgentId, vm.navigation.value.selectedRootAgentId)
+            assertEquals(grandchild.parentAgentId, vm.navigation.value.parentAgentIds[grandchild.agentId])
+        }
+    }
     test("empty navigation selects New Session and rejects invalid indexes") {
         val empty = ApplicationNavigationState(emptyList(), ApplicationTabSelection.NewSession)
         assertNull(empty.selectedSession)

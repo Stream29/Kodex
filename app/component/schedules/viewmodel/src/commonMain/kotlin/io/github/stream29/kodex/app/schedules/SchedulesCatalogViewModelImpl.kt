@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.schedules
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
 import kotlinx.coroutines.CancellationException
@@ -124,44 +125,34 @@ private class SchedulesCatalogViewModelImpl(
             running = entry.sessionRunning,
             hasPendingAsk = entry.sessionHasPendingAsk,
             offline = !entry.environmentOnline,
-            updatedAt = null,
-            createdAt = null,
+            updatedAt = entry.updatedAt,
+            createdAt = entry.createdAt,
+            completionStatus = entry.sessionCompletionStatus,
         )
     }
 
     override suspend fun open(rootAgentId: AgentId) { row(rootAgentId)?.let { actions.open(it) } }
     override suspend fun rename(rootAgentId: AgentId) { row(rootAgentId)?.let { actions.rename(it) } }
-    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) {
-        if (row(rootAgentId) != null) actions.setArchived(rootAgentId, archived)
+    override suspend fun setCompletion(rootAgentId: AgentId, outcome: AgentCompletionOutcome?) {
+        if (row(rootAgentId) != null) actions.setCompletion(rootAgentId, outcome)
     }
     override suspend fun requestDelete(rootAgentId: AgentId) {
         row(rootAgentId)?.takeUnless { it.running }?.let { actions.requestDelete(it) }
-    }
-
-    override fun updateSchedule(scheduleId: Long, trigger: ScheduleTriggerSpec?, description: String?) {
-        mutate(null, scheduleId, ScheduleMutation.Edit(trigger, description))
-    }
-
-    override fun deleteSchedule(scheduleId: Long) {
-        mutate(null, scheduleId, ScheduleMutation.Delete)
     }
 
     override fun clearActionError() {
         mutableState.update { it.copy(actionError = null) }
     }
 
-    override fun submitScheduleMutation(rootAgentId: AgentId, scheduleId: Long, mutation: ScheduleMutation): Deferred<String?> =
-        mutate(rootAgentId, scheduleId, mutation)
-
     override fun close() = owner.cancel()
 
-    private fun mutate(rootAgentId: AgentId?, scheduleId: Long, mutation: ScheduleMutation): Deferred<String?> =
+    override fun submitScheduleMutation(rootAgentId: AgentId, scheduleId: Long, mutation: ScheduleMutation): Deferred<String?> =
         commands.async {
             actionMutex.withLock {
                 clearActionError()
                 val verb = if (mutation is ScheduleMutation.Edit) "update" else "delete"
                 val diagnostic = try {
-                    if (rootAgentId != null && catalog[rootAgentId].orEmpty().none { it.record.scheduleId == scheduleId }) {
+                    if (catalog[rootAgentId].orEmpty().none { it.record.scheduleId == scheduleId }) {
                         error("Schedule #$scheduleId no longer exists under session #${rootAgentId.value}.")
                     }
                     when (mutation) {
@@ -204,11 +195,13 @@ private class SchedulesCatalogViewModelImpl(
                             expanded = rootAgentId !in collapsed,
                             running = session.sessionRunning,
                             hasPendingAsk = session.sessionHasPendingAsk,
-                            archived = session.sessionArchived,
+                            completionStatus = session.sessionCompletionStatus,
                             environmentOnline = session.environmentOnline,
                             items = entries.map {
                                 ScheduleItem(it.record.scheduleId, it.record.description, it.record.cron, it.record.triggerAt)
                             },
+                            createdAt = session.createdAt,
+                            updatedAt = session.updatedAt,
                         )
                     })
                 })

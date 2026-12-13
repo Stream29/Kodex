@@ -110,6 +110,17 @@ internal class RedisTurnStoreImpl(
         return if (result.isEmpty()) TurnState.NotActive else decodeTurn(result.single(), agentId, keys.turnKey(agentId))
     }
 
+    override suspend fun listActiveAgents(agentIds: Collection<AgentId>?): Set<AgentId> {
+        checkOpen()
+        if (agentIds?.isEmpty() == true) return emptySet()
+        // EVAL also takes one round trip on a cold Redis or after SCRIPT FLUSH.
+        val result = commands().eval<List<String>>(
+            LUA_LIST_ACTIVE_AGENTS.source, ScriptOutputType.MULTI, arrayOf(keys.watchdogKey),
+            clockOverride(), keys.prefix, *agentIds.orEmpty().map { it.value.toString() }.toTypedArray(),
+        ).awaitRedisCancellable()
+        return result.mapTo(hashSetOf()) { AgentId(it.toInt()) }
+    }
+
     override fun subscribeTurnState(agentId: AgentId): Flow<TurnState> =
         subscribeSnapshot(keys.turnChannel(agentId)) { getTurnState(agentId) }
 

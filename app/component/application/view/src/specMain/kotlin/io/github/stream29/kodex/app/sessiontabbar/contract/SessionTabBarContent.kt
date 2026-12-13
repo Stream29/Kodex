@@ -18,9 +18,10 @@ public interface SessionTabBarRenderer {
         leadingAction: (@Composable () -> Unit)?,
         tab: @Composable (SessionTabPresentation, index: Int) -> Unit,
     )
+    /** Renderer entry point with a close action admitted by the same shared tab identity. */
     @Composable public fun Tab(
         tab: SessionTabPresentation, selected: Boolean, first: Boolean,
-        onSelect: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,
+        onSelect: () -> Unit, onClose: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,
     )
 }
 

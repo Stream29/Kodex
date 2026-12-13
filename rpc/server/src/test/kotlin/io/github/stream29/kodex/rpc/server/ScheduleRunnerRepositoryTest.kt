@@ -38,6 +38,7 @@ import kotlinx.io.files.Path
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
@@ -66,6 +67,9 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
                 val original = schedules.create(agentId, Clock.System.now() + 60.seconds, null, "before", Clock.System.now())
                 val updated = schedules.update(original.scheduleId) { it.copy(description = "after") }
                 assertEquals(original.copy(description = "after"), updated)
+                val actual = backend.listManagedSchedules().single()
+                assertNotNull(actual.createdAt)
+                assertNotNull(actual.updatedAt)
                 assertEquals(
                     ManagedScheduleEntry(
                         checkNotNull(updated),
@@ -73,8 +77,10 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
                         cwd = "/acp/work",
                         environmentId = FixtureDaemonId,
                         environmentOnline = true,
+                        createdAt = actual.createdAt,
+                        updatedAt = actual.updatedAt,
                     ),
-                    backend.listManagedSchedules().single(),
+                    actual,
                 )
                 assertTrue(schedules.delete(original.scheduleId))
                 assertTrue(backend.listManagedSchedules().isEmpty())
@@ -100,6 +106,9 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
             try {
                 assertTrue(updates.receive().isEmpty())
                 val saved = global.createSchedule(root, ScheduleTriggerSpec.DelaySeconds(3_600), "fixture")
+                val firstSchedule = updates.receive().single()
+                assertNotNull(firstSchedule.createdAt)
+                assertNotNull(firstSchedule.updatedAt)
                 assertEquals(
                     ManagedScheduleEntry(
                         saved,
@@ -107,8 +116,10 @@ internal val scheduleRunnerRepositoryTest by testSuite(compartment = { TestCompa
                         cwd = initialSettings.cwd.path,
                         environmentId = FixtureDaemonId,
                         environmentOnline = true,
+                        createdAt = firstSchedule.createdAt,
+                        updatedAt = firstSchedule.updatedAt,
                     ),
-                    updates.receive().single(),
+                    firstSchedule,
                 )
                 global.spawnTestSession()
                 assertNull(withTimeoutOrNull(200.milliseconds) { updates.receive() })

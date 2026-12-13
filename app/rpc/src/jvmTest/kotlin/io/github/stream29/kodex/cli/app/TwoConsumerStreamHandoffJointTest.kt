@@ -331,7 +331,6 @@ private suspend fun CoroutineScope.openConsumer(side: String, client: BusinessHt
         turnErrors = { id, ready -> stateless.observeTurnErrors(id).onStart { ready() } },
         scope = scope,
         agentId = agentId,
-        unarchiveIfNeeded = {},
         invalidate = { failure -> scope.launch { throw AssertionError("Consumer invalidated", failure) } },
     )
     return Consumer(side, createRpcAgentViewModel(binding, scope, { throw AssertionError("Frontend failure", it) }), owner, scope)

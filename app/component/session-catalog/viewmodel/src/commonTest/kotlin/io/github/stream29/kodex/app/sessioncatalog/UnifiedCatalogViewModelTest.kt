@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.sessioncatalog
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -38,13 +39,17 @@ val unifiedCatalogViewModelTest by testSuite {
                 assertEquals(listOf(BuiltIn, Acp), visible.map { it.rootAgentId })
                 assertEquals(listOf(SessionRunnerKind.Responses, SessionRunnerKind.Acp), visible.map { it.runnerKind })
                 assertEquals(listOf(null, "client-1"), visible.map { it.clientConfigId })
-                vm.toggleLimit(key)
-                runCurrent()
-                assertNull(reads.groupQueries.last { it.cwd == key.cwd }.limit)
+                for (limit in listOf(30, 55, 5)) {
+                    if (limit > 5) vm.showMore(key) else vm.showLess(key)
+                    assertEquals(visible, vm.state.value.visibleEntries(key))
+                    runCurrent()
+                    assertEquals(limit, reads.groupQueries.last { it.cwd == key.cwd }.limit)
+                }
+                assertTrue(reads.groupQueries.all { it.limit != null })
                 vm.open(BuiltIn)
                 vm.open(Acp)
                 vm.rename(Acp)
-                vm.setArchived(BuiltIn, true)
+                vm.setCompletion(BuiltIn, AgentCompletionOutcome.Success)
                 vm.requestDelete(Acp)
                 assertFalse(actions.calls.any { it.first == "delete" })
                 reads.entries = reads.entries.map { if (it.rootAgentId == Acp) it.copy(running = false) else it }
@@ -53,7 +58,7 @@ val unifiedCatalogViewModelTest by testSuite {
                 vm.requestDelete(Acp)
                 vm.requestNewSession(key.environmentId, key.cwd)
                 assertEquals(listOf("open" to BuiltIn, "open" to Acp, "rename" to Acp,
-                    "archive:true" to BuiltIn, "delete" to Acp), actions.calls)
+                    "completion:Success" to BuiltIn, "delete" to Acp), actions.calls)
                 assertEquals("env" to "/default", actions.creation)
             }
             runCurrent()
@@ -70,7 +75,7 @@ val unifiedCatalogViewModelTest by testSuite {
                     vm.setShowArchived(archive)
                     vm.setShowScheduled(scheduled)
                     runCurrent()
-                    assertEquals(UnifiedTasksQuery(archive, scheduled), reads.taskQueries.last())
+                    assertEquals(UnifiedTasksQuery(archive, scheduled, idleLimit = 20), reads.taskQueries.last())
                     val groups = assertNotNull(vm.state.value.groups)
                     assertEquals(listOf("Awaiting reply", "Running", "Awaiting event", "Idle"), groups.map { it.title })
                     val awaiting = groups.first().rows.single()
@@ -111,7 +116,7 @@ val unifiedCatalogViewModelTest by testSuite {
                     runCurrent()
                     assertEquals(1, reads.groupHeadQueries)
                     assertTrue(assertNotNull(sessions.state.value.visibleGroups).any { it.cwd == "/archived" })
-                    assertEquals(listOf(UnifiedTasksQuery(includeArchived = true)), reads.taskQueries)
+                    assertEquals(listOf(UnifiedTasksQuery(includeArchived = true, idleLimit = 20)), reads.taskQueries)
 
                     taskObserver.cancelAndJoin()
                     assertEquals(1, broadcasts.subscriptionCount.value)
@@ -127,45 +132,36 @@ val unifiedCatalogViewModelTest by testSuite {
         }
     }
 
-    test("Tasks rereads after both disconnect and EOF when the reconnect frame repeats") {
+    test("Tasks rereads equal reconnect frames on the same transport subscription") {
         runTest {
             val reads = CatalogReads()
-            reads.nonces = flow {
-                val attempt = ++reads.subscriptions
-                emit(7L)
-                when (attempt) {
-                    1 -> error("offline")
-                    2 -> Unit
-                    else -> awaitCancellation()
-                }
-            }
-            val failures = mutableListOf<String?>()
+            val frames = MutableSharedFlow<Long>()
+            reads.nonces = frames.onSubscription { reads.subscriptions++; emit(7L) }
             createTasksCatalogViewModel(backgroundScope, reads, RecordingActions()).use { vm ->
-                backgroundScope.launch { vm.observeTasks { failures += it.message } }
+                backgroundScope.launch { vm.observeTasks { throw it } }
                 runCurrent()
-                assertEquals(listOf<String?>("offline"), failures)
                 reads.entries = emptyList()
-                advanceTimeBy(1_000)
+                frames.emit(7L)
                 runCurrent()
-                assertEquals(2, reads.subscriptions)
-                assertEquals(listOf<String?>("offline", "Session catalog subscription ended unexpectedly (EOF)"), failures)
                 assertTrue(assertNotNull(vm.state.value.groups).all { it.rows.isEmpty() })
                 reads.entries = listOf(entry(BuiltIn, "/default", TaskSessionStatus.Idle))
-                advanceTimeBy(1_000)
+                frames.emit(7L)
                 runCurrent()
-                assertEquals(3, reads.subscriptions)
+                assertEquals(1, reads.subscriptions)
                 assertEquals(BuiltIn, assertNotNull(vm.state.value.groups).last().rows.single().rootAgentId)
             }
         }
     }
 
-    test("Tasks finishes an in-flight read and rereads once after a burst of invalidations") {
+    test("Tasks cancels a superseded read before applying the latest invalidation") {
         runTest {
             val reads = CatalogReads()
             val broadcasts = MutableSharedFlow<Long>()
             reads.nonces = broadcasts
-            val finishFirstRead = CompletableDeferred<Unit>()
-            reads.beforeReturningTasks = { if (reads.taskQueries.size == 1) finishFirstRead.await() }
+            var cancelled = false
+            reads.beforeReturningTasks = {
+                if (reads.taskQueries.size == 1) try { awaitCancellation() } finally { cancelled = true }
+            }
             createTasksCatalogViewModel(backgroundScope, reads, RecordingActions()).use { vm ->
                 backgroundScope.launch { vm.observeTasks { throw it } }
                 runCurrent()
@@ -175,17 +171,44 @@ val unifiedCatalogViewModelTest by testSuite {
                 assertNull(vm.state.value.groups)
 
                 reads.entries = emptyList()
-                for (signal in listOf(9L, 2L, 0L)) {
-                    broadcasts.emit(signal)
-                    runCurrent()
-                    assertEquals(1, reads.taskQueries.size)
-                    assertNull(vm.state.value.groups)
-                }
-
-                finishFirstRead.complete(Unit)
+                broadcasts.emit(9L)
                 runCurrent()
+                assertTrue(cancelled)
                 assertEquals(2, reads.taskQueries.size)
                 assertTrue(assertNotNull(vm.state.value.groups).all { it.rows.isEmpty() })
+            }
+        }
+    }
+
+    test("Tasks increments only the Idle budget and preserves rows while filters or pages load") {
+        runTest {
+            val reads = CatalogReads()
+            reads.entries = listOf(entry(BuiltIn, "/active", TaskSessionStatus.Running)) +
+                (10..79).map { entry(AgentId(it), "/idle", TaskSessionStatus.Idle) }
+            createTasksCatalogViewModel(backgroundScope, reads, RecordingActions()).use { vm ->
+                backgroundScope.launch { vm.observeTasks { throw it } }
+                runCurrent()
+                assertEquals(20, reads.taskQueries.single().idleLimit)
+                assertEquals(50, vm.state.value.hiddenIdleCount)
+                val changes = listOf<Pair<() -> Unit, Int>>(
+                    vm::showMoreIdle to 45, vm::showMoreIdle to 70,
+                    { vm.setShowArchived(true) } to 70, { vm.setShowScheduled(true) } to 70,
+                    vm::showLessIdle to 20,
+                )
+                for ((change, expected) in changes) {
+                    val previous = assertNotNull(vm.state.value.groups)
+                    val pending = CompletableDeferred<Unit>()
+                    reads.beforeReturningTasks = { pending.await() }
+                    change()
+                    runCurrent()
+                    assertSame(previous, vm.state.value.groups)
+                    assertEquals(expected, reads.taskQueries.last().idleLimit)
+                    pending.complete(Unit)
+                    runCurrent()
+                    assertEquals(expected, vm.state.value.groups?.last()?.rows?.size)
+                    assertEquals(70 - expected, vm.state.value.hiddenIdleCount)
+                    assertEquals(BuiltIn, vm.state.value.groups?.get(1)?.rows?.single()?.rootAgentId)
+                }
             }
         }
     }
@@ -383,9 +406,13 @@ private class CatalogReads : SessionGroupReads {
     override suspend fun listSessionGroups(): List<UnifiedSessionGroupSummary> {
         groupHeadQueries++
         return entries.groupBy { SessionGroupKey(it.environmentId, it.cwd) }.map { (key, rows) ->
-            UnifiedSessionGroupSummary(key.environmentId, key.cwd, null, rows.any { it.running },
+            UnifiedSessionGroupSummary(key.environmentId, key.cwd, rows.mapNotNull { it.updatedAt }.maxOrNull(), rows.any { it.running },
                 rows.any { !it.archived && !it.hasSchedule }, rows.any { it.archived && !it.hasSchedule },
-                rows.any { !it.archived && it.hasSchedule }, rows.any { it.archived && it.hasSchedule })
+                rows.any { !it.archived && it.hasSchedule }, rows.any { it.archived && it.hasSchedule },
+                rows.groupBy { it.archived to it.hasSchedule }.map { (flags, partition) ->
+                    UnifiedSessionGroupPartition(flags.first, flags.second, partition.any { it.running },
+                        partition.mapNotNull { it.updatedAt }.maxOrNull())
+                })
         }
     }
     override suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
@@ -393,12 +420,14 @@ private class CatalogReads : SessionGroupReads {
         val rows = visible(query.includeArchived, query.includeScheduled).filter {
             it.cwd == query.cwd && it.environmentId == query.environmentId
         }
-        val page = rows.take(query.limit ?: rows.size)
+        val page = rows.take(checkNotNull(query.limit))
         return UnifiedSessionGroupPage(query.environmentId, page, rows.size - page.size)
     }
     override suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot {
         taskQueries += query
-        val snapshot = UnifiedTasksSnapshot(visible(query.includeArchived, query.includeScheduled))
+        val (idle, active) = visible(query.includeArchived, query.includeScheduled).partition { it.taskStatus == TaskSessionStatus.Idle }
+        val limit = checkNotNull(query.idleLimit)
+        val snapshot = UnifiedTasksSnapshot(active + idle.take(limit), (idle.size - limit).coerceAtLeast(0))
         beforeReturningTasks()
         return snapshot
     }
@@ -447,7 +476,9 @@ private class RecordingActions : SessionGroupActions {
     var creation: Pair<String?, String?>? = null
     override suspend fun open(row: SessionCatalogRow) { calls += "open" to row.rootAgentId }
     override suspend fun rename(row: SessionCatalogRow) { calls += "rename" to row.rootAgentId }
-    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { calls += "archive:$archived" to rootAgentId }
+    override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) {
+        calls += "completion:$outcome" to agentId
+    }
     override suspend fun requestDelete(row: SessionCatalogRow) { calls += "delete" to row.rootAgentId }
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) { creation = environmentId to cwd }
 }

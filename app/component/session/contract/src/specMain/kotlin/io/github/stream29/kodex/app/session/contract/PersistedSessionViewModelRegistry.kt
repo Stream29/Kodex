@@ -18,9 +18,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionO
  */
 public interface PersistedSessionViewModelRegistry {
     /**
-     * Opens/reuses one child after idempotently unarchiving its root Session.
+     * Opens/reuses one local Session view without changing persisted completion.
      * @throws IllegalStateException if the registry is closed.
-     * @throws Exception if unarchive/initial activation/reads fail.
+     * @throws Exception if initial activation or reads fail.
      * @throws kotlinx.coroutines.CancellationException if caller waiting or owner is cancelled.
      */
     public suspend fun open(rootAgentId: AgentId): PersistedSessionViewModel
@@ -38,26 +38,11 @@ public interface PersistedSessionViewModelRegistry {
      */
     public suspend fun release(rootAgentId: AgentId): Unit
 
-    /**
-     * Archives persisted data without releasing a local child.
-     * @throws Exception if persisted admission/storage/transport fails.
-     * @throws kotlinx.coroutines.CancellationException if caller waiting is cancelled.
-     */
-    public suspend fun archive(rootAgentId: AgentId): Unit
+    /** Completes the exact persisted Agent without releasing its local tab. */
+    public suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome): Unit
 
-    /**
-     * Idempotently unarchives a persisted root Session.
-     * @throws Exception if persisted admission/storage/transport fails.
-     * @throws kotlinx.coroutines.CancellationException if caller waiting is cancelled.
-     */
-    public suspend fun unarchive(rootAgentId: AgentId): Unit
-
-    public suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) {
-        check(outcome == AgentCompletionOutcome.Success) { "Failure completion is not supported by this registry." }
-        archive(agentId)
-    }
-
-    public suspend fun reopenAgent(agentId: AgentId): Unit = unarchive(agentId)
+    /** Explicitly returns the exact Agent to Open, independently of its local binding. */
+    public suspend fun reopenAgent(agentId: AgentId): Unit
 
     /**
      * Forks root storage without changing source navigation or archived state.

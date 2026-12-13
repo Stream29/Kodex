@@ -39,7 +39,10 @@ import io.github.stream29.kodex.cli.settings.*
 import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryContent
 
 @Composable
-internal fun rememberComposeSettingsRootRenderer(browserSession: BrowserSessionDisplay? = null): SettingsRootRenderer {
+internal fun rememberComposeSettingsRootRenderer(
+    browserSession: BrowserSessionDisplay? = null,
+    onFailure: (Throwable) -> Unit = { throw it },
+): SettingsRootRenderer {
     val fields = SettingsPageFields(
         preferences = rememberComposeSettingsRenderer(),
         title = rememberComposeSettingsRenderer(),
@@ -53,8 +56,9 @@ internal fun rememberComposeSettingsRootRenderer(browserSession: BrowserSessionD
     val directory = rememberComposeDirectoryPickerRenderer()
     val access = rememberComposeAccessSettingsRenderer()
     val session = rememberUpdatedState(browserSession)
+    val failure = rememberUpdatedState(onFailure)
     return remember(fields, hooks, mcp, environments, directory, access, session) {
-        ComposeSettingsRoot(fields, hooks, mcp, environments, directory, access, session)
+        ComposeSettingsRoot(fields, hooks, mcp, environments, directory, access, session, failure)
     }
 }
 
@@ -66,6 +70,7 @@ private class ComposeSettingsRoot(
     private val directory: DirectoryPickerRenderer,
     override val access: AccessSettingsRenderer,
     private val browserSession: State<BrowserSessionDisplay?>,
+    private val reportFailure: State<(Throwable) -> Unit>,
 ) : SettingsRootRenderer {
     override val frontendErrorHooksLabel: String = "Frontend errors"
     private var openModals by mutableIntStateOf(0)
@@ -284,7 +289,7 @@ private class ComposeSettingsRoot(
 
     @Composable
     override fun Rename(viewModel: SessionRenameViewModel, onDismiss: () -> Unit) =
-        ComposeSessionRenamePopup(viewModel, onDismiss, onFailure = {})
+        ComposeSessionRenamePopup(viewModel, onDismiss, onFailure = { reportFailure.value(it) })
 
     @Composable
     override fun Directory(viewModel: WorkingDirectoryViewModel, onDismiss: () -> Unit) {

@@ -9,6 +9,7 @@ import com.jakewharton.mosaic.testing.TestMosaic
 import com.jakewharton.mosaic.testing.runMosaicTest
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -35,8 +36,8 @@ val unifiedSessionCatalogTuiTest by testSuite {
                     setContentAndSnapshot {
                         TuiPopupHost(Modifier.width(80).height(22)) {
                             val renderer = rememberMosaicSessionGroupsRenderer(32)
-                            if (tasks) TasksCatalogContent(taskCatalog, null, renderer) { throw it }
-                            else SessionGroupsContent(sessions, null, renderer) { throw it }
+                            if (tasks) TasksCatalogContent(taskCatalog, null, renderer, onFailure = { throw it })
+                            else SessionGroupsContent(sessions, null, renderer, onFailure = { throw it })
                             renderer.Overlays()
                         }
                     }
@@ -51,9 +52,9 @@ val unifiedSessionCatalogTuiTest by testSuite {
                         val headings = listOf("Awaiting reply (1)", "Idle (1)")
                         assertEquals(headings, first.lines().map(String::trim).filter { it in headings })
                         assertFalse("Running (" in first || "Awaiting event (" in first, first)
-                        assertTrue("▾ host (offline)" in first, first)
-                        assertTrue(first.indexOf("Awaiting reply") < first.indexOf("▾ host (offline)"), first)
-                        assertTrue(first.indexOf("▾ host (offline)") < first.indexOf("Review"), first)
+                        assertTrue("▾ Unknown (offline)" in first, first)
+                        assertTrue(first.indexOf("Awaiting reply") < first.indexOf("▾ Unknown (offline)"), first)
+                        assertTrue(first.indexOf("▾ Unknown (offline)") < first.indexOf("Review"), first)
                         assertTrue(first.indexOf("Review") < first.indexOf("Idle (1)"), first)
                         assertTrue(reply.startsWith(" ["), first)
                         assertFalse("workspace" in first, first)
@@ -104,11 +105,11 @@ val unifiedSessionCatalogTuiTest by testSuite {
                     rowAction("Review", 8, "Rename", expectMenuDates = true)
                     screen { actions.renamed.isNotEmpty() && "Rename" !in it }
                     rowAction("Review", 8, "Complete as successful")
-                    screen { actions.archived.isNotEmpty() && "Rename" !in it }
+                    screen { actions.completions.isNotEmpty() && "Rename" !in it }
                     rowAction("Local draft", 4, "Delete")
                     screen { actions.deleteRequested.isNotEmpty() && "Rename" !in it }
                     assertEquals(listOf(reads.review.rootAgentId), actions.renamed)
-                    assertEquals(listOf(reads.review.rootAgentId to true), actions.archived)
+                    assertEquals(listOf<Pair<AgentId, AgentCompletionOutcome?>>(reads.review.rootAgentId to AgentCompletionOutcome.Success), actions.completions)
                     assertEquals(listOf(reads.local.rootAgentId), actions.deleteRequested)
                 } finally {
                     taskCatalog.close()
@@ -183,11 +184,11 @@ private class SidebarReads : SessionGroupReads {
 private class SidebarActions : SessionGroupActions {
     val opened = mutableListOf<AgentId>()
     val renamed = mutableListOf<AgentId>()
-    val archived = mutableListOf<Pair<AgentId, Boolean>>()
+    val completions = mutableListOf<Pair<AgentId, AgentCompletionOutcome?>>()
     val deleteRequested = mutableListOf<AgentId>()
     override suspend fun open(row: SessionCatalogRow) { opened += row.rootAgentId }
     override suspend fun rename(row: SessionCatalogRow) { renamed += row.rootAgentId }
-    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { this.archived += rootAgentId to archived }
+    override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) { completions += agentId to outcome }
     override suspend fun requestDelete(row: SessionCatalogRow) { deleteRequested += row.rootAgentId }
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) = Unit
 }

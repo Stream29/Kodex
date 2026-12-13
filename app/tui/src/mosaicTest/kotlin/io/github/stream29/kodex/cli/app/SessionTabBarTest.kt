@@ -234,11 +234,13 @@ val sessionTabBarTest by testSuite {
                     }
                 }
                 assertTrue("[Tab 0]" in initial, initial)
-                assertTrue("[Tab 2]" in initial, initial)
+                assertTrue("[Tab 1][×]" in initial, initial)
+                assertFalse("[Tab 2][×]" in initial, initial)
                 assertFalse("[Tab 3]" in initial, initial)
 
                 var scrolled = initial
-                repeat(3) {
+                repeat(5) {
+                    if ("[Tab 3][×]" in scrolled) return@repeat
                     sendMouseEvent(
                         MouseEvent(12, 0, MouseEvent.Type.Press, MouseEvent.Button.WheelRight),
                     )
@@ -334,8 +336,8 @@ val sessionTabBarTest by testSuite {
                     }
                 }
 
-                sendMouseEvent(MouseEvent(13, 0, MouseEvent.Type.Press, MouseEvent.Button.Right))
-                sendMouseEvent(MouseEvent(13, 0, MouseEvent.Type.Release))
+                sendMouseEvent(MouseEvent(16, 0, MouseEvent.Type.Press, MouseEvent.Button.Right))
+                sendMouseEvent(MouseEvent(16, 0, MouseEvent.Type.Release))
                 awaitSnapshot()
 
                 assertEquals(null, selectedTarget)

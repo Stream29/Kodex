@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
 import kotlinx.coroutines.CompletableDeferred
@@ -38,7 +39,10 @@ class SchedulesCatalogViewModelTest {
         assertFalse(vm.state.value.loading)
         val root = entry(id = 9, root = 1).copy(environmentId = "dev", cwd = "/repo", sessionRunning = true, sessionHasPendingAsk = true)
         val second = root.copy(record = root.record.copy(scheduleId = 2))
-        val archived = entry(id = 1, root = 2).copy(environmentId = "other", cwd = "/repo", sessionArchived = true)
+        val archived = entry(id = 1, root = 2).copy(
+            environmentId = "other", cwd = "/repo", sessionCompletionStatus = AgentCompletionOutcome.Failure,
+            createdAt = Instant.parse("2029-01-01T00:00:00Z"), updatedAt = Instant.parse("2030-02-03T00:00:00Z"),
+        )
         val other = entry(id = 10, root = 11, sessionName = null).copy(environmentId = "dev", cwd = "/repo", environmentOnline = true)
         port.snapshots.value = listOf(archived, other, root, second)
         runCurrent()
@@ -57,16 +61,27 @@ class SchedulesCatalogViewModelTest {
         vm.toggleSession(builtIn.rootAgentId)
         vm.setShowArchived(true)
         assertEquals(setOf("dev", "other"), vm.state.value.groups.map { it.environmentId }.toSet())
+        val failed = vm.state.value.groups.single { it.environmentId == "other" }.directories.single().sessions.single()
+        assertEquals(AgentCompletionOutcome.Failure, failed.completionStatus)
+        assertEquals("Failed", failed.completionLabel)
+        assertEquals(archived.createdAt, failed.createdAt)
+        assertEquals(archived.updatedAt, failed.updatedAt)
+        vm.open(archived.rootAgentId)
+        assertEquals(archived.sessionCompletionStatus, actions.opened.single().completionStatus)
+        assertEquals(archived.createdAt, actions.opened.single().createdAt)
+        assertEquals(archived.updatedAt, actions.opened.single().updatedAt)
+        vm.setCompletion(archived.rootAgentId, null)
         vm.setShowArchived(false)
         assertFalse(vm.state.value.groups.single().directories.single().sessions.first().expanded)
         vm.open(root.rootAgentId)
         vm.open(other.rootAgentId)
         vm.rename(other.rootAgentId)
-        vm.setArchived(root.rootAgentId, true)
+        vm.setCompletion(root.rootAgentId, AgentCompletionOutcome.Failure)
         vm.requestDelete(root.rootAgentId) // Running rows cannot request deletion.
         vm.requestDelete(other.rootAgentId)
-        assertEquals(listOf("open" to root.rootAgentId, "open" to other.rootAgentId, "rename" to other.rootAgentId,
-            "archive" to root.rootAgentId, "delete" to other.rootAgentId), actions.calls)
+        assertEquals(listOf("open" to archived.rootAgentId, "completion:null" to archived.rootAgentId,
+            "open" to root.rootAgentId, "open" to other.rootAgentId, "rename" to other.rootAgentId,
+            "completion:Failure" to root.rootAgentId, "delete" to other.rootAgentId), actions.calls)
         viewer.cancel()
         runCurrent()
         assertEquals(0, port.snapshots.subscriptionCount.value)
@@ -86,7 +101,7 @@ class SchedulesCatalogViewModelTest {
         assertNull(vm.state.value.loadError, "A brief interruption after a complete snapshot is quiet.")
         assertEquals(4L, vm.state.value.groups.single().directories.single().sessions.single().items.single().scheduleId)
 
-        vm.deleteSchedule(4)
+        vm.submitScheduleMutation(initial.rootAgentId, 4, ScheduleMutation.Delete)
         port.snapshots.value = listOf(entry(7))
         runCurrent()
         assertEquals(listOf("delete:4"), port.actions)
@@ -138,13 +153,13 @@ class SchedulesCatalogViewModelTest {
         val vm = createSchedulesCatalogViewModel(backgroundScope, port, RecordingSessionActions())
         backgroundScope.launch { vm.state.collect {} }
         runCurrent()
-        vm.updateSchedule(4, null, "Edited")
+        vm.submitScheduleMutation(initial.rootAgentId, 4, ScheduleMutation.Edit(null, "Edited"))
         runCurrent()
         assertEquals("Could not update schedule #4: update failed", vm.state.value.actionError)
         val gate = CompletableDeferred<Unit>()
         port.updateGate = gate
-        vm.updateSchedule(4, ScheduleTriggerSpec.Cron("* * * * *"), "Edited")
-        vm.deleteSchedule(4)
+        vm.submitScheduleMutation(initial.rootAgentId, 4, ScheduleMutation.Edit(ScheduleTriggerSpec.Cron("* * * * *"), "Edited"))
+        vm.submitScheduleMutation(initial.rootAgentId, 4, ScheduleMutation.Delete)
         runCurrent()
         assertNull(vm.state.value.actionError)
         assertEquals(listOf("update:4", "update:4"), port.actions)
@@ -197,9 +212,12 @@ class SchedulesCatalogViewModelTest {
 
     private class RecordingSessionActions : SessionGroupActions {
         val calls = mutableListOf<Pair<String, AgentId>>()
-        override suspend fun open(row: SessionCatalogRow) { calls += "open" to row.rootAgentId }
+        val opened = mutableListOf<SessionCatalogRow>()
+        override suspend fun open(row: SessionCatalogRow) { opened += row; calls += "open" to row.rootAgentId }
         override suspend fun rename(row: SessionCatalogRow) { calls += "rename" to row.rootAgentId }
-        override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { calls += "archive" to rootAgentId }
+        override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) {
+            calls += "completion:$outcome" to agentId
+        }
         override suspend fun requestDelete(row: SessionCatalogRow) { calls += "delete" to row.rootAgentId }
         override suspend fun requestNewSession(environmentId: String?, cwd: String?) = Unit
     }

@@ -15,6 +15,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.*
@@ -34,56 +38,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
-import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
-import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessiontabbar.contract.*
-import io.github.stream29.kodex.cli.app.ApplicationTabBarProjection
-import io.github.stream29.kodex.cli.app.ApplicationTabMenuTarget
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
-
-@Composable
-internal fun ComposeApplicationTabBar(
-    viewModel: ApplicationViewModel,
-    builtIn: ApplicationTabBarProjection,
-    command: (suspend () -> Unit) -> Unit,
-    onOpenTabMenu: (ApplicationTabMenuTarget) -> Unit,
-    onOpenSettings: () -> Unit,
-) {
-    val state = builtIn.state
-    val projection by rememberUpdatedState(builtIn)
-    fun resolve(identity: SessionTabIdentity): AgentTabViewModel? =
-        projection.targetFor(identity)?.takeIf { target ->
-            viewModel.navigation.value.builtInTabs.any { it === target }
-        }
-
-    WorkspaceTopBar(onOpenSettings) { tabMaximum ->
-        SessionTabBarContent(
-            state,
-            object : SessionTabBarCallbacks {
-                override val leadingAction: @Composable () -> Unit = {
-                    ToolWindowIconButton("New session", ToolWindowIcon.New, { command { viewModel.openNewSession() } })
-                }
-                override fun select(identity: SessionTabIdentity) {
-                    val target = resolve(identity) ?: return
-                    command { viewModel.selectTab(target) }
-                }
-            },
-            rememberComposeSessionTabBarRenderer(tabMaximum) { identity ->
-                val target = resolve(identity) ?: return@rememberComposeSessionTabBarRenderer
-                command { viewModel.closeTab(target) }
-            },
-            onOpenTabMenu = { request ->
-                val target = resolve(request.identity) ?: return@SessionTabBarContent
-                onOpenTabMenu(ApplicationTabMenuTarget(target, request.label, request.placement))
-            },
-        )
-    }
-}
 
 @Composable
 internal fun WorkspaceTopBar(
@@ -117,15 +78,10 @@ private val MaximumTabWidth = 260.dp
 @Composable
 internal fun rememberComposeSessionTabBarRenderer(
     tabMaximum: Dp = MaximumTabWidth,
-    onClose: ((SessionTabIdentity) -> Unit)? = null,
-): SessionTabBarRenderer {
-    val close = rememberUpdatedState(onClose)
-    return remember(tabMaximum) { ComposeSessionTabBarRenderer(tabMaximum, close) }
-}
+): SessionTabBarRenderer = remember(tabMaximum) { ComposeSessionTabBarRenderer(tabMaximum) }
 
 private class ComposeSessionTabBarRenderer(
     private val tabMaximum: Dp,
-    private val close: State<((SessionTabIdentity) -> Unit)?>,
 ) : SessionTabBarRenderer {
     @Composable
     override fun Frame(
@@ -257,79 +213,92 @@ private class ComposeSessionTabBarRenderer(
     @Composable
     override fun Tab(
         tab: SessionTabPresentation, selected: Boolean, first: Boolean,
-        onSelect: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,
+        onSelect: () -> Unit, onClose: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,
     ) {
         val origin = remember(tab.identity) { ComposeMenuOrigin() }
+        val focus = remember(origin) { FocusRequester() }
         DisposableEffect(origin) { onDispose { origin.bounds = null } }
         val colors = MaterialTheme.colorScheme
         val interaction = remember { MutableInteractionSource() }
         val hovered by interaction.collectIsHoveredAsState()
-        val hasClose = close.value != null
         val closeWidth = 28.dp
+        fun showMenu(point: Offset? = null): Boolean {
+            val bounds = origin.bounds?.takeIf { origin.isPlaced } ?: return false
+            focus.requestMenuFocus()
+            onMenu(ComposeSessionTabPlacement(origin, bounds, point?.let { origin.windowOrigin + it - bounds.topLeft }, focus))
+            return true
+        }
         Row(
-            Modifier.widthIn(max = tabMaximum).onGloballyPositioned { origin.bounds = it.boundsInWindow() }
-                .onPointerEvent(PointerEventType.Press) {
-                    if (it.buttons.isTertiaryPressed && close.value != null) {
-                        it.changes.forEach { change -> change.consume() }
-                        close.value?.invoke(tab.identity)
-                    }
-                },
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-        CompactTextButton(
-            onClick = onSelect,
-            interactionSource = interaction,
-            colors = ButtonDefaults.textButtonColors(
-                containerColor = when {
-                    selected -> colors.secondaryContainer
-                    hovered -> colors.onSurface.copy(alpha = 0.08f)
-                    else -> Color.Transparent
-                },
-                contentColor = when {
-                    selected -> colors.onSecondaryContainer
-                    hovered -> colors.onSurface
-                    else -> colors.onSurfaceVariant
-                },
-            ),
-            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-            modifier = Modifier.widthIn(max = if (hasClose) (tabMaximum - closeWidth).coerceAtLeast(0.dp) else tabMaximum)
-                .semantics {
-                    this[SemanticsProperties.ContentDescription] = listOf(tab.label, "Session tab: ${tab.identity.value}")
-                    role = Role.Tab
-                    this.selected = selected
-                    stateDescription = if (tab.running) "Running" else "Idle"
-                }
-                .onPointerEvent(PointerEventType.Press) {
-                    if (it.buttons.isSecondaryPressed) origin.bounds?.let { rectangle ->
-                        onMenu(ComposeSessionTabPlacement(origin, rectangle, it.changes.firstOrNull()?.position))
+            Modifier.widthIn(max = tabMaximum).onGloballyPositioned {
+                origin.windowOrigin = it.localToWindow(Offset.Zero)
+                origin.bounds = it.boundsInWindow()
+            }
+                .onPointerEvent(PointerEventType.Press, PointerEventPass.Initial) { event ->
+                    when {
+                        event.buttons.isSecondaryPressed -> {
+                            val point = event.changes.firstOrNull()?.position
+                            if (showMenu(point)) event.changes.forEach { it.consume() }
+                        }
+                        event.buttons.isTertiaryPressed -> {
+                            event.changes.forEach { it.consume() }
+                            onClose()
+                        }
+                        else -> Unit
                     }
                 }
                 .onPreviewKeyEvent {
                     if (it.type == KeyEventType.KeyDown && (it.key == Key.Menu || it.key == Key.F10 && it.isShiftPressed)) {
-                        origin.bounds?.let { rectangle -> onMenu(ComposeSessionTabPlacement(origin, rectangle, null)) }
-                        true
-                    } else false
+                        showMenu()
+                    } else {
+                        false
+                    }
                 },
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (tab.running) {
-                RunningSpinner()
-                Spacer(Modifier.width(5.dp))
-            }
-            Text(
-                tab.label,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                style = MaterialTheme.typography.labelLarge,
-                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-            )
-        }
-        if (hasClose) {
             CompactTextButton(
-                onClick = { close.value?.invoke(tab.identity) },
-                modifier = Modifier.width(closeWidth).semantics { contentDescription = "Close tab: ${tab.label}" },
+                onClick = onSelect,
+                interactionSource = interaction,
+                colors = ButtonDefaults.textButtonColors(
+                    containerColor = when {
+                        selected -> colors.secondaryContainer
+                        hovered -> colors.onSurface.copy(alpha = 0.08f)
+                        else -> Color.Transparent
+                    },
+                    contentColor = when {
+                        selected -> colors.onSecondaryContainer
+                        hovered -> colors.onSurface
+                        else -> colors.onSurfaceVariant
+                    },
+                ),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                modifier = Modifier.widthIn(max = (tabMaximum - closeWidth).coerceAtLeast(0.dp)).focusRequester(focus)
+                    .semantics {
+                        this[SemanticsProperties.ContentDescription] = listOf(tab.label, "Session tab: ${tab.identity.value}")
+                        role = Role.Tab
+                        this.selected = selected
+                        stateDescription = if (tab.running) "Running" else "Idle"
+                    },
+            ) {
+                if (tab.running) {
+                    RunningSpinner()
+                    Spacer(Modifier.width(5.dp))
+                }
+                Text(
+                    tab.label,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                )
+            }
+            CompactTextButton(
+                onClick = onClose,
+                // The tab is the keyboard stop; its menu exposes the same close command.
+                modifier = Modifier.width(closeWidth).focusProperties { canFocus = false }
+                    .semantics { contentDescription = "Close tab: ${tab.label}" },
                 contentPadding = PaddingValues(0.dp),
             ) { Text("×") }
-        }
+            SemanticRowMenuAction("Open menu for ${tab.label}") { showMenu() }
         }
     }
 }

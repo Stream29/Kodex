@@ -349,6 +349,7 @@ private fun TuiPopupMenuSurface(
         when (event.button) {
             MouseEvent.Button.WheelUp -> state.scroll(entries, delta = -1)
             MouseEvent.Button.WheelDown -> state.scroll(entries, delta = 1)
+            MouseEvent.Button.Left -> return@onPointerEvent true
             else -> return@onPointerEvent false
         }
         true

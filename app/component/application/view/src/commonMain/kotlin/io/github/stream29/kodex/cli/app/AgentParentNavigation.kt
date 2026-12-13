@@ -5,7 +5,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.rememberCoroutineScope
 import io.github.stream29.kodex.app.application.contract.AgentPageActionTarget
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
-import io.github.stream29.kodex.app.application.contract.SubagentTabAncestry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -20,8 +19,8 @@ public actual fun AgentParentNavigation(
     val navigation = application.navigation.collectAsState().value
     val parentId = navigation.parentAgentIds[target.tab.agentId] ?: return
     val parentTab = navigation.builtInTabs.firstOrNull { it.agentId == parentId }
-    val name = parentTab?.name?.collectAsState()?.value
-        ?: (target.tab as? SubagentTabAncestry)?.parentName?.takeIf(String::isNotBlank)
+    val name = target.tab.parentNameFlow.collectAsState().value?.takeIf(String::isNotBlank)
+        ?: parentTab?.name?.collectAsState()?.value?.takeIf(String::isNotBlank)
         ?: "Agent #${parentId.value}"
     val scope = rememberCoroutineScope()
     content("← $name") {

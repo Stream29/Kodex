@@ -1,38 +1,64 @@
 package io.github.stream29.kodex.cli.sessioncatalog
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsState
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogState
 import io.github.stream29.kodex.app.sessioncatalog.contract.key
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 
-internal const val UnboundEnvironmentTitle: String = "Unbound environment"
+private const val UnknownEnvironmentTitle = "Unknown"
+
+public actual fun sessionCatalogMenuActions(
+    row: SessionCatalogRow,
+    onRename: (() -> Unit)?,
+    onDelete: (() -> Unit)?,
+    deleteEnabled: Boolean,
+    onCopyId: ((AgentId) -> Unit)?,
+    copyIdLabel: String,
+    onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
+): List<SessionCatalogMenuAction> = buildList {
+    val id = row.rootAgentId
+    onCopyId?.let { add(SessionCatalogMenuAction(copyIdLabel, { it(id) })) }
+    if (!row.isChild) onRename?.let { add(SessionCatalogMenuAction("Rename", it)) }
+    if (row.completionStatus == null) {
+        add(SessionCatalogMenuAction("Complete as successful", { onSetCompletion(id, AgentCompletionOutcome.Success) }))
+        add(SessionCatalogMenuAction("Complete as failed", { onSetCompletion(id, AgentCompletionOutcome.Failure) }, destructive = true))
+    } else {
+        add(SessionCatalogMenuAction("Reopen", { onSetCompletion(id, null) }))
+    }
+    if (!row.isChild) onDelete?.let {
+        val enabled = deleteEnabled && !row.running
+        add(SessionCatalogMenuAction("Delete", { if (enabled) it() }, enabled = enabled, destructive = true))
+    }
+}
 
 internal fun SessionGroupsState.rows(
     focus: SessionGroupFocus?,
     environments: List<EnvironmentDescriptor> = emptyList(),
 ): List<SessionGroupRow> {
-    val groups = visibleGroups ?: return listOf(SessionGroupRow.Loading)
+    val groups = visibleGroups ?: return failure?.rows() ?: listOf(SessionGroupRow.Loading)
     val envById = environments.associateBy { it.environmentId.value }
     val environmentIds = groups.map { it.environmentId }.distinct()
-    if (environmentIds.isEmpty()) return listOf(SessionGroupRow.Empty)
+    if (environmentIds.isEmpty()) return failure?.rows() ?: listOf(SessionGroupRow.Empty)
     val groupsByEnv = groups.groupBy { it.environmentId }
     return buildList {
+        failure?.let { addAll(it.rows()) }
         environmentIds.forEach { envId ->
             val envGroups = groupsByEnv[envId].orEmpty()
             val descriptor = envById[envId]
-            val envLabel = environmentLabel(envId, descriptor)
-            val envTitle = envLabel ?: UnboundEnvironmentTitle
+            val envLabel = environmentLabel(descriptor)
             val envExpanded = isEnvironmentExpanded(envId, focus)
             add(
                 SessionGroupRow.EnvironmentHeader(
                     environmentId = envId,
-                    title = envTitle,
+                    title = envLabel,
                     status = descriptor?.status,
                     expanded = envExpanded,
                     hasRunning = envGroups.any { it.hasRunning },
@@ -65,16 +91,18 @@ internal fun SessionGroupsState.rows(
                     add(SessionGroupRow.LoadingEntries(cwd, envId))
                     return@groupRows
                 }
-                val all = key in expandedLimitGroups
-                val entries = if (all) page.entries else page.entries.take(5)
+                val entries = visibleEntries(key)
                 entries.forEach { entry ->
                     add(SessionGroupRow.Entry(
                         cwd, entry.withDisplayMetadata(descriptor), focus?.rootAgentId == entry.rootAgentId, envId,
+                        environmentLabel = envLabel,
                     ))
                 }
-                val hidden = page.hiddenCount + (page.entries.size - entries.size)
-                if (all) add(SessionGroupRow.Limit(cwd, null, envId))
-                else if (hidden > 0) add(SessionGroupRow.Limit(cwd, hidden, envId))
+                val hidden = page.hiddenCount + (page.entries.count {
+                    (showArchived || it.completionStatus == null) && (showScheduled || !it.hasSchedule)
+                } - entries.size)
+                if (hidden > 0) add(SessionGroupRow.Limit(cwd, hidden, envId))
+                if (pageLimit(key) > 5) add(SessionGroupRow.Limit(cwd, null, envId))
             }
         }
     }
@@ -84,17 +112,19 @@ internal fun TasksCatalogState.rows(
     selected: AgentId?,
     environments: List<EnvironmentDescriptor> = emptyList(),
 ): List<SessionGroupRow> {
-    val taskGroups = groups?.filter { it.rows.isNotEmpty() } ?: return listOf(SessionGroupRow.Loading)
-    if (taskGroups.isEmpty()) return listOf(SessionGroupRow.Empty)
+    val taskGroups = groups?.filter {
+        it.rows.isNotEmpty() || (it.status == TaskSessionStatus.Idle && (hiddenIdleCount > 0 || idleLimit > 20))
+    } ?: return failure?.rows() ?: listOf(SessionGroupRow.Loading)
+    if (taskGroups.isEmpty()) return failure?.rows() ?: listOf(SessionGroupRow.Empty)
     val envById = environments.associateBy { it.environmentId.value }
     return buildList {
+        failure?.let { addAll(it.rows()) }
         for (group in taskGroups) {
             add(SessionGroupRow.TaskHeader(group.status, group.title, group.rows.size))
             val rowsByEnv = group.rows.groupBy { it.environmentId }
             rowsByEnv.forEach envRows@{ (envId, envEntries) ->
                 val descriptor = envById[envId]
-                val envLabel = environmentLabel(envId, descriptor)
-                val envTitle = envLabel ?: UnboundEnvironmentTitle
+                val envLabel = environmentLabel(descriptor)
                 val envStatus = descriptor?.status ?: when {
                     envId.isBlank() -> null
                     envEntries.any { it.offline } -> EnvironmentStatus.Offline
@@ -106,7 +136,7 @@ internal fun TasksCatalogState.rows(
                     SessionGroupRow.TaskEnvironmentHeader(
                         status = group.status,
                         environmentId = envId,
-                        title = envTitle,
+                        title = envLabel,
                         environmentStatus = envStatus,
                         expanded = expanded,
                         hasRunning = envEntries.any { it.running },
@@ -127,9 +157,18 @@ internal fun TasksCatalogState.rows(
                     )
                 }
             }
+            if (group.status == TaskSessionStatus.Idle) {
+                if (hiddenIdleCount > 0) add(SessionGroupRow.IdleLimit(hiddenIdleCount))
+                if (idleLimit > 20) add(SessionGroupRow.IdleLimit(null))
+            }
         }
     }
 }
+
+private fun Throwable.rows() = listOf(
+    SessionGroupRow.Failed(message?.takeIf(String::isNotBlank) ?: "Could not refresh the session catalog."),
+    SessionGroupRow.Retry,
+)
 
 internal data class SessionDirectoryLabel(val title: String, val subtitle: String?)
 
@@ -139,8 +178,8 @@ private fun SessionCatalogRow.withDisplayMetadata(
     environmentDisplayName = descriptor?.displayName?.takeIf(String::isNotBlank) ?: environmentDisplayName,
 )
 
-private fun environmentLabel(environmentId: String, descriptor: EnvironmentDescriptor?): String? =
-    descriptor?.displayName?.takeIf(String::isNotBlank) ?: environmentId.takeIf(String::isNotBlank)
+private fun environmentLabel(descriptor: EnvironmentDescriptor?): String =
+    descriptor?.displayName?.takeIf(String::isNotBlank) ?: UnknownEnvironmentTitle
 
 /** Exact keys remain unchanged; paths are parsed only to choose display labels. */
 internal fun groupLabels(cwds: List<String?>): Map<String?, SessionDirectoryLabel> {

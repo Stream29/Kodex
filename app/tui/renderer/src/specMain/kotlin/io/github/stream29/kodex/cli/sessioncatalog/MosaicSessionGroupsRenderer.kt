@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.sessioncatalog
 import androidx.compose.runtime.Composable
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.BoxScope
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 
 /** Mosaic-only host integration for the shared Sessions panel. */
 public interface MosaicSessionGroupsRenderer : SessionGroupsRenderer {
@@ -16,4 +17,5 @@ public interface MosaicSessionGroupsRenderer : SessionGroupsRenderer {
 public expect fun BoxScope.rememberMosaicSessionGroupsRenderer(
     columns: Int,
     modifier: Modifier = Modifier,
+    deleteEnabled: (AgentId) -> Boolean = { true },
 ): MosaicSessionGroupsRenderer

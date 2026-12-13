@@ -66,7 +66,6 @@ class RpcSessionResumeTest {
             turnErrors = http.turnErrors,
             scope = backgroundScope,
             agentId = id,
-            unarchiveIfNeeded = {},
             invalidate = { throw it },
         )
         val agent = createRpcAgentViewModel(binding, backgroundScope, reportUnhandledError = { throw it })

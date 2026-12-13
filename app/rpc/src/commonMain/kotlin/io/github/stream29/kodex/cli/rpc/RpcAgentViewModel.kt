@@ -640,14 +640,6 @@ internal class RpcAgentViewModel(
         AgentProviderConfig.Responses(id, model, reasoningEffort, serviceTier)
     }
 
-    override suspend fun rename(name: String) {
-        val trimmed = name.trim()
-        require(trimmed.isNotBlank()) { "Session name must not be blank." }
-        owner.ensureActive()
-        binding.ensureActive()
-        binding.renameSession(trimmed)
-    }
-
     override suspend fun revertHistory(untilExclusive: Int, expectedGeneration: Long) {
         validateHistory(untilExclusive, expectedGeneration)
         binding.timelineControls.revert(untilExclusive, RevertClock(expectedGeneration))

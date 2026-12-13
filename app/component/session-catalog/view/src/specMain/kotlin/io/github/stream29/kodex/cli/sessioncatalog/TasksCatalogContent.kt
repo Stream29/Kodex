@@ -20,4 +20,6 @@ public expect fun TasksCatalogContent(
     selected: AgentId?,
     renderer: SessionGroupsRenderer,
     onFailure: (Throwable) -> Unit,
+    onCopyId: ((AgentId) -> Unit)? = null,
+    onCollapse: (() -> Unit)? = null,
 )

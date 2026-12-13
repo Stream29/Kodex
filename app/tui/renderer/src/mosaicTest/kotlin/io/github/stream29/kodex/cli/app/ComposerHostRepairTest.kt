@@ -133,7 +133,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 assertIs<AgentLifecycleState.Open>(agent.lifecycle.value)
                 assertEquals(1, fixture.backend.agent.getHead(view.agentId).headIndex) // No retry or compensating append.
                 // The binding is still usable, not merely a transient Ready snapshot.
-                agent.rename("usable after failure")
+                session.rename("usable after failure")
                 view.name.first { it == "usable after failure" }
                 assertEquals(1, fixture.backend.agent.getHead(view.agentId).headIndex)
             }
@@ -270,7 +270,7 @@ val composerHostRepairTest by testSuite(compartment = { TestCompartment.RealTime
                 assertEquals(SessionViewStatus.Ready, view.status.value)
                 assertEquals(ComposerLifecycle.Open, agent.composer.state.value.lifecycle)
                 assertEquals("not replayed", agent.composer.state.value.text)
-                agent.rename("usable after reconnect")
+                session.rename("usable after reconnect")
                 view.name.first { it == "usable after reconnect" }
                 assertEquals(1, submits)
             }

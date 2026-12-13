@@ -111,10 +111,20 @@ val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime })
             services.global.getSettingsFlow().first { it == reloaded }
             services.global.getFrontendSettingsFlow().first { it == frontend }
 
-            val groupNonce = services.global.getSessionGroupsNonceFlow().first()
-            val groupChanged = async(start = CoroutineStart.UNDISPATCHED) {
-                services.global.getSessionGroupsNonceFlow().first { it != groupNonce }
+            val ready = CompletableDeferred<Long>()
+            var initialToken: Long? = null
+            val groupChanged = async {
+                services.global.unifiedSessionCatalogNonce().first { token ->
+                    if (initialToken == null) {
+                        initialToken = token
+                        ready.complete(token)
+                        false
+                    } else {
+                        token != initialToken
+                    }
+                }
             }
+            ready.await()
             val agentId = services.global.spawnTestSession(home.toString())
             groupChanged.await()
             assertEquals(agentId, services.global.getSessionCatalog(false).single().rootAgentId)

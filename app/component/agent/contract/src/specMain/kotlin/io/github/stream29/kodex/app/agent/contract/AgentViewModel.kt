@@ -258,16 +258,6 @@ public interface AgentViewModel :
     public fun forceCompact(): Unit
 
     /**
-     * Updates only the Agent name on the latest persisted settings snapshot.
-     *
-     * @throws IllegalArgumentException when [name] is blank.
-     * @throws CancellationException when this owner/binding is closed or the caller stops waiting.
-     * @throws IllegalStateException when the edited baseline changed.
-     * @throws Exception when the settings write fails.
-     */
-    public suspend fun rename(name: String): Unit
-
-    /**
      * Opens an Agent-owned confirmation for an exclusive storage boundary.
      *
      * @throws CancellationException when this owner/binding is closed.

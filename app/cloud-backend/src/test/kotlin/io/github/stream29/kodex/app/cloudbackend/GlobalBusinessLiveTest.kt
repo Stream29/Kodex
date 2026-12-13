@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.cloudbackend
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
@@ -16,6 +17,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliJson
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliOperationEnvelope
@@ -53,6 +55,8 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.ktor.client.request.header
 import io.ktor.client.request.request
 import io.ktor.client.request.setBody
@@ -135,6 +139,10 @@ val globalBusinessLiveTest by testSuite(
                             val storage = checkNotNull(sessions.openAgentStorage(child) {})
                             storage.initialize(rootSettings.copy(name = "child settings name"))
                             refreshed { it.children.single().name == "child settings name" }
+                            val metadata = g.listSubagents(child, SubagentsQuery(metadataOnly = true))
+                            assertNotNull(metadata.selected?.createdAt)
+                            assertTrue(metadata.children.isEmpty())
+                            assertEquals(1, g.listSubagents(root, SubagentsQuery(idleLimit = 0)).hiddenIdleCount)
                             services.agent.renameSession(root, "renamed root")
                             assertEquals("renamed root", g.listSubagents(child).parent?.name)
                             val acp = AgentProviderConfig.Acp("registered-profile")
@@ -246,7 +254,7 @@ val globalBusinessLiveTest by testSuite(
                                     if (a && s) add(both)
                                 }
                                 val q = query.copy(includeArchived = a, includeScheduled = s)
-                                val complete = g.listUnifiedSessionsInGroup(q)
+                                val complete = g.listUnifiedSessionsInGroup(q.copy(limit = 20))
                                 assertEquals(expected, complete.entries.map { it.rootAgentId }.toSet())
                                 val page = g.listUnifiedSessionsInGroup(q.copy(limit = 1))
                                 assertEquals(complete.entries.take(1), page.entries)
@@ -293,6 +301,101 @@ val globalBusinessLiveTest by testSuite(
                         assertTrue(observations.none { it.operation == "G87" })
                     } finally {
                         nonces.cancel()
+                    }
+                }
+            }
+        }
+    }
+
+    test("large archived tail does not truncate active buckets or pollute group partitions") {
+        withTimeout(60.seconds) {
+            withGlobalBusinessLiveFixture(useRedisTurns = true) {
+                val sessions = services.sessionRepository as PostgresKodexSessionRepository
+                business { g ->
+                    daemon(A, "archived-tail") {
+                        val root = g.spawnTestSession(shared, A.value)
+                        val asking = g.spawnTestSession(shared, A.value)
+                        val waiting = g.spawnTestSession(shared, A.value)
+                        val running = g.spawnTestSession(shared, A.value)
+                        val scheduled = g.spawnTestSession(shared, A.value)
+                        val settings = checkNotNull(sessions.getAgentStorage(root)).getSettingsAt(0)
+                        val now = Clock.System.now()
+                        checkNotNull(sessions.openAgentStorage(asking) {}).seedCommits(AskUserSnapshot(listOf(
+                            AskUserEntry(AskId(1), RequestUserInputArgs(listOf(
+                                RequestUserInputQuestion("q", "Decision", "Proceed?"),
+                            )), createdAt = now),
+                        )))
+                        checkNotNull(sessions.openAgentStorage(waiting) {}).seedCommits(UnstableSnapshot(listOf(
+                            PendingSpawnTerminalAwait(
+                                "wait-terminal", arguments = SpawnTerminalArguments("true", "fixture", 0),
+                                terminalId = EnvironmentTerminalRef.random(), startedAt = now, timeoutAt = now + 60.seconds,
+                            ),
+                        )))
+                        val runningLease = TurnLeaseId("running-archived")
+                        val scheduledLease = TurnLeaseId("running-scheduled")
+                        services.agent.completeAgent(running, CompleteAgent(outcome = AgentCompletionOutcome.Failure))
+                        createDelaySchedule(scheduled, 3_600, "archived future")
+                        services.agent.completeAgent(scheduled, CompleteAgent(outcome = AgentCompletionOutcome.Failure))
+                        sessions.turnStore.startTurn(running, runningLease)
+                        sessions.turnStore.startTurn(scheduled, scheduledLease)
+                        try {
+                            db.suspendTransaction {
+                                val jdbc = connection.connection as java.sql.Connection
+                                jdbc.prepareStatement("""
+                                    INSERT INTO agents (agent_id, root_agent_id, completion_status, cwd_environment, cwd_path, provider_config)
+                                    SELECT ids.id, ids.id, 'success', a.cwd_environment, a.cwd_path, a.provider_config
+                                    FROM agents a CROSS JOIN generate_series(100000, 100509) ids(id)
+                                    WHERE a.agent_id = ?
+                                """.trimIndent()).use {
+                                    it.setInt(1, root.value)
+                                    assertEquals(510, it.executeUpdate())
+                                }
+                                exec("""
+                                    INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path, created_at, updated_at)
+                                    SELECT agent_id, cwd_environment, cwd_path, '2099-01-01 UTC', '2099-01-01 UTC'
+                                    FROM agents WHERE agent_id BETWEEN 100000 AND 100509
+                                """.trimIndent())
+                                exec("""
+                                    INSERT INTO agent_commits (agent_id, commit_index, ordinal, type, created_at, payload_json)
+                                    SELECT a.agent_id, history.n, t.ordinal, t.kind, '2099-01-01 UTC', t.payload
+                                    FROM agents a CROSS JOIN generate_series(1, 4) history(n)
+                                    CROSS JOIN (VALUES (0, 'unstable_snapshot', '[]'),
+                                                       (1, 'ask_user_snapshot', '[]')) t(ordinal, kind, payload)
+                                    WHERE a.agent_id BETWEEN 100000 AND 100509
+                                """.trimIndent())
+                            }
+                            val partitions = g.listSessionGroupHeads().single().partitions.associateBy { it.archived to it.scheduled }
+                            val visible = partitions.getValue(false to false)
+                            assertFalse(visible.hasRunning)
+                            assertTrue(checkNotNull(visible.latestUpdatedAt) < checkNotNull(partitions.getValue(true to false).latestUpdatedAt))
+                            assertTrue(partitions.getValue(true to false).hasRunning)
+                            assertTrue(partitions.getValue(true to true).hasRunning)
+                            val tasks = g.listTaskSessions(UnifiedTasksQuery(includeArchived = true, idleLimit = 20))
+                            reported(BusinessErrorCode.INVALID_REQUEST) { g.listTaskSessions(UnifiedTasksQuery(idleLimit = -1)) }
+                            reported(BusinessErrorCode.INVALID_REQUEST) { g.listSubagents(root, SubagentsQuery(idleLimit = -1)) }
+                            assertEquals(mapOf(
+                                asking to TaskSessionStatus.AwaitingReply, waiting to TaskSessionStatus.AwaitingEvent,
+                                running to TaskSessionStatus.Running,
+                            ), tasks.entries.filter { it.taskStatus != TaskSessionStatus.Idle }.associate { it.rootAgentId to it.taskStatus })
+                            assertEquals((100509 downTo 100490).map(::AgentId), tasks.entries.filter {
+                                it.taskStatus == TaskSessionStatus.Idle
+                            }.map { it.rootAgentId })
+                            assertEquals(491, tasks.hiddenIdleCount)
+                            assertEquals(5, g.listUnifiedSessionsInGroup(UnifiedSessionGroupQuery(A.value, shared, true)).entries.size)
+                            with(g.listAllSchedules().single()) {
+                                assertEquals(AgentCompletionOutcome.Failure, sessionCompletionStatus)
+                                assertNotNull(createdAt)
+                                assertNotNull(updatedAt)
+                            }
+                            val child = sessions.createChild(root, settings.cwd, settings.runner.providerConfig).agentId
+                            checkNotNull(sessions.openAgentStorage(child) {}).initialize(settings)
+                            val childPage = g.listSubagents(root, SubagentsQuery(idleLimit = 1))
+                            assertTrue(childPage.children.single().online)
+                            assertNotNull(childPage.children.single().createdAt)
+                        } finally {
+                            sessions.turnStore.releaseAndWake(running, runningLease)
+                            sessions.turnStore.releaseAndWake(scheduled, scheduledLease)
+                        }
                     }
                 }
             }
@@ -362,17 +465,10 @@ val globalBusinessLiveTest by testSuite(
                             g.unifiedSessionCatalogNonce().take(2).collect { token ->
                                 markers += token
                                 assertEquals(listOf(rootB), g.listUnifiedSessionsInGroup(groupB).entries.map { it.rootAgentId })
+                                assertEquals(2, g.listSessionGroupHeads().size)
                             }
                             assertEquals(2, markers.size)
                             assertEquals(markers.first(), markers.last())
-                            eofGroupChanges.set(true)
-                            val allMarkers = mutableListOf<Long>()
-                            g.getSessionGroupsNonceFlow().take(2).collect { token ->
-                                allMarkers += token
-                                assertEquals(2, g.listSessionGroupHeads().size)
-                            }
-                            assertEquals(2, allMarkers.size)
-                            assertEquals(allMarkers.first(), allMarkers.last())
 
                             // Legacy /rpc/v1 is retired (426 Upgrade Required) on the cutover backend; HTTP/SSE serves the PG/daemon graph.
                             assertRpcV1Retired426(http, oldHttp) {
@@ -416,7 +512,6 @@ val globalBusinessLiveTest by testSuite(
                             coroutineScope {
                                 val churn = launch {
                                     while (true) {
-                                        g.getSessionGroupsNonceFlow().first()
                                         g.unifiedSessionCatalogNonce().first()
                                     }
                                 }

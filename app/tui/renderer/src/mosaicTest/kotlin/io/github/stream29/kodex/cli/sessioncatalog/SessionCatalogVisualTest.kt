@@ -47,7 +47,7 @@ val sessionCatalogVisualTest by testSuite {
         assertTrue(stoppedLabel.spanStyles.isNotEmpty())
         assertEquals("title now", catalogRow(AgentId(0), "title", updatedAt = now).sessionBrowserLabel(80, now).text)
         assertEquals(
-            "Deploy [macbook] now",
+            "Deploy [Unknown] now",
             catalogRow(AgentId(0), "Deploy", updatedAt = now, environmentId = "macbook")
                 .sessionBrowserLabel(80, now, showEnvironmentTag = true).text,
         )
@@ -93,7 +93,7 @@ val sessionCatalogVisualTest by testSuite {
         KeyboardEvent(KeyboardEvent.Menu),
         KeyboardEvent(KeyboardEvent.F10, modifiers = KeyboardEvent.ModifierShift),
     )) {
-        test("keyboard menu ${key.codepoint} renders captured dates and routes unarchive") {
+        test("keyboard menu ${key.codepoint} renders captured dates and routes reopen") {
             var anchor by mutableStateOf<TuiPopupAnchor?>(null)
             var result by mutableStateOf("none")
             val entry = catalogRow(AgentId(9), "archived", archived = true)
@@ -116,8 +116,13 @@ val sessionCatalogVisualTest by testSuite {
                             SessionCatalogContextMenuPopup(
                                 entry, it, null,
                                 onDismissRequest = { anchor = null },
-                                onArchive = { result = "archive"; anchor = null },
-                                onUnarchive = { result = "unarchive"; anchor = null },
+                                deleteEnabled = true,
+                                onCopyId = null,
+                                copyIdLabel = "Copy session ID",
+                                onSetCompletion = { _, outcome ->
+                                    result = if (outcome == null) "reopen" else "complete"
+                                    anchor = null
+                                },
                                 onDelete = { result = "delete"; anchor = null },
                                 // Missing timestamp zero is omitted independently of updatedAt.
                                 updatedAt = "2026-01-02 03:04:05 UTC+00:00",
@@ -127,14 +132,14 @@ val sessionCatalogVisualTest by testSuite {
                 }
                 }
                 sendKeyEvent(key)
-                val menu = visualSnapshot("[Unarchive]")
+                val menu = visualSnapshot("[Reopen]")
                 assertTrue("Index: 9" in menu, menu)
                 assertTrue("Updated at: 2026-01-02 03:04:05 UTC+00:00" in menu, menu)
                 assertFalse("Created at:" in menu, menu)
                 assertTrue("[Delete]" in menu, menu)
                 assertFalse("[Fork]" in menu, menu)
                 sendKeyEvent(KeyboardEvent(13))
-                visualSnapshot("result=unarchive")
+                visualSnapshot("result=reopen")
             }
         }
     }

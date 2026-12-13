@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.cli.sessioncatalog
 
 import androidx.compose.runtime.Composable
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
@@ -16,6 +18,9 @@ public interface SessionCatalogMenuOrigin {
 public sealed interface SessionGroupRow {
     public data object Loading : SessionGroupRow
     public data object Empty : SessionGroupRow
+    public data class Notice(public val message: String) : SessionGroupRow
+    public data class Failed(public val message: String) : SessionGroupRow
+    public data object Retry : SessionGroupRow
     public data class TaskHeader(
         public val status: TaskSessionStatus,
         public val title: String,
@@ -87,7 +92,28 @@ public sealed interface SessionGroupRow {
         public val key: SessionGroupKey
             get() = SessionGroupKey(environmentId = environmentId, cwd = cwd)
     }
+
+    /** Idle pagination for Tasks and Subagents. Null [hiddenCount] denotes Show less. */
+    public data class IdleLimit(public val hiddenCount: Int?) : SessionGroupRow
 }
+
+public data class SessionCatalogMenuAction(
+    public val label: String,
+    public val invoke: () -> Unit,
+    public val enabled: Boolean = true,
+    public val destructive: Boolean = false,
+)
+
+/** Text, ordering, and availability are shared across renderer implementations. */
+public expect fun sessionCatalogMenuActions(
+    row: SessionCatalogRow,
+    onRename: (() -> Unit)?,
+    onDelete: (() -> Unit)?,
+    deleteEnabled: Boolean,
+    onCopyId: ((AgentId) -> Unit)?,
+    copyIdLabel: String,
+    onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
+): List<SessionCatalogMenuAction>
 
 public interface SessionGroupsRenderer {
     @Composable
@@ -97,52 +123,19 @@ public interface SessionGroupsRenderer {
         showArchived: Boolean,
         showScheduled: Boolean,
         onShowArchived: (Boolean) -> Unit,
-        onShowScheduled: (Boolean) -> Unit,
+        onShowScheduled: ((Boolean) -> Unit)?,
         onNewSession: (() -> Unit)?,
         onToggleGroup: (SessionGroupKey) -> Unit,
         onNewInGroup: (SessionGroupKey) -> Unit,
-        onToggleLimit: (SessionGroupKey) -> Unit,
-        onOpen: (SessionGroupRow.Entry) -> Unit,
-        onContextMenu: (SessionGroupRow.Entry, SessionCatalogMenuOrigin) -> Unit,
-        onToggleEnvironment: (String) -> Unit,
-        onNewInEnvironment: (String) -> Unit,
-    ) {
-        Panel(
-            rows = rows,
-            title = title,
-            showArchived = showArchived,
-            showScheduled = showScheduled,
-            onShowArchived = onShowArchived,
-            onShowScheduled = onShowScheduled,
-            onNewSession = onNewSession,
-            onToggleGroup = onToggleGroup,
-            onNewInGroup = onNewInGroup,
-            onToggleLimit = onToggleLimit,
-            onOpen = onOpen,
-            onContextMenu = onContextMenu,
-            onToggleEnvironment = onToggleEnvironment,
-            onNewInEnvironment = onNewInEnvironment,
-            onToggleTaskEnvironment = {},
-        )
-    }
-
-    @Composable
-    public fun Panel(
-        rows: List<SessionGroupRow>,
-        title: String,
-        showArchived: Boolean,
-        showScheduled: Boolean,
-        onShowArchived: (Boolean) -> Unit,
-        onShowScheduled: (Boolean) -> Unit,
-        onNewSession: (() -> Unit)?,
-        onToggleGroup: (SessionGroupKey) -> Unit,
-        onNewInGroup: (SessionGroupKey) -> Unit,
-        onToggleLimit: (SessionGroupKey) -> Unit,
+        onLimit: (SessionGroupRow.Limit) -> Unit,
         onOpen: (SessionGroupRow.Entry) -> Unit,
         onContextMenu: (SessionGroupRow.Entry, SessionCatalogMenuOrigin) -> Unit,
         onToggleEnvironment: (String) -> Unit,
         onNewInEnvironment: (String) -> Unit,
         onToggleTaskEnvironment: (TaskEnvironmentKey) -> Unit,
+        onIdleLimit: (SessionGroupRow.IdleLimit) -> Unit,
+        onRetry: () -> Unit,
+        onCollapse: (() -> Unit)?,
     )
 
     @Composable
@@ -150,10 +143,12 @@ public interface SessionGroupsRenderer {
         row: SessionGroupRow.Entry,
         origin: SessionCatalogMenuOrigin,
         onDismiss: () -> Unit,
-        onRename: () -> Unit,
-        onToggleArchived: () -> Unit,
-        onCompleteFailed: () -> Unit,
+        onRename: (() -> Unit)?,
         onDelete: (() -> Unit)?,
+        deleteEnabled: Boolean,
+        onCopyId: ((AgentId) -> Unit)?,
+        copyIdLabel: String,
+        onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
     )
 
 }

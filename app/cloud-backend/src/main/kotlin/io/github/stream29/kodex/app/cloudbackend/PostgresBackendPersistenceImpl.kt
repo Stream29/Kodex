@@ -242,7 +242,8 @@ internal class PostgresBackendPersistence(
         catalog.groupPage(query.copy(environmentId = query.environmentId.trim()))
     }
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) = admittedRead { catalog.tasks(query) }
-    override suspend fun listSubagents(agentId: AgentId) = admittedRead { catalog.subagents(agentId) }
+    override suspend fun listSubagents(agentId: AgentId, query: io.github.stream29.kodex.rpc.models.SubagentsQuery) =
+        admittedRead { catalog.subagents(agentId, query) }
 
     private suspend inline fun <T> admittedRead(read: () -> T): T {
         ensureAdmission()

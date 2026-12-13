@@ -24,6 +24,11 @@ public actual fun SessionTabBarContent(
                             currentCallbacks.select(tab.identity)
                         }
                     },
+                    onClose = {
+                        if (currentState.tabs.any { it.identity == tab.identity }) {
+                            currentCallbacks.close(tab.identity)
+                        }
+                    },
                     onMenu = { placement ->
                         if (currentState.tabs.any { it.identity == tab.identity }) {
                             currentOnOpenTabMenu(SessionTabMenuRequest(tab.identity, tab.label, placement))

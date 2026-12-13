@@ -5,14 +5,22 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.Modifier
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentschedule.contract.*
+import io.github.stream29.kodex.app.application.contract.FrontendToastHost
 import io.github.stream29.kodex.app.schedules.SchedulesCatalogPort
 import io.github.stream29.kodex.app.schedules.createSchedulesCatalogViewModel
 import io.github.stream29.kodex.app.ui.compose.ComposeSchedulesCatalog
+import io.github.stream29.kodex.app.ui.compose.FrontendToastOverlay
+import io.github.stream29.kodex.app.ui.compose.rememberBrowserIdCopy
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -25,16 +33,28 @@ val offscreenSchedulesTest by testSuite {
         val daily = webSchedule(1, "Daily build", cron = "0 9 * * *").copy(sessionRunning = true, sessionHasPendingAsk = true)
         val hourly = daily.copy(record = daily.record.copy(scheduleId = 2, description = "Hourly check", cron = "0 * * * *"))
         val single = webSchedule(3, "Friday review", cron = "0 18 * * Fri", acp = true, sessionId = 18)
-        val archived = webSchedule(4, "Retired reminder", acp = true, sessionId = 9).copy(sessionArchived = true)
+        val archived = webSchedule(4, "Retired reminder", sessionId = 9).copy(
+            sessionName = "Failed schedule owner",
+            sessionCompletionStatus = AgentCompletionOutcome.Failure,
+            createdAt = Instant.parse("2026-12-10T01:01:01Z"),
+            updatedAt = Instant.parse("2026-12-11T02:02:02Z"),
+        )
         val port = WebSchedulesPort(listOf(daily, hourly, single, archived))
         val actions = UnifiedCatalogFixture(emptyList())
-        val model = createSchedulesCatalogViewModel(CoroutineScope(currentCoroutineContext()), port, actions)
+        val scope = CoroutineScope(currentCoroutineContext())
+        val model = createSchedulesCatalogViewModel(scope, port, actions)
+        val toastHost = FrontendToastHost(scope)
+        val clipboard = mutableListOf<String>()
+        var errorColor = androidx.compose.ui.graphics.Color.Unspecified
         val scene = OffscreenScene.create(width = 380, height = 660) {
-            ComposeSchedulesCatalog(model, 0.dp, { throw it }, selected = single.rootAgentId)
+            errorColor = MaterialTheme.colorScheme.error
+            val copy = rememberBrowserIdCopy(toastHost) { clipboard += it; true }
+            ComposeSchedulesCatalog(model, 0.dp, { throw it }, selected = single.rootAgentId, onCopyId = copy)
+            FrontendToastOverlay(toastHost.toasts.collectAsState().value, toastHost::dismissToast, Modifier)
         }
         try {
             scene.settle { scene.hasText("Daily build") && scene.hasText("Hourly check") && scene.hasText("Friday review") }
-            val environment = scene.text("mac").boundsInWindow
+            val environment = scene.text("Unknown").boundsInWindow
             val directory = scene.text("project").boundsInWindow
             val parent = scene.text("Build session").boundsInWindow
             val child = scene.text("Daily build").boundsInWindow
@@ -55,11 +75,11 @@ val offscreenSchedulesTest by testSuite {
             scene.click("Daily build")
             scene.settle { actions.opened == listOf(single.rootAgentId, daily.rootAgentId) }
             scene.clickDescription("Collapse schedules for Build session")
-            scene.settle { scene.hasText("2") && !scene.hasText("Daily build") && scene.hasText("Friday review") }
+            scene.settle { !scene.hasText("Daily build") && scene.hasText("Friday review") }
             scene.contextText("Review session")
-            scene.settle { scene.hasText("Collapse schedules") && scene.hasText("Rename") }
-            scene.click("Collapse schedules")
-            scene.settle { scene.hasText("1") && !scene.hasText("Friday review") }
+            scene.settle { scene.hasText("Collapse") && scene.hasText("Rename") }
+            scene.click("Collapse")
+            scene.settle { !scene.hasText("Friday review") }
             scene.clickDescription("Expand schedules for Review session")
             scene.settle { scene.hasText("Friday review") }
 
@@ -67,8 +87,15 @@ val offscreenSchedulesTest by testSuite {
             scene.settle { scene.hasText("Rename") }
             port.setRunning(single.rootAgentId, true)
             scene.settle { scene.hasText("Rename") && model.state.value.groups.single().directories.single().sessions.last().running }
+            assertTrue(generateSequence(scene.text("Delete")) { it.parent }.any {
+                it.config.getOrNull(SemanticsProperties.Disabled) != null
+            })
+            scene.click("Delete")
+            assertTrue(actions.deleted.isEmpty() && scene.hasText("Rename"))
             scene.click("Rename")
-            scene.settle { actions.renamed == listOf(single.rootAgentId) && !scene.hasText("Rename") }
+            scene.settle {
+                actions.renamed == listOf(single.rootAgentId) && !scene.hasText("Rename") && scene.overlayTextFocused("Review session")
+            }
             scene.contextText("Friday review")
             scene.settle { scene.hasText("Edit…") && scene.hasText("Delete…") }
             assertFalse(scene.hasText("Rename") || scene.hasText("Archive"))
@@ -77,14 +104,32 @@ val offscreenSchedulesTest by testSuite {
 
             scene.click("project")
             scene.settle { !scene.hasText("Review session") }
-            scene.click("mac")
+            scene.click("Unknown")
             scene.settle { !scene.hasText("project") }
-            scene.click("mac")
+            scene.click("Unknown")
             scene.settle { scene.hasText("project") && !scene.hasText("Review session") }
             scene.click("project")
             scene.settle { scene.hasText("Friday review") && !scene.hasText("Daily build") }
             scene.toggleCatalogFilter("Schedules", "Show archived")
-            scene.settle { scene.hasText("Retired reminder") && scene.hasText("Archived") }
+            scene.settle { scene.hasText("Retired reminder") && scene.hasText("Failed") }
+            val layouts = mutableListOf<TextLayoutResult>()
+            assertTrue(assertNotNull(scene.text("Failed").config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
+            assertEquals(errorColor, layouts.single().layoutInput.style.color)
+            scene.contextText("Failed schedule owner")
+            scene.settle { scene.hasText("Reopen") && scene.hasText("Copy session ID") }
+            assertTrue(scene.hasText("Index: 9") && scene.hasText("Environment: Unknown"))
+            assertFalse(scene.hasText("mac") || scene.hasText("Environment: mac"))
+            for (label in listOf("Created at: ", "Updated at: ")) {
+                assertTrue(scene.nodes().any { node ->
+                    node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text.startsWith(label) }
+                })
+            }
+            scene.click("Copy session ID")
+            scene.settle { clipboard == listOf("9") && scene.hasText("Session ID copied") && scene.overlayTextFocused("Failed schedule owner") }
+            scene.contextText("Review session")
+            scene.settle { scene.hasText("Complete as failed") }
+            scene.click("Complete as failed")
+            scene.settle { actions.completions == listOf(single.rootAgentId to AgentCompletionOutcome.Failure) }
         } finally { scene.close(); model.close() }
     } }
 

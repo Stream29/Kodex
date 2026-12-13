@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.schedules
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
@@ -12,12 +13,14 @@ import androidx.compose.runtime.setValue
 import com.jakewharton.mosaic.layout.*
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.BoxScope
+import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Spacer
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.schedules.*
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogActions
 import io.github.stream29.kodex.app.schedules.view.SchedulesCatalogContent
@@ -41,27 +44,32 @@ public actual fun BoxScope.rememberMosaicSchedulesCatalog(
 
 /** Mount [MosaicSchedulesCatalogRenderer.Overlays] at the root popup host. */
 @Composable
-@Suppress("PublicApiOutsideSpec") // Host wiring for this slice; the spec file is outside its write scope.
-public fun BoxScope.rememberMosaicSchedulesSidebar(
+public actual fun BoxScope.rememberMosaicSchedulesSidebar(
     viewModel: SchedulesCatalogViewModel,
     environments: List<EnvironmentDescriptor>,
     onCollapse: (() -> Unit)?,
     onFailure: (Throwable) -> Unit,
+    onCopyId: ((String, String) -> Unit)?,
+    deleteEnabled: (AgentId) -> Boolean,
 ): MosaicSchedulesCatalogRenderer {
     val report = rememberUpdatedState(onFailure)
     val collapse = rememberUpdatedState(onCollapse)
     val labels = remember(environments) {
-        environments.associate { it.environmentId.value to it.displayName.ifBlank { it.hostname } }
+        environments.associate { it.environmentId.value to it.displayName }
     }
     val names = rememberUpdatedState(labels)
-    return remember(this, viewModel) { SchedulesRenderer(this, viewModel, names, collapse) { report.value(it) } }
+    val copy = rememberUpdatedState(onCopyId)
+    val canDelete = rememberUpdatedState(deleteEnabled)
+    return remember(this, viewModel) { SchedulesRenderer(this, viewModel, names, collapse, copy, canDelete) { report.value(it) } }
 }
 
 private class SchedulesRenderer(
     private val host: BoxScope,
     private val model: SchedulesCatalogViewModel,
-    private val environmentLabels: androidx.compose.runtime.State<Map<String, String>>,
-    private val collapse: androidx.compose.runtime.State<(() -> Unit)?>,
+    private val environmentLabels: State<Map<String, String>>,
+    private val collapse: State<(() -> Unit)?>,
+    private val copy: State<((String, String) -> Unit)?>,
+    private val deleteEnabled: State<(AgentId) -> Boolean>,
     private val onFailure: (Throwable) -> Unit,
 ) : MosaicSchedulesCatalogRenderer {
     private val overlays = HostOverlaySlot()
@@ -71,7 +79,11 @@ private class SchedulesRenderer(
     @Composable
     override fun Content(columns: Int) {
         if (columns <= 0) return
-        SchedulesCatalogContent(model, onFailure) { state, actions ->
+        SchedulesCatalogContent(
+            model, onFailure,
+            onCopyId = copy.value,
+            deleteEnabled = deleteEnabled.value,
+        ) { state, actions ->
             val list = rememberLazyListState()
             val options = rememberTuiDropdownState()
             val collapsedEnvironments = remember { mutableStateMapOf<String, Unit>() }
@@ -108,8 +120,7 @@ private class SchedulesRenderer(
                         val environmentExpanded = environmentId !in collapsedEnvironments
                         item(key = EnvironmentRowKey(environmentId)) {
                             ScheduleGroupHeading(
-                                environmentLabels.value[environmentId]?.takeIf(String::isNotBlank)
-                                    ?: environmentId.ifBlank { "Unbound environment" }, environmentExpanded,
+                                environmentName(environmentId) ?: "Unknown", environmentExpanded,
                                 Modifier.background(colors.surfaceContainerHigh),
                             ) {
                                 if (environmentExpanded) collapsedEnvironments[environmentId] = Unit
@@ -141,7 +152,11 @@ private class SchedulesRenderer(
                                         onMenu = { anchor, click -> openMenu(sessionTarget, anchor, click) },
                                     ) {
                                         if (session.hasPendingAsk) ScheduleMetadata("Awaiting reply")
-                                        if (session.archived) ScheduleMetadata("Archived")
+                                        session.completionLabel?.let { label ->
+                                            if (session.completionStatus == AgentCompletionOutcome.Failure) {
+                                                EllipsizedText(label, color = colors.error, textStyle = TuiTheme.typography.supporting)
+                                            } else ScheduleMetadata(label)
+                                        }
                                         if (!session.environmentOnline) {
                                             EllipsizedText("Offline", color = colors.error, textStyle = TuiTheme.typography.supporting)
                                         }
@@ -178,11 +193,14 @@ private class SchedulesRenderer(
     @Composable
     override fun Overlays() = overlays.Render()
 
+    private fun environmentName(id: String): String? = environmentLabels.value[id]?.takeIf(String::isNotBlank)
+
     @Composable
     private fun BoxScope.MenusAndDialogs(state: SchedulesCatalogState, actions: SchedulesCatalogActions) {
         menu?.let { opening ->
             val target = opening.target
-            val session = state.session(target.rootAgentId)
+            val located = state.locateSession(target.rootAgentId)
+            val session = located?.second
             val item = if (target is ScheduleRowTarget.Item) session?.visibleItem(target.id) else null
             val valid = opening.origin.isPlaced && session != null &&
                 (target is ScheduleRowTarget.Session || item != null)
@@ -205,14 +223,27 @@ private class SchedulesRenderer(
                     }
                     when (target) {
                         is ScheduleRowTarget.Session -> {
-                            action(if (session.expanded) "Collapse schedules" else "Expand schedules") {
-                                actions.toggleSession(it.rootAgentId)
+                            val (environmentId, row) = checkNotNull(located)
+                            val projection = actions.sessionMenu(row, environmentName(environmentId))
+                            TuiPopupMenuItem(key = "session-information", onClick = {}, enabled = false) {
+                                Column { projection.lines.forEach { Text(it.visiblePathText()) } }
                             }
-                            action("Rename") { actions.renameSession(it.rootAgentId) }
-                            action(if (session.archived) "Unarchive" else "Archive") {
-                                actions.archiveSession(it.rootAgentId, !it.archived)
+                            for (entry in projection.actions) {
+                                TuiPopupMenuItem(
+                                    key = entry.key, enabled = entry.enabled, dismissOnClick = false,
+                                    onClick = {
+                                        if (menu === opening && opening.origin.isPlaced) {
+                                            val (liveEnvironmentId, live) = model.state.value.locateSession(target.rootAgentId)
+                                                ?: return@TuiPopupMenuItem
+                                            val current = actions.sessionMenu(live, environmentName(liveEnvironmentId)).actions
+                                                .firstOrNull { it.key == entry.key && it.enabled }
+                                                ?: return@TuiPopupMenuItem
+                                            dismiss()
+                                            current.onClick()
+                                        }
+                                    },
+                                ) { Text(entry.label, color = if (entry.destructive) TuiTheme.colorScheme.error else Color.Unspecified) }
                             }
-                            if (!session.running) action("Delete") { if (!it.running) actions.deleteSession(it.rootAgentId) }
                         }
                         is ScheduleRowTarget.Item -> {
                             action("Edit…") { dialog = ScheduleDialog(target, it.title, checkNotNull(it.visibleItem(target.id)), false) }
@@ -388,8 +419,15 @@ private fun ScheduleEditMode.scheduleLabel() = when (this) {
     ScheduleEditMode.Cron -> "Cron"
 }
 
-private fun SchedulesCatalogState.session(rootAgentId: AgentId) = groups.asSequence()
-    .flatMap { it.directories.asSequence() }.flatMap { it.sessions.asSequence() }.find { it.rootAgentId == rootAgentId }
+private fun SchedulesCatalogState.locateSession(rootAgentId: AgentId): Pair<String, ScheduleSessionGroup>? {
+    for (environment in groups) for (directory in environment.directories) {
+        val session = directory.sessions.firstOrNull { it.rootAgentId == rootAgentId }
+        if (session != null) return environment.environmentId to session
+    }
+    return null
+}
+
+private fun SchedulesCatalogState.session(rootAgentId: AgentId) = locateSession(rootAgentId)?.second
 
 private fun ScheduleSessionGroup.visibleItem(id: Long) = if (expanded) items.find { it.scheduleId == id } else null
 

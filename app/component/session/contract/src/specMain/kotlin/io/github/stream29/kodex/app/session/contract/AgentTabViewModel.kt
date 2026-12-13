@@ -1,11 +1,14 @@
 package io.github.stream29.kodex.app.session.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.flowOf
+import kotlin.time.Instant
 
 /** Exact local page for one Agent in the selected Backend, stable across binding recovery. */
 public interface AgentTabViewModel : AutoCloseable {
@@ -13,6 +16,12 @@ public interface AgentTabViewModel : AutoCloseable {
     public val name: StateFlow<String>
     public val agent: StateFlow<AgentViewModel?>
     public val lifecycle: StateFlow<PersistedSessionLifecycleState>
+    /** Persisted completion, independent of the local binding and runtime turn. */
+    public val completionStatus: StateFlow<AgentCompletionOutcome?> get() = noCompletion
+    /** Live display name of the immediate parent, where applicable. */
+    public val parentNameFlow: StateFlow<String?> get() = noParentName
+    public suspend fun readCreatedAt(): Instant? = null
+    public suspend fun readUpdatedAt(): Instant? = null
     /** Starts a new open attempt for a retryable failure; otherwise does nothing. */
     public fun retry(): Unit = Unit
 
@@ -28,3 +37,6 @@ public interface AgentTabViewModel : AutoCloseable {
         source: AgentViewModel, childAgentId: AgentId, anchor: AgentParentAnchor, isCurrent: () -> Boolean,
     ): Unit = Unit
 }
+
+private val noCompletion: StateFlow<AgentCompletionOutcome?> = MutableStateFlow(null)
+private val noParentName: StateFlow<String?> = MutableStateFlow(null)

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
@@ -69,9 +70,20 @@ public interface ApplicationMenuRenderer {
 }
 
 public expect fun applicationTabMenuEntries(
-    rootAgentId: AgentId, createdAt: String?, updatedAt: String?,
-    onRename: () -> Unit, onClose: () -> Unit, onCloseAndArchive: () -> Unit, onDelete: () -> Unit,
-    sessionName: String? = null, canDelete: Boolean = true,
+    agentId: AgentId,
+    title: String,
+    isRoot: Boolean,
+    openReady: Boolean,
+    completionStatus: AgentCompletionOutcome?,
+    createdAt: String?,
+    updatedAt: String?,
+    deleteEnabled: Boolean,
+    onCopyText: ((text: String, toast: String) -> Unit)?,
+    onRename: () -> Unit,
+    onClose: () -> Unit,
+    onCompleteAndClose: (AgentCompletionOutcome) -> Unit,
+    onReopen: () -> Unit,
+    onDelete: () -> Unit,
 ): List<ApplicationMenuEntry>
 
 public expect fun applicationHistoryMenuEntries(
@@ -90,9 +102,12 @@ public expect fun ApplicationTabMenuContent(
     renderer: ApplicationMenuRenderer,
     onDismiss: (ApplicationTabMenuTarget) -> Unit,
     onClose: (ApplicationTabMenuTarget) -> Unit,
-    onCloseAndArchive: (ApplicationTabMenuTarget) -> Unit,
+    onCompleteAndClose: (ApplicationTabMenuTarget, AgentCompletionOutcome) -> Unit,
+    onReopen: (ApplicationTabMenuTarget) -> Unit,
     onRename: (ApplicationTabMenuTarget) -> Unit,
     onDelete: (ApplicationTabMenuTarget) -> Unit,
+    deleteEnabled: Boolean,
+    onCopyText: ((ApplicationTabMenuTarget, text: String, toast: String) -> Unit)? = null,
 ): Unit
 
 @Composable

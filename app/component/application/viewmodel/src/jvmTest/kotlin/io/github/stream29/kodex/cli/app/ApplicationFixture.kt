@@ -2,9 +2,14 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
+import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationTab
+import io.github.stream29.kodex.app.application.contract.SubagentTabAncestry
+import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
@@ -73,6 +78,23 @@ internal suspend fun ApplicationViewModel.submitTestSession(text: String = "fixt
 
 internal fun ApplicationTab.builtInSession(): PersistedSessionViewModel =
     (this as ApplicationTab.BuiltInAgent).tab as PersistedSessionViewModel
+
+/** A child whose runtime Turn is controlled independently of its real root binding. */
+internal class ApplicationFixtureChild(
+    root: PersistedSessionViewModel,
+    override val agentId: AgentId,
+    override val parentAgentId: AgentId = root.rootAgentId,
+) : AgentTabViewModel by root, SubagentTabAncestry {
+    override val rootAgentId = root.rootAgentId
+    override val parentName get() = parentNameFlow.value
+    override val parentNameFlow = MutableStateFlow(root.name.value)
+    override val name = MutableStateFlow("Fixture child")
+    val turn = MutableStateFlow<TurnState>(TurnState.NotActive)
+    override val agent = MutableStateFlow<AgentViewModel?>(object : AgentViewModel by checkNotNull(root.agent.value) {
+        override val turnState = turn
+    })
+    fun startTurn() { turn.value = TurnState.Active(TurnLeaseId("fixture-child-turn")) }
+}
 
 internal fun applicationClient(
     response: suspend FlowCollector<ResponsesStreamEvent>.() -> Unit = { testAnswer() },

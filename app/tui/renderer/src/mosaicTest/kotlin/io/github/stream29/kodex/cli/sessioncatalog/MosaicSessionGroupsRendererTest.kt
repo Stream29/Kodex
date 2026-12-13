@@ -44,6 +44,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         renderer.Panel(
                             listOf(groupHeader().copy(cwd = path), sessionRow(3, "Adjacent session")),
                             "Sessions", false, false, {}, {}, {}, {}, { created = it }, {}, {}, { _, _ -> }, {}, {},
+                            {}, {}, {}, null,
                         )
                         Text(List(8) { row ->
                             if (row == 7 && created != null) "Created session" else "#".repeat(available + 1)
@@ -85,6 +86,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         renderer.Panel(
                             listOf(groupHeader().copy(cwd = path)),
                             "Sessions", false, false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {},
+                            {}, {}, {}, null,
                         )
                     }
                     renderer.Overlays()
@@ -125,11 +127,12 @@ val mosaicSessionGroupsRendererTest by testSuite {
                                 onNewSession = { panelActions += "new" },
                                 onToggleGroup = {},
                                 onNewInGroup = { created += it.cwd },
-                                onToggleLimit = {},
+                                onLimit = {},
                                 onOpen = {},
                                 onContextMenu = { _, _ -> },
                                 onToggleEnvironment = {},
                                 onNewInEnvironment = {},
+                                onToggleTaskEnvironment = {}, onIdleLimit = {}, onRetry = {}, onCollapse = null,
                             )
                         } else {
                             Text("Panel closed")
@@ -191,26 +194,27 @@ val mosaicSessionGroupsRendererTest by testSuite {
                     val renderer = rememberMosaicSessionGroupsRenderer(columns = PanelWidth)
                     Row {
                         renderer.Panel(
-                            rows = listOf(groupHeader(), firstRow, secondRow, SessionGroupRow.Limit(null, 7)),
+                            rows = listOf(groupHeader(), firstRow, secondRow, SessionGroupRow.Limit(null, 7), SessionGroupRow.Limit(null, null)),
                             title = "Sessions", showArchived = true, showScheduled = false,
                             onShowArchived = {}, onShowScheduled = {},
                             onNewSession = {},
                             onToggleGroup = {},
                             onNewInGroup = {},
-                            onToggleLimit = {},
+                            onLimit = {},
                             onOpen = { opened += it.entry.rootAgentId },
                             onContextMenu = { row, origin -> context = row to origin },
                             onToggleEnvironment = {},
                             onNewInEnvironment = {},
+                            onToggleTaskEnvironment = {}, onIdleLimit = {}, onRetry = {}, onCollapse = null,
                         )
                         context?.let { (row, origin) ->
                             renderer.ContextMenu(
                                 row, origin,
                                 onDismiss = { context = null },
                                 onRename = { renamed += row.entry.rootAgentId; context = null },
-                                onToggleArchived = { context = null },
-                                onCompleteFailed = { context = null },
                                 onDelete = { context = null },
+                                deleteEnabled = true, onCopyId = null, copyIdLabel = "Copy session ID",
+                                onSetCompletion = { _, _ -> context = null },
                             )
                         }
                     }
@@ -221,6 +225,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
             assertTrue(lines[2].startsWith("  [First]"), screen)
             assertTrue(lines[3].startsWith("  [[Completed] Second]"), screen)
             assertTrue(lines[4].startsWith("  Show more (7)"), screen)
+            assertTrue(lines[5].startsWith("  Show less"), screen)
 
             click(9, 3, MouseEvent.Button.Right)
             val menu = awaitText("Reopen")
@@ -264,11 +269,12 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         onNewSession = {},
                         onToggleGroup = {},
                         onNewInGroup = {},
-                        onToggleLimit = {},
+                        onLimit = {},
                         onOpen = {},
                         onContextMenu = { _, _ -> },
                         onToggleEnvironment = {},
                         onNewInEnvironment = {},
+                        onToggleTaskEnvironment = {}, onIdleLimit = {}, onRetry = {}, onCollapse = null,
                     )
                     renderer.Overlays()
                 }
@@ -345,11 +351,12 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         onNewSession = {},
                         onToggleGroup = { toggledGroups += it },
                         onNewInGroup = { createdInGroups += it },
-                        onToggleLimit = {},
+                        onLimit = {},
                         onOpen = {},
                         onContextMenu = { _, _ -> },
                         onToggleEnvironment = { toggledEnvs += it },
                         onNewInEnvironment = { createdInEnvs += it },
+                        onToggleTaskEnvironment = {}, onIdleLimit = {}, onRetry = {}, onCollapse = null,
                     )
                     renderer.Overlays()
                 }
@@ -434,12 +441,13 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         onNewSession = null,
                         onToggleGroup = {},
                         onNewInGroup = {},
-                        onToggleLimit = {},
+                        onLimit = {},
                         onOpen = {},
                         onContextMenu = { _, _ -> },
                         onToggleEnvironment = {},
                         onNewInEnvironment = {},
                         onToggleTaskEnvironment = { toggledTaskEnvs += it },
+                        onIdleLimit = {}, onRetry = {}, onCollapse = null,
                     )
                     renderer.Overlays()
                 }

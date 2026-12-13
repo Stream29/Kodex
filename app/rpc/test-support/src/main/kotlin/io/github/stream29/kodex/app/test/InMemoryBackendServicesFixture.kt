@@ -434,12 +434,13 @@ internal class TestInMemoryBackendPersistence(
     override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = unifiedCatalog.page(query)
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) = unifiedCatalog.tasks(query)
 
-    override suspend fun listSubagents(agentId: AgentId): SubagentsSnapshot? {
+    override suspend fun listSubagents(agentId: AgentId, query: io.github.stream29.kodex.rpc.models.SubagentsQuery): SubagentsSnapshot? {
         ensureAdmission()
-        val neighborhood = delegateSessions.readAgentNeighborhood(agentId) ?: return null
+        val neighborhood = delegateSessions.readAgentNeighborhood(agentId, query.metadataOnly) ?: return null
+        val active = ownedTurnStore.listActiveAgents()
         val online = getEnvironments().filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }.toSet()
         suspend fun project(summary: io.github.stream29.kodex.agentsession.contract.StoredAgentSummary): SubagentSummary {
-            val running = ownedTurnStore.getTurnState(summary.identity.agentId) is TurnState.Active
+            val running = summary.identity.agentId in active
             return SubagentSummary(
                 agentId = summary.identity.agentId,
                 parentAgentId = summary.identity.parentAgentId,
@@ -452,11 +453,18 @@ internal class TestInMemoryBackendPersistence(
                 completionStatus = summary.identity.completionStatus,
                 updatedAt = summary.updatedAt,
                 online = summary.cwd.environmentId in online,
+                createdAt = summary.createdAt,
             )
         }
+        val limit = query.idleLimit ?: 20
+        var idle = 0
+        val page = neighborhood.children.filter { query.includeArchived || !it.identity.completed }.map { project(it) }
+            .sortedBy { it.status }.filter { it.status != TaskSessionStatus.Idle || idle++ < limit }
         return SubagentsSnapshot(
-            children = neighborhood.children.map { project(it) },
+            children = page,
             parent = neighborhood.parent?.let { project(it) },
+            hiddenIdleCount = (idle - limit).coerceAtLeast(0),
+            selected = neighborhood.selected?.let { project(it) },
         )
     }
 

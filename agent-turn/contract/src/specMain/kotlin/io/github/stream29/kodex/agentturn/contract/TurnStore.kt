@@ -51,6 +51,9 @@ public interface TurnStore : AutoCloseable {
 
     public suspend fun getTurnState(agentId: AgentId): TurnState
 
+    /** Returns a single observation of the live leases, optionally intersected with [agentIds]. */
+    public suspend fun listActiveAgents(agentIds: Collection<AgentId>? = null): Set<AgentId>
+
     /** Subscribe before reading current state; publish idle on release/eviction and refetch on reconnect. */
     public fun subscribeTurnState(agentId: AgentId): Flow<TurnState>
 

@@ -56,13 +56,16 @@ public data class SessionTabBarState(
 
 /**
  * Exact host callbacks. Application remains the owner of the mutable registry,
- * selected index, session close/archive work and root popup lifecycle. These
+ * selected index, tab closure and root popup lifecycle. These
  * methods receive only the identity captured from the immutable snapshot; a
  * host adapter must verify that identity is still admitted before acting.
  */
 public interface SessionTabBarCallbacks {
     /** Selects the captured tab identity; stale identities must be ignored. */
     public fun select(identity: SessionTabIdentity): Unit
+
+    /** Closes the captured tab identity; stale identities must be ignored. */
+    public fun close(identity: SessionTabIdentity): Unit = Unit
 
     /** Renderer control placed before the tabs, such as the singleton New Session action. */
     public val leadingAction: (@Composable () -> Unit)? get() = null

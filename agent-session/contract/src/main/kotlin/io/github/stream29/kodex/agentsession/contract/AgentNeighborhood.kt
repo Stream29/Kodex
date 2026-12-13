@@ -8,6 +8,8 @@ import kotlin.time.Instant
 public data class AgentNeighborhood(
     public val children: List<StoredAgentSummary>,
     public val parent: StoredAgentSummary?,
+    public val hiddenIdleCount: Int = 0,
+    public val selected: StoredAgentSummary? = null,
 )
 
 public data class StoredAgentSummary(
@@ -16,4 +18,5 @@ public data class StoredAgentSummary(
     public val cwd: AgentCwd,
     public val providerConfig: AgentProviderConfig,
     public val updatedAt: Instant?,
+    public val createdAt: Instant? = null,
 )

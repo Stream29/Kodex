@@ -26,24 +26,31 @@ internal class RowMenuFocusRestoration(private val scope: CoroutineScope) {
     private var active: Any? = null
 
     @Composable
-    fun Track(opening: Any, fallback: FocusRequester?, mayRestore: () -> Boolean = { true }, isValid: () -> Boolean) {
+    fun Track(
+        opening: Any,
+        fallback: FocusRequester?,
+        mayRestore: () -> Boolean = { true },
+        rowFocus: FocusRequester? = null,
+        isValid: () -> Boolean,
+    ) {
         val valid = rememberUpdatedState(isValid)
         val allowed = rememberUpdatedState(mayRestore)
-        DisposableEffect(opening, fallback) {
+        DisposableEffect(opening, fallback, rowFocus) {
             active = opening
             onDispose {
                 if (active === opening) {
                     active = null
-                    if (fallback != null) scope.launch {
+                    if (fallback != null || rowFocus != null) scope.launch {
                         val started = TimeSource.Monotonic.markNow()
                         val frameArrived = withTimeoutOrNull(500.milliseconds) {
                             withFrameNanos { }
                             true
                         } == true
                         if (frameArrived && started.elapsedNow() <= 500.milliseconds &&
-                            active == null && !valid.value() && allowed.value()
+                            active == null && allowed.value()
                         ) {
-                            try { fallback.requestFocus() } catch (_: IllegalStateException) { }
+                            val requester = if (valid.value()) rowFocus else fallback
+                            try { requester?.requestFocus() } catch (_: IllegalStateException) { }
                         }
                     }
                 }

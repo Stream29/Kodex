@@ -112,7 +112,6 @@ internal suspend fun withGlobalBusinessLiveFixture(
                 )
                 val observations = ConcurrentLinkedQueue<BusinessObservationEvent>()
                 val dropCreate = AtomicBoolean(false)
-                val eofGroupChanges = AtomicBoolean(false)
                 val eofCatalogChanges = AtomicBoolean(false)
                 val admission = CloudCommandAdmission(redis, "fhp04-${UUID.randomUUID()}")
                 val subscriptionMultiplexer = CloudSubscriptionMultiplexer(redis, "fhp04-mux-${UUID.randomUUID()}")
@@ -136,7 +135,6 @@ internal suspend fun withGlobalBusinessLiveFixture(
                             throw CancellationException("Test drops the real G45 receipt after handler completion")
                         }
                         val drop = when (path) {
-                            "/api/session-groups/changes" -> eofGroupChanges
                             "/api/session-catalog/changes" -> eofCatalogChanges
                             else -> null
                         }
@@ -165,7 +163,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
                     val origin = "http://127.0.0.1:${jetty.engine.resolvedConnectors().single().port}"
                     val operator = tokens.createToken("global test operator", TokenRole.FrontendClient).plaintextToken
                     GlobalLiveFixture(database, tokens, services, cloud, client, oldHttp, origin, operator,
-                        observations, dropCreate, eofGroupChanges, eofCatalogChanges).block()
+                        observations, dropCreate, eofCatalogChanges).block()
                 } finally {
                     withContext(NonCancellable) {
                         detachEnvTokens()
@@ -217,7 +215,6 @@ internal class GlobalLiveFixture(
     val operator: String,
     val observations: ConcurrentLinkedQueue<BusinessObservationEvent>,
     val dropCreate: AtomicBoolean,
-    val eofGroupChanges: AtomicBoolean,
     val eofCatalogChanges: AtomicBoolean,
 ) {
     suspend fun <R> business(

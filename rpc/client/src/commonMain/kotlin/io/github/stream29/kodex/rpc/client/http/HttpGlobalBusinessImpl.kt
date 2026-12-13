@@ -152,12 +152,12 @@ private class HttpGlobalBusiness(
         call(G.setEnvironmentDefaultShell, request)
     override suspend fun refreshEnvironmentShells(environmentId: EnvironmentId) =
         http.unary(G.refreshEnvironmentShells, P.Environment(environmentId), Unit)
-    override fun getSessionGroupsNonceFlow() = watch(G.getSessionGroupsNonceFlow)
     override fun unifiedSessionCatalogNonce() = watch(G.unifiedSessionCatalogNonce)
     override suspend fun listSessionGroupHeads() = call(G.listSessionGroupHeads)
     override suspend fun listUnifiedSessionsInGroup(query: UnifiedSessionGroupQuery) = call(G.listUnifiedSessionsInGroup, query)
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) = call(G.listTaskSessions, query)
-    override suspend fun listSubagents(agentId: AgentId) = http.unary(G.listSubagents, P.Agent(agentId), Unit)
+    override suspend fun listSubagents(agentId: AgentId, query: io.github.stream29.kodex.rpc.models.SubagentsQuery) =
+        http.unary(G.listSubagents, P.Agent(agentId), query)
     override suspend fun isRootAgent(agentId: AgentId) = http.unary(G.isRootAgent, P.Agent(agentId), Unit)
     override suspend fun spawnSession(request: SessionSpawnRequest) = call(G.spawnSession, request)
 

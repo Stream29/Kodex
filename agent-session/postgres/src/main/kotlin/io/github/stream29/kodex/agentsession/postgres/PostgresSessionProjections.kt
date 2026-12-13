@@ -13,11 +13,8 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSessionCatalogRow
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
 import io.github.stream29.kodex.agentstorage.postgres.toPostgresSessionCatalogRow
-import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import kotlinx.coroutines.CoroutineDispatcher
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.sync.Mutex
@@ -63,7 +60,7 @@ internal class PostgresSessionProjections(
                 .orderBy(SessionCatalogViewTable.rootAgentId to SortOrder.ASC)
                 .map { it.toPostgresSessionCatalogRow() }
         }
-        val running = runningAgents(rows.map { it.rootAgentId })
+        val running = runningAgents()
         return rows.map { toEntry(it, running) }
     }
 
@@ -79,18 +76,20 @@ internal class PostgresSessionProjections(
     }
 
     suspend fun listSessionGroups(): List<StoredSessionGroup> {
-        val (heads, entries) = database.suspendTransaction(dispatcher) {
+        val running = runningAgents()
+        val heads = database.suspendTransaction(dispatcher) {
             requireOpen()
-            readSessionGroupHeads() to SessionCatalogViewTable.select(
-                SessionCatalogViewTable.rootAgentId, SessionCatalogViewTable.cwdEnvironment, SessionCatalogViewTable.cwdPath,
-            ).associate {
-                AgentId(it[SessionCatalogViewTable.rootAgentId]) to AgentCwd(
-                    it[SessionCatalogViewTable.cwdEnvironment], it[SessionCatalogViewTable.cwdPath],
-                )
-            }
+            readSessionGroupHeads(running)
         }
-        val running = runningAgents(entries.keys).mapTo(hashSetOf()) { entries.getValue(it) }
-        return heads.map { row -> StoredSessionGroup(row.cwd, row.latestUpdatedAt, row.cwd in running, row.hasUnarchived) }
+        return heads.map { row -> StoredSessionGroup(row.cwd, row.latestUpdatedAt, row.hasRunning, row.hasUnarchived) }
+    }
+
+    suspend fun groupFingerprint(cwd: AgentCwd): Pair<Long, Long> {
+        val running = runningAgents()
+        return database.suspendTransaction(dispatcher) {
+            requireOpen()
+            readSessionGroupFingerprint(cwd, running)
+        }
     }
 
     suspend fun listSessionsInGroup(cwd: AgentCwd, includeArchived: Boolean, limit: Int?): StoredSessionGroupPage {
@@ -98,19 +97,12 @@ internal class PostgresSessionProjections(
             requireOpen()
             readSessionGroupPage(cwd, includeArchived, limit)
         }
-        val running = runningAgents(page.entries.map { it.rootAgentId })
+        val running = runningAgents()
         return StoredSessionGroupPage(page.entries.map { toEntry(it, running) }, page.hiddenCount)
     }
 
-    // The current TurnStore exposes per-agent lease reads, not a batch active-agent index.
-    suspend fun runningAgents(agentIds: Collection<AgentId>): Set<AgentId> = buildSet {
-        for (batch in agentIds.chunked(32)) {
-            addAll(coroutineScope {
-                batch.map { id -> async { id.takeIf { turnStore.getTurnState(id) is TurnState.Active } } }
-                    .mapNotNull { it.await() }
-            })
-        }
-    }
+    suspend fun runningAgents(agentIds: Collection<AgentId>? = null): Set<AgentId> =
+        turnStore.listActiveAgents(agentIds)
 
     private suspend fun archive(rootAgentId: AgentId, value: Boolean) {
         val changed = database.suspendTransaction(dispatcher) {

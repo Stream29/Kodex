@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.webrenderersmoke
 
 import androidx.compose.runtime.*
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.*
@@ -14,7 +15,6 @@ import io.github.stream29.kodex.cli.app.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.io.files.Path
 import kotlin.test.*
 import kotlin.time.Instant
 
@@ -121,10 +121,10 @@ private fun NavigationHost(app: NavigationApplication, probe: NavigationProbe) {
         @Composable
         override fun Tab(
             tab: SessionTabPresentation, selected: Boolean, first: Boolean,
-            onSelect: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,
+            onSelect: () -> Unit, onClose: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,
         ) {
             if (first && probe.firstSelect == null) { probe.firstSelect = onSelect; probe.firstMenu = onMenu }
-            graphical.Tab(tab, selected, first, onSelect, onMenu)
+            graphical.Tab(tab, selected, first, onSelect, onClose, onMenu)
         }
     }
     ApplicationTabBarContent(
@@ -151,6 +151,7 @@ internal class NavigationAgentTab(
     override val name = MutableStateFlow(name)
     override val agent = MutableStateFlow<AgentViewModel?>(agent)
     override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
+    override val completionStatus = MutableStateFlow<AgentCompletionOutcome?>(null)
     override fun close() { error("The renderer must not close a borrowed tab.") }
 }
 
@@ -162,6 +163,7 @@ internal open class NavigationSession(
     override val name = MutableStateFlow(name)
     override val rootAgent = MutableStateFlow<AgentViewModel?>(agent)
     override val lifecycle = MutableStateFlow<PersistedSessionLifecycleState>(PersistedSessionLifecycleState.Open)
+    override val completionStatus = MutableStateFlow<AgentCompletionOutcome?>(null)
     var closeCount = 0
     override fun close() { closeCount++ }
     override suspend fun rename(name: String): Unit = unused()
@@ -205,11 +207,13 @@ internal open class NavigationApplication(tabs: List<AgentTabViewModel>) : Appli
     ): Unit = unused()
     override suspend fun returnToParent(source: AgentPageActionTarget, anchor: AgentParentAnchor): Unit = unused()
     override suspend fun closeTab(target: AgentTabViewModel): Boolean = unused()
-    override suspend fun closeAndArchiveSession(target: PersistedSessionViewModel): Boolean = unused()
+    override suspend fun completeAndCloseAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean = unused()
+    override suspend fun reopenAgent(target: AgentTabViewModel): Boolean = unused()
+    override fun canDeleteOpenRoot(rootAgentId: AgentId): Boolean = true
     override suspend fun submitNewSession(expectedRevision: Long): ApplicationTab? = unused()
     override suspend fun openSettingsPopup(target: PersistedSessionViewModel?, initialPage: SettingsPage): ApplicationPopupState.Settings = unused()
     override suspend fun openRenameSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.RenameSession = unused()
-    override suspend fun openDeleteSessionPopup(rootAgentId: AgentId): ApplicationPopupState.DeleteSession = unused()
+    override suspend fun openDeleteSessionPopup(rootAgentId: AgentId): ApplicationPopupState.DeleteSession? = unused()
     override suspend fun openDeleteSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.DeleteSession? = unused()
     override suspend fun openLoginPopup(
         returnTo: ApplicationPopupState.Settings,

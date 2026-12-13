@@ -44,7 +44,7 @@ val sessionActionComponentOwnershipTest by testSuite {
         applicationFixture { app, _ ->
             val application = app.viewModel
             val target = application.submitTestSession()
-            val popup = application.openDeleteSessionPopup(AgentId(target.rootAgentId.value + 1000))
+            val popup = assertNotNull(application.openDeleteSessionPopup(AgentId(target.rootAgentId.value + 1000)))
             assertFalse(popup.viewModel.delete())
             assertTrue(application.navigation.value.builtInTabs.any { it === target })
             assertSame(popup, application.popup.value)

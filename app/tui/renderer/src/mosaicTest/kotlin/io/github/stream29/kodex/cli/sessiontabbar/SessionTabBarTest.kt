@@ -122,7 +122,7 @@ val sessionTabBarRendererTest by testSuite {
         }
     }
 
-    test("compact leading action recovers 7 columns of visible tab width") {
+    test("compact leading action leaves room for three tabs and their close controls") {
         val tabs = (0..3).map { index ->
             SessionTabPresentation(SessionTabIdentity("tab-$index"), "Tab $index")
         }
@@ -131,16 +131,16 @@ val sessionTabBarRendererTest by testSuite {
         runMosaicTest {
             val snapshot = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                    Box(Modifier.width(32)) {
+                    Box(Modifier.width(36)) {
                         SessionTabBarContent(
                             state = state,
                             callbacks = callbacks,
-                            renderer = rememberMosaicSessionTabBarRenderer(32, fixedRunningIndicatorFrame),
+                            renderer = rememberMosaicSessionTabBarRenderer(36, fixedRunningIndicatorFrame),
                         )
                     }
                 }
             }
-            assertTrue("[+] [Tab 0] [Tab 1] [Tab 2]" in snapshot, snapshot)
+            assertTrue("[+] [Tab 0][×] [Tab 1][×] [Tab 2][×]" in snapshot, snapshot)
         }
     }
 
@@ -161,11 +161,11 @@ val sessionTabBarRendererTest by testSuite {
         runMosaicTest {
             val snapshot = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                    Box(Modifier.width(32)) {
+                    Box(Modifier.width(40)) {
                         SessionTabBarContent(
                             state = state,
                             callbacks = callbacks,
-                            renderer = rememberMosaicSessionTabBarRenderer(32, fixedRunningIndicatorFrame),
+                            renderer = rememberMosaicSessionTabBarRenderer(40, fixedRunningIndicatorFrame),
                         )
                     }
                 }
@@ -180,11 +180,11 @@ val sessionTabBarRendererTest by testSuite {
         }
 
         assertEquals(
-            SessionTabBounds(start = 0, endExclusive = 5),
+            SessionTabBounds(start = 0, endExclusive = 8),
             sessionTabBounds(listOf("one"), 0),
         )
         assertEquals(
-            SessionTabBounds(start = 6, endExclusive = 11),
+            SessionTabBounds(start = 9, endExclusive = 17),
             sessionTabBounds(listOf("one", "two"), 1),
         )
         assertNull(sessionTabBounds(listOf("only"), 1))

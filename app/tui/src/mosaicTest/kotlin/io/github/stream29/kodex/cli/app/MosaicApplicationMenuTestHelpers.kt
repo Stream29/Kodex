@@ -4,6 +4,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.unit.IntOffset
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.sessiontabbar.MosaicSessionTabMenuPlacement
@@ -17,7 +18,13 @@ internal fun BoxScope.SessionTabContextMenuPopup(
     val renderer = remember(this) { MosaicApplicationMenuRenderer(this) }
     renderer.Tab(
         MosaicSessionTabMenuPlacement(anchor, clickPosition),
-        applicationTabMenuEntries(target.rootAgentId, createdAt, updatedAt, onRename, onClose, { onCloseAndArchive(target) }, onDelete),
+        applicationTabMenuEntries(
+            agentId = target.rootAgentId, title = target.name.value, isRoot = true, openReady = true,
+            completionStatus = target.completionStatus.value, createdAt = createdAt, updatedAt = updatedAt,
+            deleteEnabled = true, onCopyText = null, onRename = onRename, onClose = onClose,
+            onCompleteAndClose = { if (it == AgentCompletionOutcome.Success) onCloseAndArchive(target) },
+            onReopen = {}, onDelete = onDelete,
+        ),
         onDismiss,
     )
 }

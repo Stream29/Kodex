@@ -35,6 +35,7 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.navigationevent.NavigationEventInfo
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
@@ -42,6 +43,8 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.ui.*
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.sessioncatalog.SessionCatalogMenuOrigin
+import io.github.stream29.kodex.cli.sessioncatalog.SessionGroupRow
+import io.github.stream29.kodex.cli.sessioncatalog.sessionCatalogMenuActions
 import kotlinx.datetime.TimeZone
 import kotlin.math.roundToInt
 import kotlin.time.Instant
@@ -49,20 +52,23 @@ import kotlin.time.Clock
 
 @Composable
 internal fun CatalogContextMenu(
-    entry: SessionCatalogRow,
+    row: SessionGroupRow.Entry,
     origin: SessionCatalogMenuOrigin,
     restoration: RowMenuFocusRestoration,
     onDismiss: () -> Unit,
-    onToggleArchived: () -> Unit,
+    onRename: (() -> Unit)?,
     onDelete: (() -> Unit)?,
-    onRename: (() -> Unit)? = null,
-    mayRestore: () -> Boolean = { true },
-    onCompleteFailed: (() -> Unit)? = null,
+    deleteEnabled: Boolean,
+    onCopyId: ((AgentId) -> Unit)?,
+    copyIdLabel: String,
+    onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
 ) {
+    val entry = row.entry
     val graphical = origin as ComposeCatalogOrigin
     fun isCurrent() = graphical.isPlaced && graphical.identity == entry.rootAgentId
     val valid = isCurrent()
-    restoration.Track(origin, graphical.fallback, mayRestore, ::isCurrent)
+    restoration.Track(origin, graphical.fallback, LocalSidebarFocusRestoreAllowed.current,
+        rowFocus = graphical.focus, isValid = ::isCurrent)
     LaunchedEffect(origin, valid) { if (!valid) onDismiss() }
     if (!valid) return
     val bounds = graphical.bounds ?: return
@@ -74,51 +80,37 @@ internal fun CatalogContextMenu(
             available = false
             command()
         }
-        CatalogMenuPopup(origin, bounds, graphical.point, onDismiss = { run(onDismiss) }) { first ->
+        val actions = sessionCatalogMenuActions(row.entry, onRename, onDelete, deleteEnabled, onCopyId, copyIdLabel, onSetCompletion)
+        CatalogMenuPopup(origin, bounds, graphical.point, onDismiss = { run(onDismiss) },
+            enabledKeys = actions.filter { it.enabled }.map { it.label }) { focus ->
             UiText(entry.title, UiTextRole.Title)
-            UiText("Index: ${entry.displayId}", UiTextRole.Supporting)
-            entry.environmentDisplayLabel?.let { UiText("Environment: $it", UiTextRole.Supporting) }
+            UiText(if (entry.isChild) "Agent #${entry.displayId}" else "Index: ${entry.displayId}", UiTextRole.Supporting)
+            UiText("Environment: ${entry.environmentDisplayLabel}", UiTextRole.Supporting)
             val zone = TimeZone.currentSystemDefault()
             entry.createdAt?.let { UiText("Created at: ${formatPopupTimestamp(it, zone)}", UiTextRole.Supporting) }
             entry.updatedAt?.let { UiText("Updated at: ${formatPopupTimestamp(it, zone)}", UiTextRole.Supporting) }
             HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
-            SessionMenuActions(entry.archived, first, onRename?.let { { run(it) } },
-                { run(onToggleArchived) }, onDelete?.let { { run(it) } }, onCompleteFailed?.let { { run(it) } })
+            actions.forEach { action ->
+                key(action.label) {
+                    SidebarMenuAction(action.label, { if (action.enabled) run(action.invoke) },
+                        focus(action.label), action.destructive, action.enabled)
+                }
+            }
         }
     }
 }
 
 @Composable
-internal fun SessionMenuActions(
-    archived: Boolean,
-    first: FocusRequester?,
-    onRename: (() -> Unit)?,
-    onToggleArchived: () -> Unit,
-    onDelete: (() -> Unit)?,
-    onCompleteFailed: (() -> Unit)? = null,
-) {
-    if (onRename != null) SidebarMenuAction("Rename", onRename, first)
-    val label = if (onCompleteFailed == null) {
-        if (archived) "Unarchive" else "Archive"
-    } else if (archived) "Reopen" else "Complete as successful"
-    SidebarMenuAction(label, onToggleArchived, first.takeIf { onRename == null })
-    if (!archived && onCompleteFailed != null) {
-        SidebarMenuAction("Complete as failed", onCompleteFailed, destructive = true)
-    }
-    if (onDelete != null) {
-        HorizontalDivider(Modifier.padding(vertical = 4.dp), color = MaterialTheme.colorScheme.outlineVariant)
-        SidebarMenuAction("Delete", onDelete, destructive = true)
-    }
-}
-
-@Composable
 internal fun SidebarMenuAction(
-    label: String, onClick: () -> Unit, focus: FocusRequester? = null, destructive: Boolean = false,
+    label: String, onClick: () -> Unit, modifier: Modifier = Modifier,
+    destructive: Boolean = false, enabled: Boolean = true,
 ) {
+    val colors = MaterialTheme.colorScheme
     CompactTextButton(
-        onClick, Modifier.fillMaxWidth().then(if (focus == null) Modifier else Modifier.focusRequester(focus)),
+        onClick, Modifier.fillMaxWidth().then(modifier), enabled = enabled,
         colors = ButtonDefaults.textButtonColors(
-            contentColor = if (destructive) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+            contentColor = if (destructive) colors.error else colors.onSurface,
+            disabledContentColor = (if (destructive) colors.error else colors.onSurface).copy(alpha = 0.38f),
         ),
     ) { Text(label, Modifier.weight(1f)) }
 }
@@ -129,12 +121,22 @@ internal fun CatalogMenuPopup(
     bounds: Rect,
     point: Offset?,
     onDismiss: () -> Unit,
-    content: @Composable (FocusRequester) -> Unit,
+    enabledKeys: List<String>,
+    placement: PopupPositionProvider? = null,
+    content: @Composable ((String) -> Modifier) -> Unit,
 ) {
-    val placement = remember(bounds, point) { CatalogMenuPosition(bounds, point) }
-    val first = remember(opening) { FocusRequester() }
+    val requesters = remember(opening) { mutableMapOf<String, FocusRequester>() }
+    requesters.keys.retainAll(enabledKeys.toSet())
+    enabledKeys.forEach { requesters.getOrPut(it) { FocusRequester() } }
+    var focusedKey by remember(opening) { mutableStateOf<String?>(null) }
+    fun focusIndex(index: Int): Boolean {
+        val target = enabledKeys.getOrNull(index) ?: return false
+        val focused = requesters[target]?.requestMenuFocus() == true
+        if (focused) focusedKey = target
+        return focused
+    }
     Popup(
-        popupPositionProvider = placement, onDismissRequest = onDismiss,
+        popupPositionProvider = placement ?: remember(bounds, point) { CatalogMenuPosition(bounds, point) }, onDismissRequest = onDismiss,
         properties = PopupProperties(focusable = true, dismissOnBackPress = false),
     ) {
         Surface(
@@ -145,19 +147,45 @@ internal fun CatalogMenuPopup(
         ) {
             Column(
                 Modifier.width(IntrinsicSize.Max).widthIn(min = 180.dp, max = 480.dp)
-                    .heightIn(max = 480.dp).verticalScroll(rememberScrollState()).padding(10.dp),
+                    .heightIn(max = 480.dp).verticalScroll(rememberScrollState()).padding(10.dp)
+                    .onPreviewKeyEvent {
+                        if (it.type != KeyEventType.KeyDown || enabledKeys.isEmpty()) return@onPreviewKeyEvent false
+                        val size = enabledKeys.size
+                        val current = enabledKeys.indexOf(focusedKey)
+                        val index = when (it.key) {
+                            Key.DirectionDown -> (current + 1) % size
+                            Key.DirectionUp -> if (current < 0) size - 1 else (current + size - 1) % size
+                            Key.Tab -> if (!it.isShiftPressed) (current + 1) % size
+                                else if (current < 0) size - 1 else (current + size - 1) % size
+                            Key.MoveHome -> 0
+                            Key.MoveEnd -> size - 1
+                            else -> return@onPreviewKeyEvent false
+                        }
+                        focusIndex(index)
+                        true
+                    },
                 verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) { content(first) }
+            ) {
+                content { key ->
+                    requesters[key]?.let { requester ->
+                        Modifier.focusRequester(requester).onFocusChanged { if (it.isFocused) focusedKey = key }
+                    } ?: Modifier
+                }
+            }
         }
         NavigationBackHandler(rememberNavigationEventState(NavigationEventInfo.None), onBackCompleted = onDismiss)
     }
-    LaunchedEffect(first) {
+    LaunchedEffect(opening, enabledKeys) {
+        if (focusedKey in enabledKeys || enabledKeys.isEmpty()) return@LaunchedEffect
         repeat(3) {
             withFrameNanos { }
-            if (try { first.requestFocus() } catch (_: IllegalStateException) { false }) return@LaunchedEffect
+            if (focusIndex(0)) return@LaunchedEffect
         }
     }
 }
+
+internal fun FocusRequester.requestMenuFocus(): Boolean =
+    try { requestFocus() } catch (_: IllegalStateException) { false }
 
 @Composable
 internal fun CatalogRow(
@@ -186,10 +214,7 @@ internal fun CatalogRow(
         },
     ) {
         SidebarSessionTitle(entry.title, entry.running, time)
-        entry.completionLabel?.let { label ->
-            val failure = entry.completionStatus == AgentCompletionOutcome.Failure
-            Text(label, color = if (failure) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)
-        }
+        SidebarCompletionLabel(entry.completionLabel, entry.completionStatus)
         SidebarSessionStatus(taskStatus == null && entry.hasPendingAsk, false, entry.hasSchedule,
             offline = taskStatus != null && entry.offline, awaitingEvent = awaitingEvent)
         if (taskStatus != null) TaskDirectoryContext(entry.cwd)
@@ -208,14 +233,14 @@ internal fun SidebarMenuRow(
     leading: @Composable () -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    val anchor = remember(identity, fallback) { CatalogRowAnchor(identity, fallback) }
-    val focus = remember(anchor) { FocusRequester() }
+    val focus = remember(identity, fallback) { FocusRequester() }
+    val anchor = remember(identity, fallback) { CatalogRowAnchor(identity, fallback, focus) }
     var hovered by remember(anchor) { mutableStateOf(false) }
     var focused by remember(anchor) { mutableStateOf(false) }
     DisposableEffect(anchor) { onDispose { anchor.bounds = null } }
     fun focusRow(): Boolean =
         anchor.bounds?.let { it.width > 0 && it.height > 0 } == true &&
-            try { focus.requestFocus() } catch (_: IllegalStateException) { false }
+            focus.requestMenuFocus()
     fun showMenu(point: Offset? = null) {
         val bounds = anchor.bounds ?: return
         val relativePoint = point?.let { anchor.windowOrigin + it - bounds.topLeft }
@@ -234,11 +259,13 @@ internal fun SidebarMenuRow(
             .onPointerEvent(PointerEventType.Press) {
                 if (it.buttons.isSecondaryPressed) {
                     focusRow()
+                    it.changes.forEach { change -> change.consume() }
                     showMenu(it.changes.firstOrNull()?.position)
                 }
             }
             .onPreviewKeyEvent {
                 if (it.type == KeyEventType.KeyDown && (it.key == Key.Menu || it.key == Key.F10 && it.isShiftPressed)) {
+                    focusRow()
                     showMenu(); true
                 } else false
             }, verticalAlignment = Alignment.CenterVertically,
@@ -266,6 +293,15 @@ internal fun SidebarMenuRow(
                 if (!focusRow()) false else { showMenu(); true }
             }
         }
+    }
+}
+
+@Composable
+internal fun SidebarCompletionLabel(label: String?, outcome: AgentCompletionOutcome?) {
+    if (label != null) {
+        val colors = MaterialTheme.colorScheme
+        Text(label, color = if (outcome == AgentCompletionOutcome.Failure) colors.error else colors.onSurfaceVariant,
+            style = MaterialTheme.typography.bodySmall)
     }
 }
 
@@ -308,7 +344,7 @@ internal fun SidebarSessionStatus(
     }
 }
 
-internal class CatalogRowAnchor(val identity: Any, val fallback: FocusRequester) {
+internal class CatalogRowAnchor(val identity: Any, val fallback: FocusRequester, val focus: FocusRequester) {
     var bounds by mutableStateOf<Rect?>(null)
     var windowOrigin = Offset.Zero
 }
@@ -319,6 +355,7 @@ internal class ComposeCatalogOrigin(
 ) : SessionCatalogMenuOrigin {
     val identity: Any get() = anchor.identity
     val fallback: FocusRequester get() = anchor.fallback
+    val focus: FocusRequester get() = anchor.focus
     val bounds: Rect? get() = anchor.bounds
     override val isPlaced: Boolean
         get() = bounds?.let { it.width > 0 && it.height > 0 } == true

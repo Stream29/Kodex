@@ -63,6 +63,7 @@ val postgresSessionGroupReadsTest by testSuite {
             }
 
             db.transaction {
+                val heads = readSessionGroupHeads(setOf(io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(12)))
                 assertEquals(
                     listOf(
                         AgentCwd("env-b", "/a"),
@@ -70,7 +71,7 @@ val postgresSessionGroupReadsTest by testSuite {
                         AgentCwd(TestDaemonId, "/archived"),
                         AgentCwd(TestDaemonId, "/a"),
                     ),
-                    readSessionGroupHeads().map { it.cwd },
+                    heads.map { it.cwd },
                 )
                 assertEquals(
                     mapOf(
@@ -79,10 +80,11 @@ val postgresSessionGroupReadsTest by testSuite {
                         AgentCwd(TestDaemonId, "/a") to true,
                         AgentCwd(TestDaemonId, "~") to true,
                     ),
-                    readSessionGroupHeads().associate { it.cwd to it.hasUnarchived },
+                    heads.associate { it.cwd to it.hasUnarchived },
                 )
+                assertEquals(listOf(AgentCwd(TestDaemonId, "/a")), heads.filter { it.hasRunning }.map { it.cwd })
                 AgentsTable.update({ AgentsTable.agentId eq 15 }) { it[completionStatus] = "success" }
-                assertEquals(false, readSessionGroupHeads().single { it.cwd.path == "~" }.hasUnarchived)
+                assertEquals(false, readSessionGroupHeads(emptySet()).single { it.cwd.path == "~" }.hasUnarchived)
                 AgentsTable.update({ AgentsTable.agentId eq 15 }) { it[completionStatus] = null }
 
                 val limited = readSessionGroupPage(AgentCwd(TestDaemonId, "/a"), false, 2)

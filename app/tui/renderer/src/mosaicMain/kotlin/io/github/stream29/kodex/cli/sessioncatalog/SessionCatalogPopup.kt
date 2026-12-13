@@ -10,7 +10,10 @@ import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.BoxScope
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
+import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.unit.IntOffset
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.cli.components.RunningIndicatorFrames
 import io.github.stream29.kodex.cli.components.TuiButton
@@ -66,13 +69,14 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
     anchor: TuiPopupAnchor,
     clickPosition: IntOffset?,
     onDismissRequest: () -> Unit,
-    onArchive: () -> Unit,
-    onUnarchive: () -> Unit,
     onDelete: (() -> Unit)?,
+    deleteEnabled: Boolean,
+    onCopyId: ((AgentId) -> Unit)?,
+    copyIdLabel: String,
+    onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
     createdAt: String? = null,
     updatedAt: String? = null,
     onRename: (() -> Unit)? = null,
-    onCompleteFailed: (() -> Unit)? = null,
 ) {
     TuiContextMenu(
         expanded = true,
@@ -83,31 +87,19 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
     ) {
         TuiPopupMenuItem(key = "session-index-information", onClick = {}, enabled = false) {
             Column {
-                Text("Index: ${entry.displayId}")
-                entry.environmentDisplayLabel?.let { Text("Environment: $it") }
+                Text(entry.title.visiblePathText())
+                Text(if (entry.isChild) "Agent #${entry.displayId}" else "Index: ${entry.displayId}")
+                Text("Environment: ${entry.environmentDisplayLabel.visiblePathText()}")
                 if (createdAt != null) Text("Created at: $createdAt")
                 if (updatedAt != null) Text("Updated at: $updatedAt")
             }
         }
-        if (onRename != null) {
-            TuiPopupMenuItem(key = "rename", onClick = onRename, dismissOnClick = false) { Text("Rename") }
-        }
-        TuiPopupMenuItem(
-            key = if (entry.archived) "unarchive" else "archive",
-            onClick = if (entry.archived) onUnarchive else onArchive,
-            dismissOnClick = false,
-        ) { Text(if (onCompleteFailed == null) {
-            if (entry.archived) "Unarchive" else "Archive"
-        } else if (entry.archived) "Reopen" else "Complete as successful") }
-        if (!entry.archived && onCompleteFailed != null) {
-            TuiPopupMenuItem(key = "complete-failed", onClick = onCompleteFailed, dismissOnClick = false) {
-                Text("Complete as failed", color = TuiTheme.colorScheme.error)
-            }
-        }
         // Exact menu admission clears its own request. Generic pre-action dismissal
         // would clear that identity before consume() and reject every valid command.
-        if (onDelete != null) TuiPopupMenuItem(key = "delete", onClick = onDelete, dismissOnClick = false) {
-            Text("Delete", color = TuiTheme.colorScheme.error)
+        sessionCatalogMenuActions(entry, onRename, onDelete, deleteEnabled, onCopyId, copyIdLabel, onSetCompletion).forEach { action ->
+            TuiPopupMenuItem(
+                key = action.label, onClick = action.invoke, enabled = action.enabled, dismissOnClick = false,
+            ) { Text(action.label, color = if (action.destructive) TuiTheme.colorScheme.error else Color.Unspecified) }
         }
     }
 }

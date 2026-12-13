@@ -7,10 +7,12 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.app.agent.contract.ComposerLifecycle
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
+import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.session.contract.*
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
 import io.github.stream29.kodex.app.settings.contract.SettingsViewModelFactory
@@ -182,7 +184,7 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
     }
     test("opening failure after allocation propagates unchanged without retry reset or navigation") {
         withCommandApplication {
-            val popup = application.openDeleteSessionPopup(AgentId(999))
+            val popup = assertNotNull(application.openDeleteSessionPopup(AgentId(999)))
             val snapshot = application.navigation.value
             val failure = ChildOpeningFailure()
             failOpening = failure
@@ -206,6 +208,34 @@ val exactTargetCommandTest by testSuite(compartment = { TestCompartment.RealTime
             assertEquals(listOf(failure), reports.value)
             assertEquals(1, first.submissions)
             assertEquals(1, backend.services.global.readFixtureSessions().size)
+        }
+    }
+    test("failed completion and reopen leave the exact child binding mounted; completion releases only after success") {
+        withCommandApplication {
+            val root = openPersisted()
+            root.agent.first { it != null }
+            val child = addChild(root)
+            assertSame(child, application.openAgent(child.agentId))
+            val binding = assertNotNull(child.agent.value)
+            val failure = IllegalStateException("command was unconfirmed")
+            letChildMutation = { _, _ -> throw failure }
+            assertSame(failure, assertFailsWith<IllegalStateException> {
+                application.completeAndCloseAgent(child, AgentCompletionOutcome.Failure)
+            })
+            assertSame(failure, assertFailsWith<IllegalStateException> { application.reopenAgent(child) })
+            assertSame(child, application.navigation.value.selectedTab)
+            assertSame(binding, child.agent.value)
+            assertTrue(releasedChildren.isEmpty())
+
+            val mutations = mutableListOf<Pair<AgentId, AgentCompletionOutcome?>>()
+            letChildMutation = { id, outcome -> mutations += id to outcome }
+            assertTrue(application.reopenAgent(child))
+            assertSame(binding, child.agent.value)
+            assertTrue(application.completeAndCloseAgent(child, AgentCompletionOutcome.Failure))
+            assertEquals(listOf(child.agentId to null, child.agentId to AgentCompletionOutcome.Failure), mutations)
+            assertEquals(listOf(child), releasedChildren)
+            assertSame(root, application.navigation.value.selectedTab)
+            assertFalse(application.reopenAgent(child))
         }
     }
     test("orphan async opening failure uses the unique owner error outlet exactly once") {
@@ -418,6 +448,13 @@ private class CommandApplicationFixture(
     var failOpening: Throwable? = null
     var beforeOpen: suspend () -> Unit = {}
     var afterOpen: suspend (PersistedSessionViewModel) -> Unit = {}
+    private val children = mutableMapOf<AgentId, ApplicationFixtureChild>()
+    val releasedChildren = mutableListOf<ApplicationFixtureChild>()
+    var letChildMutation: (AgentId, AgentCompletionOutcome?) -> Unit = { _, _ -> }
+    fun addChild(root: PersistedSessionViewModel, parentId: AgentId = root.rootAgentId): ApplicationFixtureChild {
+        val id = AgentId(Int.MAX_VALUE - 1 - children.size)
+        return ApplicationFixtureChild(root, id, parentId).also { children[id] = it }
+    }
     private var openingGate: CommandGate? = null
     private val registry = object : PersistedSessionViewModelRegistry by backend.sessions {
         override suspend fun open(rootAgentId: AgentId): PersistedSessionViewModel {
@@ -428,6 +465,20 @@ private class CommandApplicationFixture(
             beforeOpen()
             failOpening?.let { throw it }
             return backend.sessions.open(rootAgentId).also { afterOpen(it) }
+        }
+        override suspend fun openAgent(agentId: AgentId): AgentTabViewModel =
+            children[agentId] ?: backend.sessions.openAgent(agentId)
+
+        override suspend fun releaseAgent(target: AgentTabViewModel) {
+            if (target is ApplicationFixtureChild) releasedChildren += target else backend.sessions.releaseAgent(target)
+        }
+
+        override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) {
+            if (agentId in children) letChildMutation(agentId, outcome) else backend.sessions.completeAgent(agentId, outcome)
+        }
+
+        override suspend fun reopenAgent(agentId: AgentId) {
+            if (agentId in children) letChildMutation(agentId, null) else backend.sessions.reopenAgent(agentId)
         }
     }
     private val actualDrafts = DefaultNewSessionViewModelFactory(
@@ -484,6 +535,17 @@ private class CommandApplicationFixture(
         gate.entered.await()
         return CommandBlocker(gate, operation) { openingGate = null }
     }
+}
+
+internal suspend fun withOpenedFixtureGrandchild(
+    block: suspend (ApplicationViewModel, PersistedSessionViewModel, ApplicationFixtureChild) -> Unit,
+) = withCommandApplication {
+    val root = openPersisted()
+    root.agent.first { it != null }
+    val parent = addChild(root)
+    val grandchild = addChild(root, parent.agentId)
+    application.openAgent(grandchild.agentId)
+    block(application, root, grandchild)
 }
 
 private class CommandBlocker(

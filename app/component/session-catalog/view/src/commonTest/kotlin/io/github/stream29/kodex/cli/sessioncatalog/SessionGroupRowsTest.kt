@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -48,7 +49,7 @@ val sessionGroupRowsTest by testSuite {
         ))
     }
 
-    test("retained unbounded pages are immediately capped again; selection uses unified AgentId") {
+    test("a retained page is immediately capped on Show less; selection uses unified AgentId") {
         val entries = (10 downTo 2).map { id ->
             row(id + 100).copy(cwd = "/a")
         } + row(208).copy(cwd = "/a", runnerKind = SessionRunnerKind.Acp, clientConfigId = "acp-1")
@@ -56,16 +57,16 @@ val sessionGroupRowsTest by testSuite {
         val state = SessionGroupsState(
             groups = listOf(group("/a")),
             pages = mapOf(groupA to SessionGroupRows(entries, 0)),
-            expandedLimitGroups = setOf(groupA),
+            pageLimits = mapOf(groupA to 30),
         )
         val focused = SessionGroupFocus(groupA, AgentId(208))
         val all = state.rows(focused)
         assertEquals(entries, all.filterIsInstance<SessionGroupRow.Entry>().map { it.entry })
         assertEquals(focused.rootAgentId, all.filterIsInstance<SessionGroupRow.Entry>().single { it.selected }.entry.rootAgentId)
         assertEquals(SessionGroupRow.Limit("/a", null), all.last())
-        val limited = state.copy(expandedLimitGroups = emptySet()).rows(focused)
+        val limited = state.copy(pageLimits = emptyMap()).rows(focused)
         val envHeader = limited.first() as SessionGroupRow.EnvironmentHeader
-        assertEquals(UnboundEnvironmentTitle, envHeader.title)
+        assertEquals("Unknown", envHeader.title)
         assertTrue(envHeader.expanded)
         val visible = limited.filterIsInstance<SessionGroupRow.Entry>()
         assertEquals(listOf(110, 109, 108, 107, 106), visible.map { it.entry.displayId })
@@ -170,14 +171,14 @@ val sessionGroupRowsTest by testSuite {
         assertTrue(collapsedEnvA.hasRunning)
     }
 
-    test("a single historical group retains its daemon label on its environment header even without an inventory match") {
+    test("a missing inventory descriptor never exposes a raw environment ID") {
         val group = group("/workspace", "local")
         val rows = SessionGroupsState(groups = listOf(group)).rows(null)
         val envHeader = rows.filterIsInstance<SessionGroupRow.EnvironmentHeader>().single()
-        assertEquals("local", envHeader.title)
+        assertEquals("Unknown", envHeader.title)
         assertEquals(null, envHeader.status)
         val header = rows.filterIsInstance<SessionGroupRow.Header>().single()
-        assertEquals("local", header.environmentLabel)
+        assertEquals("Unknown", header.environmentLabel)
         assertEquals(null, header.subtitle)
         assertEquals(null, header.environmentStatus)
     }
@@ -257,7 +258,7 @@ val sessionGroupRowsTest by testSuite {
         assertEquals(EnvironmentStatus.Offline, envHeaders[1].environmentStatus)
         assertEquals("Old Host", envHeaders[3].title)
         assertEquals(EnvironmentStatus.Revoked, envHeaders[3].environmentStatus)
-        assertEquals(UnboundEnvironmentTitle, envHeaders[4].title)
+        assertEquals("Unknown", envHeaders[4].title)
         assertEquals(null, envHeaders[4].environmentStatus)
 
         val entries = rows.filterIsInstance<SessionGroupRow.Entry>()
@@ -278,6 +279,48 @@ val sessionGroupRowsTest by testSuite {
             listOf(linuxRunning.rootAgentId, macIdle.rootAgentId, revokedIdle.rootAgentId, unboundIdle.rootAgentId),
             collapsed.filterIsInstance<SessionGroupRow.Entry>().map { it.entry.rootAgentId },
         )
+    }
+
+    test("Idle pagination keeps both controls available and failure keeps successful rows") {
+        val idle = TaskSessionGroup(TaskSessionStatus.Idle, listOf(row(1)))
+        val state = TasksCatalogState(
+            groups = listOf(idle), idleLimit = 45, hiddenIdleCount = 7, failure = IllegalStateException("Disconnected"),
+        )
+        val rows = tasksCatalogRows(state, selected = null)
+        assertEquals(listOf(SessionGroupRow.Failed("Disconnected"), SessionGroupRow.Retry), rows.take(2))
+        assertEquals(listOf(SessionGroupRow.IdleLimit(7), SessionGroupRow.IdleLimit(null)), rows.takeLast(2))
+        assertEquals(AgentId(1), rows.filterIsInstance<SessionGroupRow.Entry>().single().entry.rootAgentId)
+    }
+
+    test("root and child context menus follow completion and running independently") {
+        for (child in listOf(false, true)) {
+            for (completion in listOf(null, AgentCompletionOutcome.Success, AgentCompletionOutcome.Failure)) {
+                for (running in listOf(false, true)) {
+                    val calls = mutableListOf<String>()
+                    val label = if (child) "Copy agent ID" else "Copy session ID"
+                    val entry = row(7).copy(isChild = child, completionStatus = completion, running = running)
+                    val actions = sessionCatalogMenuActions(
+                        entry, { calls += "rename" }, { calls += "delete" }, !running,
+                        { calls += "copy:${it.value}" }, label, { id, outcome -> calls += "${id.value}:$outcome" },
+                    )
+                    assertEquals(
+                        listOf(label) + (if (child) emptyList() else listOf("Rename")) +
+                            (if (completion == null) listOf("Complete as successful", "Complete as failed") else listOf("Reopen")) +
+                            (if (child) emptyList() else listOf("Delete")),
+                        actions.map { it.label },
+                    )
+                    assertEquals(
+                        actions.filter { it.label == "Complete as failed" || it.label == "Delete" },
+                        actions.filter { it.destructive },
+                    )
+                    assertEquals(if (!child && running) listOf("Delete") else emptyList(), actions.filterNot { it.enabled }.map { it.label })
+                    actions.forEach { it.invoke() }
+                    assertEquals("copy:7", calls.first())
+                    assertEquals(if (completion == null) listOf("7:Success", "7:Failure") else listOf("7:null"), calls.filter { it.startsWith("7:") })
+                    assertEquals(!child && !running, "delete" in calls)
+                }
+            }
+        }
     }
 }
 

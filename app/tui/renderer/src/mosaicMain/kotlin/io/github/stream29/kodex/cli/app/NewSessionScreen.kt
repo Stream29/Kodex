@@ -110,7 +110,7 @@ internal fun NewSessionDaemonOnboarding(
     if (onOpenSettings != null) TuiButton(label = "Settings", onClick = onOpenSettings)
 }
 
-internal fun terminalClipboardControlSequence(value: String): String =
+public actual fun terminalClipboardControlSequence(value: String): String =
     "\u001B]52;c;${Base64.encode(value.encodeToByteArray())}\u0007"
 
 private fun writeTerminalClipboard(value: String) {

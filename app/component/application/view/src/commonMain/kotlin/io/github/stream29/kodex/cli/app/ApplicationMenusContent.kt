@@ -1,6 +1,8 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
@@ -24,6 +26,8 @@ public actual fun ApplicationMenusContent(
     admitHistory: (ApplicationHistoryMenuOpening) -> Boolean,
     focusEditedComposer: (AgentViewModel) -> Unit,
     onOperationFailure: (Throwable) -> Unit,
+    onCopyText: ((text: String, toast: String) -> Unit)?,
+    tabs: ApplicationTabBarProjection?,
 ) {
     val scope = rememberCoroutineScope()
     val acceptTab by rememberUpdatedState(admitTab)
@@ -31,6 +35,7 @@ public actual fun ApplicationMenusContent(
     val currentAgent by rememberUpdatedState(selectedAgent)
     val focus by rememberUpdatedState(focusEditedComposer)
     val report by rememberUpdatedState(onOperationFailure)
+    val copy by rememberUpdatedState(onCopyText)
     fun consumeTab(request: ApplicationTabMenuTarget): Boolean =
         renderer.isTabPlaced(request.placement) &&
             viewModel.navigation.value.builtInTabs.any { it === request.target } && acceptTab(request)
@@ -49,13 +54,19 @@ public actual fun ApplicationMenusContent(
             catch (failure: Throwable) { report(failure) }
         }
     }
+    val rootId = (tabOpening?.target as? PersistedSessionViewModel)?.rootAgentId
+    val subtreeRunning = rootId != null && if (tabs != null) {
+        rootId in tabs.runningRootAgentIds
+    } else collectOpenSubtreeRunning(navigation, rootId)
     ApplicationTabMenuContent(
         tabOpening, navigation.builtInTabs.any { it === tabOpening?.target }, renderer,
         onDismiss = { acceptTab(it) },
         onClose = { request -> if (consumeTab(request)) command { viewModel.closeTab(request.target) } },
-        onCloseAndArchive = { request ->
-            val root = request.target as? PersistedSessionViewModel
-            if (root != null && consumeTab(request)) command { viewModel.closeAndArchiveSession(root) }
+        onCompleteAndClose = { request, outcome ->
+            if (consumeTab(request)) command { viewModel.completeAndCloseAgent(request.target, outcome) }
+        },
+        onReopen = { request ->
+            if (consumeTab(request)) command { viewModel.reopenAgent(request.target) }
         },
         onRename = { request ->
             val root = request.target as? PersistedSessionViewModel
@@ -63,7 +74,13 @@ public actual fun ApplicationMenusContent(
         },
         onDelete = { request ->
             val root = request.target as? PersistedSessionViewModel
-            if (root != null && consumeTab(request)) command { viewModel.openDeleteSessionPopup(root) }
+            if (root != null && viewModel.canDeleteOpenRoot(root.rootAgentId) && consumeTab(request)) {
+                command { viewModel.openDeleteSessionPopup(root) }
+            }
+        },
+        deleteEnabled = !subtreeRunning,
+        onCopyText = onCopyText?.let {
+            { request, text, toast -> copy?.let { clipboard -> if (consumeTab(request)) clipboard(text, toast) } }
         },
     )
     ApplicationHistoryMenuContent(
@@ -92,6 +109,21 @@ public actual fun ApplicationMenusContent(
         },
     )
     AgentHistoryRevertContent(selectedAgent, renderer)
+}
+
+@Composable
+private fun collectOpenSubtreeRunning(navigation: ApplicationNavigationState, rootId: AgentId): Boolean {
+    var subtreeRunning = false
+    for (tab in navigation.builtInTabs) {
+        if (navigation.rootAgentIdOf(tab) != rootId) continue
+        key(ApplicationChildKey(tab)) {
+            val binding = tab.agent.collectAsState().value
+            if (binding != null) key(ApplicationChildKey(binding)) {
+                if (binding.turnState.collectAsState().value != TurnState.NotActive) subtreeRunning = true
+            }
+        }
+    }
+    return subtreeRunning
 }
 
 internal fun ApplicationViewModel.isSelectedHistoryAgent(tab: AgentTabViewModel, agent: AgentViewModel): Boolean =

@@ -595,13 +595,18 @@ internal class StatelessTestSessionRepository(
         }
     }
 
-    suspend fun listSubagentsSnapshot(agentId: AgentId, onlineEnvironments: Set<String>): SubagentsSnapshot? {
+    suspend fun listSubagentsSnapshot(
+        agentId: AgentId, onlineEnvironments: Set<String>, query: io.github.stream29.kodex.rpc.models.SubagentsQuery,
+    ): SubagentsSnapshot? {
         val (record, children, parent) = mutex.withLock {
             val self = records[agentId] ?: return null
-            val childRecords = records.values.filter { it.parentAgentId == agentId }
+            val childRecords = if (query.metadataOnly) emptyList() else records.values.filter {
+                it.parentAgentId == agentId && (query.includeArchived || !it.completed)
+            }
             val parentRecord = self.parentAgentId?.let { records[it] }
             Triple(self, childRecords, parentRecord)
         }
+        val active = turnStore.listActiveAgents()
         suspend fun project(stored: StoredAgent): SubagentSummary {
             val storage = checkNotNull(storages[stored.agentId])
             val latest = storage.latestIndex()
@@ -609,7 +614,7 @@ internal class StatelessTestSessionRepository(
             val updatedAt = if (latest >= 0) storage.getCommitAtOrBefore(latest)?.createdAt else null
             val cwd = settings?.cwd ?: checkNotNull(cwds[stored.agentId])
             val provider = settings?.runner?.providerConfig ?: checkNotNull(providers[stored.agentId])
-            val running = turnStore.getTurnState(stored.agentId) is TurnState.Active
+            val running = stored.agentId in active
             return SubagentSummary(
                 agentId = stored.agentId,
                 parentAgentId = stored.parentAgentId,
@@ -622,11 +627,16 @@ internal class StatelessTestSessionRepository(
                 completionStatus = stored.completionStatus,
                 updatedAt = updatedAt,
                 online = cwd.environmentId in onlineEnvironments,
+                createdAt = storage.getCommitAtOrBefore(0)?.createdAt,
             )
         }
-        @Suppress("UNUSED_EXPRESSION")
-        record
-        return SubagentsSnapshot(children.map { project(it) }, parent?.let { project(it) })
+        val limit = query.idleLimit ?: 20
+        var idle = 0
+        val page = children.map { project(it) }.sortedWith(
+            compareBy<SubagentSummary> { it.status }.thenByDescending { it.updatedAt }.thenByDescending { it.agentId },
+        ).filter { it.status != TaskSessionStatus.Idle || idle++ < limit }
+        return SubagentsSnapshot(page, parent?.let { project(it) }, (idle - limit).coerceAtLeast(0),
+            if (query.metadataOnly) project(record) else null)
     }
 
     override suspend fun openAgent(agentId: AgentId): KodexAgentSession? =
@@ -800,10 +810,10 @@ internal class InMemoryBackendPersistence(
         return UnifiedTasksSnapshot(emptyList())
     }
 
-    override suspend fun listSubagents(agentId: AgentId): SubagentsSnapshot? {
+    override suspend fun listSubagents(agentId: AgentId, query: io.github.stream29.kodex.rpc.models.SubagentsQuery): SubagentsSnapshot? {
         ensureAdmission()
         val online = getEnvironments().filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }.toSet()
-        return sessions.listSubagentsSnapshot(agentId, online)
+        return sessions.listSubagentsSnapshot(agentId, online, query)
     }
 
     override fun sessionGroupNonce(cwd: AgentCwd): Flow<Long> =
@@ -838,6 +848,10 @@ internal class InMemoryBackendPersistence(
                 cwd = entry.cwd.path,
                 environmentId = entry.cwd.environmentId,
                 environmentOnline = entry.cwd.environmentId in online,
+                sessionCompletionStatus = entry.completionStatus,
+                sessionRunning = entry.running,
+                createdAt = entry.createdAt,
+                updatedAt = entry.lastActivityAt,
             )
         }
     }

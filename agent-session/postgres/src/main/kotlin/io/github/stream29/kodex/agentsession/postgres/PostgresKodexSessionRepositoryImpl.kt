@@ -200,8 +200,14 @@ public class PostgresKodexSessionRepository internal constructor(
         )
 
     /** Reads direct neighbors without acquiring a session owner; null means the selected Agent is missing. */
-    public suspend fun readAgentNeighborhood(agentId: AgentId): AgentNeighborhood? =
-        dbTransaction { readAgentNeighborhood(agentId) }
+    public suspend fun readAgentNeighborhood(
+        agentId: AgentId,
+        includeArchived: Boolean = true,
+        idleLimit: Int? = null,
+        running: Set<AgentId> = emptySet(),
+        metadataOnly: Boolean = false,
+    ): AgentNeighborhood? =
+        dbTransaction { readAgentNeighborhood(agentId, includeArchived, idleLimit, running, metadataOnly) }
 
     /** Returns `true` if [agentId] exists and is a root Session Agent (`parent_agent_id IS NULL`). */
     public suspend fun isRootAgent(agentId: AgentId): Boolean =
@@ -290,13 +296,11 @@ public class PostgresKodexSessionRepository internal constructor(
         projections.getEntry(rootAgentId)
 
     public fun sessionGroupNonce(cwd: AgentCwd): Flow<Long> = projections.catalogNonce
-        .map { nonce -> nonce to projections.listSessionsInGroup(cwd, includeArchived = true, limit = null) }
-        .distinctUntilChanged { old, new ->
-            old.second.entries.map { it.catalogFacts() } == new.second.entries.map { it.catalogFacts() }
-        }
+        .map { nonce -> nonce to projections.groupFingerprint(cwd) }
+        .distinctUntilChanged { old, new -> old.second == new.second }
         .map { it.first }
 
-    public suspend fun readRunningAgents(agentIds: Collection<AgentId>): Set<AgentId> =
+    public suspend fun readRunningAgents(agentIds: Collection<AgentId>? = null): Set<AgentId> =
         projections.runningAgents(agentIds)
 
     public suspend fun listSessionGroups(): List<StoredSessionGroup> = projections.listSessionGroups()
@@ -497,9 +501,6 @@ public class PostgresKodexSessionRepository internal constructor(
         }
     }
 }
-
-private fun KodexSessionEntry.catalogFacts() =
-    listOf(rootAgentId, archived, name, createdAt, lastActivityAt, running, cwd, providerConfig)
 
 private class PostgresSession(
     scope: CoroutineScope,

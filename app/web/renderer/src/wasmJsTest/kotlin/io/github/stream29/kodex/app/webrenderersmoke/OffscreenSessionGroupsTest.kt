@@ -61,11 +61,13 @@ val offscreenSessionGroupsTest by testSuite {
                 Box(Modifier.width(240.dp)) {
                     renderer.Panel(
                         listOf(header, entry), "Sessions", false, false, {}, {}, {}, {}, { created += it.cwd }, {}, {},
-                        { row, origin -> menu = row to origin }, {}, {},
+                        { row, origin -> menu = row to origin }, {}, {}, {}, {}, {}, null,
                     )
                 }
             }
-            menu?.let { (row, origin) -> renderer.ContextMenu(row, origin, { menu = null }, {}, {}, {}, {}) }
+            menu?.let { (row, origin) ->
+                renderer.ContextMenu(row, origin, { menu = null }, {}, {}, true, null, "Copy session ID", { _, _ -> })
+            }
         }
         try {
             val plus = "New session in $path"
@@ -121,7 +123,7 @@ val offscreenSessionGroupsTest by testSuite {
                 Box(Modifier.width(240.dp)) {
                     rememberComposeSessionGroupsRenderer().Panel(
                         listOf(SessionGroupRow.Header(path, "project", null, true, false)),
-                        "Sessions", false, false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {},
+                        "Sessions", false, false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {}, {}, {}, {}, null,
                     )
                 }
             }
@@ -144,7 +146,7 @@ val offscreenSessionGroupsTest by testSuite {
         val scene = OffscreenScene.create(width = 240, height = 210) {
             rememberComposeSessionGroupsRenderer().Panel(
                 listOf(SessionGroupRow.Header(path, "project", null, true, false)),
-                "Sessions", false, false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {},
+                "Sessions", false, false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {}, {}, {}, {}, null,
             )
         }
         try {
@@ -265,11 +267,12 @@ val offscreenSessionGroupsTest by testSuite {
                 onNewSession = { events += "new-global" to null },
                 onToggleGroup = { if (it.cwd == path) expanded = !expanded },
                 onNewInGroup = { events += "new" to it.cwd },
-                onToggleLimit = { if (it.cwd == path) showAll = !showAll },
+                onLimit = { if (it.cwd == path) showAll = !showAll },
                 onOpen = { events += "open" to it.cwd },
                 onContextMenu = { _, _ -> error("Primary click must not open a context menu") },
                 onToggleEnvironment = {},
                 onNewInEnvironment = {},
+                onToggleTaskEnvironment = {}, onIdleLimit = {}, onRetry = {}, onCollapse = null,
             )
         }
         try {
@@ -342,7 +345,8 @@ val offscreenSessionGroupsTest by testSuite {
                         }
                     }
                 },
-                "Sessions", false, false, {}, {}, {}, { expanded = !expanded }, {}, {}, {}, { _, _ -> }, { envExpanded = !envExpanded }, {},
+                "Sessions", false, false, {}, {}, {}, { expanded = !expanded }, {}, {}, {}, { _, _ -> },
+                { envExpanded = !envExpanded }, {}, {}, {}, {}, null,
             )
         }
         try {
@@ -392,6 +396,7 @@ val offscreenSessionGroupsTest by testSuite {
                     onContextMenu = { row, origin -> menu = row to origin },
                     onToggleEnvironment = {},
                     onNewInEnvironment = {},
+                    onToggleTaskEnvironment = {}, onIdleLimit = {}, onRetry = {}, onCollapse = null,
                 )
                 menu?.let { request ->
                     fun dismiss() { if (menu === request) menu = null }
@@ -399,8 +404,10 @@ val offscreenSessionGroupsTest by testSuite {
                     renderer.ContextMenu(
                         row, origin, ::dismiss,
                         onRename = { dismiss(); commands += "rename" to row.entry.rootAgentId },
-                        onToggleArchived = { dismiss(); commands += "unarchive" to row.entry.rootAgentId },
-                        onCompleteFailed = { dismiss(); commands += "fail" to row.entry.rootAgentId },
+                        onSetCompletion = { id, outcome -> dismiss(); commands += (if (outcome == null) "unarchive" else "fail") to id },
+                        deleteEnabled = !row.entry.running,
+                        onCopyId = null,
+                        copyIdLabel = "Copy session ID",
                         onDelete = {
                             dismiss()
                             pendingDelete = createSessionDeleteViewModel(row.entry.rootAgentId, row.entry.name) {
@@ -530,11 +537,12 @@ val offscreenSessionGroupsTest by testSuite {
                     onNewSession = {},
                     onToggleGroup = { toggledGroups += it },
                     onNewInGroup = { createdInGroups += it },
-                    onToggleLimit = {},
+                    onLimit = {},
                     onOpen = {},
                     onContextMenu = { _, _ -> },
                     onToggleEnvironment = { toggledEnvs += it },
                     onNewInEnvironment = { createdInEnvs += it },
+                    onToggleTaskEnvironment = {}, onIdleLimit = {}, onRetry = {}, onCollapse = null,
                 )
             }
             try {
@@ -666,7 +674,7 @@ val offscreenSessionGroupsTest by testSuite {
                     onNewSession = null,
                     onToggleGroup = {},
                     onNewInGroup = {},
-                    onToggleLimit = {},
+                    onLimit = {},
                     onOpen = {},
                     onContextMenu = { _, _ -> },
                     onToggleEnvironment = {},
@@ -677,6 +685,7 @@ val offscreenSessionGroupsTest by testSuite {
                             macRunningExpanded = !macRunningExpanded
                         }
                     },
+                    onIdleLimit = {}, onRetry = {}, onCollapse = null,
                 )
             }
             try {

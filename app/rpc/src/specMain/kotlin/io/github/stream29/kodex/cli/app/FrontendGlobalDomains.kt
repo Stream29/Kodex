@@ -5,6 +5,7 @@ import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewMode
 import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.settings.contract.AccessSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.GlobalSettingsViewModel
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginViewModelFactory
@@ -14,6 +15,7 @@ import io.github.stream29.kodex.cli.settings.NewLineKey
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
 /** Global parts of FrontendApplicationBinding; Agent view lifetimes remain with their own adapter. */
@@ -28,13 +30,14 @@ public class FrontendGlobalDomains internal constructor(
     public val sidebarSettings: SidebarSettingsViewModel,
     public val recentEnvironment: String,
     private val catalog: (
-        suspend (AgentId, String?, String, Boolean) -> PersistedSessionViewModel,
+        suspend (AgentId, String?, String, AgentCompletionOutcome?) -> PersistedSessionViewModel,
         suspend (AgentId, String) -> Unit,
     ) -> ApplicationSessionCatalog,
+    public val catalogChanges: Flow<Long>,
 ) {
-    /** Adapts catalog selection to an open operation; its final argument requests a reopen. */
+    /** Opens a local tab using the row's last observed completion as the initial display value. */
     public fun sessionGroups(
-        open: suspend (AgentId, String?, String, Boolean) -> PersistedSessionViewModel,
+        open: suspend (AgentId, String?, String, AgentCompletionOutcome?) -> PersistedSessionViewModel,
         rename: suspend (AgentId, String) -> Unit,
     ): ApplicationSessionCatalog = catalog(open, rename)
 }

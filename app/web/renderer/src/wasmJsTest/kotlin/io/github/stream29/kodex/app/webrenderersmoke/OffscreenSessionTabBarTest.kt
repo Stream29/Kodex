@@ -96,6 +96,25 @@ val offscreenSessionTabBarTest by testSuite {
         } finally { scene.close() }
     } }
 
+    test("close button and middle click dispatch the same captured tab without selecting it") { offscreenTest {
+        val tab = SessionTabPresentation(SessionTabIdentity("close-exact"), "Close target")
+        val commands = mutableListOf<String>()
+        val scene = OffscreenScene.create {
+            SessionTabBarContent(SessionTabBarState(listOf(tab), null), TabCommands("close", commands),
+                rememberComposeSessionTabBarRenderer())
+        }
+        try {
+            scene.settle { scene.hasDescription("Close tab: Close target") }
+            scene.clickDescription("Close tab: Close target")
+            val point = scene.text("Close target").boundsInWindow.center
+            scene.scene.sendPointerEvent(PointerEventType.Press, point,
+                buttons = PointerButtons(isTertiaryPressed = true), button = PointerButton.Tertiary)
+            scene.scene.sendPointerEvent(PointerEventType.Release, point,
+                buttons = PointerButtons(), button = PointerButton.Tertiary)
+            assertEquals(List(2) { "close:close:close-exact" }, commands)
+        } finally { scene.close() }
+    } }
+
     test("narrow compact tabs retain exact tail selection full names and keyboard menu activation") { offscreenTest {
         val fullName = "完整会话名称 " + "Long name ".repeat(25)
         val tabs = List(80) { SessionTabPresentation(SessionTabIdentity("narrow-$it"), fullName + it, running = it == 79) }
@@ -150,10 +169,10 @@ val offscreenSessionTabBarTest by testSuite {
                 @Composable
                 override fun Tab(
                     tab: SessionTabPresentation, selected: Boolean, first: Boolean,
-                    onSelect: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,
+                    onSelect: () -> Unit, onClose: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,
                 ) {
                     if (tab.identity.value == "first" && oldSelect == null) { oldSelect = onSelect; oldMenu = onMenu }
-                    graphical.Tab(tab, selected, first, onSelect, onMenu)
+                    graphical.Tab(tab, selected, first, onSelect, onClose, onMenu)
                 }
             }
             renderedTag = tag
@@ -165,10 +184,11 @@ val offscreenSessionTabBarTest by testSuite {
             assertFalse(scene.tabSelected("first"))
             scene.clickDescription("Session tab: second")
             assertEquals(listOf("old:select:second"), commands)
-            scene.secondaryTab("second")
+            scene.contextDescription("Close tab: Same")
             scene.settle { menus.size == 1 }
-            assertEquals(second.identity, menus.single().identity)
+            assertEquals(first.identity, menus.single().identity)
             assertEquals("Same", menus.single().label)
+            assertEquals(listOf("old:select:second"), commands)
             scene.secondaryTab("second")
             scene.settle { menus.size == 2 }
             assertNotEquals(menus[0], menus[1])
@@ -204,13 +224,13 @@ val offscreenSessionTabBarTest by testSuite {
                 @Composable
                 override fun Tab(
                     tab: SessionTabPresentation, selected: Boolean, first: Boolean,
-                    onSelect: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,
+                    onSelect: () -> Unit, onClose: () -> Unit, onMenu: (SessionTabMenuPlacement) -> Unit,
                 ) {
                     DisposableEffect(tab.identity) {
                         active += tab.identity; peak = maxOf(peak, active.size)
                         onDispose { active -= tab.identity }
                     }
-                    graphical.Tab(tab, selected, first, onSelect, onMenu)
+                    graphical.Tab(tab, selected, first, onSelect, onClose, onMenu)
                 }
             }
             SessionTabBarContent(state, TabCommands("lazy", commands), renderer)
@@ -233,6 +253,7 @@ val offscreenSessionTabBarTest by testSuite {
 
 private class TabCommands(private val tag: String, private val commands: MutableList<String>) : SessionTabBarCallbacks {
     override fun select(identity: SessionTabIdentity) { commands += "$tag:select:${identity.value}" }
+    override fun close(identity: SessionTabIdentity) { commands += "$tag:close:${identity.value}" }
     override val leadingAction: @Composable () -> Unit = {
         CompactTextButton(
             { commands += "$tag:sessions" },

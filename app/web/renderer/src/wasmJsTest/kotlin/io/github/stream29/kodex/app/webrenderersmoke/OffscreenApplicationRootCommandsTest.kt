@@ -3,6 +3,7 @@ package io.github.stream29.kodex.app.webrenderersmoke
 import androidx.compose.runtime.*
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.agent.contract.*
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
@@ -32,8 +33,8 @@ val offscreenApplicationRootCommandsTest by testSuite {
                 closeFailure?.let { throw it }
                 return true
             }
-            override suspend fun closeAndArchiveSession(target: PersistedSessionViewModel): Boolean {
-                calls += "archive" to target
+            override suspend fun completeAndCloseAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean {
+                calls += (if (outcome == AgentCompletionOutcome.Success) "archive" else "fail") to target
                 return true
             }
             override suspend fun openRenameSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.RenameSession {
@@ -66,7 +67,9 @@ val offscreenApplicationRootCommandsTest by testSuite {
             oldClose.onClick()
             scene.advance()
             assertTrue(calls.isEmpty())
-            for ((key, label) in listOf("rename" to "rename", "close-and-archive" to "archive", "delete" to "delete")) {
+            for ((key, label) in listOf(
+                "rename" to "rename", "close-and-archive" to "archive", "complete-failure" to "fail", "delete" to "delete",
+            )) {
                 val request = next()
                 opening = request
                 scene.settle { renderer.renderedTab === request.placement && scene.hasText("Tab command slot") }
@@ -85,14 +88,14 @@ val offscreenApplicationRootCommandsTest by testSuite {
             }
             scene.advance()
             assertEquals<List<Throwable>>(listOf(failure), failures)
-            assertEquals(listOf("rename", "archive", "delete", "close", "close"), calls.map { it.first })
+            assertEquals(listOf("rename", "archive", "fail", "delete", "close", "close"), calls.map { it.first })
             calls.forEach { assertSame(session, it.second) }
             scene.frame()
         } finally { scene.close() }
         assertEquals(0, session.closeCount + app.closeCount)
     } }
 
-    test("an Agent without a Session management handle can close only its own local tab") { offscreenTest {
+    test("a Child tab has copy, local close and completion but no root management") { offscreenTest {
         val root = NavigationSession(4, "root", NavigationAgent())
         val child = NavigationAgentTab(41, "child", NavigationAgent())
         val calls = mutableListOf<AgentTabViewModel>()
@@ -115,7 +118,8 @@ val offscreenApplicationRootCommandsTest by testSuite {
         }
         try {
             scene.settle { renderer.tab.isNotEmpty() }
-            assertEquals(listOf("close"), renderer.tab.filterIsInstance<ApplicationMenuEntry.Action>().map { it.key })
+            assertEquals(listOf("copy-id", "close", "complete-success", "complete-failure"),
+                renderer.tab.filterIsInstance<ApplicationMenuEntry.Action>().map { it.key })
             renderer.tab.action("close").onClick()
             scene.settle { calls.singleOrNull() === child }
         } finally { scene.close() }

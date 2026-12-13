@@ -88,6 +88,7 @@ public actual fun httpFrontendServices(
             providerCatalogs = domains.settings.providerCatalogs,
             acpClients = domains.settings.acpClientsOrNull,
             reconnectNotifications = context.rpcReconnectNotifications(),
+            catalogChanges = domains.catalogChanges,
         )
         context.onClose { views.close() }
         val acpClientsPort = object : NewSessionAcpClientsPort {
@@ -99,8 +100,8 @@ public actual fun httpFrontendServices(
         }
         val draftFactory = DefaultNewSessionViewModelFactory(views, views, domains.settings, frontendScope, acpClientsPort)
         val catalog = domains.sessionGroups(
-            open = { id, name, environmentId, reopen ->
-                views.openImmediate(id, initialName = name, initialEnvironmentId = environmentId, reopen = reopen)
+            open = { id, name, environmentId, completionStatus ->
+                views.openImmediate(id, initialName = name, initialEnvironmentId = environmentId, initialCompletionStatus = completionStatus)
             },
             rename = { id, name -> renameHttpRootSession(global, agent, id, name) },
         )
@@ -123,7 +124,9 @@ public actual fun httpFrontendServices(
             recentEnvironment = domains.recentEnvironment,
             reportFrontendError = global::reportFrontendError,
             schedules = RpcSchedulesCatalog(global, frontendScope, context.rpcReconnectNotifications()),
-            subagents = RpcSubagentsSidebar(global::listSubagents, catalog::unifiedSessionCatalogNonce, context.rpcReconnectNotifications()),
+            subagents = RpcSubagentsSidebar(
+                global::listSubagents, catalog::unifiedSessionCatalogNonce, context.rpcReconnectNotifications(), catalog.environments,
+            ),
             turnErrors = { tab ->
                 tab.agent.flatMapLatest { (it as? RpcAgentViewModel)?.binding?.turnErrors ?: emptyFlow() }
             },

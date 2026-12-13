@@ -183,7 +183,7 @@ val httpFrontendAcpTest by testSuite {
             assertEquals(listOf(1 to 1L), fixture.forkedAt)
             agent.revertHistory(1, 1L)
             assertEquals(listOf(1 to 1L), fixture.revertedAt)
-            agent.rename("Renamed ACP")
+            checkNotNull(app.viewModel.navigation.value.selectedSession).rename("Renamed ACP")
             assertEquals(listOf("Renamed ACP"), fixture.renamedTo)
 
             fixture.emitError(TurnError("cmd-toast", "switchLlm", "AgentBusy", "Cannot switch right now"))

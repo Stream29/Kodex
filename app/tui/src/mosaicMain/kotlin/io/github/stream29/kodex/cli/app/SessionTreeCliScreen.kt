@@ -28,11 +28,13 @@ import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Row
 import com.jakewharton.mosaic.ui.Text
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.FrontendToast
+import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewModel
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.cli.components.TuiTheme
@@ -88,6 +90,13 @@ public actual fun SessionTreeCliScreen(
     val currentNewLineKey by newLineKey.collectAsState()
     val sidebarConfiguration by sidebarSettings.state.collectAsState()
     val tabProjection = frame.tabs
+    val deleteEnabled: (AgentId) -> Boolean = { it !in tabProjection.runningRootAgentIds && viewModel.canDeleteOpenRoot(it) }
+    val copyText: (String, String) -> Unit = { text, message ->
+        print(terminalClipboardControlSequence(text))
+        viewModel.toastHost?.show(message, FrontendToastSeverity.Info)
+    }
+    val copySessionId: (AgentId) -> Unit = { copyText(it.value.toString(), "Session ID copied") }
+    val copyAgentId: (AgentId) -> Unit = { copyText(it.value.toString(), "Agent ID copied") }
     val tabStates = tabProjection.tabs
     val selectedAgent = frame.selectedAgent
     // Unsupported selections stay in settings but take up no space in the terminal.
@@ -244,6 +253,12 @@ public actual fun SessionTreeCliScreen(
             ) key(activeLeft) {
                 rememberMosaicSessionGroupsRenderer(
                     columns = (leftSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0),
+                    deleteEnabled = deleteEnabled,
+                )
+            } else null
+            val subagentsRenderer = if (rightPanelVisible && subagentsSelected) {
+                rememberMosaicSessionGroupsRenderer(
+                    columns = (rightSidebarColumns - SessionSidebarSplitterColumns).coerceAtLeast(0),
                 )
             } else null
             val schedulesRenderer = if (leftPanelVisible && activeLeft == ToolWindowId.Schedules) {
@@ -253,12 +268,15 @@ public actual fun SessionTreeCliScreen(
                         environments = viewModel.sessionCatalog?.environments?.collectAsState()?.value.orEmpty(),
                         onCollapse = { collapseWindow(ToolWindowSide.Left) },
                         onFailure = onOperationFailure,
+                        onCopyId = copyText,
+                        deleteEnabled = deleteEnabled,
                     )
                 }
             } else null
             Column(modifier = Modifier.width(columns).height(rows)) {
                 MosaicApplicationTabBar(
                     viewModel = viewModel,
+                    navigation = navigation,
                     tabs = tabProjection,
                     columns = columns,
                     onOperationFailure = onOperationFailure,
@@ -337,7 +355,11 @@ public actual fun SessionTreeCliScreen(
                                 if (leftPanelVisible && activeLeft == ToolWindowId.Tasks) {
                                     val catalog = viewModel.tasksCatalog
                                     if (catalog == null || groupsRenderer == null) Text("Tasks unavailable", Modifier.width(panelColumns))
-                                    else TasksCatalogContent(catalog, navigation.selectedRootAgentId, groupsRenderer, onOperationFailure)
+                                    else TasksCatalogContent(
+                                        catalog, navigation.selectedRootAgentId, groupsRenderer,
+                                        onFailure = onOperationFailure, onCopyId = copySessionId,
+                                        onCollapse = { collapseWindow(ToolWindowSide.Left) },
+                                    )
                                 } else if (leftPanelVisible && activeLeft == ToolWindowId.Schedules) {
                                     if (schedulesRenderer == null) Text("Schedules unavailable", Modifier.width(panelColumns))
                                     else schedulesRenderer.Content(panelColumns)
@@ -351,6 +373,8 @@ public actual fun SessionTreeCliScreen(
                                             focus = focus,
                                             renderer = groupsRenderer,
                                             onFailure = onOperationFailure,
+                                            onCopyId = copySessionId,
+                                            onCollapse = { collapseWindow(ToolWindowSide.Left) },
                                         )
                                     }
                                 }
@@ -444,9 +468,11 @@ public actual fun SessionTreeCliScreen(
                                 onOpenHistoryIndexMenu = { request ->
                                     overlays.openMenu(ApplicationOverlayMenu.Index(SessionSidebarSide.Right, mosaicIndexMenu(request)))
                                 },
-                                bodyOverride = if (subagentsSelected) { width, height ->
-                                    MosaicSubagentsSidebar(viewModel.subagentsSidebar, width, height,
-                                        { collapseWindow(ToolWindowSide.Right) }, onOperationFailure)
+                                bodyOverride = if (subagentsRenderer != null) { width, _ ->
+                                    MosaicSubagentsSidebar(
+                                        viewModel.subagentsSidebar, width, subagentsRenderer,
+                                        { collapseWindow(ToolWindowSide.Right) }, onOperationFailure, copyAgentId,
+                                    )
                                 } else null,
                                 resizable = clampSessionSidebarResize(
                                     columns = columns,
@@ -528,6 +554,7 @@ public actual fun SessionTreeCliScreen(
                 onOperationFailure = onOperationFailure,
             )
             groupsRenderer?.Overlays()
+            subagentsRenderer?.Overlays()
             schedulesRenderer?.Overlays()
             ApplicationMenusContent(
                 viewModel = viewModel,
@@ -548,6 +575,8 @@ public actual fun SessionTreeCliScreen(
                     if (currentSelectedAgent === owner) currentComposerFocusRequester.requestFocus()
                 },
                 onOperationFailure = onOperationFailure,
+                onCopyText = copyText,
+                tabs = frame.tabs,
             )
             if (runtimeConfiguration != null) {
                 RuntimeConfigurationMenus(

@@ -31,6 +31,7 @@ import io.github.stream29.kodex.app.session.contract.DraftProviderSelection
 import io.github.stream29.kodex.app.session.contract.SelectProviderToSend
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -121,6 +122,7 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                 http.spawnRequest,
             )
             assertEquals(1, http.count("G45"))
+            assertEquals(0, http.count(S.reopenAgent.id))
             assertEquals(listOf(ContentItem.InputText("first ACP message")), http.submittedContent)
         }
     }
@@ -215,7 +217,7 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                 agent.composer.state.first { it.submitEnabled }
             }
             assertEquals(0, http.count(A.getWorkspace.id))
-            assertEquals(1, withTimeout(5.seconds) { http.g39Opens.first { it > 0 } })
+            assertEquals(1, withTimeout(5.seconds) { http.catalogOpens.first { it > 0 } })
         }
     }
 
@@ -289,7 +291,6 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                     assertEquals(model, snapshot.snapshot.settings.runner.providerConfig)
                     assertTrue(snapshot.snapshot.revision > previousRevision)
                 }
-                assertEquals(0, http.g39Opens.value)
                 assertEquals(0, http.count(A.getSessionName.id))
                 val root = app.viewModel.openSession(WorkspaceTestSessionId)
                 assertEquals(initial, root.settings.value.cwd)
@@ -415,21 +416,23 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
         }
     }
 
-    test("root titles share G39 and a transient title read does not replace the binding") {
+    test("root and child metadata share G87 and a transient read does not replace the binding") {
         val http = WorkspaceFaultHttpClient(AgentCwd("local", "/workspace"))
         withFrontendApplication(httpFrontendServices(http)) { app ->
             val first = assertIs<RpcSessionView>(app.viewModel.openSession(WorkspaceTestSessionId))
             val second = app.viewModel.openSession(AgentId(93))
+            val child = app.viewModel.openAgent(WorkspaceTestChildId)
             val agent = assertNotNull(first.rootAgent.value)
             val settings = RpcSessionSettingsSource(first, this)
             try {
                 withTimeout(5.seconds) {
                     first.name.first { it == "Persisted title" }
                     second.name.first { it == "Persisted title" }
+                    child.parentNameFlow.first { it == "Persisted title" }
                     http.catalogChanges.subscriptionCount.first { it > 0 }
                 }
-                assertEquals(1, http.g39Opens.value)
-                assertEquals(2, http.count(A.getSessionName.id))
+                assertEquals(1, http.catalogOpens.value)
+                assertEquals(0, http.count(A.getSessionName.id))
 
                 val failedReads = MutableStateFlow(0)
                 http.sessionNameRead = {
@@ -437,7 +440,7 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                     throw BusinessCallException(BusinessCallFailure.Transient)
                 }
                 http.catalogChanges.emit(1L)
-                withTimeout(5.seconds) { failedReads.first { it == 2 } }
+                withTimeout(5.seconds) { failedReads.first { it >= 3 } }
                 assertEquals("Persisted title", first.name.value)
                 assertSame(agent, first.rootAgent.value)
                 assertEquals(PersistedSessionLifecycleState.Open, first.lifecycle.value)
@@ -447,19 +450,24 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                 http.sessionNameRead = { "Generated title" }
                 http.latestIndexFlow.value += 1
                 withTimeout(5.seconds) { first.current().head.first { it.headIndex == http.latestIndexFlow.value } }
-                assertEquals(4, http.count(A.getSessionName.id))
+                assertEquals(0, http.count(A.getSessionName.id))
                 assertEquals("Persisted title", first.name.value)
 
+                val failure = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Failure
+                http.completions.value = mapOf(WorkspaceTestSessionId to failure, WorkspaceTestChildId to failure)
                 http.catalogChanges.emit(2L)
                 withTimeout(5.seconds) {
                     first.name.first { it == "Generated title" }
                     second.name.first { it == "Generated title" }
+                    child.parentNameFlow.first { it == "Generated title" }
+                    first.completionStatus.first { it == failure }
+                    child.completionStatus.first { it == failure }
                     settings.state.first { (it as? SessionSettingsDataState.Available)?.snapshot?.sessionName == "Generated title" }
                 }
                 assertSame(agent, first.rootAgent.value)
-                assertEquals(1, http.g39Opens.value)
+                assertEquals(1, http.catalogOpens.value)
 
-                // No G39 frame is emitted by the stub for this rename.
+                // No G87 frame is emitted by the stub for this local rename.
                 first.rename("Manual title")
                 withTimeout(5.seconds) { first.name.first { it == "Manual title" } }
                 assertEquals("Generated title", second.name.value)
@@ -542,7 +550,8 @@ private class WorkspaceFaultHttpClient(
 
     private val routeCounts = MutableStateFlow<List<String>>(emptyList())
     val catalogChanges = MutableSharedFlow<Long>()
-    val g39Opens = MutableStateFlow(0)
+    val catalogOpens = MutableStateFlow(0)
+    val completions = MutableStateFlow<Map<AgentId, io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome>>(emptyMap())
     private val sessionNames = MutableStateFlow<Map<AgentId, String>>(emptyMap())
     var sessionNameRead: suspend (AgentId) -> String? = { "Persisted title" }
 
@@ -583,7 +592,22 @@ private class WorkspaceFaultHttpClient(
                 (parameters as io.github.stream29.kodex.rpc.contract.http.BusinessParameters.Agent).agentId, true,
             )
             G.isRootAgent.id -> !isChild
-            G.listSubagents.id -> SubagentsSnapshot(emptyList(), null)
+            G.listSubagents.id -> {
+                val id = (parameters as BusinessParameters.Agent).agentId
+                suspend fun summary(target: AgentId): io.github.stream29.kodex.rpc.models.SubagentSummary {
+                    val child = target == WorkspaceTestChildId
+                    return io.github.stream29.kodex.rpc.models.SubagentSummary(
+                        target, WorkspaceTestSessionId.takeIf { child }, if (child) WorkspaceTestSessionId else target,
+                        if (child) "Worker" else sessionNames.value[target] ?: sessionNameRead(target),
+                        initialWorkspace, (settingsCommit.commit as KodexAgentSettings).runner.providerConfig,
+                        TaskSessionStatus.Idle, false, completions.value[target],
+                        ts, true, ts,
+                    )
+                }
+                val query = body as io.github.stream29.kodex.rpc.models.SubagentsQuery
+                SubagentsSnapshot(emptyList(), if (isChild) summary(WorkspaceTestSessionId) else null,
+                    selected = if (query.metadataOnly) summary(id) else null)
+            }
             A.getSessionName.id -> {
                 check(!isChild)
                 val id = (parameters as BusinessParameters.Agent).agentId
@@ -727,8 +751,8 @@ private class WorkspaceFaultHttpClient(
 
     @Suppress("UNCHECKED_CAST")
     override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> = flow {
-        if (route == G.getSessionGroupsNonceFlow) {
-            g39Opens.update { it + 1 }
+        if (route == G.unifiedSessionCatalogNonce) {
+            catalogOpens.update { it + 1 }
             catalogChanges.collect { emit(it as R) }
         }
         when (route) {

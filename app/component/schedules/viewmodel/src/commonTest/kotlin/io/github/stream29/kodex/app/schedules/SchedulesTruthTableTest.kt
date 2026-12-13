@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
 import kotlinx.coroutines.CancellationException
@@ -209,7 +210,7 @@ val schedulesTruthTableTest by testSuite {
                 val s2BlankName = managedEntry(id = 20, root = 2, env = "mac", cwd = "/repo/a", at = t1, name = "   ")
                 val s3OtherDir = managedEntry(id = 21, root = 3, env = "mac", cwd = "/repo/b", at = t1, name = "Docs")
                 val s4Archived = managedEntry(id = 22, root = 4, env = "linux", cwd = "/srv", at = t1, name = "Retired")
-                    .copy(sessionArchived = true)
+                    .copy(sessionCompletionStatus = AgentCompletionOutcome.Failure, createdAt = t1, updatedAt = t2)
                 port.snapshots.value = listOf(s1Late, s1EarlyB, s1EarlyA, s2BlankName, s3OtherDir, s4Archived)
                 runCurrent()
 
@@ -230,7 +231,7 @@ val schedulesTruthTableTest by testSuite {
                 vm.toggleSession(AgentId(999))
                 vm.open(AgentId(4))
                 vm.rename(AgentId(4))
-                vm.setArchived(AgentId(4), false)
+                vm.setCompletion(AgentId(4), null)
                 vm.requestDelete(AgentId(4))
                 vm.open(AgentId(999))
                 assertTrue(actions.calls.isEmpty())
@@ -244,9 +245,15 @@ val schedulesTruthTableTest by testSuite {
                 vm.setShowArchived(true)
                 assertEquals(listOf("mac", "linux"), vm.state.value.groups.map { it.environmentId })
                 vm.open(AgentId(4))
-                vm.setArchived(AgentId(4), false)
+                val failed = vm.state.value.groups.last().directories.single().sessions.single()
+                assertEquals(AgentCompletionOutcome.Failure, failed.completionStatus)
+                assertEquals(t1, failed.createdAt)
+                assertEquals(t2, failed.updatedAt)
+                vm.setCompletion(AgentId(4), null)
+                vm.setCompletion(AgentId(2), AgentCompletionOutcome.Success)
                 assertEquals(
-                    listOf("delete" to AgentId(2), "open" to AgentId(4), "archive:false" to AgentId(4)),
+                    listOf("delete" to AgentId(2), "open" to AgentId(4), "completion:null" to AgentId(4),
+                        "completion:Success" to AgentId(2)),
                     actions.calls,
                 )
 
@@ -267,7 +274,7 @@ val schedulesTruthTableTest by testSuite {
             // Closed ViewModel rejects suspended session actions with CancellationException.
             assertFailsWith<CancellationException> { vm.open(AgentId(2)) }
             assertFailsWith<CancellationException> { vm.rename(AgentId(2)) }
-            assertFailsWith<CancellationException> { vm.setArchived(AgentId(2), true) }
+            assertFailsWith<CancellationException> { vm.setCompletion(AgentId(2), AgentCompletionOutcome.Success) }
             assertFailsWith<CancellationException> { vm.requestDelete(AgentId(2)) }
         }
     }
@@ -342,11 +349,14 @@ val schedulesTruthTableTest by testSuite {
             backgroundScope.launch { vm.state.collect {} }
             try {
                 runCurrent()
-                vm.deleteSchedule(10L)
+                val rejected = vm.submitScheduleMutation(AgentId(2), 10L, ScheduleMutation.Delete)
+                assertEquals("Could not delete schedule #10: Schedule #10 no longer exists under session #2.", rejected.await())
+                assertTrue(port.actions.isEmpty())
+                vm.submitScheduleMutation(AgentId(1), 10L, ScheduleMutation.Delete)
                 runCurrent()
                 assertEquals("Could not delete schedule #10: delete refused; caused by schedule is locked", vm.state.value.actionError)
 
-                vm.updateSchedule(11L, ScheduleTriggerSpec.DelaySeconds(60), "Updated build")
+                vm.submitScheduleMutation(AgentId(1), 11L, ScheduleMutation.Edit(ScheduleTriggerSpec.DelaySeconds(60), "Updated build"))
                 runCurrent()
                 assertEquals("Could not update schedule #11: update refused", vm.state.value.actionError)
                 assertEquals(
@@ -357,7 +367,7 @@ val schedulesTruthTableTest by testSuite {
                 )
 
                 port.deleteError = null
-                vm.deleteSchedule(10L)
+                vm.submitScheduleMutation(AgentId(1), 10L, ScheduleMutation.Delete)
                 runCurrent()
                 assertNull(vm.state.value.actionError)
                 assertEquals(listOf("delete:10", "update:11", "delete:10"), port.actions)
@@ -393,7 +403,7 @@ private class TruthSessionActions : SessionGroupActions {
     val calls = mutableListOf<Pair<String, AgentId>>()
     override suspend fun open(row: SessionCatalogRow) { calls += "open" to row.rootAgentId }
     override suspend fun rename(row: SessionCatalogRow) { calls += "rename" to row.rootAgentId }
-    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { calls += "archive:$archived" to rootAgentId }
+    override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) { calls += "completion:$outcome" to agentId }
     override suspend fun requestDelete(row: SessionCatalogRow) { calls += "delete" to row.rootAgentId }
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) = Unit
 }

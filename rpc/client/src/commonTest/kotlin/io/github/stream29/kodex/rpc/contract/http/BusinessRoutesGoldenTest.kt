@@ -57,7 +57,7 @@ class BusinessRoutesGoldenTest {
     @Test
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
-        val expectedIds = ((1..16) + (25..27) + (29..33) + (35..37) + listOf(39, 43, 45, 46, 47, 50) +
+        val expectedIds = ((1..16) + (25..27) + (29..33) + (35..37) + listOf(43, 45, 46, 47, 50) +
             (56..57) + (61..68) + (70..74) + (82..100) + (102..117)).map {
             "G" + it.toString().padStart(2, '0')
         } + ((8..11) + listOf(16, 34, 35, 37, 40, 41, 43, 44)).map {
@@ -83,11 +83,13 @@ class BusinessRoutesGoldenTest {
             assertTrue(isMultiplexableStream())
             assertFalse(isConflatableStream())
         }
+        assertTrue(routes.none { it.id == "G39" })
         with(GlobalBusinessRoutes.listSubagents) {
             assertEquals("G106", id)
             assertEquals("/api/session-catalog/agents/{agentId}/subagents", pathTemplate)
-            assertEquals(BusinessHttpMethod.GET, method)
+            assertEquals(BusinessHttpMethod.POST, method)
             assertTrue(BusinessErrorCode.AGENT_NOT_FOUND in domainErrors)
+            assertTrue(BusinessErrorCode.INVALID_REQUEST in domainErrors)
             assertNull(legacyMethod)
         }
         for (row in routes) {

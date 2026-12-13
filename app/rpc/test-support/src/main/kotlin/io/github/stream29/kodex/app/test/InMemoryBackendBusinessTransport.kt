@@ -181,12 +181,11 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     unary(G.refreshEnvironmentShells) { p, _ -> global.refreshEnvironmentShells(p.environmentId) }
 
     // Session Catalog & Lifecycle
-    stream(G.getSessionGroupsNonceFlow) { _, _ -> global.getSessionGroupsNonceFlow() }
     stream(G.unifiedSessionCatalogNonce) { _, _ -> global.unifiedSessionCatalogNonce() }
     unary(G.listSessionGroupHeads) { _, _ -> global.listSessionGroupHeads() }
     unary(G.listUnifiedSessionsInGroup) { _, body -> global.listUnifiedSessionsInGroup(body) }
     unary(G.listTaskSessions) { _, body -> global.listTaskSessions(body) }
-    unary(G.listSubagents) { p, _ -> global.listSubagents(p.agentId) }
+    unary(G.listSubagents) { p, query -> global.listSubagents(p.agentId, query) }
     unary(G.isRootAgent) { p, _ -> global.isRootAgent(p.agentId) }
     unary(G.spawnSession) { _, body -> global.spawnSession(body) }
     unary(G.forkAgentHistory) { p, body -> global.forkAgentHistory(p.agentId, body.untilExclusive, body.expectedCacheNonce) }

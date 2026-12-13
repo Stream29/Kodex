@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.cli.app
 
 import androidx.compose.runtime.Composable
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
@@ -32,6 +33,8 @@ public expect fun <T : Any> applicationHistoryWidgetStateFor(
 public interface ApplicationTabBarProjection {
     public val tabs: List<SessionTabRenderState>
     public val state: SessionTabBarState
+    /** Root IDs with at least one open tab holding an active Turn. */
+    public val runningRootAgentIds: Set<AgentId>
     public fun targetFor(identity: SessionTabIdentity): AgentTabViewModel?
     public fun applicationTargetFor(identity: SessionTabIdentity): ApplicationTab?
 }
@@ -60,4 +63,5 @@ public expect fun ApplicationTabBarContent(
     renderer: SessionTabBarRenderer,
     onOperationFailure: (Throwable) -> Unit,
     onOpenTabMenu: (ApplicationTabMenuTarget) -> Unit,
+    leadingAction: (@Composable () -> Unit)? = null,
 ): Unit

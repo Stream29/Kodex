@@ -13,6 +13,7 @@ kotlin {
             api(project(":app-component-agent-view"))
             api(project(":app-component-composer-view"))
             api(project(":app-component-history-index-view"))
+            api(project(":app-component-session-catalog-view"))
             api(project(":app-component-widgets"))
             api(project(":env-control-protocol"))
             api(libs.kotlinx.datetime)

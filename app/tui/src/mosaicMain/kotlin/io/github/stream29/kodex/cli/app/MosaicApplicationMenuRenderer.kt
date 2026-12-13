@@ -87,7 +87,7 @@ private fun TuiPopupMenuScope.appendApplicationEntries(entries: List<Application
             }
             is ApplicationMenuEntry.Action -> TuiPopupMenuItem(
                 entry.key, entry.onClick, enabled = entry.enabled, dismissOnClick = false,
-            ) { Text(entry.label) }
+            ) { Text(entry.label, color = if (entry.destructive) TuiTheme.colorScheme.error else Color.Unspecified) }
         }
     }
 }

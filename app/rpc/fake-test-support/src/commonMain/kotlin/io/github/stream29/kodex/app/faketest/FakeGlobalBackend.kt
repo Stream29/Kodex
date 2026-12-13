@@ -662,16 +662,23 @@ internal class FakeGlobalBackend(
         private var nextScheduleId = 1L
 
         fun register(routes: FakeBusinessRoutes) = with(routes) {
-            stream(G.getSessionGroupsNonceFlow) { _, _ -> kernel.groupsNonce }
             unary(G.listSessionGroupHeads) { _, _ -> listSessionGroupHeads() }
             unary(G.listUnifiedSessionsInGroup) { _, b -> listUnifiedSessionsInGroup(b) }
             unary(G.listTaskSessions) { _, b ->
-                UnifiedTasksSnapshot(unifiedEntries()
+                val limit = b.idleLimit ?: 20
+                if (limit < 0) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
+                val rows = unifiedEntries()
                     .filter { (b.includeArchived || !it.archived) && (b.includeScheduled || !it.hasSchedule) }
-                    .sortedBy { it.taskStatus })
+                val tail = rows.filter { it.archived && !it.running }
+                var idle = 0
+                val page = (rows.filter { !it.archived || it.running } + tail.take(limit))
+                    .sortedWith(compareBy<UnifiedSessionEntry> { it.taskStatus }.thenByDescending { it.updatedAt }
+                        .thenByDescending { it.rootAgentId })
+                    .filter { it.taskStatus != TaskSessionStatus.Idle || idle++ < limit }
+                UnifiedTasksSnapshot(page, (tail.size - limit).coerceAtLeast(0) + (idle - limit).coerceAtLeast(0))
             }
             stream(G.unifiedSessionCatalogNonce) { _, _ -> observeSessionCatalog() }
-            unary(G.listSubagents) { p, _ -> listSubagents(p.agentId) }
+            unary(G.listSubagents) { p, query -> listSubagents(p.agentId, query) }
 
             unary(G.isRootAgent) { p, _ -> kernel.mutex.withLock { kernel.agents[p.agentId]?.rootAgentId == p.agentId } }
             unary(G.spawnSession) { _, b -> spawnSession(b) }
@@ -758,6 +765,12 @@ internal class FakeGlobalBackend(
                     hasArchivedOnly = rows.any { it.archived && !it.hasSchedule },
                     hasScheduledOnly = rows.any { !it.archived && it.hasSchedule },
                     hasArchivedAndScheduled = rows.any { it.archived && it.hasSchedule },
+                    partitions = rows.groupBy { it.archived to it.hasSchedule }.map { (partition, matches) ->
+                        io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition(
+                            partition.first, partition.second, matches.any { it.running },
+                            matches.mapNotNull { it.updatedAt }.maxOrNull(),
+                        )
+                    },
                 )
             }
 
@@ -769,11 +782,14 @@ internal class FakeGlobalBackend(
                 it.environmentId == env && it.cwd == query.cwd &&
                     (query.includeArchived || !it.archived) && (query.includeScheduled || !it.hasSchedule)
             }
-            val page = limit?.let(matches::take) ?: matches
+            val page = matches.take(limit ?: 5)
             return UnifiedSessionGroupPage(env, page, matches.size - page.size)
         }
 
-        private suspend fun listSubagents(agentId: AgentId): SubagentsSnapshot = kernel.mutex.withLock {
+        private suspend fun listSubagents(agentId: AgentId, query: io.github.stream29.kodex.rpc.models.SubagentsQuery):
+            SubagentsSnapshot = kernel.mutex.withLock {
+            val limit = query.idleLimit ?: 20
+            if (limit < 0) rejectFakeRoute(BusinessErrorCode.INVALID_REQUEST)
             val selected = kernel.agents[agentId] ?: rejectFakeRoute(BusinessErrorCode.AGENT_NOT_FOUND)
             val online = onlineEnvironmentIds()
             suspend fun summary(agent: FakeAgent): SubagentSummary {
@@ -782,13 +798,20 @@ internal class FakeGlobalBackend(
                 return SubagentSummary(
                     agent.agentId, agent.parentAgentId, agent.rootAgentId, entry.name, entry.cwd,
                     entry.providerConfig, taskStatus(ask, entry.running, wait), entry.running, agent.completionStatus,
-                    entry.updatedAt, entry.cwd.environmentId in online,
+                    entry.updatedAt, entry.cwd.environmentId in online, entry.createdAt,
                 )
             }
-            SubagentsSnapshot(
-                kernel.agents.values.filter { it.parentAgentId == agentId }.map { summary(it) },
-                selected.parentAgentId?.let(kernel.agents::get)?.let { summary(it) },
-            )
+            val parent = selected.parentAgentId?.let(kernel.agents::get)?.let { summary(it) }
+            if (query.metadataOnly) return@withLock SubagentsSnapshot(emptyList(), parent, selected = summary(selected))
+            val children = kernel.agents.values.filter {
+                it.parentAgentId == agentId && (query.includeArchived || !it.completed)
+            }.map { summary(it) }.sortedWith(compareByDescending<SubagentSummary> { it.updatedAt }.thenByDescending { it.agentId })
+            val tail = children.filter { it.completed && !it.running }
+            var idle = 0
+            val page = (children.filter { !it.completed || it.running } + tail.take(limit))
+                .sortedWith(compareBy<SubagentSummary> { it.status }.thenByDescending { it.updatedAt }.thenByDescending { it.agentId })
+                .filter { it.status != TaskSessionStatus.Idle || idle++ < limit }
+            SubagentsSnapshot(page, parent, (tail.size - limit).coerceAtLeast(0) + (idle - limit).coerceAtLeast(0))
         }
 
         private suspend fun taskInputs(agent: FakeAgent): Pair<Boolean, Boolean> {
@@ -965,7 +988,9 @@ internal class FakeGlobalBackend(
                     sessionName = session.name,
                     cwd = session.cwd,
                     environmentId = session.environmentId,
-                    sessionArchived = session.archived,
+                    sessionCompletionStatus = session.completionStatus,
+                    createdAt = session.createdAt,
+                    updatedAt = session.updatedAt,
                     sessionRunning = session.running,
                     sessionHasPendingAsk = session.hasPendingAsk,
                     environmentOnline = session.environmentOnline,

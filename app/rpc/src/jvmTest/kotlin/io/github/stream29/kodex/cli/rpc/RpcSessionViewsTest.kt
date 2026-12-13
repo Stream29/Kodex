@@ -621,7 +621,7 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             assertNull(view.rootAgent.value)
             oldAgent.lifecycle.first { it == io.github.stream29.kodex.app.agent.contract.AgentLifecycleState.Closed }
             assertEquals(ComposerLifecycle.Closed, oldAgent.composer.state.value.lifecycle)
-            assertFailsWith<CancellationException> { oldAgent.rename("expired binding") }
+            assertFailsWith<CancellationException> { old.renameSession("expired binding") }
             assertEquals(0, keepalives)
             assertEquals(1, submits)
             assertFailsWith<CancellationException> { old.storage.getSettingsAt(0) }
@@ -910,7 +910,11 @@ internal class FrontendFixture(
             { error("Fixture did not install a directory picker.") },
             NewSessionViewModelArguments(home.toString()),
             this,
-            sessionGroups = RpcApplicationSessionCatalog(services, views, RpcCatalogReads(catalogScope, services.global, global.environments)),
+            sessionGroups = io.github.stream29.kodex.cli.app.rpcApplicationSessionCatalog(
+                services.global, RpcCatalogReads(catalogScope, services.global, global.environments),
+                { id, name, environment, outcome -> views.openImmediate(id, name, environment, outcome) },
+                services.agent::renameSession,
+            ),
         )
     }
     val application: ApplicationViewModel get() = navigationApp.value

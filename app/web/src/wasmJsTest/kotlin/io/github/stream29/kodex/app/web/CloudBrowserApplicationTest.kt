@@ -2,9 +2,16 @@
 
 package io.github.stream29.kodex.app.web
 
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerButtons
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -13,10 +20,15 @@ import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
+import io.github.stream29.kodex.app.ui.UiActionRole
+import io.github.stream29.kodex.app.ui.UiRenderer
 import io.github.stream29.kodex.app.ui.UiText
+import io.github.stream29.kodex.app.ui.UiTextRole
+import io.github.stream29.kodex.app.ui.WithUiRenderer
 import io.github.stream29.kodex.app.application.contract.FrontendToast
 import io.github.stream29.kodex.app.application.contract.FrontendToastSeverity
 import io.github.stream29.kodex.app.ui.WithBrowserComponentRenderers
+import io.github.stream29.kodex.cli.settings.SubmitKey
 import io.github.stream29.kodex.app.ui.compose.BrowserSessionDisplay
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -25,6 +37,7 @@ import io.github.stream29.kodex.cli.app.KodexApplication
 import io.github.stream29.kodex.cli.app.httpFrontendServices
 import io.github.stream29.kodex.cli.app.withFrontendApplication
 import io.github.stream29.kodex.cli.settings.NewLineKey
+import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.rpc.browser.CloudSessionStatus
 import io.github.stream29.kodex.rpc.browser.withCloudBrowserBusinessClient
 import io.github.stream29.kodex.utils.localstorage.ClientLocalStore
@@ -146,6 +159,34 @@ internal val cloudBrowserApplicationTest by testSuite {
                 assertTrue(subscriptionFixtureCount(wire, "rejected") >= 4)
                 assertEquals(0, subscriptionFixtureCount(wire, "unexpected"))
                 assertDraftPreserved()
+            }
+        } finally {
+            restoreSubscriptionFixture(wire)
+        }
+    }
+
+    test("live G87 refresh updates the open Subagents menu without replaying a write") {
+        val host = SubscriptionHost()
+        val wire = installSubscriptionFixture()
+        try {
+            hostScene(host, width = 1100, height = 800, offscreenEditor = true) { scene ->
+                scene.await { host.app != null || host.failure != null }
+                host.failure?.let { throw it }
+                val app = assertNotNull(host.app)
+                app.viewModel.openSession(AgentId(37))
+                if (app.sidebarSettings.state.value.activeRight != ToolWindowId.Subagents) {
+                    app.sidebarSettings.toggle(ToolWindowId.Subagents)
+                }
+                publishFixtureChild(wire, "First child")
+                scene.await { scene.has("First child") }
+                scene.context("First child")
+                scene.await { scene.has("Copy agent ID") && scene.has("Environment: Unknown") }
+                assertFalse(scene.has("Actions") || scene.has("fixture-internal-child"))
+                publishFixtureChild(wire, "Refreshed child")
+                scene.await { scene.count("Refreshed child") == 2 }
+                assertTrue(scene.has("Copy agent ID") && scene.has("Agent #38"))
+                assertEquals(0, subscriptionFixtureCount(wire, "reopens"))
+                assertEquals(0, subscriptionFixtureCount(wire, "legacyCatalogSubscriptions"))
             }
         } finally {
             restoreSubscriptionFixture(wire)
@@ -379,14 +420,44 @@ private class HostFixture(private val desktop: Boolean = false) : CloudBrowserHo
     }
 }
 
-private suspend fun hostScene(host: CloudBrowserHost, test: suspend (HostScene) -> Unit) = withContext(Dispatchers.Default) {
+private object OffscreenHostUiRenderer : UiRenderer {
+    @Composable override fun UiTheme(content: @Composable () -> Unit) = content()
+    @Composable override fun UiColumn(content: @Composable () -> Unit) { Column { content() } }
+    @Composable override fun UiActions(content: @Composable () -> Unit) { Row { content() } }
+    @Composable override fun UiText(text: String, role: UiTextRole, maximumLines: Int) { Text(text, maxLines = maximumLines) }
+    @Composable override fun UiProse(text: String, role: UiTextRole) { Text(text) }
+    @Composable override fun UiAction(
+        label: String, onClick: () -> Unit, enabled: Boolean, autoFocus: Boolean, role: UiActionRole,
+    ) { Button(onClick, enabled = enabled) { Text(label) } }
+    @Composable override fun UiEditor(
+        text: String, cursorOffset: Int, onChange: (String, Int) -> Long?,
+        onSubmit: (String, Int) -> Unit, label: String, enabled: Boolean, readOnly: Boolean,
+        autoFocus: Boolean, multiline: Boolean, maximumLines: Int, submitKey: SubmitKey, revision: Long?,
+    ) { Text("Editor: $text") }
+}
+
+private suspend fun hostScene(
+    host: CloudBrowserHost,
+    width: Int = 800,
+    height: Int = 600,
+    offscreenEditor: Boolean = false,
+    test: suspend (HostScene) -> Unit,
+) = withContext(Dispatchers.Default) {
     sceneLock.withLock {
         val ready = CompletableDeferred<Unit>()
         onWasmReady { ready.complete(Unit) }
         withTimeout(10_000) { ready.await() }
-        val scene = ImageComposeScene(800, 600, coroutineContext = Dispatchers.Unconfined)
+        val scene = ImageComposeScene(width, height, coroutineContext = Dispatchers.Unconfined)
         try {
-            scene.setContent { WithBrowserComponentRenderers { MaterialTheme { CloudBrowserApplication(host) } } }
+            scene.setContent {
+                WithBrowserComponentRenderers {
+                    if (offscreenEditor) {
+                        WithUiRenderer(OffscreenHostUiRenderer) { MaterialTheme { CloudBrowserApplication(host) } }
+                    } else {
+                        MaterialTheme { CloudBrowserApplication(host) }
+                    }
+                }
+            }
             test(HostScene(scene))
         } finally { scene.close() }
     }
@@ -405,7 +476,15 @@ private class HostScene(private val scene: ImageComposeScene) {
         it.config.getOrNull(SemanticsProperties.Text)?.any { text -> text.text == label } == true
     }
     fun has(label: String) = textNodes(label).isNotEmpty()
+    fun count(label: String) = textNodes(label).size
     fun bounds(label: String) = textNodes(label).single().boundsInWindow
+    fun context(label: String) {
+        val point = bounds(label).center
+        scene.sendPointerEvent(PointerEventType.Press, point,
+            buttons = PointerButtons(isSecondaryPressed = true), button = PointerButton.Secondary)
+        scene.sendPointerEvent(PointerEventType.Release, point,
+            buttons = PointerButtons(), button = PointerButton.Secondary)
+    }
     fun click(label: String) {
         val action = textNodes(label).single().let { node ->
             generateSequence(node) { it.parent }.firstNotNullOfOrNull { it.config.getOrNull(SemanticsActions.OnClick)?.action }
@@ -532,7 +611,10 @@ private class SubscriptionHost : CloudBrowserHost {
     const original = globalThis.fetch;
     const path = '/api/subscriptions/streams';
     const ref = 'AAAAAAAAAAAAAAAAAAAAAA';
-    const state = { opens: 0, quiet: 0, turnErrors: 0, rejected: 0, unexpected: 0, fault: false, faultUntil: 0, generation: null };
+    const state = {
+        opens: 0, quiet: 0, turnErrors: 0, rejected: 0, unexpected: 0, fault: false, faultUntil: 0,
+        generation: null, nonce: 1, reopens: 0, legacyCatalogSubscriptions: 0, childName: null
+    };
     const bytes = new TextEncoder();
     const cwd = { environmentId: 'fixture', path: '/fixture' };
     const settings = { contextSources: {}, newSession: {}, sessionTitle: {}, mcpServers: {} };
@@ -548,7 +630,7 @@ private class SubscriptionHost : CloudBrowserHost {
     };
     const preferences = () => ({ newLineKey: state.fault ? 'shift_enter' : 'enter' });
     const snapshots = {
-        G12: preferences, G15: () => settings, G87: () => '1',
+        G12: preferences, G15: () => settings, G87: () => String(state.nonce),
         G30: () => [], G36: () => environments, G39: () => '0', G71: () => [], G73: () => [], G89: () => [], G95: () => [],
         A50: () => ({ revertClock: '0', headIndex: 0 }),
         A51: () => ({ type: 'not_active' }), A52: () => ({ version: '0', commands: [] }),
@@ -564,6 +646,7 @@ private class SubscriptionHost : CloudBrowserHost {
                 continue; // Live error tap: deliberately no initial value.
             }
             if (route === 'G12') state.quiet++;
+            if (route === 'G39') state.legacyCatalogSubscriptions++;
             if (!Object.hasOwn(snapshots, route)) {
                 state.unexpected++;
                 throw new Error('Unexpected subscription ' + route);
@@ -603,10 +686,9 @@ private class SubscriptionHost : CloudBrowserHost {
                     register(g, JSON.parse(init.body).subscriptions);
                 },
             });
-            let nonce = 1;
             g.timer = setInterval(() => {
                 for (const [id, route] of g.subs) {
-                    if (route === 'G87') emit(g, id, String(++nonce));
+                    if (route === 'G87') emit(g, id, String(++state.nonce));
                     if (route === 'A50') emit(g, id, snapshots.A50());
                 }
             }, 2000);
@@ -637,10 +719,19 @@ private class SubscriptionHost : CloudBrowserHost {
             case '/api/agents/37/history/first': return json([]);
             case '/api/agents/37/is-root': return json(true);
             case '/api/agents/37/session-name': return json({ name: 'Disconnect fixture session' });
-            case '/api/session-catalog/agents/37/subagents': return json({ children: [], parent: null });
+            case '/api/session-catalog/agents/37/subagents': {
+                const query = JSON.parse(init.body ?? '{}');
+                const children = query.metadataOnly || state.childName == null ? [] : [{
+                    agentId: 38, parentAgentId: 37, rootAgentId: 37, name: state.childName,
+                    cwd: { environmentId: 'fixture-internal-child', path: '/fixture-child' },
+                    providerConfig: { type: 'responses', providerId: 'fixture', model: 'fixture-model' },
+                    status: 'Idle', running: false, completionStatus: null, updatedAt: null, online: true,
+                }];
+                return json({ children, parent: null });
+            }
             case '/api/frontend-errors': return json('admitted');
-            case '/api/sessions/37/unarchive': return empty();
-            case '/api/agents/37/reopen': return json({ agentId: 37, reopened: true });
+            case '/api/sessions/37/unarchive': state.reopens++; return empty();
+            case '/api/agents/37/reopen': state.reopens++; return json({ agentId: 37, reopened: true });
             case '/api/agents/37/workspace': return json(cwd);
             case '/api/agents/37/history/state': return json({ type: 'empty' });
             case '/api/agents/37/history/count': return json(0);
@@ -665,6 +756,14 @@ private class SubscriptionHost : CloudBrowserHost {
         const g = state.generation;
         for (const [id, route] of g.subs) if (route === 'G12') emit(g, id, { newLineKey: 'enter' });
     };
+    state.publishChild = name => {
+        state.childName = name;
+        const g = state.generation;
+        if (g && !g.closed) {
+            const nonce = String(++state.nonce);
+            for (const [id, route] of g.subs) if (route === 'G87') emit(g, id, nonce);
+        }
+    };
     return state;
 }""")
 private external fun installSubscriptionFixture(): JsAny
@@ -677,6 +776,9 @@ private external fun disconnectSubscriptionFixture(state: JsAny)
 
 @JsFun("(state) => state.publish()")
 private external fun publishFixturePreferences(state: JsAny)
+
+@JsFun("(state, name) => state.publishChild(name)")
+private external fun publishFixtureChild(state: JsAny, name: String)
 
 @JsFun("(state) => state.restore()")
 private external fun restoreSubscriptionFixture(state: JsAny)

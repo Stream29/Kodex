@@ -24,7 +24,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val sessionCatalogContextMenuTest by testSuite {
-    test("secondaryClickOpensArchiveMenuAndRoutesArchive") {
+    test("secondaryClickOpensMenuAndRoutesSuccessfulCompletion") {
         val result = selectSessionCatalogMenu(
             entry = catalogRow(rootAgentId = AgentId(4), name = "Active"),
             moveDown = false,
@@ -33,13 +33,13 @@ val sessionCatalogContextMenuTest by testSuite {
             sendMouseEvent(MouseEvent(4, 0, MouseEvent.Type.Release))
         }
 
-        assertTrue("[Archive" in result.menuSnapshot, result.menuSnapshot)
+        assertTrue("[Complete as successful" in result.menuSnapshot, result.menuSnapshot)
         assertTrue("Delete" in result.menuSnapshot, result.menuSnapshot)
-        assertFalse("[Unarchive" in result.menuSnapshot, result.menuSnapshot)
+        assertFalse("[Reopen" in result.menuSnapshot, result.menuSnapshot)
         assertTrue("selection=archive" in result.selectionSnapshot, result.selectionSnapshot)
     }
 
-    test("shiftF10OpensUnarchiveMenuAndRoutesUnarchive") {
+    test("shiftF10OpensMenuAndRoutesReopen") {
         val result = selectSessionCatalogMenu(
             entry = catalogRow(
                 rootAgentId = AgentId(5),
@@ -56,9 +56,9 @@ val sessionCatalogContextMenuTest by testSuite {
             )
         }
 
-        assertTrue("[Unarchive" in result.menuSnapshot, result.menuSnapshot)
+        assertTrue("[Reopen" in result.menuSnapshot, result.menuSnapshot)
         assertTrue("Delete" in result.menuSnapshot, result.menuSnapshot)
-        assertFalse("[Archive" in result.menuSnapshot, result.menuSnapshot)
+        assertFalse("[Complete as successful" in result.menuSnapshot, result.menuSnapshot)
         assertTrue("selection=unarchive" in result.selectionSnapshot, result.selectionSnapshot)
     }
 
@@ -70,7 +70,7 @@ val sessionCatalogContextMenuTest by testSuite {
             sendKeyEvent(KeyboardEvent(codepoint = KeyboardEvent.Menu))
         }
 
-        assertTrue("[Archive" in result.menuSnapshot, result.menuSnapshot)
+        assertTrue("[Complete as successful" in result.menuSnapshot, result.menuSnapshot)
         assertTrue("Delete" in result.menuSnapshot, result.menuSnapshot)
         assertTrue("selection=delete" in result.selectionSnapshot, result.selectionSnapshot)
     }
@@ -90,8 +90,8 @@ private suspend fun selectSessionCatalogMenu(
     runMosaicTest {
         setContentAndSnapshot {
             io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-            TuiPopupHost(modifier = Modifier.width(48).height(6)) {
-                Column(modifier = Modifier.width(48).height(6)) {
+            TuiPopupHost(modifier = Modifier.width(58).height(14)) {
+                Column(modifier = Modifier.width(58).height(14)) {
                     SessionCatalogRow(
                         entry = entry,
                         maximumLabelColumns = 46,
@@ -111,13 +111,12 @@ private suspend fun selectSessionCatalogMenu(
                         updatedAt = "2026-09-08 10:02:03 UTC+08:00",
                         clickPosition = menuClickPosition,
                         onDismissRequest = { menuAnchor = null },
-                        onArchive = {
+                        deleteEnabled = true,
+                        onCopyId = null,
+                        copyIdLabel = "Copy session ID",
+                        onSetCompletion = { _, outcome ->
                             menuAnchor = null
-                            selection = "archive"
-                        },
-                        onUnarchive = {
-                            menuAnchor = null
-                            selection = "unarchive"
+                            selection = if (outcome == null) "unarchive" else "archive"
                         },
                         onDelete = {
                             menuAnchor = null
@@ -130,12 +129,13 @@ private suspend fun selectSessionCatalogMenu(
         }
 
         openMenu()
-        menuSnapshot = awaitSnapshotContaining(if (entry.archived) "Unarchive" else "Archive")
+        menuSnapshot = awaitSnapshotContaining(if (entry.archived) "[Reopen" else "[Complete as successful")
+        assertTrue("[${entry.title}" in menuSnapshot, menuSnapshot)
         assertTrue("Index: ${entry.displayId}" in menuSnapshot, menuSnapshot)
         assertTrue("Created at:" in menuSnapshot, menuSnapshot)
         assertTrue("Updated at:" in menuSnapshot, menuSnapshot)
         if (moveDown) {
-            sendKeyEvent(KeyboardEvent(KeyboardEvent.Down))
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.End))
             awaitSnapshot()
         }
         sendKeyEvent(KeyboardEvent(codepoint = 13))

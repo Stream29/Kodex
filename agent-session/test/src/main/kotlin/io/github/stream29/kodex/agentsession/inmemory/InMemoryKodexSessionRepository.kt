@@ -429,7 +429,7 @@ public class InMemoryKodexSessionRepository internal constructor(
         identity
     }
 
-    public suspend fun readAgentNeighborhood(agentId: AgentId): AgentNeighborhood? = locked {
+    public suspend fun readAgentNeighborhood(agentId: AgentId, metadataOnly: Boolean = false): AgentNeighborhood? = locked {
         val selected = store.agents[agentId]?.identity ?: return@locked null
         suspend fun SessionNode.summary(): StoredAgentSummary {
             val (cwd, provider) = storage.getExecutionBinding()
@@ -437,8 +437,12 @@ public class InMemoryKodexSessionRepository internal constructor(
             val name = if (identity.parentAgentId == null) sessionName
                 else if (latest >= 0) storage.getSettingsAtOrNull(latest)?.name else null
             return StoredAgentSummary(identity, name, cwd, provider,
-                storage.getCommitAtOrBefore(latest)?.createdAt)
+                storage.getCommitAtOrBefore(latest)?.createdAt,
+                storage.getCommitExact(0).firstOrNull()?.createdAt)
         }
+        if (metadataOnly) return@locked AgentNeighborhood(
+            emptyList(), store.agents[selected.parentAgentId]?.summary(), selected = store.agents[agentId]?.summary(),
+        )
         AgentNeighborhood(store.agents.values.filter { it.identity.parentAgentId == agentId }.map { it.summary() }
             .sortedWith(compareByDescending<StoredAgentSummary> { it.updatedAt }.thenByDescending { it.identity.agentId }),
             store.agents[selected.parentAgentId]?.summary())
@@ -459,7 +463,8 @@ public class InMemoryKodexSessionRepository internal constructor(
             val session = catalog[record.agentId] ?: return@mapNotNull null
             ManagedScheduleEntry(record).copy(
                 sessionName = session.name, cwd = session.cwd, environmentId = session.environmentId,
-                sessionArchived = session.archived, sessionRunning = session.running,
+                sessionCompletionStatus = session.completionStatus, sessionRunning = session.running,
+                createdAt = session.createdAt, updatedAt = session.updatedAt,
                 sessionHasPendingAsk = session.hasPendingAsk, environmentOnline = session.environmentOnline,
             )
         }

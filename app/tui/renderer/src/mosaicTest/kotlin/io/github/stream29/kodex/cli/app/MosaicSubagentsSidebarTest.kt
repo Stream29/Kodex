@@ -3,133 +3,182 @@ package io.github.stream29.kodex.cli.app
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import com.jakewharton.mosaic.layout.height
+import com.jakewharton.mosaic.layout.width
+import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.terminal.AnsiLevel
 import com.jakewharton.mosaic.terminal.KeyboardEvent
 import com.jakewharton.mosaic.terminal.MouseEvent
-import com.jakewharton.mosaic.testing.SnapshotStrategy
-import com.jakewharton.mosaic.testing.runMosaicTest
+import com.jakewharton.mosaic.terminal.Terminal
 import com.jakewharton.mosaic.testing.TestMosaic
+import com.jakewharton.mosaic.testing.runMosaicTest
+import com.jakewharton.mosaic.ui.Box
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.application.contract.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.app.application.contract.SubagentsSidebarState
+import io.github.stream29.kodex.app.application.contract.SubagentsSidebarViewModel
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionGroup
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
+import io.github.stream29.kodex.cli.components.TuiPopupHost
+import io.github.stream29.kodex.cli.sessioncatalog.catalogRow
+import io.github.stream29.kodex.cli.sessioncatalog.rememberMosaicSessionGroupsRenderer
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 val mosaicSubagentsSidebarTest by testSuite {
-    test("opens a child by pointer, then returns to the parent and collapses by keyboard") {
+    test("shares the task panel, admits only child rows, and routes menu, filters and pagination") {
         val root = AgentId(1)
-        val child = AgentId(2)
-        val row = SubagentSidebarRow(child, "Work #2", "/repo", null, false, true)
-        val initial = SubagentsSidebarState.Ready(root, null, listOf(SubagentSidebarGroup(SubagentGroupKind.Running, listOf(row))))
-        val destinations = mutableListOf<AgentId>()
+        val row = catalogRow(AgentId(2), "Child work", environmentId = "internal-host").copy(isChild = true)
+        val finished = catalogRow(AgentId(3), "Finished child", archived = true).copy(isChild = true)
+        val ready = SubagentsSidebarState.Ready(
+            root,
+            catalogRow(root, "Parent sentinel"),
+            listOf(TaskSessionGroup(TaskSessionStatus.Idle, listOf(row, finished))),
+            idleLimit = 45,
+            hiddenIdleCount = 4,
+        )
+        val model = SidebarFixture(ready)
+        val copies = mutableListOf<String>()
         var collapsed by mutableStateOf(false)
-        val vm = object : SubagentsSidebarViewModel {
-            override val state = MutableStateFlow<SubagentsSidebarState>(initial)
-            override fun setVisible(visible: Boolean) = Unit
-            override fun retry() = error("Unexpected retry")
-            override suspend fun activate(from: SubagentsSidebarState.Ready, target: AgentId): Boolean {
-                assertEquals(from, state.value)
-                destinations += target
-                state.value = if (target == child) {
-                    SubagentsSidebarState.Ready(child, row.copy(agentId = root, title = "Main"), emptyList())
-                } else initial
-                return true
-            }
-        }
         runMosaicTest {
-            val screen = setContentAndSnapshot {
-                if (collapsed) Text("Panel closed")
-                else MosaicSubagentsSidebar(vm, 30, 10, { collapsed = true }, { throw it })
+            state.size.value = Terminal.Size(84, 22)
+            setContentAndSnapshot {
+                TuiPopupHost(Modifier.width(84).height(22)) {
+                    if (collapsed) Text("Panel closed") else {
+                        val renderer = rememberMosaicSessionGroupsRenderer(32)
+                        Box(Modifier.width(32).height(22)) {
+                            MosaicSubagentsSidebar(model, 32, renderer, { collapsed = true }, { throw it }) {
+                                copies += terminalClipboardControlSequence(it.value.toString())
+                            }
+                        }
+                        renderer.Overlays()
+                    }
+                }
             }
-            assertTrue(screen.contains("Running (1)"), screen)
-            assertTrue(screen.contains("Completed"), screen)
-            assertTrue(screen.contains("/repo"), screen)
-            val childRow = screen.lineSequence().indexOfFirst { "Work #2" in it }
-            assertTrue(childRow >= 0)
-            sendMouseEvent(MouseEvent(2, childRow, MouseEvent.Type.Press, MouseEvent.Button.Left))
-            sendMouseEvent(MouseEvent(2, childRow, MouseEvent.Type.Release))
-            val childScreen = awaitSubagentsSnapshot("← Main")
-            assertTrue(childScreen.contains("No subagents yet"), childScreen)
-            withTimeoutOrNull(50) { awaitSnapshot() }
-            sendKeyEvent(KeyboardEvent(codepoint = 13))
-            awaitSubagentsSnapshot("Work #2")
-            assertEquals(listOf(child, root), destinations)
-            withTimeoutOrNull(50) { awaitSnapshot() }
-            sendKeyEvent(KeyboardEvent(codepoint = 27))
-            awaitSubagentsSnapshot("Panel closed")
+            val screen = subagentsScreen("Child work")
+            assertTrue("Idle (2)" in screen && "Unknown" in screen && "Completed" in screen, screen)
+            assertFalse("Parent sentinel" in screen || "internal-host" in screen, screen)
+            clickSubagent(screen, "Child work", MouseEvent.Button.Right)
+            val menu = subagentsScreen("Copy agent ID")
+            assertTrue("Agent #2" in menu && "Complete as failed" in menu, menu)
+            assertFalse("Rename" in menu || "Delete" in menu, menu)
+            clickSubagent(menu, "Copy agent ID")
+            subagentsScreen("Child work", absent = "Copy agent ID")
+            assertEquals(listOf("\u001B]52;c;Mg==\u0007"), copies)
+
+            clickSubagent(subagentsScreen("Child work"), "Child work", MouseEvent.Button.Right)
+            clickSubagent(subagentsScreen("Complete as failed"), "Complete as failed")
+            subagentsScreen("Child work", absent = "Complete as failed")
+            assertEquals(listOf<Pair<AgentId, AgentCompletionOutcome?>>(row.rootAgentId to AgentCompletionOutcome.Failure), model.completions)
+
+            clickSubagent(subagentsScreen("Child work"), "Child work")
+            subagentsScreen("Child work", ready = { model.opened.isNotEmpty() })
+            assertEquals(listOf(row.rootAgentId), model.opened)
+            clickSubagent(subagentsScreen("Show more (4)"), "Show more (4)")
+            clickSubagent(subagentsScreen("Show less"), "Show less")
+            assertEquals(listOf(true, false), model.pages)
+
+            clickSubagent(subagentsScreen("[…]"), "[…]")
+            val options = subagentsScreen("Show archived")
+            assertTrue("[x] Show archived" in options, options)
+            assertFalse("Show scheduled" in options, options)
+            clickSubagent(options, "Show archived")
+            subagentsScreen("Child work", absent = "Finished child")
+            assertFalse(model.showArchived.value)
+
+            clickSubagent(subagentsScreen("[—]"), "[—]")
+            subagentsScreen("Panel closed")
+            assertEquals(listOf(true, false), model.visibility)
         }
     }
 
-    test("keyboard ArrowDown and ArrowUp move monotonically across rows without jumping backwards") {
-        val root = AgentId(1)
-        val rows = listOf(
-            SubagentSidebarRow(AgentId(2), "Work #2", "/repo", null, false, false),
-            SubagentSidebarRow(AgentId(3), "Work #3", "/repo", null, false, false),
-            SubagentSidebarRow(AgentId(4), "Work #4", "/repo", null, false, false),
-        )
-        val initial = SubagentsSidebarState.Ready(
-            root, null, listOf(SubagentSidebarGroup(SubagentGroupKind.Running, rows)),
-        )
-        var activated by mutableStateOf<List<AgentId>>(emptyList())
-        val vm = object : SubagentsSidebarViewModel {
-            override val state = MutableStateFlow<SubagentsSidebarState>(initial)
-            override fun setVisible(visible: Boolean) = Unit
-            override fun retry() = error("Unexpected retry")
-            override suspend fun activate(from: SubagentsSidebarState.Ready, target: AgentId): Boolean {
-                activated = activated + target
-                return false
-            }
-        }
-        val ansiSnapshots = SnapshotStrategy { mosaic ->
-            mosaic.draw().render(AnsiLevel.TRUECOLOR, supportsKittyUnderlines = false)
-        }
-        fun focusedRow(label: String) = Regex("\u001B\\[(?:[0-9]+;)*7(?:;[0-9]+)*m${Regex.escape(label)}")
-        runMosaicTest(snapshotStrategy = ansiSnapshots) {
-            val screen = setContentAndSnapshot {
-                com.jakewharton.mosaic.ui.Column {
-                    MosaicSubagentsSidebar(vm, 30, 12, {}, { throw it })
-                    Text("activated=${activated.map(AgentId::value).joinToString(",")}")
+    test("renders retry without losing rows and keeps keyboard menu navigation available") {
+        val row = catalogRow(AgentId(2), "Child work").copy(isChild = true)
+        val model = SidebarFixture(SubagentsSidebarState.Ready(
+            AgentId(1), null, listOf(TaskSessionGroup(TaskSessionStatus.Idle, listOf(row))),
+            failure = SubagentsSidebarState.Failed("Read interrupted"),
+        ))
+        runMosaicTest {
+            state.size.value = Terminal.Size(84, 22)
+            setContentAndSnapshot {
+                TuiPopupHost(Modifier.width(84).height(22)) {
+                    val renderer = rememberMosaicSessionGroupsRenderer(32)
+                    MosaicSubagentsSidebar(model, 32, renderer, {}, { throw it })
+                    renderer.Overlays()
                 }
             }
-            assertTrue("Work #2" in screen && "Work #3" in screen && "Work #4" in screen, screen)
-            suspend fun awaitScreen(stage: String, match: (String) -> Boolean): String = withTimeout(2_000) {
-                var current = draw().render(AnsiLevel.TRUECOLOR, false)
-                while (!match(current)) {
-                    current = try {
-                        awaitSnapshot()
-                    } catch (e: kotlinx.coroutines.TimeoutCancellationException) {
-                        throw AssertionError("Timed out at $stage. Screen:\n$current", e)
-                    }
-                }
-                current
-            }
-            awaitScreen("initial [—]") { focusedRow("[—]").containsMatchIn(it) }
-            sendKeyEvent(KeyboardEvent(codepoint = 9))
-            awaitScreen("Tab 1 -> Work #2") { focusedRow("Work #2").containsMatchIn(it) }
-            sendKeyEvent(KeyboardEvent(codepoint = 9))
-            awaitScreen("Tab 2 -> Work #3") { focusedRow("Work #3").containsMatchIn(it) }
-            // Now focused on Work #3; ArrowDown must advance to Work #4 (never jump back to Work #2).
-            sendKeyEvent(KeyboardEvent(KeyboardEvent.Down))
-            awaitScreen("Down -> Work #4") { focusedRow("Work #4").containsMatchIn(it) }
-            sendKeyEvent(KeyboardEvent(codepoint = 13))
-            awaitScreen("Enter on Work #4") { "activated=4" in it }
-            assertEquals(listOf(AgentId(4)), activated)
-
-            sendKeyEvent(KeyboardEvent(KeyboardEvent.Up))
-            awaitScreen("Up -> Work #3") { focusedRow("Work #3").containsMatchIn(it) }
-            sendKeyEvent(KeyboardEvent(codepoint = 13))
-            awaitScreen("Enter on Work #3") { "activated=4,3" in it }
-            assertEquals(listOf(AgentId(4), AgentId(3)), activated)
+            val failed = subagentsScreen("Retry")
+            assertTrue("Read interrupted" in failed && "Child work" in failed, failed)
+            clickSubagent(failed, "Retry")
+            assertEquals(1, model.retries)
+            clickSubagent(subagentsScreen("Child work"), "Child work", MouseEvent.Button.Right)
+            subagentsScreen("Complete as successful")
+            sendKeyEvent(KeyboardEvent(KeyboardEvent.End))
+            withTimeoutOrNull(100) { awaitSnapshot() }
+            sendKeyEvent(KeyboardEvent(13))
+            subagentsScreen("Child work", absent = "Complete as failed")
+            assertEquals(listOf<Pair<AgentId, AgentCompletionOutcome?>>(row.rootAgentId to AgentCompletionOutcome.Failure), model.completions)
         }
     }
 }
 
-private suspend fun TestMosaic<String>.awaitSubagentsSnapshot(text: String): String = withTimeout(1_000) {
-    var screen = awaitSnapshot()
-    while (text !in screen) screen = awaitSnapshot()
-    screen
+private class SidebarFixture(private val ready: SubagentsSidebarState.Ready) : SubagentsSidebarViewModel {
+    override val state = MutableStateFlow<SubagentsSidebarState>(ready)
+    override val environments = MutableStateFlow(emptyList<EnvironmentDescriptor>())
+    override val showArchived = MutableStateFlow(true)
+    val visibility = mutableListOf<Boolean>()
+    val pages = mutableListOf<Boolean>()
+    val opened = mutableListOf<AgentId>()
+    val completions = mutableListOf<Pair<AgentId, AgentCompletionOutcome?>>()
+    var retries = 0
+    override fun setVisible(visible: Boolean) { visibility += visible }
+    override fun retry() { retries++ }
+    override fun setShowArchived(enabled: Boolean) {
+        showArchived.value = enabled
+        state.value = ready.copy(showArchived = enabled, groups = ready.groups.map { group ->
+            group.copy(rows = group.rows.filter { enabled || !it.archived })
+        })
+    }
+    override fun showMoreIdle() { pages += true }
+    override fun showLessIdle() { pages += false }
+    override fun toggleEnvironment(key: TaskEnvironmentKey) = error("Unexpected environment change: $key")
+    override suspend fun activate(from: SubagentsSidebarState.Ready, target: AgentId): Boolean {
+        assertEquals(from, state.value)
+        opened += target
+        return true
+    }
+    override suspend fun setCompletion(from: SubagentsSidebarState.Ready, target: AgentId, outcome: AgentCompletionOutcome?) {
+        assertEquals(from, state.value)
+        completions += target to outcome
+    }
+}
+
+private suspend fun TestMosaic<String>.clickSubagent(
+    screen: String, text: String, button: MouseEvent.Button = MouseEvent.Button.Left,
+) {
+    val row = screen.lines().indexOfFirst { text in it }
+    assertTrue(row >= 0, screen)
+    val column = screen.lines()[row].indexOf(text) + 1
+    sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Press, button))
+    withTimeoutOrNull(100) { awaitSnapshot() }
+    sendMouseEvent(MouseEvent(column, row, MouseEvent.Type.Release))
+    withTimeoutOrNull(100) { awaitSnapshot() }
+}
+
+private suspend fun TestMosaic<String>.subagentsScreen(
+    text: String, absent: String? = null, ready: () -> Boolean = { true },
+): String {
+    var screen = ""
+    repeat(10) {
+        screen = withTimeoutOrNull(100) { awaitSnapshot() } ?: draw().render(AnsiLevel.NONE, false)
+        if (text in screen && (absent == null || absent !in screen) && ready()) return screen
+    }
+    error("Expected '$text' without '$absent':\n$screen")
 }
