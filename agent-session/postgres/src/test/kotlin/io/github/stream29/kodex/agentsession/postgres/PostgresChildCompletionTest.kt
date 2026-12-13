@@ -6,30 +6,53 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.creat
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.get
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.reopenAgent
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.completionScopeKey
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.agentstorage.contract.TerminalCompletionPreemptedException
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentCompletion
+import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
+import io.github.stream29.kodex.agentstorage.postgres.hasTerminalCompletionGuard
 import io.github.stream29.kodex.agentstorage.postgres.markAgentCompletedInTransaction
+import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WakeupOutboxWorker
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.outboxReadyChannel
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeout
 import org.postgresql.PGConnection
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
 
 val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.RealTime }) {
     test("child completion, AskUser cancellation, delayed timeout deletion and notification commit or roll back together") {
@@ -140,4 +163,259 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
             }
         }
     }
+
+    test("cleanup, terminal guard and parent notification are committed atomically for a self-completing child") {
+        withIsolatedSessionPostgres { db ->
+            val (parent, child) = db.transaction {
+                val root = createRoot(CompletionCwd, CompletionProvider)
+                root to createChild(root, CompletionCwd, CompletionProvider).agentId
+            }
+            val storage = PostgresAgentStorage(db, child)
+            val pending = terminalAwait("self")
+            val at = storage.append(UnstableSnapshot(listOf(pending)))
+            val term = pending.terminalId
+            val key = "completion-guard:term:${child.value}:${term.value}"
+            db.transaction {
+                exec("ALTER TABLE pg_wakeup_outbox ADD CONSTRAINT reject_parent_completion CHECK (agent_id <> ${parent.value})")
+            }
+            assertFailsWith<PostgresFailure> {
+                db.transaction { markAgentCompletedInTransaction(child, AgentCompletionOutcome.Success, null, callerTerminalId = term) }
+            }
+            db.transaction {
+                assertFalse(assertNotNull(get(child)).completed)
+                assertFalse(hasTerminalCompletionGuard(child, term))
+                exec("ALTER TABLE pg_wakeup_outbox DROP CONSTRAINT reject_parent_completion")
+            }
+            assertTrue(db.cleanups(child).isEmpty())
+            db.transaction {
+                markAgentCompletedInTransaction(child, AgentCompletionOutcome.Success, null, callerTerminalId = term)
+                assertTrue(hasTerminalCompletionGuard(child, term))
+                assertEquals(
+                    """{"allowed_pending_keys":["${pending.completionScopeKey()}"],"completion_head_index":$at}""",
+                    exec("SELECT payload_json FROM pg_wakeup_outbox WHERE command_id = '$key'") { it.next(); it.getString(1) },
+                )
+                assertEquals(1, exec("SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id = ${parent.value}") {
+                    it.next(); it.getInt(1)
+                })
+            }
+            val cleanup = db.cleanups(child).single()
+            assertTrue(cleanup.fromCompletion && cleanup.includeAwaits)
+            assertEquals(term, cleanup.completedByTerminalId)
+            assertEquals(listOf(pending.completionScopeKey()), cleanup.allowedPendingKeys)
+            assertEquals(at, cleanup.completionHeadIndex)
+            assertEquals(storage.currentHead().revertClock, cleanup.targetEpoch)
+            storage.append(UnstableSnapshot(emptyList()))
+            db.transaction { assertFalse(hasTerminalCompletionGuard(child, term)) }
+        }
+    }
+
+    test("only ACP or an explicit caller queues cleanup for an empty timeline; StableError never does") {
+        withIsolatedSessionPostgres { db ->
+            val (idle, acp, failed, detached) = db.transaction {
+                listOf(
+                    createRoot(CompletionCwd, CompletionProvider),
+                    createRoot(CompletionCwd, AgentProviderConfig.Acp("fixture")),
+                    createRoot(CompletionCwd, CompletionProvider),
+                    createRoot(CompletionCwd, CompletionProvider),
+                )
+            }
+            val terminal = EnvironmentTerminalRef.random()
+            db.transaction {
+                markAgentCompletedInTransaction(idle, AgentCompletionOutcome.Success, null)
+                markAgentCompletedInTransaction(acp, AgentCompletionOutcome.Success, null)
+                markAgentCompletedInTransaction(detached, AgentCompletionOutcome.Success, null, callerTerminalId = terminal)
+            }
+            val failedStorage = PostgresAgentStorage(db, failed)
+            failedStorage.append(UnstableSnapshot(listOf(terminalAwait("failed"))))
+            failedStorage.append(StableError("failed"))
+            assertTrue(db.cleanups(idle).isEmpty())
+            assertTrue(db.cleanups(failed).isEmpty())
+            assertEquals(emptyList(), db.cleanups(acp).single().allowedPendingKeys)
+            assertEquals(terminal, db.cleanups(detached).single().completedByTerminalId)
+            db.transaction {
+                assertEquals(0, exec("SELECT count(*) FROM pg_wakeup_outbox WHERE command_id LIKE 'completion-guard:%'") {
+                    it.next(); it.getInt(1)
+                })
+            }
+        }
+    }
+
+    val terminalFenceCases = listOf(
+        Triple(false, false, false),
+        Triple(true, false, false),
+        Triple(true, true, false),
+        Triple(true, true, true),
+    )
+    for ((deliveredBeforeSettle, reopened, englishIcu) in terminalFenceCases) {
+        test("terminal fence rejects late settlement (delivered=$deliveredBeforeSettle, reopened=$reopened, englishIcu=$englishIcu)") {
+            withIsolatedSessionPostgres { db ->
+                if (englishIcu) db.transaction {
+                    exec("ALTER TABLE pg_wakeup_outbox ALTER COLUMN command_id TYPE text COLLATE \"en-US-x-icu\"")
+                }
+                val id = db.transaction { createRoot(CompletionCwd, CompletionProvider) }
+                val storage = PostgresAgentStorage(db, id)
+                val self = terminalAwait("self")
+                val sibling = terminalAwait("sibling")
+                storage.append(UnstableSnapshot(listOf(self, sibling)))
+                val frontier = storage.currentMainTrackFrontier()
+                val readOpen = CompletableDeferred<Unit>()
+                val resumeSettle = CompletableDeferred<Unit>()
+                coroutineScope {
+                    val lateSettlement = async {
+                        db.transaction {
+                            assertFalse(assertNotNull(get(id)).completed)
+                            assertFalse(hasTerminalCompletionGuard(id, self.terminalId))
+                        }
+                        readOpen.complete(Unit)
+                        resumeSettle.await()
+                        for (rejectIfCompleted in listOf(false, true)) {
+                            val failure = assertFailsWith<TerminalCompletionPreemptedException> {
+                                storage.settlePendingIfNotCompletedByTerminal(
+                                    frontier.revertClock, frontier.turnClock, self, completed = null,
+                                    rejectIfTerminalGuarded = self.terminalId, rejectIfCompleted = rejectIfCompleted,
+                                )
+                            }
+                            assertEquals(self.terminalId, failure.terminalId)
+                        }
+                    }
+                    readOpen.await()
+                    db.transaction {
+                        markAgentCompletedInTransaction(id, AgentCompletionOutcome.Success, null, callerTerminalId = self.terminalId)
+                    }
+                    if (reopened) db.transaction { assertTrue(reopenAgent(id)) }
+                    if (deliveredBeforeSettle) {
+                        val delivered = Channel<String>(1)
+                        val commandId = db.cleanups(id).single().commandId
+                        WakeupOutboxWorker(db, this, delivery = { delivered.send(it.commandId) }).use {
+                            assertEquals(commandId, withTimeout(5.seconds) { delivered.receive() })
+                            withTimeout(5.seconds) { while (db.cleanups(id).isNotEmpty()) delay(15.milliseconds) }
+                        }
+                    }
+                    val before = storage.currentHead()
+                    resumeSettle.complete(Unit)
+                    lateSettlement.await()
+                    assertEquals(before, storage.currentHead())
+                    if (!reopened) {
+                        assertFailsWith<TerminalCompletionPreemptedException> {
+                            storage.settlePendingIfNotCompletedByTerminal(
+                                frontier.revertClock, frontier.turnClock, sibling, completed = null,
+                                rejectIfTerminalGuarded = sibling.terminalId, rejectIfCompleted = true,
+                            )
+                        }
+                    }
+                    // A different terminal is not fenced by self's guard.
+                    storage.settlePendingIfNotCompletedByTerminal(
+                        frontier.revertClock, frontier.turnClock, sibling, completed = null,
+                        rejectIfTerminalGuarded = sibling.terminalId,
+                    )
+                    storage.settlePendingIfAt(frontier.revertClock, frontier.turnClock, self, completed = null)
+                    db.transaction { assertFalse(hasTerminalCompletionGuard(id, self.terminalId)) }
+                }
+            }
+        }
+    }
+
+    for (reopened in listOf(false, true)) {
+        test("revert renews self-terminal cleanup and only retains sibling authorization while completed (reopened=$reopened)") {
+            withIsolatedSessionPostgres { db ->
+                val id = db.transaction { createRoot(CompletionCwd, CompletionProvider) }
+                val storage = PostgresAgentStorage(db, id)
+                val self = terminalAwait("self")
+                val sibling = terminalAwait("sibling")
+                val at = storage.append(UnstableSnapshot(listOf(self, sibling)))
+                storage.createAskUser(RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Question", "Proceed?"))))
+                db.transaction {
+                    markAgentCompletedInTransaction(id, AgentCompletionOutcome.Success, null, callerTerminalId = self.terminalId)
+                    if (reopened) assertTrue(reopenAgent(id))
+                }
+                val head = storage.rewind(at)
+                val cleanup = db.cleanups(id).single { it.targetEpoch == head.revertClock }
+                assertEquals(self.terminalId, cleanup.completedByTerminalId)
+                assertEquals(head.headIndex, cleanup.completionHeadIndex)
+                assertEquals(
+                    if (reopened) emptyList() else listOf(self.completionScopeKey(), sibling.completionScopeKey()).sorted(),
+                    cleanup.allowedPendingKeys,
+                )
+                db.transaction { assertTrue(hasTerminalCompletionGuard(id, self.terminalId)) }
+                storage.rewind(-1)
+                db.transaction { assertFalse(hasTerminalCompletionGuard(id, self.terminalId)) }
+                assertEquals(2, db.cleanups(id).size)
+            }
+        }
+    }
+
+    test("revert renews a pending guard for a detached caller but not a reused call ID from an earlier round") {
+        withIsolatedSessionPostgres { db ->
+            val id = db.transaction { createRoot(CompletionCwd, CompletionProvider) }
+            val storage = PostgresAgentStorage(db, id)
+            val sibling = terminalAwait("sibling")
+            val oldRound = PendingSpawnTerminal("reused", arguments = CompletionArguments)
+            val prior = storage.append(UnstableSnapshot(listOf(sibling, oldRound)))
+            storage.append(UnstableSnapshot(listOf(sibling)))
+            val surviving = storage.append(UnstableSnapshot(listOf(sibling, oldRound)))
+            storage.createAskUser(RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Question", "Proceed?"))))
+            // A not-yet-spawned terminal conservatively gives the caller a term guard; reverting
+            // this detached caller must convert it to a pending guard when only authorized work survives.
+            val detached = EnvironmentTerminalRef.random()
+            db.transaction {
+                markAgentCompletedInTransaction(id, AgentCompletionOutcome.Success, null, callerTerminalId = detached)
+                assertTrue(hasTerminalCompletionGuard(id, detached))
+            }
+            val rewind = storage.rewind(surviving)
+            assertNull(db.cleanups(id).single { it.targetEpoch == rewind.revertClock }.completedByTerminalId)
+            db.transaction { assertFalse(hasTerminalCompletionGuard(id, detached)) }
+            val older = storage.rewind(prior)
+            assertEquals(listOf(sibling.completionScopeKey()), db.cleanups(id).single { it.targetEpoch == older.revertClock }.allowedPendingKeys)
+        }
+    }
+
+    test("a detached caller with only terminal awaits records a pending guard and reopen removes it") {
+        withIsolatedSessionPostgres { db ->
+            val id = db.transaction { createRoot(CompletionCwd, CompletionProvider) }
+            val storage = PostgresAgentStorage(db, id)
+            val sibling = terminalAwait("sibling")
+            val at = storage.append(UnstableSnapshot(listOf(sibling)))
+            val detached = EnvironmentTerminalRef.random()
+            db.transaction {
+                markAgentCompletedInTransaction(id, AgentCompletionOutcome.Success, null, callerTerminalId = detached)
+                assertFalse(hasTerminalCompletionGuard(id, detached))
+            }
+            val head = storage.rewind(at)
+            val renewed = db.cleanups(id).single { it.targetEpoch == head.revertClock }
+            assertNull(renewed.completedByTerminalId)
+            assertEquals(listOf(sibling.completionScopeKey()), renewed.allowedPendingKeys)
+            db.transaction { assertTrue(reopenAgent(id)) }
+            storage.rewind(at)
+            assertEquals(2, db.cleanups(id).size)
+        }
+    }
+}
+
+private val CompletionCwd = AgentCwd("daemon", "/completion")
+private val CompletionProvider = AgentProviderConfig.Responses("fixture", OpenAiModelId("test"))
+private val CompletionArguments = SpawnTerminalArguments("true", "complete", 1)
+
+private fun terminalAwait(callId: String) = PendingSpawnTerminalAwait(
+    callId, arguments = CompletionArguments, terminalId = EnvironmentTerminalRef.random(),
+    startedAt = Instant.parse("2026-01-01T00:00:00Z"), timeoutAt = Instant.parse("2040-01-01T00:00:00Z"),
+)
+
+private suspend fun PostgresAgentStorage.append(vararg commits: AgentCommit): Int {
+    val frontier = currentMainTrackFrontier()
+    return commitIfAt(frontier.revertClock, frontier.turnClock, null, commits.toList())
+}
+
+private suspend fun PostgresAgentStorage.rewind(index: Int) =
+    currentMainTrackFrontier().let { revertTo(it.revertClock, it.turnClock, index) }
+
+private fun PostgresDatabase.cleanups(agentId: AgentId): List<TurnControl.ClearPending> = transaction {
+    checkNotNull(exec(
+        "SELECT payload_json FROM pg_wakeup_outbox WHERE agent_id = ${agentId.value} AND command_id LIKE 'complete-clear-pending:%'",
+    ) { rows ->
+        buildList {
+            while (rows.next()) add(assertIs<TurnControl.ClearPending>(
+                TurnControlJson.decodeFromString(TurnControl.serializer(), rows.getString(1)),
+            ))
+        }
+    })
 }

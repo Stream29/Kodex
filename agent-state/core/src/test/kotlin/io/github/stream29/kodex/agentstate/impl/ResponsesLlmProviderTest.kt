@@ -2,6 +2,7 @@ package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentcontext.prefix.renderSubagentCompletionRequiredPrompt
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
@@ -30,6 +31,7 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.OpenAiClient
@@ -290,7 +292,7 @@ val responsesLlmProviderTest by testSuite {
                     }
                     host.leadingControl.value = control
                     assertEquals(!reconfigure, host.hasValidLeadingSteer())
-                    assertEquals(RequestFinish.Continue, result.await())
+                    assertEquals(RequestFinish.Preempted, result.await())
                     assertTrue(cancelled.isCompleted, "requestLlm must join the cancelled stream")
                     assertEquals(control, host.leadingControl.value, "preemption does not consume the control")
                 }
@@ -309,7 +311,7 @@ val responsesLlmProviderTest by testSuite {
         mockOpenAiClient {
             createResponse { _ -> error("Must not open an HTTP stream when reconfiguration is already pending") }
         }.use { client ->
-            assertEquals(RequestFinish.Continue, ResponsesLlmProvider(client).requestLlm(host, host.turn()) { emptyList() })
+            assertEquals(RequestFinish.Preempted, ResponsesLlmProvider(client).requestLlm(host, host.turn()) { emptyList() })
         }
         assertTrue(host.streams.isEmpty())
     }
@@ -443,6 +445,109 @@ val responsesLlmProviderTest by testSuite {
             assertEquals(RequestFinish.Finish, ResponsesLlmProvider(client).requestLlm(host, host.turn()) { emptyList() })
         }
         assertEquals(before, host.currentFrontier())
+    }
+
+    for (store in listOf(false, true)) {
+        val reasoning = ResponseItem.Reasoning(
+            summary = listOf(ReasoningItemReasoningSummary.SummaryText("Prior reasoning")),
+            encryptedContent = "opaque-reasoning",
+        )
+        val promptText = renderSubagentCompletionRequiredPrompt(isAcp = false)
+        val completionPrompt = ResponseItem.Message(
+            role = MessageRole.User,
+            content = listOf(ContentItem.InputText(promptText)),
+        )
+        val prefix = ResponseItem.Message(role = MessageRole.Developer, content = listOf(ContentItem.InputText("prefix")))
+
+        for ((scenario, output, phase) in listOf(
+            Triple("a final answer", listOf(answer), AgentState.AssistantFinal),
+            Triple("reasoning only", listOf(reasoning), AgentState.AssistantCommentary),
+            Triple("empty output", emptyList(), AgentState.UserMessage),
+        )) {
+            test("completion recovery after $scenario appends sampling-only input (store=$store)") {
+                assertContains(promptText, "`await_event`")
+                assertFalse("`kodex event await`" in promptText)
+                val host = ResponsesTestHost.open()
+                host.append(user)
+                val requests = mutableListOf<ResponsesApiRequest>()
+                mockOpenAiClient {
+                    createResponse { request ->
+                        requests += request
+                        val response = when (requests.size) {
+                            1 -> Response(id = "initial", output = output)
+                            2 -> Response(id = "recovered")
+                            3 -> Response(id = "follow-up", endTurn = false)
+                            else -> error("Unexpected sample")
+                        }
+                        flowOf(ResponsesStreamEvent.Completed(response))
+                    }
+                }.use { client ->
+                    val provider = ResponsesLlmProvider(client, storeResponses = store)
+                    assertEquals(RequestFinish.Finish, provider.requestLlm(host, host.turn()) { listOf(prefix) })
+                    val frontier = host.currentFrontier()
+                    assertEquals(phase, host.storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex))
+                    val recovery = host.turn().copy(resumeReason = ResumeReason.SubagentCompletionRequired)
+                    assertEquals(RequestFinish.Finish, provider.requestLlm(host, recovery) { listOf(prefix) })
+                    assertEquals(listOf(user), host.records(AgentCommitType.UserMessage))
+
+                    val followUp = StableUserMessage(listOf(ContentItem.InputText("Fresh input")))
+                    host.append(followUp)
+                    val freshTurn = host.turn().copy(inputs = listOf(followUp), resumeReason = recovery.resumeReason)
+                    assertEquals(
+                        RequestFinish.Continue,
+                        provider.requestLlm(host, freshTurn) { listOf(prefix) },
+                    )
+                    assertEquals(listOf(user, followUp), host.records(AgentCommitType.UserMessage))
+
+                    val (initial, recovered, fresh) = requests
+                    val fullHistory = listOf(prefix) + user.toResponseHistoryItems() + output
+                    assertEquals(listOf(prefix) + user.toResponseHistoryItems(), initial.input)
+                    assertEquals(if (store) "initial" else null, recovered.previousResponseId)
+                    assertEquals((if (store) emptyList() else fullHistory) + completionPrompt, recovered.input)
+                    // Stored upstream responses can retain the prompt in their chain, but it is never replayed locally.
+                    assertEquals(if (store) "recovered" else null, fresh.previousResponseId)
+                    assertEquals(
+                        (if (store) emptyList() else fullHistory) + followUp.toResponseHistoryItems(),
+                        fresh.input,
+                    )
+                    assertTrue(requests.all { it.store == store })
+                }
+            }
+        }
+
+        test("completion recovery leaves proactive auto-compaction input free of the prompt (store=$store)") {
+            val host = ResponsesTestHost.open()
+            host.append(user, StableAssistantMessage(answer.content, phase = MessagePhase.FinalAnswer))
+            host.append(LlmRequestMeta.Usage(totalTokens = 2_000), host.continuation("prior"))
+            val checkpoint = ResponseItem.Compaction(encryptedContent = "checkpoint")
+            val calls = mutableListOf<String>()
+            mockOpenAiClient {
+                createRemoteCompactionV2Response { request ->
+                    calls += "compact"
+                    assertNull(request.previousResponseId)
+                    assertEquals(user.toResponseHistoryItems() + answer + ResponseItem.CompactionTrigger, request.input)
+                    RemoteCompactionV2Response(checkpoint, null)
+                }
+                createResponse { request ->
+                    calls += "sample"
+                    assertEquals(store, request.store)
+                    assertNull(request.previousResponseId)
+                    assertEquals(listOf(checkpoint, completionPrompt), request.input.takeLast(2))
+                    assertEquals(1, request.input.count { it == completionPrompt })
+                    flowOf(ResponsesStreamEvent.Completed(Response(id = "recovered")))
+                }
+            }.use { client ->
+                val provider = ResponsesLlmProvider(
+                    client, storeResponses = store, contextBudgetTokens = { _, _ -> 1_000L },
+                )
+                val recovery = host.turn().copy(resumeReason = ResumeReason.SubagentCompletionRequired)
+                assertEquals(RequestFinish.Finish, provider.requestLlm(host, recovery) { listOf(prefix) })
+            }
+            assertEquals(listOf("compact", "sample"), calls)
+            assertEquals(listOf(user), host.records(AgentCommitType.UserMessage))
+            val recorded = assertIs<StableContextCompaction>(host.records(AgentCommitType.CompactionReplay).single())
+            assertEquals(listOf(user), recorded.retainedItems.filterIsInstance<StableUserMessage>())
+        }
     }
 
     test("response metadata stores measured TTFT separately from elapsed time and preserves unknown TTFT") {

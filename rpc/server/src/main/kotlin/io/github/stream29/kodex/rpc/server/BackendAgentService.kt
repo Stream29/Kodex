@@ -14,11 +14,9 @@ import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -27,9 +25,7 @@ import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.StopResult
-import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -56,6 +52,7 @@ import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
@@ -74,7 +71,7 @@ import kotlin.time.Clock
 public class BackendAgentService internal constructor(
     private val sessions: SessionApplicationService,
     private val turnStore: TurnStore,
-    private val controls: AgentControlSubmission,
+    controls: AgentControlSubmission,
     answerTransaction: AskUserAnswerTransaction,
     streaming: StreamingContentReader,
     private val invocations: AgentInvocationVerifier,
@@ -220,7 +217,15 @@ public class BackendAgentService internal constructor(
 
     override suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult = subagents.spawn(request)
 
-    override suspend fun completeAgent(agentId: AgentId, request: BusinessRequests.CompleteAgent): AgentCompletionReceipt {
+    override suspend fun completeAgent(agentId: AgentId, request: BusinessRequests.CompleteAgent): AgentCompletionReceipt =
+        completeAgent(agentId, request, callerTerminalId = null)
+
+    /** Server-only ingress for a terminal identity established by CLI authentication. */
+    public suspend fun completeAgent(
+        agentId: AgentId,
+        request: BusinessRequests.CompleteAgent,
+        callerTerminalId: EnvironmentTerminalRef? = null,
+    ): AgentCompletionReceipt {
         access.record(agentId)
         invocations.requireLive(agentId, request.expectedInvocationId)
         val reason = request.reason
@@ -228,40 +233,16 @@ public class BackendAgentService internal constructor(
             "A completion reason is only valid for failure and must not contain NUL."
         }
         return withContext(NonCancellable) {
-            val completion = sessions.completeAgent(agentId, request.outcome, reason)
-            val receipt = AgentCompletionReceipt(agentId, completion.outcome)
+            val completion = sessions.completeAgent(agentId, request.outcome, reason, callerTerminalId)
             if (completion.askUsersCancelled) {
-                sessions.getAgentStorage(agentId)?.let { turnStore.publishDurableHead(agentId, it) }
-            }
-            if (turnStore.getTurnState(agentId) == TurnState.NotActive) {
                 try {
-                    acp?.closeAgent(agentId)
+                    sessions.getAgentStorage(agentId)?.let { turnStore.publishDurableHead(agentId, it) }
                 } catch (failure: Exception) {
-                    // Completion already committed. A retirement failure must not turn it into a rejection.
-                    AgentEffectsLogger.warn(failure) { "Could not retire the ACP bridge for completed Agent $agentId." }
-                }
-                val storage = sessions.getAgentStorage(agentId) ?: return@withContext receipt
-                val frontier = storage.currentMainTrackFrontier()
-                if (frontier.mainTrackIndex < 0) return@withContext receipt
-                val pending = try {
-                    storage.getLastCommitsIn(
-                        0..frontier.mainTrackIndex, AgentCommitType.UnstableTypes, limit = 1,
-                        expectedRevertClock = frontier.revertClock,
-                    ).singleOrNull()?.commit as? UnstableSnapshot
-                } catch (_: RevertClockMismatchException) {
-                    // A concurrent revert superseded this cleanup boundary.
-                    return@withContext receipt
-                }
-                if (!pending?.events.isNullOrEmpty()) {
-                    val admission = controls.submitControl(agentId, TurnControl.ClearPending(
-                        commandId = "complete-clear-pending:${agentId.value}:${frontier.revertClock.value}:${frontier.mainTrackIndex}",
-                        targetEpoch = frontier.revertClock,
-                        includeAwaits = true,
-                    ))
-                    check(admission == ControlAdmission.Accepted) { "Completion cleanup command ID collision." }
+                    // Completion is durable; failures while finding or publishing the head cannot reject it.
+                    AgentEffectsLogger.warn(failure) { "Could not notify head readers for completed Agent $agentId." }
                 }
             }
-            receipt
+            AgentCompletionReceipt(agentId, completion.outcome)
         }
     }
 

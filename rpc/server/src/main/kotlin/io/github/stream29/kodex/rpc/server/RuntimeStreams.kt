@@ -3,6 +3,7 @@ package io.github.stream29.kodex.rpc.server
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
@@ -55,7 +56,19 @@ internal class RuntimeStreams(
     }
 
     fun turnState(agentId: AgentId) = observe(agentId) { turns.subscribeTurnState(agentId) }
-    fun controls(agentId: AgentId) = observe(agentId) { turns.subscribeControls(agentId) }
+    // A52 exposes the public queue shape, not the completion transaction's cleanup authorization.
+    fun controls(agentId: AgentId) = observe(agentId) {
+        turns.subscribeControls(agentId).map { snapshot ->
+            snapshot.copy(commands = snapshot.commands.map { control ->
+                if (control is TurnControl.ClearPending) control.copy(
+                    completedByTerminalId = null,
+                    fromCompletion = false,
+                    allowedPendingKeys = null,
+                    completionHeadIndex = null,
+                ) else control
+            })
+        }
+    }
     fun errors(agentId: AgentId) = observe(agentId) { turns.subscribeTurnErrors(agentId) }
     fun content(agentId: AgentId, cursor: StreamingCursor) = observe(agentId) { streaming.follow(agentId, cursor) }
 

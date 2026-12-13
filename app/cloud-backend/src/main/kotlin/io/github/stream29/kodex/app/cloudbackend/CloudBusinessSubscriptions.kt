@@ -4,8 +4,8 @@ import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.BusinessSseInFlightBytes
 import io.github.stream29.kodex.rpc.contract.http.BusinessHttpRoute
-import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
+import io.github.stream29.kodex.rpc.server.BackendAgentService
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -264,7 +264,7 @@ internal class BusinessSubscriptionStopped(val reason: BusinessSubscriptionEnd, 
  * The stateless service owns the durable Head and TurnStore reads; its content source is
  * [RedisStreamingStore.follow]. T20 installs this adapter when it cuts over the route registry.
  */
-internal fun CloudBusinessRoutes.registerStatelessAgentSubscriptions(business: StatelessAgentBusiness) {
+internal fun CloudBusinessRoutes.registerStatelessAgentSubscriptions(business: BackendAgentService) {
     statelessStream(StatelessAgentRoutes.headChanges) { p, _ -> business.observeHead(p.agentId) }
     statelessStream(StatelessAgentRoutes.turnState) { p, _ -> business.observeTurnState(p.agentId) }
     statelessStream(StatelessAgentRoutes.controlsSnapshot) { p, _ -> business.observeControlsSnapshot(p.agentId) }

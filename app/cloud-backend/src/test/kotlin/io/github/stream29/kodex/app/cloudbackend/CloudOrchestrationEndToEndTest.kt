@@ -841,17 +841,29 @@ val cloudAcpNewSessionTest by testSuite(
                                 val spawned = assertIs<SessionSpawnResult.Created>(api.global.spawnSession(spawn.copy(providerConfig = selection)))
                                 assertEquals(AgentProviderConfig.Acp(configured.id, expected), ctx.readRunner(spawned.rootAgentId).providerConfig)
                                 val spawnedChild = assertIs<SubagentSpawnResult.Created>(ctx.services.agent.spawnSubagent(child.copy(providerConfig = selection)))
-                                val childPrompt = peer.requests.receive()
+                                var childPrompt = peer.requests.receive()
+                                while (childPrompt.method == "session/cancel") childPrompt = peer.requests.receive()
                                 assertEquals("session/prompt", childPrompt.method)
                                 assertEquals(listOf("delegated"), childPrompt.texts)
                                 assertTrue(childPrompt.sessionId != parentPrompt.sessionId)
                                 val runner = assertIs<AgentRunnerSettings.Acp>(ctx.readRunner(spawnedChild.agentId))
                                 assertEquals(AgentProviderConfig.Acp(configured.id, expected), runner.providerConfig)
+                                api.turns.completeAgent(spawnedChild.agentId, BusinessRequests.CompleteAgent())
                                 peer.finish(childPrompt)
                                 api.turns.observeTurnState(spawnedChild.agentId).first { it == TurnState.NotActive }
                             }
                             peer.finish(parentPrompt)
-                            api.turns.observeTurnState(root).first { it == TurnState.NotActive }
+                            val drainRoot = launch {
+                                while (true) {
+                                    val req = peer.requests.receive()
+                                    if (req.method == "session/prompt") peer.finish(req)
+                                }
+                            }
+                            try {
+                                api.turns.observeTurnState(root).first { it == TurnState.NotActive }
+                            } finally {
+                                drainRoot.cancelAndJoin()
+                            }
                             val previousHead = api.turns.getHead(builtIn)
                             switch(configured.id)
                             api.turns.observeHead(builtIn).first { it.headIndex > previousHead.headIndex }
@@ -942,15 +954,34 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                                 .map { it.jsonObject.getValue("text").jsonPrimitive.content }
                             assertContains(userText, task)
 
+                            val final = withTimeout(15.seconds) {
+                                api.turns.observeHead(child).first { head ->
+                                    childStorage.getCommitsIn(
+                                        0..head.headIndex, setOf(AgentCommitType.AssistantMessageFinal),
+                                    ).isNotEmpty()
+                                }
+                                childStorage.getCommitsIn(
+                                    0..childStorage.latestIndex(), setOf(AgentCommitType.AssistantMessageFinal),
+                                ).first()
+                            }
+                            api.turns.completeAgent(child, BusinessRequests.CompleteAgent())
                             api.turns.observeTurnState(child).first { it == TurnState.NotActive }
-                            val final = childStorage.getCommitsIn(
-                                0..childStorage.latestIndex(), setOf(AgentCommitType.AssistantMessageFinal),
-                            ).single()
                             assertEquals(listOf(ContentItem.OutputText("完成")), assertIs<StableAssistantMessage>(final.commit).content)
+                            api.turns.completeAgent(parent, BusinessRequests.CompleteAgent())
                             peer.finish(parentPrompt)
-                            peer.finish(rootPrompt)
                             api.turns.observeTurnState(parent).first { it == TurnState.NotActive }
-                            api.turns.observeTurnState(root).first { it == TurnState.NotActive }
+                            peer.finish(rootPrompt)
+                            val drainRoot = launch {
+                                while (true) {
+                                    val req = peer.requests.receive()
+                                    if (req.method == "session/prompt") peer.finish(req)
+                                }
+                            }
+                            try {
+                                api.turns.observeTurnState(root).first { it == TurnState.NotActive }
+                            } finally {
+                                drainRoot.cancelAndJoin()
+                            }
                         }
                     }
                 }

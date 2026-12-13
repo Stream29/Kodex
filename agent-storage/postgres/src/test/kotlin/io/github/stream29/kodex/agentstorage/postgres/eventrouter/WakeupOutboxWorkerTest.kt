@@ -26,6 +26,7 @@ import java.time.OffsetDateTime
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
@@ -77,6 +78,30 @@ private suspend fun PostgresDatabase.waitUntilEmpty() = withTimeout(5.seconds) {
 }
 
 val wakeupOutboxWorkerTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("completion guards never enter due claims or future scheduling") {
+        withIsolatedPostgresDatabaseSuspend { db ->
+            db.seed()
+            val now = Clock.System.now()
+            val dueGuard = "completion-guard:pending:12"
+            val futureGuard = "completion-guard:term:12:future"
+            db.enqueue(dueGuard, now - 1.seconds)
+            db.enqueue(futureGuard, now + 60.seconds)
+            db.enqueue("probe", now - 1.seconds)
+            db.jdbcDataSource.connection.use { assertNull(it.nextFutureDelay()) }
+            val delivered = Channel<String>(Channel.UNLIMITED)
+            coroutineScope {
+                WakeupOutboxWorker(db, this, { delivered.send(it.commandId) }).use {
+                    assertEquals("probe", withTimeout(5.seconds) { delivered.receive() })
+                    withTimeout(5.seconds) {
+                        while (db.wakeups().any { it.commandId == "probe" }) delay(15.milliseconds)
+                    }
+                    assertEquals(listOf(dueGuard, futureGuard), db.wakeups().map { it.commandId })
+                    assertTrue(delivered.tryReceive().isFailure)
+                }
+            }
+        }
+    }
+
     test("await timeout writes deduplicate and follow replacement, settlement, and revert") {
         withIsolatedPostgresDatabaseSuspend { db ->
             db.seed()

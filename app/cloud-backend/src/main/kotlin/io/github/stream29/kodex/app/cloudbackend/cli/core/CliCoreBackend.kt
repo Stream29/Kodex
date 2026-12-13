@@ -169,6 +169,7 @@ internal interface CliCoreBackend {
     suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult
     suspend fun completeAgent(
         agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?, expectedInvocationId: String?,
+        callerTerminalId: EnvironmentTerminalRef?,
     ): AgentCompletionReceipt
     suspend fun reopenAgent(agentId: AgentId): AgentReopenReceipt
     suspend fun forkAgent(agentId: AgentId): AgentId

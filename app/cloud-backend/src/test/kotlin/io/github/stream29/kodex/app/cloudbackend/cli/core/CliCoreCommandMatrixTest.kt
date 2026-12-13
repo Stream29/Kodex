@@ -417,6 +417,30 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         assertTrue(clearResult["accepted"]?.jsonPrimitive?.boolean == true)
     }
 
+    test("agent complete forwards the terminal only for its own Agent") {
+        val fake = FakeCliCoreBackend()
+        val engine = createCliCoreEngine(fake)
+        val acp = FakeCliCoreBackend.SampleHost
+        val terminalId = FakeCliCoreBackend.SampleTerminalRef
+        val shell = acp.copy(connectionGeneration = null, terminalId = terminalId)
+        val command = listOf("agent", "complete", "--success")
+
+        suspend fun checkCompletion(context: CliContext, target: AgentId, invocation: String?, terminal: EnvironmentTerminalRef?) {
+            assertEquals(0, assertIs<CliResult.Text>(engine.execute(context)).exitCode)
+            assertEquals(target to invocation, fake.lastCompleteCall)
+            assertEquals(terminal, fake.lastCompletionTerminal)
+        }
+
+        checkCompletion(agentContext(shell, command), shell.agentId, shell.invocationId, terminalId)
+        checkCompletion(
+            agentContext(shell, command + listOf("--agent", shell.agentId.value.toString())),
+            shell.agentId, shell.invocationId, terminalId,
+        )
+        checkCompletion(agentContext(shell, command + listOf("--agent", "21")), AgentId(21), null, null)
+        checkCompletion(agentContext(acp, command), acp.agentId, acp.invocationId, null)
+        checkCompletion(operatorContext(command, agentHeader = "7", invocationHeader = "claimed"), AgentId(7), "claimed", null)
+    }
+
     test("acp, mcp non-oauth, provider non-oauth, settings, hook, and search commands execute end-to-end") {
         val fake = FakeCliCoreBackend()
         val engine = createCliCoreEngine(fake)
@@ -1098,12 +1122,15 @@ internal class FakeCliCoreBackend : CliCoreBackend {
     override suspend fun stopAgentTurn(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult = StopResult.Requested
 
     var lastCompletionReason: String? = null
+    var lastCompletionTerminal: EnvironmentTerminalRef? = null
 
     override suspend fun completeAgent(
         agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?, expectedInvocationId: String?,
+        callerTerminalId: EnvironmentTerminalRef?,
     ): AgentCompletionReceipt {
         lastCompleteCall = agentId to expectedInvocationId
         lastCompletionReason = reason
+        lastCompletionTerminal = callerTerminalId
         return AgentCompletionReceipt(agentId, outcome)
     }
 

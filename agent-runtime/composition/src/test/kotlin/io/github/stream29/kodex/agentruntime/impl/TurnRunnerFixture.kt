@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentsession.contract.AcpProviderFactory
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
@@ -12,6 +13,7 @@ import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -91,6 +93,10 @@ internal fun runtimeForTest(
     execClient: SpawnTerminalClient = NoopSpawnTerminalClient,
     reconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
     loadAgentPath: (suspend (AgentId) -> List<Int>)? = null,
+    isSubagent: Boolean = false,
+    readCompletionStatus: (suspend (AgentId) -> AgentCompletionOutcome?)? = null,
+    hasPendingCompletionForTerminal: (suspend (AgentId, EnvironmentTerminalRef) -> Boolean)? = null,
+    acpBridgeRegistry: AcpBridgeRegistry? = null,
 ) = KodexAgentState(storage, { _, _ -> error("No AskUser answer expected.") }).buildMasterAgentRuntime(
     dependencies = KodexAgentDependencies(
         client = client,
@@ -100,12 +106,16 @@ internal fun runtimeForTest(
         clock = clock,
         acpProviderFactory = acpFactory,
         loadAgentPath = loadAgentPath,
+        readCompletionStatus = readCompletionStatus,
+        hasPendingCompletionForTerminal = hasPendingCompletionForTerminal,
     ),
     turnStore = store,
     responsesProvider = provider,
     streamPublisher = publisher,
     recoverInterruptedTurns = recoverInterrupted,
     executionReconfigureHooks = reconfigureHooks,
+    acpBridgeRegistry = acpBridgeRegistry,
+    isSubagent = isSubagent,
 )
 
 internal suspend fun <T> CoroutineScope.fixture(
@@ -120,6 +130,10 @@ internal suspend fun <T> CoroutineScope.fixture(
     reconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
     acpFactory: AcpProviderFactory? = null,
     onWakeup: ((AgentId) -> Unit)? = null,
+    isSubagent: Boolean = false,
+    readCompletionStatus: (suspend (AgentId) -> AgentCompletionOutcome?)? = null,
+    hasPendingCompletionForTerminal: (suspend (AgentId, EnvironmentTerminalRef) -> Boolean)? = null,
+    acpBridgeRegistry: AcpBridgeRegistry? = null,
     block: suspend (RuntimeFixture) -> T,
 ): T = InMemoryTurnStore(nowMs = nowMs, onWakeup = onWakeup).use { store ->
     mockOpenAiClient { listModels { OpenAiResult.Success(ModelsResponse()) } }.use { client ->
@@ -133,7 +147,9 @@ internal suspend fun <T> CoroutineScope.fixture(
             }
             val runtime = runtimeForTest(storage, recordingStore, catalog, client, provider, tools, publisher,
                 clock = clock, recoverInterrupted = recoverInterrupted, execClient = execClient,
-                reconfigureHooks = reconfigureHooks, acpFactory = acpFactory)
+                reconfigureHooks = reconfigureHooks, acpFactory = acpFactory, isSubagent = isSubagent,
+                readCompletionStatus = readCompletionStatus, hasPendingCompletionForTerminal = hasPendingCompletionForTerminal,
+                acpBridgeRegistry = acpBridgeRegistry)
             block(RuntimeFixture(runtime, store, storage, errors))
         }
     }

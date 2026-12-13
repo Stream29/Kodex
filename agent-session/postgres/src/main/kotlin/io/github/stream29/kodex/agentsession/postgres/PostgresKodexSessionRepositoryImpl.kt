@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentsession.postgres
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agenteventbus.AskUserAnswerTransaction
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
+import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
@@ -28,6 +29,7 @@ import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.setDe
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.postgres.enqueueAgentTurnWakeup
+import io.github.stream29.kodex.agentstorage.postgres.hasTerminalCompletionGuard
 import io.github.stream29.kodex.agentstorage.postgres.markAgentCompletedInTransaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
@@ -48,6 +50,7 @@ import io.github.stream29.kodex.agentstorage.postgres.recomputeAgentExecution
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.coroutines.CoroutineCloseable
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
@@ -244,8 +247,11 @@ public class PostgresKodexSessionRepository internal constructor(
 
     public override suspend fun completeAgent(
         agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?,
+        callerTerminalId: EnvironmentTerminalRef?,
     ): AgentCompletionResult = dbTransaction {
-        val result = checkNotNull(markAgentCompletedInTransaction(agentId, outcome, reason, dependencies.agent.clock.now())) {
+        val result = checkNotNull(markAgentCompletedInTransaction(
+            agentId, outcome, reason, dependencies.agent.clock.now(), callerTerminalId,
+        )) {
             "Agent $agentId does not exist."
         }
         AgentCompletionResult(result.outcome, result.transitioned, result.askUsersCancelled)
@@ -384,18 +390,42 @@ public class PostgresKodexSessionRepository internal constructor(
     public suspend fun newRuntime(agentId: AgentId): AgentRuntime? = lifecycleMutex.withLock {
         val record = dbTransaction { get(agentId) } ?: return@withLock null
         if (record.rootAgentId in deletingRoots) return@withLock null
-        runtimeFor(openStorage(record, ::requireOpen))
+        runtimeFor(openStorage(record, ::requireOpen), record)
     }
 
-    private fun runtimeFor(storage: PostgresAgentStorage): AgentRuntime = buildMasterAgentRuntime(
+    private val runtimeDependencies = dependencies.agent.let { base ->
+        if (base.readCompletionStatus != null && base.hasPendingCompletionForTerminal != null) base
+        else KodexAgentDependencies(
+            client = base.client,
+            modelCatalog = base.modelCatalog,
+            contextSettings = base.contextSettings,
+            clock = base.clock,
+            turnStore = base.turnStore,
+            toolSetFactory = base.toolSetFactory,
+            remoteContextProvider = base.remoteContextProvider,
+            additionalToolSpecs = base.additionalToolSpecs,
+            registeredEnvironmentNames = base.registeredEnvironmentNames,
+            providerResolver = base.providerResolver,
+            modelResolver = base.modelResolver,
+            acpProviderFactory = base.acpProviderFactory,
+            loadAgentPath = base.loadAgentPath,
+            readCompletionStatus = base.readCompletionStatus ?: { id -> getAgentRecord(id)?.completionStatus },
+            hasPendingCompletionForTerminal = base.hasPendingCompletionForTerminal ?: { id, terminal ->
+                dbTransaction { hasTerminalCompletionGuard(id, terminal) }
+            },
+        )
+    }
+
+    private fun runtimeFor(storage: PostgresAgentStorage, record: StoredAgent): AgentRuntime = buildMasterAgentRuntime(
         storage = storage,
         answerAskUser = { askId, response -> answerAskUser.answer(storage, askId, response) },
-        dependencies = dependencies.agent,
+        dependencies = runtimeDependencies,
         turnStore = turnStore,
         recoverInterruptedTurns = true,
         acpBridgeRegistry = dependencies.acpBridgeRegistry,
         streamPublisher = dependencies.streamPublisher,
         executionReconfigureHooks = dependencies.executionReconfigureHooks,
+        isSubagent = record.parentAgentId != null,
     )
 
     private suspend fun openLocked(record: StoredAgent): KodexAgentSession {
@@ -408,7 +438,7 @@ public class PostgresKodexSessionRepository internal constructor(
                 requireOpen()
                 check(storageScope.isActive) { "Session storage is closed" }
             }
-            val session = PostgresSession(sessionScope, record.rootAgentId, storage, runtimeFor(storage))
+            val session = PostgresSession(sessionScope, record.rootAgentId, storage, runtimeFor(storage, record))
             residency.installLocked(agentId, session, storageScope)
         } catch (failure: Throwable) {
             withContext(NonCancellable) {

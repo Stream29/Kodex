@@ -63,10 +63,13 @@ internal suspend fun deliverCloudEventWakeup(
         if (pending.none { it.callId == control.callId }) return
     }
     check(control.commandId == entry.commandId) { "Outbox control identity does not match its row." }
-    if (control is TurnControl.AwaitTimeout || control is TurnControl.Steer && control.events.any {
-            it is StableTerminalExitedEvent || it is StableSubagentCompletedEvent
-        }
-    ) {
+    val backgroundWakeup = when (control) {
+        is TurnControl.ClearPending -> false // Completion cleanup must reach even an already completed Agent.
+        is TurnControl.AwaitTimeout -> true
+        is TurnControl.Steer -> control.events.any { it is StableTerminalExitedEvent || it is StableSubagentCompletedEvent }
+        else -> false
+    }
+    if (backgroundWakeup) {
         // A normal return acknowledges the row, including when its target is gone or completed.
         val target = sessions.getAgentRecord(entry.agentId) ?: return
         if (target.completionStatus != null) return

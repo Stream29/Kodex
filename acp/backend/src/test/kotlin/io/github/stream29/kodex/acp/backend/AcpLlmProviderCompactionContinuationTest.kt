@@ -1,7 +1,10 @@
 package io.github.stream29.kodex.acp.backend
 
+import io.github.stream29.kodex.agentcontext.prefix.renderSubagentCompletionRequiredPrompt
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
+import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
@@ -15,11 +18,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCom
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
+import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
@@ -337,6 +344,94 @@ class AcpLlmProviderCompactionContinuationTest {
             assertEquals(RequestFinish.Finish, running.await())
             assertEquals("ext-rebuilt", host.externalId())
             assertEquals(0L, host.settings().windowNumber)
+        }
+    }
+
+    @Test
+    fun completionRecoveryDeliversTheSharedPromptAndSealsAfterOnlyTheShellCall() = runTest {
+        val promptText = renderSubagentCompletionRequiredPrompt(isAcp = true)
+        assertContains(promptText, "`kodex agent complete --success`")
+        assertContains(promptText, "`kodex agent complete --failure --reason \"<reason>\"`")
+        assertContains(promptText, "`kodex event await` or `kodex ask`")
+        for (rebuild in listOf(false, true)) {
+            val host = TestHost(acpSettings())
+            val liveWire = ProviderWire(createdSessionId = "ext-live")
+            val missingWire = ProviderWire(resumeMissing = true)
+            val rebuiltWire = ProviderWire(createdSessionId = "ext-rebuilt")
+            val wires = ArrayDeque(listOf(liveWire, missingWire, rebuiltWire))
+            var generation = 1L
+            withProvider(host, wires::removeFirst, generation = { generation }) { provider ->
+                val input = user("Do the delegated work")
+                val initial = async { request(provider, host, host.accept(input)) }
+                val first = liveWire.prompts.receive()
+                assertEquals(listOf("Do the delegated work"), first.texts)
+                liveWire.answer(first, "Full final reply")
+                assertEquals(RequestFinish.Finish, initial.await())
+                assertEquals(listOf(assistant("Full final reply")), host.history().filterIsInstance<StableAssistantMessage>())
+
+                if (rebuild) {
+                    onEnvironmentDisconnected("env-1", generation)
+                    generation++
+                }
+                val recovery = async {
+                    request(provider, host, host.accept().copy(resumeReason = ResumeReason.SubagentCompletionRequired))
+                }
+                val wire = if (rebuild) rebuiltWire else liveWire
+                val next = wire.prompts.receive()
+                if (rebuild) {
+                    assertEquals(listOf("initialize", "session/resume", "session/load"), missingWire.methods)
+                    assertEquals("ext-rebuilt", next.sid)
+                    assertEquals(listOf(renderAcpHistoryReadInstruction(AgentId(1)), promptText), next.texts)
+                } else {
+                    assertEquals(first.sid, next.sid)
+                    assertEquals(listOf(promptText), next.texts)
+                }
+                wire.update(next.sid, """
+                    {"sessionUpdate":"tool_call","toolCallId":"complete","name":"run_command","status":"completed",
+                     "rawInput":{"CommandLine":"kodex agent complete --success"},"rawOutput":{"exit_code":0}}
+                """.trimIndent())
+                wire.complete(next, "end_turn")
+                assertEquals(RequestFinish.Finish, recovery.await())
+
+                val history = host.history()
+                val shell = history.filterIsInstance<StableSpawnTerminal>().single()
+                assertEquals("kodex agent complete --success", shell.arguments.cmd)
+                assertEquals(0, assertIs<StableSpawnTerminalResult.Output>(shell.result).value.exitCode)
+                assertEquals(
+                    listOf(assistant("Full final reply"), StableAssistantMessage(emptyList(), phase = MessagePhase.FinalAnswer)),
+                    history.filterIsInstance<StableAssistantMessage>(),
+                )
+                assertEquals(listOf(input), history.filterIsInstance<StableUserMessage>())
+                assertTrue(history.none { it is StableError })
+                val frontier = host.currentFrontier()
+                assertEquals(AgentState.AssistantFinal, host.storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex))
+            }
+        }
+    }
+
+    @Test
+    fun unsampleableTurnsAreSkippedWithoutOpeningABridgeOrWritingHistory() = runTest {
+        for (scenario in listOf("unrenderable input", "no main-track commit", "settings-only history")) {
+            val host = TestHost(acpSettings())
+            val turn = when (scenario) {
+                "unrenderable input" -> host.accept(user(""))
+                "no main-track commit" -> {
+                    val frontier = host.currentFrontier()
+                    host.storage.revertTo(frontier.revertClock, frontier.turnClock, -1)
+                    assertEquals(-1, host.currentFrontier().mainTrackIndex)
+                    host.accept()
+                }
+                else -> {
+                    assertTrue(host.currentFrontier().mainTrackIndex >= 0)
+                    host.accept()
+                }
+            }
+            val before = host.storage.currentHead()
+            withProvider(host, { error("Skipped turn opened a bridge: $scenario") }) { provider ->
+                assertEquals(RequestFinish.Skipped, request(provider, host, turn), scenario)
+            }
+            assertEquals(before, host.storage.currentHead(), scenario)
+            assertTrue(host.outputs.isEmpty(), scenario)
         }
     }
 

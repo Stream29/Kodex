@@ -10,6 +10,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.postgres.AgentCommitsTable
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
+import io.github.stream29.kodex.agentstorage.postgres.deletePendingCompletionGuard
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import org.jetbrains.exposed.v1.core.CustomFunction
 import org.jetbrains.exposed.v1.core.LongColumnType
@@ -189,11 +190,11 @@ internal object PostgresAgentRecords {
     }
 
     fun JdbcTransaction.reopenAgent(agentId: AgentId): Boolean =
-        AgentsTable.update({
+        (AgentsTable.update({
             (AgentsTable.agentId eq agentId.value) and AgentsTable.completionStatus.isNotNull()
         }) {
             it[AgentsTable.completionStatus] = null
-        } != 0
+        } != 0).also { reopened -> if (reopened) deletePendingCompletionGuard(agentId) }
 }
 
 private fun ResultRow.toStoredAgent(): StoredAgent = StoredAgent(

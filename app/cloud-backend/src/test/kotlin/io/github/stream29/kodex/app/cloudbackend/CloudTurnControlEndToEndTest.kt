@@ -875,9 +875,14 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
 
     test("completed children discard background wakeups and reopen on explicit resume and submit") {
         val inferences = AtomicInteger()
+        val parentTimeline = CompletableDeferred<PostgresAgentStorage>()
         withDualCloudBackend(stackFixture(), enableWakeupWorkerB = false, clientA = {
             wakeupTestClient { prompt ->
                 inferences.incrementAndGet()
+                // Hold the reopened child at an explicit wait rather than triggering completion recovery.
+                parentTimeline.await().createAskUser(RequestUserInputArgs(
+                    listOf(RequestUserInputQuestion("confirm", "Confirm", "Continue?")),
+                ))
                 emitAll(assistantFinalFlow("Handled $prompt"))
             }
         }) { ctx ->
@@ -888,6 +893,7 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
             val parent = repo.createChild(root, settings.cwd, settings.runner.providerConfig).agentId
             val parentStorage = PostgresAgentStorage.open(ctx.database, parent)
             parentStorage.initialize(settings)
+            parentTimeline.complete(parentStorage)
             parentStorage.seedCommits(StableUserMessage(listOf(ContentItem.InputText("unfinished child task"))))
             val grandchild = repo.createChild(parent, settings.cwd, settings.runner.providerConfig).agentId
             assertTrue(repo.markChildCompleted(parent).transitioned)
@@ -926,7 +932,8 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 WakeupOutboxEntry(grandchild, timeout.commandId, TurnControlJson.encodeToJsonElement(TurnControl.serializer(), timeout)),
                 turns, repo,
             )
-            assertTrue(turns.listControlsWithVersion(grandchild).commands.isEmpty())
+            // The transaction's own ClearPending may already be queued, but the late timeout must not be.
+            assertTrue(turns.listControlsWithVersion(grandchild).commands.none { it.commandId == timeout.commandId })
             assertEquals(listOf(pending), grandchildStorage.getUnstableAtOrNull(grandchildStorage.latestIndex()))
             handleCloudTurnWakeup(parent, turns, repo, turnScope = this)
             assertEquals(frontier, parentStorage.currentMainTrackFrontier())

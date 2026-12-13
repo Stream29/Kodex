@@ -1,9 +1,12 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentcontext.prefix.renderSubagentCompletionRequiredPrompt
+import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
@@ -21,6 +24,7 @@ import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
+import io.github.stream29.kodex.openai.RemoteCompactionV2Response
 import io.github.stream29.kodex.openai.Response
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesApiRequest
@@ -29,8 +33,10 @@ import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.openai.modelcatalog.ownedOpenAiModelCatalog
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -42,6 +48,89 @@ import kotlin.test.fail
 import kotlin.time.Instant
 
 val scriptedAgentConversationTest by testSuite {
+    test("a Responses child keeps sampling until explicit completion without persisting the injected User prompt") {
+        val prompt = ResponseItem.Message(role = MessageRole.User,
+            content = listOf(ContentItem.InputText(renderSubagentCompletionRequiredPrompt(isAcp = false))))
+        val initialOutputs = listOf(
+            ResponseItem.Message(role = MessageRole.Assistant, phase = MessagePhase.FinalAnswer,
+                content = listOf(ContentItem.OutputText("Completed the work."))),
+            ResponseItem.Reasoning(encryptedContent = "reasoning-only"),
+            null,
+        )
+        for (stored in listOf(false, true)) for (initial in initialOutputs) coroutineScope {
+            val requests = mutableListOf<ResponsesApiRequest>()
+            var outcome: AgentCompletionOutcome? = null
+            mockOpenAiClient {
+                createResponse { request ->
+                    requests += request
+                    val count = requests.size
+                    check(count <= 12) { "Completion must stop sampling" }
+                    val item = initial.takeIf { count == 1 }
+                    if (count == 12) outcome = AgentCompletionOutcome.Failure
+                    val done = ResponsesStreamEvent.Completed(Response(id = "response_$count", endTurn = true))
+                    if (item == null) flowOf(done) else flowOf(ResponsesStreamEvent.OutputItemDone(0, item), done)
+                }
+            }.use { client ->
+                val provider = ResponsesLlmProvider(client, storeResponses = stored)
+                fixture(provider, isSubagent = true, readCompletionStatus = { outcome }) { f ->
+                    val input = steer("finish and explicitly complete")
+                    withTimeout(5_000) { f.drain(input) }
+                    assertEquals(12, requests.size)
+                    assertTrue(requests.all { it.store == stored })
+                    assertFalse(prompt in requests.first().input)
+                    assertTrue(requests.drop(1).all { request -> request.input.last() == prompt && request.input.count { it == prompt } == 1 })
+                    if (stored) assertEquals("response_1", requests[1].previousResponseId)
+                    else assertTrue(requests.all { it.previousResponseId == null })
+                    val history = f.storage.getCommitsIn(0..f.storage.latestIndex(), setOf(AgentCommitType.UserMessage))
+                    assertEquals(input.events, history.map { it.commit })
+                    f.assertCompletionQuiet()
+                }
+            }
+        }
+    }
+
+    test("automatic compaction on a completion resume never sees the transient completion prompt") {
+        coroutineScope {
+            val requestOrder = mutableListOf<String>()
+            val prompt = ContentItem.InputText(renderSubagentCompletionRequiredPrompt(isAcp = false))
+            var samples = 0
+            var outcome: AgentCompletionOutcome? = null
+            val reply = ResponseItem.Message(role = MessageRole.Assistant, phase = MessagePhase.FinalAnswer,
+                content = listOf(ContentItem.OutputText("Reported the result.")))
+            mockOpenAiClient {
+                createResponse { request ->
+                    when (++samples) {
+                        1 -> {
+                            requestOrder += "first sample"
+                            assertTrue(request.input.filterIsInstance<ResponseItem.Message>().none { prompt in it.content })
+                            flowOf(ResponsesStreamEvent.OutputItemDone(0, reply),
+                                ResponsesStreamEvent.Completed(Response(id = "initial", endTurn = true)))
+                        }
+                        2 -> {
+                            requestOrder += "completion sample"
+                            assertEquals(listOf(prompt), assertIs<ResponseItem.Message>(request.input.last()).content)
+                            outcome = AgentCompletionOutcome.Success
+                            flowOf(ResponsesStreamEvent.Completed(Response(id = "complete", endTurn = true)))
+                        }
+                        else -> fail("Unexpected extra Responses sample")
+                    }
+                }
+                createRemoteCompactionV2Response { request ->
+                    requestOrder += "autoCompact"
+                    assertTrue(request.input.filterIsInstance<ResponseItem.Message>().none { prompt in it.content })
+                    RemoteCompactionV2Response(ResponseItem.Compaction(encryptedContent = "checkpoint"), null)
+                }
+            }.use { client ->
+                val provider = ResponsesLlmProvider(client, contextBudgetTokens = { _, _ -> 1L.takeIf { samples == 1 } })
+                fixture(provider, isSubagent = true, readCompletionStatus = { outcome }) { f ->
+                    f.drain(steer("initial task"))
+                    assertEquals(listOf("first sample", "autoCompact", "completion sample"), requestOrder)
+                    f.assertCompletionQuiet()
+                }
+            }
+        }
+    }
+
     test("a Responses child sends ancestry only as Developer input and omits the top-level override") {
         val scope = CoroutineScope(currentCoroutineContext())
         val child = AgentId(43)

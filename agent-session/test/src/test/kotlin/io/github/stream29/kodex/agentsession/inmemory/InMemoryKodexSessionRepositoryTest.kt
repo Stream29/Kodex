@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -29,7 +30,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.completionScopeKey
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.TerminalCompletionPreemptedException
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
@@ -61,6 +65,8 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
 import kotlinx.coroutines.CancellationException
@@ -95,6 +101,47 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
     } closeWith {
         cancelAndJoin()
     } asContextForEach {
+        test("a peer's terminal guard survives reopen and control removal; revert renews only honest settlement") {
+            val store = InMemorySessionStore()
+            val dependencies = testKodexAgentDependencies()
+            val repository = InMemoryKodexSessionRepository(dependencies, store)
+            val peer = InMemoryKodexSessionRepository(dependencies, store)
+            val id = repository.createInitialized()
+            val storage = assertNotNull(repository.storageOrNull(id))
+            val arguments = SpawnTerminalArguments("true", "complete", 1)
+            fun await(callId: String) = PendingSpawnTerminalAwait(
+                callId, arguments = arguments, terminalId = EnvironmentTerminalRef.random(),
+                startedAt = Clock.System.now(), timeoutAt = Instant.parse("2040-01-01T00:00:00Z"),
+            )
+            val self = await("self")
+            val sibling = await("sibling")
+            val at = storage.append(UnstableSnapshot(listOf(self, sibling)))
+            val frontier = storage.currentMainTrackFrontier()
+            assertFalse(repository.hasPendingCompletionForTerminal(id, self.terminalId))
+            peer.completeAgent(id, AgentCompletionOutcome.Success, null, callerTerminalId = self.terminalId)
+            val cleanup = assertIs<TurnControl.ClearPending>(peer.turnStore.listControlsWithVersion(id).commands.single())
+            assertEquals(listOf(self.completionScopeKey(), sibling.completionScopeKey()).sorted(), cleanup.allowedPendingKeys)
+            assertEquals(at, cleanup.completionHeadIndex)
+            assertTrue(peer.reopenAgent(id))
+            assertEquals(listOf(cleanup), peer.turnStore.pruneControls(id, frontier.revertClock))
+            assertTrue(repository.hasPendingCompletionForTerminal(id, self.terminalId))
+            assertFalse(repository.hasPendingCompletionForTerminal(id, sibling.terminalId))
+            assertFailsWith<TerminalCompletionPreemptedException> {
+                storage.settlePendingIfNotCompletedByTerminal(
+                    frontier.revertClock, frontier.turnClock, self, completed = null,
+                    rejectIfTerminalGuarded = self.terminalId, rejectIfCompleted = true,
+                )
+            }
+            val head = storage.revertTo(frontier.revertClock, frontier.turnClock, at)
+            val renewed = assertIs<TurnControl.ClearPending>(repository.turnStore.listControlsWithVersion(id).commands.single())
+            assertEquals(head.revertClock, renewed.targetEpoch)
+            assertEquals(self.terminalId, renewed.completedByTerminalId)
+            assertEquals(emptyList(), renewed.allowedPendingKeys)
+            storage.settlePendingIfAt(head.revertClock, frontier.turnClock, self, completed = null)
+            assertFalse(repository.hasPendingCompletionForTerminal(id, self.terminalId))
+            assertEquals(listOf(sibling), storage.getUnstableAtOrNull(storage.latestIndex()))
+        }
+
         test("a timeout enqueued by one host wakes only its original Agent on another host") {
             runTest {
                 val store = InMemorySessionStore()

@@ -17,6 +17,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 
 /** Reads from durable sources without opening a session, attaching ACP or renewing residency. */
 public interface AgentReadService {
@@ -60,8 +61,16 @@ public interface SessionApplicationService : AgentReadService {
         initialMessage: StableUserMessage,
     ): StoredAgent
 
-    /** Completes a child (including its parent notification obligation) or archives a root. */
-    public suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?): AgentCompletionResult
+    /**
+     * Completes a child (including its parent notification obligation) or archives a root.
+     * [callerTerminalId] is present only when the target Agent's own terminal made the request.
+     */
+    public suspend fun completeAgent(
+        agentId: AgentId,
+        outcome: AgentCompletionOutcome,
+        reason: String?,
+        callerTerminalId: EnvironmentTerminalRef? = null,
+    ): AgentCompletionResult
 
     public suspend fun reopenAgent(agentId: AgentId): Boolean
 

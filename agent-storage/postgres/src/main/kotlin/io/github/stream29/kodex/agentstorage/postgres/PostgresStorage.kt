@@ -21,6 +21,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJso
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.completionScopeKey
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.AskUserEntryNotFound
@@ -31,6 +33,7 @@ import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgen
 import io.github.stream29.kodex.agentstorage.contract.PendingRecordMismatchException
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.TerminalCompletionPreemptedException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalRange
@@ -43,6 +46,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -88,6 +92,7 @@ private data class LockedAgentRow(
     val revertClock: RevertClock,
     val turnClock: TurnClock,
     val isRoot: Boolean,
+    val completed: Boolean,
 )
 
 private data class RawIndexedCommitRow(
@@ -129,7 +134,7 @@ private fun JdbcTransaction.readTimelineHeadFor(sqlAgentId: Int): TimelineHead {
 
 private fun JdbcTransaction.lockAgentRow(sqlAgentId: Int): LockedAgentRow {
     val row = AgentsTable
-        .select(AgentsTable.cacheNonce, AgentsTable.turnClock, AgentsTable.parentAgentId)
+        .select(AgentsTable.cacheNonce, AgentsTable.turnClock, AgentsTable.parentAgentId, AgentsTable.completionStatus)
         .where { AgentsTable.agentId eq sqlAgentId }
         // Compatible with FK key-share locks taken by outbox inserts.
         .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
@@ -138,17 +143,18 @@ private fun JdbcTransaction.lockAgentRow(sqlAgentId: Int): LockedAgentRow {
         revertClock = RevertClock(row[AgentsTable.cacheNonce]),
         turnClock = TurnClock(row[AgentsTable.turnClock]),
         isRoot = row[AgentsTable.parentAgentId] == null,
+        completed = row[AgentsTable.completionStatus] != null,
     )
 }
 
-private fun tailUnsafe(sqlAgentId: Int): Int =
+internal fun tailUnsafe(sqlAgentId: Int): Int =
     AgentCommitsTable
         .select(MaxCommitIndexExpr)
         .where { AgentCommitsTable.agentId eq sqlAgentId }
         .singleOrNull()
         ?.get(MaxCommitIndexExpr) ?: -1
 
-private fun latestSnapshot(sqlAgentId: Int, type: AgentCommitType): AgentCommit? =
+internal fun latestSnapshot(sqlAgentId: Int, type: AgentCommitType): AgentCommit? =
     AgentCommitsTable.select(AgentCommitsTable.payloadJson)
         .where { (AgentCommitsTable.agentId eq sqlAgentId) and (AgentCommitsTable.type eq type.wireName) }
         .orderBy(AgentCommitsTable.commitIndex to SortOrder.DESC, AgentCommitsTable.ordinal to SortOrder.DESC)
@@ -550,10 +556,11 @@ public class PostgresAgentStorage private constructor(
         val index = nextIndex(tailUnsafe(sqlAgentId))
         val outcome = appendBatch(sqlAgentId, locked, index, commits, timestamp, index)
         enqueueSnapshotTimeouts(revertClock, commits)
+        if (commits.any { it is UnstableSnapshot && it.events.isEmpty() }) deleteCompletionGuards(agentId)
         val failure = commits.filterIsInstance<StableError>().lastOrNull()
         if (failure == null) outcome else {
             val completion = checkNotNull(markAgentCompletedInTransaction(
-                agentId, AgentCompletionOutcome.Failure, failure.message, timestamp,
+                agentId, AgentCompletionOutcome.Failure, failure.message, timestamp, enqueueSelfCleanup = false,
             ))
             outcome.copy(
                 head = TimelineHead(revertClock, tailUnsafe(sqlAgentId)),
@@ -603,14 +610,48 @@ public class PostgresAgentStorage private constructor(
         timestamp: Instant,
         trailingCommits: List<AgentCommit>,
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+    ): Int = settlePending(revertClock, turnClock, pending, completed, timestamp, trailingCommits, patchSettings)
+
+    public override suspend fun settlePendingIfNotCompletedByTerminal(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        pending: PendingRecord,
+        completed: AgentCommit.CompletedTool?,
+        timestamp: Instant,
+        trailingCommits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+        rejectIfTerminalGuarded: EnvironmentTerminalRef,
+        rejectIfCompleted: Boolean,
+    ): Int = settlePending(
+        revertClock, turnClock, pending, completed, timestamp, trailingCommits, patchSettings,
+        rejectIfTerminalGuarded, rejectIfCompleted,
+    )
+
+    private suspend fun settlePending(
+        revertClock: RevertClock,
+        turnClock: TurnClock,
+        pending: PendingRecord,
+        completed: AgentCommit.CompletedTool?,
+        timestamp: Instant,
+        trailingCommits: List<AgentCommit>,
+        patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
+        rejectIfTerminalGuarded: EnvironmentTerminalRef? = null,
+        rejectIfCompleted: Boolean = false,
     ): Int = writeTimeline { locked ->
         checkWriteFrontier(locked, revertClock, turnClock)
+        if (rejectIfTerminalGuarded != null &&
+            ((rejectIfCompleted && locked.completed) || hasTerminalCompletionGuard(agentId, rejectIfTerminalGuarded))
+        ) {
+            throw TerminalCompletionPreemptedException(rejectIfTerminalGuarded)
+        }
         val remaining = editLatestPending(pending) { removeAt(it) }
         val settings = settingsPatch(patchSettings, trailingCommits)
         val commits = listOfNotNull(UnstableSnapshot(remaining), completed, settings) + trailingCommits
         val index = nextIndex(tailUnsafe(sqlAgentId))
         val outcome = appendBatch(sqlAgentId, locked, index, commits, timestamp, index)
         if (pending is PendingAwaitRecord) deleteAwaitTimeout(revertClock, pending.callId)
+        if (remaining.isEmpty()) deleteCompletionGuards(agentId)
+        else if (pending is PendingSpawnTerminalAwait) deleteCompletionGuard(agentId, pending.terminalId)
         outcome
     }
 
@@ -800,6 +841,12 @@ public class PostgresAgentStorage private constructor(
         return writeTimeline { locked ->
             checkWriteFrontier(locked, expectedRevertClock, expectedTurnClock)
             check(locked.revertClock.value < Long.MAX_VALUE) { "Agent storage revert clock is exhausted." }
+            val guards = readCompletionGuards(agentId)
+            // Read before truncating: a missing record in a deleted snapshot still breaks continuity.
+            val frames = if (locked.completed && guards.isNotEmpty()) {
+                val boundaries = guards.values.map { it.completionHeadIndex } + commitIndex
+                readCompletionFrames(boundaries.min(), boundaries.max())
+            } else emptyList()
             val deleted = AgentCommitsTable.deleteWhere {
                 (AgentCommitsTable.agentId eq sqlAgentId) and (AgentCommitsTable.commitIndex greater commitIndex)
             }
@@ -813,7 +860,53 @@ public class PostgresAgentStorage private constructor(
                 recomputeAgentExecution(agentId, locked.isRoot)
             }
             val head = TimelineHead(nextClock, tailUnsafe(sqlAgentId))
+            if (guards.isNotEmpty()) renewCompletionGuards(guards, frames, head, locked.completed)
             WriteOutcome(head, head, catalogChanged = deleted != 0 && locked.isRoot)
+        }
+    }
+
+    private fun readCompletionFrames(lower: Int, upper: Int): List<Pair<Int, Set<String>>> {
+        if (lower >= upper) return emptyList()
+        val type = AgentCommitType.UnstableSnapshot
+        return AgentCommitsTable.select(AgentCommitsTable.commitIndex, AgentCommitsTable.payloadJson)
+            .where { commitFilter(sqlAgentId, (lower + 1)..upper, setOf(type)) }
+            .map { row ->
+                val snapshot = type.decodePayloadJson(row[AgentCommitsTable.payloadJson], OpenAiJsonCodec) as UnstableSnapshot
+                row[AgentCommitsTable.commitIndex] to snapshot.events.mapTo(mutableSetOf()) { it.completionScopeKey() }
+            }
+    }
+
+    private fun JdbcTransaction.renewCompletionGuards(
+        guards: Map<EnvironmentTerminalRef?, CompletionAuthorization>,
+        frames: List<Pair<Int, Set<String>>>,
+        head: TimelineHead,
+        completed: Boolean,
+    ) {
+        val surviving = latestPending()
+        val terminals = surviving.filterIsInstance<PendingSpawnTerminalAwait>().mapTo(mutableSetOf()) { it.terminalId }
+        val renewed = linkedMapOf<EnvironmentTerminalRef?, MutableSet<String>>()
+        for ((terminal, authorization) in guards) {
+            val preservedTerm = terminal?.takeIf { it in terminals }
+            val preservedKeys = if (completed) {
+                val allowed = authorization.allowedPendingKeys.toHashSet()
+                val lower = minOf(head.headIndex, authorization.completionHeadIndex)
+                val upper = maxOf(head.headIndex, authorization.completionHeadIndex)
+                val intervening = frames.filter { (index, _) -> index > lower && index <= upper }
+                surviving.mapNotNull { pending ->
+                    pending.completionScopeKey().takeIf { key ->
+                        key in allowed && (pending is PendingSpawnTerminalAwait || intervening.all { (_, keys) -> key in keys })
+                    }
+                }
+            } else emptyList()
+            if (preservedTerm != null || preservedKeys.isNotEmpty()) {
+                renewed.getOrPut(preservedTerm) { mutableSetOf() }.addAll(preservedKeys)
+            }
+        }
+        for (terminal in guards.keys - renewed.keys) deleteCompletionGuard(agentId, terminal)
+        for ((terminal, keys) in renewed) {
+            val authorization = CompletionAuthorization(keys.sorted(), head.headIndex)
+            putCompletionGuard(agentId, terminal, authorization)
+            enqueueCompletionCleanup(agentId, head.revertClock, terminal, authorization)
         }
     }
 }

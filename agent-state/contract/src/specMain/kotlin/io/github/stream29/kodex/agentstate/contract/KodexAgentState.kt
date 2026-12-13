@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -28,6 +29,14 @@ public interface KodexAgentState {
      * pending snapshot share an index. Already committed results survive a later failure or cancellation.
      */
     public suspend fun clearPending(includeAwaits: Boolean, onCommitted: (Int) -> Unit = {}): Int
+
+    public suspend fun clearPendingMatching(
+        includeAwaits: Boolean,
+        shouldClear: (PendingRecord) -> Boolean = { true },
+        onCommitted: (Int) -> Unit = {},
+    ): Int = clearPendingUsingLegacy(storage, storage.currentMainTrackFrontier(), includeAwaits, shouldClear) {
+        clearPending(includeAwaits, onCommitted)
+    }
 
     public suspend fun compact(trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase): Int
 

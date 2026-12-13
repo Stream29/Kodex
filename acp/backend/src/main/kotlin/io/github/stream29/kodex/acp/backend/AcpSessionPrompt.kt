@@ -57,7 +57,8 @@ internal fun renderAcpSystemPromptAppend(agentPath: List<Int>): String = buildSt
         append("\n\n")
         append(subagentHierarchyInstructions(agentPath))
         append("\n\n")
-        append("Before sending your final summary, run the applicable completion command in your shell tool. " +
+        append("Send your full final reply first. Then run `kodex agent complete --success` or " +
+            "`kodex agent complete --failure --reason \"<reason>\"` in your shell tool. " +
             "A text-only reply does not notify your parent. " +
             "Omit `--agent` so the command uses your own invocation.")
     }

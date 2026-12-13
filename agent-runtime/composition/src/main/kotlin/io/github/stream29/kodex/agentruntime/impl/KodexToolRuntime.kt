@@ -41,11 +41,16 @@ internal class KodexToolRuntime(
 ) {
     private val toolsByName: Map<ToolName, Tool> = ToolRouting.index(tools)
 
-    suspend fun handlePendingTools(pending: AgentState.ToolPending) {
+    /** Returns false when completion prevented at least one new tool from starting. */
+    suspend fun handlePendingTools(
+        pending: AgentState.ToolPending,
+        mayStartTool: suspend () -> Boolean,
+    ): Boolean {
         for (pendingEvent in pending.events) {
+            if (pendingEvent is PendingAwaitRecord) continue
             host.requireActiveTurn()
+            if (!mayStartTool()) return false
             when (pendingEvent) {
-                is PendingAwaitRecord -> Unit
                 is PendingInvalidToolCall -> {
                     logger
                         .tool(pendingEvent.toolName, pendingEvent.callId)
@@ -72,6 +77,7 @@ internal class KodexToolRuntime(
                 else -> Unit
             }
         }
+        return true
     }
 
     private suspend fun KLogger.spawnTerminal(pending: PendingSpawnTerminal) {

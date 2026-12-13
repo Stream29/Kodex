@@ -27,6 +27,7 @@ import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstate.contract.canCompact
 import io.github.stream29.kodex.agentstate.contract.canRequestLlm
 import io.github.stream29.kodex.agentstate.contract.getStateAt
+import io.github.stream29.kodex.agentstate.contract.isLatestStateTurnAborted
 import io.github.stream29.kodex.agentstate.impl.AgentStateExecution
 import io.github.stream29.kodex.agentstate.impl.KodexAgentState
 import io.github.stream29.kodex.agentstate.impl.ResponsesLlmProvider
@@ -39,18 +40,24 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.completionScopeKey
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.TerminalCompletionPreemptedException
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
@@ -106,6 +113,7 @@ internal fun composeMasterAgentRuntime(
     acpBridgeRegistry: AcpBridgeRegistry?,
     streamPublisher: TurnStreamPublisher?,
     executionReconfigureHooks: ExecutionReconfigureHooks,
+    isSubagent: Boolean,
 ): AgentRuntime = KodexAgentState(storage, answerAskUser, clock = dependencies.clock).buildMasterAgentRuntime(
     dependencies = dependencies,
     turnStore = turnStore,
@@ -113,6 +121,7 @@ internal fun composeMasterAgentRuntime(
     acpBridgeRegistry = acpBridgeRegistry,
     streamPublisher = streamPublisher,
     executionReconfigureHooks = executionReconfigureHooks,
+    isSubagent = isSubagent,
 )
 
 /**
@@ -129,9 +138,11 @@ public fun KodexAgentState.buildMasterAgentRuntime(
     streamPublisher: TurnStreamPublisher? = null,
     defaultResponsesProviderId: String? = null,
     executionReconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
+    isSubagent: Boolean = false,
 ): AgentRuntime = ComposedRuntime(
     this, dependencies, turnStore, recoverInterruptedTurns,
     responsesProvider, acpBridgeRegistry, streamPublisher, defaultResponsesProviderId, executionReconfigureHooks,
+    isSubagent,
     Uuid.random().toString(),
 )
 
@@ -146,6 +157,7 @@ private class ComposedRuntime(
     private val streamPublisher: TurnStreamPublisher?,
     private val defaultResponsesProviderId: String?,
     private val executionReconfigureHooks: ExecutionReconfigureHooks,
+    private val isSubagent: Boolean,
     override val invocationId: String,
 ) : AgentRuntime, KodexAgentState by state {
     private val mutableStorage = state.storage as? MutableKodexAgentStorage
@@ -199,6 +211,12 @@ private class ComposedRuntime(
 
     override suspend fun clearPending(includeAwaits: Boolean, onCommitted: (Int) -> Unit): Int =
         inTurn { domain().clearPending(includeAwaits, onCommitted) }
+
+    override suspend fun clearPendingMatching(
+        includeAwaits: Boolean,
+        shouldClear: (PendingRecord) -> Boolean,
+        onCommitted: (Int) -> Unit,
+    ): Int = inTurn { domain().clearPendingMatching(includeAwaits, shouldClear, onCommitted) }
 
     override suspend fun compact(trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase): Int =
         inTurn { compactAt(trigger, reason, phase) }
@@ -437,7 +455,20 @@ private class ComposedRuntime(
             }
         }
         host.append(listOf(StableError(message)))
+        if (acpBridgeRegistry != null && isCompleted()) closeCompletedBridge()
         store.publishTurnError(agentId, TurnError(commandId, kind, code, message))
+    }
+
+    private suspend fun isCompleted(): Boolean = dependencies.readCompletionStatus?.invoke(agentId) != null
+
+    private suspend fun closeCompletedBridge() {
+        try {
+            acpBridgeRegistry?.closeAgent(agentId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            logger.warn(failure) { "Could not retire the completed ACP bridge for agent $agentId." }
+        }
     }
 
     private fun Throwable.failureMessage(): String =
@@ -482,15 +513,28 @@ private class ComposedRuntime(
 
         private suspend fun drain() {
             var resumeReason: ResumeReason? = null
+            var completedLlmFinish = false
             var continuation = false
             var dispatchTools = false
             var noProgress = 0
+            var completionCleanupClaimed = false
+            fun stopContinuation() {
+                dispatchTools = false
+                continuation = false
+                resumeReason = null
+                completedLlmFinish = false
+            }
             while (true) {
                 val frontier = host.currentFrontier()
                 val phase = storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)
                 val snapshot = controls.current()
                 val head = snapshot.commands.firstOrNull()
-                val selection = if (phase is AgentState.ToolPending && (head is TurnControl.Steer || head is TurnControl.AwaitTimeout))
+                val inspectCompletion = isSubagent || completionCleanupClaimed ||
+                    head is TurnControl.AwaitTimeout || head.isBackgroundSteer()
+                val selection = if (phase is AgentState.ToolPending &&
+                    (head is TurnControl.Steer || head is TurnControl.AwaitTimeout) &&
+                    (!inspectCompletion || !isCompleted())
+                )
                     ControlSelection.ResumeBehindSteers else ControlSelection.Head
                 val candidate = snapshot.commands.getOrNull(snapshot.commands.candidateIndex(selection))
                 var inputs = emptyList<AgentCommit.Steerable>()
@@ -499,11 +543,16 @@ private class ComposedRuntime(
                 if (candidate != null) {
                     val command = candidate
                     val validEpoch = command.targetEpoch == null || command.targetEpoch == frontier.revertClock
+                    val backgroundSteer = command.isBackgroundSteer()
                     // ACP checks device availability without attaching or consuming the input first.
+                    var skipSteer = false
                     val unavailable = try {
                         if (validEpoch && command is TurnControl.Steer && command.events.isNotEmpty() && beforeInputs >= 0) {
-                            selectedProvider = provider(frontier)
-                            selectedProvider.beforeConsumeSteer(host, storage.getSettingsAt(beforeInputs))
+                            skipSteer = (isSubagent || completionCleanupClaimed || backgroundSteer) && isCompleted()
+                            if (!skipSteer) {
+                                selectedProvider = provider(frontier)
+                                selectedProvider.beforeConsumeSteer(host, storage.getSettingsAt(beforeInputs))
+                            }
                         }
                         null
                     } catch (e: Exception) {
@@ -542,37 +591,59 @@ private class ComposedRuntime(
                         when (command) {
                             is TurnControl.Steer -> {
                                 if (command.events.isEmpty()) continue
+                                if (skipSteer || (backgroundSteer && phase is AgentState.AwaitPending && isCompleted())) {
+                                    stopContinuation()
+                                    continue
+                                }
                                 val provider = selectedProvider
                                     ?: throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
                                 val remainingEvents = if (phase is AgentState.AwaitPending) {
-                                    val settledTerminalIds = settleAwaits(phase.events, dependencies.clock.now()) { false }
+                                    val settledTerminalIds = settleAwaits(phase.events, dependencies.clock.now(), backgroundSteer) { false }
+                                    if (settledTerminalIds == null) {
+                                        stopContinuation()
+                                        continue
+                                    }
                                     beforeInputs = host.currentFrontier().mainTrackIndex
                                     command.events.filterNot {
                                         it is StableTerminalExitedEvent && it.terminalId in settledTerminalIds
                                     }
                                 } else command.events
-                                if (remainingEvents.isNotEmpty()) domain(provider).consumeSteer(remainingEvents)
+                                if (remainingEvents.isNotEmpty()) {
+                                    domain(provider).consumeSteer(remainingEvents)
+                                    completedLlmFinish = false
+                                    resumeReason = null
+                                }
                                 continuation = true
                                 if (remainingEvents.isEmpty()) continue
                                 inputs = remainingEvents
                             }
                             is TurnControl.AwaitTimeout -> {
                                 check(phase is AgentState.AwaitPending)
-                                val now = dependencies.clock.now()
-                                settleAwaits(phase.events, now) {
-                                    it.callId == command.callId || it.timeoutAt?.let { deadline -> deadline <= now } == true
+                                if (isCompleted()) {
+                                    stopContinuation()
+                                    continue
                                 }
-                                continuation = true
+                                val now = dependencies.clock.now()
+                                continuation = settleAwaits(phase.events, now, backgroundOrTimeout = true) {
+                                    it.callId == command.callId || it.timeoutAt?.let { deadline -> deadline <= now } == true
+                                } != null
+                                if (!continuation) stopContinuation()
                                 continue
                             }
                             is TurnControl.Resume -> {
                                 if (frontier.mainTrackIndex < 0) throw RejectedControl("PRECONDITION_FAILED", "Agent is not initialized.")
                                 if (!stillNeedsResume(command, frontier)) continue
+                                if (isSubagent && isCompleted()) {
+                                    stopContinuation()
+                                    continue
+                                }
                                 requireReplay(phase, frontier)
                                 if (command.interruptedAtIndex != null) observation?.recovery()
                                 if (phase is AgentState.ToolPending) domain().clearPending(includeAwaits = false)
                                 continuation = phase !is AgentState.AwaitPending
-                                if (resumeReason == null || command.reason == ResumeReason.RecoveryAfterDisconnect) resumeReason = command.reason
+                                if (resumeReason == null || (command.reason == ResumeReason.RecoveryAfterDisconnect &&
+                                        resumeReason != ResumeReason.SubagentCompletionRequired)
+                                ) resumeReason = command.reason
                                 dispatchTools = false
                                 continue
                             }
@@ -583,10 +654,19 @@ private class ComposedRuntime(
                                 continue
                             }
                             is TurnControl.ClearPending -> {
-                                dispatchTools = false
-                                continuation = false
-                                resumeReason = null
-                                if (phase is AgentState.ToolPending || phase is AgentState.AwaitPending) clear(command.includeAwaits)
+                                if (command.fromCompletion) {
+                                    if (!isCompleted()) {
+                                        settleCompletingTerminal(command, forceDisableExitNotification = false)
+                                        continue
+                                    }
+                                    stopContinuation()
+                                    completionCleanupClaimed = true
+                                    settleCompletingTerminal(command, forceDisableExitNotification = true)
+                                    if (isCompleted()) clearCompletionScope(command)
+                                } else {
+                                    stopContinuation()
+                                    if (phase is AgentState.ToolPending || phase is AgentState.AwaitPending) clear(command.includeAwaits)
+                                }
                                 continue
                             }
                             is TurnControl.FailTurn -> {
@@ -596,7 +676,9 @@ private class ComposedRuntime(
                             }
                             is TurnControl.ReconfigureExecution -> {
                                 reconfigure(command, frontier, phase)
-                                if (continuation) resumeReason = ResumeReason.ExecutionReconfigured
+                                if (continuation && resumeReason != ResumeReason.SubagentCompletionRequired) {
+                                    resumeReason = ResumeReason.ExecutionReconfigured
+                                }
                                 continue
                             }
                             is TurnControl.Revert -> {
@@ -664,18 +746,38 @@ private class ComposedRuntime(
                 }
 
                 if (phase is AgentState.ToolPending && dispatchTools) {
+                    if (isSubagent && isCompleted()) {
+                        stopContinuation()
+                        continue
+                    }
                     val active = provider(frontier)
                     host.phase(TurnPhase.ExecuteTool)
-                    KodexToolRuntime(
+                    val drained = KodexToolRuntime(
                         host, fixedTools.tools, spawnTerminalClient, dependencies.clock, logger,
                         { active.completeToolCall(host, it) },
-                    ).handlePendingTools(phase)
+                    ).handlePendingTools(phase) { !isSubagent || !isCompleted() }
                     host.phase(TurnPhase.Running)
                     dispatchTools = false
-                    continuation = true
+                    continuation = drained
+                    if (!drained) stopContinuation()
                     continue
                 }
-                if (inputs.isNotEmpty() || (continuation && phase.canRequestLlm)) {
+                val completionRequired = resumeReason == ResumeReason.SubagentCompletionRequired
+                if (inputs.isNotEmpty() || (continuation &&
+                        (phase.canRequestLlm || (phase == AgentState.AssistantFinal && completionRequired)))
+                ) {
+                    if (isSubagent && isCompleted()) {
+                        stopContinuation()
+                        continue
+                    }
+                    if (completionRequired) {
+                        if (controls.refresh().commands.isNotEmpty()) continue
+                        if (openAsksAtHead(frontier) > 0) {
+                            resumeReason = null
+                            continuation = false
+                            continue
+                        }
+                    }
                     val active = selectedProvider ?: provider(frontier)
                     ranTurn = true
                     host.phase(TurnPhase.RequestLlm())
@@ -687,26 +789,50 @@ private class ComposedRuntime(
                     val after = host.currentFrontier()
                     val next = storage.getStateAt(after.revertClock, after.mainTrackIndex)
                     dispatchTools = next is AgentState.ToolPending
-                    continuation = result != RequestFinish.Finish || dispatchTools || next is AgentState.AwaitPending
-                    resumeReason = null
-                    val progress = after.mainTrackIndex > before.mainTrackIndex &&
+                    val shouldContinue = result == RequestFinish.Continue || result == RequestFinish.Preempted
+                    continuation = shouldContinue || dispatchTools || next is AgentState.AwaitPending
+                    if (!(result == RequestFinish.Preempted && completionRequired)) resumeReason = null
+                    if (isSubagent && result == RequestFinish.Finish) {
+                        completedLlmFinish = next != AgentState.Empty && next != AgentState.Error &&
+                            !storage.isLatestStateTurnAborted(after.revertClock, after.mainTrackIndex)
+                    }
+                    val progress = result == RequestFinish.Continue && after.mainTrackIndex > before.mainTrackIndex &&
                         storage.getLastCommitsIn(
                             (before.mainTrackIndex + 1)..after.mainTrackIndex,
                             AgentCommitType.All - AgentCommitType.entries.filter { !it.track.invalidatesDisplayStream }.toSet(),
                             limit = 1, expectedRevertClock = after.revertClock,
                         ).isNotEmpty()
-                    if (result == RequestFinish.Finish || progress || host.hasValidPreemptingControl()) noProgress = 0
+                    if (result != RequestFinish.Continue || progress || host.hasValidPreemptingControl()) noProgress = 0
                     else check(++noProgress < 8) { "Provider made no progress after repeated continuations." }
                     continue
                 }
 
-                if (phase is AgentState.ToolPending) {
+                if (phase is AgentState.ToolPending && (!isSubagent && !completionCleanupClaimed || !isCompleted())) {
                     // No runnable control owns this batch and no tool dispatch was armed.
                     // Retire interrupted tools before returning to FIFO or publishing idle.
                     domain().clearPending(includeAwaits = false)
                     continuation = false
                     resumeReason = null
                     continue
+                }
+                if (isSubagent && completedLlmFinish) {
+                    if (controls.refresh().commands.isNotEmpty()) continue
+                    if (phase != AgentState.Empty && phase !is AgentState.ToolPending && phase !is AgentState.AwaitPending &&
+                        phase != AgentState.Error && openAsksAtHead(frontier) == 0 && !isCompleted()
+                    ) {
+                        completedLlmFinish = false
+                        continuation = true
+                        resumeReason = ResumeReason.SubagentCompletionRequired
+                        continue
+                    }
+                }
+                if (acpBridgeRegistry != null && (isSubagent || completionCleanupClaimed) &&
+                    phase !is AgentState.ToolPending && phase !is AgentState.AwaitPending &&
+                    isCompleted() && pendingAt(frontier).isEmpty()
+                ) {
+                    if (controls.refresh().commands.isNotEmpty()) continue
+                    host.requireActiveTurn()
+                    closeCompletedBridge()
                 }
                 if (finishIfIdle()) {
                     release.parked = phase is AgentState.AwaitPending || phase == AgentState.Error
@@ -716,43 +842,143 @@ private class ComposedRuntime(
             }
         }
 
+        private fun TurnControl?.isBackgroundSteer(): Boolean = this is TurnControl.Steer && events.all {
+            it is StableTerminalExitedEvent || it is StableSubagentCompletedEvent
+        }
+
+        private suspend fun openAsksAtHead(frontier: MainTrackFrontier): Int {
+            val head = storage.currentHead()
+            if (head.revertClock != frontier.revertClock) {
+                throw RevertClockMismatchException(frontier.revertClock, head.revertClock)
+            }
+            if (head.headIndex < 0) return 0
+            return (storage.getLastCommitsIn(
+                0..head.headIndex, AgentCommitType.AskUserTypes, limit = 1, expectedRevertClock = frontier.revertClock,
+            ).lastOrNull()?.commit as? AskUserSnapshot)?.entries.orEmpty().count { it.isPending }
+        }
+
         private suspend fun settleAwaits(
             events: List<PendingAwaitRecord>,
             now: Instant,
+            backgroundOrTimeout: Boolean,
             timedOut: (PendingAwaitRecord) -> Boolean,
-        ): Set<EnvironmentTerminalRef> = buildSet {
+        ): Set<EnvironmentTerminalRef>? {
+            val settled = mutableSetOf<EnvironmentTerminalRef>()
             for (pending in events) {
-                val completed = when (pending) {
-                    is PendingAwait -> StableAwait(
+                when (pending) {
+                    is PendingAwait -> host.settlePending(pending, StableAwait(
                         pending.callId, pending.itemId, pending.arguments,
                         StableAwaitEventResult.Output(AwaitEventOutput(now, timedOut = timedOut(pending))),
-                    )
+                    ))
                     is PendingSpawnTerminalAwait -> {
-                        host.requireActiveTurn()
+                        val terminalId = pending.terminalId
                         val didTimeOut = timedOut(pending)
-                        val snapshot = spawnTerminalClient.snapshotTerminal(
-                            pending.terminalId, pending.arguments.maxOutputTokens, pending.startedAt, didTimeOut,
-                        )
-                        if (!pending.arguments.notifyOnExit &&
-                            (snapshot == null || snapshot.status == TerminalExecutionStatus.Running)
-                        ) {
-                            spawnTerminalClient.disableExitNotification(pending.terminalId)
+                        val completionClear = dependencies.hasPendingCompletionForTerminal?.invoke(agentId, terminalId) == true ||
+                            controls.refresh().commands.any {
+                                it is TurnControl.ClearPending && it.fromCompletion && it.completedByTerminalId == terminalId
+                            }
+                        val terminal = try {
+                            settleSpawnTerminalAwait(
+                                pending, didTimeOut, shortWaitForExit = completionClear,
+                                forceDisableExitNotification = completionClear && isCompleted(),
+                                rejectIfCompleted = backgroundOrTimeout,
+                            )
+                        } catch (e: TerminalCompletionPreemptedException) {
+                            check(e.terminalId == terminalId)
+                            val completed = isCompleted()
+                            if (backgroundOrTimeout && completed) return null
+                            settleSpawnTerminalAwait(
+                                pending, didTimeOut, shortWaitForExit = true, forceDisableExitNotification = completed,
+                            )
                         }
-                        if (snapshot?.status == TerminalExecutionStatus.Exited ||
-                            snapshot?.status == TerminalExecutionStatus.Killed ||
-                            snapshot?.status == TerminalExecutionStatus.Disconnected
-                        ) add(pending.terminalId)
-                        StableSpawnTerminal(
-                            pending.callId, pending.itemId, pending.arguments,
-                            if (snapshot != null) StableSpawnTerminalResult.Output(snapshot)
-                            else StableSpawnTerminalResult.Failure(
-                                "Terminal ${pending.terminalId.value} is no longer available.",
-                            ),
-                        )
+                        if (terminal) settled.add(terminalId)
                     }
                 }
-                host.settlePending(pending, completed)
             }
+            return settled
+        }
+
+        private suspend fun settleSpawnTerminalAwait(
+            pending: PendingSpawnTerminalAwait,
+            didTimeOut: Boolean,
+            shortWaitForExit: Boolean,
+            forceDisableExitNotification: Boolean,
+            rejectIfCompleted: Boolean = false,
+        ): Boolean {
+            host.requireActiveTurn()
+            val terminalId = pending.terminalId
+            val snapshot = if (shortWaitForExit) {
+                spawnTerminalClient.awaitTerminalSnapshot(
+                    terminalId, pending.arguments.maxOutputTokens, pending.startedAt, didTimeOut, timeoutMs = 1_500L,
+                )
+            } else {
+                spawnTerminalClient.snapshotTerminal(terminalId, pending.arguments.maxOutputTokens, pending.startedAt, didTimeOut)
+            }
+            val isTerminal = when (snapshot?.status) {
+                TerminalExecutionStatus.Exited, TerminalExecutionStatus.Killed, TerminalExecutionStatus.Disconnected -> true
+                TerminalExecutionStatus.Running, null -> false
+            }
+            val completed = StableSpawnTerminal(
+                pending.callId, pending.itemId, pending.arguments,
+                if (snapshot != null) StableSpawnTerminalResult.Output(snapshot)
+                else StableSpawnTerminalResult.Failure(
+                    if (shortWaitForExit) "Agent completed via terminal ${terminalId.value}, output snapshot unavailable."
+                    else "Terminal ${terminalId.value} is no longer available.",
+                ),
+            )
+            if (shortWaitForExit || isTerminal) host.settlePending(pending, completed)
+            else host.settlePendingIfNotCompletedByTerminal(pending, completed, rejectIfCompleted)
+            if (forceDisableExitNotification || (!pending.arguments.notifyOnExit && !isTerminal)) {
+                try {
+                    spawnTerminalClient.disableExitNotification(terminalId)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    logger.warn(failure) { "Could not disable exit notifications for terminal ${terminalId.value}." }
+                }
+            }
+            return isTerminal
+        }
+
+        private suspend fun pendingAt(frontier: MainTrackFrontier): List<PendingRecord> =
+            (storage.getLastCommitsIn(
+                0..frontier.mainTrackIndex, AgentCommitType.UnstableTypes, limit = 1,
+                expectedRevertClock = frontier.revertClock,
+            ).lastOrNull()?.commit as? UnstableSnapshot)?.events.orEmpty()
+
+        private suspend fun settleCompletingTerminal(command: TurnControl.ClearPending, forceDisableExitNotification: Boolean) {
+            val terminalId = command.completedByTerminalId ?: return
+            val pending = pendingAt(host.currentFrontier()).filterIsInstance<PendingSpawnTerminalAwait>()
+                .firstOrNull { it.terminalId == terminalId } ?: return
+            settleSpawnTerminalAwait(
+                pending, didTimeOut = false, shortWaitForExit = true, forceDisableExitNotification = forceDisableExitNotification,
+            )
+        }
+
+        private suspend fun clearCompletionScope(command: TurnControl.ClearPending) {
+            val allowed = command.allowedPendingKeys.orEmpty().toSet()
+            if (allowed.isEmpty()) return
+            val latest = host.currentFrontier()
+            val remaining = pendingAt(latest)
+            if (remaining.isEmpty()) return
+            val origin = command.completionHeadIndex
+            val history = if (origin != null && origin < latest.mainTrackIndex) storage.getFirstCommitsIn(
+                (origin + 1)..latest.mainTrackIndex, AgentCommitType.UnstableTypes,
+                expectedRevertClock = latest.revertClock,
+            ).map { (it.commit as UnstableSnapshot).events } else emptyList()
+            val toClear = remaining.filterTo(mutableSetOf()) { pending ->
+                val key = pending.completionScopeKey()
+                when {
+                    pending is PendingSpawnTerminalAwait && key in allowed -> true
+                    origin == null -> false
+                    pending is PendingSpawnTerminalAwait && "pending_spawn:${pending.callId}" in allowed ->
+                        history.any { frame -> pending in frame } &&
+                            history.dropWhile { frame -> frame.any { it is PendingSpawnTerminal && it.callId == pending.callId } }
+                                .all { frame -> pending in frame }
+                    else -> key in allowed && history.all { frame -> frame.any { it.completionScopeKey() == key } }
+                }
+            }
+            if (toClear.isNotEmpty()) clear(command.includeAwaits, toClear::contains)
         }
 
         private suspend fun finishIfIdle(): Boolean = withContext(NonCancellable) {
@@ -764,10 +990,11 @@ private class ComposedRuntime(
             }
         }
 
-        private suspend fun clear(includeAwaits: Boolean) {
+        private suspend fun clear(includeAwaits: Boolean, shouldClear: ((PendingRecord) -> Boolean)? = null) {
             var committed = false
             try {
-                domain().clearPending(includeAwaits) { committed = true }
+                if (shouldClear == null) domain().clearPending(includeAwaits) { committed = true }
+                else domain().clearPendingMatching(includeAwaits, shouldClear) { committed = true }
             } catch (e: Exception) {
                 if (!committed || e is CancellationException || e is MainTrackFrontierMismatchException ||
                     e is RevertClockMismatchException || e is RecoverableTurnInterruptionException

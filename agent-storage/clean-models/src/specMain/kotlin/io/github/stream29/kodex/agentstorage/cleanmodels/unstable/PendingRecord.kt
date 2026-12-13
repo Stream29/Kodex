@@ -12,3 +12,6 @@ import kotlinx.serialization.Serializable
  */
 @Serializable
 public sealed interface PendingRecord
+
+/** Identity captured by a completion transaction; nonterminal call IDs also require history continuity. */
+public expect fun PendingRecord.completionScopeKey(): String

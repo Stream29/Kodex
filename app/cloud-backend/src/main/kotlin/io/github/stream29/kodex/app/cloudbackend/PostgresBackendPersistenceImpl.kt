@@ -22,6 +22,7 @@ import io.github.stream29.kodex.agentsession.postgres.SessionGroupNonces
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.agentstorage.postgres.hasTerminalCompletionGuard
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -98,6 +99,10 @@ public suspend fun createPostgresBackendPersistence(
     )
     val effectiveDependencies = activeBridge.wrapDependencies(
         dependencies, acpBridges, loadAgentPath = loadAgentPath,
+        readCompletionStatus = { sessions.getAgentRecord(it)?.completionStatus },
+        hasPendingCompletionForTerminal = { agentId, terminalId ->
+            database.suspendTransaction(dispatcher) { hasTerminalCompletionGuard(agentId, terminalId) }
+        },
     )
     lateinit var schedules: PostgresScheduleRepository
     sessions = try {

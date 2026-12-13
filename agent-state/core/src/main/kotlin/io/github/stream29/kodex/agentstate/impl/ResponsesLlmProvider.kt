@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import io.github.stream29.kodex.agentcontext.prefix.renderSubagentCompletionRequiredPrompt
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.ProviderExecutionTarget
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
@@ -22,6 +23,7 @@ import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.OpenAiModerationBlockedException
 import io.github.stream29.kodex.openai.client.OpenAiRetryableStreamException
@@ -72,7 +74,7 @@ public class ResponsesLlmProvider(
         turn: ProviderTurn,
         prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
     ): RequestFinish = coroutineScope {
-        if (host.hasValidPreemptingControl()) return@coroutineScope RequestFinish.Continue
+        if (host.hasValidPreemptingControl()) return@coroutineScope RequestFinish.Preempted
         val inFlight = async { observeTurnWork { request(host, turn, prefix) } }
         val preemptingControl = async {
             host.observePreemptingControl().firstOrNull() ?: awaitCancellation()
@@ -85,7 +87,7 @@ public class ResponsesLlmProvider(
             preemptingControl.onAwait {
                 inFlight.cancel()
                 inFlight.join()
-                RequestFinish.Continue
+                RequestFinish.Preempted
             }
         }
     }
@@ -133,10 +135,17 @@ public class ResponsesLlmProvider(
             val result = try {
                 val headIndex = storage.contentHeadAt(frontier)
                 val cursor = storage.replayCursor(frontier, headIndex, settings, usePreviousResponseId = storeResponses)
-                val input = when {
+                val history = when {
                     storeResponses && cursor?.cursor?.previousResponseId != null -> project(cursor.suffix).dropSeenToolCalls()
                     else -> prefix(settings) + project(storage.activeMessageWindowAt(headIndex, frontier.revertClock))
                 }
+                // Sampling only: a stored upstream response may retain this input in its response chain.
+                val input = if (turn.resumeReason == ResumeReason.SubagentCompletionRequired && turn.inputs.isEmpty()) {
+                    history + ResponseItem.Message(
+                        role = MessageRole.User,
+                        content = listOf(ContentItem.InputText(renderSubagentCompletionRequiredPrompt(isAcp = false))),
+                    )
+                } else history
                 host.requireActiveTurn()
                 sample(host, settings, runner, target?.target, cursor?.cursor, input)
             } catch (failure: ResponsesAttemptFailure) {
@@ -184,7 +193,7 @@ public class ResponsesLlmProvider(
                     else -> failure
                 }
             }
-            if (host.hasValidPreemptingControl()) return RequestFinish.Continue
+            if (host.hasValidPreemptingControl()) return RequestFinish.Preempted
             // Publish the closed call set, model output, cursor and observations in one fenced batch.
             // A failed attempt therefore cannot hand off a partial call set or duplicate history on replay.
             val commits = responseCommits(result.items, clock) + listOfNotNull(
@@ -454,11 +463,19 @@ public class ResponsesLlmProvider(
         message: String,
         includeAwaits: Boolean,
         onCommitted: (Int) -> Unit,
+    ): Int = clearPendingMatching(host, message, includeAwaits, onCommitted = onCommitted)
+
+    override suspend fun clearPendingMatching(
+        host: ProviderHost,
+        message: String,
+        includeAwaits: Boolean,
+        shouldClear: (PendingRecord) -> Boolean,
+        onCommitted: (Int) -> Unit,
     ): Int {
         val frontier = host.captureFrontier()
         var index = frontier.mainTrackIndex
         for (pending in host.storage.pendingAt(frontier)) {
-            if (!includeAwaits && pending is PendingAwaitRecord) continue
+            if ((!includeAwaits && pending is PendingAwaitRecord) || !shouldClear(pending)) continue
             index = when (pending) {
                 is PendingToolCall -> host.settlePending(pending, pending.toFailedToolEvent(message))
                 is PendingServerToolSearch -> host.settlePending(pending, null)

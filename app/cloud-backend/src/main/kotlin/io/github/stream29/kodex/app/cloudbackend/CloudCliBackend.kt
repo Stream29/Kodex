@@ -237,7 +237,8 @@ internal class CloudCliBackend(
         agent.stop(agentId, AgentControlStopRequest(expectedLeaseId))
     override suspend fun completeAgent(
         agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?, expectedInvocationId: String?,
-    ) = agent.completeAgent(agentId, BusinessRequests.CompleteAgent(outcome, reason, expectedInvocationId))
+        callerTerminalId: EnvironmentTerminalRef?,
+    ) = agent.completeAgent(agentId, BusinessRequests.CompleteAgent(outcome, reason, expectedInvocationId), callerTerminalId)
 
     override suspend fun reopenAgent(agentId: AgentId) = agent.reopenAgent(agentId)
     override suspend fun forkAgent(agentId: AgentId) = global.forkAgent(agentId)

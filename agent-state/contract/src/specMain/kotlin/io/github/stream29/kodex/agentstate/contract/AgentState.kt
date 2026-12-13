@@ -45,6 +45,10 @@ private val StateHistoryTypes: Set<AgentCommitType> = AgentCommitType.entries
     .filter { it.track == AgentCommitTrack.State && it != AgentCommitType.EventSubagentCreated }
     .toSet()
 
+public suspend fun KodexAgentStorage.isLatestStateTurnAborted(revertClock: RevertClock, commitIndex: Int): Boolean =
+    getLastCommitsIn(0..commitIndex, StateHistoryTypes, limit = 1, expectedRevertClock = revertClock)
+        .lastOrNull()?.commit?.commitType == AgentCommitType.TurnAborted
+
 /**
  * Projects only the latest P snapshot and phase-bearing H_state record at or before [commitIndex].
  * `-1` is the empty position. A destructive rewind invalidates the read via [revertClock]; later

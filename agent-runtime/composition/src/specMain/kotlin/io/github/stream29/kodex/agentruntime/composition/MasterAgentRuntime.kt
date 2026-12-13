@@ -22,7 +22,8 @@ public fun buildMasterAgentRuntime(
     acpBridgeRegistry: AcpBridgeRegistry? = null,
     streamPublisher: TurnStreamPublisher? = null,
     executionReconfigureHooks: ExecutionReconfigureHooks = ExecutionReconfigureHooks.NoOp,
+    isSubagent: Boolean = false,
 ): AgentRuntime = composeMasterAgentRuntime(
     storage, answerAskUser, dependencies, turnStore, recoverInterruptedTurns,
-    acpBridgeRegistry, streamPublisher, executionReconfigureHooks,
+    acpBridgeRegistry, streamPublisher, executionReconfigureHooks, isSubagent,
 )

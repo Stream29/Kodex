@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.acp.backend
 
+import io.github.stream29.kodex.agentcontext.prefix.renderSubagentCompletionRequiredPrompt
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpContextUsage
@@ -123,11 +124,11 @@ public class AcpLlmProvider(
         prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
     ): RequestFinish {
         val inputs = formatSteerAsPromptParts(turn.inputs)
-        if (turn.inputs.isNotEmpty() && inputs.isEmpty()) return RequestFinish.Finish
+        if (turn.inputs.isNotEmpty() && inputs.isEmpty()) return RequestFinish.Skipped
 
         try {
             val frontier = host.currentFrontier()
-            if (frontier.mainTrackIndex < 0) return RequestFinish.Finish
+            if (frontier.mainTrackIndex < 0) return RequestFinish.Skipped
             val settings = host.storage.acpSettingsAt(frontier)
             val active = host.storage.activeAcpContinuation(settings, frontier)
             val historyIndex = if (inputs.isEmpty()) host.storage.headIndexAt(frontier) else turn.beforeInputsIndex
@@ -136,7 +137,7 @@ public class AcpLlmProvider(
                 limit = 1, expectedRevertClock = frontier.revertClock,
             ).isNotEmpty()
             val initialHistory = active == null && hasHistory()
-            if (active == null && inputs.isEmpty() && !initialHistory) return RequestFinish.Finish
+            if (active == null && inputs.isEmpty() && !initialHistory) return RequestFinish.Skipped
 
             val key = settings.bridgeKey()
             val client = registry.resolveClient(key)
@@ -352,7 +353,7 @@ public class AcpLlmProvider(
                 patchSettings = observedConfigPatch(),
             )
             if (error != null) throw IllegalStateException(error)
-            return if (preempted) RequestFinish.Continue else RequestFinish.Finish
+            return if (preempted) RequestFinish.Preempted else RequestFinish.Finish
         }
 
         private suspend fun addText(next: Part, delta: String) {
@@ -674,6 +675,14 @@ public class AcpLlmProvider(
         message: String,
         includeAwaits: Boolean,
         onCommitted: (Int) -> Unit,
+    ): Int = clearPendingMatching(host, message, includeAwaits, onCommitted = onCommitted)
+
+    override suspend fun clearPendingMatching(
+        host: ProviderHost,
+        message: String,
+        includeAwaits: Boolean,
+        shouldClear: (PendingRecord) -> Boolean,
+        onCommitted: (Int) -> Unit,
     ): Int {
         val frontier = host.currentFrontier()
         var index = frontier.mainTrackIndex
@@ -683,7 +692,7 @@ public class AcpLlmProvider(
         val detail = message.withoutNul()
         val pendingSnapshot = host.storage.latestAcpCommit(frontier, AgentCommitType.UnstableTypes) as? UnstableSnapshot
         for (pending in pendingSnapshot?.events.orEmpty()) {
-            if (pending is PendingAwaitRecord && !includeAwaits) continue
+            if ((pending is PendingAwaitRecord && !includeAwaits) || !shouldClear(pending)) continue
             val completed = when (pending) {
                 is PendingToolCall -> pending.toFailedToolEvent(detail)
                 is PendingServerToolSearch -> null
@@ -701,6 +710,7 @@ public class AcpLlmProvider(
         public fun continuationPrompt(reason: ResumeReason = ResumeReason.RecoveryAfterDisconnect): String = when (reason) {
             ResumeReason.UserRequested -> "Continue where you left off in the conversation's language and review the latest session state."
             ResumeReason.RecoveryAfterDisconnect -> AcpRecoveryContinuationPrompt
+            ResumeReason.SubagentCompletionRequired -> renderSubagentCompletionRequiredPrompt(isAcp = true)
             ResumeReason.ExecutionReconfigured ->
                 "The execution configuration was updated mid-turn (for example, the working directory, runner, " +
                     "or ACP options). Continue the task under the new configuration in the conversation's language."

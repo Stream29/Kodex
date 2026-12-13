@@ -46,6 +46,7 @@ import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnError
@@ -54,11 +55,13 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.BusinessJson
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.rpc.contract.http.AgentStatePosition
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
+import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
@@ -80,11 +83,13 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.rpcexception.AgentCompleted
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.emitAll
@@ -138,6 +143,36 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             assertEquals(StopResult.LeaseChanged, f.agent.stop(id, AgentControlStopRequest(TurnLeaseId("stale"))))
             assertEquals(StopResult.Requested, f.agent.stop(id, AgentControlStopRequest(lease)))
             assertEquals(remainder, f.store.listControlsWithVersion(id))
+        }
+    } }
+
+    test("A52 removes completion cleanup metadata without changing the internal queue or public fields") { runTest {
+        withAgentServices { f ->
+            val epoch = f.agent.getHead(f.root).revertClock
+            val compact = TurnControl.Compact("compact", epoch)
+            val publicClear = TurnControl.ClearPending(
+                "completion-cleanup", epoch, traceparent = "trace", enqueuedAtEpochMs = 123, includeAwaits = false,
+            )
+            val internalClear = publicClear.copy(
+                completedByTerminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+                fromCompletion = true,
+                allowedPendingKeys = listOf("pending_spawn:call"),
+                completionHeadIndex = 4,
+            )
+            f.store.enqueueControl(f.root, compact)
+            f.store.enqueueControl(f.root, internalClear)
+            val internalSnapshot = f.store.listControlsWithVersion(f.root)
+            assertEquals(listOf(compact, internalClear), internalSnapshot.commands)
+
+            val public = f.agent.observeControlsSnapshot(f.root).first()
+            val expected = ControlsSnapshot(internalSnapshot.version, listOf(compact, publicClear))
+            assertEquals(expected, public)
+            val wire = BusinessJson.encode(ControlsSnapshot.serializer(), public)
+            assertEquals(BusinessJson.encode(ControlsSnapshot.serializer(), expected), wire)
+            for (key in listOf("completed_by_terminal_id", "from_completion", "allowed_pending_keys", "completion_head_index")) {
+                assertFalse(key in wire)
+            }
+            assertEquals(internalSnapshot, f.store.listControlsWithVersion(f.root))
         }
     } }
 
@@ -296,7 +331,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     } }
 
-    test("parked child completion publishes cancellation and queues only await-inclusive cleanup") { runTest {
+    test("parked child completion publishes cancellation without duplicating transaction cleanup") { runTest {
         withAgentServices { f ->
             val child = f.repository.spawnSubagent(f.root, f.repository.initial, StableUserMessage(emptyList())).agentId
             val storage = f.repository.storage(child)
@@ -304,7 +339,6 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             storage.commitIfAt(initial.revertClock, initial.turnClock, initial.mainTrackIndex,
                 listOf(UnstableSnapshot(listOf(PendingAwait("parked", arguments = AwaitEventArguments("deadline", 1),
                     timeoutAt = f.now)))))
-            val frontier = storage.currentMainTrackFrontier()
             val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?")))
             val ask = f.agent.createAskUser(child, BusinessRequests.CreateAsk(args))
             val waiter = async { assertFailsWith<AskAnswerRejected> { f.agent.awaitAskUserAnswer(child, ask.askId) } }
@@ -320,13 +354,33 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             assertTrue(waiter.isCompleted)
             assertFalse(waiter.await().alreadyAnswered)
             assertEquals(listOf(child to storage.currentHead()), f.publishedHeads)
-            assertEquals(TurnControl.ClearPending(
-                "complete-clear-pending:${child.value}:${frontier.revertClock.value}:${frontier.mainTrackIndex}",
-                frontier.revertClock, includeAwaits = true,
-            ), f.store.listControlsWithVersion(child).commands.single())
+            assertTrue(f.store.listControlsWithVersion(child).commands.isEmpty())
             assertEquals(listOf(StableSubagentCompletedEvent(child)),
                 assertIs<TurnControl.Steer>(f.store.listControlsWithVersion(f.root).commands.single()).events)
-            assertTrue(f.acp.retired.isNotEmpty())
+            assertTrue(f.acp.retired.isEmpty())
+        }
+    } }
+
+    test("an already completed Agent still publishes newly cancelled asks and keeps its receipt on notification failure") { runTest {
+        withAgentServices { f ->
+            val child = f.repository.spawnSubagent(f.root, f.repository.initial, StableUserMessage(emptyList())).agentId
+            val receipt = f.agent.completeAgent(child, BusinessRequests.CompleteAgent())
+            val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?")))
+            val ask = f.agent.createAskUser(child, BusinessRequests.CreateAsk(args))
+            var attempts = 0
+            f.beforePublish = { _, _ ->
+                attempts++
+                throw CancellationException("Head publisher unavailable")
+            }
+
+            assertEquals(receipt, f.agent.completeAgent(child, BusinessRequests.CompleteAgent()))
+            assertEquals(1, attempts)
+            val storage = f.repository.storage(child)
+            val cancelled = storage.getAskUsersAt(storage.currentHead().headIndex).single()
+            assertEquals(ask.askId, cancelled.askId)
+            assertEquals(AskUserCancellationReason.AgentCompleted, cancelled.cancelled?.reason)
+            assertEquals(1, f.store.listControlsWithVersion(f.root).commands.size)
+            assertTrue(f.store.listControlsWithVersion(child).commands.isEmpty())
         }
     } }
 
@@ -344,7 +398,15 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             )
             storage.commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex,
                 listOf(UnstableSnapshot(listOf(pending))))
-            repeat(2) { f.agent.completeAgent(child, BusinessRequests.CompleteAgent("live")) }
+            val callerTerminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+            assertFailsWith<AgentNotActive> {
+                f.agent.completeAgent(child, BusinessRequests.CompleteAgent("stale"), callerTerminalId)
+            }
+            assertTrue(f.repository.completionCallerTerminals.isEmpty())
+            f.agent.completeAgent(child, BusinessRequests.CompleteAgent("live"), callerTerminalId)
+            val business: StatelessAgentBusiness = f.agent
+            business.completeAgent(child, BusinessRequests.CompleteAgent("live"))
+            assertEquals(listOf(callerTerminalId, null), f.repository.completionCallerTerminals)
             assertEquals(active, f.store.getTurnState(child))
             assertTrue(f.store.listControlsWithVersion(child).commands.isEmpty())
             assertTrue(f.acp.retired.isEmpty())
@@ -562,7 +624,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     } }
 
-    test("ACP observation uses the persisted binding key and completion retires the child bridge") { runTest {
+    test("ACP observation uses the persisted binding key and completion leaves bridge retirement to the Turn") { runTest {
         val runner = AgentRunnerSettings.fresh(AgentProviderConfig.Acp("profile"))
         withAgentServices(runner = runner) { f ->
             val key = AcpBridgeKey(f.root, f.repository.initial.cwd, "profile")
@@ -572,7 +634,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             assertTrue(f.store.listControlsWithVersion(f.root).commands.isEmpty())
             assertEquals(AgentCompletionReceipt(f.root), f.agent.completeAgent(f.root, BusinessRequests.CompleteAgent("live")))
             assertTrue(f.repository.getEntry(f.root).archived)
-            assertEquals(listOf(f.root), f.acp.retired)
+            assertTrue(f.acp.retired.isEmpty())
             f.agent.reopenAgent(f.root)
             val child = assertIs<SubagentSpawnResult.Created>(f.agent.spawnSubagent(SubagentSpawnRequest(
                 SessionSpawnSource(f.root, "live"), "worker", "task", providerConfig = TestResponses.providerConfig.let {
@@ -580,7 +642,7 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
                 },
             )))
             f.agent.completeAgent(child.agentId, BusinessRequests.CompleteAgent())
-            assertEquals(listOf(f.root, child.agentId), f.acp.retired)
+            assertTrue(f.acp.retired.isEmpty())
         }
     } }
 
@@ -673,6 +735,7 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
     private val archived = mutableSetOf<AgentId>()
     val childInputs = mutableMapOf<AgentId, StableUserMessage>()
     val completedChildren = mutableListOf<AgentId>()
+    val completionCallerTerminals = mutableListOf<EnvironmentTerminalRef?>()
     private var next = root.value + 1
 
     fun storage(agentId: AgentId) = storages.getValue(agentId)
@@ -706,7 +769,13 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
         childInputs[id] = initialMessage
         return StoredAgent(id, records.getValue(parentAgentId).rootAgentId, parentAgentId, false).also { records[id] = it }
     }
-    override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?): AgentCompletionResult {
+    override suspend fun completeAgent(
+        agentId: AgentId,
+        outcome: AgentCompletionOutcome,
+        reason: String?,
+        callerTerminalId: EnvironmentTerminalRef?,
+    ): AgentCompletionResult {
+        completionCallerTerminals += callerTerminalId
         val record = records.getValue(agentId)
         val parentId = record.parentAgentId
         val transitioned = !record.completed

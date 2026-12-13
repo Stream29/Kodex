@@ -41,8 +41,9 @@ public interface AgentLlmProvider {
 
     /**
      * Runs sampling with bounded, provider-owned retries and automatic compaction. [prefix] is
-     * lazy so ACP need not resolve it. On control preemption, return [RequestFinish.Continue] at
-     * the safe point without consuming the queue. Only hand off tools once the call set is closed.
+     * lazy so ACP need not resolve it. Return [RequestFinish.Skipped] if there is nothing to sample,
+     * and [RequestFinish.Preempted] at a control safe point without consuming the queue. Only
+     * hand off tools once the call set is closed.
      */
     public suspend fun requestLlm(
         host: ProviderHost,
@@ -68,6 +69,16 @@ public interface AgentLlmProvider {
         includeAwaits: Boolean = false,
         onCommitted: (Int) -> Unit = {},
     ): Int
+
+    public suspend fun clearPendingMatching(
+        host: ProviderHost,
+        message: String,
+        includeAwaits: Boolean = false,
+        shouldClear: (PendingRecord) -> Boolean = { true },
+        onCommitted: (Int) -> Unit = {},
+    ): Int = clearPendingUsingLegacy(host.storage, host.currentFrontier(), includeAwaits, shouldClear) {
+        clearPending(host, message, includeAwaits, onCommitted)
+    }
 
     /** Providers without dynamic configuration expose an empty snapshot. */
     public fun observeConfigOptions(): Flow<List<AcpConfigOption>> = flowOf(emptyList())

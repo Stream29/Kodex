@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentsession.contract.ChildCompletionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlin.uuid.Uuid
 
 import io.github.stream29.kodex.acp.backend.AcpAccountUsageStore
@@ -471,7 +472,12 @@ internal class StatelessTestSessionRepository(
         return child
     }
 
-    override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome, reason: String?): AgentCompletionResult {
+    override suspend fun completeAgent(
+        agentId: AgentId,
+        outcome: AgentCompletionOutcome,
+        reason: String?,
+        callerTerminalId: EnvironmentTerminalRef?,
+    ): AgentCompletionResult {
         checkAdmission()
         val (result, cwd) = mutex.withLock {
             val child = records.getValue(agentId)

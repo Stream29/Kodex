@@ -265,6 +265,38 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     ResponsesStreamEvent.Completed(Response(id = "resp-child", endTurn = true)),
                                 )
                             }
+                            if (serializedInput.contains("Your turn ended, but you have not marked this subagent complete.")) {
+                                return@createResponse flow {
+                                    delay(50L)
+                                    emit(
+                                        ResponsesStreamEvent.OutputItemDone(
+                                            0,
+                                            ResponseItem.Message(
+                                                id = ResponseItemId("msg-child-reminder"),
+                                                role = MessageRole.Assistant,
+                                                content = listOf(ContentItem.OutputText("child still waiting for completion")),
+                                                phase = MessagePhase.FinalAnswer,
+                                            ),
+                                        ),
+                                    )
+                                    emit(ResponsesStreamEvent.Completed(Response(id = "resp-child", endTurn = true)))
+                                }
+                            }
+                            if (serializedInput.contains("completed (success)") && !serializedInput.contains("Run the remote verification suite")) {
+                                return@createResponse flowOf(
+                                    ResponsesStreamEvent.OutputItemDone(
+                                        0,
+                                        ResponseItem.Message(
+                                            id = ResponseItemId("msg-parent-subagent-noted"),
+                                            role = MessageRole.Assistant,
+                                            content = listOf(ContentItem.OutputText("child completion noted")),
+                                            phase = MessagePhase.FinalAnswer,
+                                        ),
+                                    ),
+                                    // Empty response id so the subsequent authorizedRequest rebuilds the full context prefix.
+                                    ResponsesStreamEvent.Completed(Response(id = "", endTurn = true)),
+                                )
+                            }
 
                             capturedRequests.add(request)
                             when (val step = rootTurnStep.incrementAndGet()) {
@@ -690,7 +722,15 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             turns.getStateAt(AgentStatePosition(subSpawn.agentId, head.revertClock, head.headIndex)) ==
                                                 AgentStateSnapshot.AssistantFinal
                                         }
+                                        val rootBeforeChildComplete = turns.getHead(rootAgentId).headIndex
+                                        turns.completeAgent(subSpawn.agentId, io.github.stream29.kodex.rpc.contract.http.BusinessRequests.CompleteAgent())
                                         turns.observeTurnState(subSpawn.agentId).first { it == TurnState.NotActive }
+                                        turns.observeHead(rootAgentId).first { head ->
+                                            head.headIndex > rootBeforeChildComplete &&
+                                                turns.getStateAt(AgentStatePosition(rootAgentId, head.revertClock, head.headIndex)) ==
+                                                AgentStateSnapshot.AssistantFinal
+                                        }
+                                        turns.observeTurnState(rootAgentId).first { it == TurnState.NotActive }
                                     }
 
                                     // Orchestrate interactive stdin + offline + reconnect/mid-flight-drop phases in background while root turn runs
@@ -795,11 +835,13 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                             }
                                         }
                                     }
+                                    val rootBeforeAuthorized = turns.getHead(rootAgentId).headIndex
                                     val command = TurnControlRequests.Submit(UUID.randomUUID().toString(), listOf(ContentItem.InputText(authorizedRequest)))
                                     assertEquals(command.commandId, turns.submit(rootAgentId, command).commandId)
                                     withTimeout(45.seconds) {
                                         turns.observeHead(rootAgentId).first { head ->
-                                            turns.getStateAt(AgentStatePosition(rootAgentId, head.revertClock, head.headIndex)) ==
+                                            head.headIndex > rootBeforeAuthorized &&
+                                                turns.getStateAt(AgentStatePosition(rootAgentId, head.revertClock, head.headIndex)) ==
                                                 AgentStateSnapshot.AssistantFinal
                                         }
                                         turns.observeTurnState(rootAgentId).first { it == TurnState.NotActive }
@@ -851,7 +893,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                         cmdCommits.getValue("call-env-check").result,
                                     ).value.output
                                     val shellEnv = envOut.trim().split('|')
-                                    assertEquals(3, shellEnv.size)
+                                    assertEquals(3, shellEnv.size, "envOut=<$envOut> result=${cmdCommits.getValue("call-env-check").result}")
                                     assertEquals(listOf(baseHttps, rootAgentId.value.toString()), shellEnv.take(2))
                                     // The session spawn receipt has no live invocation; the worker supplies its own.
                                     UUID.fromString(shellEnv[2])

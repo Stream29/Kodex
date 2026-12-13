@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentturn.contract
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
+import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
@@ -51,6 +52,8 @@ public enum class ResumeReason {
 
     @SerialName("execution_reconfigured")
     ExecutionReconfigured,
+    @SerialName("subagent_completion_required")
+    SubagentCompletionRequired,
 }
 
 /**
@@ -159,6 +162,18 @@ public sealed interface TurnControl {
         @OptIn(ExperimentalSerializationApi::class)
         @EncodeDefault(EncodeDefault.Mode.NEVER)
         @SerialName("include_awaits") public val includeAwaits: Boolean = true,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("completed_by_terminal_id") public val completedByTerminalId: EnvironmentTerminalRef? = null,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("from_completion") public val fromCompletion: Boolean = false,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("allowed_pending_keys") public val allowedPendingKeys: List<String>? = null,
+        @OptIn(ExperimentalSerializationApi::class)
+        @EncodeDefault(EncodeDefault.Mode.NEVER)
+        @SerialName("completion_head_index") public val completionHeadIndex: Int? = null,
     ) : TurnControl
 
     /** Finishes an explicit Stop whose worker lost its lease before persisting the failure. */

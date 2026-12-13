@@ -78,6 +78,7 @@ import io.github.stream29.kodex.rpc.contract.http.StatelessAgentBusiness
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
@@ -426,6 +427,34 @@ private suspend fun AgentHttpFixture.turnError(
 
 // Match Q01's storage selection: these HTTP fixtures all use real PG and Redis.
 val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("A52 does not expose completion cleanup metadata from the shared queue") {
+        withRealAgentHttp { f ->
+            val id = f.root(active = false)
+            val head = f.storage(id).currentHead()
+            val lease = TurnLeaseId("hold-completion-cleanup")
+            f.turns.actual.startTurn(id, lease)
+            try {
+                val command = TurnControl.ClearPending(
+                    "completion-cleanup", head.revertClock,
+                    completedByTerminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+                    fromCompletion = true,
+                    allowedPendingKeys = listOf("pending_spawn:call"),
+                    completionHeadIndex = head.headIndex,
+                )
+                assertEquals(ControlAdmission.Accepted, f.turns.actual.enqueueControl(id, command))
+                val queued = f.turns.actual.listControlsWithVersion(id)
+                assertEquals(command, queued.commands.single())
+                f.business { ports ->
+                    val snapshot = ports.turns.observeControlsSnapshot(id).first()
+                    assertEquals(queued.copy(commands = listOf(TurnControl.ClearPending(command.commandId, head.revertClock))), snapshot)
+                }
+                assertEquals(queued, f.turns.actual.listControlsWithVersion(id))
+            } finally {
+                withContext(NonCancellable) { f.turns.actual.releaseAndWake(id, lease) }
+            }
+        }
+    }
+
     test("message authors come from the verified CLI invocation, not the steer payload") {
         withRealAgentHttp { f ->
             val caller = f.root()
@@ -1082,6 +1111,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
                     }.code)
                     assertEquals(before + 1, a.getHead(id).headIndex)
                     assertEquals(listOf(pending.last()), assertIs<AgentStateSnapshot.ToolPending>(a.stateAtHead(id)).events)
+                    a.observeTurnState(id).first { it == TurnState.NotActive }
                 } finally {
                     f.fixture.database.transaction {
                         exec("ALTER TABLE agent_commits DROP CONSTRAINT fhp05_second_clear")

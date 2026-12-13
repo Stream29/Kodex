@@ -644,13 +644,13 @@ private fun CliHandlers.registerAgentCommands(backend: CliCoreBackend) {
                 CliOperationOutcome.Rejected,
             )
         }
+        val callerHost = host?.takeIf { it.agentId == target }
         val expectedInvocation = when {
             selfSource != null -> selfSource.invocationId
-            host?.agentId == target -> host.invocationId
-            else -> null
+            else -> callerHost?.invocationId
         }
         executeSessionAgentEnvelope(agentId = target, initialPhase = "complete") {
-            val receipt = backend.completeAgent(target, outcome, reason, expectedInvocation)
+            val receipt = backend.completeAgent(target, outcome, reason, expectedInvocation, callerHost?.terminalId)
             buildJsonObject {
                 put("agent_id", receipt.agentId.value)
                 put("outcome", receipt.outcome.wireName)

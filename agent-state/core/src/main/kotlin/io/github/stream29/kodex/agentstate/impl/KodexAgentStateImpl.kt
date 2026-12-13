@@ -23,6 +23,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettin
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
@@ -114,6 +115,18 @@ private class KodexAgentStateImpl(
         active.host.requireActiveTurn()
         return active.provider.clearPending(
             active.host, "tool execution interrupted before completion", includeAwaits, onCommitted,
+        )
+    }
+
+    override suspend fun clearPendingMatching(
+        includeAwaits: Boolean,
+        shouldClear: (PendingRecord) -> Boolean,
+        onCommitted: (Int) -> Unit,
+    ): Int {
+        val active = requireExecution()
+        active.host.requireActiveTurn()
+        return active.provider.clearPendingMatching(
+            active.host, "tool execution interrupted before completion", includeAwaits, shouldClear, onCommitted,
         )
     }
 

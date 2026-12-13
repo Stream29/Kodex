@@ -15,6 +15,7 @@ import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.KodexAgentState
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
@@ -47,6 +48,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import io.github.stream29.kodex.tool.contract.Tool
@@ -89,6 +91,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
@@ -225,6 +228,8 @@ public class CloudEnvironmentRuntimeBridge(
         base: KodexAgentDependencies,
         acpBridgeRegistry: DefaultAcpBridgeRegistry,
         loadAgentPath: (suspend (AgentId) -> List<Int>)? = base.loadAgentPath,
+        readCompletionStatus: (suspend (AgentId) -> AgentCompletionOutcome?)? = base.readCompletionStatus,
+        hasPendingCompletionForTerminal: (suspend (AgentId, EnvironmentTerminalRef) -> Boolean)? = base.hasPendingCompletionForTerminal,
     ): KodexAgentDependencies = KodexAgentDependencies(
         client = base.client,
         modelCatalog = base.modelCatalog,
@@ -232,6 +237,8 @@ public class CloudEnvironmentRuntimeBridge(
         clock = base.clock,
         turnStore = base.turnStore,
         loadAgentPath = loadAgentPath,
+        readCompletionStatus = readCompletionStatus,
+        hasPendingCompletionForTerminal = hasPendingCompletionForTerminal,
         additionalToolSpecs = base.additionalToolSpecs,
         toolSetFactory = { state, dependencies, invocationId ->
             base.toolSetFactory?.invoke(state, dependencies, invocationId)
@@ -486,6 +493,8 @@ internal class RemoteSpawnTerminalClient(
     private val targetProvider: suspend () -> RemoteWorkspaceTarget,
     private val terminalStoreProvider: () -> EnvironmentTerminalStore? = { null },
     private val clock: Clock = Clock.System,
+    private val observeTerminal: (EnvironmentTerminalStore, EnvironmentTerminalRef) -> Flow<EnvironmentTerminalSummary?> =
+        EnvironmentTerminalStore::observe,
 ) : SpawnTerminalClient {
     private val inFlightStarts: AtomicInt = AtomicInt(0)
     private val emptySessions: StateFlow<Map<EnvironmentTerminalRef, SpawnTerminalProcessSession>> =
@@ -591,6 +600,26 @@ internal class RemoteSpawnTerminalClient(
             timedOut = timedOut && status == TerminalExecutionStatus.Running,
             shell = summary.shell,
         )
+    }
+
+    override suspend fun awaitTerminalSnapshot(
+        terminalId: EnvironmentTerminalRef,
+        maxOutputTokens: Long,
+        startedAt: Instant,
+        timedOut: Boolean,
+        timeoutMs: Long,
+    ): SpawnTerminalOutput? {
+        val store = terminalStoreProvider() ?: return null
+        try {
+            withTimeoutOrNull(timeoutMs) {
+                observeTerminal(store, terminalId).first { it == null || it.lifecycle != TerminalLifecycle.Running }
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            remoteToolLogger.warn(failure) { "Terminal observation failed; reading the retained snapshot for $terminalId." }
+        }
+        return snapshotTerminal(terminalId, maxOutputTokens, startedAt, timedOut)
     }
 
     override suspend fun disableExitNotification(terminalId: EnvironmentTerminalRef) {
