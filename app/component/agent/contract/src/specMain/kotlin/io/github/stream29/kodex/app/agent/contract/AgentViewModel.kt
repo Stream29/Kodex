@@ -152,7 +152,7 @@ public interface AgentViewModel :
     /** Stable configuration child bound to this exact Agent, closed with it; not the selected tab. */
     public val runtimeConfiguration: RuntimeConfigurationViewModel
     public val requestUserInput: RequestUserInputViewModel
-    public val shellSessions: AgentShellSessionRegistry
+    public val terminals: AgentTerminalRegistry
 
     /** The backend's eight-state projection, not a phase inferred from frontend history or streaming. */
     public val state: StateFlow<AgentStateSnapshot>

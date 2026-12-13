@@ -26,7 +26,6 @@ import com.jakewharton.mosaic.ui.unit.IntOffset
 import com.jakewharton.mosaic.ui.unit.IntSize
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.item.ContextCompactionHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
@@ -237,9 +236,9 @@ internal class MosaicHistoryItemRenderer(
         CollapsedToolHistoryRow(summary, status, elapsed, onClick)
     }
     @Composable override fun Event(
-        event: AgentCommit, elapsed: Duration, onCollapse: (() -> Unit)?, shellSessions: AgentShellSessionRegistry?,
+        event: AgentCommit, elapsed: Duration, onCollapse: (() -> Unit)?,
     ) {
-        event.render(shellSessions, onCollapse?.let { HistoryExpansionBinding({ true }, it) }, elapsed)
+        event.render(onCollapse?.let { HistoryExpansionBinding({ true }, it) }, elapsed)
     }
 }
 

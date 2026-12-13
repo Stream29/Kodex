@@ -1307,10 +1307,13 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     }
                     val alphaSummary = withTimeout(10.seconds) {
                         termStore.observe(alphaTermRef).first {
-                            it?.status == io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus.Exited
+                            it?.lifecycle is io.github.stream29.kodex.rpc.models.TerminalLifecycle.Exited
                         }
                     }
-                    assertEquals(0, alphaSummary?.exitCode)
+                    assertEquals(
+                        io.github.stream29.kodex.rpc.models.TerminalLifecycle.Exited(0),
+                        alphaSummary?.lifecycle,
+                    )
                     assertNull(
                         ctx.handle.agentCliRegistry?.verify(injectedCliToken),
                         "In-memory AgentCli credential must be revoked immediately once remote terminal exits",

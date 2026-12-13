@@ -2,8 +2,7 @@
 
 package io.github.stream29.kodex.app.application.contract
 
-import io.github.stream29.kodex.app.agent.contract.AgentShellSession
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
+import io.github.stream29.kodex.app.agent.contract.AgentTerminal
 import kotlinx.coroutines.flow.StateFlow
 
 public sealed interface TerminalOutputItem {
@@ -44,7 +43,7 @@ public class TerminalOutputState(
 )
 
 /** One bounded snapshot stream for a single explicitly opened inspector. */
-public expect class TerminalOutputReader(session: AgentShellSession, registry: AgentShellSessionRegistry) {
+public expect class TerminalOutputReader(terminal: AgentTerminal) {
     public val state: StateFlow<TerminalOutputState>
 
     /** Reads until drained or no longer available. Call once in the visible inspector's scope. */

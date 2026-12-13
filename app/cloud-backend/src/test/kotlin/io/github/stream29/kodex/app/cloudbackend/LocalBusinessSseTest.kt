@@ -8,8 +8,8 @@ import io.github.stream29.kodex.backend.http.BusinessSseEvent
 import io.github.stream29.kodex.backend.http.BusinessSseFrame
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -106,8 +106,8 @@ val localBusinessSseTest by testSuite(compartment = { TestCompartment.RealTime }
                     terminalRoute.responseSerializer,
                 )
                 assertEquals(
-                    EnvironmentTerminalFollowChunk(localTerminalRef, EnvironmentTerminalStatus.Running, text = "a中🙂", nextOffset = 8uL),
-                    assertIs<BusinessSseFrame.Value<EnvironmentTerminalFollowChunk>>(first).value,
+                    terminalTestFrame(localTerminalRef, TerminalLifecycle.Running, "a中🙂"),
+                    assertIs<BusinessSseFrame.Value<EnvironmentTerminalOutputFrame>>(first).value,
                 )
                 val second = BusinessSse.decodeFrame(
                     it.nextEvent().encodeToByteArray(),
@@ -115,9 +115,8 @@ val localBusinessSseTest by testSuite(compartment = { TestCompartment.RealTime }
                     terminalRoute.responseSerializer,
                 )
                 assertEquals(
-                    EnvironmentTerminalFollowChunk(localTerminalRef, EnvironmentTerminalStatus.Exited, exitCode = 0, text = "\r\n终",
-                        offset = 8uL, nextOffset = 13uL),
-                    assertIs<BusinessSseFrame.Value<EnvironmentTerminalFollowChunk>>(second).value,
+                    terminalTestFrame(localTerminalRef, TerminalLifecycle.Exited(0), "\r\n终", offset = 8uL),
+                    assertIs<BusinessSseFrame.Value<EnvironmentTerminalOutputFrame>>(second).value,
                 )
                 assertNull(it.nextFrame())
             }

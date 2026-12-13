@@ -35,7 +35,9 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
-import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
@@ -43,8 +45,12 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.transformWhile
 import kotlinx.io.files.Path
 import kotlin.test.*
+import kotlin.time.Instant
 
 val offscreenSidebarTest by testSuite {
     for (side in SessionSidebarSide.entries) {
@@ -55,13 +61,8 @@ val offscreenSidebarTest by testSuite {
             val title = "读取终端 🧪 " + "long intent ".repeat(22).trimEnd()
             val shell = SidebarTestShell(32, "long fixture command " + "word ".repeat(30), title)
             val payload = (1..100).joinToString("") { "record $it 终端\n" }.encodeToByteArray()
-            var source = payload
-            shell.read = { offset, limit ->
-                val start = offset.toInt()
-                val end = minOf(source.size, start + limit.toInt())
-                StdoutSlice(source.copyOfRange(start, end), byteArrayOf(), 0u, offset, end.toULong(), source.size.toULong())
-            }
-            val registry = MutableStateFlow<Map<Int, AgentShellSession>>(mapOf(32 to shell))
+            shell.output.value = payload
+            val registry = MutableStateFlow(terminalMap(shell))
             val agent = SidebarTestAgent(registry)
             var visible by mutableStateOf(true)
             var overlays: ApplicationOverlayState? = null
@@ -88,13 +89,14 @@ val offscreenSidebarTest by testSuite {
                 }
             }
             try {
-                scene.settle { scene.hasDescription("Shell session 32") }
+                scene.settle { scene.hasDescription(shell.description) }
                 assertTrue(scene.hasText(title))
-                assertFalse(scene.hasText(shell.arguments.cmd))
+                assertFalse(scene.hasText(shell.command))
                 assertEquals(0, shell.readCount)
                 scene.secondaryShell(32)
-                scene.settle { scene.hasText("View output") && scene.hasText("Close session") && scene.hasText("$title (#32)") }
-                assertFalse(scene.hasText(shell.arguments.cmd))
+                scene.settle { scene.hasText("View output") && scene.hasText("Kill terminal") && scene.hasText("Terminal: ${shell.id.value}") }
+                assertTrue(scene.hasText("Environment: ${shell.environmentName}"))
+                assertTrue(scene.hasText(shell.command))
                 assertEquals(0, shell.readCount)
                 scene.click("View output")
                 scene.settle { scene.hasTerminalOutput(title) && scene.hasText("record 100 终端") }
@@ -102,10 +104,12 @@ val offscreenSidebarTest by testSuite {
                 assertTrue(scene.nodes().single { it.config.getOrNull(SemanticsProperties.PaneTitle) == title }.boundsInWindow.right <= width)
                 scene.key(Key.PageUp)
                 scene.settle { scene.hasDescription("Scroll to latest") && !scene.hasText("record 100 终端") }
-                source = payload + "new tail\n".encodeToByteArray()
+                shell.output.value = payload + "new tail\n".encodeToByteArray()
                 // The reader keeps collecting without moving the reader's viewport.
                 val count = shell.readCount
-                scene.settle { shell.readCount > count && !scene.hasText("new tail") }
+                scene.advance()
+                assertEquals(count, shell.readCount)
+                assertFalse(scene.hasText("new tail"))
                 scene.clickDescription("Scroll to latest")
                 scene.settle { scene.hasText("new tail") && !scene.hasDescription("Scroll to latest") }
                 scene.escape()
@@ -116,15 +120,14 @@ val offscreenSidebarTest by testSuite {
                 assertEquals(stopped, shell.readCount)
                 scene.click("View output")
                 scene.settle { scene.hasText("new tail") }
-                shell.exitCode.value = 12
-                shell.completed.value = true
+                shell.lifecycle.value = TerminalLifecycle.Exited(12)
                 scene.settle("final output remains after row exit") {
                     scene.hasTerminalOutput(title) && scene.hasText("Exit code 12") && scene.hasText("new tail") &&
-                        !scene.hasDescription("Shell session 32")
+                        scene.hasDescription(shell.description)
                 }
                 assertIs<ApplicationOverlayMenu.ShellOutput>(overlays?.menu)
-                scene.click("Back")
-                scene.settle { overlays?.menu == null && !scene.hasText("Close session") }
+                registry.value = emptyMap()
+                scene.settle { overlays?.menu == null && !scene.hasTerminalOutput(title) }
                 assertEquals(0, shell.closeCount)
                 scene.frame()
             } finally { scene.close() }
@@ -133,7 +136,7 @@ val offscreenSidebarTest by testSuite {
 
     test("an inspector survives opposite hover but stops reading when its side or root opening is replaced") { offscreenTest {
         val shell = SidebarTestShell(32, "old registration", "Inspect original registration")
-        val agent = SidebarTestAgent(MutableStateFlow(mapOf(32 to shell)))
+        val agent = SidebarTestAgent(MutableStateFlow(terminalMap(shell)))
         var visible by mutableStateOf(true)
         var overlays: ApplicationOverlayState? = null
         var row: SidebarShellRowInteraction? = null
@@ -148,14 +151,14 @@ val offscreenSidebarTest by testSuite {
                 onOpenShellMenu = { state.openMenu(ApplicationOverlayMenu.Shell(SessionSidebarSide.Left, it)) },
             )
             val renderer = object : SessionSidebarRenderer by product {
-                @Composable override fun rememberShellInteraction(side: SessionSidebarSide, session: AgentShellSession): SidebarShellRowInteraction =
+                @Composable override fun rememberShellInteraction(side: SessionSidebarSide, session: AgentTerminal): SidebarShellRowInteraction =
                     product.rememberShellInteraction(side, session).also { row = it }
             }
             if (visible) SessionSidebarContent(SessionSidebarSide.Left, SidebarContent.TerminalSessions, agent, renderer, {})
             ApplicationSidebarOverlaysContent(state, agent, renderer, rememberComposeHistoryIndexRenderer(), isSideVisible = { visible })
         }
         try {
-            scene.settle { scene.hasDescription("Shell session 32") }
+            scene.settle { scene.hasDescription(shell.description) }
             scene.secondaryShell(32)
             scene.settle { scene.hasText("View output") }
             scene.click("View output")
@@ -168,7 +171,7 @@ val offscreenSidebarTest by testSuite {
             visible = false
             scene.settle { released == 1 && !scene.hasTerminalOutput("Inspect original registration") && state.menu == null }
             visible = true
-            scene.settle { scene.hasDescription("Shell session 32") }
+            scene.settle { scene.hasDescription(shell.description) }
             scene.secondaryShell(32)
             scene.settle { scene.hasText("View output") }
             scene.click("View output")
@@ -181,25 +184,25 @@ val offscreenSidebarTest by testSuite {
 
     test("disposed shell anchor rejects a retained keyboard menu origin") { offscreenTest {
         val shell = SidebarTestShell(19, "retained anchor")
-        val agent = SidebarTestAgent(MutableStateFlow(mapOf(19 to shell)))
+        val agent = SidebarTestAgent(MutableStateFlow(terminalMap(shell)))
         var show by mutableStateOf(true)
         var row: SidebarShellRowInteraction? = null
         val openings = mutableListOf<SidebarShellMenuOpening>()
         val scene = OffscreenScene.create(width = 320, height = 160) {
             val graphical = rememberComposeSessionSidebarRenderer(onOpenShellMenu = openings::add)
             val renderer = object : SessionSidebarRenderer by graphical {
-                @Composable override fun rememberShellInteraction(side: SessionSidebarSide, session: AgentShellSession): SidebarShellRowInteraction =
+                @Composable override fun rememberShellInteraction(side: SessionSidebarSide, session: AgentTerminal): SidebarShellRowInteraction =
                     graphical.rememberShellInteraction(side, session).also { row = it }
             }
             if (show) SessionSidebarContent(SessionSidebarSide.Left, SidebarContent.TerminalSessions, agent, renderer, {})
         }
         try {
-            scene.settle { scene.hasDescription("Shell session 19") }
+            scene.settle { scene.hasDescription(shell.description) }
             assertTrue(assertNotNull(scene.shellNodes(19).single().config.getOrNull(SemanticsActions.RequestFocus)?.action).invoke())
             scene.key(Key.Menu)
             scene.settle { openings.size == 1 }
             show = false
-            scene.settle { !scene.hasDescription("Shell session 19") }
+            scene.settle { !scene.hasDescription(shell.description) }
             assertFalse(assertNotNull(row).isPlaced)
             assertNotNull(row).emitMenu()
             assertEquals(1, openings.size)
@@ -230,7 +233,7 @@ val offscreenSidebarTest by testSuite {
 
     test("shell summary preserves a name's own status-like character") { offscreenTest {
         val shell = SidebarTestShell(23, "private command", "● user intent")
-        val agent = SidebarTestAgent(MutableStateFlow(mapOf(23 to shell)))
+        val agent = SidebarTestAgent(MutableStateFlow(terminalMap(shell)))
         val scene = OffscreenScene.create(width = 320, height = 160) {
             Box(Modifier.fillMaxWidth().height(120.dp)) {
                 SessionSidebarContent(SessionSidebarSide.Left, SidebarContent.TerminalSessions, agent, rememberComposeSessionSidebarRenderer(), {})
@@ -238,7 +241,7 @@ val offscreenSidebarTest by testSuite {
         }
         try {
             scene.settle { scene.hasText("● user intent") }
-            assertEquals("Running", scene.shellNodes(23).single().config.getOrNull(SemanticsProperties.StateDescription))
+            assertEquals("running", scene.shellNodes(23).single().config.getOrNull(SemanticsProperties.StateDescription))
             assertFalse(scene.hasText("● ● user intent"))
         } finally { scene.close() }
     } }
@@ -252,7 +255,7 @@ val offscreenSidebarTest by testSuite {
             val end = minOf(payload.size, start + limit.toInt())
             StdoutSlice(payload.copyOfRange(start, end), byteArrayOf(), 0u, offset, end.toULong(), payload.size.toULong())
         }
-        val agent = SidebarTestAgent(MutableStateFlow(mapOf(19 to shell)))
+        val agent = SidebarTestAgent(MutableStateFlow(terminalMap(shell)))
         var overlays: ApplicationOverlayState? = null
         val scene = OffscreenScene.create(width = 320, height = 240) {
             val state = rememberApplicationOverlays(agent, SidebarContent.TerminalSessions, SidebarContent.None, ApplicationPopupState.Closed)
@@ -272,11 +275,10 @@ val offscreenSidebarTest by testSuite {
             ApplicationSidebarOverlaysContent(state, agent, renderer, rememberComposeHistoryIndexRenderer())
         }
         try {
-            scene.settle { scene.hasDescription("Open menu for shell session 19") }
-            assertFalse(scene.hasDescription("Actions for shell session 19"))
+            scene.settle { scene.hasDescription("Open menu for terminal ${shell.id.value}") }
             val row = scene.shellNodes(19).single()
             assertEquals("View output", row.config.getOrNull(SemanticsActions.OnClick)?.label)
-            assertEquals("Running", row.config.getOrNull(SemanticsProperties.StateDescription))
+            assertEquals("running", row.config.getOrNull(SemanticsProperties.StateDescription))
             val summary = "Named terminal"
             assertTrue(scene.hasText(summary))
             assertFalse(scene.hasText("● $summary"), "The status indicator must not be part of the command text.")
@@ -286,7 +288,7 @@ val offscreenSidebarTest by testSuite {
             scene.settle { scene.shellNodes(19).single().config.getOrNull(SemanticsProperties.Focused) == true }
             assertFalse(unfocused.contentEquals(scene.frame()), "Keyboard focus must be visible on the row.")
 
-            scene.clickDescription("Shell session 19")
+            scene.clickDescription(shell.description)
             scene.settle("primary click opens read-only output") {
                 scene.hasTerminalOutput(summary) && scene.hasText("direct output line") && scene.hasText("Dismiss")
             }
@@ -294,7 +296,7 @@ val offscreenSidebarTest by testSuite {
             assertEquals(0, shell.closeCount)
             scene.click("Dismiss")
             scene.settle("dismiss closes direct output without opening context menu") {
-                assertNotNull(overlays).menu == null && !scene.hasTerminalOutput(summary) && !scene.hasText("Close session")
+                assertNotNull(overlays).menu == null && !scene.hasTerminalOutput(summary) && !scene.hasText("Kill terminal")
             }
             assertEquals(0, shell.closeCount)
 
@@ -302,25 +304,25 @@ val offscreenSidebarTest by testSuite {
             assertTrue(assertNotNull(scene.shellNodes(19).single().config.getOrNull(SemanticsActions.RequestFocus)?.action).invoke())
             scene.settle { scene.shellNodes(19).single().config.getOrNull(SemanticsProperties.Focused) == true }
             scene.key(Key.Menu)
-            scene.settle { scene.hasText("Named terminal (#19)") && scene.hasText("View output") && scene.hasText("Close session") }
-            assertFalse(scene.hasText(command))
-            assertTrue(scene.text("Close session").boundsInWindow.bottom <= 240)
+            scene.settle { scene.hasText("Terminal: ${shell.id.value}") && scene.hasText("View output") && scene.hasText("Kill terminal") }
+            assertTrue(scene.hasText(command))
+            assertTrue(scene.text("Kill terminal").boundsInWindow.bottom <= 240)
             scene.escape()
             scene.settle { assertNotNull(overlays).menu == null && scene.nodes().any {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Shell session 19") == true &&
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(shell.description) == true &&
                     it.config.getOrNull(SemanticsProperties.Focused) == true
             } }
             assertEquals(0, shell.closeCount)
             val action = scene.nodes().single {
-                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Open menu for shell session 19") == true
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Open menu for terminal ${shell.id.value}") == true
             }
             assertTrue(assertNotNull(action.config.getOrNull(SemanticsActions.OnClick)?.action).invoke())
-            scene.settle { assertNotNull(overlays).menu != null && scene.hasText("Named terminal (#19)") }
-            assertFalse(scene.hasText(command))
+            scene.settle { assertNotNull(overlays).menu != null && scene.hasText("Terminal: ${shell.id.value}") }
+            assertTrue(scene.hasText(command))
             scene.escape()
             scene.settle { assertNotNull(overlays).menu == null }
             scene.key(Key.F10, shift = true)
-            scene.settle { assertNotNull(overlays).menu != null && scene.hasText("Named terminal (#19)") }
+            scene.settle { assertNotNull(overlays).menu != null && scene.hasText("Terminal: ${shell.id.value}") }
             assertEquals(readsBeforeMenu, shell.readCount)
             scene.key(Key.Tab)
             scene.key(Key.Enter)
@@ -329,15 +331,14 @@ val offscreenSidebarTest by testSuite {
         } finally { scene.close() }
     } }
 
-    test("both shared bodies sort and filter exact Shell handles without closing the registry or Agent") { offscreenTest {
+    test("both sidebars group Running and Recent, newest first, without closing borrowed terminals") { offscreenTest {
         val first = SidebarTestShell(1, "first")
         val second = SidebarTestShell(9, "second")
-        val retained = SidebarTestShell(5, "retained").also { it.completed.value = true }
-        val registry = MutableStateFlow<Map<Int, AgentShellSession>>(linkedMapOf(9 to second, 5 to retained, 1 to first))
+        val retained = SidebarTestShell(5, "retained").also { it.lifecycle.value = TerminalLifecycle.Killed }
+        val registry = MutableStateFlow(terminalMap(second, retained, first))
         val agent = SidebarTestAgent(registry)
-        val exited = mutableListOf<SidebarShellInteraction>()
         val scene = OffscreenScene.create {
-            val renderer = rememberComposeSessionSidebarRenderer(onShellHoverChanged = { origin, entered -> if (!entered) exited += origin })
+            val renderer = rememberComposeSessionSidebarRenderer()
             Row(Modifier.fillMaxWidth().height(260.dp)) {
                 Box(Modifier.width(340.dp)) { SessionSidebarContent(SessionSidebarSide.Left, SidebarContent.TerminalSessions, agent, renderer, {}) }
                 Box(Modifier.width(340.dp)) { SessionSidebarContent(SessionSidebarSide.Right, SidebarContent.TerminalSessions, agent, renderer, {}) }
@@ -345,14 +346,15 @@ val offscreenSidebarTest by testSuite {
         }
         try {
             scene.settle { scene.shellNodes(1).size == 2 && scene.shellNodes(9).size == 2 }
-            assertTrue(scene.shellNodes(5).isEmpty())
-            assertTrue(scene.shellNodes(1).first().boundsInWindow.top < scene.shellNodes(9).first().boundsInWindow.top)
-            first.completed.value = true
-            scene.settle { scene.shellNodes(1).isEmpty() && exited.count { it.session === first } == 2 }
+            assertTrue(scene.hasText("Running") && scene.hasText("Recent") && scene.hasText("killed"))
+            assertEquals(2, scene.shellNodes(5).size)
+            assertTrue(scene.shellNodes(9).first().boundsInWindow.top < scene.shellNodes(1).first().boundsInWindow.top)
+            first.lifecycle.value = TerminalLifecycle.Exited(5)
+            scene.settle { scene.shellNodes(1).size == 2 && scene.hasText("exit 5") }
             assertEquals(2, scene.shellNodes(9).size)
             assertEquals(3, registry.value.size)
-            second.completed.value = true
-            scene.settle { scene.shellNodes(9).isEmpty() && scene.hasText("No running terminal sessions") }
+            registry.value = emptyMap()
+            scene.settle { scene.shellNodes(9).isEmpty() && scene.hasText("No terminal sessions") }
             assertEquals(0, first.closeCount + second.closeCount + retained.closeCount + agent.closeCount)
             scene.frame()
         } finally { scene.close() }
@@ -361,7 +363,8 @@ val offscreenSidebarTest by testSuite {
 
     test("invalidated Shell menu returns focus to its sidebar entry") { offscreenTest {
         val shell = SidebarTestShell(19, "echo focused")
-        val agent = SidebarTestAgent(MutableStateFlow(mapOf(19 to shell)))
+        val registry = MutableStateFlow(terminalMap(shell))
+        val agent = SidebarTestAgent(registry)
         var overlays: ApplicationOverlayState? = null
         val scene = OffscreenScene.create {
             val state = rememberApplicationOverlays(agent, SidebarContent.TerminalSessions, SidebarContent.None, ApplicationPopupState.Closed)
@@ -375,13 +378,13 @@ val offscreenSidebarTest by testSuite {
             ApplicationSidebarOverlaysContent(state, agent, renderer, rememberComposeHistoryIndexRenderer())
         }
         try {
-            scene.settle { scene.hasDescription("Shell session 19") }
+            scene.settle { scene.hasDescription(shell.description) }
             val row = scene.shellNodes(19).single()
             assertTrue(assertNotNull(row.config.getOrNull(SemanticsActions.RequestFocus)?.action).invoke())
             scene.key(Key.Menu)
-            scene.settle { scene.hasText("Close session") }
-            shell.completed.value = true
-            scene.settle { assertNotNull(overlays).menu == null && !scene.hasDescription("Shell session 19") && scene.nodes().any {
+            scene.settle { scene.hasText("Kill terminal") }
+            registry.value = emptyMap()
+            scene.settle { assertNotNull(overlays).menu == null && !scene.hasDescription(shell.description) && scene.nodes().any {
                 it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Collapse left sidebar") == true &&
                     it.config.getOrNull(SemanticsProperties.Focused) == true
             } }
@@ -422,7 +425,7 @@ val offscreenSidebarTest by testSuite {
     test("sidebar switches exact borrowed Index and None and emits collapse only") { offscreenTest {
         val shell = SidebarTestShell(1, "command")
         val index = IndexRenderFixture(listOf(3))
-        val agent = SidebarTestAgent(MutableStateFlow(mapOf(1 to shell)), index)
+        val agent = SidebarTestAgent(MutableStateFlow(terminalMap(shell)), index)
         var content by mutableStateOf(SidebarContent.TerminalSessions)
         var collapses = 0
         val scene = OffscreenScene.create {
@@ -432,7 +435,7 @@ val offscreenSidebarTest by testSuite {
             }
         }
         try {
-            scene.settle { scene.hasDescription("Shell session 1") }
+            scene.settle { scene.hasDescription(shell.description) }
             content = SidebarContent.HistoryIndex
             scene.settle { scene.hasText("Row 3") && scene.shellNodes(1).isEmpty() }
             content = SidebarContent.None
@@ -445,65 +448,10 @@ val offscreenSidebarTest by testSuite {
         } finally { scene.close(); index.close() }
     } }
 
-    test("terminal hover renders full command, metadata and live output; exit cancels the suspended read") { offscreenTest {
+    test("terminal hover retains metadata and drained output after exit until directory removal") { offscreenTest {
         val command = "echo first\n  echo second\n" + "x".repeat(300)
         val shell = SidebarTestShell(42, command, "Live terminal", "/tmp/example", "/bin/bash")
-        var source = byteArrayOf()
-        var blocked = false
-        var cancelled = false
-        val newest = "new line\n".encodeToByteArray()
-        shell.read = { offset, limit ->
-            if (source.size == newest.size && offset == newest.size.toULong()) {
-                blocked = true
-                try { awaitCancellation() } finally { cancelled = true }
-            }
-            val start = offset.toInt()
-            val end = minOf(start + limit.toInt(), source.size)
-            StdoutSlice(source.copyOfRange(start, end), byteArrayOf(), 0u, offset, end.toULong(), source.size.toULong())
-        }
-        val agent = SidebarTestAgent(MutableStateFlow(mapOf(42 to shell)))
-        var overlays: ApplicationOverlayState? = null
-        val scene = OffscreenScene.create {
-            val state = rememberApplicationOverlays(agent, SidebarContent.TerminalSessions, SidebarContent.None, ApplicationPopupState.Closed)
-            overlays = state
-            val renderer = rememberComposeSessionSidebarRenderer(
-                onShellHoverChanged = { origin, entered -> state.hoverChanged(ApplicationOverlayHover.Shell(SessionSidebarSide.Left, origin), entered) },
-            )
-            Box(Modifier.width(320.dp).height(120.dp)) {
-                SessionSidebarContent(SessionSidebarSide.Left, SidebarContent.TerminalSessions, agent, renderer, {})
-            }
-            ApplicationSidebarOverlaysContent(state, agent, renderer, rememberComposeHistoryIndexRenderer())
-        }
-        try {
-            scene.settle { scene.hasDescription("Shell session 42") }
-            scene.scene.sendPointerEvent(PointerEventType.Move, scene.shellNodes(42).single().boundsInWindow.center)
-            scene.advance()
-            assertEquals(0, shell.readCount)
-            assertFalse(scene.hasText(command))
-            scene.settle { scene.hasText(command) && scene.hasText("Terminal #42") && scene.hasText("Waiting for output…") }
-            assertTrue(scene.hasText("Workdir: /tmp/example"))
-            assertTrue(scene.hasText("Shell: /bin/bash"))
-            assertSame(shell, assertIs<ApplicationOverlayHover.Shell>(assertNotNull(overlays).hover).interaction.session)
-            source = newest
-            scene.settle {
-                scene.hasText("new line") && !scene.hasText("Reading output…") &&
-                    !scene.hasText("Waiting for output…") && blocked
-            }
-            shell.exitCode.value = 0
-            shell.completed.value = true
-            scene.settle { cancelled && assertNotNull(overlays).hover == null && !scene.hasText(command) }
-            assertEquals(0, shell.closeCount)
-        } finally { scene.close() }
-    } }
-
-    test("terminal hover releases its reader on pointer exit and same-id replacement") { offscreenTest {
-        val shell = SidebarTestShell(42, "captured command", workdir = "")
-        val replacement = SidebarTestShell(42, "replacement command")
-        var cancelled = 0
-        shell.read = { _, _ ->
-            try { awaitCancellation() } finally { cancelled++ }
-        }
-        val registry = MutableStateFlow<Map<Int, AgentShellSession>>(mapOf(42 to shell))
+        val registry = MutableStateFlow(terminalMap(shell))
         val agent = SidebarTestAgent(registry)
         var overlays: ApplicationOverlayState? = null
         val scene = OffscreenScene.create {
@@ -518,28 +466,72 @@ val offscreenSidebarTest by testSuite {
             ApplicationSidebarOverlaysContent(state, agent, renderer, rememberComposeHistoryIndexRenderer())
         }
         try {
-            scene.settle { scene.hasDescription("Shell session 42") }
+            scene.settle { scene.hasDescription(shell.description) }
+            scene.scene.sendPointerEvent(PointerEventType.Move, scene.shellNodes(42).single().boundsInWindow.center)
+            scene.advance()
+            assertEquals(0, shell.readCount)
+            assertFalse(scene.hasText(command))
+            scene.settle { scene.hasText(command) && scene.hasText("Terminal: ${shell.id.value}") && scene.hasText("Waiting for output…") }
+            assertTrue(scene.hasText("Environment: ${shell.environmentName}"))
+            assertTrue(scene.hasText("Workdir: /tmp/example"))
+            assertTrue(scene.hasText("Shell: /bin/bash"))
+            val hover = assertIs<ApplicationOverlayHover.Shell>(assertNotNull(overlays).hover)
+            assertSame(shell, hover.interaction.session)
+            overlays.popupHoverChanged(hover, true)
+            shell.output.value = "new line\n".encodeToByteArray()
+            scene.settle { scene.hasText("new line") }
+            shell.lifecycle.value = TerminalLifecycle.Exited(0)
+            scene.settle { scene.hasText("Status: exit 0") && scene.hasText("new line") && overlays.hover === hover }
+            registry.value = emptyMap()
+            scene.settle { overlays.hover == null && !scene.hasText(command) }
+            assertEquals(0, shell.closeCount)
+        } finally { scene.close() }
+    } }
+
+    test("terminal hover releases its reader on pointer exit and same-id replacement") { offscreenTest {
+        val shell = SidebarTestShell(42, "captured command", workdir = "")
+        val replacement = SidebarTestShell(42, "replacement command")
+        var cancelled = 0
+        shell.read = { _, _ ->
+            try { awaitCancellation() } finally { cancelled++ }
+        }
+        val registry = MutableStateFlow(terminalMap(shell))
+        val agent = SidebarTestAgent(registry)
+        var overlays: ApplicationOverlayState? = null
+        val scene = OffscreenScene.create {
+            val state = rememberApplicationOverlays(agent, SidebarContent.TerminalSessions, SidebarContent.None, ApplicationPopupState.Closed)
+            overlays = state
+            val renderer = rememberComposeSessionSidebarRenderer(
+                onShellHoverChanged = { origin, entered -> state.hoverChanged(ApplicationOverlayHover.Shell(SessionSidebarSide.Left, origin), entered) },
+            )
+            Box(Modifier.width(320.dp).height(120.dp)) {
+                SessionSidebarContent(SessionSidebarSide.Left, SidebarContent.TerminalSessions, agent, renderer, {})
+            }
+            ApplicationSidebarOverlaysContent(state, agent, renderer, rememberComposeHistoryIndexRenderer())
+        }
+        try {
+            scene.settle { scene.hasDescription(shell.description) }
             fun enter() = scene.scene.sendPointerEvent(PointerEventType.Move, scene.shellNodes(42).single().boundsInWindow.center)
             enter()
             scene.settle { scene.hasText("captured command") && shell.readCount == 1 }
-            assertFalse(scene.hasText("Workdir: "))
+            assertTrue(scene.hasText("Workdir: "))
             assertFalse(scene.hasText("Shell: "))
             scene.scene.sendPointerEvent(PointerEventType.Move, Offset(0f, 0f))
             scene.settle { cancelled == 1 && overlays?.hover == null && !scene.hasText("captured command") }
             enter()
             scene.settle { scene.hasText("captured command") && shell.readCount == 2 }
-            registry.value = mapOf(42 to replacement)
+            registry.value = terminalMap(replacement)
             scene.settle { cancelled == 2 && overlays?.hover == null && !scene.hasText("captured command") }
             assertEquals(0, replacement.readCount)
             assertEquals(0, shell.closeCount + replacement.closeCount)
         } finally { scene.close() }
     } }
 
-    test("menu closes its captured handle rather than an equal-id replacement and stale completion rejects Close") { offscreenTest {
+    test("a retained menu exposes View output only and rejects an old Kill callback") { offscreenTest {
         val captured = SidebarTestShell(7, "old", "Same intent")
-        val replacement = SidebarTestShell(7, "new", "Same intent")
-        val registry = MutableStateFlow<Map<Int, AgentShellSession>>(mapOf(7 to captured))
-        val ownerAgent = SidebarTestAgent(MutableStateFlow(mapOf(7 to captured)))
+        val replacement = SidebarTestShell(8, "new", "Same intent")
+        val registry = MutableStateFlow(terminalMap(captured, replacement))
+        val ownerAgent = SidebarTestAgent(registry)
         var overlays: ApplicationOverlayState? = null
         var close: (() -> Unit)? = null
         val scene = OffscreenScene.create {
@@ -550,9 +542,9 @@ val offscreenSidebarTest by testSuite {
             )
             val renderer = object : SessionSidebarRenderer by graphical {
                 @Composable override fun ShellMenu(
-                    opening: SidebarShellMenuOpening, sessionId: Int, label: String, onDismiss: () -> Unit, onClose: () -> Unit,
+                    opening: SidebarShellMenuOpening, preview: SidebarTerminalPreview, onDismiss: () -> Unit, onKill: (() -> Unit)?,
                     onViewOutput: (() -> Unit)?,
-                ) { close = onClose; graphical.ShellMenu(opening, sessionId, label, onDismiss, onClose, onViewOutput) }
+                ) { close = onKill; graphical.ShellMenu(opening, preview, onDismiss, onKill, onViewOutput) }
             }
             Box(Modifier.width(320.dp).height(120.dp)) {
                 SessionSidebarContent(SessionSidebarSide.Left, SidebarContent.TerminalSessions, ownerAgent, renderer, {})
@@ -560,23 +552,26 @@ val offscreenSidebarTest by testSuite {
             ApplicationSidebarOverlaysContent(state, ownerAgent, renderer, rememberComposeHistoryIndexRenderer())
         }
         try {
-            scene.settle { scene.hasDescription("Shell session 7") }
+            scene.settle { scene.hasDescription(captured.description) }
             scene.secondaryShell(7)
-            scene.settle { scene.hasText("Close session") }
-            registry.value = mapOf(7 to replacement)
-            assertSame(replacement, registry.value[7])
-            scene.click("Close session")
+            scene.settle { scene.hasText("Kill terminal") }
+            scene.click("Kill terminal")
             scene.settle { assertNotNull(overlays).menu == null }
             assertEquals(1, captured.closeCount)
             assertEquals(0, replacement.closeCount)
             scene.secondaryShell(7)
-            scene.settle { scene.hasText("Close session") }
+            scene.settle { scene.hasText("Kill terminal") }
             val staleClose = assertNotNull(close)
-            captured.completed.value = true
-            scene.settle { assertNotNull(overlays).menu == null && !scene.hasText("Close session") }
+            captured.lifecycle.value = TerminalLifecycle.Killed
+            scene.settle {
+                overlays?.menu is ApplicationOverlayMenu.Shell && scene.hasText("Status: killed") &&
+                    scene.hasText("View output") && !scene.hasText("Kill terminal")
+            }
             staleClose()
             assertEquals(1, captured.closeCount)
             assertEquals(0, replacement.closeCount)
+            registry.value = terminalMap(replacement)
+            scene.settle { overlays?.menu == null }
             scene.frame()
         } finally { scene.close() }
     } }
@@ -586,28 +581,55 @@ private fun OffscreenScene.hasTerminalOutput(title: String): Boolean =
     nodes().any { it.config.getOrNull(SemanticsProperties.PaneTitle) == title }
 
 internal class SidebarTestShell(
-    override val sessionId: Int, command: String, name: String = "Run terminal fixture", workdir: String? = null, shell: String? = null,
-) : AgentShellSession {
-    override val arguments = SpawnTerminalArguments(command, name = name, timeout = 0, notifyOnExit = false, workdir = workdir, shell = shell)
-    override val completed = MutableStateFlow(false)
-    override val exitCode = MutableStateFlow<Int?>(null)
-    var read: suspend (ULong, UInt) -> StdoutSlice = { _, _ -> error("Unexpected shell read") }
+    index: Int, override val command: String, override val name: String = "Run terminal fixture",
+    workdir: String? = null, override val shell: String? = null,
+) : AgentTerminal {
+    override val id = fixtureTerminalRef(index)
+    override val createdAt = Instant.fromEpochMilliseconds(index.toLong())
+    override val hardDeadlineAt: Instant? = null
+    override val environmentId = "fixture"
+    override val environmentName = "Fixture environment"
+    override val cwd = workdir ?: "/work"
+    override val lifecycle = MutableStateFlow<TerminalLifecycle>(TerminalLifecycle.Running)
+    val description: String get() = "Terminal: ${id.value}, Environment: $environmentName"
+    val output = MutableStateFlow(ByteArray(0))
+    var read: (suspend (ULong, UInt) -> StdoutSlice)? = null
     var readCount = 0
         private set
-    override suspend fun readOutput(offset: ULong, limit: UInt): StdoutSlice {
+    override fun followOutput(offset: ULong) = flow {
         readCount++
-        return read(offset, limit)
+        val custom = read
+        if (custom != null) {
+            emit(EnvironmentTerminalOutputFrame(id, lifecycle.value, custom(offset, Int.MAX_VALUE.toUInt())))
+        } else {
+            var cursor = offset
+            combine(output, lifecycle, ::Pair).transformWhile { (bytes, phase) ->
+                val end = bytes.size.toULong()
+                val slice = StdoutSlice(bytes.copyOfRange(cursor.toInt(), bytes.size), ByteArray(0), 0uL, cursor, end, end)
+                cursor = end
+                emit(EnvironmentTerminalOutputFrame(id, phase, slice))
+                phase == TerminalLifecycle.Running
+            }.collect { emit(it) }
+        }
     }
     var closeCount = 0
-    override fun close() { closeCount++ }
+    override fun kill() { closeCount++ }
 }
+
+private fun fixtureTerminalRef(index: Int): EnvironmentTerminalRef {
+    val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    return EnvironmentTerminalRef("${alphabet[index / 4]}${alphabet[(index % 4) * 16]}${"A".repeat(20)}")
+}
+
+internal fun terminalMap(vararg terminals: AgentTerminal): Map<EnvironmentTerminalRef, AgentTerminal> =
+    terminals.associateBy(AgentTerminal::id)
 
 /** Test-only borrowed owner; missing observations fail rather than fabricating product state. */
 internal open class SidebarTestAgent(
-    sessions: StateFlow<Map<Int, AgentShellSession>> = MutableStateFlow(emptyMap()),
+    sessions: StateFlow<Map<EnvironmentTerminalRef, AgentTerminal>> = MutableStateFlow(emptyMap()),
     override val historyIndex: HistoryIndexViewModel = IndexRenderFixture(emptyList()),
 ) : AgentViewModel {
-    override val shellSessions = object : AgentShellSessionRegistry { override val activeSessions = sessions }
+    override val terminals = object : AgentTerminalRegistry { override val terminals = sessions }
     var closeCount = 0
     override fun close() { closeCount++ }
     override val composer: ComposerViewModel get() = unused()
@@ -644,7 +666,9 @@ internal open class SidebarTestAgent(
 }
 
 private fun OffscreenScene.shellNodes(index: Int) = nodes().filter {
-    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Shell session $index") == true
+    it.config.getOrNull(SemanticsProperties.ContentDescription)?.any { desc ->
+        desc.startsWith("Terminal: ${fixtureTerminalRef(index).value}, Environment: ")
+    } == true
 }
 
 private fun OffscreenScene.secondaryShell(index: Int) {

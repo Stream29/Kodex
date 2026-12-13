@@ -66,7 +66,7 @@ public actual fun AgentPageContent(
         renderer.Frame(inputs) { slots ->
             val editable = canEditHistory(coreSync, turnState)
             CompositionLocalProvider(LocalHistoryCwd provides settings.cwd.path) {
-                slots.History(viewModel.history, viewModel.shellSessions, editable)
+                slots.History(viewModel.history, editable)
             }
             if (coreReady) pendingRequest?.let { slots.UserInput(viewModel.requestUserInput, it) }
             if (pendingSteer.isNotEmpty()) slots.PendingSteer()

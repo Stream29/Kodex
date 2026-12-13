@@ -11,8 +11,8 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.backend.http.BusinessErrorCode.*
 import io.github.stream29.kodex.rpc.models.AwaitAgentPhase
 import io.github.stream29.kodex.rpc.models.AwaitTriggeredEvent
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -21,8 +21,8 @@ import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.merge
 
 internal fun EnvironmentTerminalSummary.exitEvent(): AwaitTriggeredEvent.TerminalExited? =
-    if (status == EnvironmentTerminalStatus.Running) null
-    else AwaitTriggeredEvent.TerminalExited(ref, status, exitCode)
+    if (lifecycle == TerminalLifecycle.Running) null
+    else AwaitTriggeredEvent.TerminalExited(ref, lifecycle)
 
 @OptIn(ExperimentalCoroutinesApi::class)
 internal fun KodexSessionRepository.observeAwaitAgentChanges(agentId: AgentId): Flow<Unit> = merge(

@@ -18,6 +18,7 @@ import io.github.stream29.kodex.backend.http.BusinessSseFrame
 import io.github.stream29.kodex.backend.http.BusinessSseKeepalive
 import io.github.stream29.kodex.rpc.client.http.withBearerBusinessHttpClient
 import io.github.stream29.kodex.rpc.contract.http.BusinessParameters
+import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -25,9 +26,9 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionItem
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionMaxPerStream
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionTarget
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.rpc.models.OpenSubscriptionStreamRequest
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
@@ -131,18 +132,30 @@ private fun testStreams(
     },
     RegisteredBusinessStream(GlobalBusinessRoutes.followEnvironmentTerminalOutput) { p, _ ->
         flow {
-            when (p.offset) {
-                2uL -> {
-                    emit(
-                        EnvironmentTerminalFollowChunk(p.ref, EnvironmentTerminalStatus.Running,
-                            text = "x".repeat(GlobalBusinessRoutes.openSubscriptionStream.budget.responseBytes)),
-                    )
-                }
-                else -> {
-                    emit(EnvironmentTerminalFollowChunk(p.ref, EnvironmentTerminalStatus.Running, text = "ACP-", nextOffset = 4uL))
-                    emit(EnvironmentTerminalFollowChunk(p.ref, EnvironmentTerminalStatus.Exited, text = "流完成", offset = 4uL, nextOffset = 13uL))
-                }
+            emit(terminalTestFrame(p.ref, TerminalLifecycle.Running, "ACP-"))
+            emit(terminalTestFrame(p.ref, TerminalLifecycle.Exited(0), "流完成", offset = 4uL))
+        }
+    },
+    RegisteredBusinessStream(GlobalBusinessRoutes.listEnvironmentTerminalsFlow) { _, req ->
+        flow {
+            if (req.environmentName == "oversized") {
+                emit(
+                    listOf(
+                        EnvironmentTerminalSummary(
+                            ref = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+                            environmentId = "env-oversized",
+                            environmentName = "oversized",
+                            command = "x".repeat(GlobalBusinessRoutes.openSubscriptionStream.budget.responseBytes),
+                            cwd = "/work",
+                            lifecycle = TerminalLifecycle.Running,
+                            createdAt = kotlin.time.Instant.fromEpochMilliseconds(0),
+                        ),
+                    ),
+                )
+            } else {
+                emit(emptyList())
             }
+            awaitCancellation()
         }
     },
     RegisteredBusinessStream(StatelessAgentRoutes.turnState) { p, _ ->
@@ -398,15 +411,15 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                                     GlobalBusinessRoutes.followEnvironmentTerminalOutput,
                                     BusinessParameters.TerminalFollow(terminalRef),
                                     Unit,
-                                ).take(2).toList().map { it.text },
+                                ).toList().map { it.slice.head.decodeToString() },
                             )
 
                             val limited = runCatching {
                                 http.snapshots(
-                                    GlobalBusinessRoutes.followEnvironmentTerminalOutput,
-                                    BusinessParameters.TerminalFollow(terminalRef, 2uL),
+                                    GlobalBusinessRoutes.listEnvironmentTerminalsFlow,
                                     Unit,
-                                ).toList()
+                                    BusinessRequests.EnvironmentTerminalList(environmentName = "oversized"),
+                                ).take(1).toList()
                             }.exceptionOrNull()
                             assertEquals(
                                 BusinessErrorCode.RESPONSE_LIMIT,
@@ -473,14 +486,7 @@ val cloudSubscriptionMultiplexerLiveTest by testSuite(compartment = { TestCompar
                 GlobalBusinessRoutes.followEnvironmentTerminalOutput.id to RegisteredBusinessStream(GlobalBusinessRoutes.followEnvironmentTerminalOutput) { p, _ ->
                     finiteRuns.incrementAndGet()
                     flow {
-                        emit(
-                            EnvironmentTerminalFollowChunk(
-                                ref = p.ref,
-                                text = "ok",
-                                nextOffset = 2uL,
-                                status = io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus.Running,
-                            ),
-                        )
+                        emit(terminalTestFrame(p.ref, TerminalLifecycle.Exited(0), "ok"))
                     }
                 },
                 GlobalBusinessRoutes.getProviderCatalogsFlow.id to RegisteredBusinessStream(GlobalBusinessRoutes.getProviderCatalogsFlow) { _, _ ->

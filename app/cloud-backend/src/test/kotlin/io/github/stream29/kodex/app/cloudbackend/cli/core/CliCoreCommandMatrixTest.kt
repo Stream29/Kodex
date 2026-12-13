@@ -81,11 +81,12 @@ import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalDetails
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.rpc.models.NotificationHook
 import io.github.stream29.kodex.rpc.models.NotificationHookType
@@ -928,8 +929,7 @@ internal class FakeCliCoreBackend : CliCoreBackend {
             ref = SampleTerminalRef,
             environmentId = "env-raw-1",
             environmentName = "workstation",
-            status = EnvironmentTerminalStatus.Running,
-            exitCode = null,
+            lifecycle = TerminalLifecycle.Running,
             output = "hi\n",
             nextOffset = 3uL,
             totalByteCount = 3uL,
@@ -944,14 +944,27 @@ internal class FakeCliCoreBackend : CliCoreBackend {
             name = "echo hi",
             command = "echo hi",
             cwd = "/repo",
-            status = EnvironmentTerminalStatus.Running,
+            lifecycle = TerminalLifecycle.Running,
             createdAt = FixedNow,
-            updatedAt = FixedNow,
         ),
     )
 
-    override suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary =
-        listEnvironmentTerminals(null).single()
+    override suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalDetails {
+        val summary = listEnvironmentTerminals(null).single()
+        return EnvironmentTerminalDetails(
+            ref = summary.ref,
+            environmentId = summary.environmentId,
+            environmentName = summary.environmentName,
+            name = summary.name,
+            command = summary.command,
+            cwd = summary.cwd,
+            lifecycle = summary.lifecycle,
+            createdAt = summary.createdAt,
+            updatedAt = FixedNow,
+            totalByteCount = 6uL,
+            retainedStartOffset = 0uL,
+        )
+    }
 
     override suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): StdoutSlice =
         StdoutSlice(
@@ -973,8 +986,7 @@ internal class FakeCliCoreBackend : CliCoreBackend {
             ref = ref,
             environmentId = "env-raw-1",
             environmentName = "workstation",
-            status = EnvironmentTerminalStatus.Running,
-            exitCode = null,
+            lifecycle = TerminalLifecycle.Running,
             output = "ack\n",
             nextOffset = 10uL,
             totalByteCount = 10uL,

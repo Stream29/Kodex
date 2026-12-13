@@ -30,13 +30,17 @@ import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.contract.http.get
 import io.github.stream29.kodex.rpc.contract.http.noUrl
 import io.github.stream29.kodex.rpc.models.BusinessSubscriptionItem
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.OpenSubscriptionStreamRequest
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.StreamingDelta
 import io.github.stream29.kodex.rpc.models.SubscriptionStreamFrame
 import io.github.stream29.kodex.rpc.models.SubscriptionStreamRef
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.rpc.models.UpdateSubscriptionStreamRequest
+import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -142,6 +146,53 @@ class MultiplexedBusinessHttpClientTest {
 
     private fun frame(value: SubscriptionStreamFrame) =
         BusinessSse.frame(BusinessSseEvent.Snapshot, SubscriptionStreamFrame.serializer(), value)
+
+    @Test
+    fun terminalOutputKeepsOrderedFramesAndTheCallerResumesAfterTransportLoss() = runTest {
+        val transport = ControlledMux()
+        val route = GlobalBusinessRoutes.followEnvironmentTerminalOutput
+        val ref = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        fun output(offset: ULong, lifecycle: TerminalLifecycle) = EnvironmentTerminalOutputFrame(
+            ref, lifecycle, StdoutSlice(byteArrayOf(offset.toByte()), byteArrayOf(), 0uL, offset, offset + 1uL, 4uL),
+        )
+        fun ControlledStream.output(item: BusinessSubscriptionItem, value: EnvironmentTerminalOutputFrame) {
+            emit(SubscriptionStreamFrame.Snapshot(item.subId, BusinessJson.encodeToElement(route.responseSerializer, value)))
+        }
+
+        val first = output(1uL, TerminalLifecycle.Running)
+        val second = output(2uL, TerminalLifecycle.Running)
+        val last = output(3uL, TerminalLifecycle.Exited(7))
+        withMultiplexedBusinessHttpClient(transport, testScheduler.timeSource) { http ->
+            val seen = mutableListOf<EnvironmentTerminalOutputFrame>()
+            val interrupted = async {
+                assertFailsWith<BusinessCallException> {
+                    http.snapshots(route, BusinessParameters.TerminalFollow(ref, 1uL), Unit).collect { seen += it }
+                }
+            }
+            val initial = transport.nextOpen()
+            val item = initial.item(route.id)
+            assertEquals(mapOf("ref" to ref.value), item.target.path)
+            assertEquals(mapOf("offset" to "1"), item.target.query)
+            initial.output(item, first)
+            runCurrent()
+            initial.disconnect()
+            assertEquals(BusinessCallFailure.Transient, interrupted.await().failure)
+            assertEquals(listOf(first), seen)
+            assertEquals(1, transport.streams.size, "Do not replay the interrupted subscription")
+
+            val resumed = async {
+                http.snapshots(route, BusinessParameters.TerminalFollow(ref, seen.last().slice.nextOffset), Unit).toList()
+            }
+            val replacement = transport.nextOpen()
+            val resumedItem = replacement.item(route.id)
+            assertEquals(mapOf("offset" to "2"), resumedItem.target.query)
+            replacement.output(resumedItem, second)
+            replacement.output(resumedItem, last)
+            replacement.emit(SubscriptionStreamFrame.SubEof(resumedItem.subId))
+            assertEquals(listOf(second, last), resumed.await())
+        }
+        assertEquals(2, transport.streams.size)
+    }
 
     @Test
     fun multiplexesConcurrentSubscriptionsIsolatesSubErrorAndConflatesSlowSnapshots() = runTest {

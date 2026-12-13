@@ -74,7 +74,6 @@ import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.EnvironmentShellDescriptor
 import io.github.stream29.kodex.rpc.models.EnvironmentShellSource
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
@@ -94,6 +93,7 @@ import io.github.stream29.kodex.utils.shellclient.ShellName
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flow
@@ -144,7 +144,6 @@ internal class FakeGlobalBackend(
     private val frontendSettings = MutableStateFlow(CliFrontendSettings())
     private val mcpServers = MutableStateFlow<List<McpManagedServerState>>(emptyList())
     private val providerUsage = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Unavailable)
-    private val terminals = MutableStateFlow<List<EnvironmentTerminalSummary>>(emptyList())
     private val workspaceEntries = MutableStateFlow<Map<Triple<String, String, String>, WorkspaceEntriesResult>>(emptyMap())
     private val workspaceFiles = MutableStateFlow<Map<Triple<String, String, String>, WorkspaceFileReadResult>>(emptyMap())
     private val shellCatalogs = MutableStateFlow<Map<EnvironmentId, EnvironmentShellCatalog>>(emptyMap())
@@ -448,9 +447,11 @@ internal class FakeGlobalBackend(
         unary(G.deleteEnvironmentShell) { _, b -> deleteEnvironmentShell(b) }
         unary(G.setEnvironmentDefaultShell) { _, b -> setEnvironmentDefaultShell(b) }
         unary(G.refreshEnvironmentShells) { p, _ -> refreshEnvironmentShells(p.environmentId) }
-        // The frontend binds these alongside the session even though the fixture runs no terminals.
-        unary(G.listEnvironmentTerminals) { _, _ -> terminals.value }
-        stream(G.listEnvironmentTerminalsFlow) { _, _ -> terminals }
+        // No terminals are registered in this fixture.
+        unary(G.listEnvironmentTerminals) { _, _ -> emptyList() }
+        stream(G.listEnvironmentTerminalsFlow) { _, _ -> flow { emit(emptyList()); awaitCancellation() } }
+        stream(G.followEnvironmentTerminalOutput) { _, _ -> rejectFakeRoute(BusinessErrorCode.SHELL_NOT_REGISTERED) }
+        unary(G.killEnvironmentTerminal) { _, _ -> rejectFakeRoute(BusinessErrorCode.SHELL_NOT_REGISTERED) }
 
         unary(G.getMcpServers) { _, _ -> mcpServers.value }
         stream(G.getMcpServersFlow) { _, _ -> mcpServers }

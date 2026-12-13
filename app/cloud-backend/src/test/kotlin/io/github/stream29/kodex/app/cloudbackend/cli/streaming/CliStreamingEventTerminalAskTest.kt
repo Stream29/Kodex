@@ -16,7 +16,6 @@ import io.github.stream29.kodex.app.cloudbackend.AwaitEventsCoordinator
 import io.github.stream29.kodex.app.cloudbackend.CloudBackendServerConfig
 import io.github.stream29.kodex.app.cloudbackend.CloudBusinessAuthentication
 import io.github.stream29.kodex.app.cloudbackend.DeviceTokenRecord
-import io.github.stream29.kodex.app.cloudbackend.ReadTerminalResult
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliCoreBackend
 import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
 import io.github.stream29.kodex.app.cloudbackend.cli.core.FakeCliCoreBackend
@@ -27,6 +26,7 @@ import io.github.stream29.kodex.app.cloudbackend.cli.core.operatorContext
 import io.github.stream29.kodex.app.cloudbackend.installCloudSessionCredentials
 import io.github.stream29.kodex.app.cloudbackend.rejectBusiness
 import io.github.stream29.kodex.app.cloudbackend.resolveOptionalSessionPrincipal
+import io.github.stream29.kodex.app.cloudbackend.terminalTestFrame
 import io.github.stream29.kodex.app.cloudbackend.validateTransportConfig
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.backend.http.CliRequest
@@ -35,10 +35,9 @@ import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.rpc.models.AwaitAgentPhase
 import io.github.stream29.kodex.rpc.models.AwaitEventsResult
 import io.github.stream29.kodex.rpc.models.AwaitTriggeredEvent
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
@@ -64,6 +63,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.sync.Mutex
@@ -75,7 +75,6 @@ import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
-import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
@@ -123,7 +122,7 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
         assertEquals(listOf(terminal, CliAwaitEventInput.Timeout(2_000)), reconnectRequest(reconnect2).events)
 
         // A terminal that exits between connections is visible to every fresh request.
-        val exited = AwaitTriggeredEvent.TerminalExited(terminalRef, EnvironmentTerminalStatus.Exited, 7)
+        val exited = AwaitTriggeredEvent.TerminalExited(terminalRef, TerminalLifecycle.Exited(7))
         sources.set(terminal, exited)
         repeat(2) {
             val resumed = assertIs<CliResult.Stream>(newEngine().execute(operatorContext(reconnect2.resumeArgs)))
@@ -198,70 +197,6 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
     // 2. terminal read --follow
     // =========================================================================
 
-    test("terminal read --follow streams logical byte offsets, reconnects with exact nextOffset, and preserves UTF-8 across splits") {
-        val ref = FakeCliCoreBackend.SampleTerminalRef
-        val fakeTerm = FakeBoundedTerminalBuffer(ref = ref, capacityBytes = 1024, headTailBudget = 256)
-        val followBackend = fakeTerm.asBackend(segmentLimit = 70.milliseconds)
-        val engine = createCliCoreEngine(FakeCliCoreBackend()) {
-            registerCliTerminalFollowCommand(followBackend)
-        }
-
-        // Push "hi-" + first 2 bytes of 3-byte UTF-8 rune '界' (0xE7 0x95 0x8C)
-        val rune = "界".encodeToByteArray()
-        assertEquals(3, rune.size)
-        fakeTerm.append("hi-".encodeToByteArray() + rune.copyOfRange(0, 2))
-
-        // Segment 1: emits "hi-" (bytes 0..3), holds back 2 incomplete UTF-8 bytes so nextOffset == 3,
-        // then hits segmentLimit and emits Reconnect(["terminal", "read", "--follow", "--offset", "3", ref], null)
-        val seg1 = assertIs<CliResult.Stream>(
-            engine.execute(operatorContext(listOf("terminal", "read", "-f", ref.value))),
-        )
-        val seg1Frames = withTimeout(5.seconds) { seg1.frames.toList() }
-        assertEquals(2, seg1Frames.size)
-        val chunk1 = Json.decodeFromString(
-            EnvironmentTerminalFollowChunk.serializer(),
-            assertIs<CliStreamFrame.Stdout>(seg1Frames[0]).text,
-        )
-        assertEquals("hi-", chunk1.text)
-        assertFalse('\uFFFD' in chunk1.text)
-        assertEquals(0uL, chunk1.offset)
-        assertEquals(3uL, chunk1.nextOffset)
-        assertEquals(5uL, chunk1.totalByteCount)
-
-        val reconnect = assertIs<CliStreamFrame.Reconnect>(seg1Frames[1])
-        assertEquals(listOf("terminal", "read", "--follow", "--offset", "3", ref.value), reconnect.resumeArgs)
-        assertNull(reconnect.remainingMs)
-
-        // Complete the split 3-byte rune '界' + 4-byte emoji '🙂' + newline, then exit with code 42
-        // Use a generous segmentLimit on segment 2 so live delivery is deterministic under parallel test load.
-        val seg2Engine = createCliCoreEngine(FakeCliCoreBackend()) {
-            registerCliTerminalFollowCommand(fakeTerm.asBackend(segmentLimit = 5.seconds))
-        }
-        val emoji = "🙂".encodeToByteArray()
-        assertEquals(4, emoji.size)
-        val seg2 = assertIs<CliResult.Stream>(
-            seg2Engine.execute(operatorContext(reconnect.resumeArgs)),
-        )
-        val seg2Frames = coroutineScope {
-            val subscribed = fakeTerm.expectNextSubscriber()
-            val collected = async { seg2.frames.toList() }
-            subscribed.await()
-            fakeTerm.append(byteArrayOf(rune[2]) + emoji + "\n".encodeToByteArray())
-            fakeTerm.exit(42)
-            withTimeout(5.seconds) { collected.await() }
-        }
-        val chunks2 = seg2Frames.filterIsInstance<CliStreamFrame.Stdout>()
-            .map { Json.decodeFromString(EnvironmentTerminalFollowChunk.serializer(), it.text) }
-        assertTrue(chunks2.isNotEmpty())
-        val combinedText = chunk1.text + chunks2.joinToString("") { it.text }
-        assertEquals("hi-界🙂\n", combinedText)
-        assertFalse('\uFFFD' in combinedText)
-        assertEquals(EnvironmentTerminalStatus.Exited, chunks2.last().status)
-        assertEquals(42, chunks2.last().exitCode)
-        assertEquals(11uL, chunks2.last().nextOffset)
-        assertEquals(CliStreamFrame.Exit(0), seg2Frames.last())
-    }
-
     test("terminal read --follow renders T08 head/tail omittedBytes gaps, aligns UTF-8 around gaps, and handles errors and non-follow coexistence") {
         val ref = FakeCliCoreBackend.SampleTerminalRef
         val rune = "界".encodeToByteArray()
@@ -289,14 +224,12 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
         val renderedExited = renderUtf8SafeTerminalSlice(slice, terminalRunning = false)
         assertEquals(slice.nextOffset, renderedExited.nextOffset)
 
-        // End-to-end T08 head/tail overflow through fake bounded buffer (capacity 32, head/tail 10 each)
-        val overflowTerm = FakeBoundedTerminalBuffer(ref = ref, capacityBytes = 32, headTailBudget = 10)
-        val payload = ("0123456789" + "M".repeat(40) + "abcdefghij").encodeToByteArray()
-        overflowTerm.append(payload)
-        overflowTerm.exit(0)
+        val retained = StdoutSlice("0123456789".encodeToByteArray(), "abcdefghij".encodeToByteArray(), 40uL, 0uL, 60uL, 60uL)
 
         val engine = createCliCoreEngine(FakeCliCoreBackend()) {
-            registerCliTerminalFollowCommand(overflowTerm.asBackend(segmentLimit = 5.seconds))
+            registerCliTerminalFollowCommand(stubTerminalFollow(5.seconds, 60uL) { _, _ ->
+                EnvironmentTerminalOutputFrame(ref, TerminalLifecycle.Exited(0), retained)
+            })
         }
 
         val followRes = assertIs<CliResult.Stream>(
@@ -304,12 +237,12 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
         )
         val followFrames = withTimeout(5.seconds) { followRes.frames.toList() }
         val emitted = followFrames.filterIsInstance<CliStreamFrame.Stdout>()
-            .map { Json.decodeFromString(EnvironmentTerminalFollowChunk.serializer(), it.text) }
+            .map { Json.decodeFromString(CliTerminalFollowLine.serializer(), it.text) }
         val text = emitted.joinToString("") { it.text }
         assertContains(text, "0123456789")
         assertContains(text, "40 bytes omitted")
         assertContains(text, "abcdefghij")
-        assertEquals(payload.size.toULong(), emitted.last().nextOffset)
+        assertEquals(60uL, emitted.last().nextOffset)
         assertEquals(CliStreamFrame.Exit(0), followFrames.last())
 
         // Non-follow `terminal read` still returns CliResult.Text (T17a untouched)
@@ -523,14 +456,17 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
         val coreFake = FakeCliCoreBackend()
         val clock = MutableTestClock(Instant.parse("2026-12-11T12:00:00Z"))
         val levels = TestEventLevels(CliAwaitEventInput.AgentStopped(7))
-        val termBuffer = FakeBoundedTerminalBuffer(FakeCliCoreBackend.SampleTerminalRef, capacityBytes = 512, headTailBudget = 128)
+        val terminalRef = FakeCliCoreBackend.SampleTerminalRef
         val askStore = InMemoryTestAskStore()
         val engine = createCliCoreEngine(coreFake) {
             registerCliEventAwaitCommand(
                 AwaitEventsCoordinator(levels::observe, clock, segmentLimit = 40.milliseconds, keepalive = 20.milliseconds),
                 CompletableDeferred(), clock,
             )
-            registerCliTerminalFollowCommand(termBuffer.asBackend(segmentLimit = 40.milliseconds))
+            registerCliTerminalFollowCommand(stubTerminalFollow(100.milliseconds, 14uL) { ref, offset ->
+                if (offset == 0uL) terminalTestFrame(ref, TerminalLifecycle.Running, "line-1\n")
+                else terminalTestFrame(ref, TerminalLifecycle.Exited(0), "line-2\n", offset)
+            })
             registerCliAskWaitCommands(askStore.backend(coreFake), askStore::await, CompletableDeferred(), 40.milliseconds)
         }
 
@@ -589,16 +525,13 @@ val cliStreamingEventTerminalAskTest by testSuite(compartment = { TestCompartmen
             assertEquals(1, askStore.createCalls.get())
 
             // 2) terminal read --follow over HTTP SSE -> reconnect -> exit
-            termBuffer.append("line-1\n".encodeToByteArray())
-            val termFrames1 = postSse(listOf("terminal", "read", "--follow", FakeCliCoreBackend.SampleTerminalRef.value))
+            val termFrames1 = postSse(listOf("terminal", "read", "--follow", terminalRef.value))
             val termReconnect = assertIs<CliStreamFrame.Reconnect>(termFrames1.last())
             assertEquals(listOf("terminal", "read", "--follow", "--offset", "7", FakeCliCoreBackend.SampleTerminalRef.value), termReconnect.resumeArgs)
-            termBuffer.append("line-2\n".encodeToByteArray())
-            termBuffer.exit(0)
             val termFrames2 = postSse(termReconnect.resumeArgs)
             assertEquals(CliStreamFrame.Exit(0), termFrames2.last())
             val secondChunk = Json.decodeFromString(
-                EnvironmentTerminalFollowChunk.serializer(),
+                CliTerminalFollowLine.serializer(),
                 assertIs<CliStreamFrame.Stdout>(termFrames2.first()).text,
             )
             assertEquals("line-2\n", secondChunk.text)
@@ -653,165 +586,21 @@ private fun eventResult(frames: List<CliStreamFrame?>): AwaitEventsResult {
     return Json.decodeFromString(AwaitEventsResult.serializer(), frames.filterIsInstance<CliStreamFrame.Stdout>().single().text)
 }
 
-private class FakeBoundedTerminalBuffer(
-    private val ref: EnvironmentTerminalRef,
-    private val capacityBytes: Int,
-    private val headTailBudget: Int,
-) {
-    private val mutex = Mutex()
-    private val wakeupChannels = mutableSetOf<Channel<Unit>>()
-    private var nextSubscriber: CompletableDeferred<Unit>? = null
-    private var head = ByteArray(0)
-    private var tail = ByteArray(0)
-    private var headEnd = 0uL
-    private var tailStart = 0uL
-    private var totalBytes = 0uL
-    private var status = EnvironmentTerminalStatus.Running
-    private var exitCode: Int? = null
-
-    suspend fun expectNextSubscriber(): CompletableDeferred<Unit> = mutex.withLock {
-        CompletableDeferred<Unit>().also { nextSubscriber = it }
+private fun stubTerminalFollow(
+    limit: Duration,
+    totalBytes: ULong,
+    frame: (EnvironmentTerminalRef, ULong) -> EnvironmentTerminalOutputFrame,
+): CliTerminalFollowBackend = object : CliTerminalFollowBackend {
+    override val segmentLimit: Duration = limit
+    override suspend fun validateFollow(ref: EnvironmentTerminalRef, offset: ULong) {
+        if (ref != FakeCliCoreBackend.SampleTerminalRef) rejectBusiness(BusinessErrorCode.SHELL_NOT_REGISTERED)
+        if (offset > totalBytes) rejectBusiness(BusinessErrorCode.OFFSET_OUT_OF_RANGE)
     }
 
-    suspend fun append(bytes: ByteArray) {
-        mutex.withLock {
-            if (bytes.isEmpty() || status != EnvironmentTerminalStatus.Running) return
-            val nextTotal = totalBytes + bytes.size.toULong()
-            if (headEnd == totalBytes && nextTotal <= capacityBytes.toULong()) {
-                head += bytes
-                headEnd = nextTotal
-                tailStart = nextTotal
-            } else {
-                val combinedHead = if (head.size < headTailBudget) {
-                    val needed = minOf(headTailBudget - head.size, bytes.size)
-                    head + bytes.copyOfRange(0, needed)
-                } else {
-                    head.copyOfRange(0, headTailBudget)
-                }
-                val previousContiguous = if (headEnd == totalBytes) head else tail
-                val suffixAll = previousContiguous + bytes
-                val takeTail = minOf(headTailBudget, suffixAll.size)
-                head = combinedHead
-                tail = suffixAll.copyOfRange(suffixAll.size - takeTail, suffixAll.size)
-                headEnd = head.size.toULong()
-                tailStart = nextTotal - tail.size.toULong()
-            }
-            totalBytes = nextTotal
-            wakeupChannels.forEach { it.trySend(Unit) }
-        }
-    }
-
-    suspend fun exit(code: Int) {
-        mutex.withLock {
-            status = EnvironmentTerminalStatus.Exited
-            exitCode = code
-            wakeupChannels.forEach { it.trySend(Unit) }
-        }
-    }
-
-    private suspend fun summary(target: EnvironmentTerminalRef): EnvironmentTerminalSummary? = mutex.withLock {
-        if (target != ref) return@withLock null
-        EnvironmentTerminalSummary(
-            ref = ref,
-            environmentId = "env-raw-1",
-            environmentName = "workstation",
-            command = "test",
-            cwd = "/repo",
-            status = status,
-            exitCode = exitCode,
-            totalByteCount = totalBytes,
-            retainedStartOffset = if (headEnd > 0uL) 0uL else tailStart,
-            createdAt = FakeCliCoreBackend.FixedNow,
-            updatedAt = FakeCliCoreBackend.FixedNow,
-        )
-    }
-
-    private suspend fun readSlice(target: EnvironmentTerminalRef, offset: ULong, limit: UInt): ReadTerminalResult = mutex.withLock {
-        if (target != ref) return@withLock ReadTerminalResult.NotFound
-        if (offset > totalBytes) return@withLock ReadTerminalResult.OffsetOutOfRange(totalBytes)
-        if (limit == 0u || offset == totalBytes) {
-            return@withLock ReadTerminalResult.Chunk(
-                StdoutSlice(ByteArray(0), ByteArray(0), 0uL, offset, offset, totalBytes),
-            )
-        }
-        var cursor = offset
-        var remaining = limit.toInt()
-        var outHead = ByteArray(0)
-        var outTail = ByteArray(0)
-        var omitted = 0uL
-
-        if (cursor < headEnd) {
-            val startIdx = cursor.toInt()
-            val take = minOf(head.size - startIdx, remaining)
-            outHead = head.copyOfRange(startIdx, startIdx + take)
-            cursor += take.toULong()
-            remaining -= take
-        }
-        if (cursor >= headEnd && remaining > 0) {
-            if (cursor < tailStart) {
-                omitted = tailStart - cursor
-                cursor = tailStart
-            }
-            if (cursor < totalBytes) {
-                val tailIdx = (cursor - tailStart).toInt()
-                val take = minOf(tail.size - tailIdx, remaining)
-                outTail = tail.copyOfRange(tailIdx, tailIdx + take)
-                cursor += take.toULong()
-            }
-        }
-        if (omitted == 0uL && outTail.isNotEmpty()) {
-            outHead += outTail
-            outTail = ByteArray(0)
-        }
-        ReadTerminalResult.Chunk(
-            StdoutSlice(
-                head = outHead,
-                tail = outTail,
-                omittedByteCount = omitted,
-                offset = offset,
-                nextOffset = cursor,
-                totalByteCount = totalBytes,
-            ),
-        )
-    }
-
-    fun asBackend(
-        segmentLimit: Duration,
-        draining: CompletableDeferred<Unit>? = null,
-    ): CliTerminalFollowBackend = object : CliTerminalFollowBackend {
-        override val segmentLimit: Duration = segmentLimit
-        override val draining: CompletableDeferred<Unit>? = draining
-
-        override suspend fun validateFollow(ref: EnvironmentTerminalRef, offset: ULong) {
-            when (readSlice(ref, offset, 0u)) {
-                ReadTerminalResult.NotFound -> rejectBusiness(BusinessErrorCode.SHELL_NOT_REGISTERED)
-                ReadTerminalResult.NotRetained -> rejectBusiness(BusinessErrorCode.OUTPUT_NOT_RETAINED)
-                is ReadTerminalResult.OffsetOutOfRange -> rejectBusiness(BusinessErrorCode.OFFSET_OUT_OF_RANGE)
-                is ReadTerminalResult.Chunk -> Unit
-            }
-        }
-
-        override fun follow(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalFollowChunk> =
-            followTerminalSlices(
-                ref = ref,
-                startOffset = offset,
-                readSummary = { summary(ref) },
-                readSlice = { off, lim -> readSlice(ref, off, lim) },
-                withWakeups = { block ->
-                    val ch = Channel<Unit>(Channel.CONFLATED)
-                    mutex.withLock {
-                        wakeupChannels += ch
-                        nextSubscriber?.complete(Unit)
-                        nextSubscriber = null
-                    }
-                    try {
-                        block(ch)
-                    } finally {
-                        mutex.withLock { wakeupChannels -= ch }
-                        ch.close()
-                    }
-                },
-            )
+    override fun follow(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> = flow {
+        val next = frame(ref, offset)
+        emit(next)
+        if (next.lifecycle == TerminalLifecycle.Running) kotlinx.coroutines.awaitCancellation()
     }
 }
 

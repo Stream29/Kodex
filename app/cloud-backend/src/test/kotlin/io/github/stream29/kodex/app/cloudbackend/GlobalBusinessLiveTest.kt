@@ -766,7 +766,7 @@ val globalBusinessLiveTest by testSuite(
                             val awaited = BusinessJson.decode(AwaitEventsResult.serializer(), awaitOut)
                             assertFalse(awaited.timedOut)
                             assertEquals(
-                                listOf(AwaitTriggeredEvent.TerminalExited(terminal.ref, EnvironmentTerminalStatus.Exited, 7)),
+                                listOf(AwaitTriggeredEvent.TerminalExited(terminal.ref, TerminalLifecycle.Exited(7))),
                                 awaited.triggered,
                             )
 

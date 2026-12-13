@@ -375,7 +375,7 @@ private class CutoverDrill(private val root: File, private val jar: File) {
     private fun request(path: String, token: String? = null, body: String? = null, nonce: String? = null): HttpResponse<String> {
         val request = HttpRequest.newBuilder(URI("http://127.0.0.1:$port$path")).timeout(Duration.ofSeconds(5))
         if (token != null) {
-            request.header("Authorization", "Bearer $token").header("X-Kodex-Protocol", "0.16.0")
+            request.header("Authorization", "Bearer $token").header("X-Kodex-Protocol", "0.17.0")
                 .header("Accept", "application/json")
             if (nonce != null) request.header("X-Kodex-Command-Nonce", nonce)
             request.POST(if (body == null) HttpRequest.BodyPublishers.noBody() else {

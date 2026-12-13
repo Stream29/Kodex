@@ -236,21 +236,21 @@ public object GlobalBusinessRoutes {
         legacy = null,
         errors = arrayOf(INVALID_REQUEST, INVALID_ENVIRONMENT_OR_DIRECTORY))
         .post(BusinessRequests.EnvironmentTerminalList.serializer(), ListSerializer(EnvironmentTerminalSummary.serializer()), Q)
-    public val getEnvironmentTerminalDetails: BusinessHttpRoute<BusinessParameters.Terminal, Unit, EnvironmentTerminalSummary> =
+    public val getEnvironmentTerminalDetails: BusinessHttpRoute<BusinessParameters.Terminal, Unit, EnvironmentTerminalDetails> =
         g("G65", GlobalBusiness::getEnvironmentTerminalDetails, "/environments/terminals/{ref}", EnvironmentTerminal,
         legacy = null,
         errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED))
-        .get(terminalUrl, EnvironmentTerminalSummary.serializer(), Q)
+        .get(terminalUrl, EnvironmentTerminalDetails.serializer(), Q)
     public val readEnvironmentTerminalOutput: BusinessHttpRoute<BusinessParameters.Terminal, BusinessRequests.EnvironmentTerminalRead, StdoutSlice> =
         g("G66", GlobalBusiness::readEnvironmentTerminalOutput, "/environments/terminals/{ref}/output", EnvironmentTerminal,
         legacy = null,
         errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED, OUTPUT_NOT_RETAINED, OFFSET_OUT_OF_RANGE))
         .post(terminalUrl, BusinessRequests.EnvironmentTerminalRead.serializer(), StdoutSlice.serializer(), Q)
-    public val followEnvironmentTerminalOutput: BusinessHttpRoute<BusinessParameters.TerminalFollow, Unit, EnvironmentTerminalFollowChunk> =
+    public val followEnvironmentTerminalOutput: BusinessHttpRoute<BusinessParameters.TerminalFollow, Unit, EnvironmentTerminalOutputFrame> =
         g("G67", GlobalBusiness::followEnvironmentTerminalOutput, "/environments/terminals/{ref}/output/follow", EnvironmentTerminal,
         legacy = null,
         errors = arrayOf(INVALID_REQUEST, SHELL_NOT_REGISTERED, OUTPUT_NOT_RETAINED, OFFSET_OUT_OF_RANGE))
-        .watch(terminalFollowUrl, EnvironmentTerminalFollowChunk.serializer())
+        .watch(terminalFollowUrl, EnvironmentTerminalOutputFrame.serializer(), BusinessRecovery.FiniteStream)
     public val writeEnvironmentTerminal: BusinessHttpRoute<BusinessParameters.Terminal, EnvironmentTerminalWriteRequest, EnvironmentTerminalOutputResult> =
         g("G68", GlobalBusiness::writeEnvironmentTerminal, "/environments/terminals/{ref}/write", EnvironmentTerminal,
         legacy = null,

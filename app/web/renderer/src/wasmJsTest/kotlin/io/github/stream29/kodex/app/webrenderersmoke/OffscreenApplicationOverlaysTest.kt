@@ -16,7 +16,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
-import io.github.stream29.kodex.app.agent.contract.AgentShellSession
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
@@ -122,44 +121,46 @@ val offscreenApplicationOverlaysTest by testSuite {
     } }
     test("root admits exact Shell and Index children and stale dismiss cannot close a replacement menu") { offscreenTest {
         val firstShell = SidebarTestShell(7, "first")
-        val secondShell = SidebarTestShell(7, "second")
+        val secondShell = SidebarTestShell(8, "second")
         val firstIndex = IndexRenderFixture(listOf(3))
         val secondIndex = IndexRenderFixture(listOf(3))
-        val first = SidebarTestAgent(MutableStateFlow(mapOf<Int, AgentShellSession>(7 to firstShell)), firstIndex)
-        val second = SidebarTestAgent(MutableStateFlow(mapOf<Int, AgentShellSession>(7 to secondShell)), secondIndex)
+        val first = SidebarTestAgent(MutableStateFlow(terminalMap(firstShell)), firstIndex)
+        val second = SidebarTestAgent(MutableStateFlow(terminalMap(secondShell)), secondIndex)
         var selected by mutableStateOf<AgentViewModel>(first)
         var state: ApplicationOverlayState? = null
         val scene = OffscreenScene.create {
             RootSidebarHost(selected, SidebarContent.TerminalSessions, ApplicationPopupState.Closed) { state = it }
         }
         try {
-            scene.settle { scene.hasDescription("Shell session 7") && scene.hasDescription("History index 3") }
-            scene.contextDescription("Shell session 7")
-            scene.settle { scene.hasText("Close session") }
+            scene.settle { scene.hasDescription(firstShell.description) && scene.hasDescription("History index 3") }
+            scene.contextDescription(firstShell.description)
+            scene.settle { scene.hasText("Kill terminal") }
+            assertTrue(scene.hasText("Terminal: ${firstShell.id.value}"))
+            assertTrue(scene.hasText("Environment: ${firstShell.environmentName}"))
             val overlays = assertNotNull(state)
             val oldShellMenu = assertIs<ApplicationOverlayMenu.Shell>(overlays.menu)
             assertSame(firstShell, oldShellMenu.opening.interaction.session)
             scene.escape()
             scene.settle { overlays.menu == null }
             scene.contextDescription("History index 3")
-            scene.settle { scene.hasText("Go to") && !scene.hasText("Close session") }
+            scene.settle { scene.hasText("Go to") && !scene.hasText("Kill terminal") }
             val indexMenu = assertIs<ApplicationOverlayMenu.Index>(overlays.menu)
             assertSame(firstIndex, indexMenu.opening.interaction.target.viewModel)
             assertFalse(overlays.dismissMenu(oldShellMenu))
             scene.click("Go to")
             scene.settle { overlays.menu == null && firstIndex.scrolled.size == 1 }
             assertEquals(listOf(7L to 3), firstIndex.scrolled)
-            scene.contextDescription("Shell session 7")
-            scene.settle { scene.hasText("Close session") }
+            scene.contextDescription(firstShell.description)
+            scene.settle { scene.hasText("Kill terminal") }
             selected = second
-            scene.settle { overlays.menu == null && !scene.hasText("Close session") }
+            scene.settle { overlays.menu == null && !scene.hasText("Kill terminal") }
             assertEquals(0, firstShell.closeCount + secondShell.closeCount)
-            scene.contextDescription("Shell session 7")
-            scene.settle { scene.hasText("Close session") }
+            scene.contextDescription(secondShell.description)
+            scene.settle { scene.hasText("Kill terminal") }
             val replacement = assertIs<ApplicationOverlayMenu.Shell>(overlays.menu)
             assertSame(secondShell, replacement.opening.interaction.session)
             assertFalse(overlays.dismissMenu(oldShellMenu))
-            scene.click("Close session")
+            scene.click("Kill terminal")
             scene.settle { overlays.menu == null && secondShell.closeCount == 1 }
             assertEquals(0, firstShell.closeCount)
             assertTrue(secondIndex.scrolled.isEmpty())
@@ -170,7 +171,7 @@ val offscreenApplicationOverlaysTest by testSuite {
     test("root content and Application popup changes retire hover without disposing borrowed processes") { offscreenTest {
         val shell = SidebarTestShell(7, "echo full hover", "Inspect hover fixture")
         val index = IndexRenderFixture(listOf(3))
-        val agent = SidebarTestAgent(MutableStateFlow(mapOf<Int, AgentShellSession>(7 to shell)), index)
+        val agent = SidebarTestAgent(MutableStateFlow(terminalMap(shell)), index)
         val session = NavigationSession(31, "popup owner", agent)
         val rename = createSessionRenameViewModel("popup owner") { error("No rename operation in overlay context fixture") }
         val dialog = ApplicationPopupState.RenameSession(object : RenameSessionPopupViewModel, SessionRenameViewModel by rename {
@@ -181,25 +182,25 @@ val offscreenApplicationOverlaysTest by testSuite {
         var state: ApplicationOverlayState? = null
         val scene = OffscreenScene.create { RootSidebarHost(agent, content, popup) { state = it } }
         try {
-            scene.settle { scene.hasDescription("Shell session 7") }
-            scene.moveOver("Shell session 7")
-            scene.settle { scene.hasText("Terminal #7") && scene.hasText(shell.arguments.cmd) }
+            scene.settle { scene.hasDescription(shell.description) }
+            scene.moveOver(shell.description)
+            scene.settle { scene.hasText("Terminal: ${shell.id.value}") && scene.hasText(shell.command) }
             assertTrue(scene.hasText("Inspect hover fixture"))
             val overlays = assertNotNull(state)
             val oldHover = assertNotNull(overlays.hover)
             content = SidebarContent.None
-            scene.settle { overlays.hover == null && !scene.hasText(shell.arguments.cmd) }
+            scene.settle { overlays.hover == null && !scene.hasText(shell.command) }
             content = SidebarContent.TerminalSessions
-            scene.settle { scene.hasDescription("Shell session 7") }
+            scene.settle { scene.hasDescription(shell.description) }
             scene.moveOver("History index 3")
-            scene.moveOver("Shell session 7")
-            scene.settle { scene.hasText("Terminal #7") && scene.hasText(shell.arguments.cmd) }
+            scene.moveOver(shell.description)
+            scene.settle { scene.hasText("Terminal: ${shell.id.value}") && scene.hasText(shell.command) }
             val replacement = assertNotNull(overlays.hover)
             assertNotSame(oldHover, replacement)
             assertFalse(overlays.dismissHover(oldHover))
             assertSame(replacement, overlays.hover)
             popup = dialog
-            scene.settle { overlays.hover == null && overlays.menu == null && !scene.hasText(shell.arguments.cmd) }
+            scene.settle { overlays.hover == null && overlays.menu == null && !scene.hasText(shell.command) }
             assertEquals(0, shell.closeCount + agent.closeCount + session.closeCount)
             scene.frame()
         } finally { scene.close(); rename.close(); index.close() }

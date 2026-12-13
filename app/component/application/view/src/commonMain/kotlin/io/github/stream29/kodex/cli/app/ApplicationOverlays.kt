@@ -134,9 +134,9 @@ internal class ApplicationOverlayStateImpl(private val scope: CoroutineScope) : 
 private fun ApplicationOverlayMenu.Shell.isAvailableFrom(agent: AgentViewModel): Boolean {
     val interaction = opening.interaction
     val session = interaction.session
-    return interaction.isPlaced && !session.completed.value &&
+    return interaction.isPlaced &&
         agent.lifecycle.value == AgentLifecycleState.Open &&
-        agent.shellSessions.activeSessions.value[session.sessionId] === session
+        agent.terminals.terminals.value[session.id] === session
 }
 
 private fun sameRow(first: ApplicationOverlayHover?, second: ApplicationOverlayHover): Boolean =
@@ -161,16 +161,16 @@ public actual fun ApplicationSidebarOverlaysContent(
     val scope = rememberCoroutineScope()
     when (val hover = state.hover) {
         is ApplicationOverlayHover.Shell -> {
-            val registry = selectedAgent?.shellSessions
-            val sessions = registry?.activeSessions?.collectAsState()?.value
+            val sessions = selectedAgent?.terminals?.terminals?.collectAsState()?.value
             val lifecycle = selectedAgent?.lifecycle?.collectAsState()?.value
             val session = hover.interaction.session
-            val valid = sessions?.get(session.sessionId) === session && hover.interaction.isPlaced &&
+            val valid = sessions?.get(session.id) === session && hover.interaction.isPlaced &&
                 isSideVisible(hover.side) && lifecycle == AgentLifecycleState.Open
             LaunchedEffect(hover, valid) { if (!valid) state.dismissHover(hover) }
             if (valid) SidebarShellHoverContent(
-                hover.interaction, registry, shellRenderer,
-                { state.popupHoverChanged(hover, it) }, { state.dismissHover(hover) },
+                hover.interaction, shellRenderer,
+                { state.popupHoverChanged(hover, it) },
+                terminal = session,
             )
         }
         is ApplicationOverlayHover.Index -> {
@@ -185,10 +185,11 @@ public actual fun ApplicationSidebarOverlaysContent(
     }
     when (val menu = state.menu) {
         is ApplicationOverlayMenu.Shell -> {
-            val sessions = selectedAgent?.shellSessions?.activeSessions?.collectAsState()?.value
-            val shell = menu.opening.interaction.session
-            val valid = sessions?.get(shell.sessionId) === shell && menu.opening.interaction.isPlaced &&
-                isSideVisible(menu.side)
+            val sessions = selectedAgent?.terminals?.terminals?.collectAsState()?.value
+            val lifecycle = selectedAgent?.lifecycle?.collectAsState()?.value
+            val session = menu.opening.interaction.session
+            val valid = sessions?.get(session.id) === session && menu.opening.interaction.isPlaced &&
+                isSideVisible(menu.side) && lifecycle == AgentLifecycleState.Open
             LaunchedEffect(menu, valid) { if (!valid) state.dismissMenu(menu) }
             if (valid) SidebarShellMenuContent(
                 menu.opening, shellRenderer,
@@ -202,14 +203,18 @@ public actual fun ApplicationSidebarOverlaysContent(
                     val agent = currentAgent
                     state.menu === menu && currentVisibility(menu.side) && agent != null && menu.isAvailableFrom(agent)
                 },
+                terminal = session,
             ) { state.dismissMenu(menu) }
         }
         is ApplicationOverlayMenu.ShellOutput -> {
             val lifecycle by menu.agent.lifecycle.collectAsState()
-            val valid = menu.agent === selectedAgent && isSideVisible(menu.side) && lifecycle == AgentLifecycleState.Open
+            val terminals by menu.agent.terminals.terminals.collectAsState()
+            val terminal = menu.original.opening.interaction.session
+            val valid = menu.agent === selectedAgent && isSideVisible(menu.side) &&
+                lifecycle == AgentLifecycleState.Open && terminals[terminal.id] === terminal
             LaunchedEffect(menu, valid) { if (!valid) state.dismissMenu(menu) }
             if (valid) key(menu) {
-                val reader = remember(menu) { TerminalOutputReader(menu.original.opening.interaction.session, menu.agent.shellSessions) }
+                val reader = remember(menu) { TerminalOutputReader(terminal) }
                 LaunchedEffect(reader) { reader.observe() }
                 shellRenderer.ShellOutput(menu, reader.state) {
                     if (state.menu === menu && currentAgent === menu.agent && currentVisibility(menu.side)) {

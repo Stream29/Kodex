@@ -66,7 +66,6 @@ val agentHistoryBoundedWindowTest by testSuite {
                                 AgentHistoryView(
                                     model = model,
                                     viewState = viewState,
-                                    shellSessions = BoundedWindowShellSessions,
                                 )
                             }
                         }
@@ -354,12 +353,4 @@ private suspend fun TestMosaic<String>.settleHistory(): String? {
         }
     }
     return lastOutput
-}
-
-private object BoundedWindowShellSessions :
-    io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry {
-    override val activeSessions =
-        kotlinx.coroutines.flow.MutableStateFlow<
-            Map<Int, io.github.stream29.kodex.app.agent.contract.AgentShellSession>
-            >(emptyMap())
 }

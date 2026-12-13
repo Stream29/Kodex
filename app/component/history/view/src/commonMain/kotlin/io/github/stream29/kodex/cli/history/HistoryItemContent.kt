@@ -8,24 +8,23 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.item.*
 import kotlin.time.Duration
 
 @Composable
 public actual fun HistoryItemContent(
-    item: HistoryItemViewModel, renderer: HistoryItemRenderer, shellSessions: AgentShellSessionRegistry?,
+    item: HistoryItemViewModel, renderer: HistoryItemRenderer,
 ) {
     when (item) {
-        is WorkGroupHistoryItemViewModel -> WorkGroupContent(item, renderer, shellSessions)
-        is MessageCommitHistoryItemViewModel -> MessageCommitContent(item, renderer, shellSessions)
-        else -> renderer.Entry(item, item.storageIndex()) { StoredContent(item, renderer, shellSessions) }
+        is WorkGroupHistoryItemViewModel -> WorkGroupContent(item, renderer)
+        is MessageCommitHistoryItemViewModel -> MessageCommitContent(item, renderer)
+        else -> renderer.Entry(item, item.storageIndex()) { StoredContent(item, renderer) }
     }
 }
 
 @Composable
 private fun WorkGroupContent(
-    group: WorkGroupHistoryItemViewModel, renderer: HistoryItemRenderer, shellSessions: AgentShellSessionRegistry?,
+    group: WorkGroupHistoryItemViewModel, renderer: HistoryItemRenderer,
 ) {
     val state by group.state.collectAsState()
     val current = state
@@ -51,7 +50,7 @@ private fun WorkGroupContent(
         when (current) {
             is WorkGroupHistoryItemState.Expanded -> renderer.NestedItems {
                 for (index in current.children.indices.reversed()) key(current.childKeys[index]) {
-                    HistoryItemContent(current.children[index], renderer, shellSessions)
+                    HistoryItemContent(current.children[index], renderer)
                 }
             }
             is WorkGroupHistoryItemState.Failed -> renderer.Error(
@@ -71,7 +70,7 @@ internal fun workGroupTitle(itemCount: Int, messageCommitCount: Int): String =
 
 @Composable
 private fun MessageCommitContent(
-    item: MessageCommitHistoryItemViewModel, renderer: HistoryItemRenderer, shellSessions: AgentShellSessionRegistry?,
+    item: MessageCommitHistoryItemViewModel, renderer: HistoryItemRenderer,
 ) {
     val state by item.state.collectAsState()
     val current = state
@@ -96,7 +95,7 @@ private fun MessageCommitContent(
         }
         if (current is MessageCommitHistoryItemState.Expanded) renderer.NestedItems {
             for (index in current.children.indices.reversed()) key(current.childKeys[index]) {
-                HistoryItemContent(current.children[index], renderer, shellSessions)
+                HistoryItemContent(current.children[index], renderer)
             }
         }
     }
@@ -119,7 +118,7 @@ public actual fun messageCommitMetadata(
 
 @Composable
 private fun StoredContent(
-    item: HistoryItemViewModel, renderer: HistoryItemRenderer, shellSessions: AgentShellSessionRegistry?,
+    item: HistoryItemViewModel, renderer: HistoryItemRenderer,
 ) {
     when (item) {
         is ReasoningHistoryItemViewModel -> {
@@ -186,20 +185,20 @@ private fun StoredContent(
             turnMarker = { renderer.TurnMarker(it) },
             assistantBody = { renderer.AssistantText(it) },
             renderer = renderer,
-            renderEvent = { event, elapsed -> renderer.Event(event, elapsed, null, shellSessions) },
+            renderEvent = { event, elapsed -> renderer.Event(event, elapsed, null) },
         )
         is RequestUserInputHistoryItemViewModel -> {
             val state by item.state.collectAsState()
             when (val current = state) {
                 is RequestUserInputHistoryItemState.Failed -> renderer.Error("Could not load input request: ${current.failure.message}")
-                is RequestUserInputHistoryItemState.Ready -> renderer.Event(current.event, current.elapsed, null, shellSessions)
+                is RequestUserInputHistoryItemState.Ready -> renderer.Event(current.event, current.elapsed, null)
             }
         }
         is PlanUpdateHistoryItemViewModel -> {
             val state by item.state.collectAsState()
             when (val current = state) {
                 is PlanUpdateHistoryItemState.Failed -> renderer.Error("Could not load plan update: ${current.failure.message}")
-                is PlanUpdateHistoryItemState.Ready -> renderer.Event(current.event, current.elapsed, null, shellSessions)
+                is PlanUpdateHistoryItemState.Ready -> renderer.Event(current.event, current.elapsed, null)
             }
         }
         is ToolHistoryItemViewModel -> {
@@ -207,7 +206,7 @@ private fun StoredContent(
             when (val current = state) {
                 is ToolHistoryItemState.Failed -> renderer.Error("Could not load tool entry: ${current.failure.message}")
                 is ToolHistoryItemState.Collapsed -> ToolCollapsed(current.header, item::expand, renderer)
-                is ToolHistoryItemState.Expanded -> renderer.Event(current.event, current.header.elapsed, item::collapse, shellSessions)
+                is ToolHistoryItemState.Expanded -> renderer.Event(current.event, current.header.elapsed, item::collapse)
             }
         }
         is PatchHistoryItemViewModel -> {
@@ -218,7 +217,7 @@ private fun StoredContent(
                     current.header.summary(), current.header.status.historyStatus(), current.header.elapsed,
                     item::expand,
                 )
-                is PatchHistoryItemState.Expanded -> renderer.Event(current.event, current.header.elapsed, item::collapse, shellSessions)
+                is PatchHistoryItemState.Expanded -> renderer.Event(current.event, current.header.elapsed, item::collapse)
             }
         }
         is WorkGroupHistoryItemViewModel -> error("WorkGroup content must use its owning branch")

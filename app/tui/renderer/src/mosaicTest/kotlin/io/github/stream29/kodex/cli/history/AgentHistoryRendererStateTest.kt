@@ -26,8 +26,6 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnStream
-import io.github.stream29.kodex.app.agent.contract.AgentShellSession
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
@@ -105,7 +103,7 @@ val agentHistoryRendererStateTest by testSuite {
             runMosaicTest {
                 val initial = setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                        Column(Modifier.width(44).height(20)) { AgentHistoryView(model, RendererShellSessions) }
+                        Column(Modifier.width(44).height(20)) { AgentHistoryView(model) }
                     }
                 }
                 val opened = settleRendererFrames() ?: initial
@@ -224,7 +222,7 @@ val agentHistoryRendererStateTest by testSuite {
                         setContentAndSnapshot {
                             io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                             Column(Modifier.width(40).height(8)) {
-                                AgentHistoryView(model, RendererShellSessions, viewState)
+                                AgentHistoryView(model, viewState)
                             }
                         }
                         }
@@ -308,7 +306,7 @@ val agentHistoryRendererStateTest by testSuite {
                 val initial = setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     Column(Modifier.width(40).height(8)) {
-                        AgentHistoryView(model, RendererShellSessions, viewState)
+                        AgentHistoryView(model, viewState)
                     }
                 }
                 }
@@ -374,7 +372,7 @@ val agentHistoryRendererStateTest by testSuite {
                 setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     Column(Modifier.width(40).height(5)) {
-                        AgentHistoryView(model, RendererShellSessions, viewState)
+                        AgentHistoryView(model, viewState)
                     }
                 }
                 }
@@ -423,7 +421,7 @@ val agentHistoryRendererStateTest by testSuite {
                     var output = setContentAndSnapshot {
                         io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                         Column(Modifier.width(40).height(8)) {
-                            AgentHistoryView(model, RendererShellSessions, viewState)
+                            AgentHistoryView(model, viewState)
                         }
                     }
                     }
@@ -455,7 +453,7 @@ val agentHistoryRendererStateTest by testSuite {
             setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                 Column(Modifier.width(40).height(8)) {
-                    AgentHistoryView(model, RendererShellSessions, viewState)
+                    AgentHistoryView(model, viewState)
                 }
             }
             }
@@ -490,7 +488,7 @@ val agentHistoryRendererStateTest by testSuite {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                 Column(Modifier.width(40).height(9)) {
                     Column(Modifier.height(8)) {
-                        if (mounted) AgentHistoryView(model, RendererShellSessions, viewState)
+                        if (mounted) AgentHistoryView(model, viewState)
                         else Text("other tab")
                     }
                     // The real host has a tab/composer focus owner outside History. Without
@@ -529,7 +527,7 @@ val agentHistoryRendererStateTest by testSuite {
             val collapsed = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                 Column(Modifier.width(40).height(8)) {
-                    AgentHistoryView(model, RendererShellSessions, viewState)
+                    AgentHistoryView(model, viewState)
                 }
             }
             }
@@ -603,7 +601,6 @@ val agentHistoryRendererStateTest by testSuite {
                     Column(modifier = Modifier.width(72).height(28)) {
                         AgentHistoryView(
                             model = model,
-                            shellSessions = RendererShellSessions,
                             viewState = viewState,
                             onOpenEntryContextMenu = { _, storageIndex, item, _, _ ->
                                 menuTargets += storageIndex to item
@@ -780,8 +777,4 @@ private class RendererHistoryModel(window: RendererWindow) : AgentHistoryViewMod
         pendingScrollEffect.value = null
         visibleItems = emptyList()
     }
-}
-
-private object RendererShellSessions : AgentShellSessionRegistry {
-    override val activeSessions = MutableStateFlow<Map<Int, AgentShellSession>>(emptyMap())
 }

@@ -73,6 +73,12 @@ class BusinessRoutesGoldenTest {
             routes.filter { it.isMultiplexableStream() }.map { it.id }.toSet(),
         )
         assertTrue(GlobalBusinessRoutes.unifiedSessionCatalogNonce.isConflatableStream())
+        with(GlobalBusinessRoutes.followEnvironmentTerminalOutput) {
+            assertEquals("G67", id)
+            assertEquals(BusinessRecovery.FiniteStream, recovery)
+            assertTrue(isMultiplexableStream())
+            assertFalse(isConflatableStream())
+        }
         with(GlobalBusinessRoutes.listSubagents) {
             assertEquals("G106", id)
             assertEquals("/api/session-catalog/agents/{agentId}/subagents", pathTemplate)
@@ -82,7 +88,7 @@ class BusinessRoutesGoldenTest {
         }
         for (row in routes) {
             assertTrue(row.pathTemplate.startsWith("/api/"), row.id)
-            assertEquals("0.16.0", row.businessProtocol, row.id)
+            assertEquals("0.17.0", row.businessProtocol, row.id)
             val holes = Regex("\\{([a-zA-Z]+)}").findAll(row.pathTemplate).map { it.groupValues[1] }.toList()
             assertEquals(holes, row.url.path.map { it.name }, row.id)
             if (row.method == BusinessHttpMethod.GET) assertNull(row.requestSerializer, row.id)

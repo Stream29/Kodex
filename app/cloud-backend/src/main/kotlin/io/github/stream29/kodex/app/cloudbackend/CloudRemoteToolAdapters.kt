@@ -45,7 +45,7 @@ import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.tool.applypatch.ApplyPatchTools
 import io.github.stream29.kodex.tool.contract.Tool
 import io.github.stream29.kodex.tool.contract.typedTool
@@ -473,7 +473,7 @@ internal suspend fun EnvironmentConnectionHub.retireAgentEnvironment(agentId: Ag
     val store = terminalStore ?: return
     val operations = CloudTerminalOperations(this, store)
     for (terminal in store.list(environmentId, agentId)) {
-        if (terminal.status != EnvironmentTerminalStatus.Running) continue
+        if (terminal.lifecycle != TerminalLifecycle.Running) continue
         try {
             withTimeoutOrNull(KillTerminalTimeoutMillis) { operations.kill(null, terminal.ref) }
         } catch (cancelled: CancellationException) {
@@ -574,26 +574,18 @@ internal class RemoteSpawnTerminalClient(
         timedOut: Boolean,
     ): SpawnTerminalOutput? {
         val store = terminalStoreProvider() ?: return null
-        // Read again after output if it became terminal between reads, so a final status never
-        // describes a snapshot taken before the final bytes arrived.
-        var summary = store.get(terminalId) ?: return null
-        var slice = (store.readOutput(terminalId, 0uL, UInt.MAX_VALUE) as? ReadTerminalResult.Chunk)?.slice ?: return null
-        if (summary.status == EnvironmentTerminalStatus.Running) {
-            summary = store.get(terminalId) ?: return null
-            if (summary.status != EnvironmentTerminalStatus.Running) {
-                slice = (store.readOutput(terminalId, 0uL, UInt.MAX_VALUE) as? ReadTerminalResult.Chunk)?.slice ?: return null
-            }
-        }
+        val (record, slice) = store.readOutput(terminalId, 0uL, UInt.MAX_VALUE) as? ReadTerminalResult.Chunk ?: return null
+        val summary = record.summary
         val formatted = slice.renderedBytes().decodeToString().truncateSpawnTerminalOutputToTokenBudget(maxOutputTokens)
-        val status = when (summary.status) {
-            EnvironmentTerminalStatus.Running -> TerminalExecutionStatus.Running
-            EnvironmentTerminalStatus.Exited -> TerminalExecutionStatus.Exited
-            EnvironmentTerminalStatus.Killed -> TerminalExecutionStatus.Killed
+        val status = when (summary.lifecycle) {
+            TerminalLifecycle.Running -> TerminalExecutionStatus.Running
+            is TerminalLifecycle.Exited -> TerminalExecutionStatus.Exited
+            TerminalLifecycle.Killed -> TerminalExecutionStatus.Killed
         }
         return SpawnTerminalOutput(
             chunkId = nextRemoteChunkId(),
             wallTimeSeconds = (clock.now() - startedAt).inWholeMilliseconds.coerceAtLeast(0L) / 1_000.0,
-            exitCode = summary.exitCode,
+            exitCode = (summary.lifecycle as? TerminalLifecycle.Exited)?.exitCode,
             originalTokenCount = maxOf(formatted.originalTokenCount, ((slice.totalByteCount + 3uL) / 4uL).toLong()),
             output = formatted.text,
             terminalId = terminalId,

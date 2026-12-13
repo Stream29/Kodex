@@ -441,7 +441,6 @@ private class HandoffBackend {
                 })
             }
             Agent.summarizeWorkIntervals.path() -> json(Agent.summarizeWorkIntervals, emptyList())
-            Global.listEnvironmentTerminals.path() -> json(Global.listEnvironmentTerminals, emptyList())
             Global.listEnvironmentTerminalsFlow.path() -> sse(Global.listEnvironmentTerminalsFlow, flow {
                 emit(emptyList())
                 awaitCancellation()

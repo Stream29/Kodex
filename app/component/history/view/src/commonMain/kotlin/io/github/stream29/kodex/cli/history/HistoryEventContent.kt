@@ -43,7 +43,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.cli.components.formatPopupTimestamp
 import io.github.stream29.kodex.cli.history.HistoryTextStyle as TextStyle
 import io.github.stream29.kodex.openai.SearchCommands
@@ -65,7 +64,7 @@ import kotlin.time.Instant
 @Composable
 public actual fun HistoryEventContent(
     event: AgentCommit, renderer: HistoryContentRenderer,
-    shellSessions: AgentShellSessionRegistry?, elapsed: Duration?,
+    elapsed: Duration?,
 ) {
     CompositionLocalProvider(
         LocalHistoryRenderer provides renderer,
@@ -140,7 +139,7 @@ internal val LocalHistoryRenderer = staticCompositionLocalOf<HistoryContentRende
 
 @Composable
 public actual fun HistoryEventContent(
-    event: PendingRecord, renderer: HistoryContentRenderer, shellSessions: AgentShellSessionRegistry?,
+    event: PendingRecord, renderer: HistoryContentRenderer,
 ) {
     CompositionLocalProvider(LocalHistoryRenderer provides renderer) { with(event) { when (this) {
         is PendingAcpToolCall -> ToolEvent(
@@ -586,7 +585,7 @@ internal fun AwaitEventInput.description(): String = when (this) {
     AwaitEventInput.UserMessage -> "User message"
     AwaitEventInput.AskUserAnswered -> "Ask user answered"
     AwaitEventInput.ScheduleTriggered -> "Schedule triggered"
-    is AwaitEventInput.TerminalExited -> "Terminal ${terminalId?.value ?: "#$sessionId"} exits"
+    is AwaitEventInput.TerminalExited -> "Terminal ${terminalId?.value ?: "legacy session $sessionId"} exits"
     is AwaitEventInput.AgentStopped -> "Agent #$agentId stops"
     is AwaitEventInput.Timeout -> "Timeout after $durationMillis ms"
 }

@@ -208,6 +208,12 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
             awaitCancellation()
         }
     }
+    stream(G.followEnvironmentTerminalOutput) { _, _ ->
+        throw AgentOperationRejected(BusinessErrorCode.SHELL_NOT_REGISTERED, "No fixture terminal is registered.")
+    }
+    unary(G.killEnvironmentTerminal) { _, _ ->
+        throw AgentOperationRejected(BusinessErrorCode.SHELL_NOT_REGISTERED, "No fixture terminal is registered.")
+    }
 
     // Access defaults (unbacked in pure in-memory fixture)
     unary(G.listDeviceTokens) { _, _ -> emptyList() }

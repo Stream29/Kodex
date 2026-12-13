@@ -15,9 +15,9 @@ import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
-import io.github.stream29.kodex.app.agent.contract.AgentShellSession
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionsLoadState
+import io.github.stream29.kodex.app.agent.contract.AgentTerminal
+import io.github.stream29.kodex.app.agent.contract.AgentTerminalRegistry
+import io.github.stream29.kodex.app.agent.contract.AgentTerminalsLoadState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.ComposerFailureReporter
 import io.github.stream29.kodex.app.agent.contract.ComposerViewModel
@@ -39,7 +39,7 @@ import io.github.stream29.kodex.app.settings.contract.ProviderCapability
 import io.github.stream29.kodex.app.settings.contract.ProviderCatalogEntry
 import io.github.stream29.kodex.app.settings.contract.models
 import io.github.stream29.kodex.backend.http.BusinessCallException
-import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.cli.agent.createHistoryIndexViewModel
 import io.github.stream29.kodex.cli.agent.createRequestUserInputViewModel
 import io.github.stream29.kodex.cli.history.AgentHistorySource
@@ -56,17 +56,16 @@ import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
-import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.rpcexception.AgentRunFailureReported
 import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -74,11 +73,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -193,10 +195,10 @@ internal class RpcAgentViewModel(
     private val mutableHistoryAction = MutableStateFlow<AgentHistoryActionState>(AgentHistoryActionState.None)
     override val historyAction: StateFlow<AgentHistoryActionState> = mutableHistoryAction.asStateFlow()
     private var nextHistoryRequest = 1L
-    private val mutableShells = MutableStateFlow<Map<Int, AgentShellSession>>(emptyMap())
-    override val shellSessions: AgentShellSessionRegistry = object : AgentShellSessionRegistry {
-        override val activeSessions: StateFlow<Map<Int, AgentShellSession>> = mutableShells.asStateFlow()
-        override val loadState: StateFlow<AgentShellSessionsLoadState> = binding.environmentTerminalsLoadState
+    private val mutableTerminals = MutableStateFlow<Map<EnvironmentTerminalRef, TerminalView>>(emptyMap())
+    override val terminals: AgentTerminalRegistry = object : AgentTerminalRegistry {
+        override val terminals: StateFlow<Map<EnvironmentTerminalRef, AgentTerminal>> = mutableTerminals.asStateFlow()
+        override val loadState: StateFlow<AgentTerminalsLoadState> = binding.environmentTerminalsLoadState
     }
     override val history: AgentHistoryViewModel = createAgentHistoryViewModel(
         AgentHistorySource(
@@ -262,25 +264,30 @@ internal class RpcAgentViewModel(
             history.close()
             historyIndex.close(); requestUserInput.close()
         }
-        updateShells(binding.environmentTerminals.value)
+        updateTerminals(binding.environmentTerminals.value, environments.value)
         local.launch {
-            binding.environmentTerminals.collect(::updateShells)
+            combine(binding.environmentTerminals, environments, ::Pair).collect { (snapshot, directory) ->
+                updateTerminals(snapshot, directory)
+            }
         }
         local.launch {
             settings.collect { validPending() }
         }
     }
 
-    private fun updateShells(snapshot: Map<Int, EnvironmentTerminalSummary>) {
-        val previous = mutableShells.value
-        mutableShells.value = snapshot.mapValues { (id, summary) ->
-            val exitCodeValue = if (summary.status == EnvironmentTerminalStatus.Exited) (summary.exitCode ?: 0) else null
-            val completedValue = summary.status != EnvironmentTerminalStatus.Running
-            val handle = (previous[id] as? ShellView)
-                ?.takeIf { it.ref == summary.ref }
-                ?: ShellView(id, summary.toSpawnTerminalArguments(), summary.ref, exitCodeValue, completedValue)
-            handle.observedExit.value = exitCodeValue
-            handle.observedCompleted.value = completedValue
+    private fun updateTerminals(
+        snapshot: Map<EnvironmentTerminalRef, EnvironmentTerminalSummary>,
+        directory: List<EnvironmentDescriptor>,
+    ) {
+        val names = directory.associate { it.environmentId.value to it.displayName }
+        val previous = mutableTerminals.value
+        mutableTerminals.value = snapshot.mapValues { (id, summary) ->
+            val displayName = names[summary.environmentId]?.takeIf(String::isNotBlank)
+                ?: summary.environmentName.ifBlank { summary.environmentId }
+            val old = previous[id]
+            val handle = old?.takeIf { it.environmentName == displayName }
+                ?: TerminalView(summary, displayName, old?.observedLifecycle ?: MutableStateFlow(summary.lifecycle))
+            handle.observedLifecycle.value = summary.lifecycle
             handle
         }
     }
@@ -652,55 +659,37 @@ internal class RpcAgentViewModel(
         owner.cancel()
     }
 
-    private inner class ShellView(
-        override val sessionId: Int,
-        override val arguments: SpawnTerminalArguments,
-        val ref: EnvironmentTerminalRef,
-        initialExitCode: Int?,
-        initialCompleted: Boolean,
-    ) : AgentShellSession {
-        val observedExit = MutableStateFlow(initialExitCode)
-        val observedCompleted = MutableStateFlow(initialCompleted)
-        override val exitCode: StateFlow<Int?> = observedExit.asStateFlow()
-        override val completed: StateFlow<Boolean> = observedCompleted.asStateFlow()
+    private inner class TerminalView(
+        summary: EnvironmentTerminalSummary,
+        override val environmentName: String,
+        val observedLifecycle: MutableStateFlow<TerminalLifecycle>,
+    ) : AgentTerminal {
+        override val id = summary.ref
+        override val environmentId = summary.environmentId
+        override val name = summary.name
+        override val command = summary.command
+        override val cwd = summary.cwd
+        override val shell = summary.shell
+        override val createdAt = summary.createdAt
+        override val hardDeadlineAt = summary.hardDeadlineAt
+        override val lifecycle: StateFlow<TerminalLifecycle> = observedLifecycle.asStateFlow()
 
-        private fun isRegistered(): Boolean = mutableShells.value[sessionId] === this &&
-            binding.environmentTerminals.value[sessionId]?.ref == ref
-
-        private suspend fun requireRegistered() {
-            currentCoroutineContext().ensureActive()
+        override fun followOutput(offset: ULong): Flow<EnvironmentTerminalOutputFrame> = flow {
             owner.ensureActive()
-            binding.ensureActive()
-            if (!isRegistered()) throw ShellSessionNotRegistered()
+            if (id !in binding.environmentTerminals.value) throw ShellSessionNotRegistered()
+            emitAll(binding.followEnvironmentTerminalOutput(id, offset))
         }
 
-        override suspend fun readOutput(offset: ULong, limit: UInt): StdoutSlice {
-            requireRegistered()
-            val slice = try {
-                binding.readEnvironmentTerminalOutput(ref, offset, limit)
-            } catch (failure: BusinessCallException) {
-                val code = (failure.failure as? BusinessCallFailure.Reported)?.error?.code
-                if (code == io.github.stream29.kodex.backend.http.BusinessErrorCode.SHELL_NOT_REGISTERED) {
-                    throw ShellSessionNotRegistered().also { it.addSuppressed(failure) }
-                } else {
-                    throw failure
-                }
-            }
-            requireRegistered()
-            return slice
-        }
-
-        override fun close() {
-            if (!isRegistered() || completed.value) return
+        override fun kill() {
+            if (binding.environmentTerminals.value[id]?.lifecycle != TerminalLifecycle.Running) return
             operate(requiresCore = false) {
-                if (isRegistered() && binding.environmentTerminals.value[sessionId]?.status == EnvironmentTerminalStatus.Running) {
+                if (binding.environmentTerminals.value[id]?.lifecycle == TerminalLifecycle.Running) {
                     try {
-                        binding.killEnvironmentTerminal(ref)
+                        binding.killEnvironmentTerminal(id)
                     } catch (_: ShellSessionNotRegistered) {
-                        // A menu action raced with removal; never terminate the replacement.
+                        // The terminal disappeared between the snapshot and the command.
                     } catch (failure: BusinessCallException) {
-                        val code = (failure.failure as? BusinessCallFailure.Reported)?.error?.code
-                        if (code != io.github.stream29.kodex.backend.http.BusinessErrorCode.SHELL_NOT_REGISTERED) throw failure
+                        if (failure.reportedError?.code != BusinessErrorCode.SHELL_NOT_REGISTERED) throw failure
                     }
                 }
             }
@@ -745,21 +734,4 @@ private fun computeExecutionUnavailable(
             null
         }
     }
-}
-
-private fun EnvironmentTerminalSummary.toSpawnTerminalArguments(): SpawnTerminalArguments {
-    val cleanName = buildString {
-        for (ch in name.ifBlank { command }) {
-            if (ch in '\u0000'..'\u001f' || ch in '\u007f'..'\u009f' || ch == '\u2028' || ch == '\u2029') append(' ')
-            else append(ch)
-        }
-    }.trim().ifBlank { "Terminal" }
-    return SpawnTerminalArguments(
-        cmd = command.ifBlank { cleanName },
-        name = cleanName,
-        timeout = 0L,
-        notifyOnExit = false,
-        workdir = cwd,
-        shell = this.shell,
-    )
 }

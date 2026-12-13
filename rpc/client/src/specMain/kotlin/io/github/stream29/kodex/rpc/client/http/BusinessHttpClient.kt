@@ -24,7 +24,8 @@ public interface BusinessHttpClient {
      * Cold, per-object, bounded re-subscription. Each connection starts with a current value, even
      * when equal to the previous value. On exhaustion/terminal rejection the flow throws; an
      * explicit recollection by the still-current owner resumes. A [FiniteStream][io.github.stream29.kodex.rpc.contract.http.BusinessRecovery.FiniteStream]
-     * instead makes a single connection and completes at clean EOF.
+     * instead makes a single attempt and completes at clean EOF. A transient interruption of
+     * that attempt is reported to the caller without replaying the request.
      */
     public fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R>
 

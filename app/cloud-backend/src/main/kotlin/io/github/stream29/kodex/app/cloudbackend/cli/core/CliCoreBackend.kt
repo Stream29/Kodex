@@ -47,6 +47,7 @@ import io.github.stream29.kodex.rpc.models.DeleteEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectCommand
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
 import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalDetails
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
@@ -114,7 +115,7 @@ internal interface CliCoreBackend {
         request: EnvironmentTerminalSpawnRequest,
     ): EnvironmentTerminalOutputResult
     suspend fun listEnvironmentTerminals(environmentName: String?): List<EnvironmentTerminalSummary>
-    suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary
+    suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalDetails
     suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): StdoutSlice
     suspend fun writeEnvironmentTerminal(
         host: AgentCliHostKey?,

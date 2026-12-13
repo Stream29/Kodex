@@ -133,7 +133,7 @@ try {
         });
         if (!r.ok) return false;
         const session = await r.json();
-        return session.authenticated === true && session.business_protocol === '0.16.0';
+        return session.authenticated === true && session.business_protocol === '0.17.0';
     })()`);
     if (!loggedIn) throw Error('Standalone fixture Cookie login failed');
     await send('Runtime.addBinding', { name: 'fhpExternalControl' });
@@ -201,7 +201,7 @@ try {
     }
     if ([...requests.values()].some(item => item.bearer)) throw Error('Browser unexpectedly sent a business Bearer credential');
     if ([...requests.values()].some(item => item.nonce !== item.command)) throw Error('Browser command nonce header placement mismatch');
-    if ([...requests.values()].some(item => item.business && item.version !== '0.16.0')) throw Error('Browser business protocol header mismatch');
+    if ([...requests.values()].some(item => item.business && item.version !== '0.17.0')) throw Error('Browser business protocol header mismatch');
     if (protocols.size !== 1 || !protocols.has('http/1.1')) throw Error('Expected real HTTP/1.1 exchanges');
     console.log(`ChromeHeadless business protocol: ${[...protocols].join(',')}; direct Netty origin; ${requests.size} API requests`);
     if (results.some(row => row.failure)) process.exitCode = 1;

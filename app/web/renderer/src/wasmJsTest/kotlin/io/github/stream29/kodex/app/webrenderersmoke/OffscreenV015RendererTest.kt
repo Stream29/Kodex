@@ -97,7 +97,6 @@ val offscreenV015RendererTest by testSuite {
                         historyState,
                         onOpenStreamingMenu = { _, item, _ -> openedStreamingMenus += item },
                     ),
-                    shellSessions = null,
                 )
             }
         }
@@ -354,7 +353,7 @@ val offscreenV015RendererTest by testSuite {
         }
     } }
 
-    test("ComposeTerminalOutput consumes T08 head/tail StdoutSlice and renders omittedBytes notice block") { offscreenTest {
+    test("ComposeTerminalOutput consumes G67 head/tail StdoutSlice and renders an omission notice") { offscreenTest {
         val shell = SidebarTestShell(77, "seq 1 100000", "Large output")
         val head = "HEAD_LINE_1\n".encodeToByteArray()
         val tail = "TAIL_LINE_END\n".encodeToByteArray()
@@ -381,13 +380,8 @@ val offscreenV015RendererTest by testSuite {
                 )
             }
         }
-        shell.exitCode.value = 0
-        val registry = object : io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry {
-            override val activeSessions = MutableStateFlow<Map<Int, io.github.stream29.kodex.app.agent.contract.AgentShellSession>>(
-                mapOf(77 to shell),
-            )
-        }
-        val reader = TerminalOutputReader(shell, registry)
+        shell.lifecycle.value = io.github.stream29.kodex.rpc.models.TerminalLifecycle.Exited(0)
+        val reader = TerminalOutputReader(shell)
         val observeJob = launch { reader.observe() }
         val placement = ComposeTerminalOutputPlacement(Rect(0f, 0f, 100f, 30f), null, true, null)
         val scene = OffscreenScene.create(width = 640, height = 480) {
@@ -402,7 +396,7 @@ val offscreenV015RendererTest by testSuite {
             }
         }
         try {
-            scene.settle("T08 head, omission notice, and tail render") {
+            scene.settle("G67 head, omission notice, and tail render") {
                 scene.hasText("HEAD_LINE_1") &&
                     scene.hasText("… 4096 bytes omitted by backend …") &&
                     scene.hasText("TAIL_LINE_END")

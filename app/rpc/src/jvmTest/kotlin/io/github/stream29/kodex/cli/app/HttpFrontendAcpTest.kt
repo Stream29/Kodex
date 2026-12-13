@@ -455,7 +455,6 @@ private suspend fun withExecutionFixture(
             Global.getFrontendSettings.id -> CliFrontendSettings()
             Global.getSettings.id -> testBackendSettings()
             Global.listProviders.id, Global.getProviderCatalogs.id, Global.getMcpServers.id, Global.getEnvironments.id -> emptyList<Nothing>()
-            Global.listEnvironmentTerminals.id -> emptyList<Nothing>()
             Global.listDirectories.id -> DirectoryListResult.Failure(DirectoryQueryFailure.EnvironmentOffline)
             Global.listSessionGroupHeads.id -> emptyList<Nothing>()
             Global.listTaskSessions.id -> UnifiedTasksSnapshot(emptyList())

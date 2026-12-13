@@ -16,7 +16,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSel
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.shellclient.ResolvedShellSpec
@@ -597,8 +597,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         apply("$envBName:~/new", AgentCwd(b.value, "/home/b/new"))
                         assertEquals(started.terminalId, killed.await().terminalId)
                         val store = checkNotNull(handle.environmentHub.terminalStore)
-                        assertEquals(EnvironmentTerminalStatus.Killed, store.observe(started.terminalId)
-                            .first { it?.status != EnvironmentTerminalStatus.Running }?.status)
+                        assertEquals(TerminalLifecycle.Killed, store.observe(started.terminalId)
+                            .first { it?.lifecycle != TerminalLifecycle.Running }?.lifecycle)
                         assertTrue(services.global.revokeEnvironment(a))
                         assertRejected("$envAName:/start", "TargetUnavailable")
                     }
@@ -668,8 +668,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             assertFalse(groups.any { it.environmentId == a.value && it.cwd == sharedDir })
                             val store = checkNotNull(handle.environmentHub.terminalStore)
                             assertEquals(
-                                EnvironmentTerminalStatus.Killed,
-                                store.observe(termAId).first { it?.status != EnvironmentTerminalStatus.Running }?.status,
+                                TerminalLifecycle.Killed,
+                                store.observe(termAId).first { it?.lifecycle != TerminalLifecycle.Running }?.lifecycle,
                             )
                             assertEquals(
                                 BusinessErrorCode.SHELL_STDIN_CLOSED,
@@ -1459,10 +1459,9 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         )
                     }
                     assertEquals(HttpStatusCode.OK, exitResp.status)
-                    val finalSummary = checkNotNull(terminalStore.get(termRef))
-                    assertEquals(EnvironmentTerminalStatus.Exited, finalSummary.status)
-                    assertEquals(0, finalSummary.exitCode)
-                    assertEquals(12uL, finalSummary.totalByteCount)
+                    val details = checkNotNull(terminalStore.getDetails(termRef))
+                    assertEquals(TerminalLifecycle.Exited(0), details.lifecycle)
+                    assertEquals(12uL, details.totalByteCount)
                 } finally {
                     runCatching { agentWs.close() }
                 }

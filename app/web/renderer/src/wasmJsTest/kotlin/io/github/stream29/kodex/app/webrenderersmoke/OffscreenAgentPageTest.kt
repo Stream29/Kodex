@@ -463,9 +463,9 @@ private fun ProbedAgentPage(agent: PageTestAgent, probe: AgentPageProbe) {
             graphical.Frame(inputs) { slots ->
                 content(object : AgentPageRenderScope by slots {
                     @Composable
-                    override fun History(viewModel: AgentHistoryViewModel, shellSessions: AgentShellSessionRegistry, canEdit: Boolean) {
+                    override fun History(viewModel: AgentHistoryViewModel, canEdit: Boolean) {
                         probe.calls += "history"; probe.history = viewModel; probe.canEdit = canEdit
-                        slots.History(viewModel, shellSessions, canEdit)
+                        slots.History(viewModel, canEdit)
                     }
                     @Composable
                     override fun UserInput(viewModel: RequestUserInputViewModel, state: RequestUserInputState.Pending) {

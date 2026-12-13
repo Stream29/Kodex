@@ -25,8 +25,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
-import io.github.stream29.kodex.app.agent.contract.AgentShellSession
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.FunctionCallOutputPayload
@@ -114,7 +112,6 @@ val cleanEventViewTest by testSuite {
                         StableAssistantMessage(
                             content = listOf(ContentItem.OutputText("hello")),
                         ).render(
-                            shellSessions = null,
                             expansion = null,
                             elapsed = elapsed,
                         )
@@ -129,7 +126,6 @@ val cleanEventViewTest by testSuite {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     Box(Modifier.width(40)) {
                         tool.render(
-                            shellSessions = null,
                             expansion = null,
                             elapsed = elapsed,
                         )
@@ -144,7 +140,6 @@ val cleanEventViewTest by testSuite {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     Box(Modifier.width(14)) {
                         tool.render(
-                            shellSessions = null,
                             expansion = null,
                             elapsed = elapsed,
                         )
@@ -159,7 +154,6 @@ val cleanEventViewTest by testSuite {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     Box(Modifier.width(40)) {
                         plan.render(
-                            shellSessions = null,
                             expansion = null,
                             elapsed = elapsed,
                         )
@@ -176,7 +170,6 @@ val cleanEventViewTest by testSuite {
                         StableContextCompaction(
                             encryptedContent = "encrypted",
                         ).render(
-                            shellSessions = null,
                             expansion = null,
                             elapsed = elapsed,
                         )
@@ -197,7 +190,6 @@ val cleanEventViewTest by testSuite {
                         StableAssistantMessage(
                             content = listOf(ContentItem.OutputText("hello")),
                         ).render(
-                            shellSessions = null,
                             expansion = null,
                             elapsed = 1_500_600_000.nanoseconds,
                         )
@@ -358,15 +350,11 @@ val cleanEventViewTest by testSuite {
         }
     }
 
-    test("recordedCommandDoesNotObserveLiveProcessCompletionOrRegistryRemoval") {
+    test("recorded command keeps the historical ref and output metadata") {
         val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
-        val session = TestSpawnTerminalProcessSession(
-            sessionId = 7,
-            arguments = SpawnTerminalArguments(cmd = "sleep 5", name = "Check background exit", timeout = 10),
-        )
         val event = StableSpawnTerminal(
             callId = "command",
-            arguments = session.arguments,
+            arguments = SpawnTerminalArguments(cmd = "sleep 5", name = "Check background exit", timeout = 10),
             result = StableSpawnTerminalResult.Output(
                 SpawnTerminalOutput(
                     chunkId = "chunk",
@@ -377,9 +365,6 @@ val cleanEventViewTest by testSuite {
                 ),
             ),
         )
-        val registry = object : AgentShellSessionRegistry {
-            override val activeSessions = MutableStateFlow(mapOf<Int, AgentShellSession>(7 to session))
-        }
         var width by mutableIntStateOf(100)
 
         runMosaicTest {
@@ -387,20 +372,18 @@ val cleanEventViewTest by testSuite {
                 "> Check background exit",
                 setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                    Box(Modifier.width(width)) { event.render(registry) }
+                    Box(Modifier.width(width)) { event.render() }
                 }
                 },
             )
 
-            session.completed.value = true
-            width = 101 // Request a draw without relying on a forbidden live-state subscription.
+            width = 101
             assertEquals("> Check background exit", awaitSnapshot())
 
             val expanded = clickFirstRow()
             assertTrue("output(terminal_id=${terminal.value}; wall_time=0.1s; original_token_count=0):" in expanded, expanded)
             assertFalse("Process" in expanded)
             assertFalse("session" in expanded)
-            registry.activeSessions.value = emptyMap()
             width = 102
             assertEquals(expanded, awaitSnapshot())
         }
@@ -717,17 +700,6 @@ val cleanEventViewTest by testSuite {
         }
     }
 
-}
-
-private class TestSpawnTerminalProcessSession(
-    override val sessionId: Int,
-    override val arguments: SpawnTerminalArguments,
-) : AgentShellSession {
-    override val completed: MutableStateFlow<Boolean> = MutableStateFlow(false)
-    override val exitCode = MutableStateFlow<Int?>(null)
-    override suspend fun readOutput(offset: ULong, limit: UInt): Nothing = error("Unexpected shell read")
-
-    override fun close() = Unit
 }
 
 private suspend fun TestMosaic<String>.clickFirstRow(): String {

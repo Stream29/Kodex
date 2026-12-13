@@ -18,9 +18,12 @@ public sealed interface AwaitTriggeredEvent {
     @SerialName("terminal_exited")
     public data class TerminalExited(
         @SerialName("terminal_id") public val terminalId: EnvironmentTerminalRef,
-        public val status: EnvironmentTerminalStatus,
-        @SerialName("exit_code") public val exitCode: Int?,
-    ) : AwaitTriggeredEvent
+        public val lifecycle: TerminalLifecycle,
+    ) : AwaitTriggeredEvent {
+        init {
+            require(lifecycle != TerminalLifecycle.Running) { "An exit event requires a terminal lifecycle state." }
+        }
+    }
 
     @Serializable
     @SerialName("agent_stopped")

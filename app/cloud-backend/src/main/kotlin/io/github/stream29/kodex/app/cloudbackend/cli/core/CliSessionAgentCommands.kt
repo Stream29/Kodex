@@ -47,6 +47,7 @@ import io.github.stream29.kodex.openai.contextWindowTokenStatus
 import io.github.stream29.kodex.openai.effectiveContextWindow
 import io.github.stream29.kodex.openai.resolveModelInfo
 import io.github.stream29.kodex.rpc.models.EnvironmentConnectRequest
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalDetails
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
@@ -301,7 +302,7 @@ private fun CliCommandRegistry.registerTerminalCommands(backend: CliCoreBackend)
     ) { args ->
         args.operands(1)
         val ref = parseTerminalRef(args.operand(0, "terminal-id"))
-        cliJson(EnvironmentTerminalSummary.serializer(), backend.getEnvironmentTerminalDetails(ref))
+        cliJson(EnvironmentTerminalDetails.serializer(), backend.getEnvironmentTerminalDetails(ref))
     }
 
     command(

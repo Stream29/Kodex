@@ -117,7 +117,7 @@ private fun AgentCommit.Steerable.previewText(): String = when (this) {
     is StableScheduleEvent -> "Schedule #$scheduleId: ${description.singleLine()}"
     is StableSubagentCompletedEvent -> notice
     is StableTerminalExitedEvent -> {
-        val id = terminalId?.value ?: "#$sessionId"
+        val id = terminalId?.value ?: "legacy session $sessionId"
         val outcome = when (status) {
             StableTerminalExitedEvent.Status.Exited -> exitCode?.let { "exited with code $it" }
                 ?: "exited (exit code unknown)"

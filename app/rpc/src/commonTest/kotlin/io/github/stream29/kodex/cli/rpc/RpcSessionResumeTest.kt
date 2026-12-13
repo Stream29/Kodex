@@ -31,7 +31,6 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AttemptRef
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.TurnControlAccepted
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
@@ -139,7 +138,6 @@ private class ResumeHttpClient : BusinessHttpClient {
     ): R = when (route.id) {
         AgentBusinessRoutes.getWorkspace.id -> AgentCwd("local", "/fixture")
         AgentBusinessRoutes.getSessionName.id -> BusinessRequests.SessionName(null)
-        GlobalBusinessRoutes.listEnvironmentTerminals.id -> emptyList<EnvironmentTerminalSummary>()
         StatelessAgentRoutes.stateAt.id -> AgentStateSnapshot.Empty
         AgentBusinessRoutes.getLastCommitsIn.id -> {
             val page = body as BusinessRequests.HistoryPage
@@ -159,7 +157,7 @@ private class ResumeHttpClient : BusinessHttpClient {
         StatelessAgentRoutes.turnState -> turnState as Flow<R>
         StatelessAgentRoutes.controlsSnapshot -> controls as Flow<R>
         GlobalBusinessRoutes.listEnvironmentTerminalsFlow -> flow {
-            emit(emptyList<EnvironmentTerminalSummary>() as R)
+            emit(emptyList<Nothing>() as R)
             awaitCancellation()
         }
         else -> error("Unexpected HTTP snapshot route: ${route.id}")

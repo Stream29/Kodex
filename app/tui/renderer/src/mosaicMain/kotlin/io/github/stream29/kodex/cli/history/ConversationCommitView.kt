@@ -9,27 +9,26 @@ import com.jakewharton.mosaic.ui.unit.constrainHeight
 import com.jakewharton.mosaic.ui.unit.constrainWidth
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.cli.components.*
 import kotlin.time.Duration
 
 @Composable
-internal fun AgentCommit.render(shellSessions: AgentShellSessionRegistry? = null) {
-    render(shellSessions, expansion = null, elapsed = null)
+internal fun AgentCommit.render() {
+    render(expansion = null, elapsed = null)
 }
 
 @Composable
 internal fun AgentCommit.render(
-    shellSessions: AgentShellSessionRegistry?, expansion: HistoryExpansionBinding?, elapsed: Duration?,
+    expansion: HistoryExpansionBinding?, elapsed: Duration?,
 ) {
     CompositionLocalProvider(LocalHistoryExpansion provides expansion, LocalHistoryElapsed provides elapsed) {
-        HistoryEventContent(this, MosaicHistoryContentRenderer(), shellSessions, elapsed)
+        HistoryEventContent(this, MosaicHistoryContentRenderer(), elapsed)
     }
 }
 
 @Composable
-internal fun PendingRecord.render(shellSessions: AgentShellSessionRegistry? = null) {
-    HistoryEventContent(this, MosaicHistoryContentRenderer(), shellSessions)
+internal fun PendingRecord.render() {
+    HistoryEventContent(this, MosaicHistoryContentRenderer())
 }
 
 @Stable

@@ -2,143 +2,121 @@
 
 package io.github.stream29.kodex.app.application.contract
 
-import io.github.stream29.kodex.app.agent.contract.AgentShellSession
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
-import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
+import io.github.stream29.kodex.app.agent.contract.AgentTerminal
+import io.github.stream29.kodex.backend.http.BusinessCallException
+import io.github.stream29.kodex.backend.http.BusinessCallFailure
+import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
+import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
+import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import io.github.stream29.kodex.utils.shellclient.retainedByteCount
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.async
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.coroutines.yield
+import kotlinx.coroutines.flow.takeWhile
 
-private const val ReadLimit = 65_536u
-private const val IdleMillis = 200L
 private const val MaxUtf8BoundaryBytes = 3uL
+private const val MaxConsecutiveRetries = 6
 
-public actual class TerminalOutputReader public actual constructor(
-    private val session: AgentShellSession,
-    private val registry: AgentShellSessionRegistry,
-) {
+public actual class TerminalOutputReader public actual constructor(private val terminal: AgentTerminal) {
     private val started = MutableStateFlow(false)
     private val mutableState = MutableStateFlow(TerminalOutputState(emptyList(), TerminalOutputPhase.Reading))
     public actual val state: StateFlow<TerminalOutputState> = mutableState.asStateFlow()
 
-    private fun registered(): Boolean = registry.activeSessions.value[session.sessionId] === session
-
-    public actual suspend fun observe(): Unit = coroutineScope {
+    public actual suspend fun observe() {
         check(started.compareAndSet(expect = false, update = true)) { "The inspector already has a reader." }
-        if (!registered()) {
-            finish(TerminalOutputPhase.Removed)
-            return@coroutineScope
-        }
-        val worker = async { readChunks() }
-        val membership = launch(start = CoroutineStart.UNDISPATCHED) {
-            registry.activeSessions.first { it[session.sessionId] !== session }
-            finish(TerminalOutputPhase.Removed)
-            worker.cancel()
-        }
-        try {
-            worker.await()
-        } catch (cancelled: CancellationException) {
-            currentCoroutineContext().ensureActive()
-            if (state.value.phase != TerminalOutputPhase.Removed) throw cancelled
-        } finally {
-            membership.cancelAndJoin()
-        }
-    }
-
-    private fun finish(phase: TerminalOutputPhase, failure: Throwable? = null) {
-        mutableState.update {
-            if (it.phase == TerminalOutputPhase.Reading) TerminalOutputState(it.items, phase, failure) else it
-        }
-    }
-
-    private suspend fun readChunks() {
         val window = TerminalOutputWindow()
         val decoder = TerminalOutputDecoder(window::append)
-        var offset = 0uL
+        var cursor = 0uL
         var total = 0uL
+        var retries = 0
         fun skip(bytes: ULong) {
-            if (bytes == 0uL) return
-            decoder.finish()
-            window.omit(bytes)
+            if (bytes > 0uL) {
+                decoder.finish()
+                window.omit(bytes)
+            }
         }
 
-        try {
-            while (registered()) {
-                val exitBeforeRead = session.exitCode.value
-                val completedBeforeRead = exitBeforeRead != null || session.completed.value
-                val slice = session.readOutput(offset, ReadLimit)
-                currentCoroutineContext().ensureActive()
-                if (!registered()) break
-                slice.checkCursor(offset, total, exited = completedBeforeRead)
-
-                // G66 can round the start forward independently of the gap between head and tail.
-                val leadingOmission = slice.offset - offset
-                if (slice.head.isEmpty()) {
-                    skip(leadingOmission + slice.omittedByteCount)
-                } else {
-                    skip(leadingOmission)
-                    decoder.feed(slice.head)
-                    skip(slice.omittedByteCount)
-                }
-                decoder.feed(slice.tail)
-                val advanced = slice.nextOffset > offset
-                offset = slice.nextOffset
-                total = slice.totalByteCount
-                val drained = completedBeforeRead && offset == total
-                if (drained) decoder.finish()
-                val items = window.takeSnapshot()
-                if (items != null || drained) {
-                    val finalPhase = if (exitBeforeRead != null) {
-                        TerminalOutputPhase.Complete(exitBeforeRead)
+        while (true) {
+            try {
+                terminal.followOutput(cursor).takeWhile { frame ->
+                    check(frame.ref == terminal.id) { "Output frame belongs to a different terminal." }
+                    val slice = frame.slice
+                    slice.checkCursor(cursor, total)
+                    val leadingOmission = slice.offset - cursor
+                    if (slice.head.isEmpty()) {
+                        skip(leadingOmission + slice.omittedByteCount)
                     } else {
-                        TerminalOutputPhase.Killed
+                        skip(leadingOmission)
+                        decoder.feed(slice.head)
+                        skip(slice.omittedByteCount)
                     }
-                    mutableState.update { old ->
-                        if (old.phase != TerminalOutputPhase.Reading) old else TerminalOutputState(
-                            items ?: old.items,
-                            if (drained) finalPhase else old.phase,
-                        )
+                    decoder.feed(slice.tail)
+                    if (slice.nextOffset > cursor) retries = 0
+                    cursor = slice.nextOffset
+                    total = slice.totalByteCount
+                    val phase = if (cursor < total) TerminalOutputPhase.Reading else when (val lifecycle = frame.lifecycle) {
+                        TerminalLifecycle.Running -> TerminalOutputPhase.Reading
+                        is TerminalLifecycle.Exited -> TerminalOutputPhase.Complete(lifecycle.exitCode)
+                        TerminalLifecycle.Killed -> TerminalOutputPhase.Killed
                     }
+                    val drained = phase != TerminalOutputPhase.Reading
+                    if (drained) decoder.finish()
+                    val items = window.takeSnapshot()
+                    if (drained || items != null) {
+                        mutableState.value = TerminalOutputState(items ?: state.value.items, phase)
+                    }
+                    !drained
+                }.collect {}
+                check(state.value.phase != TerminalOutputPhase.Reading) {
+                    "Terminal output ended before a drained terminal frame (cursor=$cursor, total=$total)."
                 }
-                if (drained) return
-                if (advanced && offset != total) yield()
-                else withTimeoutOrNull(IdleMillis) {
-                    combine(session.exitCode, session.completed) { exit, done -> exit != null || done }.first { it }
+                return
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                val business = failure as? BusinessCallException
+                val phase = when {
+                    failure is ShellSessionNotRegistered ||
+                        business?.reportedError?.code == BusinessErrorCode.SHELL_NOT_REGISTERED -> TerminalOutputPhase.Removed
+                    failure is SessionNotActive || failure is SessionNotFound ||
+                        failure is AgentNotActive || failure is AgentNotFound ||
+                        business?.reportedError?.code in inactiveCodes -> TerminalOutputPhase.SessionInactive
+                    business?.isRetryableTerminalStream() == true && retries < MaxConsecutiveRetries -> {
+                        delay(100L shl retries++)
+                        continue
+                    }
+                    else -> TerminalOutputPhase.ReadFailed
                 }
+                decoder.finish()
+                mutableState.value = TerminalOutputState(window.takeSnapshot() ?: state.value.items, phase, failure)
+                return
             }
-            finish(TerminalOutputPhase.Removed)
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            val phase = when (failure) {
-                is ShellSessionNotRegistered -> TerminalOutputPhase.Removed
-                is SessionNotActive, is AgentNotActive, is AgentNotFound -> TerminalOutputPhase.SessionInactive
-                else -> TerminalOutputPhase.ReadFailed
-            }
-            finish(phase, failure)
         }
     }
 }
 
-private fun StdoutSlice.checkCursor(expected: ULong, previousTotal: ULong, exited: Boolean) {
+private val retryableFailures = setOf(
+    BusinessCallFailure.Transient, BusinessCallFailure.Unconfirmed, BusinessCallFailure.NotSent,
+)
+
+private fun BusinessCallException.isRetryableTerminalStream(): Boolean = when (reportedError?.code) {
+    BusinessErrorCode.BUSY, BusinessErrorCode.UNAVAILABLE, BusinessErrorCode.DEADLINE_EXCEEDED -> true
+    null -> failure in retryableFailures
+    else -> false
+}
+
+private val inactiveCodes = setOf(
+    BusinessErrorCode.SESSION_NOT_FOUND, BusinessErrorCode.AGENT_NOT_FOUND,
+)
+
+private fun StdoutSlice.checkCursor(expected: ULong, previousTotal: ULong) {
     check(offset >= expected && offset - expected <= MaxUtf8BoundaryBytes) {
         "Invalid terminal output start offset $offset for requested offset $expected."
     }
@@ -147,15 +125,7 @@ private fun StdoutSlice.checkCursor(expected: ULong, previousTotal: ULong, exite
     }
     val retained = retainedByteCount
     val advance = nextOffset - offset
-    check(retained <= ReadLimit.toULong() && retained <= advance && advance - retained == omittedByteCount) {
-        "Invalid terminal output byte counts: retained=$retained, omitted=$omittedByteCount, advance=$advance, limit=$ReadLimit."
-    }
-    // With this read limit, an anchored read can stall before the end only on an
-    // incomplete final code point. G66 accounts for those bytes once the process exits.
-    check(
-        nextOffset > expected || nextOffset == totalByteCount ||
-            (!exited && totalByteCount - nextOffset <= MaxUtf8BoundaryBytes)
-    ) {
-        "Terminal output cursor stalled at $nextOffset of $totalByteCount bytes (exited=$exited)."
+    check(retained <= advance && advance - retained == omittedByteCount) {
+        "Invalid terminal output byte counts: retained=$retained, omitted=$omittedByteCount, advance=$advance."
     }
 }

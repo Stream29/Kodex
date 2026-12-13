@@ -22,7 +22,7 @@ internal object MosaicTerminalOutputPlacement : SidebarShellOutputPlacement
 @Composable
 internal fun BoxScope.MosaicTerminalHover(
     anchor: TuiPopupAnchor, side: SessionSidebarSide, columns: Int, rows: Int,
-    preview: SidebarShellPreview, output: StateFlow<TerminalOutputState>, onHoverChanged: (Boolean) -> Unit,
+    preview: SidebarTerminalPreview, output: StateFlow<TerminalOutputState>, onHoverChanged: (Boolean) -> Unit,
 ) {
     val state by output.collectAsState()
     val colors = TuiTheme.colorScheme

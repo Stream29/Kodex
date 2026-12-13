@@ -815,8 +815,8 @@ val offscreenHistoryItemsTest by testSuite {
         val second = message(2, "SECOND_MARKER_BODY", null)
         val scene = OffscreenScene.create(width = 360) {
             val renderer = rememberComposeHistoryItemRenderer()
-            HistoryItemContent(first, renderer, null)
-            HistoryItemContent(second, renderer, null)
+            HistoryItemContent(first, renderer)
+            HistoryItemContent(second, renderer)
         }
         try {
             scene.settle { scene.hasText("SECOND_MARKER_BODY") }

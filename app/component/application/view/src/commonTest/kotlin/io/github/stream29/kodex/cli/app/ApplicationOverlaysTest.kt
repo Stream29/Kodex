@@ -4,7 +4,7 @@ package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.app.agent.contract.AgentShellSession
+import io.github.stream29.kodex.app.agent.contract.AgentTerminal
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.sessiondelete.contract.SessionDeleteViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
@@ -12,7 +12,8 @@ import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabMenuPlacement
 import io.github.stream29.kodex.cli.historyindex.*
-import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.*
 import kotlin.test.*
@@ -78,9 +79,19 @@ val applicationOverlaysTest by testSuite {
         runCurrent()
         assertSame(hover, state.hover)
         state.popupHoverChanged(hover, true)
+        origin.session.lifecycle.value = TerminalLifecycle.Exited(7)
         advanceTimeBy(10_000)
         runCurrent()
         assertSame(hover, state.hover)
+        val terminal = origin.session
+        val preview = SidebarTerminalPreview(
+            terminal.name, terminal.id, terminal.environmentName, terminal.lifecycle.value,
+            terminal.cwd, terminal.shell, terminal.command,
+        )
+        assertEquals(
+            listOf("Terminal: ${terminal.id.value}", "Environment: Fixture", "Status: exit 7", "Workdir: /work"),
+            preview.metadataLines,
+        )
         state.popupHoverChanged(hover, false)
         runCurrent()
         advanceTimeBy(180)
@@ -142,14 +153,20 @@ private class OverlayShell : SidebarShellInteraction {
     override val isPlaced = true
 }
 
-private class OverlayProcess : AgentShellSession {
-    override val sessionId = 1
-    override val arguments = SpawnTerminalArguments("test", name = "Inspect overlay fixture", timeout = 0, notifyOnExit = false)
-    override val completed = MutableStateFlow(false)
-    override val exitCode = MutableStateFlow<Int?>(null)
-    override suspend fun readOutput(offset: ULong, limit: UInt): Nothing = error("Unexpected shell read")
+private class OverlayProcess : AgentTerminal {
+    override val id = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+    override val environmentId = "fixture"
+    override val environmentName = "Fixture"
+    override val name = "Inspect overlay fixture"
+    override val command = "test"
+    override val cwd = "/work"
+    override val shell: String? = null
+    override val createdAt = kotlin.time.Instant.DISTANT_PAST
+    override val hardDeadlineAt: kotlin.time.Instant? = null
+    override val lifecycle = MutableStateFlow<TerminalLifecycle>(TerminalLifecycle.Running)
+    override fun followOutput(offset: ULong): Nothing = error("Unexpected terminal stream")
     var closes = 0
-    override fun close() { closes++ }
+    override fun kill() { closes++ }
 }
 
 private object OverlayIndex : HistoryIndexInteraction {

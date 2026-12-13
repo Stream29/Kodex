@@ -43,7 +43,8 @@ import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import com.jakewharton.mosaic.ui.unit.IntSize
-import io.github.stream29.kodex.app.agent.contract.AgentShellSession
+import io.github.stream29.kodex.app.agent.contract.AgentTerminal
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.application.contract.TerminalOutputState
@@ -438,7 +439,7 @@ internal fun BoxScope.SidebarHoverPopupSurface(
 @Stable
 public actual class ShellSessionInteractionRequest actual constructor(
     public actual val side: SessionSidebarSide,
-    public actual val session: AgentShellSession,
+    public actual val session: AgentTerminal,
     public actual val anchor: TuiPopupAnchor,
 )
 
@@ -583,7 +584,7 @@ internal const val SidebarHoverPopupTopRow: Int = 1
 private val SessionSidebarSide.resizeDirection: Int get() = if (this == SessionSidebarSide.Left) 1 else -1
 
 private open class MosaicSidebarShellOrigin(
-    override val session: AgentShellSession, val anchor: TuiPopupAnchor,
+    override val session: AgentTerminal, val anchor: TuiPopupAnchor,
     val side: SessionSidebarSide? = null, val clickPosition: IntOffset? = null,
 ) : SidebarShellInteraction {
     override val isPlaced: Boolean get() = anchor.isPlaced
@@ -624,8 +625,17 @@ private class MosaicSessionSidebarRenderer(
     @Composable override fun Header(side: SessionSidebarSide, content: SidebarContent, label: String, onToggleExpanded: () -> Unit) {
         SessionSidebarHeader(label, columns, onToggleExpanded)
     }
-    @Composable override fun Shells(sessions: List<AgentShellSession>, content: (SidebarShellListScope) -> Unit) {
-        LazyColumn(Modifier.width(columns).height((rows - 1).coerceAtLeast(0))) { content(MosaicSidebarShellListScope(this)) }
+    @Composable override fun Shells(entries: List<SidebarTerminalEntry>, row: @Composable (SidebarTerminalEntry.Row) -> Unit) {
+        LazyColumn(Modifier.width(columns).height((rows - 1).coerceAtLeast(0))) {
+            items(entries, key = SidebarTerminalEntry::key) { entry ->
+                when (entry) {
+                    is SidebarTerminalEntry.Section -> EllipsizedText(
+                        entry.title, color = TuiTheme.colorScheme.onSurfaceVariant, textStyle = TextStyle.Bold,
+                    )
+                    is SidebarTerminalEntry.Row -> row(entry)
+                }
+            }
+        }
     }
     @Composable override fun ShellStatus(message: String, failed: Boolean, onRetry: (() -> Unit)?) {
         val lines = remember(message, columns) { message.wrapToTerminalWidth(columns.coerceAtLeast(1)) }
@@ -640,19 +650,21 @@ private class MosaicSessionSidebarRenderer(
             viewModel, columns, (rows - 1).coerceAtLeast(0), side, onHistoryIndexHoverChanged, onOpenHistoryIndexMenu,
         )
     }
-    @Composable override fun rememberShellInteraction(side: SessionSidebarSide, session: AgentShellSession): SidebarShellRowInteraction {
+    @Composable override fun rememberShellInteraction(side: SessionSidebarSide, session: AgentTerminal): SidebarShellRowInteraction {
         val anchor = rememberTuiPopupAnchor()
-        val request = remember(side, session, anchor) { ShellSessionInteractionRequest(side, session, anchor) }
+        val request = remember(side, session.id, anchor) { ShellSessionInteractionRequest(side, session, anchor) }
         val hover = rememberUpdatedState(onShellSessionHoverChanged)
         val openOutput = rememberUpdatedState(onOpenShellSessionOutput)
         val menu = rememberUpdatedState(onOpenShellSessionMenu)
         return remember(request) { MosaicSidebarShellRowInteraction(request, hover, openOutput, menu) }
     }
     @Composable override fun ShellRow(
-        interaction: SidebarShellRowInteraction, title: String,
+        interaction: SidebarShellRowInteraction, preview: SidebarTerminalPreview,
         onHoverChanged: (Boolean) -> Unit, onOpenOutput: () -> Unit, onOpenMenu: () -> Unit,
     ) {
         val origin = interaction as MosaicSidebarShellRowInteraction
+        val running = preview.lifecycle == TerminalLifecycle.Running
+        val title = if (running) preview.title else "[${preview.lifecycle.sidebarStatusLabel()}] ${preview.title}"
         val summary = remember(title, columns) { shellSessionSidebarSummary(title, columns) }
         TuiPressable(
             onClick = { origin.openingPosition = null; onOpenOutput() },
@@ -660,14 +672,22 @@ private class MosaicSessionSidebarRenderer(
             modifier = Modifier.fillMaxWidth().tuiPopupAnchor(origin.anchor)
                 .onPointerHover(onPointerEnter = { onHoverChanged(true) }, onPointerExit = { onHoverChanged(false) }),
         ) { _, hovered, pressed ->
-            EllipsizedText(
-                summary, Modifier.fillMaxWidth().background(SettingsDialogNavigationBackground), color = SettingsDialogForeground,
-                textStyle = tuiInteractionTextStyle(hovered = hovered, pressed = pressed, idleTextStyle = TextStyle.Dim),
-            )
+            Column(Modifier.fillMaxWidth().background(SettingsDialogNavigationBackground)) {
+                EllipsizedText(
+                    summary, color = if (running) SettingsDialogForeground else TuiTheme.colorScheme.onSurfaceVariant,
+                    textStyle = tuiInteractionTextStyle(
+                        hovered = hovered, pressed = pressed, idleTextStyle = if (running) TextStyle.Bold else TextStyle.Dim,
+                    ),
+                )
+                EllipsizedText(
+                    "${preview.environmentName} (${preview.id.value})",
+                    color = TuiTheme.colorScheme.onSurfaceVariant, textStyle = TextStyle.Dim,
+                )
+            }
         }
     }
     @Composable override fun ShellHover(
-        interaction: SidebarShellInteraction, preview: SidebarShellPreview,
+        interaction: SidebarShellInteraction, preview: SidebarTerminalPreview,
         output: StateFlow<TerminalOutputState>, onHoverChanged: (Boolean) -> Unit,
     ) {
         val origin = interaction as MosaicSidebarShellOrigin
@@ -678,8 +698,8 @@ private class MosaicSessionSidebarRenderer(
         }
     }
     @Composable override fun ShellMenu(
-        opening: SidebarShellMenuOpening, sessionId: Int, label: String, onDismiss: () -> Unit,
-        onClose: () -> Unit, onViewOutput: (() -> Unit)?,
+        opening: SidebarShellMenuOpening, preview: SidebarTerminalPreview, onDismiss: () -> Unit,
+        onKill: (() -> Unit)?, onViewOutput: (() -> Unit)?,
     ) {
         val origin = opening.interaction as MosaicSidebarShellOrigin
         with(checkNotNull(popupScope)) {
@@ -688,17 +708,27 @@ private class MosaicSessionSidebarRenderer(
                 onDismissRequest = onDismiss, backgroundColor = SettingsDialogHomeBackground,
             ) {
                 TuiPopupMenuItem(key = "shell-information", onClick = {}, enabled = false) {
-                    val intentName = opening.interaction.session.terminalIntentTitle().trim()
-                    val fallbackTitle = "Terminal #$sessionId"
-                    val menuTitle = if (intentName.isEmpty() || intentName == fallbackTitle) fallbackTitle else "$intentName (#$sessionId)"
-                    Text(menuTitle)
+                    EllipsizedText(preview.title, textStyle = TextStyle.Bold)
+                }
+                preview.metadataLines.forEachIndexed { index, line ->
+                    TuiPopupMenuItem(key = "terminal-metadata:$index", onClick = {}, enabled = false) {
+                        EllipsizedText(line)
+                    }
                 }
                 if (onViewOutput != null) {
                     TuiPopupMenuItem(key = "view-shell-output", onClick = onViewOutput, dismissOnClick = false) {
                         Text("View output")
                     }
                 }
-                TuiPopupMenuItem(key = "close-shell-session", onClick = onClose, dismissOnClick = false) { Text(label) }
+                if (onKill != null) {
+                    TuiPopupMenuItem(key = "kill-terminal", onClick = onKill, dismissOnClick = false) { Text("Kill terminal") }
+                }
+                TuiPopupMenuItem(key = "terminal-command", onClick = {}, enabled = false) {
+                    // Keep actions above the command so even a multiline command cannot push them out of view.
+                    Text(preview.command.map { ch ->
+                        if (ch.isISOControl()) ' ' else ch
+                    }.joinToString(""))
+                }
             }
         }
     }
@@ -712,17 +742,11 @@ private class MosaicSessionSidebarRenderer(
         with(checkNotNull(popupScope)) {
             val session = opening.original.opening.interaction.session
             MosaicTerminalOutput(
-                columns, rows, session.terminalIntentTitle(), session.arguments.cmd, output,
+                columns, rows, session.terminalIntentTitle(), session.command, output,
                 dismissLabel = if (opening.returnToMenu) "Back" else "Dismiss",
                 onBack = onBack,
             )
         }
-    }
-}
-
-private class MosaicSidebarShellListScope(private val original: io.github.stream29.kodex.cli.components.LazyListScope) : SidebarShellListScope {
-    override fun Rows(sessions: List<AgentShellSession>, content: @Composable (AgentShellSession) -> Unit) {
-        original.items(sessions, key = AgentShellSession::sessionId) { content(it) }
     }
 }
 

@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.rpc.models
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.SerialName
@@ -20,12 +21,21 @@ public const val EnvironmentTerminalMaxRetainedBytes: Int = 256 * 1024
 public typealias EnvironmentTerminalRef = io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 
 @Serializable
-public enum class EnvironmentTerminalStatus {
-    @SerialName("running") Running,
-    @SerialName("exited") Exited,
-    @SerialName("killed") Killed,
+public sealed interface TerminalLifecycle {
+    @Serializable
+    @SerialName("running")
+    public data object Running : TerminalLifecycle
+
+    @Serializable
+    @SerialName("exited")
+    public data class Exited(public val exitCode: Int) : TerminalLifecycle
+
+    @Serializable
+    @SerialName("killed")
+    public data object Killed : TerminalLifecycle
 }
 
+/** Directory entry. Output and lease updates do not change this projection. */
 @Serializable
 public data class EnvironmentTerminalSummary(
     public val ref: EnvironmentTerminalRef,
@@ -36,13 +46,30 @@ public data class EnvironmentTerminalSummary(
     public val command: String,
     public val cwd: String,
     public val shell: String? = null,
-    public val status: EnvironmentTerminalStatus,
-    public val exitCode: Int? = null,
-    public val totalByteCount: ULong = 0uL,
-    public val retainedStartOffset: ULong = 0uL,
+    public val lifecycle: TerminalLifecycle,
+    public val createdAt: Instant,
+    /** Explicit `--ttl` deadline, independent of the active lease and retained output lifetime. */
+    public val hardDeadlineAt: Instant? = null,
+)
+
+/** Point-in-time metadata and output accounting for a single terminal. */
+@Serializable
+public data class EnvironmentTerminalDetails(
+    public val ref: EnvironmentTerminalRef,
+    public val environmentId: String,
+    public val environmentName: String,
+    public val agentId: AgentId? = null,
+    public val name: String = "",
+    public val command: String,
+    public val cwd: String,
+    public val shell: String? = null,
+    public val lifecycle: TerminalLifecycle,
     public val createdAt: Instant,
     public val updatedAt: Instant,
-    public val expiresAt: Instant? = null,
+    public val totalByteCount: ULong,
+    public val retainedStartOffset: ULong,
+    /** Explicit `--ttl` deadline, independent of the active lease and retained output lifetime. */
+    public val hardDeadlineAt: Instant? = null,
 )
 
 @Serializable
@@ -72,8 +99,7 @@ public data class EnvironmentTerminalOutputResult(
     public val ref: EnvironmentTerminalRef,
     public val environmentId: String,
     public val environmentName: String,
-    public val status: EnvironmentTerminalStatus,
-    public val exitCode: Int? = null,
+    public val lifecycle: TerminalLifecycle,
     public val output: String = "",
     public val nextOffset: ULong = 0uL,
     public val totalByteCount: ULong = 0uL,
@@ -84,12 +110,8 @@ public data class EnvironmentTerminalOutputResult(
 )
 
 @Serializable
-public data class EnvironmentTerminalFollowChunk(
+public data class EnvironmentTerminalOutputFrame(
     public val ref: EnvironmentTerminalRef,
-    public val status: EnvironmentTerminalStatus,
-    public val exitCode: Int? = null,
-    public val offset: ULong = 0uL,
-    public val nextOffset: ULong = 0uL,
-    public val totalByteCount: ULong = 0uL,
-    public val text: String = "",
+    public val lifecycle: TerminalLifecycle,
+    public val slice: StdoutSlice,
 )

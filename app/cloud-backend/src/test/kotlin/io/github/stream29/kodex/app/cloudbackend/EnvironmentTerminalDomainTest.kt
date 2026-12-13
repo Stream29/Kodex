@@ -4,27 +4,55 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.app.cloudbackend.cli.core.CliResult
+import io.github.stream29.kodex.app.cloudbackend.cli.core.FakeCliCoreBackend
+import io.github.stream29.kodex.app.cloudbackend.cli.core.createCliCoreEngine
+import io.github.stream29.kodex.app.cloudbackend.cli.core.operatorContext
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.CliTerminalFollowLine
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.asCliTerminalFollowBackend
+import io.github.stream29.kodex.app.cloudbackend.cli.streaming.registerCliTerminalFollowCommand
 import io.github.stream29.kodex.backend.http.BusinessCallException
 import io.github.stream29.kodex.backend.http.BusinessCallFailure
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
+import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.rpc.models.ActiveTextMaxChunkBytes
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalMaxRetainedBytes
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
+import io.github.stream29.kodex.utils.redis.RedisPubSubBus
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.shellclient.StdoutBufferHeadTailRetentionPercent
+import io.github.stream29.kodex.utils.shellclient.renderedBytes
+import io.github.stream29.kodex.utils.shellclient.retainedByteCount
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.assertContentEquals
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -32,6 +60,8 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 val environmentTerminalStoreUnitTest by testSuite(
@@ -59,14 +89,16 @@ val environmentTerminalStoreUnitTest by testSuite(
                 assertIs<TerminalHttpReportResult.Accepted>(
                     store.acceptHttpReport(summary.ref, envId, 0uL, "hello ".encodeToByteArray() + worldBytes.copyOfRange(0, 2), null),
                 )
-                assertEquals(8uL, store.get(summary.ref)?.totalByteCount)
+                assertEquals(8uL, store.getDetails(summary.ref)?.totalByteCount)
 
                 val chunks = mutableListOf<String>()
                 coroutineScope {
-                    val followJob = async { store.followOutput(summary.ref, 6uL).collect { if (it.text.isNotEmpty()) chunks += it.text } }
+                    val followJob = async {
+                        store.followOutput(summary.ref, 6uL).collect { chunks += it.slice.renderedBytes().decodeToString() }
+                    }
                     val exitObserver = async {
                         withTimeout(5.seconds) {
-                            store.observe(summary.ref).first { it?.status == EnvironmentTerminalStatus.Exited }
+                            store.observe(summary.ref).first { it?.lifecycle == TerminalLifecycle.Exited(5) }
                         }
                     }
                     delay(40)
@@ -82,11 +114,13 @@ val environmentTerminalStoreUnitTest by testSuite(
                     )
 
                     followJob.await()
-                    assertEquals(5, exitObserver.await()?.exitCode)
+                    assertEquals(TerminalLifecycle.Exited(5), exitObserver.await()?.lifecycle)
                 }
                 assertEquals("世界!", chunks.joinToString(""))
                 val read = assertIs<ReadTerminalResult.Chunk>(store.readOutput(summary.ref, 0uL, UInt.MAX_VALUE))
                 assertEquals("hello 世界!", read.slice.head.decodeToString())
+                assertNotNull(summary.hardDeadlineAt)
+                assertEquals(summary.hardDeadlineAt, store.getDetails(summary.ref)?.hardDeadlineAt)
 
                 val overflow = store.createPendingRunning(
                     environmentId = envId,
@@ -104,10 +138,171 @@ val environmentTerminalStoreUnitTest by testSuite(
                 assertEquals("AIL", retained.tail.decodeToString())
 
                 val afterKill = assertNotNull(store.markKilled(overflow.ref))
-                assertEquals(EnvironmentTerminalStatus.Killed, afterKill.status)
-                assertNull(afterKill.exitCode)
+                assertEquals(TerminalLifecycle.Killed, afterKill.lifecycle)
                 assertEquals(TerminalHttpReportResult.Gone, store.acceptHttpReport(overflow.ref, envId, 36uL, ByteArray(0), null))
                 assertTrue(store.observeList(envId, null).first().any { it.ref == overflow.ref })
+            }
+        }
+    }
+
+    test("terminal catalog uses scoped invalidation and never publishes heartbeat/output updates") {
+        withTimeout(10.seconds) {
+            SharedRedisClient.open(RedisConnectionConfig(uri = requireCloudTestRedis())).use { redis ->
+                val prefix = "env-term-scoped:${UUID.randomUUID()}"
+                val env = EnvironmentId("catalog")
+                val agentA = AgentId(1)
+                val agentB = AgentId(2)
+                EnvironmentTerminalStore(redis, keyPrefix = prefix).use { store ->
+                    RedisPubSubBus(redis).use { bus ->
+                        bus.withSubscription("$prefix:changes:agent:${agentA.value}") { aChanges ->
+                            bus.withSubscription("$prefix:changes:agent:${agentB.value}") { bChanges ->
+                                bus.withSubscription("$prefix:changes:env:${env.value}") { envChanges ->
+                                    bus.withSubscription("$prefix:changes:all") { allChanges ->
+                                        val a = Channel<List<EnvironmentTerminalSummary>>(Channel.UNLIMITED)
+                                        val b = Channel<List<EnvironmentTerminalSummary>>(Channel.UNLIMITED)
+                                        val collectA = launch { store.observeList(env, agentA).collect { a.send(it) } }
+                                        val collectB = launch { store.observeList(agentId = agentB).collect { b.send(it) } }
+                                        try {
+                                            assertEquals(emptyList(), a.receive())
+                                            assertEquals(emptyList(), b.receive())
+                                            val terminal = store.createPendingRunning(
+                                                environmentId = env, environmentName = env.value, agentId = agentA,
+                                                command = "cat", cwd = "/work", notifyOnExit = false,
+                                            )
+                                            assertEquals(listOf(terminal), a.receive())
+                                            aChanges.receive()
+                                            envChanges.receive()
+                                            allChanges.receive()
+                                            assertIs<TerminalHttpReportResult.Accepted>(
+                                                store.acceptHttpReport(terminal.ref, env, 0uL, ByteArray(0), null),
+                                            )
+                                            assertIs<TerminalHttpReportResult.Accepted>(
+                                                store.acceptHttpReport(terminal.ref, env, 0uL, "ok".encodeToByteArray(), null),
+                                            )
+                                            assertNull(withTimeoutOrNull(150.milliseconds) { a.receive() })
+                                            assertTrue(aChanges.tryReceive().isFailure)
+                                            assertTrue(envChanges.tryReceive().isFailure)
+                                            assertTrue(allChanges.tryReceive().isFailure)
+                                            assertEquals(2uL, store.getDetails(terminal.ref)?.totalByteCount)
+                                            assertIs<TerminalHttpReportResult.Accepted>(
+                                                store.acceptHttpReport(terminal.ref, env, 2uL, ByteArray(0), 7),
+                                            )
+                                            assertEquals(listOf(terminal.copy(lifecycle = TerminalLifecycle.Exited(7))), a.receive())
+                                            aChanges.receive()
+                                            envChanges.receive()
+                                            allChanges.receive()
+                                            assertNull(withTimeoutOrNull(150.milliseconds) { b.receive() })
+                                            assertTrue(bChanges.tryReceive().isFailure)
+                                        } finally {
+                                            collectA.cancelAndJoin()
+                                            collectB.cancelAndJoin()
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    test("an empty catalog stays idle and both rolling lease and terminal retention expire without publications") {
+        withTimeout(10.seconds) {
+            SharedRedisClient.open(RedisConnectionConfig(uri = requireCloudTestRedis())).use { redis ->
+                val prefix = "env-term-expiry:${UUID.randomUUID()}"
+                val env = EnvironmentId("expiry")
+                val clockReads = AtomicInteger()
+                val clock = object : Clock {
+                    override fun now() = Clock.System.now().also { clockReads.incrementAndGet() }
+                }
+                EnvironmentTerminalStore(
+                    redis, keyPrefix = prefix, activeLease = 600.milliseconds,
+                    postTerminalRetention = 350.milliseconds, clock = clock,
+                ).use { store ->
+                    val updates = Channel<List<EnvironmentTerminalSummary>>(Channel.UNLIMITED)
+                    val collector = launch { store.observeList(env).collect { updates.send(it) } }
+                    try {
+                        assertEquals(emptyList(), updates.receive())
+                        val idleReads = clockReads.get()
+                        assertNull(withTimeoutOrNull(350.milliseconds) { updates.receive() })
+                        assertEquals(idleReads, clockReads.get(), "Empty observer must not read the catalog again")
+                        for (exitCode in listOf(null, 7)) {
+                            val summary = store.createPendingRunning(
+                                environmentId = env, environmentName = env.value, command = "cat", cwd = "/work",
+                                ttlSeconds = 30L,
+                            )
+                            assertEquals(listOf(summary), updates.receive())
+                            if (exitCode != null) {
+                                assertIs<TerminalHttpReportResult.Accepted>(
+                                    store.acceptHttpReport(summary.ref, env, 0uL, ByteArray(0), exitCode),
+                                )
+                                assertEquals(listOf(summary.copy(lifecycle = TerminalLifecycle.Exited(exitCode))), updates.receive())
+                            }
+                            assertEquals(emptyList(), updates.receive())
+                            assertNull(store.get(summary.ref))
+                        }
+                    } finally {
+                        collector.cancelAndJoin()
+                    }
+                }
+            }
+        }
+    }
+
+    test("CLI terminal read --follow reuses Redis frames across Reconnect without splitting UTF-8") {
+        withTimeout(10.seconds) {
+            SharedRedisClient.open(RedisConnectionConfig(uri = requireCloudTestRedis())).use { redis ->
+                EnvironmentTerminalStore(
+                    redis, keyPrefix = "env-term-cli:${UUID.randomUUID()}", activeLease = 2.seconds,
+                ).use { store ->
+                    val env = EnvironmentId("cli")
+                    val terminal = store.createPendingRunning(environmentId = env, environmentName = env.value, command = "cat", cwd = "/work")
+                    val rune = "界".encodeToByteArray()
+                    assertIs<TerminalHttpReportResult.Accepted>(
+                        store.acceptHttpReport(terminal.ref, env, 0uL, "hi-".encodeToByteArray() + rune.copyOfRange(0, 2), null),
+                    )
+                    val draining = CompletableDeferred<Unit>()
+                    val firstEngine = createCliCoreEngine(FakeCliCoreBackend()) {
+                        registerCliTerminalFollowCommand(store.asCliTerminalFollowBackend(segmentLimit = 5.seconds, draining = draining))
+                    }
+                    val initial = assertIs<CliResult.Stream>(
+                        firstEngine.execute(operatorContext(listOf("terminal", "read", "--follow", terminal.ref.value))),
+                    )
+                    val firstFrames = buildList {
+                        initial.frames.collect { frame ->
+                            add(frame)
+                            if (frame is CliStreamFrame.Stdout) draining.complete(Unit)
+                        }
+                    }
+                    val prefix = Json.decodeFromString<CliTerminalFollowLine>(assertIs<CliStreamFrame.Stdout>(firstFrames.first()).text)
+                    val reconnect = assertIs<CliStreamFrame.Reconnect>(firstFrames.last())
+                    assertEquals("hi-", prefix.text)
+                    assertEquals(3uL, prefix.nextOffset)
+                    assertEquals(5uL, prefix.totalByteCount)
+                    assertEquals(listOf("terminal", "read", "--follow", "--offset", "3", terminal.ref.value), reconnect.resumeArgs)
+                    assertNull(reconnect.remainingMs)
+                    assertIs<TerminalHttpReportResult.Accepted>(
+                        store.acceptHttpReport(terminal.ref, env, 5uL, byteArrayOf(rune.last()) + "🙂\n".encodeToByteArray(), 7),
+                    )
+                    val nextEngine = createCliCoreEngine(FakeCliCoreBackend()) {
+                        registerCliTerminalFollowCommand(store.asCliTerminalFollowBackend(segmentLimit = 5.seconds))
+                    }
+                    val resumed = assertIs<CliResult.Stream>(nextEngine.execute(operatorContext(reconnect.resumeArgs))).frames.toList()
+                    val tail = Json.decodeFromString<CliTerminalFollowLine>(assertIs<CliStreamFrame.Stdout>(resumed.first()).text)
+                    assertEquals("hi-界🙂\n", prefix.text + tail.text)
+                    assertEquals(prefix.nextOffset, tail.offset)
+                    assertEquals(11uL, tail.nextOffset)
+                    assertEquals("exited", tail.status)
+                    assertEquals(7, tail.exitCode)
+                    assertEquals(CliStreamFrame.Exit(0), resumed.last())
+
+                    val expiring = store.createPendingRunning(environmentId = env, environmentName = env.value, command = "cat", cwd = "/work")
+                    val expired = assertIs<CliResult.Stream>(
+                        nextEngine.execute(operatorContext(listOf("terminal", "read", "--follow", expiring.ref.value))),
+                    ).frames.toList()
+                    assertEquals(listOf(CliStreamFrame.Stderr("SHELL_NOT_REGISTERED\n"), CliStreamFrame.Exit(1)), expired)
+                }
             }
         }
     }
@@ -116,6 +311,91 @@ val environmentTerminalStoreUnitTest by testSuite(
 val environmentTerminalEndToEndTest by testSuite(
     compartment = { TestCompartment.RealTime },
 ) {
+    test("G67 finite stream retains exact UTF-8 bytes and gaps across interruption, and terminates by lifecycle") {
+        withTimeout(90.seconds) {
+            SharedRedisClient.open(RedisConnectionConfig(uri = requireCloudTestRedis())).use { redis ->
+                EnvironmentTerminalStore(redis, keyPrefix = "env-term-g67:${UUID.randomUUID()}", activeLease = 3.seconds).use { store ->
+                    withGlobalBusinessLiveFixture(terminalStoreOverride = store) {
+                        val env = EnvironmentId("g67")
+                        suspend fun terminal() = store.createPendingRunning(
+                            environmentId = env, environmentName = env.value, command = "cat", cwd = "/work",
+                        ).ref
+
+                        // Distinct four-byte sequences straddle both chunk boundaries and the overflow edges.
+                        val payload = buildString {
+                            append('!')
+                            repeat(EnvironmentTerminalMaxRetainedBytes / 4) { append(if (it % 2 == 0) "🙂" else "🙃") }
+                            append("尾")
+                        }.encodeToByteArray()
+                        val finished = terminal()
+                        assertIs<TerminalHttpReportResult.Accepted>(store.acceptHttpReport(finished, env, 0uL, payload, 7))
+
+                        // Cancel the first HTTP subscription after its first frame; the new connection starts at its cursor.
+                        val beforeCut = business(multiplexSubscriptions = true) { g ->
+                            g.followEnvironmentTerminalOutput(finished, 0uL).take(1).toList().single()
+                        }
+                        assertEquals(TerminalLifecycle.Exited(7), beforeCut.lifecycle)
+                        assertTrue(beforeCut.slice.nextOffset in 1uL..<payload.size.toULong())
+                        val afterCut = business(multiplexSubscriptions = true) { g ->
+                            g.followEnvironmentTerminalOutput(finished, beforeCut.slice.nextOffset).toList()
+                        }
+                        assertTrue(afterCut.isNotEmpty())
+                        var cursor = 0uL
+                        var omitted = 0uL
+                        val frames: List<EnvironmentTerminalOutputFrame> = listOf(beforeCut) + afterCut
+                        for ((ref, lifecycle, slice) in frames) {
+                            assertEquals(finished, ref)
+                            assertEquals(TerminalLifecycle.Exited(7), lifecycle)
+                            assertEquals(cursor, slice.offset)
+                            assertEquals(payload.size.toULong(), slice.totalByteCount)
+                            assertTrue(slice.retainedByteCount <= ActiveTextMaxChunkBytes.toULong())
+                            assertEquals(slice.retainedByteCount + slice.omittedByteCount, slice.nextOffset - slice.offset)
+                            slice.head.decodeToString(throwOnInvalidSequence = true)
+                            slice.tail.decodeToString(throwOnInvalidSequence = true)
+                            val tailOffset = cursor + slice.head.size.toULong() + slice.omittedByteCount
+                            assertContentEquals(payload.copyOfRange(cursor.toInt(), (cursor + slice.head.size.toULong()).toInt()), slice.head)
+                            assertContentEquals(payload.copyOfRange(tailOffset.toInt(), slice.nextOffset.toInt()), slice.tail)
+                            omitted += slice.omittedByteCount
+                            cursor = slice.nextOffset
+                        }
+                        val segmentBudget = EnvironmentTerminalMaxRetainedBytes * StdoutBufferHeadTailRetentionPercent / 100
+                        val headEnd = 1 + ((segmentBudget - 1) / 4) * 4
+                        val tailStart = 1 + ((payload.size - segmentBudget - 1 + 3) / 4) * 4
+                        assertEquals((tailStart - headEnd).toULong(), omitted)
+                        assertEquals(payload.size.toULong(), cursor)
+
+                        business(multiplexSubscriptions = true) { g ->
+                            val atEnd = g.followEnvironmentTerminalOutput(finished, cursor).toList().single()
+                            assertEquals(TerminalLifecycle.Exited(7), atEnd.lifecycle)
+                            assertEquals(cursor, atEnd.slice.nextOffset)
+                            assertEquals(0uL, atEnd.slice.retainedByteCount)
+                            val outside = assertFailsWith<BusinessCallException> {
+                                g.followEnvironmentTerminalOutput(finished, cursor + 1uL).toList()
+                            }
+                            assertEquals(BusinessErrorCode.OFFSET_OUT_OF_RANGE, assertIs<BusinessCallFailure.Reported>(outside.failure).error.code)
+
+                            val running = terminal()
+                            val killed = g.followEnvironmentTerminalOutput(running, 0uL).onEach {
+                                if (it.lifecycle == TerminalLifecycle.Running) g.killEnvironmentTerminal(running)
+                            }.toList()
+                            assertEquals(listOf(TerminalLifecycle.Running, TerminalLifecycle.Killed), killed.map { it.lifecycle })
+
+                            val expiring = terminal()
+                            val seen = mutableListOf<TerminalLifecycle>()
+                            val expired = withTimeout(8.seconds) {
+                                assertFailsWith<BusinessCallException> {
+                                    g.followEnvironmentTerminalOutput(expiring, 0uL).collect { seen += it.lifecycle }
+                                }
+                            }
+                            assertEquals(listOf<TerminalLifecycle>(TerminalLifecycle.Running), seen)
+                            assertEquals(BusinessErrorCode.SHELL_NOT_REGISTERED, assertIs<BusinessCallFailure.Reported>(expired.failure).error.code)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     test("cross-device spawn/list/details/read/follow/write/kill via HTTP report, Auth, --ttl, and offline kill tombstone") {
         withTimeout(90.seconds) {
             withGlobalBusinessLiveFixture {
@@ -129,11 +409,10 @@ val environmentTerminalEndToEndTest by testSuite(
                                 val fast = g.spawnEnvironmentTerminal(
                                     EnvironmentTerminalSpawnRequest("MacBook", "echo quick-ok", cwd = "/work", timeoutSeconds = 5L, tty = false, login = false),
                                 )
-                                assertEquals(EnvironmentTerminalStatus.Exited, fast.status)
-                                assertEquals(0, fast.exitCode)
+                                assertEquals(TerminalLifecycle.Exited(0), fast.lifecycle)
                                 assertContains(fast.output, "quick-ok")
                                 assertNotNull(fast.shell)
-                                assertEquals(EnvironmentTerminalStatus.Exited, g.getEnvironmentTerminalDetails(fast.ref).status)
+                                assertEquals(TerminalLifecycle.Exited(0), g.getEnvironmentTerminalDetails(fast.ref).lifecycle)
 
                                 // 2. Streaming interactive terminal on WinBox: write + follow + read
                                 val interactive = g.spawnEnvironmentTerminal(
@@ -143,13 +422,17 @@ val environmentTerminalEndToEndTest by testSuite(
                                         cwd = "/work", timeoutSeconds = 0L, tty = false, login = false,
                                     ),
                                 )
-                                assertEquals(EnvironmentTerminalStatus.Running, interactive.status)
+                                assertEquals(TerminalLifecycle.Running, interactive.lifecycle)
                                 assertTrue(g.listEnvironmentTerminals("WinBox").any { it.ref == interactive.ref })
 
                                 val followChunks = mutableListOf<String>()
                                 val liveTerminals = mutableListOf<List<io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary>>()
                                 val listFlowJob = async { g.listEnvironmentTerminalsFlow("WinBox").collect { liveTerminals += it } }
-                                val followJob = async { g.followEnvironmentTerminalOutput(interactive.ref, 0uL).collect { if (it.text.isNotEmpty()) followChunks += it.text } }
+                                val followJob = async {
+                                    g.followEnvironmentTerminalOutput(interactive.ref, 0uL).collect {
+                                        followChunks += it.slice.renderedBytes().decodeToString()
+                                    }
+                                }
                                 delay(120)
 
                                 g.writeEnvironmentTerminal(interactive.ref, EnvironmentTerminalWriteRequest("alpha\n"))
@@ -157,17 +440,16 @@ val environmentTerminalEndToEndTest by testSuite(
 
                                 followJob.await()
                                 withTimeout(5.seconds) {
-                                    while (liveTerminals.none { list -> list.any { it.ref == interactive.ref && it.status == EnvironmentTerminalStatus.Exited } }) delay(20)
+                                    while (liveTerminals.none { list -> list.any { it.ref == interactive.ref && it.lifecycle == TerminalLifecycle.Exited(7) } }) delay(20)
                                 }
                                 listFlowJob.cancel()
                                 val detailsAfterExit = g.getEnvironmentTerminalDetails(interactive.ref)
-                                assertEquals(EnvironmentTerminalStatus.Exited, detailsAfterExit.status)
-                                assertEquals(7, detailsAfterExit.exitCode)
+                                assertEquals(TerminalLifecycle.Exited(7), detailsAfterExit.lifecycle)
                                 val combined = followChunks.joinToString("")
                                 assertContains(combined, "GOT:alpha")
                                 assertContains(combined, "GOT:quit")
                                 assertContains(g.readEnvironmentTerminalOutput(interactive.ref, 0uL, UInt.MAX_VALUE).head.decodeToString(), "GOT:quit")
-                                assertTrue((checkNotNull(detailsAfterExit.expiresAt)).toEpochMilliseconds() > 0L)
+                                assertNull(detailsAfterExit.hardDeadlineAt)
 
                                 // 3. AgentCli allowed (defaults to bound env); EnvironmentAgent forbidden (403)
                                 val agentId = g.spawnTestSession("/work", envAlpha.value)
@@ -191,13 +473,14 @@ val environmentTerminalEndToEndTest by testSuite(
                                 val ttlSpawn = g.spawnEnvironmentTerminal(
                                     EnvironmentTerminalSpawnRequest("WinBox", "sleep 30", cwd = "/work", timeoutSeconds = 0L, ttlSeconds = 1L, tty = false, login = false),
                                 )
-                                assertEquals(EnvironmentTerminalStatus.Running, ttlSpawn.status)
+                                assertEquals(TerminalLifecycle.Running, ttlSpawn.lifecycle)
+                                val deadline = assertNotNull(g.getEnvironmentTerminalDetails(ttlSpawn.ref).hardDeadlineAt)
                                 val reaped = withTimeout(10.seconds) {
                                     g.listEnvironmentTerminalsFlow("WinBox").first { terminals ->
-                                        terminals.any { it.ref == ttlSpawn.ref && it.status == EnvironmentTerminalStatus.Killed }
+                                        terminals.any { it.ref == ttlSpawn.ref && it.lifecycle == TerminalLifecycle.Killed }
                                     }
                                 }
-                                assertEquals(EnvironmentTerminalStatus.Killed, reaped.single { it.ref == ttlSpawn.ref }.status)
+                                assertEquals(deadline, reaped.single { it.ref == ttlSpawn.ref }.hardDeadlineAt)
 
                                 // 5. Running sleeper on MacBook can be killed offline via Redis tombstone
                                 g.spawnEnvironmentTerminal(
@@ -212,10 +495,10 @@ val environmentTerminalEndToEndTest by testSuite(
                         g.killEnvironmentTerminal(sleeperRef)
                         val terminal = withTimeout(10.seconds) {
                             g.listEnvironmentTerminalsFlow(null).first { terminals ->
-                                terminals.any { it.ref == sleeperRef && it.status == EnvironmentTerminalStatus.Killed }
+                                terminals.any { it.ref == sleeperRef && it.lifecycle == TerminalLifecycle.Killed }
                             }.single { it.ref == sleeperRef }
                         }
-                        assertNull(terminal.exitCode)
+                        assertEquals(TerminalLifecycle.Killed, terminal.lifecycle)
                         val ex = assertFailsWith<BusinessCallException> {
                             g.writeEnvironmentTerminal(sleeperRef, EnvironmentTerminalWriteRequest("hi\n"))
                         }

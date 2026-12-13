@@ -63,7 +63,6 @@ import io.github.stream29.kodex.rpc.models.CliFrontendSettings
 import io.github.stream29.kodex.rpc.models.DirectoryListResult
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRejection
@@ -610,7 +609,6 @@ private class WorkspaceFaultHttpClient(
                 spawnRequest = body as SessionSpawnRequest
                 SessionSpawnResult.Created(WorkspaceTestSessionId, "fixture-invocation")
             }
-            G.listEnvironmentTerminals.id -> emptyList<EnvironmentTerminalSummary>()
             G.listDirectories.id -> {
                 val query = body as DirectoryQuery
                 DirectoryListResult.Directories(
@@ -744,7 +742,7 @@ private class WorkspaceFaultHttpClient(
             S.controlsSnapshot -> controlsFlow.collect { emit(it as R) }
             S.turnErrors -> emitAll(turnErrorsFlow as Flow<R>)
             G.listEnvironmentTerminalsFlow -> {
-                emit(emptyList<EnvironmentTerminalSummary>() as R)
+                emit(emptyList<Nothing>() as R)
                 awaitCancellation()
             }
             else -> awaitCancellation()

@@ -7,7 +7,7 @@ import io.github.stream29.kodex.rpc.models.AwaitAgentPhase
 import io.github.stream29.kodex.rpc.models.AwaitEventsResult
 import io.github.stream29.kodex.rpc.models.AwaitTriggeredEvent
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventsRequest
 import io.github.stream29.kodex.tool.awaitevent.CliAwaitEventInput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
@@ -32,7 +32,7 @@ private val clock = object : Clock {
 }
 private val terminal = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
 private val examples = linkedMapOf<CliAwaitEventInput, AwaitTriggeredEvent>(
-    CliAwaitEventInput.TerminalExited(terminal) to AwaitTriggeredEvent.TerminalExited(terminal, EnvironmentTerminalStatus.Exited, 7),
+    CliAwaitEventInput.TerminalExited(terminal) to AwaitTriggeredEvent.TerminalExited(terminal, TerminalLifecycle.Exited(7)),
     CliAwaitEventInput.AgentStopped(42, 9) to AwaitTriggeredEvent.AgentStopped(42, AwaitAgentPhase.AssistantMessage, 9),
     CliAwaitEventInput.AskUserAnswered(42, 1) to AwaitTriggeredEvent.AskUserAnswered(
         42, 1, RequestUserInputResponse(mapOf("choice" to RequestUserInputAnswer(listOf("yes")))),

@@ -7,8 +7,6 @@ import com.jakewharton.mosaic.testing.runMosaicTest
 import com.jakewharton.mosaic.ui.Column
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
-import io.github.stream29.kodex.app.agent.contract.AgentShellSession
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryItemWindow
@@ -45,7 +43,6 @@ val agentHistoryInvalidationTest by testSuite {
                     AgentHistoryView(
                         model = model,
                         viewState = viewState,
-                        shellSessions = EmptyInvalidationHistoryShellSessions,
                     )
                 }
             }
@@ -80,7 +77,6 @@ val agentHistoryInvalidationTest by testSuite {
                     AgentHistoryView(
                         model = model,
                         viewState = viewState,
-                        shellSessions = EmptyInvalidationHistoryShellSessions,
                     )
                 }
             }
@@ -111,7 +107,6 @@ val agentHistoryInvalidationTest by testSuite {
                     AgentHistoryView(
                         model = model,
                         viewState = viewState,
-                        shellSessions = EmptyInvalidationHistoryShellSessions,
                     )
                 }
             }
@@ -216,10 +211,6 @@ private class TestHistoryItemWindow(
     }
 }
 
-private object EmptyInvalidationHistoryShellSessions : AgentShellSessionRegistry {
-    override val activeSessions: StateFlow<Map<Int, AgentShellSession>> =
-        MutableStateFlow(emptyMap())
-}
 
 private val HistoryItemViewModel.storageIndex: Int
     get() = when (this) {

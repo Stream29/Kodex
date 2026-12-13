@@ -25,8 +25,6 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
 import kotlinx.serialization.json.JsonPrimitive
-import io.github.stream29.kodex.app.agent.contract.AgentShellSession
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntry
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryKind
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
@@ -56,7 +54,6 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestionOption
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
-import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
@@ -392,7 +389,6 @@ val agentHistoryEntryInteractionTest by testSuite {
                     HistoryItemContent(
                         item = item,
                         renderer = MosaicHistoryItemRenderer(item, 4, null) { _, index, _, _, _ -> selected = index },
-                        shellSessions = EmptyHistoryShellSessions,
                     )
                 }
             }
@@ -433,7 +429,6 @@ val agentHistoryEntryInteractionTest by testSuite {
                             capturedIndex = index
                             callbackCount++
                         },
-                        shellSessions = EmptyHistoryShellSessions,
                     )
                 }
             }
@@ -473,7 +468,6 @@ val agentHistoryEntryInteractionTest by testSuite {
                     HistoryItemContent(
                         item = item,
                         renderer = MosaicHistoryItemRenderer(item, 8, null, null),
-                        shellSessions = EmptyHistoryShellSessions,
                     )
                 }
             }
@@ -517,7 +511,6 @@ val agentHistoryEntryInteractionTest by testSuite {
                     HistoryItemContent(
                         item = group,
                         renderer = MosaicHistoryItemRenderer(group, 12, null, null),
-                        shellSessions = EmptyHistoryShellSessions,
                     )
                 }
             }
@@ -581,7 +574,6 @@ val agentHistoryEntryInteractionTest by testSuite {
                     HistoryItemContent(
                         item = item,
                         renderer = MosaicHistoryItemRenderer(item, 9, null, null),
-                        shellSessions = EmptyHistoryShellSessions,
                     )
                 }
             }
@@ -603,12 +595,7 @@ val agentHistoryEntryInteractionTest by testSuite {
         }
     }
 
-    test("collapsed command header ignores live terminal session changes") {
-        val session = FakeShellSession(
-            sessionId = 7,
-            arguments = SpawnTerminalArguments(cmd = "tail -f build.log", name = "Follow build log", timeout = 0, notifyOnExit = false),
-        )
-        val sessions = FakeShellSessions(mapOf(session.sessionId to session))
+    test("collapsed command header uses only the recorded terminal result") {
         var width by mutableIntStateOf(60)
         val item = FakeTool(
             index = 33,
@@ -628,7 +615,6 @@ val agentHistoryEntryInteractionTest by testSuite {
                     HistoryItemContent(
                         item = item,
                         renderer = MosaicHistoryItemRenderer(item, 10, null, null),
-                        shellSessions = sessions,
                     )
                 }
             }
@@ -638,7 +624,6 @@ val agentHistoryEntryInteractionTest by testSuite {
             assertFalse("38;2;0;255;0" in running, running)
             assertFalse("tail -f build.log" in running)
 
-            session.completed.value = true
             width = 61
             val completed = awaitSnapshot()
             assertEquals(running, completed)
@@ -739,27 +724,4 @@ private class FoldingNote(
             else -> MessageCommitHistoryItemState.Expanded(actions)
         }
     }
-}
-
-private object EmptyHistoryShellSessions : AgentShellSessionRegistry {
-    override val activeSessions: StateFlow<Map<Int, AgentShellSession>> =
-        MutableStateFlow(emptyMap())
-}
-
-private class FakeShellSessions(
-    sessions: Map<Int, AgentShellSession>,
-) : AgentShellSessionRegistry {
-    override val activeSessions: StateFlow<Map<Int, AgentShellSession>> =
-        MutableStateFlow(sessions)
-}
-
-private class FakeShellSession(
-    override val sessionId: Int,
-    override val arguments: SpawnTerminalArguments,
-) : AgentShellSession {
-    override val completed = MutableStateFlow(false)
-    override val exitCode = MutableStateFlow<Int?>(null)
-    override suspend fun readOutput(offset: ULong, limit: UInt): Nothing = error("Unexpected shell read")
-
-    override fun close() = Unit
 }

@@ -56,7 +56,7 @@ internal val cloudBrowserBusinessTransportTest by testSuite {
                 }
             }
             assertEquals(3, commandCount(fixture))
-            assertTrue(validBusinessRequests(fixture), "Expected same-origin 0.16.0 requests with command nonces only on mutations")
+            assertTrue(validBusinessRequests(fixture), "Expected same-origin 0.17.0 requests with command nonces only on mutations")
         }
     }
 
@@ -190,7 +190,7 @@ internal val cloudBrowserBusinessTransportTest by testSuite {
         const command = url.pathname === '/api/agents/37/messages';
         state.valid &&= init.method === 'POST' && init.mode === 'same-origin'
             && init.credentials === 'same-origin' && init.redirect === 'error'
-            && headers.get('x-kodex-protocol') === '0.16.0' && headers.has('x-request-id')
+            && headers.get('x-kodex-protocol') === '0.17.0' && headers.has('x-request-id')
             && !headers.has('authorization') && headers.has('x-kodex-command-nonce') === command
             && headers.get('content-type') === 'application/json';
         const body = JSON.parse(init.body);

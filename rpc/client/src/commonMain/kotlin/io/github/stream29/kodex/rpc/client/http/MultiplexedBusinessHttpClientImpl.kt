@@ -81,9 +81,7 @@ internal fun BusinessHttpRoute<*, *, *>.isMultiplexableStream(): Boolean =
         this != GlobalBusinessRoutes.openSubscriptionStream
 
 internal fun BusinessHttpRoute<*, *, *>.isConflatableStream(): Boolean =
-    response == BusinessHttpResponse.Snapshot &&
-        recovery == BusinessRecovery.RefreshSnapshot &&
-        this != GlobalBusinessRoutes.followEnvironmentTerminalOutput
+    response == BusinessHttpResponse.Snapshot && recovery == BusinessRecovery.RefreshSnapshot
 
 private sealed interface MuxPayload {
     data class Snapshot(val element: JsonElement) : MuxPayload

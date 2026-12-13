@@ -68,7 +68,11 @@ import kotlin.time.TimeSource
  * The production listener serves CLI and daemon WS. A second Jetty listener shares the same
  * services, credentials, Hub and PostgreSQL to let the tests inject faults into business responses.
  */
-internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = false, block: suspend GlobalLiveFixture.() -> Unit) {
+internal suspend fun withGlobalBusinessLiveFixture(
+    useRedisTurns: Boolean = false,
+    terminalStoreOverride: EnvironmentTerminalStore? = null,
+    block: suspend GlobalLiveFixture.() -> Unit,
+) {
     val storage = CloudTestServices.fromEnvironment()
     val env = storage.postgres
     require(env.host == "127.0.0.1")
@@ -151,7 +155,7 @@ internal suspend fun withGlobalBusinessLiveFixture(useRedisTurns: Boolean = fals
                             logBusinessObservation(event)
                         }) {
                             registerGlobalDomains(services)
-                            registerEnvironmentTerminalDomains(CloudTerminalOperations(hub, envTerminalStore))
+                            registerEnvironmentTerminalDomains(CloudTerminalOperations(hub, terminalStoreOverride ?: envTerminalStore))
                             registerSubscriptionMultiplexer(subscriptionMultiplexer)
                         }
                     }

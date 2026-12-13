@@ -22,7 +22,7 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import io.github.stream29.kodex.app.agent.contract.AgentShellSession
+import io.github.stream29.kodex.app.agent.contract.AgentTerminal
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.app.application.contract.TerminalOutputItem
 import io.github.stream29.kodex.app.application.contract.TerminalOutputState
@@ -31,6 +31,7 @@ import io.github.stream29.kodex.app.ui.compose.EditorDropdownMenu as DropdownMen
 import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.historyindex.*
 import io.github.stream29.kodex.cli.settings.SidebarContent
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import kotlinx.coroutines.flow.StateFlow
 
 @Composable
@@ -60,7 +61,7 @@ internal fun captureComposeShellOutputPlacement(opening: SidebarShellMenuOpening
 
 private class ComposeShellRowOrigin(
     side: SessionSidebarSide,
-    override val session: AgentShellSession,
+    override val session: AgentTerminal,
     fallback: FocusRequester?,
     private val hover: State<(SidebarShellInteraction, Boolean) -> Unit>,
     private val openOutput: State<(SidebarShellMenuOpening) -> Unit>,
@@ -70,12 +71,12 @@ private class ComposeShellRowOrigin(
     override fun emitOpenOutput() {
         val point = openingPoint
         openingPoint = null
-        if (isPlaced && !session.completed.value) openOutput.value(SidebarShellMenuOpening(ComposeShellMenuOrigin(this, point)))
+        if (isPlaced) openOutput.value(SidebarShellMenuOpening(ComposeShellMenuOrigin(this, point)))
     }
     override fun emitMenu() {
         val point = openingPoint
         openingPoint = null
-        if (isPlaced && !session.completed.value) menu.value(SidebarShellMenuOpening(ComposeShellMenuOrigin(this, point)))
+        if (isPlaced) menu.value(SidebarShellMenuOpening(ComposeShellMenuOrigin(this, point)))
     }
 }
 
@@ -83,7 +84,7 @@ private class ComposeShellMenuOrigin(
     private val row: ComposeShellRowOrigin, override val point: Offset?,
 ) : SidebarShellInteraction, ComposeSidebarMenuPlacement {
     override val preferAfter: Boolean get() = row.preferAfter
-    override val session: AgentShellSession get() = row.session
+    override val session: AgentTerminal get() = row.session
     override val bounds: Rect? get() = row.bounds
     override val isPlaced: Boolean get() = row.isPlaced
     override val fallback: FocusRequester? get() = row.fallback
@@ -129,11 +130,18 @@ private class ComposeSessionSidebarRenderer(
         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
     }
 
-    @Composable override fun Shells(sessions: List<AgentShellSession>, content: (SidebarShellListScope) -> Unit) {
-        if (sessions.isEmpty()) {
-            Text("No running terminal sessions", Modifier.padding(8.dp), style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant)
-        } else LazyColumn(Modifier.fillMaxSize()) { content(ComposeSidebarShellListScope(this)) }
+    @Composable override fun Shells(entries: List<SidebarTerminalEntry>, row: @Composable (SidebarTerminalEntry.Row) -> Unit) {
+        LazyColumn(Modifier.fillMaxSize()) {
+            items(entries.size, key = { entries[it].key }) { index ->
+                when (val entry = entries[index]) {
+                    is SidebarTerminalEntry.Section -> Text(
+                        entry.title, Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    is SidebarTerminalEntry.Row -> row(entry)
+                }
+            }
+        }
     }
 
     @Composable override fun ShellStatus(message: String, failed: Boolean, onRetry: (() -> Unit)?) {
@@ -150,31 +158,34 @@ private class ComposeSessionSidebarRenderer(
         HistoryIndexContent(viewModel, side, rememberComposeHistoryIndexRenderer(indexHover.value, indexMenu.value))
     }
 
-    @Composable override fun rememberShellInteraction(side: SessionSidebarSide, session: AgentShellSession): SidebarShellRowInteraction {
+    @Composable override fun rememberShellInteraction(side: SessionSidebarSide, session: AgentTerminal): SidebarShellRowInteraction {
         val fallback = LocalRowMenuFallback.current
-        return remember(side, session, fallback) { ComposeShellRowOrigin(side, session, fallback, hover, openOutput, menu) }
+        return remember(side, session.id, fallback) { ComposeShellRowOrigin(side, session, fallback, hover, openOutput, menu) }
     }
 
     @Composable override fun ShellRow(
-        interaction: SidebarShellRowInteraction, title: String,
+        interaction: SidebarShellRowInteraction, preview: SidebarTerminalPreview,
         onHoverChanged: (Boolean) -> Unit, onOpenOutput: () -> Unit, onOpenMenu: () -> Unit,
     ) {
         val origin = interaction as ComposeShellRowOrigin
         SidebarPopupRow(
             origin = origin,
-            summary = title,
-            rowDescription = "Shell session ${origin.session.sessionId}",
-            rowStateDescription = "Running",
-            menuActionDescription = "Open menu for shell session ${origin.session.sessionId}",
+            summary = preview.title,
+            rowDescription = "Terminal: ${preview.id.value}, Environment: ${preview.environmentName}",
+            rowStateDescription = preview.lifecycle.sidebarStatusLabel(),
+            menuActionDescription = "Open menu for terminal ${preview.id.value}",
             onHoverChanged = onHoverChanged,
             onOpenMenu = onOpenMenu,
             onClick = onOpenOutput,
             onClickLabel = "View output",
+            subdued = preview.lifecycle != TerminalLifecycle.Running,
+            detail = "${preview.environmentName} (${preview.id.value})",
+            badge = preview.lifecycle.takeUnless { it == TerminalLifecycle.Running }?.sidebarStatusLabel(),
         )
     }
 
     @Composable override fun ShellHover(
-        interaction: SidebarShellInteraction, preview: SidebarShellPreview,
+        interaction: SidebarShellInteraction, preview: SidebarTerminalPreview,
         output: StateFlow<TerminalOutputState>, onHoverChanged: (Boolean) -> Unit,
     ) {
         SidebarHoverPopup(interaction as ComposeShellRowOrigin, preview.title, onHoverChanged, singleLineTitle = true) {
@@ -225,38 +236,37 @@ private class ComposeSessionSidebarRenderer(
     }
 
     @Composable override fun ShellMenu(
-        opening: SidebarShellMenuOpening, sessionId: Int, label: String, onDismiss: () -> Unit,
-        onClose: () -> Unit, onViewOutput: (() -> Unit)?,
+        opening: SidebarShellMenuOpening, preview: SidebarTerminalPreview, onDismiss: () -> Unit,
+        onKill: (() -> Unit)?, onViewOutput: (() -> Unit)?,
     ) {
+        val primary = onViewOutput ?: onKill ?: return
         val origin = opening.interaction as ComposeSidebarMenuPlacement
         SidebarMenuPopup(
             opening = opening,
             origin = origin,
             restoration = restoration,
-            isOriginValid = { origin.isPlaced && !opening.interaction.session.completed.value },
+            isOriginValid = { origin.isPlaced },
             dismissWhenUnplaced = true,
-            actionLabel = if (onViewOutput != null) "View output" else label,
+            actionLabel = if (onViewOutput != null) "View output" else "Kill terminal",
             actionColors = if (onViewOutput != null) ButtonDefaults.textButtonColors()
                 else ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
             onDismiss = onDismiss,
-            onAction = onViewOutput ?: onClose,
-            afterAction = if (onViewOutput == null) null else {
+            onAction = primary,
+            afterAction = if (onViewOutput == null || onKill == null) null else {
                 {
                     CompactTextButton(
-                        onClick = onClose,
+                        onClick = onKill,
                         modifier = Modifier.fillMaxWidth(),
                         colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                    ) { Text(label, Modifier.weight(1f)) }
+                    ) { Text("Kill terminal", Modifier.weight(1f)) }
                 }
             },
         ) {
-            val intentName = opening.interaction.session.terminalIntentTitle().trim()
-            val fallbackTitle = "Terminal #$sessionId"
-            val menuTitle = if (intentName.isEmpty() || intentName == fallbackTitle) fallbackTitle else "$intentName (#$sessionId)"
-            Text(
-                menuTitle, Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Text(preview.title, style = MaterialTheme.typography.titleSmall)
+            preview.metadataLines.forEach { line ->
+                Text(line, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            Text(preview.command, style = MaterialTheme.typography.bodySmall, fontFamily = browserMonospaceFontFamily())
         }
     }
 
@@ -270,19 +280,12 @@ private class ComposeSessionSidebarRenderer(
         val origin = opening.original.opening.interaction
         val mayRestore = LocalSidebarFocusRestoreAllowed.current
         restoration.Track(opening, placement.fallback, mayRestore) {
-            origin.isPlaced && !origin.session.completed.value &&
-                opening.agent.shellSessions.activeSessions.value[origin.session.sessionId] === origin.session
+            origin.isPlaced && origin.session.id in opening.agent.terminals.terminals.value
         }
         ComposeTerminalOutput(
-            placement, origin.session.terminalIntentTitle(), origin.session.arguments.cmd, output,
+            placement, origin.session.terminalIntentTitle(), origin.session.command, output,
             dismissLabel = if (opening.returnToMenu) "Back" else "Dismiss",
             onBack = onBack,
         )
-    }
-}
-
-private class ComposeSidebarShellListScope(private val original: androidx.compose.foundation.lazy.LazyListScope) : SidebarShellListScope {
-    override fun Rows(sessions: List<AgentShellSession>, content: @Composable (AgentShellSession) -> Unit) {
-        original.items(sessions.size, { sessions[it].sessionId }) { content(sessions[it]) }
     }
 }

@@ -24,8 +24,8 @@ import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
-import io.github.stream29.kodex.app.agent.contract.AgentShellSession
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
+import io.github.stream29.kodex.app.agent.contract.AgentTerminal
+import io.github.stream29.kodex.app.agent.contract.AgentTerminalRegistry
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.faketest.startFakeRpcFrontendFixture as startRpcFrontendFixture
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntry
@@ -50,16 +50,20 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestionOption
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
-import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.utils.shellclient.Shell
 import io.github.stream29.kodex.utils.shellclient.ShellType
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.transformWhile
 import kotlinx.io.files.Path
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
@@ -68,6 +72,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.test.assertSame
 import kotlin.math.roundToInt
+import kotlin.time.Instant
 
 private const val TestCollapsedButtonColumns: Int = SessionSidebarCollapsedButtonColumns
 private const val TestCollapsedButtonRows: Int = SessionSidebarCollapsedButtonRows
@@ -78,21 +83,11 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
         val tail = "retained tail\n".encodeToByteArray()
         val omitted = 1234uL
         val total = head.size.toULong() + omitted + tail.size.toULong()
-        val session = TestAgentShellSession(7, "test command").apply {
-            read = { offset, _ ->
-                when (offset) {
-                    0uL -> StdoutSlice(head, tail, omitted, 0uL, total, total)
-                    total -> StdoutSlice(byteArrayOf(), byteArrayOf(), 0uL, total, total, total)
-                    else -> error("Unexpected output cursor $offset")
-                }
-            }
-            exitCode.value = 0
-            completed.value = true
+        val session = TestTerminal(7, "test command").apply {
+            retainedSlice = StdoutSlice(head, tail, omitted, 0uL, total, total)
+            lifecycle.value = TerminalLifecycle.Exited(0)
         }
-        val registry = object : AgentShellSessionRegistry {
-            override val activeSessions = MutableStateFlow<Map<Int, AgentShellSession>>(mapOf(7 to session))
-        }
-        val reader = TerminalOutputReader(session, registry)
+        val reader = TerminalOutputReader(session)
         runMosaicTest {
             setContentAndSnapshot {
                 WithMosaicComponentRenderers {
@@ -117,16 +112,11 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
             val fixture = startRpcFrontendFixture(this)
             try {
                 val real = requireNotNull(fixture.create().rootAgent.value)
-                val session = TestAgentShellSession(7, "long test command " + "argument ".repeat(15), "读取输出 🧪")
-                var source = (1..64).joinToString("") { "sample $it 界界 ${"cell".repeat(13)}\n" }.encodeToByteArray()
-                session.read = { offset, limit ->
-                    val start = offset.toInt()
-                    val end = minOf(source.size, start + limit.toInt())
-                    StdoutSlice(source.copyOfRange(start, end), byteArrayOf(), 0u, offset, end.toULong(), source.size.toULong())
-                }
-                val registry = MutableStateFlow<Map<Int, AgentShellSession>>(mapOf(7 to session))
+                val session = TestTerminal(7, "long test command " + "argument ".repeat(15), "读取输出 🧪")
+                session.output.value = (1..64).joinToString("") { "sample $it 界界 ${"cell".repeat(13)}\n" }.encodeToByteArray()
+                val registry = MutableStateFlow(terminalMap(session))
                 val agent = object : AgentViewModel by real {
-                    override val shellSessions = object : AgentShellSessionRegistry { override val activeSessions = registry }
+                    override val terminals = object : AgentTerminalRegistry { override val terminals = registry }
                 }
                 var fallback = 0
                 runMosaicTest {
@@ -153,9 +143,12 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                         }
                     }
                     val menu = awaitSnapshotContaining("View output")
-                    assertTrue("读取输出" in menu && "(#7)" in menu, menu)
-                    assertTrue("Close session" in menu, menu)
-                    assertFalse("long test command" in menu, menu)
+                    assertTrue("读取输出" in menu, menu)
+                    if (columns >= 70) {
+                        assertTrue("Terminal: ${session.id.value}" in menu, menu)
+                        assertTrue("Environment: ${session.environmentName}" in menu, menu)
+                        assertTrue("Kill terminal" in menu, menu)
+                    }
                     assertEquals(0, session.readCount)
                     sendKeyEvent(KeyboardEvent(13))
                     val latest = awaitSnapshotContaining("cell")
@@ -177,15 +170,17 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                     assertEquals(stopped, session.readCount)
                     sendKeyEvent(KeyboardEvent(13))
                     awaitSnapshotContaining("读取输出")
-                    source += "FINAL🙂\n".encodeToByteArray()
-                    session.exitCode.value = 23
-                    session.completed.value = true
+                    session.output.value += "FINAL🙂\n".encodeToByteArray()
+                    session.lifecycle.value = TerminalLifecycle.Exited(23)
                     val completed = awaitSnapshotContaining("Exit code 23")
                     assertTrue("FINAL" in completed, completed)
                     assertTrue("读取输出" in completed, completed)
                     sendKeyEvent(KeyboardEvent(27))
+                    val recent = awaitSnapshotContaining("View output")
+                    assertFalse("Kill terminal" in recent, recent)
+                    registry.value = emptyMap()
                     awaitSnapshotContaining("fixture sidebar")
-                    assertEquals(1, fallback)
+                    assertEquals(0, fallback)
                     assertEquals(0, session.closeCount)
                 }
             } finally { fixture.closeAndJoin() }
@@ -196,16 +191,11 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
         val fixture = startRpcFrontendFixture(this)
         try {
             val real = requireNotNull(fixture.create().rootAgent.value)
-            val session = TestAgentShellSession(9, "echo direct", "Direct inspector")
-            val payload = "tui direct output\n".encodeToByteArray()
-            session.read = { offset, limit ->
-                val start = offset.toInt()
-                val end = minOf(payload.size, start + limit.toInt())
-                StdoutSlice(payload.copyOfRange(start, end), byteArrayOf(), 0u, offset, end.toULong(), payload.size.toULong())
-            }
-            val registry = MutableStateFlow<Map<Int, AgentShellSession>>(mapOf(9 to session))
+            val session = TestTerminal(9, "echo direct", "Direct inspector")
+            session.output.value = "tui direct output\n".encodeToByteArray()
+            val registry = MutableStateFlow(terminalMap(session))
             val agent = object : AgentViewModel by real {
-                override val shellSessions = object : AgentShellSessionRegistry { override val activeSessions = registry }
+                override val terminals = object : AgentTerminalRegistry { override val terminals = registry }
             }
             var fallback = 0
             runMosaicTest {
@@ -246,16 +236,16 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                 }
                 val initial = awaitSnapshotContaining("● Direct inspector")
                 assertFalse("tui direct output" in initial, initial)
-                sendMouseEvent(MouseEvent(x = 4, y = 1, type = MouseEvent.Type.Press, button = MouseEvent.Button.Left))
-                sendMouseEvent(MouseEvent(x = 4, y = 1, type = MouseEvent.Type.Release, button = MouseEvent.Button.Left))
+                sendMouseEvent(MouseEvent(x = 4, y = 2, type = MouseEvent.Type.Press, button = MouseEvent.Button.Left))
+                sendMouseEvent(MouseEvent(x = 4, y = 2, type = MouseEvent.Type.Release, button = MouseEvent.Button.Left))
                 val opened = awaitSnapshotContaining("tui direct output")
                 assertTrue("Dismiss" in opened, opened)
-                assertFalse("Close session" in opened, opened)
+                assertFalse("Kill terminal" in opened, opened)
                 assertEquals(0, session.closeCount)
                 sendKeyEvent(KeyboardEvent(27))
                 val dismissed = awaitSnapshotContaining("● Direct inspector")
                 assertFalse("tui direct output" in dismissed, dismissed)
-                assertFalse("Close session" in dismissed, dismissed)
+                assertFalse("Kill terminal" in dismissed, dismissed)
                 assertEquals(0, fallback)
                 assertEquals(0, session.closeCount)
             }
@@ -324,13 +314,13 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
         }
     }
 
-    test("terminalSessionMenuClosesItsSession") {
-        val session = TestAgentShellSession()
+    test("running terminal menu kills its terminal") {
+        val session = TestTerminal()
         runMosaicTest {
             setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                 val anchor = rememberTuiPopupAnchor()
-                TuiPopupHost(modifier = Modifier.width(28).height(5)) {
+                TuiPopupHost(modifier = Modifier.width(48).height(12)) {
                     Text("terminal", modifier = Modifier.tuiPopupAnchor(anchor))
                     SidebarShellMenuContent(
                         opening = mosaicShellMenu(
@@ -346,7 +336,7 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                 }
             }
             }
-            awaitSnapshotContaining("Close session")
+            awaitSnapshotContaining("Kill terminal")
 
             sendKeyEvent(KeyboardEvent(codepoint = 13))
             awaitSnapshot()
@@ -355,17 +345,17 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
         assertEquals(1, session.closeCount)
     }
 
-    test("terminalSessionRowsUseDistinctSingleLineBulletsWithoutIds") {
+    test("terminal rows show names, ref, and environment without the command") {
         runMosaicTest {
             setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                TuiPopupHost(modifier = Modifier.width(12).height(4)) {
-                    val renderer = rememberMosaicSidebarOverlayRenderer(12, 1)
-                    Column(modifier = Modifier.width(12)) {
+                TuiPopupHost(modifier = Modifier.width(48).height(4)) {
+                    val renderer = rememberMosaicSidebarOverlayRenderer(48, 1)
+                    Column(modifier = Modifier.width(48)) {
                         ShellSessionSidebarContent(
                             side = SessionSidebarSide.Left,
-                            session = TestAgentShellSession(
-                                sessionId = 41,
+                            session = TestTerminal(
+                                index = 41,
                                 command = "command-one",
                                 name = "first",
                             ),
@@ -373,8 +363,8 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                         )
                         ShellSessionSidebarContent(
                             side = SessionSidebarSide.Left,
-                            session = TestAgentShellSession(
-                                sessionId = 42,
+                            session = TestTerminal(
+                                index = 42,
                                 command = "command-two",
                                 name = "abcdefghijklmnop",
                             ),
@@ -387,28 +377,25 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
 
             val snapshot = awaitSnapshot()
             assertTrue("● first" in snapshot, snapshot)
-            assertTrue("● abcdefg..." in snapshot, snapshot)
-            assertFalse("41" in snapshot, snapshot)
-            assertFalse("42" in snapshot, snapshot)
+            assertTrue("● abcdefghijklmnop" in snapshot, snapshot)
+            assertTrue(TestTerminal(41).id.value in snapshot, snapshot)
+            assertTrue(TestTerminal(42).id.value in snapshot, snapshot)
+            assertTrue("Fixture environment" in snapshot, snapshot)
             assertFalse("command-" in snapshot, snapshot)
             assertEquals(2, snapshot.lines().count { line -> "● " in line }, snapshot)
         }
     }
 
     test("terminal hover shows the registered name and complete command without optional metadata") {
-        val session = TestAgentShellSession(
-            sessionId = 42,
+        val session = TestTerminal(
+            index = 42,
             command = "echo first\necho second",
             name = "Inspect command output",
         )
-        val registry = object : AgentShellSessionRegistry {
-            override val activeSessions = MutableStateFlow<Map<Int, AgentShellSession>>(mapOf(42 to session))
-        }
-        session.read = { offset, _ -> StdoutSlice(byteArrayOf(), byteArrayOf(), 0u, offset, offset, offset) }
         runMosaicTest {
             setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
-                TuiPopupHost(modifier = Modifier.width(40).height(8)) {
+                TuiPopupHost(modifier = Modifier.width(64).height(14)) {
                     val anchor = rememberTuiPopupAnchor()
                     Text("● echo...", modifier = Modifier.tuiPopupAnchor(anchor))
                     val request = remember(anchor) {
@@ -420,10 +407,8 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                     }
                     SidebarShellHoverContent(
                         interaction = remember(request) { mosaicShellHover(request) },
-                        registry = registry,
-                        renderer = rememberMosaicSidebarOverlayRenderer(30, 7),
+                        renderer = rememberMosaicSidebarOverlayRenderer(52, 13),
                         onHoverChanged = {},
-                        onDismiss = {},
                     )
                 }
             }
@@ -431,48 +416,32 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
 
             val snapshot = awaitSnapshotContaining("echo second")
             assertTrue("Inspect command output" in snapshot, snapshot)
-            assertTrue("Terminal #42" in snapshot, snapshot)
+            assertTrue("Terminal: ${session.id.value}" in snapshot, snapshot)
             assertTrue("echo first" in snapshot, snapshot)
-            assertFalse("Workdir:" in snapshot, snapshot)
+            assertTrue("Environment: ${session.environmentName}" in snapshot, snapshot)
+            assertTrue("Workdir: /work" in snapshot, snapshot)
             assertFalse("Shell:" in snapshot, snapshot)
         }
     }
 
     test("terminal hover starts after its delay and shows metadata, full command and growing output") {
-        val session = TestAgentShellSession(
-            sessionId = 42, command = "echo first\necho second", name = "Live terminal",
+        val session = TestTerminal(
+            index = 42, command = "echo first\necho second", name = "Live terminal",
             workdir = "/tmp/example", shell = "/bin/bash",
         )
-        val registry = object : AgentShellSessionRegistry {
-            override val activeSessions = MutableStateFlow<Map<Int, AgentShellSession>>(mapOf(42 to session))
-        }
         val newest = "first line\nnew line\n".encodeToByteArray()
-        var source = "first line\n".encodeToByteArray()
-        var blocked by mutableStateOf(false)
-        var released by mutableStateOf(false)
-        var dismissed by mutableStateOf(false)
-        session.read = { offset, limit ->
-            if (offset == newest.size.toULong()) {
-                blocked = true
-                try { awaitCancellation() } finally { released = true }
-            }
-            val start = offset.toInt()
-            val end = minOf(source.size, start + limit.toInt())
-            StdoutSlice(source.copyOfRange(start, end), byteArrayOf(), 0u, offset, end.toULong(), source.size.toULong())
-        }
+        session.output.value = "first line\n".encodeToByteArray()
         runMosaicTest {
             val initial = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     val anchor = rememberTuiPopupAnchor()
                     val request = remember(anchor) { ShellSessionInteractionRequest(SessionSidebarSide.Left, session, anchor) }
                     TuiPopupHost(Modifier.width(80).height(16)) {
-                        Text("sidebar blocked=$blocked dismissed=$dismissed released=$released", Modifier.tuiPopupAnchor(anchor))
+                        Text("sidebar", Modifier.tuiPopupAnchor(anchor))
                         SidebarShellHoverContent(
                             interaction = remember(request) { mosaicShellHover(request) },
-                            registry = registry,
                             renderer = rememberMosaicSidebarOverlayRenderer(64, 15),
                             onHoverChanged = {},
-                            onDismiss = { dismissed = true },
                         )
                     }
                 }
@@ -480,16 +449,15 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
             assertFalse("echo second" in initial, initial)
             assertEquals(0, session.readCount)
             val snapshot = awaitSnapshotContaining("first line")
-            listOf("Live terminal", "Terminal #42", "Workdir: /tmp/example", "Shell: /bin/bash", "echo first", "echo second")
+            listOf("Live terminal", "Terminal: ${session.id.value}", "Environment: ${session.environmentName}",
+                "Workdir: /tmp/example", "Shell: /bin/bash", "echo first", "echo second")
                 .forEach { assertTrue(it in snapshot, snapshot) }
-            source = newest
+            session.output.value = newest
             val updated = awaitSnapshotContaining("new line")
             assertTrue("Reading output" !in updated, updated)
-            awaitSnapshotContaining("blocked=true")
-            session.exitCode.value = 0
-            session.completed.value = true
-            val hidden = awaitSnapshotContaining("dismissed=true released=true")
-            assertFalse("Live terminal" in hidden, hidden)
+            session.lifecycle.value = TerminalLifecycle.Exited(0)
+            val recent = awaitSnapshotContaining("Status: exit 0")
+            assertTrue("Live terminal" in recent && "new line" in recent, recent)
         }
         assertEquals(0, session.closeCount)
     }
@@ -940,19 +908,17 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
         )
     }
 
-    test("two sidebars borrow one registry and independently hide completed processes") {
+    test("two sidebars group Running and Recent without losing terminal refs") {
         val fixture = startRpcFrontendFixture(this)
         try {
             val real = requireNotNull(fixture.create().rootAgent.value)
-            val first = TestAgentShellSession(1, "raw first", "first")
-            val second = TestAgentShellSession(2, "raw second", "second")
-            val retained = TestAgentShellSession(3, "raw retained", "retained").apply { completed.value = true }
-            val sessions = MutableStateFlow<Map<Int, AgentShellSession>>(
-                linkedMapOf(2 to second, 3 to retained, 1 to first),
-            )
+            val first = TestTerminal(1, "raw first", "first")
+            val second = TestTerminal(2, "raw second", "second")
+            val retained = TestTerminal(3, "raw retained", "retained").apply { lifecycle.value = TerminalLifecycle.Killed }
+            val sessions = MutableStateFlow(terminalMap(second, retained, first))
             val agent = object : AgentViewModel by real {
-                override val shellSessions = object : AgentShellSessionRegistry {
-                    override val activeSessions: StateFlow<Map<Int, AgentShellSession>> = sessions
+                override val terminals = object : AgentTerminalRegistry {
+                    override val terminals = sessions
                 }
             }
             runMosaicTest {
@@ -961,11 +927,11 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                     Row {
                         SessionSidebar(
                             SessionSidebarSide.Left, SidebarContent.TerminalSessions, agent,
-                            28, 6, {}, {}, {},
+                            44, 10, {}, {}, {},
                         )
                         SessionSidebar(
                             SessionSidebarSide.Right, SidebarContent.TerminalSessions, agent,
-                            28, 6, {}, {}, {},
+                            44, 10, {}, {}, {},
                         )
                     }
                 }
@@ -973,35 +939,33 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                 val both = awaitSnapshotContaining("second")
                 assertEquals(2, Regex("● first").findAll(both).count(), both)
                 assertEquals(2, Regex("● second").findAll(both).count(), both)
-                assertTrue(both.indexOf("● first") < both.indexOf("● second"), both)
-                assertFalse("retained" in both, both)
-                first.completed.value = true
-                var hidden = awaitSnapshot()
-                repeat(5) { if ("● first" in hidden) hidden = awaitSnapshot() }
-                assertFalse("● first" in hidden, hidden)
-                assertEquals(2, Regex("● second").findAll(hidden).count(), hidden)
+                assertTrue(both.indexOf("● second") < both.indexOf("● first"), both)
+                assertTrue("Running" in both && "Recent" in both && "[killed] retained" in both, both)
+                first.lifecycle.value = TerminalLifecycle.Exited(7)
+                val recent = awaitSnapshotContaining("[exit 7] first")
+                assertEquals(2, Regex("● second").findAll(recent).count(), recent)
             }
             // UI filtering and unmounting do not delete/close execution-owned registry entries.
             assertEquals(3, sessions.value.size)
-            assertSame(first, sessions.value[1])
+            assertSame(first, sessions.value[first.id])
             assertEquals(0, first.closeCount)
             assertEquals(0, second.closeCount)
             assertEquals(0, retained.closeCount)
         } finally { fixture.closeAndJoin() }
     }
 
-    test("an open Shell menu acts on its captured handle even when an equal id is replaced") {
-        val captured = TestAgentShellSession(7, "old")
-        val replacement = TestAgentShellSession(7, "new")
-        var selected: AgentShellSession by mutableStateOf(captured)
+    test("an open terminal menu acts on its captured handle, not a newly selected ref") {
+        val captured = TestTerminal(7, "old")
+        val replacement = TestTerminal(8, "new")
+        var selected: AgentTerminal by mutableStateOf(captured)
         var menuOpen by mutableStateOf(true)
         runMosaicTest {
             setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                 val anchor = rememberTuiPopupAnchor()
                 val request = remember(anchor) { ShellSessionMenuRequest(captured, anchor, null) }
-                TuiPopupHost(Modifier.width(28).height(5)) {
-                    Text("${selected.arguments.cmd} menu=$menuOpen", Modifier.tuiPopupAnchor(anchor))
+                TuiPopupHost(Modifier.width(48).height(12)) {
+                    Text("${selected.command} menu=$menuOpen", Modifier.tuiPopupAnchor(anchor))
                     SidebarShellMenuContent(
                         opening = if (menuOpen) mosaicShellMenu(request) else null,
                         renderer = rememberMosaicSidebarOverlayRenderer(0, 0),
@@ -1010,7 +974,7 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                 }
             }
             }
-            awaitSnapshotContaining("Close session")
+            awaitSnapshotContaining("Kill terminal")
             selected = replacement
             awaitSnapshot()
             sendKeyEvent(KeyboardEvent(13))
@@ -1020,8 +984,8 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
         assertEquals(0, replacement.closeCount)
     }
 
-    test("completion dismisses a captured Shell menu without executing Close") {
-        val session = TestAgentShellSession()
+    test("completion removes Kill without dismissing the retained output menu") {
+        val session = TestTerminal()
         var dismissals = 0
         var menuOpen by mutableStateOf(true)
         runMosaicTest {
@@ -1029,11 +993,12 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                 val anchor = rememberTuiPopupAnchor()
                 val request = remember(anchor) { ShellSessionMenuRequest(session, anchor, null) }
-                TuiPopupHost(Modifier.width(28).height(5)) {
+                TuiPopupHost(Modifier.width(48).height(12)) {
                     Text("terminal menu=$menuOpen", Modifier.tuiPopupAnchor(anchor))
                     SidebarShellMenuContent(
                         opening = if (menuOpen) mosaicShellMenu(request) else null,
                         renderer = rememberMosaicSidebarOverlayRenderer(0, 0),
+                        onViewOutput = {},
                         onDismiss = {
                             dismissals++
                             menuOpen = false
@@ -1042,40 +1007,60 @@ val sessionSidebarTest by testSuite(compartment = { TestCompartment.RealTime }) 
                 }
             }
             }
-            awaitSnapshotContaining("Close session")
-            session.completed.value = true
-            val hidden = awaitSnapshotContaining("menu=false")
-            assertFalse("Close session" in hidden, hidden)
+            awaitSnapshotContaining("Kill terminal")
+            session.lifecycle.value = TerminalLifecycle.Killed
+            val retained = awaitSnapshotContaining("Status: killed")
+            assertTrue("View output" in retained, retained)
+            assertFalse("Kill terminal" in retained, retained)
         }
-        assertEquals(1, dismissals)
+        assertEquals(0, dismissals)
         assertEquals(0, session.closeCount)
     }
 }
 
-private class TestAgentShellSession(
-    override val sessionId: Int = 1,
-    command: String = "sleep 1",
-    name: String = "Run terminal fixture",
+private class TestTerminal(
+    index: Int = 1,
+    override val command: String = "sleep 1",
+    override val name: String = "Run terminal fixture",
     workdir: String? = null,
-    shell: String? = null,
-) : AgentShellSession {
-    override val arguments: SpawnTerminalArguments =
-        SpawnTerminalArguments(cmd = command, name = name, timeout = 0, notifyOnExit = false, workdir = workdir, shell = shell)
-    override val completed = MutableStateFlow(false)
-    override val exitCode = MutableStateFlow<Int?>(null)
-    var read: suspend (ULong, UInt) -> StdoutSlice = { _, _ -> error("Unexpected shell read") }
+    override val shell: String? = null,
+) : AgentTerminal {
+    override val id = EnvironmentTerminalRef("${('A' + index / 4)}${"AQgw"[index % 4]}${"A".repeat(20)}")
+    override val createdAt = Instant.fromEpochMilliseconds(index.toLong())
+    override val hardDeadlineAt: Instant? = null
+    override val environmentId = "fixture"
+    override val environmentName = "Fixture environment"
+    override val cwd = workdir ?: "/work"
+    override val lifecycle = MutableStateFlow<TerminalLifecycle>(TerminalLifecycle.Running)
+    val output = MutableStateFlow(ByteArray(0))
+    var retainedSlice: StdoutSlice? = null
     var readCount = 0
         private set
-    override suspend fun readOutput(offset: ULong, limit: UInt): StdoutSlice {
+    override fun followOutput(offset: ULong) = flow {
         readCount++
-        return read(offset, limit)
+        val custom = retainedSlice
+        if (custom != null) {
+            emit(EnvironmentTerminalOutputFrame(id, lifecycle.value, custom))
+        } else {
+            var cursor = offset
+            combine(output, lifecycle, ::Pair).transformWhile { (bytes, phase) ->
+                val end = bytes.size.toULong()
+                val slice = StdoutSlice(bytes.copyOfRange(cursor.toInt(), bytes.size), ByteArray(0), 0uL, cursor, end, end)
+                cursor = end
+                emit(EnvironmentTerminalOutputFrame(id, phase, slice))
+                phase == TerminalLifecycle.Running
+            }.collect { emit(it) }
+        }
     }
     var closeCount: Int = 0
 
-    override fun close() {
+    override fun kill() {
         closeCount += 1
     }
 }
+
+private fun terminalMap(vararg terminals: AgentTerminal): Map<EnvironmentTerminalRef, AgentTerminal> =
+    terminals.associateBy(AgentTerminal::id)
 
 private class TestHistoryIndexViewModel(
     entries: List<HistoryIndexEntry>,

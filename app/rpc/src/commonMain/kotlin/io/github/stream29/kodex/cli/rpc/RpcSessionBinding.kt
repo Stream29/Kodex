@@ -18,7 +18,7 @@ import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorag
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionsLoadState
+import io.github.stream29.kodex.app.agent.contract.AgentTerminalsLoadState
 import io.github.stream29.kodex.app.agent.contract.AgentTimelineControls
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.application.contract.TerminalSessionsRetry
@@ -38,13 +38,13 @@ import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.StreamingCursor
 import io.github.stream29.kodex.rpc.models.TurnControlRequests
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -69,7 +69,7 @@ internal interface SessionBindingActions {
     suspend fun submit(content: List<ContentItem>)
     suspend fun resume()
     suspend fun stop()
-    suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): StdoutSlice
+    fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame>
     suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef)
     suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long): AgentId
     suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult
@@ -83,8 +83,8 @@ public actual class RpcSessionBinding private constructor(
     public actual val latestIndex: StateFlow<Int>,
     private val agent: HttpBoundAgent,
     public actual val running: StateFlow<Boolean>,
-    public actual val environmentTerminals: StateFlow<Map<Int, EnvironmentTerminalSummary>>,
-    internal val environmentTerminalsLoadState: StateFlow<AgentShellSessionsLoadState>,
+    public actual val environmentTerminals: StateFlow<Map<EnvironmentTerminalRef, EnvironmentTerminalSummary>>,
+    internal val environmentTerminalsLoadState: StateFlow<AgentTerminalsLoadState>,
     public actual val settings: SuspendMutableStateFlow<KodexAgentSettings>,
     public actual val pendingSteer: StateFlow<List<AgentCommit.Steerable>>,
     internal val controls: StateFlow<ControlsSnapshot>,
@@ -126,8 +126,9 @@ public actual class RpcSessionBinding private constructor(
         command { actions.submit(content) }
     public actual suspend fun resume(): Unit = command { actions.resume() }
     public actual suspend fun stop(): Unit = command { actions.stop() }
-    public actual suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): StdoutSlice =
-        command(requiresCore = false) { actions.readEnvironmentTerminalOutput(ref, offset, limit) }
+    public actual fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame> = flow {
+        command(requiresCore = false) { actions.followEnvironmentTerminalOutput(ref, offset).collect { emit(it) } }
+    }
     public actual suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef): Unit =
         command(requiresCore = false) { actions.killEnvironmentTerminal(ref) }
     public actual suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult =
@@ -199,43 +200,35 @@ public actual class RpcSessionBinding private constructor(
             val core = httpBinding.core
             val storage = httpBinding.storage
             val latest = storage.latestIndexFlow
-            val terminals = MutableStateFlow<Map<Int, EnvironmentTerminalSummary>>(emptyMap())
-            val terminalIds = AgentTerminalIdAssigner()
-            val terminalsLoadState = MutableStateFlow<AgentShellSessionsLoadState>(AgentShellSessionsLoadState.Loading)
+            val terminals = MutableStateFlow<Map<EnvironmentTerminalRef, EnvironmentTerminalSummary>>(emptyMap())
+            val terminalsLoadState = MutableStateFlow<AgentTerminalsLoadState>(AgentTerminalsLoadState.Loading)
             val terminalRefresh = MutableStateFlow(0L)
-            val terminalObservation = object : TerminalSessionsRetry, StateFlow<AgentShellSessionsLoadState> by terminalsLoadState.asStateFlow() {
-                override fun retry(failure: AgentShellSessionsLoadState.Failed) {
+            val terminalObservation = object : TerminalSessionsRetry, StateFlow<AgentTerminalsLoadState> by terminalsLoadState.asStateFlow() {
+                override fun retry(failure: AgentTerminalsLoadState.Failed) {
                     if (owner.isActive && terminalsLoadState.value === failure) terminalRefresh.update { it + 1 }
                 }
             }
             val terminalRoute = GlobalBusinessRoutes.listEnvironmentTerminalsFlow
             val terminalStream = "Terminal Sessions for Agent #${agentId.value}"
             fun publishFailure(failure: Throwable) {
-                terminalsLoadState.value = AgentShellSessionsLoadState.Failed(
+                terminalsLoadState.value = AgentTerminalsLoadState.Failed(
                     failure.businessDetailOr("Could not load $terminalStream (${terminalRoute.id} ${terminalRoute.pathTemplate})."),
                 )
             }
             CoroutineScope(scope.coroutineContext + terminalOwner).launch {
                 terminalRefresh.collectLatest {
-                    terminalsLoadState.value = AgentShellSessionsLoadState.Loading
-                    var loaded = false
+                    terminalsLoadState.value = AgentTerminalsLoadState.Loading
                     resilientRpcFlow(
                         terminalStream,
-                        {
-                            flow {
-                                if (!loaded) emit(global.listEnvironmentTerminals(agentId = agentId))
-                                global.listEnvironmentTerminalsFlow(agentId = agentId).collect { emit(it) }
-                            }
-                        },
+                        { global.listEnvironmentTerminalsFlow(agentId = agentId) },
                         reconnectNotifications,
                         route = terminalRoute,
                         retry = Throwable::isRetryableRpcRead,
                         onInterrupted = { failure, retry -> if (!retry) publishFailure(failure) },
                         onSustained = ::publishFailure,
                     ).collect {
-                        terminals.value = terminalIds.assign(it)
-                        loaded = true
-                        terminalsLoadState.value = AgentShellSessionsLoadState.Ready
+                        terminals.value = it.associateBy(EnvironmentTerminalSummary::ref)
+                        terminalsLoadState.value = AgentTerminalsLoadState.Loaded
                     }
                 }
             }
@@ -243,8 +236,8 @@ public actual class RpcSessionBinding private constructor(
                 override suspend fun submit(content: List<ContentItem>) = httpBinding.submit(content)
                 override suspend fun resume() = httpBinding.resume()
                 override suspend fun stop() = httpBinding.stop()
-                override suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt) =
-                    global.readEnvironmentTerminalOutput(ref, offset, limit)
+                override fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong) =
+                    global.followEnvironmentTerminalOutput(ref, offset)
                 override suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef) =
                     global.killEnvironmentTerminal(ref)
                 override suspend fun forkHistory(untilExclusive: Int, selectedCacheNonce: Long) =
@@ -285,26 +278,6 @@ public actual class RpcSessionBinding private constructor(
 
     }
 }
-
-internal class AgentTerminalIdAssigner {
-    private val idsByRef = linkedMapOf<EnvironmentTerminalRef, Int>()
-    private var nextId = 1
-
-    fun assign(summaries: List<EnvironmentTerminalSummary>): Map<Int, EnvironmentTerminalSummary> {
-        val sorted = summaries.sortedWith(compareBy<EnvironmentTerminalSummary> { it.createdAt }.thenBy { it.ref.value })
-        val liveRefs = sorted.mapTo(HashSet(sorted.size)) { it.ref }
-        idsByRef.keys.retainAll(liveRefs)
-        return linkedMapOf<Int, EnvironmentTerminalSummary>().apply {
-            for (summary in sorted) {
-                val id = idsByRef.getOrPut(summary.ref) { nextId++ }
-                put(id, summary)
-            }
-        }
-    }
-}
-
-internal fun List<EnvironmentTerminalSummary>.toAgentTerminalMap(): Map<Int, EnvironmentTerminalSummary> =
-    AgentTerminalIdAssigner().assign(this)
 
 private suspend fun <R> runSessionCommand(
     owner: Job,

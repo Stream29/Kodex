@@ -56,11 +56,11 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusiness
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionRequest
 import io.github.stream29.kodex.rpc.models.ReconfigureAgentExecutionResult
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
@@ -132,7 +132,7 @@ public expect class RpcSessionBinding {
     public val turnState: StateFlow<TurnState>
     public val state: StateFlow<AgentStateSnapshot>
     public val running: StateFlow<Boolean>
-    public val environmentTerminals: StateFlow<Map<Int, EnvironmentTerminalSummary>>
+    public val environmentTerminals: StateFlow<Map<EnvironmentTerminalRef, EnvironmentTerminalSummary>>
     public val settings: SuspendMutableStateFlow<KodexAgentSettings>
     public val pendingSteer: StateFlow<List<AgentCommit.Steerable>>
     public val tokenCount: StateFlow<LlmRequestMeta?>
@@ -143,7 +143,7 @@ public expect class RpcSessionBinding {
     public suspend fun submit(content: List<ContentItem>): Unit
     public suspend fun resume(): Unit
     public suspend fun stop(): Unit
-    public suspend fun readEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt): StdoutSlice
+    public fun followEnvironmentTerminalOutput(ref: EnvironmentTerminalRef, offset: ULong): Flow<EnvironmentTerminalOutputFrame>
     public suspend fun killEnvironmentTerminal(ref: EnvironmentTerminalRef): Unit
     public suspend fun reconfigureExecution(request: ReconfigureAgentExecutionRequest): ReconfigureAgentExecutionResult
     public suspend fun renameSession(name: String): Unit

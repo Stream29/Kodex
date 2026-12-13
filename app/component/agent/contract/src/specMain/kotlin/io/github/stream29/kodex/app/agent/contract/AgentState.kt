@@ -1,63 +1,54 @@
 package io.github.stream29.kodex.app.agent.contract
 
-import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlin.time.Instant
 
-/**
- * Observable process handle safe for frontend presentation and cancellation.
- *
- * Borrowed from the exact Agent registry; unmounting a row/hover/menu does not close it.
- * Render [arguments] without consuming process output. [completed] hides an ongoing row
- * and dismisses its menu, but does not remove the raw registry entry.
- */
-public interface AgentShellSession : AutoCloseable {
-    public val sessionId: Int
-    public val arguments: SpawnTerminalArguments
-    public val exitCode: StateFlow<Int?>
-    public val completed: StateFlow<Boolean>
+/** A terminal borrowed from its owning Agent; observing it does not extend its lifetime. */
+public interface AgentTerminal {
+    public val id: EnvironmentTerminalRef
+    public val environmentId: String
+    public val environmentName: String
+    public val name: String
+    public val command: String
+    public val cwd: String
+    public val shell: String?
+    public val createdAt: Instant
+    public val hardDeadlineAt: Instant?
+    public val lifecycle: StateFlow<TerminalLifecycle>
 
-    /** Non-destructively reads this registration, in the caller's scope, without keeping it alive. */
-    public suspend fun readOutput(offset: ULong, limit: UInt): StdoutSlice
+    /** One ordered stream attempt starting at logical byte [offset]. */
+    public fun followOutput(offset: ULong = 0uL): Flow<EnvironmentTerminalOutputFrame>
 
-    /** Explicitly closes this captured process, never a newly selected Agent's process. */
-    override fun close(): Unit
+    /** Requests termination of this terminal if it is still running. */
+    public fun kill()
 }
 
 /** Auxiliary loading state for an Agent's terminal list; unknown/failed reads are never shown as empty. */
-public sealed interface AgentShellSessionsLoadState {
-    public data object Loading : AgentShellSessionsLoadState
-    public data object Ready : AgentShellSessionsLoadState
-    public data class Failed(public val detail: String) : AgentShellSessionsLoadState {
+public sealed interface AgentTerminalsLoadState {
+    public data object Loading : AgentTerminalsLoadState
+    public data object Loaded : AgentTerminalsLoadState
+    public data class Failed(public val detail: String) : AgentTerminalsLoadState {
         init {
-            require(detail.isNotBlank()) { "A shell sessions failure detail must not be blank." }
+            require(detail.isNotBlank()) { "A terminal list failure detail must not be blank." }
         }
     }
 }
 
-private val DefaultReadyShellSessionsLoadState: StateFlow<AgentShellSessionsLoadState> =
-    MutableStateFlow<AgentShellSessionsLoadState>(AgentShellSessionsLoadState.Ready).asStateFlow()
+private val DefaultLoadedTerminalsState: StateFlow<AgentTerminalsLoadState> =
+    MutableStateFlow<AgentTerminalsLoadState>(AgentTerminalsLoadState.Loaded).asStateFlow()
 
-/**
- * Stable handle exposing only the process sessions owned by one Agent.
- *
- * The underlying shell client and its execution methods remain private.
- * History and both sidebars borrow this same handle; each renderer may keep its own
- * focus/scroll/hover state, not another process registry. Ongoing lists filter completed
- * entries and sort by [AgentShellSession.sessionId].
- */
-public interface AgentShellSessionRegistry {
-    /**
-     * Raw active-session registry, including completed sessions retained by the
-     * execution layer for final output reads.
-     */
-    public val activeSessions: StateFlow<Map<Int, AgentShellSession>>
+public interface AgentTerminalRegistry {
+    /** Running and retained terminal entries for this Agent, keyed by global reference. */
+    public val terminals: StateFlow<Map<EnvironmentTerminalRef, AgentTerminal>>
 
-    /** Auxiliary loading state for [activeSessions]; defaults to [AgentShellSessionsLoadState.Ready]. */
-    public val loadState: StateFlow<AgentShellSessionsLoadState>
-        get() = DefaultReadyShellSessionsLoadState
+    public val loadState: StateFlow<AgentTerminalsLoadState>
+        get() = DefaultLoadedTerminalsState
 }
 
 /**

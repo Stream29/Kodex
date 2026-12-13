@@ -1,4 +1,4 @@
 package io.github.stream29.kodex.backend
 
 /** Business compatibility is independent of application releases and transport handshakes. */
-public const val BackendBusinessProtocol: String = "0.16.0"
+public const val BackendBusinessProtocol: String = "0.17.0"

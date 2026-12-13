@@ -96,10 +96,10 @@ private class MosaicAgentPageScope(
     private val providerSelectionRequired: Boolean,
 ) : AgentPageRenderScope {
     @Composable
-    override fun History(viewModel: AgentHistoryViewModel, shellSessions: AgentShellSessionRegistry, canEdit: Boolean) {
+    override fun History(viewModel: AgentHistoryViewModel, canEdit: Boolean) {
         Box(Modifier.width(columns).height(layout.historyRows)) {
             AgentHistoryView(
-                model = viewModel, shellSessions = shellSessions, viewState = historyViewState,
+                model = viewModel, viewState = historyViewState,
                 onOpenEntryContextMenu = if (canEdit) onOpenHistoryEntryContextMenu else null,
             )
         }

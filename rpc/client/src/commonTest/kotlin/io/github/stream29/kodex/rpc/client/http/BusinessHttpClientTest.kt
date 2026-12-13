@@ -219,7 +219,7 @@ class BusinessHttpClientTest {
                 4 -> routes.turnErrors.relativePath to ""
                 else -> error("Cold live error tap must not replay or automatically reconnect")
             }
-            assertEquals("0.16.0", request.protocol)
+            assertEquals("0.17.0", request.protocol)
             assertEquals("$BusinessHttpPrefix${path.replace("{agentId}", "37")}", request.target)
             assertNull(request.commandNonce)
             reply(request, frame, contentType = BusinessSseContentType, split = 1)
@@ -250,7 +250,7 @@ class BusinessHttpClientTest {
                 else -> error("Unexpected reconnect")
             }
             val cursor = start.copy(offset = offset)
-            assertEquals("0.16.0", req.protocol)
+            assertEquals("0.17.0", req.protocol)
             assertEquals("/api/agents/37/streaming-content", req.target)
             assertEquals(cursor, BusinessJson.decode(StreamingCursor.serializer(), checkNotNull(req.body)))
             assertNull(req.commandNonce)
@@ -273,7 +273,7 @@ class BusinessHttpClientTest {
         val route = StatelessAgentRoutes.resume
         val command = TurnControlRequests.AtEpoch("stable-command", RevertClock(13))
         val script = Script { n, req ->
-            assertEquals("0.16.0", req.protocol)
+            assertEquals("0.17.0", req.protocol)
             assertEquals("/api/agents/37/turn/resume", req.target)
             assertEquals(command, BusinessJson.decode(route.requestSerializer, checkNotNull(req.body)))
             assertTrue(req.nonReplayable)

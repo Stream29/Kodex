@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageCommitHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemViewModel
@@ -71,7 +70,6 @@ public interface HistoryItemRenderer : HistoryContentRenderer {
     /** A non-null collapse callback mounts the event with externally controlled expanded=true. */
     @Composable public fun Event(
         event: AgentCommit, elapsed: Duration, onCollapse: (() -> Unit)?,
-        shellSessions: AgentShellSessionRegistry?,
     )
 }
 
@@ -85,5 +83,5 @@ public expect fun messageCommitMetadata(
 /** Reads the exact committed child, including WorkGroup children; no cache, I/O or owner disposal. */
 @Composable
 public expect fun HistoryItemContent(
-    item: HistoryItemViewModel, renderer: HistoryItemRenderer, shellSessions: AgentShellSessionRegistry? = null,
+    item: HistoryItemViewModel, renderer: HistoryItemRenderer,
 )

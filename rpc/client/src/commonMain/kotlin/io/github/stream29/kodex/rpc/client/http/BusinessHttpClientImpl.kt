@@ -100,7 +100,6 @@ internal class HttpBusinessClient(
     override fun <P, B, R> snapshots(route: BusinessHttpRoute<P, B, R>, parameters: P, body: B): Flow<R> {
         val finite = route.recovery == BusinessRecovery.FiniteStream
         val single = route.recovery == BusinessRecovery.SingleSnapshot
-        val callerResumes = single || route == StatelessAgentRoutes.streamingContent
         require(route.response == BusinessHttpResponse.Snapshot && (finite || single || route.recovery == BusinessRecovery.RefreshSnapshot))
         return flow {
             val prepared = prepare(route, parameters, body)
@@ -108,10 +107,9 @@ internal class HttpBusinessClient(
                 try {
                     stream(route, prepared, {}) { emit(it); !single }
                 } catch (failure: BusinessTransportUnavailable) {
-                    if (callerResumes) throw BusinessCallException(BusinessCallFailure.Transient, route.id, cause = failure)
-                    throw unconfirmedReply(route.id, failure).publicFailure()
+                    throw BusinessCallException(BusinessCallFailure.Transient, route.id, cause = failure)
                 } catch (failure: RejectedReply) {
-                    if (callerResumes && failure.transient && failure.error == null) {
+                    if (failure.transient && failure.error == null) {
                         throw failure.publicFailure(BusinessCallFailure.Transient)
                     }
                     throw failure.publicFailure()

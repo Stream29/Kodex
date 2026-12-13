@@ -17,7 +17,7 @@ import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.TurnError
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionsLoadState
+import io.github.stream29.kodex.app.agent.contract.AgentTerminalsLoadState
 import io.github.stream29.kodex.app.agent.contract.ResponseTpsSample
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.SubagentsSidebarState
@@ -53,7 +53,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.CliFrontendSettings
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
 import io.github.stream29.kodex.rpc.models.SubagentsSnapshot
@@ -165,7 +165,7 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
         val turnGate = http.gate(S.turnState.id)
         val controlsGate = http.gate(S.controlsSnapshot.id)
         val stateAtGate = http.gate(S.stateAt.id)
-        val g64Gate = http.gate("G64")
+        val terminalGate = http.gate("G71")
         val tokenGate = http.gate("A10:token")
         val sampleGate = http.gate("A10:sample")
         val askGate = http.gate("A10:ask")
@@ -230,10 +230,10 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 withTimeout(5.seconds) { tab.lifecycle.first { it == PersistedSessionLifecycleState.Open } }
 
                 // Core is ready while auxiliaries are still stalled: terminals stay Loading (never empty!), token is null.
-                assertEquals(AgentShellSessionsLoadState.Loading, agent.shellSessions.loadState.value)
+                assertEquals(AgentTerminalsLoadState.Loading, agent.terminals.loadState.value)
                 assertNull(agent.tokenCount.value)
                 withTimeout(5.seconds) {
-                    g64Gate.entered.await()
+                    terminalGate.entered.await()
                     tokenGate.entered.await()
                     sampleGate.entered.await()
                 }
@@ -244,16 +244,16 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 assertEquals(1, http.count("A10:settings"))
 
                 // Failing auxiliary reads must not invalidate or fail the tab.
-                http.failRoute("G64", IllegalStateException("terminals backend offline"))
+                http.failRoute("G71", IllegalStateException("terminals backend offline"))
                 http.failRoute("A10:token", IllegalStateException("token meta unavailable"))
                 http.failRoute("A10:sample", IllegalStateException("response sample unavailable"))
-                g64Gate.release.complete(Unit)
+                terminalGate.release.complete(Unit)
                 tokenGate.release.complete(Unit)
                 sampleGate.release.complete(Unit)
                 val failedTerminals = withTimeout(5.seconds) {
-                    agent.shellSessions.loadState.first { it is AgentShellSessionsLoadState.Failed }
+                    agent.terminals.loadState.first { it is AgentTerminalsLoadState.Failed }
                 }
-                assertIs<AgentShellSessionsLoadState.Failed>(failedTerminals)
+                assertIs<AgentTerminalsLoadState.Failed>(failedTerminals)
                 assertTrue("terminals backend offline" in failedTerminals.detail)
                 delay(40)
                 assertEquals(PersistedSessionLifecycleState.Open, tab.lifecycle.value)
@@ -261,10 +261,11 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 assertNull(agent.tokenCount.value)
                 assertNull(agent.latestResponseTpsSample.value)
                 assertEquals(AgentCoreSyncState.Ready, agent.coreSync.value)
-                http.clearFailure("G64")
-                assertIs<TerminalSessionsRetry>(agent.shellSessions.loadState).retry(failedTerminals)
-                withTimeout(5.seconds) { agent.shellSessions.loadState.first { it == AgentShellSessionsLoadState.Ready } }
-                assertEquals(2, http.count("G64"))
+                http.clearFailure("G71")
+                assertIs<TerminalSessionsRetry>(agent.terminals.loadState).retry(failedTerminals)
+                withTimeout(5.seconds) { agent.terminals.loadState.first { it == AgentTerminalsLoadState.Loaded } }
+                assertEquals(0, http.count("G64"))
+                assertEquals(2, http.count("G71"))
                 http.clearFailure("A10:token")
                 http.clearFailure("A10:sample")
                 val binding = assertIs<RpcAgentViewModel>(agent).binding
@@ -600,9 +601,8 @@ private class GatedSessionHttp(
         name = "watch",
         command = "echo hi",
         cwd = "/workspace",
-        status = EnvironmentTerminalStatus.Running,
+        lifecycle = TerminalLifecycle.Running,
         createdAt = ts,
-        updatedAt = ts,
     )
 
     private val gates = mutableMapOf<String, Gate>()
@@ -736,7 +736,7 @@ private class GatedSessionHttp(
                 subagentReads.update { it + (parameters as BusinessParameters.Agent).agentId }
                 SubagentsSnapshot(emptyList(), null)
             }
-            G.listEnvironmentTerminals.id -> listOf(terminalSummary)
+            G.listEnvironmentTerminals.id -> error("The frontend must bootstrap terminals with G71 only")
             S.submit.id -> TurnControlAccepted((body as TurnControlRequests.Submit).commandId)
             S.stateAt.id -> AgentStateSnapshot.AssistantFinal
             A.getWorkspace.id -> AgentCwd("local", "/workspace")
@@ -768,7 +768,7 @@ private class GatedSessionHttp(
         )
         if (isAgentStream) activeStreamsState.update { it + 1 }
         try {
-            if (route.id in setOf(S.headChanges.id, S.turnState.id, S.controlsSnapshot.id)) {
+            if (route.id in setOf(S.headChanges.id, S.turnState.id, S.controlsSnapshot.id, G.listEnvironmentTerminalsFlow.id)) {
                 enteredRoutesState.update { it + route.id }
                 if (route == S.headChanges) failNextHead?.let { failure ->
                     failNextHead = null

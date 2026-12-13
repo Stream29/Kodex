@@ -7,14 +7,16 @@ import io.github.stream29.kodex.app.application.contract.TerminalOutputPhase
 import io.github.stream29.kodex.app.application.contract.TerminalOutputState
 import io.github.stream29.kodex.cli.settings.SidebarContent
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexSide
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import kotlinx.coroutines.flow.StateFlow
 
 /** Placement only; character/pixel sizes remain renderer-local. */
 public enum class SessionSidebarSide { Left, Right }
 
-/** Captures the exact process handle, never a session-id lookup on another Agent. */
+/** Captures a terminal and its renderer-owned placement. */
 public interface SidebarShellInteraction {
-    public val session: AgentShellSession
+    public val session: AgentTerminal
     public val isPlaced: Boolean
 }
 
@@ -27,18 +29,38 @@ public interface SidebarShellRowInteraction : SidebarShellInteraction {
 public class SidebarShellMenuOpening(public val interaction: SidebarShellInteraction)
 
 /** Metadata and command captured from the exact Terminal registration. */
-public class SidebarShellPreview(
+public class SidebarTerminalPreview(
     public val title: String,
-    public val sessionId: Int,
-    public val workdir: String?,
+    public val id: EnvironmentTerminalRef,
+    public val environmentName: String,
+    public val lifecycle: TerminalLifecycle,
+    public val workdir: String,
     public val shell: String?,
     public val command: String,
 ) {
     public val metadataLines: List<String> = buildList {
-        val id = "Terminal #$sessionId"
-        if (title != id) add(id)
-        if (!workdir.isNullOrBlank()) add("Workdir: $workdir")
+        add("Terminal: ${id.value}")
+        add("Environment: $environmentName")
+        add("Status: ${lifecycle.sidebarStatusLabel()}")
+        add("Workdir: $workdir")
         if (!shell.isNullOrBlank()) add("Shell: $shell")
+    }
+}
+
+public expect fun TerminalLifecycle.sidebarStatusLabel(): String
+
+/** A single keyed list keeps a terminal row mounted when it moves between sections. */
+public sealed interface SidebarTerminalEntry {
+    public val key: String
+
+    public enum class Section(public val title: String) : SidebarTerminalEntry {
+        Running("Running"), Recent("Recent");
+
+        override val key: String get() = "section:$name"
+    }
+
+    public data class Row(public val terminal: AgentTerminal, public val lifecycle: TerminalLifecycle) : SidebarTerminalEntry {
+        override val key: String get() = "terminal:${terminal.id.value}"
     }
 }
 
@@ -47,20 +69,20 @@ public interface SidebarShellOutputPlacement
 
 public interface SidebarShellRenderer {
     public val canShowHover: Boolean
-    @Composable public fun rememberShellInteraction(side: SessionSidebarSide, session: AgentShellSession): SidebarShellRowInteraction
+    @Composable public fun rememberShellInteraction(side: SessionSidebarSide, session: AgentTerminal): SidebarShellRowInteraction
     @Composable public fun ShellRow(
-        interaction: SidebarShellRowInteraction, title: String,
+        interaction: SidebarShellRowInteraction, preview: SidebarTerminalPreview,
         onHoverChanged: (Boolean) -> Unit, onOpenOutput: () -> Unit, onOpenMenu: () -> Unit,
     )
     /** Renders the preview; the shared composition owns the output read lifetime. */
     @Composable public fun ShellHover(
-        interaction: SidebarShellInteraction, preview: SidebarShellPreview,
+        interaction: SidebarShellInteraction, preview: SidebarTerminalPreview,
         output: StateFlow<TerminalOutputState>, onHoverChanged: (Boolean) -> Unit,
     )
-    /** View Output replaces the menu; the shared close action dismisses before terminating. */
+    /** View Output replaces the menu; when available, Kill dismisses before terminating. */
     @Composable public fun ShellMenu(
-        opening: SidebarShellMenuOpening, sessionId: Int, label: String, onDismiss: () -> Unit,
-        onClose: () -> Unit, onViewOutput: (() -> Unit)?,
+        opening: SidebarShellMenuOpening, preview: SidebarTerminalPreview, onDismiss: () -> Unit,
+        onKill: (() -> Unit)?, onViewOutput: (() -> Unit)?,
     )
     public fun captureShellOutputPlacement(opening: SidebarShellMenuOpening): SidebarShellOutputPlacement?
     @Composable public fun ShellOutput(
@@ -68,14 +90,12 @@ public interface SidebarShellRenderer {
     )
 }
 
-public interface SidebarShellListScope {
-    public fun Rows(sessions: List<AgentShellSession>, content: @Composable (AgentShellSession) -> Unit)
-}
-
 public interface SessionSidebarRenderer : SidebarShellRenderer {
     @Composable public fun Frame(side: SessionSidebarSide, header: @Composable () -> Unit, body: @Composable () -> Unit)
     @Composable public fun Header(side: SessionSidebarSide, content: SidebarContent, label: String, onToggleExpanded: () -> Unit)
-    @Composable public fun Shells(sessions: List<AgentShellSession>, content: (SidebarShellListScope) -> Unit)
+    @Composable public fun Shells(
+        entries: List<SidebarTerminalEntry>, row: @Composable (SidebarTerminalEntry.Row) -> Unit,
+    )
     @Composable public fun ShellStatus(message: String, failed: Boolean = false, onRetry: (() -> Unit)? = null) {}
     @Composable public fun Index(viewModel: HistoryIndexViewModel, side: HistoryIndexSide)
 }
@@ -88,24 +108,26 @@ public expect fun SessionSidebarContent(
 
 @Composable
 public expect fun ShellSessionSidebarContent(
-    side: SessionSidebarSide, session: AgentShellSession, renderer: SidebarShellRenderer,
+    side: SessionSidebarSide, session: AgentTerminal, renderer: SidebarShellRenderer,
 )
 
-/** The host supplies the exact registry; output is observed only while the delayed preview is mounted. */
+/** Output is observed only while the delayed preview is mounted. */
 @Composable
 public expect fun SidebarShellHoverContent(
-    interaction: SidebarShellInteraction?, registry: AgentShellSessionRegistry, renderer: SidebarShellRenderer,
-    onHoverChanged: (Boolean) -> Unit, onDismiss: () -> Unit,
+    interaction: SidebarShellInteraction?, renderer: SidebarShellRenderer,
+    onHoverChanged: (Boolean) -> Unit,
+    terminal: AgentTerminal? = interaction?.session,
 )
 
 @Composable
 public expect fun SidebarShellMenuContent(
     opening: SidebarShellMenuOpening?, renderer: SidebarShellRenderer,
-    onViewOutput: (() -> Unit)? = null, canAct: () -> Boolean = { true }, onDismiss: () -> Unit,
+    onViewOutput: (() -> Unit)? = null, canAct: () -> Boolean = { true },
+    terminal: AgentTerminal? = opening?.interaction?.session, onDismiss: () -> Unit,
 )
 
 /** Title from this exact registration; never resolves a process by caption or numeric ID. */
-public expect fun AgentShellSession.terminalIntentTitle(): String
+public expect fun AgentTerminal.terminalIntentTitle(): String
 
 public expect fun terminalOutputItemLabel(item: TerminalOutputItem): String
 public expect fun terminalOutputStatus(phase: TerminalOutputPhase, hasOutput: Boolean): String

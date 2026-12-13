@@ -97,7 +97,7 @@ val builtInHistoryFormattingTest by testSuite {
         val ref = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
         assertEquals("Agent #7 stops", AwaitEventInput.AgentStopped(7).description())
         assertEquals("Terminal ${ref.value} exits", AwaitEventInput.TerminalExited(ref).description())
-        assertEquals("Terminal #7 exits", AwaitEventInput.TerminalExited(7).description())
+        assertEquals("Terminal legacy session 7 exits", AwaitEventInput.TerminalExited(7).description())
     }
     test("explicit hosted image references exclude opaque payloads") {
         assertNull("aGVsbG8=".readableHostedImageReference())

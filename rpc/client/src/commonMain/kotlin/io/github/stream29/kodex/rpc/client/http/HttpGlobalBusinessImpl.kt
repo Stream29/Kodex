@@ -27,7 +27,6 @@ import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.transformWhile
 
 public actual fun httpGlobalBusiness(client: BusinessHttpClient, oauth: OAuthAttemptBusiness): GlobalBusiness =
     HttpGlobalBusiness(client, oauth)
@@ -191,14 +190,11 @@ private class HttpGlobalBusiness(
     override fun followEnvironmentTerminalOutput(
         ref: EnvironmentTerminalRef,
         offset: ULong,
-    ): Flow<EnvironmentTerminalFollowChunk> = http.snapshots(
+    ): Flow<EnvironmentTerminalOutputFrame> = http.snapshots(
         G.followEnvironmentTerminalOutput,
         P.TerminalFollow(ref, offset),
         Unit,
-    ).transformWhile { chunk ->
-        emit(chunk)
-        chunk.status == EnvironmentTerminalStatus.Running || chunk.nextOffset < chunk.totalByteCount
-    }
+    )
     override suspend fun writeEnvironmentTerminal(
         ref: EnvironmentTerminalRef,
         request: EnvironmentTerminalWriteRequest,

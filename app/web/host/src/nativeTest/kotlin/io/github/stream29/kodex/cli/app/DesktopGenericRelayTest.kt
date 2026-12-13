@@ -106,7 +106,7 @@ val desktopGenericRelayTest by testSuite {
                 routes = {
                     postRoute(controlPath) {
                         check(call.request.headers[HttpHeaders.Authorization] == "Bearer fixture-token")
-                        check(call.request.headers[BusinessProtocolHeader] == "0.16.0")
+                        check(call.request.headers[BusinessProtocolHeader] == "0.17.0")
                         check(call.receiveText() == controlBody)
                         call.respondText(receipt, ContentType.Application.Json, HttpStatusCode.Accepted)
                     }
@@ -128,7 +128,7 @@ val desktopGenericRelayTest by testSuite {
                         }
                         val beforeControl = upstreamRequests.value
                         assertTrue("/api/v1/auth/session" in beforeControl)
-                        val accepted = browser.post(origin + controlPath) { admit(); control("0.16.0") }
+                        val accepted = browser.post(origin + controlPath) { admit(); control("0.17.0") }
                         assertEquals(HttpStatusCode.Accepted, accepted.status)
                         assertEquals(ContentType.Application.Json, accepted.contentType()?.withoutParameters())
                         assertEquals(receipt, accepted.bodyAsText())
@@ -149,7 +149,7 @@ val desktopGenericRelayTest by testSuite {
                                 val response = browser.request(origin + target) {
                                     method = verb
                                     admit()
-                                    if (verb == HttpMethod.Post) control("0.16.0")
+                                    if (verb == HttpMethod.Post) control("0.17.0")
                                 }
                                 assertTrue(
                                     response.status == HttpStatusCode.Forbidden || response.status == HttpStatusCode.NotFound,

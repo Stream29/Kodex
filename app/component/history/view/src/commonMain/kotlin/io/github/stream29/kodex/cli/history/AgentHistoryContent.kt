@@ -4,13 +4,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.*
 import io.github.stream29.kodex.app.history.contract.item.*
 
 @Composable
 public actual fun AgentHistoryContent(
-    model: AgentHistoryViewModel, renderer: HistoryListRenderer, shellSessions: AgentShellSessionRegistry?,
+    model: AgentHistoryViewModel, renderer: HistoryListRenderer,
 ) {
     val frame = model.presentation?.collectAsState()?.value
     val window = if (frame != null) frame.window else model.historyItems.collectAsState().value
@@ -71,13 +70,13 @@ public actual fun AgentHistoryContent(
                 } else null
                 renderer.NestedRow(liveTailDepth) {
                     CompositionLocalProvider(LocalPendingAcpDisclosure provides disclosure) {
-                        HistoryEventContent(event, renderer, shellSessions)
+                        HistoryEventContent(event, renderer)
                     }
                 }
             }
         }
         list.Committed(window, { it.historyContentType() }) { item ->
-            renderer.StoredItem(item, window.generation, shellSessions)
+            renderer.StoredItem(item, window.generation)
         }
         when (load) {
             AgentHistoryLoadState.LoadingOlder, AgentHistoryLoadState.LoadingNewer -> Unit

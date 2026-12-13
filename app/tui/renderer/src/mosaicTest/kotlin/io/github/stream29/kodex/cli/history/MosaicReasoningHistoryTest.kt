@@ -21,8 +21,8 @@ val mosaicReasoningHistoryTest by testSuite {
             val initial = setContentAndSnapshot {
                 WithMosaicComponentRenderers {
                     Column(Modifier.width(40)) {
-                        HistoryItemContent(readable, MosaicHistoryItemRenderer(readable, 0, focus, null), null)
-                        HistoryItemContent(blank, MosaicHistoryItemRenderer(blank, 0, null, null), null)
+                        HistoryItemContent(readable, MosaicHistoryItemRenderer(readable, 0, focus, null))
+                        HistoryItemContent(blank, MosaicHistoryItemRenderer(blank, 0, null, null))
                     }
                 }
             }

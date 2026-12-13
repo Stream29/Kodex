@@ -53,7 +53,6 @@ import androidx.compose.ui.unit.sp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.app.history.contract.item.ContextCompactionHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
@@ -470,11 +469,11 @@ private class ComposeHistoryItemRenderer(
         }
     }
     @Composable override fun Event(
-        event: AgentCommit, elapsed: Duration, onCollapse: (() -> Unit)?, shellSessions: AgentShellSessionRegistry?,
+        event: AgentCommit, elapsed: Duration, onCollapse: (() -> Unit)?,
     ) {
         HistoryEventContent(
             event, rememberComposeHistoryContentRenderer(elapsed, onCollapse?.let { true }, onCollapse),
-            shellSessions, elapsed,
+            elapsed,
         )
     }
 }

@@ -14,12 +14,14 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
 import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes as G
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalDetails
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputResult
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalDefaultMaxOutputTokens
 import io.github.stream29.kodex.tool.spawnterminal.truncateSpawnTerminalOutputToTokenBudget
 import io.github.stream29.kodex.utils.shellclient.renderedBytes
@@ -29,6 +31,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -99,7 +102,7 @@ internal class CloudTerminalOperations(
         }
         if (body.timeoutSeconds > 0L) {
             withTimeoutOrNull(body.timeoutSeconds.seconds) {
-                terminalStore.observe(ref).first { it == null || it.status != EnvironmentTerminalStatus.Running }
+                terminalStore.observe(ref).first { it == null || it.lifecycle != TerminalLifecycle.Running }
             }
         }
         return buildTerminalOutputResult(terminalStore, ref, initialSummary, body.maxOutputTokens)
@@ -117,20 +120,16 @@ internal class CloudTerminalOperations(
             agentId,
         )
 
-    suspend fun details(ref: EnvironmentTerminalRef) = terminalStore.get(ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
+    suspend fun details(ref: EnvironmentTerminalRef): EnvironmentTerminalDetails =
+        terminalStore.getDetails(ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
 
     suspend fun read(ref: EnvironmentTerminalRef, offset: ULong, limit: UInt) =
-        when (val res = terminalStore.readOutput(ref, offset, limit)) {
-            ReadTerminalResult.NotFound -> rejectBusiness(SHELL_NOT_REGISTERED)
-            ReadTerminalResult.NotRetained -> rejectBusiness(OUTPUT_NOT_RETAINED)
-            is ReadTerminalResult.OffsetOutOfRange -> rejectBusiness(OFFSET_OUT_OF_RANGE)
-            is ReadTerminalResult.Chunk -> res.slice
-        }
+        terminalStore.readOutput(ref, offset, limit).requireChunk().slice
 
     suspend fun follow(
         ref: EnvironmentTerminalRef,
         offset: ULong,
-    ): kotlinx.coroutines.flow.Flow<io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk> {
+    ): Flow<EnvironmentTerminalOutputFrame> {
         read(ref, offset, 0u)
         return terminalStore.followOutput(ref, offset)
     }
@@ -140,11 +139,12 @@ internal class CloudTerminalOperations(
         ref: EnvironmentTerminalRef,
         body: EnvironmentTerminalWriteRequest,
     ): EnvironmentTerminalOutputResult {
-        val summary = details(ref)
-        if (summary.status != EnvironmentTerminalStatus.Running) {
+        val record = terminalStore.getRecord(ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
+        val summary = record.summary
+        if (summary.lifecycle != TerminalLifecycle.Running) {
             rejectBusiness(
                 SHELL_STDIN_CLOSED,
-                "Terminal ${ref.value} is not running (${summary.status.name.lowercase()}).",
+                "Terminal ${ref.value} is not running (${summary.lifecycle}).",
             )
         }
         val envId = EnvironmentId(summary.environmentId)
@@ -162,25 +162,24 @@ internal class CloudTerminalOperations(
         if (body.closeInput) {
             terminalStore.markStdinClosed(ref)
         }
-        val latest = terminalStore.get(ref) ?: summary
+        val latest = terminalStore.getRecord(ref) ?: record
         return EnvironmentTerminalOutputResult(
-            ref = latest.ref,
-            environmentId = latest.environmentId,
-            environmentName = latest.environmentName,
-            status = latest.status,
-            exitCode = latest.exitCode,
+            ref = ref,
+            environmentId = latest.summary.environmentId,
+            environmentName = latest.summary.environmentName,
+            lifecycle = latest.summary.lifecycle,
             output = "",
             nextOffset = latest.totalByteCount,
             totalByteCount = latest.totalByteCount,
             originalTokenCount = null,
             truncated = false,
-            shell = latest.shell,
+            shell = latest.summary.shell,
         )
     }
 
     suspend fun kill(host: AgentCliHostKey?, ref: EnvironmentTerminalRef) {
-        val summary = details(ref)
-        if (summary.status != EnvironmentTerminalStatus.Running) return
+        val summary = terminalStore.get(ref) ?: rejectBusiness(SHELL_NOT_REGISTERED)
+        if (summary.lifecycle != TerminalLifecycle.Running) return
         // Authoritatively write `killed` tombstone first (and revoke terminal CLI credentials).
         // Even if the WS is currently offline, the next HTTP report receives 410 Gone and kills the process tree.
         terminalStore.markKilled(ref)
@@ -208,21 +207,13 @@ private suspend fun buildTerminalOutputResult(
     fallback: EnvironmentTerminalSummary,
     maxOutputTokens: UInt?,
 ): EnvironmentTerminalOutputResult {
-    var summary = store.get(ref) ?: fallback
-    var slice = (store.readOutput(ref, 0uL, UInt.MAX_VALUE) as? ReadTerminalResult.Chunk)?.slice
-    if (summary.status == EnvironmentTerminalStatus.Running) {
-        val recheck = store.get(ref)
-        if (recheck != null) {
-            summary = recheck
-            if (recheck.status != EnvironmentTerminalStatus.Running) {
-                slice = (store.readOutput(ref, 0uL, UInt.MAX_VALUE) as? ReadTerminalResult.Chunk)?.slice
-            }
-        }
-    }
+    val snapshot = store.readOutput(ref, 0uL, UInt.MAX_VALUE) as? ReadTerminalResult.Chunk
+    val summary = snapshot?.record?.summary ?: fallback
+    val slice = snapshot?.slice
     val rawText = slice?.renderedBytes()?.decodeToString().orEmpty()
     val tokenBudget = maxOutputTokens?.toLong() ?: SpawnTerminalDefaultMaxOutputTokens
     val formatted = rawText.truncateSpawnTerminalOutputToTokenBudget(tokenBudget)
-    val totalBytes = slice?.totalByteCount ?: summary.totalByteCount
+    val totalBytes = slice?.totalByteCount ?: 0uL
     val approxTokens = maxOf(formatted.originalTokenCount, ((totalBytes + 3uL) / 4uL).toLong())
         .coerceAtMost(UInt.MAX_VALUE.toLong())
         .toUInt()
@@ -231,8 +222,7 @@ private suspend fun buildTerminalOutputResult(
         ref = summary.ref,
         environmentId = summary.environmentId,
         environmentName = summary.environmentName,
-        status = summary.status,
-        exitCode = summary.exitCode,
+        lifecycle = summary.lifecycle,
         output = formatted.text,
         nextOffset = slice?.nextOffset ?: totalBytes,
         totalByteCount = totalBytes,
@@ -321,7 +311,7 @@ internal fun startEnvironmentTerminalLeaseReaper(
         delay(1.seconds)
         try {
             if (submission != null) terminalStore.deliverPendingTerminalEvents(submission)
-            for (summary in terminalStore.dueExpiredLeases(clock.now())) {
+            for (summary in terminalStore.dueHardDeadlines(clock.now())) {
                 // Transition to `killed` tombstone first; best-effort KillTerminal RPC follows.
                 terminalStore.markKilled(summary.ref)
                 val envId = EnvironmentId(summary.environmentId)

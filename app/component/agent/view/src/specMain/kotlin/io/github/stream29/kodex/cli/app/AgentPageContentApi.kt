@@ -39,7 +39,7 @@ public data class AgentPageMeasureInputs(
 /** Slots keep geometry, focus and native widget handles below the shared page composition. */
 public interface AgentPageRenderScope {
     @Composable public fun History(
-        viewModel: AgentHistoryViewModel, shellSessions: AgentShellSessionRegistry, canEdit: Boolean,
+        viewModel: AgentHistoryViewModel, canEdit: Boolean,
     )
     @Composable public fun UserInput(viewModel: RequestUserInputViewModel, state: RequestUserInputState.Pending)
     @Composable public fun PendingSteer()

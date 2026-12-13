@@ -502,7 +502,7 @@ val agentStateTurnStateMatrixTest by testSuite {
         assertFailsWith<IllegalArgumentException> { TurnStream(RevertClock(0), TurnClock(1), " ", 0) }
 
         // Contract state invariants.
-        assertFailsWith<IllegalArgumentException> { AgentShellSessionsLoadState.Failed("   ") }
+        assertFailsWith<IllegalArgumentException> { AgentTerminalsLoadState.Failed("   ") }
         assertNull(defaultAgentPendingWorkspaceState().value)
         assertFailsWith<IllegalArgumentException> { AgentHistoryActionState.ConfirmRevert(0L, 1, 0L) }
         assertFailsWith<IllegalArgumentException> { AgentHistoryActionState.ConfirmRevert(-5L, 1, 0L) }

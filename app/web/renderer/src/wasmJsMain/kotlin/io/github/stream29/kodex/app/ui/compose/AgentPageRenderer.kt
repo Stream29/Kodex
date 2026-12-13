@@ -176,11 +176,10 @@ private class ComposeAgentPageScope(
     private val onOpenStreamingHistoryContextMenu: ((Long, HistoryStreamingItem.Output, ApplicationHistoryMenuPlacement) -> Unit)?,
 ) : AgentPageRenderScope {
     @Composable
-    override fun History(viewModel: AgentHistoryViewModel, shellSessions: AgentShellSessionRegistry, canEdit: Boolean) {
+    override fun History(viewModel: AgentHistoryViewModel, canEdit: Boolean) {
         Box(Modifier.fillMaxWidth().layoutId(SessionHistoryRegion).semantics { contentDescription = SessionHistoryRegion }) {
             AgentHistoryContent(
                 viewModel, rememberComposeHistoryListRenderer(historyState, onOpenHistoryContextMenu, canEdit, onOpenStreamingHistoryContextMenu),
-                shellSessions,
             )
         }
     }

@@ -170,16 +170,20 @@ public interface GlobalBusiness {
         environmentName: String? = null,
         agentId: AgentId? = null,
     ): Flow<List<EnvironmentTerminalSummary>>
-    public suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalSummary
+    public suspend fun getEnvironmentTerminalDetails(ref: EnvironmentTerminalRef): EnvironmentTerminalDetails
     public suspend fun readEnvironmentTerminalOutput(
         ref: EnvironmentTerminalRef,
         offset: ULong = 0uL,
         limit: UInt = UInt.MAX_VALUE,
     ): StdoutSlice
+    /**
+     * One ordered stream attempt starting at [offset]. A clean EOF completes the flow.
+     * On a transient transport interruption, reopen at the last applied slice's `nextOffset`.
+     */
     public fun followEnvironmentTerminalOutput(
         ref: EnvironmentTerminalRef,
         offset: ULong = 0uL,
-    ): Flow<EnvironmentTerminalFollowChunk>
+    ): Flow<EnvironmentTerminalOutputFrame>
     public suspend fun writeEnvironmentTerminal(
         ref: EnvironmentTerminalRef,
         request: EnvironmentTerminalWriteRequest,

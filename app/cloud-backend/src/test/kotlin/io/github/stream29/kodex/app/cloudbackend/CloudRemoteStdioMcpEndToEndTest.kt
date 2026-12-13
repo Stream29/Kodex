@@ -171,8 +171,7 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
                             login = false,
                         ),
                     )
-                    assertEquals(io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus.Exited, output.status, "Native CLI did not exit: ${output.output}")
-                    assertEquals(0, output.exitCode, output.output)
+                    assertEquals(io.github.stream29.kodex.rpc.models.TerminalLifecycle.Exited(0), output.lifecycle, "Native CLI did not exit: ${output.output}")
                     return output.output.trim()
                 }
                 for (args in listOf("mcp list", "mcp status $StdioServer")) {

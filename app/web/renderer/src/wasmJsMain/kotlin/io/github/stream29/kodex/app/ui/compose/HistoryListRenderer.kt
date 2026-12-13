@@ -35,7 +35,6 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.*
 import io.github.stream29.kodex.app.history.contract.item.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -366,7 +365,7 @@ private class ComposeHistoryListRenderer(
             }
         }
     }
-    @Composable override fun StoredItem(item: HistoryItemViewModel, generation: Long, shellSessions: AgentShellSessionRegistry?) {
+    @Composable override fun StoredItem(item: HistoryItemViewModel, generation: Long) {
         val message = item as? MessageHistoryItemViewModel
         val messageState = message?.state?.collectAsState()?.value
         val displayable = (messageState as? MessageHistoryItemState.Ready)?.event is StableAssistantMessage
@@ -379,7 +378,7 @@ private class ComposeHistoryListRenderer(
             LocalWorkspaceHistoryGeneration provides generation,
             LocalAssistantMarkdownRaw provides (messageIndex != null && state.markdownModes.storedIsRaw(generation, messageIndex)),
         ) {
-            HistoryItemContent(item, rememberComposeHistoryItemRenderer(callback), shellSessions)
+            HistoryItemContent(item, rememberComposeHistoryItemRenderer(callback))
         }
     }
     @Composable override fun NestedRow(depth: Int, content: @Composable () -> Unit) {

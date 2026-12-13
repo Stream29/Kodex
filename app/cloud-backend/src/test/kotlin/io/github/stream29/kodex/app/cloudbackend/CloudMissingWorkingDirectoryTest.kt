@@ -17,7 +17,8 @@ import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
+import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalOutput
@@ -127,7 +128,7 @@ val cloudMissingWorkingDirectoryTest by testSuite(compartment = { TestCompartmen
                                         notifyOnExit = false,
                                     )).terminalId
                                     val before = api.global.getEnvironmentTerminalDetails(terminal)
-                                    api.global.followEnvironmentTerminalOutput(terminal, 0uL).first { "before-removal" in it.text }
+                                    api.global.followEnvironmentTerminalOutput(terminal, 0uL).first { "before-removal" in it.slice.renderedBytes().decodeToString() }
                                     assertTrue(workspace.deleteRecursively())
 
                                     val missing = turn("after removal")
@@ -145,7 +146,7 @@ val cloudMissingWorkingDirectoryTest by testSuite(compartment = { TestCompartmen
                                         val done = started.immediateResult?.takeIf { it.status != TerminalExecutionStatus.Running }
                                         if (done != null) return done
                                         val store = checkNotNull(hub.terminalStore)
-                                        store.observe(started.terminalId).first { it != null && it.status != EnvironmentTerminalStatus.Running }
+                                        store.observe(started.terminalId).first { it != null && it.lifecycle != TerminalLifecycle.Running }
                                         return checkNotNull(exec.snapshotTerminal(started.terminalId, args.maxOutputTokens, Clock.System.now(), timedOut = false))
                                     }
                                     val command = SpawnTerminalArguments(
@@ -169,14 +170,14 @@ val cloudMissingWorkingDirectoryTest by testSuite(compartment = { TestCompartmen
                                     assertEquals(binding, api.agent.getWorkspace(id))
 
                                     val after = api.global.getEnvironmentTerminalDetails(terminal)
-                                    assertEquals(EnvironmentTerminalStatus.Running, after.status)
+                                    assertEquals(TerminalLifecycle.Running, after.lifecycle)
                                     assertEquals(before.ref, after.ref)
                                     api.global.writeEnvironmentTerminal(terminal, EnvironmentTerminalWriteRequest("still-here\n"))
-                                    api.global.followEnvironmentTerminalOutput(terminal, 0uL).first { "echo:still-here" in it.text }
+                                    api.global.followEnvironmentTerminalOutput(terminal, 0uL).first { "echo:still-here" in it.slice.renderedBytes().decodeToString() }
                                     val read = api.global.readEnvironmentTerminalOutput(terminal, 0uL, 4096u)
                                     assertContains(read.head.decodeToString() + read.tail.decodeToString(), "echo:still-here")
                                     api.global.killEnvironmentTerminal(terminal)
-                                    assertEquals(EnvironmentTerminalStatus.Killed, api.global.getEnvironmentTerminalDetails(terminal).status)
+                                    assertEquals(TerminalLifecycle.Killed, api.global.getEnvironmentTerminalDetails(terminal).lifecycle)
 
                                     assertTrue(workspace.mkdir())
                                     originalRules.writeText("restored-project-rules")

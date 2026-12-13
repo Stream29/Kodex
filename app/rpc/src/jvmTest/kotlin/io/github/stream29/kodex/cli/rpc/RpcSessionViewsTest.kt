@@ -44,7 +44,13 @@ import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
+import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
+import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
+import io.github.stream29.kodex.env.protocol.EnvironmentId
+import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalSummary
 import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
@@ -59,7 +65,7 @@ import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionNotActive
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import io.github.stream29.kodex.utils.rpcexception.ShellSessionNotRegistered
-import io.github.stream29.kodex.utils.shellclient.StdoutSlice
+import kotlin.time.Instant
 import io.ktor.http.URLBuilder
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -705,42 +711,63 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("shell completion is a projection and completed entries remain until the registry removes them") {
+    test("Session 2693: newest Running and older Exited and Killed entries keep their global refs alongside concurrent terminals") {
         val ts = kotlin.time.Instant.fromEpochMilliseconds(1_700_000_000_000L)
-        val firstRef = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
+        val firstRef = EnvironmentTerminalRef("pbX0_5PpQi2IpdZ_8GVMug")
         val initial = EnvironmentTerminalSummary(
-            ref = firstRef, environmentId = "env-1", environmentName = "local", agentId = AgentId(1),
+            ref = firstRef, environmentId = "env-1", environmentName = "thinkpad-ubuntu", agentId = AgentId(2693),
             name = "Inspect terminal fixture", command = "not executed", cwd = "/work",
             shell = "conda-ml",
-            status = EnvironmentTerminalStatus.Running, createdAt = ts, updatedAt = ts,
+            lifecycle = TerminalLifecycle.Running, createdAt = ts,
         )
-        val snapshot = MutableStateFlow(listOf(initial))
+        val exited = initial.copy(
+            ref = EnvironmentTerminalRef("AQAAAAAAAAAAAAAAAAAAAA"),
+            lifecycle = TerminalLifecycle.Exited(17), createdAt = Instant.fromEpochMilliseconds(ts.toEpochMilliseconds() - 1),
+        )
+        val killed = initial.copy(
+            ref = EnvironmentTerminalRef("AgAAAAAAAAAAAAAAAAAAAA"),
+            lifecycle = TerminalLifecycle.Killed, createdAt = Instant.fromEpochMilliseconds(ts.toEpochMilliseconds() - 2),
+        )
+        val concurrent = initial.copy(ref = EnvironmentTerminalRef("AwAAAAAAAAAAAAAAAAAAAA"))
+        val snapshot = MutableStateFlow(listOf(initial, exited, killed))
+        val directory = MutableStateFlow(emptyList<EnvironmentDescriptor>())
         val closed = CompletableDeferred<Unit>()
         coroutineScope {
             val views = openHttpTerminalTestViews(
                 scope = this,
                 terminals = snapshot,
+                environments = directory,
                 onKill = { ref ->
                     assertEquals(firstRef, ref)
                     closed.complete(Unit)
                 },
             )
             try {
-                val view = views.open(AgentId(1))
-                val registry = requireNotNull(view.rootAgent.value).shellSessions
-                val shell = registry.activeSessions.value.values.single()
-                assertEquals("conda-ml", shell.arguments.shell)
-                shell.close()
+                val view = views.open(AgentId(2693))
+                val registry = requireNotNull(view.rootAgent.value).terminals
+                val first = registry.terminals.first { it.size == 3 }
+                assertEquals(setOf(initial.ref, exited.ref, killed.ref), first.keys)
+                assertEquals(TerminalLifecycle.Exited(17), first.getValue(exited.ref).lifecycle.value)
+                assertEquals(TerminalLifecycle.Killed, first.getValue(killed.ref).lifecycle.value)
+                val shell = first.getValue(firstRef)
+                assertEquals("conda-ml", shell.shell)
+                assertEquals("thinkpad-ubuntu", shell.environmentName)
+                snapshot.value = listOf(concurrent, initial, exited, killed)
+                val mixed = registry.terminals.first { it.size == 4 }
+                assertEquals(setOf(firstRef, concurrent.ref), mixed.filterValues { it.lifecycle.value == TerminalLifecycle.Running }.keys)
+                shell.kill()
                 closed.await()
-                assertFalse(shell.completed.value)
-                snapshot.value = listOf(initial.copy(status = EnvironmentTerminalStatus.Exited, exitCode = 7))
-                shell.completed.first { it }
-                assertEquals(7, shell.exitCode.value)
-                assertSame(shell, registry.activeSessions.value[shell.sessionId])
-                snapshot.value = listOf(initial.copy(status = EnvironmentTerminalStatus.Killed, exitCode = null))
-                assertTrue(shell.completed.value)
+                snapshot.value = listOf(initial.copy(lifecycle = TerminalLifecycle.Exited(7)), concurrent, exited, killed)
+                shell.lifecycle.first { it == TerminalLifecycle.Exited(7) }
+                assertSame(shell, registry.terminals.value[firstRef])
+                directory.value = listOf(EnvironmentDescriptor(
+                    EnvironmentId("env-1"), "Renamed ThinkPad", OsPlatform.Linux, "thinkpad",
+                    EnvironmentCapabilities(), EnvironmentStatus.Online,
+                ))
+                val renamed = registry.terminals.first { it[firstRef]?.environmentName == "Renamed ThinkPad" }.getValue(firstRef)
+                assertSame(shell.lifecycle, renamed.lifecycle)
                 snapshot.value = emptyList()
-                registry.activeSessions.first { it.isEmpty() }
+                registry.terminals.first { it.isEmpty() }
                 views.release(view)
             } finally {
                 views.close()
@@ -748,14 +775,14 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
-    test("a read from a replaced registration is discarded and cancellation stays in the read scope") {
+    test("G67 uses the exact ref and offset, and cancellation stays in its collector's scope") {
         val ts = kotlin.time.Instant.fromEpochMilliseconds(1_700_000_000_000L)
         val firstRef = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA")
         val secondRef = EnvironmentTerminalRef("AQAAAAAAAAAAAAAAAAAAAA")
         val firstSummary = EnvironmentTerminalSummary(
             ref = firstRef, environmentId = "env-1", environmentName = "local", agentId = AgentId(1),
             name = "Inspect identical registrations", command = "identical command", cwd = "/work",
-            status = EnvironmentTerminalStatus.Running, createdAt = ts, updatedAt = ts,
+            lifecycle = TerminalLifecycle.Running, createdAt = ts,
         )
         val snapshot = MutableStateFlow(listOf(firstSummary))
         val started = CompletableDeferred<Unit>()
@@ -767,36 +794,40 @@ val rpcSessionViewsTest by testSuite(compartment = { TestCompartment.RealTime })
             val views = openHttpTerminalTestViews(
                 scope = this,
                 terminals = snapshot,
-                onRead = { ref ->
-                    when (ref) {
-                        firstRef -> { started.complete(Unit); resume.await() }
+                onFollow = { request -> flow {
+                    assertEquals(3uL, request.offset)
+                    when (request.ref) {
+                        firstRef -> {
+                            started.complete(Unit)
+                            resume.await()
+                            throw ShellSessionNotRegistered()
+                        }
                         secondRef -> {
                             secondStarted.complete(Unit)
                             try { awaitCancellation() } finally { secondReleased.complete(Unit) }
                         }
                         else -> error("Read did not pass a captured ref")
                     }
-                    StdoutSlice(byteArrayOf(65), byteArrayOf(), 0uL, 0uL, 1uL, 1uL)
-                },
+                } },
                 onKill = { closeCalls++ },
             )
             try {
                 val view = views.open(AgentId(1))
-                val registry = requireNotNull(view.rootAgent.value).shellSessions
-                val old = registry.activeSessions.value.values.single()
+                val registry = requireNotNull(view.rootAgent.value).terminals
+                val old = registry.terminals.first { firstRef in it }.getValue(firstRef)
                 coroutineScope {
                     val read = async {
-                        assertFailsWith<ShellSessionNotRegistered> { old.readOutput(0uL, 8u) }
+                        assertFailsWith<ShellSessionNotRegistered> { old.followOutput(3uL).collect {} }
                     }
                     started.await()
                     snapshot.value = listOf(firstSummary.copy(ref = secondRef))
-                    val replacement = registry.activeSessions.first { it.values.singleOrNull() !== old }.values.single()
-                    assertFalse(replacement.completed.value)
-                    old.close()
+                    val replacement = registry.terminals.first { secondRef in it }.getValue(secondRef)
+                    assertEquals(TerminalLifecycle.Running, replacement.lifecycle.value)
+                    old.kill()
                     resume.complete(Unit)
                     read.await()
-                    assertFailsWith<ShellSessionNotRegistered> { old.readOutput(0uL, 8u) }
-                    val next = launch { replacement.readOutput(0uL, 8u) }
+                    assertFailsWith<ShellSessionNotRegistered> { old.followOutput(3uL).collect {} }
+                    val next = launch { replacement.followOutput(3uL).collect {} }
                     secondStarted.await()
                     next.cancelAndJoin()
                     secondReleased.await()
@@ -988,8 +1019,9 @@ internal suspend fun FlowCollector<ResponsesStreamEvent>.answer() {
 private fun openHttpTerminalTestViews(
     scope: CoroutineScope,
     terminals: StateFlow<List<EnvironmentTerminalSummary>>,
-    onRead: suspend (EnvironmentTerminalRef) -> StdoutSlice = { error("Unused read") },
+    onFollow: (BusinessParameters.TerminalFollow) -> Flow<EnvironmentTerminalOutputFrame> = { error("Unused follow") },
     onKill: suspend (EnvironmentTerminalRef) -> Unit = {},
+    environments: StateFlow<List<EnvironmentDescriptor>> = MutableStateFlow(emptyList()),
 ): RpcSessionViews {
     val state = MutableStateFlow(AgentStateSnapshot.Empty)
     val head = MutableStateFlow(TimelineHead(RevertClock(1), 0))
@@ -1025,8 +1057,6 @@ private fun openHttpTerminalTestViews(
             A.getWorkspace -> io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd("env-1", "/work")
             A.getSessionName -> io.github.stream29.kodex.rpc.contract.http.BusinessRequests.SessionName(null)
             G.isRootAgent -> true
-            G.listEnvironmentTerminals -> terminals.value
-            G.readEnvironmentTerminalOutput -> onRead((parameters as BusinessParameters.Terminal).ref)
             G.killEnvironmentTerminal -> onKill((parameters as BusinessParameters.Terminal).ref)
             else -> error("Unexpected unary ${route.id}")
         } as R
@@ -1036,6 +1066,7 @@ private fun openHttpTerminalTestViews(
             route: BusinessHttpRoute<P, B, R>, parameters: P, body: B,
         ): Flow<R> = when (route) {
             G.listEnvironmentTerminalsFlow -> terminals
+            G.followEnvironmentTerminalOutput -> onFollow(parameters as BusinessParameters.TerminalFollow)
             Kernel.headChanges -> head
             Kernel.turnState -> flow<Any?> { emit(TurnState.NotActive); awaitCancellation() }
             Kernel.controlsSnapshot -> flow<Any?> { emit(ControlsSnapshot(0, emptyList())); awaitCancellation() }
@@ -1067,6 +1098,6 @@ private fun openHttpTerminalTestViews(
         },
         MutableStateFlow(emptyList()),
         { throw it },
-        MutableStateFlow(emptyList()),
+        environments,
     )
 }

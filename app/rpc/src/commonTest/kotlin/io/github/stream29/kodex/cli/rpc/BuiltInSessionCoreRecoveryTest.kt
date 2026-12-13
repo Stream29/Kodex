@@ -359,7 +359,6 @@ private class CoreTransport : BusinessHttpTransport {
             }
             "workspace" -> value(A.getWorkspace, AgentCwd("local", "/fixture"))
             "session-name" -> value(A.getSessionName, BusinessRequests.SessionName(null))
-            "/api/environments/terminals/list" -> value(G.listEnvironmentTerminals, emptyList())
             "/api/environments/terminals/list/changes" -> error(BusinessErrorCode.BUSY)
             else -> error("Unexpected fixture path: ${request.target}")
         }

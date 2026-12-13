@@ -81,7 +81,7 @@ import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalWriteRequest
 import io.github.stream29.kodex.rpc.models.Notification
 import io.github.stream29.kodex.rpc.models.SessionSpawnSource
@@ -769,15 +769,14 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
                 val first = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
                     list.any { it.ref == terminalId }
                 }.single { it.ref == terminalId }
-                assertEquals(EnvironmentTerminalStatus.Running, first.status)
-                assertNull(first.exitCode)
+                assertEquals(TerminalLifecycle.Running, first.lifecycle)
                 assertEquals("Echo isolated input", first.name)
                 assertEquals(first, g.listEnvironmentTerminals(agentId = id).single { it.ref == first.ref })
                 g.writeEnvironmentTerminal(first.ref, EnvironmentTerminalWriteRequest("once\n", closeInput = true))
                 val completed = g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
-                    list.firstOrNull { it.ref == first.ref }?.status == EnvironmentTerminalStatus.Exited
+                    list.firstOrNull { it.ref == first.ref }?.lifecycle is TerminalLifecycle.Exited
                 }.single { it.ref == first.ref }
-                assertEquals(0, completed.exitCode)
+                assertEquals(TerminalLifecycle.Exited(0), completed.lifecycle)
                 val out = g.readEnvironmentTerminalOutput(first.ref)
                 assertEquals("once\n", out.head.decodeToString())
                 val again = g.readEnvironmentTerminalOutput(first.ref)
@@ -802,7 +801,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
                 }
                 assertNull(f.dropReply.get(), "receipt fault must have been reached")
                 g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
-                    list.firstOrNull { it.ref == secondSummary.ref }?.status == EnvironmentTerminalStatus.Exited
+                    list.firstOrNull { it.ref == secondSummary.ref }?.lifecycle is TerminalLifecycle.Exited
                 }
                 val bytes = g.readEnvironmentTerminalOutput(secondSummary.ref)
                 assertEquals("flushed\u0004\n", bytes.head.decodeToString())
@@ -820,7 +819,7 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
                 }
                 g.killEnvironmentTerminal(thirdSummary.ref)
                 g.listEnvironmentTerminalsFlow(agentId = id).first { list ->
-                    list.firstOrNull { it.ref == thirdSummary.ref }?.status == EnvironmentTerminalStatus.Killed
+                    list.firstOrNull { it.ref == thirdSummary.ref }?.lifecycle == TerminalLifecycle.Killed
                 }
                 assertEquals("retained\n", g.readEnvironmentTerminalOutput(thirdSummary.ref).head.decodeToString())
                 rejected(SHELL_STDIN_CLOSED, BusinessEffect.NotApplied) {

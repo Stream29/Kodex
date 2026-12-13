@@ -13,9 +13,10 @@ import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalMaxRetainedBytes
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
 import io.github.stream29.kodex.utils.redis.RedisConnectionConfig
 import io.github.stream29.kodex.utils.redis.SharedRedisClient
+import io.github.stream29.kodex.utils.shellclient.renderedBytes
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
@@ -113,9 +114,9 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { TestCompartm
                 )
 
                 val followed = withTimeout(5.seconds) { store.followOutput(ref, 0u).toList() }
-                assertEquals(source.size.toULong(), followed.last().nextOffset)
-                assertEquals(7, followed.last().exitCode)
-                val text = followed.joinToString("") { it.text }
+                assertEquals(source.size.toULong(), followed.last().slice.nextOffset)
+                assertEquals(TerminalLifecycle.Exited(7), followed.last().lifecycle)
+                val text = followed.joinToString("") { it.slice.renderedBytes().decodeToString() }
                 assertTrue("${slice.omittedByteCount} bytes omitted" in text)
                 assertFalse('\uFFFD' in text)
             }
@@ -205,8 +206,7 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { TestCompartm
 
                 for (ref in killedRefs) {
                     val killed = assertNotNull(store.markKilled(ref))
-                    assertEquals(EnvironmentTerminalStatus.Killed, killed.status)
-                    assertNull(killed.exitCode)
+                    assertEquals(TerminalLifecycle.Killed, killed.lifecycle)
                     // Subsequent HTTP report receives 410 Gone immediately.
                     assertEquals(
                         TerminalHttpReportResult.Gone,
@@ -223,7 +223,7 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { TestCompartm
                     while (store.get(expiredAfterKill) != null) delay(20.milliseconds)
                 }
                 assertNull(store.markKilled(expiredAfterKill))
-                assertNull(store.markStdinClosed(expiredAfterKill))
+                assertFalse(store.markStdinClosed(expiredAfterKill))
             }
 
             EnvironmentTerminalStore(redis, keyPrefix).use { reopened ->

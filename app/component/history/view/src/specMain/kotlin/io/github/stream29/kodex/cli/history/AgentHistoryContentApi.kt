@@ -2,7 +2,6 @@ package io.github.stream29.kodex.cli.history
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.staticCompositionLocalOf
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.*
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 
@@ -26,7 +25,7 @@ public interface HistoryListRenderer : HistoryContentRenderer {
         content: (HistoryListScope) -> Unit,
     )
     @Composable public fun StoredItem(
-        item: HistoryItemViewModel, generation: Long, shellSessions: AgentShellSessionRegistry?,
+        item: HistoryItemViewModel, generation: Long,
     )
     /** Wraps one virtualized live-tail row in [depth] structural guides. */
     @Composable public fun NestedRow(depth: Int, content: @Composable () -> Unit) { content() }
@@ -43,5 +42,5 @@ public interface HistoryListRenderer : HistoryContentRenderer {
 /** Shared row order, stable keys, structural markers and pending/streaming/committed content wiring. */
 @Composable
 public expect fun AgentHistoryContent(
-    model: AgentHistoryViewModel, renderer: HistoryListRenderer, shellSessions: AgentShellSessionRegistry? = null,
+    model: AgentHistoryViewModel, renderer: HistoryListRenderer,
 )

@@ -9,9 +9,10 @@ import io.github.stream29.kodex.rpc.contract.http.GlobalBusinessRoutes
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.contract.http.StatelessAgentRoutes
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalFollowChunk
+import io.github.stream29.kodex.rpc.models.EnvironmentTerminalOutputFrame
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
-import io.github.stream29.kodex.rpc.models.EnvironmentTerminalStatus
+import io.github.stream29.kodex.rpc.models.TerminalLifecycle
+import io.github.stream29.kodex.utils.shellclient.StdoutSlice
 import io.ktor.server.engine.embeddedServer
 import io.ktor.server.engine.sslConnector
 import io.ktor.server.jetty.jakarta.Jetty
@@ -96,9 +97,8 @@ internal class LocalBusinessSseFixture(
         }
         stream(GlobalBusinessRoutes.followEnvironmentTerminalOutput) { p, _ ->
             flow {
-                emit(EnvironmentTerminalFollowChunk(p.ref, EnvironmentTerminalStatus.Running, text = "a中🙂", nextOffset = 8uL))
-                emit(EnvironmentTerminalFollowChunk(p.ref, EnvironmentTerminalStatus.Exited, exitCode = 0, text = "\r\n终",
-                    offset = 8uL, nextOffset = 13uL))
+                emit(terminalTestFrame(p.ref, TerminalLifecycle.Running, "a中🙂"))
+                emit(terminalTestFrame(p.ref, TerminalLifecycle.Exited(0), "\r\n终", offset = 8uL))
             }
         }
         stream(StatelessAgentRoutes.turnState) { p, _ ->
@@ -132,6 +132,17 @@ internal class LocalBusinessSseFixture(
             }
         }
     }
+}
+
+internal fun terminalTestFrame(
+    ref: EnvironmentTerminalRef,
+    lifecycle: TerminalLifecycle,
+    text: String,
+    offset: ULong = 0uL,
+): EnvironmentTerminalOutputFrame {
+    val bytes = text.encodeToByteArray()
+    val next = offset + bytes.size.toULong()
+    return EnvironmentTerminalOutputFrame(ref, lifecycle, StdoutSlice(bytes, ByteArray(0), 0uL, offset, next, next))
 }
 
 private fun localSnapshot(size: Int) = TurnState.Active(TurnLeaseId("s".repeat(size)))

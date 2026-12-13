@@ -73,6 +73,9 @@ internal fun SidebarPopupRow(
     onOpenMenu: () -> Unit,
     onClick: (() -> Unit)? = null,
     onClickLabel: String? = null,
+    subdued: Boolean = false,
+    detail: String? = null,
+    badge: String? = null,
 ) {
     val focus = remember(origin) { FocusRequester() }
     var focused by remember(origin) { mutableStateOf(false) }
@@ -131,16 +134,27 @@ internal fun SidebarPopupRow(
         ) {
             Box(
                 Modifier.padding(start = 8.dp, end = 6.dp).size(5.dp)
-                    .background(MaterialTheme.colorScheme.primary, CircleShape),
+                    .background(
+                        if (subdued) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.primary,
+                        CircleShape,
+                    ),
             )
-            Text(
-                summary,
-                Modifier.weight(1f).padding(end = 8.dp),
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                fontWeight = if (boldOnHover && hovered) FontWeight.Bold else FontWeight.Normal,
-                style = MaterialTheme.typography.bodySmall,
+            Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                Text(
+                    summary, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = if (subdued) MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
+                        else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = if (boldOnHover && hovered) FontWeight.Bold else FontWeight.Normal,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (detail != null) Text(
+                    detail, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.labelSmall,
+                )
+            }
+            if (badge != null) Text(
+                badge, Modifier.padding(end = 4.dp),
+                style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
         SemanticRowMenuAction(menuActionDescription) {

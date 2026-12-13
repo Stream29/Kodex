@@ -786,7 +786,7 @@ private class FakeAgent(initialSettings: KodexAgentSettings) : AgentViewModel {
     override val historyIndex: HistoryIndexViewModel get() = error("Unused")
     override val runtimeConfiguration = FakeRuntimeConfiguration()
     override val requestUserInput: RequestUserInputViewModel get() = error("Unused")
-    override val shellSessions: AgentShellSessionRegistry get() = error("Unused")
+    override val terminals: AgentTerminalRegistry get() = error("Unused")
     override val state = MutableStateFlow<AgentStateSnapshot>(AgentStateSnapshot.AssistantFinal)
     override val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
     override val head = MutableStateFlow(TimelineHead(RevertClock(0), 0))

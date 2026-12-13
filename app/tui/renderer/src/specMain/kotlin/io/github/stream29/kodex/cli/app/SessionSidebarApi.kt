@@ -6,7 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import com.jakewharton.mosaic.modifier.Modifier
 import com.jakewharton.mosaic.ui.unit.IntOffset
-import io.github.stream29.kodex.app.agent.contract.AgentShellSession
+import io.github.stream29.kodex.app.agent.contract.AgentTerminal
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.historyindex.HistoryIndexInteractionRequest
@@ -19,7 +19,7 @@ public const val SessionSidebarSplitterColumns: Int = 1
 
 /** Renderer request retains the exact process handle, not a process-id lookup on another Agent. */
 public data class ShellSessionMenuRequest(
-    public val session: AgentShellSession,
+    public val session: AgentTerminal,
     public val anchor: TuiPopupAnchor,
     public val clickPosition: IntOffset?,
 )
@@ -27,11 +27,11 @@ public data class ShellSessionMenuRequest(
 @Stable
 public expect class ShellSessionInteractionRequest(
     side: SessionSidebarSide,
-    session: AgentShellSession,
+    session: AgentTerminal,
     anchor: TuiPopupAnchor,
 ) {
     public val side: SessionSidebarSide
-    public val session: AgentShellSession
+    public val session: AgentTerminal
     public val anchor: TuiPopupAnchor
 }
 

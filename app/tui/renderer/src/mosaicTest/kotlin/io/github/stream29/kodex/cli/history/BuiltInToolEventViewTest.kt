@@ -297,7 +297,7 @@ val builtInToolEventViewTest by testSuite {
             val history = setContentAndSnapshot {
                 io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers { ExpandedEvent(legacy) }
             }
-            assertTrue("v Historical wait" in history && "events: Terminal #7 exits" in history, history)
+            assertTrue("v Historical wait" in history && "events: Terminal legacy session 7 exits" in history, history)
         }
     }
 
@@ -426,7 +426,7 @@ val builtInToolEventViewTest by testSuite {
 @Composable
 private fun ExpandedEvent(event: AgentCommit, width: Int = 100) {
     Box(Modifier.width(width)) {
-        event.render(null, HistoryExpansionBinding({ true }, {}), null)
+        event.render(HistoryExpansionBinding({ true }, {}), null)
     }
 }
 

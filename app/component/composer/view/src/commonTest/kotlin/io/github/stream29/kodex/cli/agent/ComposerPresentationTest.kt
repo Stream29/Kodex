@@ -56,7 +56,7 @@ val composerPresentationTest by testSuite {
     test("legacy terminal exit preview uses the session ID") {
         val exit = StableTerminalExitedEvent(7, "build", "compile\n --offline", 1)
         assertEquals(
-            listOf("Pending steer (1)", "  ↳ Terminal #7 (build) exited with code 1: compile --offline"),
+            listOf("Pending steer (1)", "  ↳ Terminal legacy session 7 (build) exited with code 1: compile --offline"),
             pendingSteerPreviewContent(listOf(exit), 2),
         )
     }

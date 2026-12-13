@@ -407,8 +407,9 @@ private fun T21bBackendFixture.checkWaitAndTerminalReconnect(agent: Int, cwd: St
             val trigger = leveled.getValue("triggered").jsonArray.single().jsonObject
             assertEquals("terminal_exited", trigger.field("type"))
             assertEquals(terminal, trigger.field("terminal_id"))
-            assertEquals("exited", trigger.field("status"))
-            assertEquals("0", trigger.field("exit_code"))
+            val lifecycle = trigger.getValue("lifecycle").jsonObject
+            assertEquals("exited", lifecycle.field("type"))
+            assertEquals("0", lifecycle.field("exitCode"))
 
             val eventReceipt = eventResume.awaitSegment(remaining / 1_000L + 10).stdout().objectJson()
             assertEquals("true", eventReceipt.field("timed_out"))

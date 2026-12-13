@@ -24,7 +24,6 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.TextStyle
 import com.jakewharton.mosaic.ui.unit.IntOffset
-import io.github.stream29.kodex.app.agent.contract.AgentShellSessionRegistry
 import io.github.stream29.kodex.app.history.contract.AgentHistoryLoadState
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
 import io.github.stream29.kodex.app.history.contract.HistoryScrollTarget
@@ -177,14 +176,14 @@ internal class MosaicHistoryListRenderer(
         }
     }
 
-    @Composable override fun StoredItem(item: HistoryItemViewModel, generation: Long, shellSessions: AgentShellSessionRegistry?) {
+    @Composable override fun StoredItem(item: HistoryItemViewModel, generation: Long) {
         val registry = LocalHistoryEntryFocus.current
         val focus = remember(item) { FocusRequester() }
         DisposableEffect(item, focus) {
             registry[item] = focus
             onDispose { if (registry[item] === focus) registry.remove(item) }
         }
-        HistoryItemContent(item, MosaicHistoryItemRenderer(item, generation, focus, onOpenEntryContextMenu), shellSessions)
+        HistoryItemContent(item, MosaicHistoryItemRenderer(item, generation, focus, onOpenEntryContextMenu))
     }
     @Composable override fun NestedRow(depth: Int, content: @Composable () -> Unit) {
         HistoryNestedRow(depth, content)
