@@ -59,6 +59,31 @@ internal class ModelHistoryProjection(
 }
 
 /**
+ * Estimates visible tokens for a list of projected history items. Opaque ciphertext
+ * and image URLs are transport bytes, not text tokens; their decoded provider-side
+ * costs aren't known locally.
+ */
+internal fun estimateHistoryItemsTokens(
+    input: List<ResponseItem.HistoryItem>,
+): Long {
+    fun tokens(text: String): Long = (text.length.toLong() + 3L) / 4L
+    return input.sumOf { item ->
+        1L + when (item) {
+            is ResponseItem.Message -> item.content.sumOf { content ->
+                when (content) {
+                    is ContentItem.InputText -> tokens(content.text)
+                    is ContentItem.OutputText -> tokens(content.text)
+                    is ContentItem.InputImage -> 0L
+                }
+            }
+            is ResponseItem.Compaction -> 0L
+            is ResponseItem.Reasoning -> tokens(item.copy(encryptedContent = null).toString())
+            else -> tokens(item.toString())
+        }
+    }
+}
+
+/**
  * Estimates the visible model input from the same prefix, history, instructions and tools
  * as the ordinary request. Opaque ciphertext and image URLs are transport bytes, not text
  * tokens; their decoded provider-side costs aren't known locally.
@@ -70,18 +95,5 @@ internal fun estimateResponsesInputTokens(
 ): Long {
     fun tokens(text: String): Long = (text.length.toLong() + 3L) / 4L
     return tokens(instructions) + tools.sumOf { tokens(Json.encodeToString(ToolSpec.serializer(), it)) } +
-        input.sumOf { item ->
-            1L + when (item) {
-                is ResponseItem.Message -> item.content.sumOf { content ->
-                    when (content) {
-                        is ContentItem.InputText -> tokens(content.text)
-                        is ContentItem.OutputText -> tokens(content.text)
-                        is ContentItem.InputImage -> 0L
-                    }
-                }
-                is ResponseItem.Compaction -> 0L
-                is ResponseItem.Reasoning -> tokens(item.copy(encryptedContent = null).toString())
-                else -> tokens(item.toString())
-            }
-        }
+        estimateHistoryItemsTokens(input)
 }

@@ -34,6 +34,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.github.stream29.kodex.env.protocol.normalizeOptionalEnvironmentDisplayName
 import io.github.stream29.kodex.env.workspace.QualifiedCwd
 import io.github.stream29.kodex.env.workspace.isCwdEnvironmentName
 import io.github.stream29.kodex.openai.ToolSpec
@@ -625,30 +626,69 @@ internal class RemoteApplyPatchTool(
     }
 
     private suspend fun handlePatch(pending: PendingPatch): AgentCommit.CompletedTool {
-        val (environmentId, cwd, gateway) = targetProvider()
-        gateway ?: return StablePatch(
-            callId = pending.callId,
-            itemId = pending.itemId,
-            diff = pending.diff,
-            result = StablePatchToolExecutionResult.Failure(offlineGatewayFailureMessage(environmentId)),
-        )
-        val effectiveWorkdir = resolveRemoteSubpath(
-            baseWorkdir = cwd,
-            overrideWorkdir = pending.diff.workdir,
-        )
-        val result = gateway.applyPatch(
+        val (boundEnvironmentId, boundCwd, boundGateway) = targetProvider()
+        val requestedEnvironment = pending.diff.environmentId?.trim()?.takeIf(String::isNotEmpty)
+        if (boundGateway == null) {
+            val failureMessage = if (requestedEnvironment == null) {
+                offlineGatewayFailureMessage(boundEnvironmentId)
+            } else {
+                "FAILED_NOT_DISPATCHED: EnvironmentConnectionHub is not attached or environment '$requestedEnvironment' is offline; " +
+                    "command was NOT dispatched and no side effects occurred."
+            }
+            return failedPatch(pending, failureMessage)
+        }
+
+        val effectiveGateway: RemoteEnvironmentExecutionGateway
+        val effectiveWorkdir: String
+        if (requestedEnvironment == null) {
+            effectiveGateway = boundGateway
+            effectiveWorkdir = resolveRemoteSubpath(
+                baseWorkdir = boundCwd,
+                overrideWorkdir = pending.diff.workdir,
+            )
+        } else {
+            val matched = when (val resolved = resolveRequestedPatchEnvironment(boundGateway.hub, requestedEnvironment)) {
+                is PatchEnvironmentResolution.Failure -> return failedPatch(pending, resolved.message)
+                is PatchEnvironmentResolution.Matched -> resolved.descriptor
+            }
+            if (matched.environmentId == boundEnvironmentId) {
+                effectiveGateway = boundGateway
+                effectiveWorkdir = resolveRemoteSubpath(
+                    baseWorkdir = boundCwd,
+                    overrideWorkdir = pending.diff.workdir,
+                )
+            } else {
+                val overrideWorkdir = pending.diff.workdir?.trim()?.takeIf(String::isNotEmpty)
+                effectiveWorkdir = if (overrideWorkdir != null) {
+                    overrideWorkdir
+                } else {
+                    val relativePath = pending.diff.firstNonAbsolutePath(matched.osPlatform)
+                    if (relativePath != null) {
+                        return failedPatch(
+                            pending,
+                            "FAILED_NOT_DISPATCHED: Cross-environment apply_patch targeting '${matched.environmentId.value}' " +
+                                "requires absolute file paths (got relative path '$relativePath'); " +
+                                "command was NOT dispatched and no side effects occurred.",
+                        )
+                    }
+                    "."
+                }
+                effectiveGateway = RemoteEnvironmentExecutionGateway(
+                    hub = boundGateway.hub,
+                    environmentId = matched.environmentId,
+                    agentId = boundGateway.agentId,
+                    invocationId = boundGateway.invocationId,
+                )
+            }
+        }
+        val result = effectiveGateway.applyPatch(
             EnvironmentOperation.ApplyPatch(
                 workingDirectory = effectiveWorkdir,
                 patch = pending.diff.patch,
             ),
         )
         return when (result) {
-            is RemoteExecutionResult.Failure -> StablePatch(
-                callId = pending.callId,
-                itemId = pending.itemId,
-                diff = pending.diff,
-                result = StablePatchToolExecutionResult.Failure(result.agentFacingMessage),
-            )
+            is RemoteExecutionResult.Failure -> failedPatch(pending, result.agentFacingMessage)
             is RemoteExecutionResult.Success -> StablePatch(
                 callId = pending.callId,
                 itemId = pending.itemId,
@@ -659,6 +699,83 @@ internal class RemoteApplyPatchTool(
             )
         }
     }
+
+    private fun failedPatch(pending: PendingPatch, reason: String): StablePatch =
+        StablePatch(
+            callId = pending.callId,
+            itemId = pending.itemId,
+            diff = pending.diff,
+            result = StablePatchToolExecutionResult.Failure(reason),
+        )
+}
+
+private sealed interface PatchEnvironmentResolution {
+    data class Matched(val descriptor: EnvironmentDescriptor) : PatchEnvironmentResolution
+    data class Failure(val message: String) : PatchEnvironmentResolution
+}
+
+private fun resolveRequestedPatchEnvironment(
+    hub: EnvironmentConnectionHub,
+    requested: String,
+): PatchEnvironmentResolution {
+    val query = normalizeOptionalEnvironmentDisplayName(requested)
+        ?: return PatchEnvironmentResolution.Failure(
+            "FAILED_NOT_DISPATCHED: Environment '$requested' is invalid; command was NOT dispatched and no side effects occurred.",
+        )
+    val all = hub.refreshEnvironments()
+    all.firstOrNull { it.environmentId.value == query }?.let { exact ->
+        return if (exact.status == EnvironmentStatus.Revoked) {
+            PatchEnvironmentResolution.Failure(
+                "FAILED_NOT_DISPATCHED: Environment '${exact.environmentId.value}' is revoked; command was NOT dispatched and no side effects occurred.",
+            )
+        } else {
+            PatchEnvironmentResolution.Matched(exact)
+        }
+    }
+    val active = all.filter { it.status != EnvironmentStatus.Revoked }
+    val byDisplayName = active.filter {
+        normalizeOptionalEnvironmentDisplayName(it.displayName)?.equals(query, ignoreCase = true) == true
+    }
+    if (byDisplayName.size == 1) return PatchEnvironmentResolution.Matched(byDisplayName.single())
+    if (byDisplayName.size > 1) {
+        return PatchEnvironmentResolution.Failure(
+            "FAILED_NOT_DISPATCHED: Environment name '$query' is ambiguous; specify an exact environment ID; " +
+                "command was NOT dispatched and no side effects occurred.",
+        )
+    }
+    val byHostname = active.filter {
+        normalizeOptionalEnvironmentDisplayName(it.hostname)?.equals(query, ignoreCase = true) == true
+    }
+    if (byHostname.size == 1) return PatchEnvironmentResolution.Matched(byHostname.single())
+    if (byHostname.size > 1) {
+        return PatchEnvironmentResolution.Failure(
+            "FAILED_NOT_DISPATCHED: Environment hostname '$query' is ambiguous; specify an exact environment ID; " +
+                "command was NOT dispatched and no side effects occurred.",
+        )
+    }
+    val revokedMatch = all.any {
+        it.status == EnvironmentStatus.Revoked && (
+            normalizeOptionalEnvironmentDisplayName(it.displayName)?.equals(query, ignoreCase = true) == true ||
+                normalizeOptionalEnvironmentDisplayName(it.hostname)?.equals(query, ignoreCase = true) == true
+            )
+    }
+    val reason = if (revokedMatch) {
+        "FAILED_NOT_DISPATCHED: Environment '$query' is revoked; command was NOT dispatched and no side effects occurred."
+    } else {
+        "FAILED_NOT_DISPATCHED: Unknown environment '$query'; command was NOT dispatched and no side effects occurred."
+    }
+    return PatchEnvironmentResolution.Failure(reason)
+}
+
+private fun Patch.firstNonAbsolutePath(platform: OsPlatform): String? {
+    for (hunk in hunks) {
+        if (!isAbsolutePathForPlatform(hunk.path, platform)) return hunk.path
+        if (hunk is UpdateFileHunk) {
+            val movePath = hunk.movePath
+            if (movePath != null && !isAbsolutePathForPlatform(movePath, platform)) return movePath
+        }
+    }
+    return null
 }
 
 internal fun createRemoteReadMediaTool(
@@ -791,18 +908,21 @@ internal fun resolveRemoteQueryPath(
     val raw = query.path
     val base = query.launchBaseDirectory
     val windows = platform == OsPlatform.Windows
-    fun isAbsolute(path: String): Boolean = if (windows) {
-        path.startsWith("\\\\") || path.startsWith("//") ||
-            (path.length >= 3 && path[0].isLetter() && path[1] == ':' && path[2] in "/\\")
-    } else path.startsWith("/")
-    if (raw == "~" || raw.startsWith("~/") || (windows && raw.startsWith("~\\")) || isAbsolute(raw)) return raw
+    if (raw == "~" || raw.startsWith("~/") || (windows && raw.startsWith("~\\")) || isAbsolutePathForPlatform(raw, platform)) return raw
     if (requireAbsoluteOrHome) return null
     if (base.isEmpty()) return raw
-    if (!isAbsolute(base) || '\u0000' in base) return null
+    if (!isAbsolutePathForPlatform(base, platform) || '\u0000' in base) return null
     if (!windows) return "${base.trimEnd('/')}/$raw"
     // Avoid inheriting an unrelated drive's current working directory on the daemon.
     if (raw.getOrNull(1) == ':' || raw.firstOrNull() in listOf('/', '\\')) return null
     return "${base.trimEnd('/', '\\')}\\$raw"
+}
+
+private fun isAbsolutePathForPlatform(path: String, platform: OsPlatform): Boolean = when (platform) {
+    OsPlatform.Windows ->
+        path.startsWith("\\\\") || path.startsWith("//") ||
+            (path.length >= 3 && path[0].isLetter() && path[1] == ':' && path[2] in "/\\")
+    OsPlatform.Linux, OsPlatform.Macos -> path.startsWith("/")
 }
 
 private fun isRemoteAbsoluteOrHome(path: String): Boolean =

@@ -357,6 +357,7 @@ val agentCommitSerializationTest by testSuite {
                 turnStateSent = false,
                 turnStateReceived = true,
                 turnStateAdopted = true,
+                reasoningRemovals = mapOf("other" to 1L, "prefix_mismatch" to 2L),
             ),
         )
         val snapshots = listOf<LlmRequestMeta>(
@@ -374,6 +375,10 @@ val agentCommitSerializationTest by testSuite {
         }
         val responsePayload = OpenAiJsonCodec.parseToJsonElement(response.encodePayloadJson()).jsonObject
         assertEquals(JsonPrimitive(50_000_000L), responsePayload["ttft_ns"])
+        assertEquals(
+            JsonObject(mapOf("other" to JsonPrimitive(1L), "prefix_mismatch" to JsonPrimitive(2L))),
+            responsePayload["diagnostics"]?.jsonObject?.get("reasoning_removals"),
+        )
         assertFailsWith<IllegalArgumentException> { response.copy(ttftNanoseconds = 0L) }
         assertFailsWith<IllegalArgumentException> { response.copy(ttftNanoseconds = -1L) }
         assertFailsWith<IllegalArgumentException> { LlmRequestMeta.Usage(totalTokens = 10, contextWindowTokens = 0) }

@@ -60,7 +60,8 @@ val htmlPreviewBundlerTest by testSuite {
             val bundle = HtmlPreviewBundler.bundle("device", "/root", "/root/index.html", """
                 <base href="https://example.invalid/"><meta http-equiv=refresh content="0;url=https://example.invalid/">
                 <img src="../../escape.png"><img src="%2e%2e/escape.png"><img src="//example.invalid/image.png">
-                <link rel="stylesheet" href="file:/tmp/styles.css"><script src=javascript:ignored></script>
+                <link rel="stylesheet" href="file:/tmp/styles.css"><link rel="stylesheet" href="file:///root/styles.css">
+                <img src="file:///root/picture.svg"><script src=javascript:ignored></script>
                 <a href="https://example.invalid/" ping="https://example.invalid/ping">blocked</a><a href="#section">allowed</a>
                 <img src="missing.png">
             """.trimIndent(), port)
@@ -101,5 +102,49 @@ val htmlPreviewBundlerTest by testSuite {
         assertNull(resolveWorkspaceFileReference("/repo", "../a.kt"))
         assertNull(resolveWorkspaceFileReference("/repo", "https://example.invalid/a.kt"))
         assertNull(resolveWorkspaceFileReference("/repo", "a%2fb.md"))
+    }
+
+    test("conversation links accept hostless absolute file URIs inside the workspace and reject unsafe forms") {
+        val root = "/Users/stream/ACodeSpace/push/BuildKodex"
+        assertEquals(
+            "$root/kanban/planning/2026-12-13-unify-cli-clikt-math-model.md",
+            resolveWorkspaceFileReference(
+                root,
+                "file:///Users/stream/ACodeSpace/push/BuildKodex/kanban/planning/2026-12-13-unify-cli-clikt-math-model.md",
+            ),
+        )
+        assertEquals(
+            "$root/Kodex/settings.gradle.kts",
+            resolveWorkspaceFileReference(
+                root,
+                "file:///Users/stream/ACodeSpace/push/BuildKodex/Kodex/settings.gradle.kts#L69-L71",
+            ),
+        )
+        assertEquals("/repo/docs/a b.md", resolveWorkspaceFileReference("/repo", "FILE:///repo/docs/a%20b.md?view=raw#L10-L20"))
+        assertEquals("/repo/a.md", resolveWorkspaceFileReference("/repo", "file:///repo/docs/../a.md#L1"))
+        assertEquals("C:\\Repo\\docs\\a b.md", resolveWorkspaceFileReference("C:\\Repo", "file:///C:/Repo/docs/a%20b.md#L5"))
+        assertEquals("C:\\Repo\\docs\\a.md", resolveWorkspaceFileReference("C:\\Repo", "file:///C%3A/Repo/docs/a.md"))
+        listOf(
+            "file://remote-host/repo/a.md",
+            "file://localhost/repo/a.md",
+            "file:////server/share/a.md",
+            "file:/repo/a.md",
+            "file:docs/a.md",
+            "file:///",
+            "file:///repo",
+            "file:///repo/",
+            "file:///repo-other/a.md",
+            "file:///repo/../../etc/passwd",
+            "file:///etc/passwd",
+            "file:///repo/a%2fb.md",
+            "file:///repo/a%5cb.md",
+            "file:///repo/a%00b.md",
+            "file:///repo/%ZZ.md",
+            "file:///repo/a\\b.md",
+        ).forEach { invalid ->
+            assertNull(resolveWorkspaceFileReference("/repo", invalid), invalid)
+        }
+        assertNull(resolveWorkspaceFileReference("C:\\Repo", "file:///C:/Other/a.md"))
+        assertNull(resolveWorkspaceFileReference("C:\\Repo", "file:///repo/a.md"))
     }
 }

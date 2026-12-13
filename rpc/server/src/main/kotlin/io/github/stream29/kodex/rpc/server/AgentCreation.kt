@@ -14,7 +14,9 @@ import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.openai.ModelInfo
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
+import io.github.stream29.kodex.openai.availableReasoningEfforts
 import io.github.stream29.kodex.openai.availableServiceTiers
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
@@ -57,11 +59,12 @@ internal fun resolveAgentCreation(
         is AgentProviderSelection.Responses -> {
             val id = responsesProviderId ?: return AgentCreation.Rejected(Rejection.ProviderUnavailable)
             val model = models.firstOrNull { it.slug == config.model }
+            val availableEfforts = model?.availableReasoningEfforts().orEmpty()
             if (config.model.value.isBlank() ||
+                config.reasoningEffort !is ReasoningEffort.Known ||
                 (model == null && requestedProvider != null && models.isNotEmpty()) ||
                 (model != null && (
-                    (model.supportedReasoningLevels.isNotEmpty() &&
-                        model.supportedReasoningLevels.none { it.effort == config.reasoningEffort }) ||
+                    (availableEfforts.isNotEmpty() && config.reasoningEffort !in availableEfforts) ||
                         config.serviceTier !in model.availableServiceTiers()
                     ))
             ) {

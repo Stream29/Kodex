@@ -38,6 +38,7 @@ import io.github.stream29.kodex.rpc.models.AttemptRef
 import io.github.stream29.kodex.rpc.models.BackendSettings
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
+import io.github.stream29.kodex.rpc.models.ImageGifOptions
 import io.github.stream29.kodex.rpc.models.OAuthAttemptFailureReason
 import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
 import io.github.stream29.kodex.rpc.models.OAuthAttemptState
@@ -480,6 +481,58 @@ val cliOAuthImageSqlTest by testSuite(compartment = { TestCompartment.RealTime }
         } finally {
             Files.deleteIfExists(hostFile)
         }
+    }
+
+    test("kodex image --gif forwards GIF options, validates flags, and emits image.gif") {
+        val gifBytes = "GIF89a\u0001\u0000\u0001\u0000".encodeToByteArray()
+        val capturedArgs = mutableListOf<ImageGenToolArguments>()
+        val imageBackend = CliImageBackend { _, args ->
+            capturedArgs += args
+            GeneratedImagePayload(
+                base64 = Base64.Default.encode(gifBytes),
+                mimeType = "image/gif",
+            )
+        }
+        val engine = buildStreamingEngine(image = imageBackend)
+
+        // 1. --gif with defaults
+        val defaultFrames = assertIs<CliResult.Stream>(
+            engine.execute(operatorCtx(listOf("image", "-p", "spinning coin", "--gif"))),
+        ).frames.toList()
+        val defaultFile = assertIs<CliStreamFrame.FileOutput>(defaultFrames[0])
+        assertEquals("image.gif", defaultFile.suggestedFileName)
+        assertEquals("image/gif", defaultFile.mediaType)
+        assertEquals(Base64.Default.encode(gifBytes), defaultFile.dataBase64)
+        assertEquals(CliStreamFrame.Exit(0), defaultFrames[1])
+        assertEquals(ImageGifOptions(), capturedArgs.last().gif)
+
+        // 2. --gif with explicit frame count and frame duration
+        val customFrames = assertIs<CliResult.Stream>(
+            engine.execute(
+                operatorCtx(
+                    listOf("image", "-p", "wave", "--gif", "--frame-count", "12", "--frame-duration-ms", "120"),
+                ),
+            ),
+        ).frames.toList()
+        assertEquals("image.gif", assertIs<CliStreamFrame.FileOutput>(customFrames[0]).suggestedFileName)
+        assertEquals(ImageGifOptions(frameCount = 12, frameDurationMs = 120), capturedArgs.last().gif)
+
+        // 3. Invalid GIF flag usage -> rejected with exit 2 and zero additional backend calls
+        val callsBefore = capturedArgs.size
+        val rejectedInvocations = listOf(
+            listOf("image", "-p", "wave", "--frame-count", "8"),
+            listOf("image", "-p", "wave", "--frame-duration-ms", "200"),
+            listOf("image", "-p", "wave", "--gif", "--frame-count", "1"),
+            listOf("image", "-p", "wave", "--gif", "--frame-count", "17"),
+            listOf("image", "-p", "wave", "--gif", "--frame-count", "abc"),
+            listOf("image", "-p", "wave", "--gif", "--frame-duration-ms", "10"),
+            listOf("image", "-p", "wave", "--gif", "--frame-duration-ms", "2001"),
+        )
+        for (argv in rejectedInvocations) {
+            val rejected = assertIs<CliResult.Text>(engine.execute(operatorCtx(argv)))
+            assertEquals(2, rejected.exitCode, "Expected usage error for $argv")
+        }
+        assertEquals(callsBefore, capturedArgs.size)
     }
 
     // =========================================================================

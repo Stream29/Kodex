@@ -18,6 +18,7 @@ internal val KnownReasoningEfforts: List<ReasoningEffort> = listOf(
     ReasoningEffort.High,
     ReasoningEffort.XHigh,
     ReasoningEffort.Max,
+    ReasoningEffort.Auto,
 )
 
 internal fun ServiceTier.settingsLabel(): String = when (this) {

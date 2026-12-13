@@ -460,10 +460,37 @@ public sealed interface ReasoningEffort {
         override val wireName: String = "max"
     }
 
+    /**
+     * Adaptive persistent reasoning mode advertised by OpenAI `/models` as
+     * `persistent` and sent on outgoing OpenAI Responses requests as `disabled`.
+     */
+    public data object Auto : Known {
+        override val wireName: String = "auto"
+    }
+
     /** A future server-defined reasoning strength. */
     public data class Custom(
         override val wireName: String,
     ) : ReasoningEffort
+}
+
+private const val OpenAiPersistentWireEffort: String = "disabled"
+
+/**
+ * Translates this reasoning effort for outgoing OpenAI Responses / Search API
+ * requests. [ReasoningEffort.Auto] maps to OpenAI's `disabled` wire value,
+ * matching upstream Codex's Persistent mode wire protocol.
+ */
+public fun ReasoningEffort.toOpenAiRequestEffort(): ReasoningEffort =
+    when (this) {
+        ReasoningEffort.Auto -> ReasoningEffort.Custom(OpenAiPersistentWireEffort)
+        else -> this
+    }
+
+/** Returns a copy of this [Reasoning] with [effort] translated for OpenAI API wire requests. */
+public fun Reasoning.toOpenAiRequestReasoning(): Reasoning {
+    val wireEffort = effort.toOpenAiRequestEffort()
+    return if (wireEffort == effort) this else copy(effort = wireEffort)
 }
 
 @Serializable

@@ -18,7 +18,7 @@ import kotlinx.serialization.Serializable
 public data class KodexNewSessionSettings(
     public val defaultEnvironmentId: String? = null,
     public val providerConfig: AgentProviderSelection = AgentProviderSelection.Responses(
-        model = OpenAiModelId("gpt-5.6-sol"),
+        model = OpenAiModelId("gpt-6.2-sol"),
         reasoningEffort = ReasoningEffort.Medium,
         serviceTier = ServiceTier.Default,
     ),

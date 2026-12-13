@@ -70,6 +70,27 @@ val cliSessionSpawnRegressionTest by testSuite {
             }
         }
     }
+
+    test("session spawn and agent config set reject unsupported custom reasoning efforts while accepting auto and aliases") {
+        val engine = createCliCoreEngine(FakeCliCoreBackend())
+        for (command in listOf(
+            sessionSpawn + listOf("--reasoning-effort", "future-mode"),
+            listOf("agent", "config", "set", "--agent", "42", "--reasoning-effort", "future-mode"),
+        )) {
+            val response = assertIs<CliResult.Text>(engine.execute(operatorContext(command)))
+            assertEquals(2, response.exitCode, response.body)
+            assertTrue("Invalid --reasoning-effort 'future-mode'." in response.body, response.body)
+        }
+        for (effortArg in listOf("auto", "persistent", "ultra")) {
+            InMemoryTurnStore(nowMs = { 0L }).use { turns ->
+                val spawnEngine = createCliCoreEngine(SpawnQueueBackend(turns))
+                val response = assertIs<CliResult.Text>(
+                    spawnEngine.execute(operatorContext(sessionSpawn + listOf("--reasoning-effort", effortArg, "--message", "hi"))),
+                )
+                assertEquals(0, response.exitCode, "$effortArg: ${response.body}")
+            }
+        }
+    }
 }
 
 private class SpawnQueueBackend(

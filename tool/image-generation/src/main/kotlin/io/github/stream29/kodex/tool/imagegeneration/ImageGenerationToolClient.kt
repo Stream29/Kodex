@@ -3,6 +3,7 @@ package io.github.stream29.kodex.tool.imagegeneration
 import io.github.stream29.kodex.openai.ImageBackground
 import io.github.stream29.kodex.openai.ImageEditRequest
 import io.github.stream29.kodex.openai.ImageGenerationRequest
+import io.github.stream29.kodex.openai.ImageOutputFormat
 import io.github.stream29.kodex.openai.ImageQuality
 import io.github.stream29.kodex.openai.ImageUrl
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -13,7 +14,12 @@ import io.github.stream29.kodex.openai.getOrThrow
 import io.github.stream29.kodex.rpc.models.GeneratedImageArtifact
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
+import io.github.stream29.kodex.rpc.models.ImageGifOptions
+import io.github.stream29.kodex.rpc.models.MaxImageGifFrameCount
+import io.github.stream29.kodex.rpc.models.MaxImageGifFrameDurationMs
 import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
+import io.github.stream29.kodex.rpc.models.MinImageGifFrameCount
+import io.github.stream29.kodex.rpc.models.MinImageGifFrameDurationMs
 import io.github.stream29.kodex.rpc.models.ReferencedImageInput
 import io.github.stream29.kodex.utils.images.PromptImageMode
 import io.github.stream29.kodex.utils.images.PromptImageTransformer
@@ -45,7 +51,7 @@ public class ImageGenerationToolClient(
     private val target: ProviderTarget? = null,
 ) {
     /**
-     * Generates or edits a PNG image purely in memory from client-supplied [arguments],
+     * Generates or edits a PNG or animated GIF image purely in memory from client-supplied [arguments],
      * enforcing the 10 MiB encoded payload budget on both input and output with zero backend disk I/O.
      */
     public suspend fun generatePayload(
@@ -74,9 +80,10 @@ public class ImageGenerationToolClient(
                 "generated image encoded payload (${b64Json.length} bytes) exceeds 10 MiB limit ($MaxMediaPayloadBytes bytes)",
             )
         }
+        val format = detectGeneratedImageFormat(b64Json)
         return GeneratedImagePayload(
             base64 = b64Json,
-            mimeType = "image/png",
+            mimeType = format.mimeType,
         )
     }
 
@@ -86,6 +93,7 @@ public class ImageGenerationToolClient(
         if (arguments.prompt.isBlank()) {
             throw ImagePayloadInputRejected("`prompt` must not be blank")
         }
+        val gif = validateGifOptions(arguments.gif, ::ImagePayloadInputRejected)
         val refs = arguments.referencedImages
         if (refs.size > ImageGenMaxEditImages) {
             throw ImagePayloadInputRejected("`referenced_images` must contain at most $ImageGenMaxEditImages images")
@@ -100,6 +108,9 @@ public class ImageGenerationToolClient(
                         n = null,
                         quality = ImageQuality.Auto,
                         size = "auto",
+                        outputFormat = gif?.let { ImageOutputFormat.Gif },
+                        frameCount = gif?.frameCount,
+                        frameDurationMs = gif?.frameDurationMs,
                     ),
                 )
             }
@@ -128,6 +139,9 @@ public class ImageGenerationToolClient(
                         n = null,
                         quality = ImageQuality.Auto,
                         size = "auto",
+                        outputFormat = gif?.let { ImageOutputFormat.Gif },
+                        frameCount = gif?.frameCount,
+                        frameDurationMs = gif?.frameDurationMs,
                     ),
                 )
             }
@@ -144,7 +158,7 @@ public class ImageGenerationToolClient(
         }
     }
 
-    /** Generates an image and writes the decoded PNG under [outputDirectory]. */
+    /** Generates an image and writes the decoded PNG or GIF under [outputDirectory]. */
     @OptIn(ExperimentalUuidApi::class)
     public suspend fun generateToFile(
         arguments: ImageGenToolArguments,
@@ -160,15 +174,16 @@ public class ImageGenerationToolClient(
             throw ImageGenerationToolException(
                 "image generation failed: ${failure.error.messageText ?: failure.error}",
             )
-        }.data.firstOrNull()?.b64Json
+        }.data.firstOrNull()?.b64Json?.trim()
             ?: throw ImageGenerationToolException("image generation returned no image data")
 
-        val outputPath = Path(outputDirectory, "${Uuid.generateV7()}.png")
+        val format = detectGeneratedImageFormat(b64Json)
+        val outputPath = Path(outputDirectory, "${Uuid.generateV7()}.${format.extension}")
         fileSystem.createDirectories(outputDirectory)
-        fileSystem.writeBytes(outputPath, Base64.decode(b64Json.trim()))
+        fileSystem.writeBytes(outputPath, Base64.decode(b64Json))
         return GeneratedImageArtifact(
             path = outputPath.toString(),
-            mimeType = "image/png",
+            mimeType = format.mimeType,
         )
     }
 
@@ -178,6 +193,7 @@ public class ImageGenerationToolClient(
         if (arguments.prompt.isBlank()) {
             throw ImageGenerationToolException("`prompt` must not be blank")
         }
+        val gif = validateGifOptions(arguments.gif)
 
         val paths = arguments.referencedImagePaths.orEmpty()
         if (paths.size > ImageGenMaxEditImages) {
@@ -194,6 +210,9 @@ public class ImageGenerationToolClient(
                         n = null,
                         quality = ImageQuality.Auto,
                         size = "auto",
+                        outputFormat = gif?.let { ImageOutputFormat.Gif },
+                        frameCount = gif?.frameCount,
+                        frameDurationMs = gif?.frameDurationMs,
                     ),
                 )
             }
@@ -208,6 +227,9 @@ public class ImageGenerationToolClient(
                         n = null,
                         quality = ImageQuality.Auto,
                         size = "auto",
+                        outputFormat = gif?.let { ImageOutputFormat.Gif },
+                        frameCount = gif?.frameCount,
+                        frameDurationMs = gif?.frameDurationMs,
                     ),
                 )
             }
@@ -221,6 +243,52 @@ public class ImageGenerationToolClient(
                     "provide only one of `referenced_image_paths` or `num_last_images_to_include`",
                 )
             }
+        }
+    }
+
+    private fun validateGifOptions(
+        gif: ImageGifOptions?,
+        invalid: (String) -> ImageGenerationToolException = ::ImageGenerationToolException,
+    ): ImageGifOptions? {
+        if (gif == null) return null
+        gif.frameCount?.let { count ->
+            if (count !in MinImageGifFrameCount..MaxImageGifFrameCount) {
+                throw invalid(
+                    "`gif.frame_count` must be between $MinImageGifFrameCount and $MaxImageGifFrameCount",
+                )
+            }
+        }
+        gif.frameDurationMs?.let { durationMs ->
+            if (durationMs !in MinImageGifFrameDurationMs..MaxImageGifFrameDurationMs) {
+                throw invalid(
+                    "`gif.frame_duration_ms` must be between $MinImageGifFrameDurationMs and $MaxImageGifFrameDurationMs",
+                )
+            }
+        }
+        return gif
+    }
+
+    private enum class GeneratedImageFormat(
+        val mimeType: String,
+        val extension: String,
+    ) {
+        Png("image/png", "png"),
+        Gif("image/gif", "gif"),
+    }
+
+    private fun detectGeneratedImageFormat(b64Json: String): GeneratedImageFormat {
+        val header = buildString(8) {
+            for (ch in b64Json) {
+                if (!ch.isWhitespace()) {
+                    append(ch)
+                    if (length == 8) break
+                }
+            }
+        }
+        return if (header == "R0lGODdh" || header == "R0lGODlh") {
+            GeneratedImageFormat.Gif
+        } else {
+            GeneratedImageFormat.Png
         }
     }
 

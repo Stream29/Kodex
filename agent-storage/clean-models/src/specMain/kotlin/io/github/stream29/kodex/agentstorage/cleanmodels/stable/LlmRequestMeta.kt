@@ -112,4 +112,11 @@ public data class TokenCountDiagnostics(
     public val turnStateReceived: Boolean? = null,
     @SerialName("turn_state_adopted")
     public val turnStateAdopted: Boolean? = null,
+    /**
+     * Server-reported counts of stripped reasoning items grouped by bounded reason
+     * (e.g. `prefix_mismatch`, `turn_boundary`, `model_mismatch`, `other`).
+     * Nullable because normal responses report no removals; `null` means none were recorded.
+     */
+    @SerialName("reasoning_removals")
+    public val reasoningRemovals: Map<String, Long>? = null,
 )

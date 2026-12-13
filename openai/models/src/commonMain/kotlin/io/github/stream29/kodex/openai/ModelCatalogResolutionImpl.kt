@@ -10,6 +10,9 @@ private val standardReasoningLevels: List<ReasoningEffortPreset> = listOf(
 private val maxReasoningLevels: List<ReasoningEffortPreset> = standardReasoningLevels +
     ReasoningEffortPreset(ReasoningEffort.Max, "Maximum reasoning depth for the hardest problems")
 
+private val autoReasoningLevels: List<ReasoningEffortPreset> = maxReasoningLevels +
+    ReasoningEffortPreset(ReasoningEffort.Auto, "Keep working on long-running tasks")
+
 private val fastServiceTier: List<ModelServiceTier> = listOf(
     ModelServiceTier(
         id = ServiceTier.Fast.requestValue,
@@ -41,6 +44,15 @@ private val ultrafastServiceTier: ModelServiceTier = ModelServiceTier(
 )
 
 public actual val BuiltInModelCatalog: List<ModelInfo> = listOf(
+    ModelInfo(
+        slug = OpenAiModelId("gpt-6.3-astra"),
+        displayName = "GPT-6.3-Astra",
+        defaultReasoningLevel = ReasoningEffort.Low,
+        supportedReasoningLevels = autoReasoningLevels,
+        serviceTiers = fastTwoXServiceTier,
+        contextWindow = 272_000L,
+        maxContextWindow = 872_000L,
+    ),
     ModelInfo(
         slug = OpenAiModelId("gpt-6.2-sol"),
         displayName = "GPT-6.2-Sol",

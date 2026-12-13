@@ -19,11 +19,15 @@ import io.modelcontextprotocol.kotlin.sdk.shared.Transport
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
 import io.modelcontextprotocol.kotlin.sdk.types.ListToolsRequest
 import io.modelcontextprotocol.kotlin.sdk.types.McpException
+import io.modelcontextprotocol.kotlin.sdk.types.Method
 import io.modelcontextprotocol.kotlin.sdk.types.PaginatedRequestParams
 import io.modelcontextprotocol.kotlin.sdk.types.RPCError
+import io.modelcontextprotocol.kotlin.sdk.types.ToolListChangedNotification
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -106,6 +110,8 @@ internal class McpClientOwner(
 ) {
     private val connectionLock = ReadWriteMutex()
     private val reconnectMutex = Mutex()
+    private val refreshTrigger = Channel<Client>(capacity = Channel.CONFLATED)
+    private val refreshWorkerStarted = MutableStateFlow(false)
     private val mutableState = MutableStateFlow<McpClientState>(McpClientState.Connecting)
     private val mutableConfiguration = MutableStateFlow(initialConfiguration)
     private var activeConnection: ConnectionAttempt.Succeeded? = null
@@ -207,12 +213,54 @@ internal class McpClientOwner(
         connectionLock.writer.withLock {
             if (mutableState.value == McpClientState.Closed) return@withLock
             mutableState.value = McpClientState.Closed
+            refreshTrigger.close()
             val client = activeConnection?.client
             activeConnection = null
             try {
                 client?.closeSafely()
             } finally {
                 release()
+            }
+        }
+    }
+
+    private fun scheduleToolCatalogRefresh(client: Client) {
+        if (mutableState.value == McpClientState.Closed) return
+        refreshTrigger.trySend(client)
+        if (refreshWorkerStarted.compareAndSet(expect = false, update = true)) {
+            scope.launch {
+                for (targetClient in refreshTrigger) {
+                    refreshToolCatalog(targetClient)
+                }
+            }
+        }
+    }
+
+    private suspend fun refreshToolCatalog(client: Client) {
+        reconnectMutex.withLock {
+            val refreshed = connectionLock.reader.withLock {
+                val connection = activeConnection
+                if (mutableState.value != McpClientState.Healthy || connection?.client !== client) {
+                    return@withLock null
+                }
+                runCatchingCancellable { client.readCatalog().also(::validateCatalog) }
+                    .onFailure { failure ->
+                        if (failure.isConnectionLoss()) {
+                            val failed = McpClientState.Failed(
+                                McpClientFailureReason.ConnectionLost,
+                                connection.transport.failureDiagnostic(failure),
+                            )
+                            mutableState.compareAndSet(expect = McpClientState.Healthy, update = failed)
+                        }
+                        logger.warn {
+                            "Failed to refresh MCP tool catalog for $serverName after tools/list_changed: ${diagnostic(failure)}"
+                        }
+                    }
+                    .getOrNull()
+            } ?: return@withLock
+
+            withContext(NonCancellable) {
+                publishCatalog(this@McpClientOwner, refreshed)
             }
         }
     }
@@ -227,6 +275,10 @@ internal class McpClientOwner(
                 return ConnectionAttempt.Failed(McpClientFailureReason.Transport, diagnostic(failure) + command)
             }
         val client = Client(Implementation(name = "kodex", version = GeneratedKodexApplicationVersion))
+        client.setNotificationHandler<ToolListChangedNotification>(Method.Defined.NotificationsToolsListChanged) {
+            scheduleToolCatalogRefresh(client)
+            CompletableDeferred(Unit)
+        }
         val transportClosed = MutableStateFlow(false)
         val transportError = MutableStateFlow<Throwable?>(null)
         transport.onError { transportError.value = it }

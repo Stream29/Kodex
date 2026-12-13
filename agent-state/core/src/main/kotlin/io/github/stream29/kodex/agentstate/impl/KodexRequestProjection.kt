@@ -10,6 +10,7 @@ import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.openai.ResponsesApiRequest
 import io.github.stream29.kodex.openai.ToolSpec
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
+import io.github.stream29.kodex.openai.toOpenAiRequestReasoning
 
 internal fun KodexAgentSettings.toResponsesApiRequest(
     input: List<ResponseItem>,
@@ -27,7 +28,7 @@ internal fun KodexAgentSettings.toResponsesApiRequest(
         tools = tools,
         toolChoice = responses.toolChoice,
         parallelToolCalls = responses.parallelToolCalls,
-        reasoning = responses.reasoning,
+        reasoning = responses.reasoning.toOpenAiRequestReasoning(),
         include = responses.include,
         serviceTier = responses.providerConfig.serviceTier,
         promptCacheKey = responses.promptCacheKey ?: clientMetadata.threadId,

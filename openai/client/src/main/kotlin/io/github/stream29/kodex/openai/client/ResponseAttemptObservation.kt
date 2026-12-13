@@ -8,6 +8,7 @@ import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -20,21 +21,58 @@ internal data class ReceivedResponseFrame(val receivedAt: ComparableTimeMark, va
 internal data class DecodedResponseEvent(
     val event: ResponsesStreamEvent,
     val partialTotalTokens: Long? = null,
+    val reasoningRemovals: Map<String, Long>? = null,
 )
 
 internal fun decodeObservedResponseEvent(data: String): DecodedResponseEvent {
     val payload = OpenAiJsonCodec.parseToJsonElement(data)
     if (payload is JsonObject && (payload["type"] as? JsonPrimitive)?.contentOrNull == "response.completed") {
         val response = payload["response"] as? JsonObject
+        val reasoningRemovals = response?.let(::extractReasoningRemovals)
         val usage = response?.get("usage") as? JsonObject
         if (response != null && usage != null && usage.isMissingRequiredTokenUsageField()) {
             // Keep the completion and the reported context budget without inventing TokenUsage.outputTokens.
             val partial = OpenAiJsonCodec.decodeFromJsonElement<PartialTokenUsage>(usage)
             val normalized = JsonObject(payload + ("response" to JsonObject(response - "usage")))
-            return DecodedResponseEvent(OpenAiJsonCodec.decodeFromJsonElement(normalized), partial.totalTokens)
+            return DecodedResponseEvent(
+                event = OpenAiJsonCodec.decodeFromJsonElement(normalized),
+                partialTotalTokens = partial.totalTokens,
+                reasoningRemovals = reasoningRemovals,
+            )
         }
+        return DecodedResponseEvent(
+            event = OpenAiJsonCodec.decodeFromJsonElement(payload),
+            reasoningRemovals = reasoningRemovals,
+        )
     }
     return DecodedResponseEvent(OpenAiJsonCodec.decodeFromJsonElement(payload))
+}
+
+// Diagnostic fields are optional and must never make an otherwise valid response fail.
+internal fun extractReasoningRemovals(response: JsonObject): Map<String, Long>? {
+    val transformations = response["input_transformations"] as? JsonArray ?: return null
+    val counts = sortedMapOf<String, Long>()
+    for (element in transformations) {
+        val entry = element as? JsonObject ?: continue
+        val type = (entry["type"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        val action = (entry["action"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        if (type != "reasoning" || action != "removed") continue
+        val reason = normalizeReasoningRemovalReason(
+            (entry["reason"] as? JsonPrimitive)?.takeIf { it.isString }?.content,
+        )
+        counts[reason] = (counts[reason] ?: 0L) + 1L
+    }
+    return counts.toMap()
+}
+
+private fun normalizeReasoningRemovalReason(raw: String?): String = when (raw) {
+    "organization_mismatch",
+    "end_user_mismatch",
+    "model_mismatch",
+    "prefix_mismatch",
+    "turn_boundary",
+    -> raw
+    else -> "other"
 }
 
 private fun JsonObject.isMissingRequiredTokenUsageField(): Boolean =
@@ -105,6 +143,7 @@ internal class ResponseAttemptObservation {
                         reportedOutputTokens = event.response.usage?.outputTokens,
                         reportedTotalTokens = event.response.usage?.totalTokens ?: decoded.partialTotalTokens,
                         ttftNanoseconds = ttft,
+                        reasoningRemovals = decoded.reasoningRemovals,
                     ),
                 )
             }

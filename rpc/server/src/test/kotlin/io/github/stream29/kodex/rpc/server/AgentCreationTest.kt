@@ -95,21 +95,37 @@ val agentCreationTest by testSuite {
 
     test("explicit Responses selection validates provider, model, reasoning effort and tier") {
         val model = ModelInfo(
-            responses.model, "Known", supportedReasoningLevels = listOf(ReasoningEffortPreset(ReasoningEffort.Medium, "Medium")),
+            responses.model, "Known", supportedReasoningLevels = listOf(
+                ReasoningEffortPreset(ReasoningEffort.Medium, "Medium"),
+                ReasoningEffortPreset(ReasoningEffort.Auto, "Auto"),
+                ReasoningEffortPreset(ReasoningEffort.Custom("future-mode"), "Future"),
+            ),
         )
-        fun decide(config: AgentProviderConfig.Responses, exists: Boolean = true) = resolveAgentCreation(
+        val noAutoModel = ModelInfo(
+            OpenAiModelId("no-auto"), "No Auto", supportedReasoningLevels = listOf(
+                ReasoningEffortPreset(ReasoningEffort.Medium, "Medium"),
+            ),
+        )
+        fun decide(config: AgentProviderConfig.Responses, exists: Boolean = true, catalog: List<ModelInfo> = listOf(model, noAutoModel)) = resolveAgentCreation(
             source(responses), KodexNewSessionSettings(), childCwd, config.toSelection(), null, null, null,
-            config.providerId.takeIf { exists }, listOf(model),
+            config.providerId.takeIf { exists }, catalog,
         )
         assertIs<AgentCreation.Ready>(decide(responses))
+        assertIs<AgentCreation.Ready>(decide(responses.copy(reasoningEffort = ReasoningEffort.Auto)))
         assertEquals(AgentCreation.Rejected(SessionSpawnRejection.ProviderUnavailable), decide(responses, exists = false))
         for (invalid in listOf(
             responses.copy(model = OpenAiModelId("missing")),
             responses.copy(reasoningEffort = ReasoningEffort.High),
+            responses.copy(model = noAutoModel.slug, reasoningEffort = ReasoningEffort.Auto),
+            responses.copy(reasoningEffort = ReasoningEffort.Custom("future-mode")),
             responses.copy(serviceTier = ServiceTier.Ultrafast),
         )) {
             assertEquals(AgentCreation.Rejected(SessionSpawnRejection.InvalidConfiguration), decide(invalid))
         }
+        assertEquals(
+            AgentCreation.Rejected(SessionSpawnRejection.InvalidConfiguration),
+            decide(responses.copy(reasoningEffort = ReasoningEffort.Custom("future-mode")), catalog = emptyList()),
+        )
     }
 
     test("shared resolver binds omitted, inherited and explicit selections without falling back from an unavailable binding") {
@@ -134,6 +150,10 @@ val agentCreationTest by testSuite {
         assertEquals(unavailable, decide(null, modelOnly.copy(providerId = " ")))
         available.clear()
         assertEquals(unavailable, decide(null))
+    }
+
+    test("DefaultWebSearchModel defaults to gpt-6.2-sol") {
+        assertEquals(OpenAiModelId("gpt-6.2-sol"), DefaultWebSearchModel)
     }
 }
 

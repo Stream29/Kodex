@@ -8,7 +8,11 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.openai.client.contract.ObservedResponseCompletion
+import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
+import io.github.stream29.kodex.openai.client.contract.OpenAiResponseObservationSource
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -17,7 +21,10 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlin.time.Duration.Companion.microseconds
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -212,6 +219,126 @@ val agentStateCompactionLifecycleTest by testSuite {
             val compactAt = execution.manualCompact()
             assertEquals(RequestFinish.Finish, execution.request())
             assertEquals(answer, storage.groupAt(compactAt + 1).first())
+        }
+    }
+
+    test("large post-usage commits trigger proactive auto-compaction via local delta estimation while small commits do not") {
+        // 1. Small delta stays below budget -> no compaction
+        run {
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings(autoCompactionTokenLimit = 500L))
+            storage.appendTestCommits(
+                LlmRequestMeta.Response(
+                    totalTokens = 300L,
+                    elapsedNanoseconds = 1_000_000L,
+                    outputTokens = 10L,
+                    usage = TokenUsage(inputTokens = 290L, outputTokens = 10L, totalTokens = 300L),
+                ),
+            )
+            var compactions = 0
+            mockOpenAiClient {
+                createRemoteCompactionV2Response { _ ->
+                    compactions++
+                    RemoteCompactionV2Response(ResponseItem.Compaction(encryptedContent = "unexpected"), null)
+                }
+                createResponse { _ ->
+                    flowOf(ResponsesStreamEvent.Completed(Response(id = "ok", endTurn = true)))
+                }
+            }.use { client ->
+                val execution = testResponsesExecution(client, storage)
+                execution.state.consumeSteer(listOf(testUserMessage("short follow-up")))
+                assertEquals(RequestFinish.Finish, execution.request())
+            }
+            assertEquals(0, compactions)
+        }
+
+        // 2. Large post-usage commit pushes baseline + delta over budget -> proactive compaction before sampling
+        run {
+            val storage = InMemoryKodexAgentStorage(testResponsesSettings(autoCompactionTokenLimit = 500L))
+            storage.appendTestCommits(
+                LlmRequestMeta.Response(
+                    totalTokens = 300L,
+                    elapsedNanoseconds = 1_000_000L,
+                    outputTokens = 10L,
+                    usage = TokenUsage(inputTokens = 290L, outputTokens = 10L, totalTokens = 300L),
+                ),
+            )
+            val events = mutableListOf<String>()
+            mockOpenAiClient {
+                createRemoteCompactionV2Response { _ ->
+                    events += "compact"
+                    RemoteCompactionV2Response(ResponseItem.Compaction(encryptedContent = "proactive"), null)
+                }
+                createResponse { _ ->
+                    events += "sample"
+                    flowOf(ResponsesStreamEvent.Completed(Response(id = "ok", endTurn = true)))
+                }
+            }.use { client ->
+                val execution = testResponsesExecution(client, storage)
+                execution.state.consumeSteer(listOf(testUserMessage("x".repeat(1_200))))
+                assertEquals(RequestFinish.Finish, execution.request())
+            }
+            assertEquals(listOf("compact", "sample"), events)
+        }
+    }
+
+    test("completed responses without usage accumulate delta tokens across turns without mutating persisted usage") {
+        fun Flow<ObservedResponseEvent>.asObservedWireFlow(): Flow<ResponsesStreamEvent> =
+            object : Flow<ResponsesStreamEvent> by map({ it.event }), OpenAiResponseObservationSource {
+                override val eventsWithObservations: Flow<ObservedResponseEvent> = this@asObservedWireFlow
+            }
+
+        val storage = InMemoryKodexAgentStorage(testResponsesSettings(autoCompactionTokenLimit = 400L))
+        storage.appendTestCommits(
+            LlmRequestMeta.Response(
+                totalTokens = 150L,
+                elapsedNanoseconds = 1_000_000L,
+                outputTokens = 10L,
+                usage = TokenUsage(inputTokens = 140L, outputTokens = 10L, totalTokens = 150L),
+            ),
+        )
+        val events = mutableListOf<String>()
+        val bigAssistant = testAssistantMessage("a".repeat(600))
+        mockOpenAiClient {
+            createRemoteCompactionV2Response { _ ->
+                events += "compact"
+                RemoteCompactionV2Response(ResponseItem.Compaction(encryptedContent = "after-missing-usage"), null)
+            }
+            createResponse { _ ->
+                events += "sample"
+                if (events.count { it == "sample" } == 1) {
+                    // Omit usage so persisted LlmRequestMeta.Response retains previousTotal=150L.
+                    flowOf(
+                        ObservedResponseEvent(ResponsesStreamEvent.Created(Response(id = "no_usage"))),
+                        ObservedResponseEvent(
+                            ResponsesStreamEvent.Completed(
+                                Response(
+                                    id = "no_usage",
+                                    output = bigAssistant.toResponseHistoryItems(),
+                                    usage = null,
+                                    endTurn = true,
+                                ),
+                            ),
+                            ObservedResponseCompletion(500.microseconds, null, null),
+                        ),
+                    ).asObservedWireFlow()
+                } else {
+                    flowOf(ResponsesStreamEvent.Completed(Response(id = "after_compact", endTurn = true)))
+                }
+            }
+        }.use { client ->
+            val execution = testResponsesExecution(client, storage)
+            // Turn 1: baseline 150 + user (~151) = ~301 < 400 -> samples directly, emits ~151 output without usage.
+            execution.state.consumeSteer(listOf(testUserMessage("u".repeat(600))))
+            assertEquals(RequestFinish.Finish, execution.request())
+            assertEquals(listOf("sample"), events)
+            val metaAfterTurn1 = assertIs<LlmRequestMeta.Response>(storage.recordsOf(AgentCommitType.LlmRequestMetaResponse).last())
+            assertEquals(150L, metaAfterTurn1.totalTokens)
+            assertNull(metaAfterTurn1.usage)
+
+            // Turn 2: baseline stays at 150 (authoritative), delta covers user1 (~151) + assistant1 (~151) + user2 (~51) -> > 400.
+            execution.state.consumeSteer(listOf(testUserMessage("v".repeat(200))))
+            assertEquals(RequestFinish.Finish, execution.request())
+            assertEquals(listOf("sample", "compact", "sample"), events)
         }
     }
 }

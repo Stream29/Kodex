@@ -339,32 +339,49 @@ private class ComposeHistoryContentRenderer(
         val colors = MaterialTheme.colorScheme
         val color = historyToolColor(status, colors.onSurface)
         val elapsedColor = historyToolColor(status, colors.onSurfaceVariant)
+        val trailingAction = if (LocalHistoryPatchTitle.current && !LocalInsideToolDetails.current) {
+            LocalHistoryPatchReviewAction.current
+        } else null
         Column(Modifier.fillMaxWidth()) {
-            HistoryDisclosureButton(
-                onClick = {
-                    when {
-                        expansion.value != null -> toggle.value?.invoke()
-                        pending != null -> pending.toggle()
-                        else -> localExpanded = !localExpanded
+            val disclosureButton: @Composable (Modifier) -> Unit = { buttonModifier ->
+                HistoryDisclosureButton(
+                    onClick = {
+                        when {
+                            expansion.value != null -> toggle.value?.invoke()
+                            pending != null -> pending.toggle()
+                            else -> localExpanded = !localExpanded
+                        }
+                    },
+                    modifier = buttonModifier.semantics {
+                        contentDescription = description
+                        stateDescription = "$status; ${if (expanded) "Expanded" else "Collapsed"}"
+                    },
+                    stage = if (expansion.value != null) DisclosureFocusStage.Expanded else null,
+                ) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        DisclosureTitle(
+                            if (expanded) expandedSummary ?: summary else summary, expanded, color,
+                            if (LocalHistoryPatchTitle.current) historyPatchTitleStyle() else historyToolTitleStyle(),
+                            Modifier.weight(1f),
+                        )
+                        HistoryElapsed(elapsed.value, elapsedColor)
                     }
-                },
-                modifier = Modifier.fillMaxWidth().semantics {
-                    contentDescription = description
-                    stateDescription = "$status; ${if (expanded) "Expanded" else "Collapsed"}"
-                },
-                stage = if (expansion.value != null) DisclosureFocusStage.Expanded else null,
-            ) {
+                }
+            }
+            if (trailingAction == null) {
+                disclosureButton(Modifier.fillMaxWidth())
+            } else {
                 Row(
                     Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    DisclosureTitle(
-                        if (expanded) expandedSummary ?: summary else summary, expanded, color,
-                        if (LocalHistoryPatchTitle.current) historyPatchTitleStyle() else historyToolTitleStyle(),
-                        Modifier.weight(1f),
-                    )
-                    HistoryElapsed(elapsed.value, elapsedColor)
+                    disclosureButton(Modifier.weight(1f))
+                    trailingAction()
                 }
             }
             if (expanded) HistoryDisclosureDetails(content)
@@ -441,8 +458,8 @@ private class ComposeHistoryContentRenderer(
 
 @Composable
 internal fun WorkspacePatchDiff(patches: List<StablePatch>, path: String) {
-    patches.forEach { patch ->
-        key(patch.callId, path) {
+    patches.forEachIndexed { index, patch ->
+        key(index, patch.callId, path) {
             val presentation = remember(patch, path) {
                 patch.copy(diff = patch.diff.copy(hunks = patch.diff.hunks.filter { it.path == path }))
                     .toStablePatchPresentation()

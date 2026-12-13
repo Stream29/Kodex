@@ -23,6 +23,7 @@ public actual fun AgentContextPrefix.render(): List<ResponseItem.HistoryItem> {
         offlineContext?.render(),
         if (workingDirectoryMissing) renderMissingWorkingDirectory() else null,
         renderToolCliInstructions(requestUserInputMode),
+        renderSharedPersistentInstructions(),
         if (agentPath.size >= 2) subagentHierarchyInstructions(agentPath) else null,
         availableSkills.takeIf { it.isNotEmpty() }?.render(),
     )

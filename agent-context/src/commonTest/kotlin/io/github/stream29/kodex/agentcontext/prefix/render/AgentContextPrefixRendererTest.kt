@@ -42,6 +42,7 @@ val agentContextPrefixRendererTest by testSuite {
                 message(
                     MessageRole.Developer,
                     renderToolCliInstructions(RequestUserInputMode.AskUser),
+                    renderSharedPersistentInstructions(),
                     availableSkills(skills),
                 ),
                 message(
@@ -70,8 +71,11 @@ val agentContextPrefixRendererTest by testSuite {
 
         val rootDeveloper = root.single { it.role == MessageRole.Developer }
         val childDeveloper = child.single { it.role == MessageRole.Developer }
-        assertEquals(listOf(rootDeveloper.content[0], hierarchy, rootDeveloper.content[1]), childDeveloper.content)
-        assertEquals(2, rootDeveloper.content.size)
+        assertEquals(
+            listOf(rootDeveloper.content[0], rootDeveloper.content[1], hierarchy, rootDeveloper.content[2]),
+            childDeveloper.content,
+        )
+        assertEquals(3, rootDeveloper.content.size)
         assertEquals(root.single { it.role == MessageRole.User }, child.single { it.role == MessageRole.User })
     }
 
@@ -86,11 +90,13 @@ val agentContextPrefixRendererTest by testSuite {
         val rendered = contextPrefix(requestUserInputMode = RequestUserInputMode.NoQuestion).render()
         assertEquals(
             listOf(
-                message(MessageRole.Developer, noQuestionText),
+                message(MessageRole.Developer, noQuestionText, renderSharedPersistentInstructions()),
                 message(MessageRole.User, environmentContext()),
             ),
             rendered,
         )
+        assertFalse("kodex ask" in renderSharedPersistentInstructions())
+        assertFalse("ask_user_answered" in renderSharedPersistentInstructions())
     }
 
     test("shared agent config guidance requires explicit authorization for persistent changes") {
@@ -115,10 +121,14 @@ val agentContextPrefixRendererTest by testSuite {
 
     test("both question modes distinguish delegation and explain how to archive temporary Sessions") {
         for (mode in listOf(RequestUserInputMode.AskUser, RequestUserInputMode.NoQuestion)) {
-            val instructions = contextPrefix(requestUserInputMode = mode).render()
+            val developerParts = contextPrefix(requestUserInputMode = mode).render()
                 .filterIsInstance<ResponseItem.Message>()
                 .single { it.role == MessageRole.Developer }
-                .content.filterIsInstance<ContentItem.InputText>().single().text
+                .content.filterIsInstance<ContentItem.InputText>()
+            val instructions = developerParts[0].text
+            assertEquals(renderSharedPersistentInstructions(), developerParts[1].text)
+            assertFalse("<persistent_mode>" in developerParts[1].text)
+            assertContains(developerParts[1].text, "keep going")
             val spawn = instructions.lineSequence().single { it.startsWith("- `kodex agent spawn ") }
             assertContains(spawn, "`kodex agent spawn --name NAME (--message TEXT | --stdin)`")
             assertContains(spawn, "The only way to delegate a task to a direct child of the calling Agent in the current Session.")
@@ -251,7 +261,11 @@ val agentContextPrefixRendererTest by testSuite {
 
         assertEquals(
             listOf(
-                message(MessageRole.Developer, renderToolCliInstructions(RequestUserInputMode.AskUser)),
+                message(
+                    MessageRole.Developer,
+                    renderToolCliInstructions(RequestUserInputMode.AskUser),
+                    renderSharedPersistentInstructions(),
+                ),
                 message(
                     MessageRole.User,
                     agentMdForDirectory(
@@ -281,6 +295,7 @@ val agentContextPrefixRendererTest by testSuite {
                 message(
                     MessageRole.Developer,
                     renderToolCliInstructions(RequestUserInputMode.AskUser),
+                    renderSharedPersistentInstructions(),
                     availableSkills(listOf(testSkill(2))),
                 ),
                 message(MessageRole.User, environmentContext()),

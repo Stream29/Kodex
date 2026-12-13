@@ -82,7 +82,7 @@ internal fun splitCliInvocation(arguments: List<String>): ForwardedCliInvocation
                 args += arg
                 when (name) {
                     "-h", "--help" -> imageHelp = true
-                    "-i", "--image", "-p", "--prompt", "-a", "--agent" -> {
+                    "-i", "--image", "-p", "--prompt", "-a", "--agent", "--frame-count", "--frame-duration-ms" -> {
                         val value = optionValue()
                         if (value != null) {
                             if ('=' !in arg) args += value

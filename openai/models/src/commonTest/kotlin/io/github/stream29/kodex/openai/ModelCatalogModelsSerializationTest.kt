@@ -132,4 +132,47 @@ val modelCatalogModelsSerializationTest by testSuite {
         )
         assertEquals(model, json.decodeFromString<ModelInfo>(json.encodeToString(model)))
     }
+
+    test("availableReasoningEfforts normalizes persistent to Auto and excludes unknown custom efforts") {
+        val response = json.decodeFromString<ModelsResponse>(
+            """
+            {
+              "models": [{
+                "slug": "gpt-6.3-astra",
+                "display_name": "GPT-6.3-Astra",
+                "supported_reasoning_levels": [
+                  {"effort": "low", "description": "Low"},
+                  {"effort": "medium", "description": "Medium"},
+                  {"effort": "high", "description": "High"},
+                  {"effort": "xhigh", "description": "XHigh"},
+                  {"effort": "max", "description": "Max"},
+                  {"effort": "ultra", "description": "Ultra"},
+                  {"effort": "persistent", "description": "Persistent"},
+                  {"effort": "future", "description": "Future"}
+                ]
+              }]
+            }
+            """.trimIndent(),
+        )
+
+        val model = response.models.single()
+        assertEquals(ReasoningEffort.Auto, model.supportedReasoningLevels[6].effort)
+        assertEquals(ReasoningEffort.Custom("future"), model.supportedReasoningLevels.last().effort)
+        assertEquals(
+            listOf(
+                ReasoningEffort.Low,
+                ReasoningEffort.Medium,
+                ReasoningEffort.High,
+                ReasoningEffort.XHigh,
+                ReasoningEffort.Max,
+                ReasoningEffort.Auto,
+            ),
+            model.availableReasoningEfforts(),
+        )
+        val encodedEfforts = json.parseToJsonElement(json.encodeToString(model))
+            .jsonObject.getValue("supported_reasoning_levels")
+            .jsonArray.map { it.jsonObject.getValue("effort") }
+        assertEquals(JsonPrimitive("auto"), encodedEfforts[6])
+        assertEquals(JsonPrimitive("future"), encodedEfforts.last())
+    }
 }

@@ -324,6 +324,30 @@ val openAiImageAndRoutingNativeHttpTest by testSuite(compartment = { TestCompart
                 assertEquals("/models", modelsReq.path)
                 assertNull(modelsReq.routing)
 
+                // ReasoningEffort.Auto must be translated to OpenAI's "disabled" wire value on Responses and compaction.
+                client.createResponse(
+                    model = OpenAiModelId("gpt-6.3-astra"),
+                    input = emptyList(),
+                    reasoning = Reasoning(ReasoningEffort.Auto),
+                ).collect()
+                val autoRespJson = OpenAiJsonCodec.parseToJsonElement(captured.value.last().body).jsonObject
+                assertEquals(
+                    JsonPrimitive("disabled"),
+                    autoRespJson.getValue("reasoning").jsonObject["effort"],
+                )
+                client.createRemoteCompactionV2Response(
+                    ResponsesApiRequest(
+                        model = OpenAiModelId("gpt-6.3-astra"),
+                        input = emptyList(),
+                        reasoning = Reasoning(ReasoningEffort.Auto),
+                    ),
+                )
+                val autoCompactJson = OpenAiJsonCodec.parseToJsonElement(captured.value.last().body).jsonObject
+                assertEquals(
+                    JsonPrimitive("disabled"),
+                    autoCompactJson.getValue("reasoning").jsonObject["effort"],
+                )
+
                 for (status in listOf(400, 401, 403, 404)) {
                     val countBefore = captured.value.size
                     val failure = assertFails {

@@ -80,6 +80,39 @@ val openAiResponseReadTimingTest by testSuite {
         }
     }
 
+    test("completed response extracts reasoning_removals counts and tolerates empty or malformed input_transformations") {
+        val withRemovals = """data: {"type":"response.completed","response":{"id":"r1","input_transformations":[""" +
+            """{"type":"reasoning","action":"removed","reason":"prefix_mismatch"},""" +
+            """{"type":"reasoning","action":"removed","reason":"turn_boundary"},""" +
+            """{"type":"reasoning","action":"removed","reason":"prefix_mismatch"},""" +
+            """{"type":"reasoning","action":"removed","reason":"unrecognized_reason"},""" +
+            """{"type":"reasoning","action":"kept","reason":"prefix_mismatch"},""" +
+            """{"type":"message","action":"removed","reason":"model_mismatch"},""" +
+            """null,"malformed"],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}""" + "\n\n"
+        val emptyTransformations =
+            """data: {"type":"response.completed","response":{"id":"r1","input_transformations":[],"usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}""" + "\n\n"
+        val malformedTransformations =
+            """data: {"type":"response.completed","response":{"id":"r1","input_transformations":"not-an-array","usage":{"input_tokens":10,"output_tokens":5,"total_tokens":15}}}""" + "\n\n"
+
+        withSseAttempts(
+            frame("created") + withRemovals,
+            frame("created") + emptyTransformations,
+            frame("created") + malformedTransformations,
+        ) {
+            val flow = readObserved(FrameClock())
+            val first = flow.toList().last()
+            val second = flow.toList().last()
+            val third = flow.toList().last()
+
+            assertEquals(
+                mapOf("other" to 1L, "prefix_mismatch" to 2L, "turn_boundary" to 1L),
+                first.completion?.reasoningRemovals,
+            )
+            assertEquals(emptyMap(), second.completion?.reasoningRemovals)
+            assertNull(third.completion?.reasoningRemovals)
+        }
+    }
+
     test("a cancelled attempt does not provide a start to a new collection even with the same response ID") {
         withSseAttempts(
             frame("created") + frame("completed"),

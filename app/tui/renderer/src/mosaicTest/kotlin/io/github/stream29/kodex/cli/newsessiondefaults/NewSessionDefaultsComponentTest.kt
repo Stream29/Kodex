@@ -78,7 +78,7 @@ val newSessionDefaultsComponentTest by testSuite {
                 snapshot = defaultsSnapshot("Model [catalog-b]")
                 clickDefaults(snapshot, "Reasoning [medium]", "Reasoning [".length)
                 snapshot = defaultsSnapshot("[max")
-                for (effort in listOf("none", "minimal", "low", "medium", "high", "xhigh", "max")) {
+                for (effort in listOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "auto")) {
                     assertTrue("[$effort" in snapshot, snapshot)
                 }
                 clickDefaults(snapshot, "[max")

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.acp.backend
 
 import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedKodexCliInstructions
+import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedPersistentInstructions
 import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstructions
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 
@@ -50,6 +51,8 @@ internal fun renderAcpSystemPromptAppend(agentPath: List<Int>): String = buildSt
     append(renderSharedKodexCliInstructions())
     append("\n\n")
     append(renderAcpSessionRuntimeInstructions())
+    append("\n\n")
+    append(renderSharedPersistentInstructions())
     if (agentPath.size >= 2) {
         append("\n\n")
         append(subagentHierarchyInstructions(agentPath))

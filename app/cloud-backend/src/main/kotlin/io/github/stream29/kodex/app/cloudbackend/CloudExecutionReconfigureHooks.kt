@@ -14,6 +14,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCurs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.rpc.models.DirectoryQuery
 import io.github.stream29.kodex.rpc.models.DirectoryQueryFailure
 import io.github.stream29.kodex.rpc.models.DirectoryValidationResult
@@ -41,6 +42,10 @@ internal class CloudExecutionTargetValidator(
                 if (!providerAvailable(config.providerId)) {
                     return Validation.Rejected(SwitchLlmRejection.TargetUnavailable,
                         "Responses provider '${config.providerId}' is unavailable.")
+                }
+                if (config.reasoningEffort !is ReasoningEffort.Known) {
+                    return Validation.Rejected(SwitchLlmRejection.Unsupported,
+                        "Reasoning effort '${config.reasoningEffort.wireName}' is not supported for Responses execution.")
                 }
                 config
             }

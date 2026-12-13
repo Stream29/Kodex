@@ -116,6 +116,39 @@ val responseTpsRecordingTest by testSuite {
             }
         }
 
+        test("non-empty reasoning_removals persist in TokenCountDiagnostics while empty maps stay null") {
+            val cases = listOf(
+                mapOf("prefix_mismatch" to 2L, "turn_boundary" to 1L) to mapOf("prefix_mismatch" to 2L, "turn_boundary" to 1L),
+                emptyMap<String, Long>() to null,
+                null to null,
+            )
+            for ((reported, expected) in cases) {
+                val storage = responseTpsStorage()
+                val usage = TokenUsage(inputTokens = 100, outputTokens = 10, totalTokens = 110)
+                val response = Response(id = "ok", usage = usage)
+                val stream = flowOf(
+                    ObservedResponseEvent(
+                        ResponsesStreamEvent.Completed(response),
+                        ObservedResponseCompletion(
+                            elapsed = 500.microseconds,
+                            reportedOutputTokens = 10L,
+                            reportedTotalTokens = 110L,
+                            reasoningRemovals = reported,
+                        ),
+                    ),
+                )
+                val execution = testResponsesExecution(mockOpenAiClient { createResponse { _ -> stream.wireEvents() } }, storage)
+                try {
+                    execution.state.appendUserMessage(listOf(ContentItem.InputText("check removals")))
+                    assertEquals(RequestFinish.Finish, execution.request())
+                    val saved = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
+                    assertEquals(expected, saved.diagnostics?.reasoningRemovals)
+                } finally {
+                    execution.provider.close()
+                }
+            }
+        }
+
         test("missing output usage estimates message and tool strings once without replacing the context budget") {
             for (reportedTotal in listOf(null, 670L)) {
                 val storage = responseTpsStorage()

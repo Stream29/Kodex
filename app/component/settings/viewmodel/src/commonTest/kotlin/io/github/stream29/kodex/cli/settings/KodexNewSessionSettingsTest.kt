@@ -23,12 +23,12 @@ val kodexNewSessionSettingsTest by testSuite {
         assertNull(defaults.defaultEnvironmentId)
         val provider = defaults.providerConfig as AgentProviderSelection.Responses
         assertNull(provider.providerId)
-        assertEquals(OpenAiModelId("gpt-5.6-sol"), provider.model)
+        assertEquals(OpenAiModelId("gpt-6.2-sol"), provider.model)
         assertEquals(ReasoningEffort.Medium, provider.reasoningEffort)
         assertEquals(ServiceTier.Default, provider.serviceTier)
         assertEquals(RequestUserInputMode.AskUser, defaults.requestUserInputMode)
         assertEquals("io.github.stream29.kodex.cli.settings.KodexNewSessionSettings", serializer.descriptor.serialName)
-        val golden = """{"defaultEnvironmentId":null,"providerConfig":{"type":"responses","providerId":null,"model":"gpt-5.6-sol","reasoningEffort":"medium","serviceTier":"default"},"requestUserInputMode":"ask_user"}"""
+        val golden = """{"defaultEnvironmentId":null,"providerConfig":{"type":"responses","providerId":null,"model":"gpt-6.2-sol","reasoningEffort":"medium","serviceTier":"default"},"requestUserInputMode":"ask_user"}"""
         assertEquals(golden, json.encodeToString(serializer, defaults))
         assertEquals(defaults, json.decodeFromString(serializer, golden))
         assertEquals(defaults, json.decodeFromString(serializer, "{}"))

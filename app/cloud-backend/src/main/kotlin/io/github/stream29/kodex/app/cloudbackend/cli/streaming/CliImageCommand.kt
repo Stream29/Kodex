@@ -12,7 +12,12 @@ import io.github.stream29.kodex.backend.http.CliStreamFrame
 import io.github.stream29.kodex.backend.http.CliWireProtocol
 import io.github.stream29.kodex.rpc.models.GeneratedImagePayload
 import io.github.stream29.kodex.rpc.models.ImageGenToolArguments
+import io.github.stream29.kodex.rpc.models.ImageGifOptions
+import io.github.stream29.kodex.rpc.models.MaxImageGifFrameCount
+import io.github.stream29.kodex.rpc.models.MaxImageGifFrameDurationMs
 import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
+import io.github.stream29.kodex.rpc.models.MinImageGifFrameCount
+import io.github.stream29.kodex.rpc.models.MinImageGifFrameDurationMs
 import io.github.stream29.kodex.rpc.models.ReferencedImageInput
 import io.github.stream29.kodex.rpc.server.GlobalOperationRejected
 import io.ktor.http.HttpStatusCode
@@ -54,7 +59,7 @@ internal fun interface CliImageBackend {
 internal fun CliCommandRegistry.registerCliImageCommand(backend: CliImageBackend) {
     streaming(
         "image",
-        summary = "Generate or edit a PNG image via the backend; no Agent required.",
+        summary = "Generate or edit a PNG or animated GIF image via the backend; no Agent required.",
         options = listOf(
             CliOption("--prompt", "PROMPT", "Image generation or edit prompt.", aliases = listOf("-p")),
             CliOption(
@@ -64,6 +69,20 @@ internal fun CliCommandRegistry.registerCliImageCommand(backend: CliImageBackend
                 aliases = listOf("-i"),
                 repeatable = true,
             ),
+            CliOption(
+                "--gif",
+                description = "Request looping animated GIF output (2-16 frames; defaults to 9 frames, 200 ms/frame).",
+            ),
+            CliOption(
+                "--frame-count",
+                "N",
+                "Animated GIF frame count ($MinImageGifFrameCount-$MaxImageGifFrameCount; requires --gif).",
+            ),
+            CliOption(
+                "--frame-duration-ms",
+                "MS",
+                "Animated GIF duration per frame in milliseconds ($MinImageGifFrameDurationMs-$MaxImageGifFrameDurationMs; requires --gif).",
+            ),
             CliOption("--agent", "ID", "Optional Agent ID context.", aliases = listOf("-a")),
         ),
         acceptsInputFiles = true,
@@ -71,6 +90,33 @@ internal fun CliCommandRegistry.registerCliImageCommand(backend: CliImageBackend
         args.operands(0)
         val prompt = args.option("--prompt")?.trim()?.takeIf { it.isNotEmpty() }
             ?: cliUsage("Missing or blank --prompt.")
+        val gifRequested = args.flag("--gif")
+        val frameCountRaw = args.option("--frame-count")
+        val frameDurationMsRaw = args.option("--frame-duration-ms")
+        if ((frameCountRaw != null || frameDurationMsRaw != null) && !gifRequested) {
+            cliUsage("--frame-count and --frame-duration-ms require --gif.")
+        }
+        val frameCount = frameCountRaw?.let { raw ->
+            val parsed = raw.trim().toIntOrNull()
+                ?: cliUsage("Invalid --frame-count '$raw'; expected an integer between $MinImageGifFrameCount and $MaxImageGifFrameCount.")
+            if (parsed !in MinImageGifFrameCount..MaxImageGifFrameCount) {
+                cliUsage("--frame-count must be between $MinImageGifFrameCount and $MaxImageGifFrameCount (got $parsed).")
+            }
+            parsed
+        }
+        val frameDurationMs = frameDurationMsRaw?.let { raw ->
+            val parsed = raw.trim().toIntOrNull()
+                ?: cliUsage("Invalid --frame-duration-ms '$raw'; expected an integer between $MinImageGifFrameDurationMs and $MaxImageGifFrameDurationMs.")
+            if (parsed !in MinImageGifFrameDurationMs..MaxImageGifFrameDurationMs) {
+                cliUsage("--frame-duration-ms must be between $MinImageGifFrameDurationMs and $MaxImageGifFrameDurationMs (got $parsed).")
+            }
+            parsed
+        }
+        val gif = if (gifRequested) {
+            ImageGifOptions(frameCount = frameCount, frameDurationMs = frameDurationMs)
+        } else {
+            null
+        }
         val declaredImageArgs = args.values("--image")
         val uploadedFiles = request.inputFiles
 
@@ -96,6 +142,7 @@ internal fun CliCommandRegistry.registerCliImageCommand(backend: CliImageBackend
             referencedImages = referencedImages,
             referencedImagePaths = null,
             numLastImagesToInclude = null,
+            gif = gif,
         )
 
         val payload = try {
@@ -187,7 +234,7 @@ private fun buildValidatedFileOutputFrame(payload: GeneratedImagePayload): CliSt
 
 private fun normalizeImageMediaType(rawMimeType: String, bytes: ByteArray): String =
     when (rawMimeType.trim().lowercase()) {
-        "image/png" -> "image/png"
+        "image/png" -> if (sniffImageMimeType(bytes) == "image/gif") "image/gif" else "image/png"
         "image/jpeg", "image/jpg" -> "image/jpeg"
         "image/webp" -> "image/webp"
         "image/gif" -> "image/gif"

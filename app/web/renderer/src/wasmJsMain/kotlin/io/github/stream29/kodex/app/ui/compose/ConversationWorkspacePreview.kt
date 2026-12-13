@@ -1,12 +1,19 @@
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationViewModel
 import io.github.stream29.kodex.app.application.contract.WorkspaceReviewPatch
 import io.github.stream29.kodex.app.application.contract.resolveWorkspaceFileReference
+import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemTarget
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -19,7 +26,7 @@ internal val LocalWorkspaceHistoryGeneration = compositionLocalOf<Long?> { null 
 
 internal class ConversationWorkspacePreview(
     val openReference: (String) -> Boolean,
-    val review: (Long, Int) -> Unit,
+    val review: (Long, PatchHistoryItemViewModel) -> Unit,
     val loadingPatchIndex: Int?,
     val failure: Pair<Int, String>?,
 )
@@ -57,7 +64,15 @@ internal fun WithWorkspaceConversationPreview(
             )
             true
         },
-        review = { generation, patchIndex ->
+        review = { generation, item ->
+            val patchIndex = item.index
+            val clickedState = item.state.value
+            val clickedCallId = (clickedState as? PatchHistoryItemState.Expanded)?.event?.callId
+            val clickedFilename = when (clickedState) {
+                is PatchHistoryItemState.Collapsed -> (clickedState.header.target as? PatchHistoryItemTarget.SingleFile)?.filename
+                is PatchHistoryItemState.Expanded -> (clickedState.header.target as? PatchHistoryItemTarget.SingleFile)?.filename
+                is PatchHistoryItemState.Failed -> null
+            }
             request?.cancel()
             val previousActivation = preview.activationRequests.value
             val active = patchIndex to Any()
@@ -68,14 +83,28 @@ internal fun WithWorkspaceConversationPreview(
             request = scope.launch {
                 try {
                     val patches = agent.history.readTurnPatches(generation, patchIndex)
+                        .filter { it.result is StablePatchToolExecutionResult.Success }
                     val files = patches.flatMap { event ->
                         event.diff.hunks.map { it.path }.distinct().map { path -> path to event }
                     }.groupBy({ it.first }, { it.second }).map { (path, changes) ->
                         WorkspaceReviewPatch(path, changes)
                     }
                     if (pending !== active || preview.activationRequests.value != previousActivation) return@launch
-                    if (files.isEmpty()) failure = patchIndex to "No file changes were recorded for this turn."
-                    else preview.openReview(tab.agentId, sourceTitle, envName, "Turn containing patch #$patchIndex", files)
+                    if (files.isEmpty()) {
+                        failure = patchIndex to "No file changes were recorded for this turn."
+                    } else {
+                        val selectedIndex = when {
+                            clickedCallId != null -> files.indexOfFirst { entry ->
+                                entry.patches.any { it.callId == clickedCallId }
+                            }
+                            clickedFilename != null -> files.indexOfFirst { entry ->
+                                workspaceFileName(entry.path) == clickedFilename
+                            }
+                            else -> 0
+                        }.coerceAtLeast(0)
+                        preview.openReview(tab.agentId, sourceTitle, envName, "Turn containing patch #$patchIndex", files)
+                        if (selectedIndex > 0) preview.selectReviewPatch(selectedIndex)
+                    }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -92,14 +121,33 @@ internal fun WithWorkspaceConversationPreview(
 }
 
 @Composable
-internal fun WorkspaceReviewLaunch(item: PatchHistoryItemViewModel) {
+internal fun WorkspaceReviewButton(item: PatchHistoryItemViewModel) {
     val actions = LocalWorkspaceConversationPreview.current ?: return
     val generation = LocalWorkspaceHistoryGeneration.current ?: return
     val loading = actions.loadingPatchIndex == item.index
-    CompactTextButton(onClick = { actions.review(generation, item.index) }, enabled = !loading) {
-        Text(if (loading) "Loading Review…" else "Review")
+    CompactTextButton(
+        onClick = { actions.review(generation, item) },
+        enabled = !loading,
+        contentPadding = PaddingValues(horizontal = 6.dp),
+    ) {
+        Text(
+            if (loading) "Loading Review…" else "Review",
+            style = MaterialTheme.typography.labelMedium,
+            maxLines = 1,
+            softWrap = false,
+        )
     }
+}
+
+@Composable
+internal fun WorkspaceReviewFailure(item: PatchHistoryItemViewModel) {
+    val actions = LocalWorkspaceConversationPreview.current ?: return
     actions.failure?.takeIf { it.first == item.index }?.let {
-        Text(it.second, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+        Text(
+            it.second,
+            color = MaterialTheme.colorScheme.error,
+            style = MaterialTheme.typography.bodySmall,
+            modifier = Modifier.padding(start = 26.dp, end = 8.dp, bottom = 2.dp),
+        )
     }
 }

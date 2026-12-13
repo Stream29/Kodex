@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
@@ -367,6 +368,7 @@ internal class AgentHistoryViewModelImpl(
             // The end group may contain work immediately before the terminal at the same index.
             storage.getFirstCommitsIn(start..end, patchType, expectedRevertClock = clock)
                 .map { it.commit as StablePatch }
+                .filter { it.result is StablePatchToolExecutionResult.Success }
         }
         check(!closed && sourceGeneration == generation) { "The recorded turn is no longer current." }
         return snapshot

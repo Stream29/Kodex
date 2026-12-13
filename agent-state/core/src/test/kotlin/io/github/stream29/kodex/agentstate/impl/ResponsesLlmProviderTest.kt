@@ -692,6 +692,82 @@ val responsesLlmProviderTransportTest by testSuite(compartment = { TestCompartme
         assertTrue(host.records(AgentCommitType.Error).isEmpty())
     }
 
+    test("spend limit 429 and terminal stream failures do not retry while stream capacity errors retry") {
+        // 1. HTTP 429 api_key_spend_limit_exceeded -> zero retries
+        run {
+            val host = ResponsesTestHost.open()
+            host.append(user)
+            withResponsesEndpoint(respond = {
+                respondText(
+                    """{"error":{"type":"insufficient_quota","code":"api_key_spend_limit_exceeded","message":"Spend limit reached"}}""",
+                    ContentType.Application.Json,
+                    HttpStatusCode.TooManyRequests,
+                )
+            }) { client, attempts ->
+                val failure = assertFailsWith<IllegalStateException> {
+                    ResponsesLlmProvider(client).requestLlm(host, host.turn()) { emptyList() }
+                }
+                val diagnostic = assertNotNull((failure as io.github.stream29.kodex.openai.OpenAiFailureDiagnosticCarrier).failureDiagnostic)
+                assertEquals(OpenAiFailureReason.SpendLimitExceeded, diagnostic.reason)
+                assertEquals(1, attempts.get())
+            }
+            assertEquals(emptyList(), host.records(AgentCommitType.Retry))
+        }
+
+        // 2. SSE response.failed with model_not_found / inference_hook_denied -> zero retries
+        for ((code, expectedReason) in listOf(
+            "model_not_found" to OpenAiFailureReason.ModelNotFound,
+            "inference_hook_denied" to OpenAiFailureReason.InferenceHookDenied,
+        )) {
+            val host = ResponsesTestHost.open()
+            host.append(user)
+            var attempts = 0
+            val client = mockOpenAiClient {
+                createResponse { _ ->
+                    attempts++
+                    flowOf(
+                        ResponsesStreamEvent.Failed(
+                            FailedResponse(ResponseError(code = code, message = "Denied: $code"), id = "resp_fail"),
+                        ),
+                    )
+                }
+            }
+            val failure = assertFailsWith<IllegalStateException> {
+                ResponsesLlmProvider(client, retryDelay = {}).requestLlm(host, host.turn()) { emptyList() }
+            }
+            val diagnostic = assertNotNull((failure as io.github.stream29.kodex.openai.OpenAiFailureDiagnosticCarrier).failureDiagnostic)
+            assertEquals(expectedReason, diagnostic.reason)
+            assertEquals(1, attempts, "Expected no retries for $code")
+        }
+
+        // 3. SSE response.failed with server_is_overloaded / policy_capacity_unavailable / slow_down -> retries and recovers
+        for (code in listOf("server_is_overloaded", "policy_capacity_unavailable", "slow_down")) {
+            val host = ResponsesTestHost.open()
+            host.append(user)
+            var attempts = 0
+            val client = mockOpenAiClient {
+                createResponse { _ ->
+                    attempts++
+                    if (attempts == 1) {
+                        flowOf(
+                            ResponsesStreamEvent.Failed(
+                                FailedResponse(ResponseError(code = code, message = "Temporary: $code"), id = "resp_retry"),
+                            ),
+                        )
+                    } else {
+                        flowOf(ResponsesStreamEvent.Completed(Response(id = "resp_ok", output = listOf(answer))))
+                    }
+                }
+            }
+            assertEquals(
+                RequestFinish.Finish,
+                ResponsesLlmProvider(client, retryDelay = {}).requestLlm(host, host.turn()) { emptyList() },
+            )
+            assertEquals(2, attempts, "Expected stream retry for $code")
+            assertEquals(1, host.records(AgentCommitType.Retry).size)
+        }
+    }
+
     test("unclassified transient 429 uses the HTTP budget before a provider retry") {
         val host = ResponsesTestHost.open()
         host.append(user)

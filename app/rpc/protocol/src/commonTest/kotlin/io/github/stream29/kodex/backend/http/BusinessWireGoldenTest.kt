@@ -44,7 +44,7 @@ class BusinessWireGoldenTest {
         assertEquals(acp, BusinessJson.decode(serializer, document))
         assertEquals(document, BusinessJson.encode(serializer, acp))
         assertEquals(
-            KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("gpt-5.6-sol"))),
+            KodexNewSessionSettings(providerConfig = AgentProviderSelection.Responses(model = OpenAiModelId("gpt-6.2-sol"))),
             BusinessJson.decode(serializer, "{}"),
         )
     }

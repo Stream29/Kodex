@@ -4,8 +4,16 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
+import io.github.stream29.kodex.agentstate.contract.SwitchLlmRejection
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.backend.BackendBusinessProtocol
+import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OpenAiOAuthTarget
 import io.ktor.client.HttpClient
@@ -643,6 +651,30 @@ val cloudBackendUnitTest by testSuite(compartment = { TestCompartment.RealTime }
             val elapsed = startedAt.elapsedNow()
             assertEquals(Triple(true, false, true), degraded)
             assertTrue(elapsed < 1.5.seconds, "Expected strict 250ms timeout, took $elapsed")
+        }
+    }
+
+    test("CloudExecutionTargetValidator rejects non-Known custom reasoning efforts and accepts Auto and Known efforts") {
+        val validator = CloudExecutionTargetValidator(
+            bridge = CloudEnvironmentRuntimeBridge(),
+            findAcpClient = { null },
+            providerAvailable = { it == "p-openai" },
+        )
+        val cwd = AgentCwd("local", "/workspace")
+        val base = AgentProviderConfig.Responses("p-openai", OpenAiModelId("gpt-6.3-astra"), ReasoningEffort.Medium)
+        val previous = KodexAgentSettings(cwd = cwd, runner = AgentRunnerSettings.fresh(base))
+
+        val rejected = assertIs<ExecutionReconfigureHooks.Validation.Rejected>(
+            validator.validate(previous, cwd, base.copy(reasoningEffort = ReasoningEffort.Custom("future-mode"))),
+        )
+        assertEquals(SwitchLlmRejection.Unsupported, rejected.reason)
+        assertTrue("future-mode" in rejected.detail)
+
+        for (effort in listOf(ReasoningEffort.Max, ReasoningEffort.Auto)) {
+            val accepted = assertIs<ExecutionReconfigureHooks.Validation.Accepted>(
+                validator.validate(previous, cwd, base.copy(reasoningEffort = effort)),
+            )
+            assertEquals(base.copy(reasoningEffort = effort), accepted.normalizedConfig)
         }
     }
 }

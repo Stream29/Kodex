@@ -273,9 +273,10 @@ public interface AgentHistoryViewModel : AutoCloseable {
     public fun contains(generation: Long, storageIndex: Int): Boolean
 
     /**
-     * Reads the recorded patches in the turn containing this materialized patch row, oldest
-     * first. This does not expand rows or read workspace files. An open turn is bounded by the
-     * head observed at invocation. Implementations without a recorded history source return none.
+     * Reads the applied (succeeded) patches in the turn containing this materialized patch row,
+     * oldest first. Failed patch attempts are excluded. This does not expand rows or read
+     * workspace files. An open turn is bounded by the head observed at invocation. Implementations
+     * without a recorded history source return none.
      * @throws IllegalStateException if the captured row or history generation is no longer current.
      */
     public suspend fun readTurnPatches(generation: Long, patchIndex: Int): List<StablePatch> = emptyList()

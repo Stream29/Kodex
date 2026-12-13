@@ -24,6 +24,9 @@ public class OpenAiModerationBlockedException(
 ) : IllegalStateException(
     when (reason) {
         OpenAiFailureReason.CyberSecurityBlocked -> "OpenAI blocked the request under its cybersecurity moderation policy."
+        OpenAiFailureReason.BioPolicyBlocked -> "OpenAI blocked the request under its biological safety policy."
+        OpenAiFailureReason.MisalignmentPolicyViolation ->
+            "OpenAI blocked the request due to a misalignment policy violation."
         OpenAiFailureReason.ContentPolicyViolation ->
             "OpenAI moderation rejected the request for a content policy violation."
         else -> "OpenAI rejected the request due to a content policy or moderation block."
@@ -70,14 +73,10 @@ public fun ResponsesStreamEvent.explicitModerationReason(): OpenAiFailureReason?
             else -> null
         }
     }
-    is ResponsesStreamEvent.Failed -> if (
-        response.error?.code == "content_policy_violation" ||
-        response.error?.type == "content_policy_violation"
-    ) OpenAiFailureReason.ContentPolicyViolation else null
-    is ResponsesStreamEvent.Incomplete -> if (
-        response.error?.code == "content_policy_violation" ||
-        response.error?.type == "content_policy_violation"
-    ) OpenAiFailureReason.ContentPolicyViolation else null
+    is ResponsesStreamEvent.Failed ->
+        providerFailureReason(response.error?.code, response.error?.type)?.takeIf(OpenAiFailureReason::isPolicyBlock)
+    is ResponsesStreamEvent.Incomplete ->
+        providerFailureReason(response.error?.code, response.error?.type)?.takeIf(OpenAiFailureReason::isPolicyBlock)
     is ResponsesStreamEvent.Other -> {
         val payload = payload as? JsonObject
         val type = (payload?.get("type") as? JsonPrimitive)?.contentOrNull
@@ -85,8 +84,10 @@ public fun ResponsesStreamEvent.explicitModerationReason(): OpenAiFailureReason?
         val error = payload?.get("error") as? JsonObject
         val errorCode = (error?.get("code") as? JsonPrimitive)?.contentOrNull
         val errorType = (error?.get("type") as? JsonPrimitive)?.contentOrNull
-        if (type == "error" && listOf(code, errorCode, errorType).any { it == "content_policy_violation" }) {
-            OpenAiFailureReason.ContentPolicyViolation
+        if (type == "error") {
+            listOf(code, errorCode, errorType).firstNotNullOfOrNull {
+                safeFailureReason(it)?.takeIf(OpenAiFailureReason::isPolicyBlock)
+            }
         } else {
             null
         }
@@ -131,14 +132,42 @@ private fun Response.missingTerminalDiagnostic(): OpenAiFailureDiagnostic = Open
     incompleteReason = incompleteDetails?.reason,
 )
 
+internal fun OpenAiFailureReason.isPolicyBlock(): Boolean = when (this) {
+    OpenAiFailureReason.ContentPolicyViolation,
+    OpenAiFailureReason.ModerationBlocked,
+    OpenAiFailureReason.CyberSecurityBlocked,
+    OpenAiFailureReason.BioPolicyBlocked,
+    OpenAiFailureReason.MisalignmentPolicyViolation,
+    -> true
+    else -> false
+}
+
+internal fun OpenAiFailureReason.isBillingOrQuotaExhausted(): Boolean =
+    this == OpenAiFailureReason.InsufficientQuota || this == OpenAiFailureReason.SpendLimitExceeded
+
+internal fun OpenAiFailureReason.isRetryableProtocolReason(): Boolean = when (this) {
+    OpenAiFailureReason.ServerError,
+    OpenAiFailureReason.ServerOverloaded,
+    OpenAiFailureReason.PolicyCapacityUnavailable,
+    OpenAiFailureReason.RateLimitExceeded,
+    -> true
+    else -> false
+}
+
+internal fun OpenAiFailureReason.isTerminalNonRetryable(): Boolean = !isRetryableProtocolReason()
+
 internal fun providerFailureReason(code: String?, type: String?): OpenAiFailureReason? {
     val codeReason = safeFailureReason(code)
     val typeReason = safeFailureReason(type)
     return when {
-        codeReason == OpenAiFailureReason.ContentPolicyViolation || typeReason == OpenAiFailureReason.ContentPolicyViolation ->
-            OpenAiFailureReason.ContentPolicyViolation
+        codeReason?.isPolicyBlock() == true -> codeReason
+        typeReason?.isPolicyBlock() == true -> typeReason
+        codeReason == OpenAiFailureReason.SpendLimitExceeded || typeReason == OpenAiFailureReason.SpendLimitExceeded ->
+            OpenAiFailureReason.SpendLimitExceeded
         codeReason == OpenAiFailureReason.InsufficientQuota || typeReason == OpenAiFailureReason.InsufficientQuota ->
             OpenAiFailureReason.InsufficientQuota
+        codeReason == OpenAiFailureReason.FlexUnavailable || typeReason == OpenAiFailureReason.FlexUnavailable ->
+            OpenAiFailureReason.FlexUnavailable
         codeReason == OpenAiFailureReason.InvalidEncryptedContent || typeReason == OpenAiFailureReason.InvalidEncryptedContent ->
             OpenAiFailureReason.InvalidEncryptedContent
         else -> codeReason ?: typeReason
@@ -147,11 +176,30 @@ internal fun providerFailureReason(code: String?, type: String?): OpenAiFailureR
 
 internal fun safeFailureReason(value: String?): OpenAiFailureReason? = when (value) {
     "content_policy_violation" -> OpenAiFailureReason.ContentPolicyViolation
+    "cyber_policy" -> OpenAiFailureReason.CyberSecurityBlocked
+    "bio_policy" -> OpenAiFailureReason.BioPolicyBlocked
+    "misalignment_policy_violation" -> OpenAiFailureReason.MisalignmentPolicyViolation
+    "inference_hook_denied" -> OpenAiFailureReason.InferenceHookDenied
+    "access_program_not_enabled" -> OpenAiFailureReason.AccessProgramNotEnabled
+    "model_not_found" -> OpenAiFailureReason.ModelNotFound
     "server_error" -> OpenAiFailureReason.ServerError
-    "rate_limit_exceeded" -> OpenAiFailureReason.RateLimitExceeded
-    "insufficient_quota", "usage_limit_reached" -> OpenAiFailureReason.InsufficientQuota
+    "server_is_overloaded" -> OpenAiFailureReason.ServerOverloaded
+    "policy_capacity_unavailable" -> OpenAiFailureReason.PolicyCapacityUnavailable
+    "rate_limit_exceeded", "slow_down" -> OpenAiFailureReason.RateLimitExceeded
+    "insufficient_quota",
+    "usage_limit_reached",
+    "credit_balance_exhausted",
+    "organization_usage_limit_exceeded",
+    "usage_not_included",
+    -> OpenAiFailureReason.InsufficientQuota
+    "api_key_spend_limit_exceeded",
+    "project_spend_limit_exceeded",
+    "organization_spend_limit_exceeded",
+    "spend_limit_reached",
+    -> OpenAiFailureReason.SpendLimitExceeded
+    "flex_unavailable" -> OpenAiFailureReason.FlexUnavailable
     "invalid_encrypted_content" -> OpenAiFailureReason.InvalidEncryptedContent
-    "invalid_request_error" -> OpenAiFailureReason.InvalidRequest
+    "invalid_request_error", "invalid_prompt" -> OpenAiFailureReason.InvalidRequest
     "authentication_error" -> OpenAiFailureReason.AuthenticationError
     "context_length_exceeded" -> OpenAiFailureReason.ContextLengthExceeded
     "max_output_tokens" -> OpenAiFailureReason.MaxOutputTokens

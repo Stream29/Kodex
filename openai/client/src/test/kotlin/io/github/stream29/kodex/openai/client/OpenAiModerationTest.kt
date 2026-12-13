@@ -32,9 +32,37 @@ val openAiModerationTest by testSuite {
         assertTrue(metadata("""{"openai_chatgpt_moderation_metadata":{"response":{"other_policy":{"outputs":[{"is_blocked":true}]}}}}""").explicitModerationReason() != null)
         assertFalse(metadata("""{"openai_chatgpt_moderation_metadata":{"prompt":{"other_policy":{"is_blocked":true}}}}""").explicitModerationReason() != null)
         assertTrue(ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = "content_policy_violation"))).explicitModerationReason() != null)
+        assertEquals(
+            OpenAiFailureReason.MisalignmentPolicyViolation,
+            ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = "misalignment_policy_violation"))).explicitModerationReason(),
+        )
+        assertEquals(
+            OpenAiFailureReason.CyberSecurityBlocked,
+            ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = "cyber_policy"))).explicitModerationReason(),
+        )
+        assertEquals(
+            OpenAiFailureReason.BioPolicyBlocked,
+            ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = "bio_policy"))).explicitModerationReason(),
+        )
+        assertEquals(
+            null,
+            ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = "inference_hook_denied"))).explicitModerationReason(),
+        )
+        assertEquals(
+            null,
+            ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = "model_not_found"))).explicitModerationReason(),
+        )
+        assertEquals(
+            null,
+            ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = "api_key_spend_limit_exceeded"))).explicitModerationReason(),
+        )
         assertFalse(ResponsesStreamEvent.Failed(FailedResponse(ResponseError(message = "blocked"))).explicitModerationReason() != null)
         assertTrue(ResponsesStreamEvent.Other(Json.parseToJsonElement("""{"type":"error","code":"content_policy_violation"}""")).explicitModerationReason() != null)
         assertTrue(ResponsesStreamEvent.Other(Json.parseToJsonElement("""{"type":"error","error":{"code":"content_policy_violation"}}""")).explicitModerationReason() != null)
+        assertEquals(
+            OpenAiFailureReason.MisalignmentPolicyViolation,
+            ResponsesStreamEvent.Other(Json.parseToJsonElement("""{"type":"error","error":{"code":"misalignment_policy_violation"}}""")).explicitModerationReason(),
+        )
         assertFalse(ResponsesStreamEvent.Other(Json.parseToJsonElement("""{"type":"other","code":"content_policy_violation"}""")).explicitModerationReason() != null)
     }
 
@@ -123,6 +151,46 @@ val openAiModerationTest by testSuite {
             """{"error":{"type":"invalid_request_error","code":"invalid_encrypted_content","message":"Encrypted content could not be verified."}}"""
                 .httpFailureDiagnostic().reason,
         )
+        assertEquals(
+            OpenAiFailureReason.SpendLimitExceeded,
+            """{"error":{"type":"insufficient_quota","code":"api_key_spend_limit_exceeded"}}""".httpFailureDiagnostic().reason,
+        )
+        assertEquals(
+            OpenAiFailureReason.SpendLimitExceeded,
+            """{"error":{"type":"usage_limit_reached","code":"spend_limit_reached"}}""".httpFailureDiagnostic().reason,
+        )
+        assertEquals(
+            OpenAiFailureReason.InsufficientQuota,
+            """{"error":{"code":"credit_balance_exhausted"}}""".httpFailureDiagnostic().reason,
+        )
+        assertEquals(
+            OpenAiFailureReason.InsufficientQuota,
+            """{"error":{"code":"usage_not_included"}}""".httpFailureDiagnostic().reason,
+        )
+        assertEquals(
+            OpenAiFailureReason.FlexUnavailable,
+            """{"error":{"code":"flex_unavailable"}}""".httpFailureDiagnostic().reason,
+        )
+        assertEquals(
+            OpenAiFailureReason.InferenceHookDenied,
+            """{"error":{"code":"inference_hook_denied"}}""".httpFailureDiagnostic().reason,
+        )
+        assertEquals(
+            OpenAiFailureReason.ModelNotFound,
+            """{"error":{"type":"invalid_request_error","code":"model_not_found"}}""".httpFailureDiagnostic().reason,
+        )
+        assertEquals(
+            OpenAiFailureReason.ServerOverloaded,
+            """{"error":{"code":"server_is_overloaded"}}""".httpFailureDiagnostic().reason,
+        )
+        assertEquals(
+            OpenAiFailureReason.PolicyCapacityUnavailable,
+            """{"error":{"code":"policy_capacity_unavailable"}}""".httpFailureDiagnostic().reason,
+        )
+        assertEquals(
+            OpenAiFailureReason.RateLimitExceeded,
+            """{"error":{"code":"slow_down"}}""".httpFailureDiagnostic().reason,
+        )
         for (body in listOf(
             """{"error":{"code":"rate_limit_exceeded private prompt"}}""",
             """{"error":{"code":true}}""",
@@ -131,6 +199,46 @@ val openAiModerationTest by testSuite {
             """{"error":{"message":"content_policy_violation"}}""",
         )) {
             assertEquals(null, body.httpFailureDiagnostic().reason)
+        }
+    }
+
+    test("terminal stream failures stop remote compaction without retries while capacity errors retry") {
+        val terminalCodes = listOf(
+            "api_key_spend_limit_exceeded" to OpenAiFailureReason.SpendLimitExceeded,
+            "inference_hook_denied" to OpenAiFailureReason.InferenceHookDenied,
+            "model_not_found" to OpenAiFailureReason.ModelNotFound,
+            "flex_unavailable" to OpenAiFailureReason.FlexUnavailable,
+            "credit_balance_exhausted" to OpenAiFailureReason.InsufficientQuota,
+        )
+        for ((code, expectedReason) in terminalCodes) {
+            var attempts = 0
+            val failure = assertFailsWith<OpenAiRemoteCompactionV2StreamFailureException> {
+                retryOpenAiStreamingTransportWithBudget(
+                    OpenAiClientRetryConfig(maxRetries = 2, baseDelayMillis = 1, maxDelayMillis = 1),
+                ) { budget ->
+                    attempts++
+                    val event = ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = code)))
+                    budget.recordFailure(event.toFailureDiagnostic())
+                    flowOf(RemoteCompactionStreamEvent.ResponseEvent(event)).collectRemoteCompactionV2Response()
+                }
+            }
+            assertEquals(1, attempts, "Expected no retries for terminal compaction error $code")
+            assertEquals(expectedReason, failure.failureDiagnostic?.reason)
+        }
+
+        for (code in listOf("server_is_overloaded", "policy_capacity_unavailable", "slow_down")) {
+            var attempts = 0
+            assertFailsWith<OpenAiRemoteCompactionV2StreamFailureException> {
+                retryOpenAiStreamingTransportWithBudget(
+                    OpenAiClientRetryConfig(maxRetries = 1, baseDelayMillis = 1, maxDelayMillis = 1),
+                ) { budget ->
+                    attempts++
+                    val event = ResponsesStreamEvent.Failed(FailedResponse(ResponseError(code = code)))
+                    budget.recordFailure(event.toFailureDiagnostic())
+                    flowOf(RemoteCompactionStreamEvent.ResponseEvent(event)).collectRemoteCompactionV2Response()
+                }
+            }
+            assertEquals(2, attempts, "Expected retry for transient compaction error $code")
         }
     }
 

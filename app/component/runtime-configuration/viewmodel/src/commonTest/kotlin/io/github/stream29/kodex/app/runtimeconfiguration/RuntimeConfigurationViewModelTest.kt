@@ -621,6 +621,63 @@ val runtimeConfigurationViewModelTest by testSuite {
             replacementVm.close()
         }
     }
+
+    test("exposes Auto for persistent-capable models while excluding unknown custom reasoning efforts") {
+        runTest {
+            val deps = RuntimePorts()
+            deps.runner.value = RuntimeRunnerConfiguration.Responses(
+                providerId = "p-oauth",
+                model = OpenAiModelId("gpt-6.3-astra"),
+                reasoning = ReasoningEffort.Medium,
+                tier = ServiceTier.Default,
+                requestUserInputMode = RequestUserInputMode.AskUser,
+            )
+            deps.providerCatalog.value = listOf(
+                providerEntry(
+                    id = "p-oauth",
+                    label = "ChatGPT Plus",
+                    protocol = ProviderProtocol.ChatGptOAuth,
+                    capabilities = setOf(ProviderCapability.Llm),
+                    models = listOf(
+                        info(
+                            "gpt-6.3-astra",
+                            listOf(
+                                ReasoningEffort.Low,
+                                ReasoningEffort.Medium,
+                                ReasoningEffort.High,
+                                ReasoningEffort.XHigh,
+                                ReasoningEffort.Max,
+                                ReasoningEffort.Auto,
+                                ReasoningEffort.Custom("future-mode"),
+                            ),
+                            ServiceTier.Fast,
+                        ),
+                    ),
+                ),
+            )
+            val vm = createRuntimeConfigurationViewModel(deps, backgroundScope)
+            runCurrent()
+
+            val projected = vm.state.value.modelOptions.single()
+            assertEquals(
+                listOf(
+                    ReasoningEffort.Low,
+                    ReasoningEffort.Medium,
+                    ReasoningEffort.High,
+                    ReasoningEffort.XHigh,
+                    ReasoningEffort.Max,
+                    ReasoningEffort.Auto,
+                ),
+                projected.efforts,
+            )
+            val cascade = assertIs<RuntimeMenuControl.Cascade>(vm.controls.value.first())
+            val modelBranch = assertIs<RuntimeMenuOption.Branch>(
+                assertIs<RuntimeMenuOption.Branch>(cascade.roots.single()).children().single(),
+            )
+            assertEquals(listOf("low", "medium", "high", "xhigh", "max", "auto"), modelBranch.children().map { it.label })
+            vm.close()
+        }
+    }
 }
 
 private data class ModelTuple(

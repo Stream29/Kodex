@@ -325,6 +325,45 @@ val cliToolExecutorTest by testSuite(compartment = { TestCompartment.RealTime })
         }
     }
 
+    test("image forwards GIF flags alongside reference uploads and writes returned GIF locally") {
+        withCliSandbox { root ->
+            val sprite = Path(root, "sheet.png")
+            val out = Path(root, "out")
+            val spriteBytes = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47)
+            val generatedGif = "GIF89a\u0001\u0000\u0001\u0000".encodeToByteArray()
+            fs.writeBytes(sprite, spriteBytes)
+            val args = listOf(
+                "image",
+                "-p", "animate sprite",
+                "--gif",
+                "--frame-count", "8",
+                "--frame-duration-ms=150",
+                "-i", sprite.toString(),
+            )
+            val text = StringBuilder()
+            withMockClient(MockEngine { request ->
+                assertEquals(args, request.decodeCli().args)
+                assertEquals(listOf(Base64.encode(spriteBytes)), request.decodeCli().inputFiles.map { it.dataBase64 })
+                respond(
+                    sse(
+                        CliStreamFrame.FileOutput("image.gif", "image/gif", Base64.encode(generatedGif)),
+                        CliStreamFrame.Exit(0),
+                    ),
+                    headers = sseHeaders,
+                )
+            }) { client ->
+                assertEquals(0, mockForward(client, args, output = { chunk, error ->
+                    assertFalse(error)
+                    text.append(chunk)
+                }, files = CliFileBridge { out }))
+            }
+            val local = Path(text.toString().trimEnd())
+            assertEquals(out, local.parent)
+            assertTrue(local.name.endsWith(".gif"))
+            assertContentEquals(generatedGif, fs.readBytes(local))
+        }
+    }
+
     test("image upload count and aggregate byte limits fail before opening HTTP") {
         withCliSandbox { root ->
             val file = Path(root, "too-much.png")

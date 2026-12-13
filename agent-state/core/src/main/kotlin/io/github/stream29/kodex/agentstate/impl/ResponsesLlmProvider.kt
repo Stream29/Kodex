@@ -106,8 +106,13 @@ public class ResponsesLlmProvider(
             val target = resolveTarget(runner.providerConfig.providerId)
             val knownUsage = storage.usageAt(frontier)?.totalTokens
             val limit = contextBudgetTokens(runner.providerConfig, settings.autoCompactionTokenLimit)
-            val overBudget = knownUsage != null && limit != null && knownUsage >= limit
             val canAutoCompact = !compacted && target?.compactionMode != ResponsesCompactionMode.Disabled
+            val effectiveUsage = if (limit != null && canAutoCompact) {
+                storage.estimatedContextTokensAt(frontier, knownUsage, ::project)
+            } else {
+                knownUsage
+            }
+            val overBudget = effectiveUsage != null && limit != null && effectiveUsage >= limit
             suspend fun autoCompact(phase: CompactionPhase) {
                 val index = compactAt(
                         host, frontier, settings, target,
@@ -135,7 +140,8 @@ public class ResponsesLlmProvider(
                 host.requireActiveTurn()
                 sample(host, settings, runner, target?.target, cursor?.cursor, input)
             } catch (failure: ResponsesAttemptFailure) {
-                val quotaExhausted = failure.diagnostic?.reason == OpenAiFailureReason.InsufficientQuota
+                val quotaExhausted = failure.diagnostic?.reason == OpenAiFailureReason.InsufficientQuota ||
+                    failure.diagnostic?.reason == OpenAiFailureReason.SpendLimitExceeded
                 if (!quotaExhausted && failure.usedContinuation && failure.diagnostic.isMissingContinuation()) {
                     // A stale handle needs a full replay, not a transient retry.
                     host.append(listOf(StableContinuationInvalid("previous_response_not_found")))
@@ -513,7 +519,10 @@ private class ResponsesAttemptFailure(
     override val retries: Int? get() = (exception as? OpenAiFailureDiagnosticCarrier)?.retries
     override val operationId: Long? get() = (exception as? OpenAiFailureDiagnosticCarrier)?.operationId
     val retryable = when (diagnostic?.reason) {
-        OpenAiFailureReason.ServerError, OpenAiFailureReason.RateLimitExceeded -> true
+        OpenAiFailureReason.ServerError,
+        OpenAiFailureReason.ServerOverloaded,
+        OpenAiFailureReason.PolicyCapacityUnavailable,
+        OpenAiFailureReason.RateLimitExceeded -> true
         null -> diagnostic?.termination == OpenAiFailureTermination.TransportError ||
             diagnostic?.termination == OpenAiFailureTermination.MissingTerminal ||
             retryable ||
@@ -631,6 +640,69 @@ private suspend fun KodexAgentStorage.usageAt(frontier: MainTrackFrontier): LlmR
         0..frontier.mainTrackIndex, AgentCommitType.LlmRequestMetaTypes, 1, frontier.revertClock,
     ).lastOrNull()?.commit as? LlmRequestMeta
 
+/**
+ * Estimates active context tokens for auto-compaction by starting from the last
+ * authoritative usage baseline in the current compaction window and adding locally
+ * estimated tokens for clean state commits appended strictly after that baseline.
+ *
+ * Responses completed without provider usage copy `previousTotal`, so walking past
+ * non-authoritative response metadata prevents accumulated post-baseline output or
+ * tool results from being ignored without mutating persisted `LlmRequestMeta` values.
+ */
+private suspend fun KodexAgentStorage.estimatedContextTokensAt(
+    frontier: MainTrackFrontier,
+    knownUsage: Long?,
+    project: (List<AgentCommit>) -> List<ResponseItem.HistoryItem>,
+): Long? {
+    val headIndex = contentHeadAt(frontier)
+    if (headIndex < 0) return knownUsage
+    val compactionIndex = getLastCommitsIn(
+        0..headIndex, AgentCommitType.CompactionCheckpointTypes, 1, frontier.revertClock,
+    ).lastOrNull()?.index ?: -1
+    val searchStart = maxOf(0, compactionIndex)
+    val metas = if (searchStart <= frontier.mainTrackIndex) {
+        getCommitsIn(
+            searchStart..frontier.mainTrackIndex, AgentCommitType.LlmRequestMetaTypes, frontier.revertClock,
+        )
+    } else {
+        emptyList()
+    }
+    var baselineIndex = compactionIndex
+    var baselineTokens = if (compactionIndex >= 0) 0L else knownUsage
+    for (i in metas.lastIndex downTo 0) {
+        val entry = metas[i]
+        val meta = entry.commit as LlmRequestMeta
+        val isAuthoritative = when (meta) {
+            is LlmRequestMeta.Response -> if (meta.usage != null) {
+                true
+            } else {
+                val previousTotal = metas.getOrNull(i - 1)?.let { (it.commit as LlmRequestMeta).totalTokens } ?: 0L
+                meta.totalTokens > 0L && meta.totalTokens != previousTotal
+            }
+            is LlmRequestMeta.Usage,
+            is LlmRequestMeta.Compaction,
+            is LlmRequestMeta.Initialization,
+            -> true
+        }
+        if (isAuthoritative) {
+            baselineIndex = entry.index
+            baselineTokens = meta.totalTokens
+            break
+        }
+    }
+    val deltaStart = baselineIndex + 1
+    val deltaTokens = if (deltaStart <= headIndex) {
+        val deltaCommits = getCommitsIn(
+            deltaStart..headIndex, AgentCommitType.CleanEventTypes, frontier.revertClock,
+        ).map { it.commit }
+        estimateHistoryItemsTokens(project(deltaCommits))
+    } else {
+        0L
+    }
+    val base = baselineTokens ?: if (deltaTokens > 0L) 0L else return null
+    return if (deltaTokens > Long.MAX_VALUE - base) Long.MAX_VALUE else base + deltaTokens
+}
+
 private data class ReplayCursor(
     val cursor: ContinuationCursor.Responses,
     val suffix: List<AgentCommit>,
@@ -725,6 +797,7 @@ private data class CompletedAttempt(
                 turnStateSent = requestTurnState != null,
                 turnStateReceived = headers?.turnState != null,
                 turnStateAdopted = requestTurnState == null && headers?.turnState != null,
+                reasoningRemovals = observed.reasoningRemovals?.takeIf { it.isNotEmpty() },
             ),
             ttftNanoseconds = observed.ttftNanoseconds,
         )

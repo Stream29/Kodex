@@ -57,6 +57,8 @@ import io.github.stream29.kodex.openai.ModelsResponse
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.OpenAiResult
 import io.github.stream29.kodex.openai.OpenAiErrorResponse
+import io.github.stream29.kodex.openai.Reasoning
+import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RemoteCompactionV2Response
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.Response
@@ -713,6 +715,13 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
                 assertEquals("InvalidWorkspace", f.turnError(turns, id, invalidSwitch.commandId) {
                     assertEquals(invalidSwitch.commandId, turns.switchLlm(id, invalidSwitch).commandId)
                 }.code)
+                val unsupportedEffortSwitch = switch.copy(
+                    commandId = "switch-unsupported-effort",
+                    intent = ExecutionConfigurationIntent.Patch.ReasoningOptions(Reasoning(effort = ReasoningEffort.Custom("future-mode"))),
+                )
+                assertEquals("Unsupported", f.turnError(turns, id, unsupportedEffortSwitch.commandId) {
+                    assertEquals(unsupportedEffortSwitch.commandId, turns.switchLlm(id, unsupportedEffortSwitch).commandId)
+                }.code)
                 assertEquals(currentSettings.cwd, a.getWorkspace(id))
                 assertFailsWith<AgentAskDisabled> {
                     f.services.agent.createAskUser(other, BusinessRequests.CreateAsk(questions, AskUserDeliveryMode.SteerTurn))
@@ -980,8 +989,11 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
             val id = f.root()
             f.withLiveCli(id) { cli ->
                 val result = cli.run("search", "--query", "fixture").requireSuccess()
-                assertEquals(OpenAiModelId("gpt-5.6-sol"), providerModel.get())
+                assertEquals(OpenAiModelId("gpt-6.2-sol"), providerModel.get())
                 assertEquals("isolated search\n", result)
+                val unsupportedEffort = cli.run("agent", "config", "set", "--reasoning-effort", "future-mode")
+                assertEquals(2, unsupportedEffort.exitCode)
+                assertTrue("Invalid --reasoning-effort 'future-mode'." in unsupportedEffort.body)
                 val failure = cli.run("search", "--query", "fixture")
                 assertEquals(1, failure.exitCode)
                 assertFalse(secret in failure.body)

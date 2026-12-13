@@ -14,7 +14,7 @@ import io.github.stream29.kodex.tool.imagegeneration.ImagePayloadInputRejected
 import io.github.stream29.kodex.tool.imagegeneration.ImagePayloadProviderFailed
 import io.github.stream29.kodex.tool.webrun.WebRunToolClient
 
-internal val DefaultWebSearchModel: OpenAiModelId = OpenAiModelId("gpt-5.6-sol")
+internal val DefaultWebSearchModel: OpenAiModelId = OpenAiModelId("gpt-6.2-sol")
 
 /** Session-independent provider operations. The HTTP layer authorizes callers before dispatch. */
 public interface GlobalProviderTools {

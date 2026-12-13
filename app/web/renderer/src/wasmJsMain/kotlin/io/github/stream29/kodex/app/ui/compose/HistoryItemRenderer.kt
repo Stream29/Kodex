@@ -62,6 +62,7 @@ import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemViewMod
 import io.github.stream29.kodex.app.history.contract.item.ToolHistoryItemState
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemState
+import io.github.stream29.kodex.app.history.contract.item.PatchHistoryItemStatus
 import io.github.stream29.kodex.cli.history.*
 import io.github.stream29.kodex.cli.app.ApplicationHistoryMenuPlacement
 import kotlinx.coroutines.flow.Flow
@@ -224,10 +225,12 @@ private class ComposeHistoryItemRenderer(
         DisposableEffect(origin) { onDispose { origin.bounds = null } }
         val depth = LocalHistoryNestingDepth.current
         val msgState = (item as? MessageHistoryItemViewModel)?.state?.collectAsState()?.value
+        val patchItem = item as? PatchHistoryItemViewModel
+        val patchState = patchItem?.state?.collectAsState()?.value
         val readyUser = (msgState as? MessageHistoryItemState.Ready)?.takeIf { it.event is StableUserMessage }
         val hasPrimaryDisclosure = when (item) {
             is ToolHistoryItemViewModel -> item.state.collectAsState().value !is ToolHistoryItemState.Failed
-            is PatchHistoryItemViewModel -> item.state.collectAsState().value !is PatchHistoryItemState.Failed
+            is PatchHistoryItemViewModel -> patchState !is PatchHistoryItemState.Failed
             is ReasoningHistoryItemViewModel -> item.summary.isNotBlank()
             is ContextCompactionHistoryItemViewModel -> !item.summary.isNullOrBlank()
             is MessageCommitHistoryItemViewModel -> item.state.collectAsState().value != MessageCommitHistoryItemState.Leaf
@@ -235,6 +238,16 @@ private class ComposeHistoryItemRenderer(
                 (msgState as? MessageHistoryItemState.Ready)?.event is StableTerminalExitedEvent
             else -> false
         }
+        val patchReviewAction: (@Composable () -> Unit)? =
+            patchItem?.takeIf {
+                LocalWorkspaceConversationPreview.current != null &&
+                    LocalWorkspaceHistoryGeneration.current != null &&
+                    when (patchState) {
+                        is PatchHistoryItemState.Collapsed -> patchState.header.status == PatchHistoryItemStatus.Completed
+                        is PatchHistoryItemState.Expanded -> patchState.header.status == PatchHistoryItemStatus.Completed
+                        else -> false
+                    }
+            }?.let { target -> { WorkspaceReviewButton(target) } }
         val colors = MaterialTheme.colorScheme
         Box(
             Modifier.fillMaxWidth().semantics { contentDescription = "History entry $storageIndex" }
@@ -266,6 +279,7 @@ private class ComposeHistoryItemRenderer(
                 LocalDisclosureFocusOwner provides disclosure,
                 LocalPrimaryEntryFocus provides disclosure.requester.takeIf { hasPrimaryDisclosure },
                 LocalHistoryPatchTitle provides (item is PatchHistoryItemViewModel),
+                LocalHistoryPatchReviewAction provides patchReviewAction,
             ) {
                 val row: @Composable () -> Unit = {
                     if (readyUser != null) {
@@ -281,9 +295,13 @@ private class ComposeHistoryItemRenderer(
                     } else if (item is MessageCommitHistoryItemViewModel) {
                         // Keep the retry error below the button, inside the same menu anchor.
                         Column(Modifier.fillMaxWidth()) { content() }
+                    } else if (item is PatchHistoryItemViewModel) {
+                        Column(Modifier.fillMaxWidth()) {
+                            content()
+                            WorkspaceReviewFailure(item)
+                        }
                     } else {
                         content()
-                        if (item is PatchHistoryItemViewModel) WorkspaceReviewLaunch(item)
                     }
                 }
                 if (depth == 0) {
@@ -381,34 +399,49 @@ private class ComposeHistoryItemRenderer(
         val colors = MaterialTheme.colorScheme
         val color = historyToolColor(status, colors.onSurface)
         val elapsedColor = historyToolColor(status, colors.onSurfaceVariant)
-        HistoryDisclosureButton(
-            onClick, Modifier.fillMaxWidth().semantics {
-                contentDescription = "Expand History item: $summary"
-                stateDescription = "$status; ${HistoryDisclosureState.Collapsed.name}"
-            },
-            stage = DisclosureFocusStage.Collapsed,
-        ) {
+        val trailingAction = if (LocalHistoryPatchTitle.current) LocalHistoryPatchReviewAction.current else null
+        val disclosureButton: @Composable (Modifier) -> Unit = { buttonModifier ->
+            HistoryDisclosureButton(
+                onClick, buttonModifier.semantics {
+                    contentDescription = "Expand History item: $summary"
+                    stateDescription = "$status; ${HistoryDisclosureState.Collapsed.name}"
+                },
+                stage = DisclosureFocusStage.Collapsed,
+            ) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.Top,
+                ) {
+                    HistoryToolDisclosureMark(
+                        HistoryDisclosureState.Collapsed,
+                        if (color == colors.onSurface) colors.onSurfaceVariant else color,
+                    )
+                    Text(
+                        summary, Modifier.weight(1f),
+                        style = if (LocalHistoryPatchTitle.current) historyPatchTitleStyle() else historyToolTitleStyle(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = color,
+                    )
+                    Text(
+                        elapsed.formatWebElapsedSuffix(),
+                        color = elapsedColor,
+                        style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
+                    )
+                }
+            }
+        }
+        if (trailingAction == null) {
+            disclosureButton(Modifier.fillMaxWidth())
+        } else {
             Row(
                 Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                HistoryToolDisclosureMark(
-                    HistoryDisclosureState.Collapsed,
-                    if (color == colors.onSurface) colors.onSurfaceVariant else color,
-                )
-                Text(
-                    summary, Modifier.weight(1f),
-                    style = if (LocalHistoryPatchTitle.current) historyPatchTitleStyle() else historyToolTitleStyle(),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    color = color,
-                )
-                Text(
-                    elapsed.formatWebElapsedSuffix(),
-                    color = elapsedColor,
-                    style = MaterialTheme.typography.bodySmall.copy(fontFeatureSettings = "tnum"),
-                )
+                disclosureButton(Modifier.weight(1f))
+                trailingAction()
             }
         }
     }

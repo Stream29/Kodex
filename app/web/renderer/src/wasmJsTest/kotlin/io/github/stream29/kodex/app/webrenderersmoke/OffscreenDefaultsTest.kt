@@ -32,7 +32,7 @@ val offscreenDefaultsTest by testSuite {
             scene.settle { ports.admissions.size == 1 }
             scene.clickDescription("Reasoning: provider-effort")
             scene.settle { scene.hasDescription("Reasoning: max") }
-            for (effort in listOf("none", "minimal", "low", "medium", "high", "xhigh", "max")) {
+            for (effort in listOf("none", "minimal", "low", "medium", "high", "xhigh", "max", "auto")) {
                 assertTrue(scene.hasDescription("Reasoning: $effort"))
             }
             scene.clickDescription("Reasoning: max")

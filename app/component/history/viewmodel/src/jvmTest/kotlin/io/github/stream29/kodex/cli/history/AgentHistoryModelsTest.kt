@@ -17,6 +17,12 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
+import io.github.stream29.kodex.utils.applypatch.AddFileHunk
+import io.github.stream29.kodex.utils.applypatch.Patch
+import io.github.stream29.kodex.utils.applypatch.PatchAffectedPaths
+import io.github.stream29.kodex.utils.applypatch.PatchApplyResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
@@ -1015,6 +1021,63 @@ val agentHistoryModelsTest by testSuite {
                 }
                 assertEquals(2, checkedOut.peek(0).storageIndex)
                 assertFalse(model.followsLatest.value)
+            } finally {
+                model.close()
+            }
+        }
+    }
+
+    test("readTurnPatches returns only succeeded patches in the containing turn") {
+        coroutineScope {
+            val runtime = HistoryTestBinding()
+            val priorTurnPatch = StablePatch(
+                callId = "patch-prior",
+                diff = Patch("", listOf(AddFileHunk("prior.kt", "prior"))),
+                result = StablePatchToolExecutionResult.Success(
+                    PatchApplyResult(PatchAffectedPaths(listOf("prior.kt"), emptyList(), emptyList())),
+                ),
+            )
+            val failedPatch = StablePatch(
+                callId = "patch-failed",
+                diff = Patch("", listOf(AddFileHunk("/etc/denied.txt", "denied"))),
+                result = StablePatchToolExecutionResult.Failure(
+                    "FAILED_TOOL_ERROR: Remote execution failed on environment 'thinkpad-ubuntu': IOException: mkdir failed: Permission denied",
+                ),
+            )
+            val succeededFirst = StablePatch(
+                callId = "patch-ok-1",
+                diff = Patch("", listOf(AddFileHunk("src/first.kt", "first"))),
+                result = StablePatchToolExecutionResult.Success(
+                    PatchApplyResult(PatchAffectedPaths(listOf("src/first.kt"), emptyList(), emptyList())),
+                ),
+            )
+            val succeededSecond = StablePatch(
+                callId = "patch-ok-2",
+                diff = Patch("", listOf(AddFileHunk("src/second.kt", "second"))),
+                result = StablePatchToolExecutionResult.Success(
+                    PatchApplyResult(PatchAffectedPaths(listOf("src/second.kt"), emptyList(), emptyList())),
+                ),
+            )
+            runtime.modify { storage ->
+                storage.initialize(KodexAgentSettings(cwd = AgentCwd("env-test", "."), runner = AgentRunnerSettings.Responses(AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test-model")))))
+                storage.commit(userMessage("turn 1"))
+                storage.commit(priorTurnPatch)
+                storage.commit(StableAssistantMessage(content = listOf(ContentItem.OutputText("done 1"))))
+                storage.commit(userMessage("turn 2"))
+                storage.commit(failedPatch)
+                storage.commit(succeededFirst)
+                storage.commit(succeededSecond)
+                storage.commit(StableAssistantMessage(content = listOf(ContentItem.OutputText("done 2"))))
+            }
+            val model = createAgentHistoryViewModel(runtime, supervisorChildScope())
+            try {
+                model.awaitReady(itemCount = 6, hasOlder = false)
+                val window = model.historyItems.value
+                val turn2Patches = model.readTurnPatches(window.generation, patchIndex = 6)
+                assertEquals(listOf("patch-ok-1", "patch-ok-2"), turn2Patches.map { it.callId })
+
+                val turn1Patches = model.readTurnPatches(window.generation, patchIndex = 2)
+                assertEquals(listOf("patch-prior"), turn1Patches.map { it.callId })
             } finally {
                 model.close()
             }

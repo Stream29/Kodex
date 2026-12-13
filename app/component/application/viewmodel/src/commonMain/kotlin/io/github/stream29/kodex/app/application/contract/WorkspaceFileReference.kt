@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.app.application.contract
 
 public actual fun resolveWorkspaceFileReference(rootDirectory: String, reference: String): String? =
-    WorkspacePath.parse(rootDirectory)?.resolve(reference, allowAbsolute = true)
+    WorkspacePath.parse(rootDirectory)?.resolve(reference, allowAbsolute = true, allowFileUri = true)
 
 internal data class WorkspacePath(
     val anchor: String,
@@ -14,9 +14,29 @@ internal data class WorkspacePath(
         anchor.equals(other.anchor, ignoreCase = windows) && segments.size <= other.segments.size &&
             segments.indices.all { segments[it].equals(other.segments[it], ignoreCase = windows) }
 
-    fun resolve(reference: String, referencingFile: String? = null, allowAbsolute: Boolean = false): String? {
+    fun resolve(
+        reference: String,
+        referencingFile: String? = null,
+        allowAbsolute: Boolean = false,
+        allowFileUri: Boolean = false,
+    ): String? {
         val urlPath = reference.trim().substringBefore('#').substringBefore('?')
-        if (urlPath.isBlank() || urlPath.startsWith("//") || urlPath.startsWith("\\\\")) return null
+        if (urlPath.isBlank()) return null
+        if (urlPath.startsWith("file:", ignoreCase = true)) {
+            if (!allowFileUri || !allowAbsolute) return null
+            if (!urlPath.startsWith("file:///", ignoreCase = true) ||
+                urlPath.startsWith("file:////", ignoreCase = true) ||
+                '\\' in urlPath
+            ) return null
+            val decoded = decodePath(urlPath.drop(7)) ?: return null
+            if (decoded.any { it.isISOControl() } || decoded.startsWith("//") || decoded.startsWith("\\\\")) return null
+            val filePath = if (windows && decoded.length >= 4 &&
+                decoded[0] == '/' && decoded[1].isAsciiLetter() && decoded[2] == ':' && decoded[3] == '/'
+            ) decoded.drop(1) else decoded
+            val absolute = parse(filePath) ?: return null
+            return absolute.takeIf { contains(it) && it.segments.size > segments.size }?.toString()
+        }
+        if (urlPath.startsWith("//") || urlPath.startsWith("\\\\")) return null
         val path = decodePath(urlPath) ?: return null
         if (path.any { it.isISOControl() } || path.startsWith("//") || path.startsWith("\\\\")) return null
         val absolute = parse(path)

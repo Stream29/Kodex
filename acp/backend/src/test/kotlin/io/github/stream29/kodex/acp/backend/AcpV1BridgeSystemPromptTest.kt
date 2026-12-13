@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.acp.contract.AcpContractJson
 import io.github.stream29.kodex.acp.contract.AcpTransport
 import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedKodexCliInstructions
+import io.github.stream29.kodex.agentcontext.prefix.render.renderSharedPersistentInstructions
 import io.github.stream29.kodex.agentcontext.prefix.subagentHierarchyInstructions
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.channels.Channel
@@ -206,7 +207,14 @@ class AcpV1BridgeSystemPromptTest {
     @Test
     fun renderedAcpPromptSharesCliButNeverAdvertisesBuiltInTools() {
         val prompt = renderAcpSystemPromptAppend(listOf(1))
-        assertEquals(renderSharedKodexCliInstructions() + "\n\n" + renderAcpSessionRuntimeInstructions(), prompt)
+        assertEquals(
+            renderSharedKodexCliInstructions() + "\n\n" +
+                renderAcpSessionRuntimeInstructions() + "\n\n" +
+                renderSharedPersistentInstructions(),
+            prompt,
+        )
+        assertFalse("<persistent_mode>" in prompt)
+        assertContains(prompt, "keep going")
         assertDelegationGuidance(prompt)
         assertFalse("`kodex agent complete`" in prompt)
         val runtime = prompt.substringAfter("<acp_session_runtime_instructions>", "").substringBefore("</acp_session_runtime_instructions>")

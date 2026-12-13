@@ -20,6 +20,8 @@ public data class ObservedResponseCompletion(
     /** Time from sending the successful HTTP attempt to its first meaningful event. */
     @SerialName("ttft_ns")
     public val ttftNanoseconds: Long? = null,
+    /** Server-reported counts of stripped reasoning items by bounded reason (`null` if unreported). */
+    public val reasoningRemovals: Map<String, Long>? = null,
 ) {
     init {
         require(ttftNanoseconds == null || ttftNanoseconds > 0) { "ttftNanoseconds must be positive." }

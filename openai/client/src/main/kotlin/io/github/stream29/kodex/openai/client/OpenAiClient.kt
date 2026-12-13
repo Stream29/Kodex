@@ -37,6 +37,7 @@ import io.github.stream29.kodex.openai.ServiceTier
 import io.github.stream29.kodex.openai.TextControls
 import io.github.stream29.kodex.openai.ToolChoice
 import io.github.stream29.kodex.openai.ToolSpec
+import io.github.stream29.kodex.openai.toOpenAiRequestReasoning
 import io.github.stream29.kodex.openai.unavailableMessage
 import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
 import io.github.stream29.kodex.openai.client.contract.OpenAiAuthStore
@@ -384,7 +385,7 @@ public class OpenAiClient(
             tools = tools,
             toolChoice = toolChoice,
             parallelToolCalls = parallelToolCalls,
-            reasoning = reasoning,
+            reasoning = reasoning.toOpenAiRequestReasoning(),
             include = include,
             serviceTier = serviceTier,
             promptCacheKey = promptCacheKey ?: threadId,
@@ -429,7 +430,8 @@ public class OpenAiClient(
         request: ResponsesApiRequest,
         target: ProviderTarget?,
     ): RemoteCompactionV2Response {
-        val observed = transportObserver?.begin(request, target, OpenAiOperation.Compaction, false)
+        val wireRequest = request.copy(reasoning = request.reasoning.toOpenAiRequestReasoning())
+        val observed = transportObserver?.begin(wireRequest, target, OpenAiOperation.Compaction, false)
         var finalFailure: Throwable? = null
         try {
         return retryOpenAiStreamingTransportWithBudget(
@@ -446,11 +448,11 @@ public class OpenAiClient(
                 url(endpoint(target, "responses"))
                 contentType(ContentType.Application.Json)
                 headers[HeaderCodexBetaFeatures] = RemoteCompactionV2Feature
-                request.clientMetadata?.installationId?.let { headers[HeaderCodexInstallationId] = it }
-                request.clientMetadata?.turnMetadata?.let { headers[HeaderCodexTurnMetadata] = it }
-                request.clientMetadata?.windowId?.let { headers[HeaderCodexWindowId] = it }
-                ultrafastRouting(request)
-                setBody(request)
+                wireRequest.clientMetadata?.installationId?.let { headers[HeaderCodexInstallationId] = it }
+                wireRequest.clientMetadata?.turnMetadata?.let { headers[HeaderCodexTurnMetadata] = it }
+                wireRequest.clientMetadata?.windowId?.let { headers[HeaderCodexWindowId] = it }
+                ultrafastRouting(wireRequest)
+                setBody(wireRequest)
             }.collectRemoteCompactionV2Response()
             } catch (failure: Throwable) {
                 attemptFailure = failure
@@ -504,7 +506,7 @@ public class OpenAiClient(
             accept(ContentType.Application.Json)
             contentType(ContentType.Application.Json)
             headers[HttpHeaders.OpenAiSearchVersion] = config.clientVersion
-            setBody(request)
+            setBody(request.copy(reasoning = request.reasoning.toOpenAiRequestReasoning()))
         }
         return response.openAiResponseResult(SearchResponse.serializer())
     }
@@ -1283,14 +1285,9 @@ internal fun Throwable.isRetryableOpenAiException(
     if (cause is CancellationException) return false
     if (cause is OpenAiModerationBlockedException) return false
     if (cause is OpenAiFailureDiagnosticCarrier &&
-        cause.failureDiagnostic?.reason == OpenAiFailureReason.InvalidEncryptedContent
+        cause.failureDiagnostic?.reason?.isTerminalNonRetryable() == true
     ) return false
-    if (cause is OpenAiHttpStreamException) {
-        if (cause.bodyLimitExceeded) return false
-        if (cause.status == HttpStatusCode.TooManyRequests.value &&
-            cause.failureDiagnostic?.reason == OpenAiFailureReason.InsufficientQuota
-        ) return false
-    }
+    if (cause is OpenAiHttpStreamException && cause.bodyLimitExceeded) return false
     val status = openAiHttpStatus()
     if (status != null && status !in 200..299) {
         return HttpStatusCode.fromValue(status).isRetryableOpenAiStatus(retry)
@@ -1334,7 +1331,7 @@ internal suspend fun Throwable.httpFailureDiagnostic(): OpenAiFailureDiagnostic?
 
 private fun OpenAiHttpStreamException.asModerationFailureOrSelf(): Throwable {
     val diagnostic = failureDiagnostic ?: return this
-    if (diagnostic.reason != OpenAiFailureReason.ContentPolicyViolation) return this
+    if (diagnostic.reason?.isPolicyBlock() != true) return this
     return OpenAiModerationBlockedException(
         reason = diagnostic.reason,
         httpStatus = status,
@@ -1406,10 +1403,11 @@ private suspend fun HttpResponse.httpFailure(
 internal fun String.httpFailureDiagnostic(text: OpenAiDiagnosticText = OpenAiDiagnosticText()): OpenAiFailureDiagnostic {
     if (isBlank()) return httpBodyIssue("HTTP error body was empty")
     val quotaMarker = trim().removeSurrounding("\"")
-    if (safeFailureReason(quotaMarker) == OpenAiFailureReason.InsufficientQuota) {
+    val quotaMarkerReason = safeFailureReason(quotaMarker)?.takeIf(OpenAiFailureReason::isBillingOrQuotaExhausted)
+    if (quotaMarkerReason != null) {
         return OpenAiFailureDiagnostic(
             OpenAiFailureTermination.HttpError,
-            reason = OpenAiFailureReason.InsufficientQuota,
+            reason = quotaMarkerReason,
             errorMessage = quotaMarker,
         )
     }
@@ -1430,11 +1428,14 @@ internal fun String.httpFailureDiagnostic(text: OpenAiDiagnosticText = OpenAiDia
             return httpBodyIssue("HTTP error JSON had no recognized diagnostic fields")
         }
         val reason = providerFailureReason(code, type)
-        val quotaInMessage = safeFailureReason(message?.trim()) == OpenAiFailureReason.InsufficientQuota
+        val quotaInMessageReason = safeFailureReason(message?.trim())?.takeIf(OpenAiFailureReason::isBillingOrQuotaExhausted)
         OpenAiFailureDiagnostic(
             OpenAiFailureTermination.HttpError,
-            reason = if (quotaInMessage && reason != OpenAiFailureReason.ContentPolicyViolation) {
-                OpenAiFailureReason.InsufficientQuota
+            reason = if (quotaInMessageReason != null &&
+                reason?.isPolicyBlock() != true &&
+                reason?.isBillingOrQuotaExhausted() != true
+            ) {
+                quotaInMessageReason
             } else reason,
             errorCode = code,
             errorType = type,

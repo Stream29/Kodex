@@ -46,12 +46,30 @@ private fun model(
     )
 
 val gpt62ModelCatalogTest by testSuite(compartment = { TestCompartment.RealTime }) {
-    test("GPT 6.2 fallback preserves distinct windows and single-agent reasoning") {
+    test("GPT 6.3 and 6.2 fallback preserve distinct windows, service tiers, and single-agent reasoning") {
         val catalog = testCatalog(client = mockOpenAiClient { listModels { awaitCancellation() } })
         try {
             assertEquals(
-                listOf("gpt-6.2-sol", "gpt-6.2-astra"),
-                catalog.models.value.take(2).map { it.slug.value },
+                listOf("gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.2-astra"),
+                catalog.models.value.take(3).map { it.slug.value },
+            )
+            val astra63Requested = OpenAiModelId("provider/gpt-6.3-astra-preview")
+            val astra63 = catalog.resolve(astra63Requested)
+            assertEquals(astra63Requested, astra63.slug)
+            assertEquals("GPT-6.3-Astra", astra63.displayName)
+            assertEquals(272_000L, astra63.contextWindow)
+            assertEquals(872_000L, astra63.maxContextWindow)
+            assertEquals(ReasoningEffort.Low, astra63.defaultReasoningLevel)
+            assertEquals(
+                listOf(
+                    ReasoningEffort.Low, ReasoningEffort.Medium, ReasoningEffort.High,
+                    ReasoningEffort.XHigh, ReasoningEffort.Max, ReasoningEffort.Auto,
+                ),
+                astra63.supportedReasoningLevels.map { it.effort },
+            )
+            assertEquals(
+                listOf(ServiceTier.Default, ServiceTier.Fast),
+                astra63.availableServiceTiers(),
             )
             for ((slug, window) in listOf("gpt-6.2-sol" to 500_000L, "gpt-6.2-astra" to 272_000L)) {
                 val requested = OpenAiModelId("provider/$slug-preview")
@@ -107,6 +125,7 @@ val openAiModelCatalogTest by testSuite(testConfig = TestConfig.testScope(isEnab
         try {
             assertEquals(
                 listOf(
+                    "gpt-6.3-astra",
                     "gpt-6.2-sol",
                     "gpt-6.2-astra",
                     "gpt-6.1-terra",

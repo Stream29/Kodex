@@ -75,6 +75,19 @@ public data class ModelServiceTier(
 )
 
 /**
+ * Returns the selectable built-in reasoning efforts advertised by this model,
+ * in backend order without duplicates.
+ *
+ * Unknown backend effort ids remain preserved in [supportedReasoningLevels]
+ * for metadata fidelity, but cannot be selected for ordinary Responses
+ * requests until Kodex models their wire semantics explicitly.
+ */
+public fun ModelInfo.availableReasoningEfforts(): List<ReasoningEffort.Known> =
+    supportedReasoningLevels
+        .mapNotNull { preset -> preset.effort as? ReasoningEffort.Known }
+        .distinct()
+
+/**
  * Returns the selectable tiers for this model.
  *
  * [ServiceTier.Default] is always present and means standard routing. Unknown

@@ -9,6 +9,7 @@ import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ReasoningEffort
 import io.github.stream29.kodex.openai.RequestUserInputMode
 import io.github.stream29.kodex.openai.ServiceTier
+import io.github.stream29.kodex.openai.availableReasoningEfforts
 import io.github.stream29.kodex.openai.availableServiceTiers
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CancellationException
@@ -186,7 +187,7 @@ private fun projectModelOptions(
         val info = models.firstOrNull { it.slug == slug }
         RuntimeConfigurationModelOption(
             model = slug,
-            efforts = info?.supportedReasoningLevels?.map { it.effort }.orEmpty()
+            efforts = info?.availableReasoningEfforts().orEmpty()
                 .ifEmpty { listOf(fallbackReasoning) },
             tiers = info?.availableServiceTiers().orEmpty().ifEmpty { listOf(ServiceTier.Default) },
         )

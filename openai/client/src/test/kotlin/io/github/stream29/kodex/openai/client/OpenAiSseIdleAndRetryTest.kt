@@ -166,4 +166,49 @@ val openAiSseIdleAndRetryTest by testSuite {
             }
         }
     }
+
+    test("spend limit, credit exhaustion, usage_not_included, and flex_unavailable 429 responses never retry") {
+        val cases = listOf(
+            """{"error":{"type":"insufficient_quota","code":"api_key_spend_limit_exceeded","message":"API key spend limit reached"}}""" to OpenAiFailureReason.SpendLimitExceeded,
+            """{"error":{"type":"insufficient_quota","code":"project_spend_limit_exceeded","message":"Project spend limit reached"}}""" to OpenAiFailureReason.SpendLimitExceeded,
+            """{"error":{"type":"insufficient_quota","code":"organization_spend_limit_exceeded","message":"Org spend limit reached"}}""" to OpenAiFailureReason.SpendLimitExceeded,
+            """{"error":{"type":"usage_limit_reached","code":"spend_limit_reached","message":"Spend limit reached"}}""" to OpenAiFailureReason.SpendLimitExceeded,
+            """{"error":{"code":"credit_balance_exhausted","message":"No credits left"}}""" to OpenAiFailureReason.InsufficientQuota,
+            """{"error":{"code":"usage_not_included","message":"Not included in plan"}}""" to OpenAiFailureReason.InsufficientQuota,
+            """{"error":{"code":"flex_unavailable","message":"Flex capacity unavailable"}}""" to OpenAiFailureReason.FlexUnavailable,
+        )
+        for ((body, expectedReason) in cases) {
+            var sends = 0
+            HttpClient(SseMockEngine {
+                sends++
+                respond(body, HttpStatusCode.TooManyRequests)
+            }) { configureOpenAiClient(OpenAiClientConfig(retry = retry)) }.use { client ->
+                val failure = assertFailsWith<OpenAiHttpStreamException> {
+                    client.streamResponseEvents(600_000, retry) { url("https://example.test/responses") }.toList()
+                }
+                assertEquals(expectedReason, assertNotNull(failure.failureDiagnostic).reason)
+                assertEquals(1, sends, "Expected 1 send for $body")
+            }
+        }
+    }
+
+    test("HTTP 400 and 403 misalignment_policy_violation immediately throw OpenAiModerationBlockedException") {
+        for (status in listOf(HttpStatusCode.BadRequest, HttpStatusCode.Forbidden)) {
+            var sends = 0
+            HttpClient(SseMockEngine {
+                sends++
+                respond(
+                    """{"error":{"type":"invalid_request_error","code":"misalignment_policy_violation","message":"Blocked"}}""",
+                    status,
+                )
+            }) { configureOpenAiClient(OpenAiClientConfig(retry = retry)) }.use { client ->
+                val failure = assertFailsWith<OpenAiModerationBlockedException> {
+                    client.streamResponseEvents(600_000, retry) { url("https://example.test/responses") }.toList()
+                }
+                assertEquals(OpenAiFailureReason.MisalignmentPolicyViolation, failure.failureDiagnostic?.reason)
+                assertEquals(status.value, failure.failureDiagnostic?.httpStatus)
+                assertEquals(1, sends)
+            }
+        }
+    }
 }

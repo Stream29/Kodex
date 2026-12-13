@@ -1011,11 +1011,12 @@ private fun parseSpawnArguments(args: CliArguments): ParsedSpawnArgs {
     }
     val effort = args.option("--reasoning-effort")?.let { raw ->
         if (raw.isBlank()) cliUsage("Reasoning effort must not be blank.")
-        try {
+        val decoded = try {
             CliJson.decodeFromJsonElement(ReasoningEffortSerializer, JsonPrimitive(raw))
         } catch (_: IllegalArgumentException) {
             cliUsage("Invalid --reasoning-effort '$raw'.")
         }
+        decoded as? ReasoningEffort.Known ?: cliUsage("Invalid --reasoning-effort '$raw'.")
     }
     val tier = args.option("--service-tier")?.let { raw ->
         ServiceTier.entries.firstOrNull { it.requestValue == raw } ?: cliUsage("Invalid --service-tier '$raw'.")

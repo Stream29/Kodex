@@ -53,4 +53,27 @@ val explicitReasoningSerializationTest by testSuite {
             }
         }
     }
+
+    test("Auto translates to OpenAI disabled wire effort while preserving non-Auto efforts") {
+        assertEquals(ReasoningEffort.Custom("disabled"), ReasoningEffort.Auto.toOpenAiRequestEffort())
+        val translated = Reasoning(
+            effort = ReasoningEffort.Auto,
+            summary = ReasoningSummary.Concise,
+            context = ReasoningContext.AllTurns,
+        ).toOpenAiRequestReasoning()
+        assertEquals(ReasoningEffort.Custom("disabled"), translated.effort)
+        assertEquals(ReasoningSummary.Concise, translated.summary)
+        assertEquals(ReasoningContext.AllTurns, translated.context)
+        val encoded = OpenAiJsonCodec.encodeToJsonElement(
+            ResponsesApiRequest.serializer(),
+            ResponsesApiRequest(model, emptyList(), reasoning = translated),
+        ).jsonObject.getValue("reasoning").jsonObject
+        assertEquals(JsonPrimitive("disabled"), encoded["effort"])
+        for (effort in listOf(
+            ReasoningEffort.None, ReasoningEffort.Minimal, ReasoningEffort.Low,
+            ReasoningEffort.Medium, ReasoningEffort.High, ReasoningEffort.XHigh, ReasoningEffort.Max,
+        )) {
+            assertEquals(effort, effort.toOpenAiRequestEffort())
+        }
+    }
 }

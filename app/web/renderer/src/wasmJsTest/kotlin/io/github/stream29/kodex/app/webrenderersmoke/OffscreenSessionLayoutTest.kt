@@ -12,6 +12,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -29,7 +31,9 @@ import io.github.stream29.kodex.app.ui.BrowserUiRenderer
 import io.github.stream29.kodex.app.ui.UiRenderer
 import io.github.stream29.kodex.app.ui.WithBrowserComponentRenderers
 import io.github.stream29.kodex.app.ui.WithUiRenderer
+import io.github.stream29.kodex.app.ui.compose.AssistantMarkdownText
 import io.github.stream29.kodex.app.ui.compose.ComposeApplicationScreen
+import io.github.stream29.kodex.app.ui.compose.WithWorkspaceConversationPreview
 import io.github.stream29.kodex.cli.settings.*
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -149,6 +153,104 @@ val offscreenSessionLayoutTest by testSuite {
         } finally {
             firstAgent.closeFixture()
             secondAgent.closeFixture()
+        }
+    } }
+
+    test("conversation Markdown file URI links open the workspace preview while invalid file URIs stay blocked") { runtimeScene { _, runtime, owner ->
+        val root = "/Users/stream/ACodeSpace/push/BuildKodex"
+        val planFile = "$root/kanban/planning/2026-12-13-unify-cli-clikt-math-model.md"
+        val settingsFile = "$root/Kodex/settings.gradle.kts"
+        val agent = pageAgent("buildkodex-2716", runtime, owner)
+        agent.settings.value = agent.settings.value.copy(
+            cwd = agent.settings.value.cwd.copy(environmentId = "macbook-env", path = root),
+        )
+        val env = EnvironmentDescriptor(
+            EnvironmentId("macbook-env"), "MacBook", OsPlatform.Macos, "macbook-pro",
+            EnvironmentCapabilities(), EnvironmentStatus.Online,
+        )
+        val tab = NavigationAgentTab(2716, "CLI plan", agent)
+        val openedFiles = mutableListOf<WorkspaceFileTarget>()
+        val browserOpened = mutableListOf<String>()
+        val preview = object : WorkspacePreviewViewModel {
+            override val state = MutableStateFlow<WorkspacePreviewState>(WorkspacePreviewState.Empty)
+            override val activationRequests = MutableStateFlow(0L)
+            override fun openFile(environmentId: String, environmentName: String?, rootDirectory: String, path: String) {
+                val target = WorkspaceFileTarget(environmentId, environmentName, rootDirectory, path)
+                openedFiles += target
+                state.value = WorkspacePreviewState.File(
+                    target,
+                    loadState = WorkspaceFileLoadState.Loaded(WorkspaceFilePayload(
+                        path, "text/markdown", WorkspaceFileKind.Markdown, 12, textContent = "Loaded $path",
+                    )),
+                )
+                activationRequests.value++
+            }
+            override fun openReview(sourceAgentId: AgentId, sourceTitle: String, environmentName: String?, turnLabel: String,
+                patches: List<WorkspaceReviewPatch>) = error("Unexpected review")
+            override fun selectReviewPatch(index: Int) = error("Unexpected review patch")
+            override fun setMode(mode: DocumentPreviewMode) = error("Unexpected mode")
+            override fun toggleExpanded() = error("Unexpected expand")
+            override fun openHtmlLocally() = error("Unexpected open-local")
+            override fun retryFile() = error("Unexpected retry")
+        }
+        val app = object : NavigationApplication(listOf(tab)) {
+            override val popup = MutableStateFlow<ApplicationPopupState>(ApplicationPopupState.Closed)
+            override val workspacePreview = preview
+        }
+        val markdown = listOf(
+            "[plan-doc](file://$planFile)",
+            "[settings-lines](file://$settingsFile#L69-L71)",
+            "[remote-file](file://remote-host$planFile)",
+            "[outside-file](file:///etc/passwd)",
+            "[external-http](https://example.test/docs)",
+        ).joinToString("\n\n")
+        try {
+            OffscreenScene.create(width = 720, height = 420) {
+                CompositionLocalProvider(LocalUriHandler provides object : UriHandler {
+                    override fun openUri(uri: String) { browserOpened += uri }
+                }) {
+                    WithWorkspaceConversationPreview(app, tab, agent, listOf(env)) {
+                        AssistantMarkdownText(markdown)
+                    }
+                }
+            }.use { scene ->
+                fun clickTextGlyph(label: String) {
+                    val node = scene.text(label)
+                    val layouts = mutableListOf<TextLayoutResult>()
+                    assertTrue(assertNotNull(node.config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
+                    val target = node.boundsInWindow.topLeft + layouts.single().getBoundingBox(1).center
+                    scene.scene.sendPointerEvent(
+                        PointerEventType.Press, target,
+                        buttons = PointerButtons(isPrimaryPressed = true), button = PointerButton.Primary,
+                    )
+                    scene.scene.sendPointerEvent(
+                        PointerEventType.Release, target,
+                        buttons = PointerButtons(), button = PointerButton.Primary,
+                    )
+                }
+                scene.settle("markdown links rendered") {
+                    scene.hasText("plan-doc") && scene.hasText("settings-lines") && scene.hasText("external-http")
+                }
+                clickTextGlyph("plan-doc")
+                scene.settle("plan file opened") { openedFiles.size == 1 }
+                clickTextGlyph("settings-lines")
+                scene.settle("settings file with line anchor opened") { openedFiles.size == 2 }
+                clickTextGlyph("remote-file")
+                clickTextGlyph("outside-file")
+                clickTextGlyph("external-http")
+                scene.settle("external link delegated to browser") { browserOpened.size == 1 }
+                assertEquals(
+                    listOf(
+                        WorkspaceFileTarget("macbook-env", "MacBook", root, planFile),
+                        WorkspaceFileTarget("macbook-env", "MacBook", root, settingsFile),
+                    ),
+                    openedFiles,
+                )
+                assertEquals(listOf("https://example.test/docs"), browserOpened)
+                assertEquals(2L, preview.activationRequests.value)
+            }
+        } finally {
+            agent.closeFixture()
         }
     } }
 
