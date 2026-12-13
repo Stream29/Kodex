@@ -22,11 +22,13 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.utils.io.readBuffer
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.Buffer
 import kotlinx.io.files.Path
@@ -85,7 +87,7 @@ internal class ClientAgentAutoUpdater private constructor(
             reportFailure("CLI manifest target '$target' has an invalid core SHA-256")
             return@withLock false
         }
-        if (!recordAttempt(sha256)) return@withLock false
+        val attemptTimestamp = recordAttempt(sha256) ?: return@withLock false
 
         val result = try {
             withTimeoutOrNull(LauncherTimeoutMillis) {
@@ -103,11 +105,16 @@ internal class ClientAgentAutoUpdater private constructor(
                 )
             }
         } catch (cancelled: CancellationException) {
+            withContext(NonCancellable) {
+                clearInterruptedAttempt(sha256, attemptTimestamp)
+            }
             throw cancelled
         } catch (failure: Exception) {
+            markAttemptCompleted(sha256, attemptTimestamp)
             reportFailure("Could not run launcher update '$launcherBin'; keeping the current core: ${failure.safeClientAgentCause()}")
             return@withLock false
         }
+        markAttemptCompleted(sha256, attemptTimestamp)
         when {
             result == null -> reportFailure("Launcher update timed out after ${LauncherTimeoutMillis}ms; keeping the current core")
             result.exitCode != 0 ->
@@ -169,23 +176,29 @@ internal class ClientAgentAutoUpdater private constructor(
         }
     }
 
-    private suspend fun recordAttempt(sha256: String): Boolean {
+    private suspend fun recordAttempt(sha256: String): Long? {
         val fs = SystemCoroutineFileSystem
         return try {
             val previous = if (fs.exists(guardPath)) {
                 Json.decodeFromString<UpgradeAttempt>(fs.readString(guardPath))
             } else null
             val now = nowEpochMillis()
+            val cooldown = if (previous?.completed == false) InterruptedCooldownMillis else CooldownMillis
             if (previous?.backendOriginHash == backendOriginHash && previous.targetSha256 == sha256 &&
-                now - previous.attemptedAtEpochMs in 0 until CooldownMillis
+                now - previous.attemptedAtEpochMs in 0 until cooldown
             ) {
-                UpdateLogger.warn { "Skipping daemon auto-update to $sha256: already attempted within 10 minutes" }
-                return false
+                val label = if (previous.completed) "10 minutes" else "${InterruptedCooldownMillis / 1000} seconds (interrupted)"
+                UpdateLogger.warn { "Skipping daemon auto-update to $sha256: already attempted within $label" }
+                return null
             }
-            // Publish before starting the launcher, and retain on success until expiry in case of rollback.
+            // Mark in-flight before starting the launcher; completed=true is persisted once runLauncher returns
+            // (retaining full 10-minute rollback/failure protection without locking out SIGTERM/SIGKILL restarts).
             fs.createDirectories(cacheDir)
-            fs.writePrivateStringAtomically(guardPath, Json.encodeToString(UpgradeAttempt(backendOriginHash, sha256, now)))
-            true
+            fs.writePrivateStringAtomically(
+                guardPath,
+                Json.encodeToString(UpgradeAttempt(backendOriginHash, sha256, now, completed = false)),
+            )
+            now
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (failure: Exception) {
@@ -193,7 +206,39 @@ internal class ClientAgentAutoUpdater private constructor(
                 failure, diagnosticFieldNames(UpgradeAttempt.serializer().descriptor),
             ) else failure
             reportFailure("Could not maintain auto-update cooldown guard $guardPath: ${cause.safeClientAgentCause()}")
-            false
+            null
+        }
+    }
+
+    private suspend fun markAttemptCompleted(sha256: String, attemptedAtEpochMs: Long) {
+        val fs = SystemCoroutineFileSystem
+        try {
+            fs.createDirectories(cacheDir)
+            fs.writePrivateStringAtomically(
+                guardPath,
+                Json.encodeToString(UpgradeAttempt(backendOriginHash, sha256, attemptedAtEpochMs, completed = true)),
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            reportFailure("Could not finalize auto-update cooldown guard $guardPath: ${failure.safeClientAgentCause()}")
+        }
+    }
+
+    private suspend fun clearInterruptedAttempt(sha256: String, attemptedAtEpochMs: Long) {
+        val fs = SystemCoroutineFileSystem
+        try {
+            if (!fs.exists(guardPath)) return
+            val existing = Json.decodeFromString<UpgradeAttempt>(fs.readString(guardPath))
+            if (existing.backendOriginHash == backendOriginHash &&
+                existing.targetSha256 == sha256 &&
+                existing.attemptedAtEpochMs == attemptedAtEpochMs &&
+                !existing.completed
+            ) {
+                fs.delete(guardPath, mustExist = false)
+            }
+        } catch (_: Exception) {
+            // Best-effort cleanup on cancellation; incomplete guards expire quickly via InterruptedCooldownMillis.
         }
     }
 
@@ -228,7 +273,12 @@ private data class ManifestReply(val manifest: EnvironmentCliManifest, val etag:
 private data class TimedManifestResult(val reply: ManifestReply?)
 
 @Serializable
-private data class UpgradeAttempt(val backendOriginHash: String, val targetSha256: String, val attemptedAtEpochMs: Long)
+private data class UpgradeAttempt(
+    val backendOriginHash: String,
+    val targetSha256: String,
+    val attemptedAtEpochMs: Long,
+    val completed: Boolean = true,
+)
 
 internal data class LauncherUpdateResult(val exitCode: Int, val stdout: String, val stderr: String = "") {
     fun diagnosticOutput(): String = listOf("stderr" to stderr, "stdout" to stdout)
@@ -281,3 +331,4 @@ private const val ManifestTimeoutMillis = 5_000L
 private const val LauncherTimeoutMillis = 120_000L
 private const val LauncherDiagnosticBytes = 4096L
 private const val CooldownMillis = 10 * 60_000L
+private const val InterruptedCooldownMillis = 15_000L

@@ -111,17 +111,40 @@ class ClientAgentDaemonAutoUpdateLifecycleTest {
     }
 
     @Test
-    fun shutdownCancelsAStagingLauncherBetweenConnections() = runBlocking {
-        withRunningDaemon {
-            server.awaitConnection(UpdateEnvId)
-            server.forceDropConnection(UpdateEnvId)
-            probes.receive().manifest(TestNextSha256)
-            launcherCommands.receive()
+    fun invalidHelloOnlyExitsZeroWhenAnUpdateWasStaged() = runBlocking {
+        verifyEmergencyExitCodes(handshakeCode = HandshakeErrorCode.INVALID_HELLO)
+    }
 
-            daemon.await().shutdown("signal")
-            launcherCancelled.await()
-            assertEquals(0, exitCode.await())
-            assertEquals(1, server.connectionAttempts(UpdateEnvId))
+    @Test
+    fun shutdownCancelsAStagingLauncherBetweenConnections() = runBlocking {
+        val sharedCache = createTempTestDirectory("daemon-shutdown-clear-guard")
+        try {
+            withRunningDaemon(suppliedCacheDir = sharedCache) {
+                server.awaitConnection(UpdateEnvId)
+                server.forceDropConnection(UpdateEnvId)
+                probes.receive().manifest(TestNextSha256)
+                launcherCommands.receive()
+
+                daemon.await().shutdown("signal")
+                launcherCancelled.await()
+                assertEquals(0, exitCode.await())
+                assertEquals(1, server.connectionAttempts(UpdateEnvId))
+            }
+            // A restarted daemon sharing the same cache must immediately upgrade on UNSUPPORTED_PROTOCOL
+            // without being locked out by a 10-minute guard from the cancelled download.
+            withRunningDaemon(
+                handshakeCode = HandshakeErrorCode.UNSUPPORTED_PROTOCOL,
+                suppliedCacheDir = sharedCache,
+            ) {
+                val probe = probes.receive()
+                assertEquals("no-cache", probe.cacheControl)
+                probe.manifest(TestNextSha256)
+                launcherCommands.receive()
+                launcherResult.complete(validLauncherResult)
+                assertEquals(0, exitCode.await())
+            }
+        } finally {
+            deleteRecursively(sharedCache)
         }
     }
 
@@ -145,7 +168,8 @@ class ClientAgentDaemonAutoUpdateLifecycleTest {
                 }
                 assertEquals(expectedExit, exitCode.await())
                 assertTrue(launcherCommands.tryReceive().isFailure)
-                assertEquals(expectedExit == 1, messages.any { it.startsWith("Handshake rejected (UNSUPPORTED_PROTOCOL)") })
+                val expectedCode = handshakeCode ?: HandshakeErrorCode.UNSUPPORTED_PROTOCOL
+                assertEquals(expectedExit == 1, messages.any { it.startsWith("Handshake rejected ($expectedCode)") })
             }
         }
     }
@@ -155,6 +179,7 @@ private suspend fun withRunningDaemon(
     pollDelayMillis: Long = 3_600_000L,
     httpStatus: HttpStatusCode? = null,
     handshakeCode: HandshakeErrorCode? = null,
+    suppliedCacheDir: kotlinx.io.files.Path? = null,
     test: suspend UpdateDaemonFixture.() -> Unit,
 ) = withTimeout(15_000L) {
     val probes = Channel<ManifestProbe>(Channel.UNLIMITED)
@@ -173,7 +198,7 @@ private suspend fun withRunningDaemon(
         httpUpgradeRejection = httpStatus,
         handshakeDecider = { _, _ -> handshakeCode },
     )
-    val cacheDir = createTempTestDirectory("daemon-upgrade-lifecycle")
+    val cacheDir = suppliedCacheDir ?: createTempTestDirectory("daemon-upgrade-lifecycle")
     try {
         val baseUrl = server.start()
         val env = autoUpdateTestEnv(cacheDir)
@@ -220,7 +245,7 @@ private suspend fun withRunningDaemon(
     } finally {
         withContext(NonCancellable) {
             server.close()
-            deleteRecursively(cacheDir)
+            if (suppliedCacheDir == null) deleteRecursively(cacheDir)
         }
     }
 }

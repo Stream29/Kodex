@@ -223,7 +223,8 @@ public actual class ClientAgentDaemon internal constructor(
 
                 if (drainReason.value != null) return
                 if (terminalRejection != null) {
-                    if (terminalRejection.code == HandshakeErrorCode.UNSUPPORTED_PROTOCOL &&
+                    if ((terminalRejection.code == HandshakeErrorCode.UNSUPPORTED_PROTOCOL ||
+                            terminalRejection.code == HandshakeErrorCode.INVALID_HELLO) &&
                         autoUpdater?.checkAndStageUpgrade(force = true) == true
                     ) {
                         requestShutdown(AutoUpdateDrainReason)
@@ -264,6 +265,9 @@ public actual class ClientAgentDaemon internal constructor(
             }
             HostShellDiscovery(emptyList(), null)
         }
+        val agyAvailable = config.capabilities.agyAcp ||
+            (defaultExecutor != null && isAgyExecutableAvailableOnPath(config.osPlatform))
+        val resolvedKodexHome = pathResolver.resolveKodexHome(env("KODEX_HOME"))
         val socket = withTimeout(ConnectTimeoutMillis) {
             httpClient.webSocketSession(wsUrl) {
                 header(HttpHeaders.Authorization, "Bearer ${config.token}")
@@ -307,8 +311,6 @@ public actual class ClientAgentDaemon internal constructor(
         var currentAcpHost: ClientAgentAcpHost? = null
 
         try {
-            val agyAvailable = config.capabilities.agyAcp ||
-                (defaultExecutor != null && isAgyExecutableAvailableOnPath(config.osPlatform))
             val hello = EnvironmentControlFrame.AgentHello(
                 protocolVersion = protocolVersion,
                 expectedBackendInstanceId = config.expectedBackendInstanceId,
@@ -320,7 +322,7 @@ public actual class ClientAgentDaemon internal constructor(
                     mcpStdio = defaultExecutor != null,
                     agyAcp = agyAvailable,
                 ),
-                kodexHome = pathResolver.resolveKodexHome(env("KODEX_HOME")),
+                kodexHome = resolvedKodexHome,
                 discoveredShells = shellDiscovery.shells,
                 hostDefaultShell = shellDiscovery.hostDefaultShell,
             )

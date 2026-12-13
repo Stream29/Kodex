@@ -14,9 +14,11 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.Headers
 import io.ktor.http.headersOf
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
@@ -176,6 +178,106 @@ class ClientAgentAutoUpdaterTest {
                     publishedSha = "c".repeat(64)
                     assertTrue(newUpdater().checkAndStageUpgrade())
                     assertEquals(3, attempts)
+                }
+            } finally {
+                deleteRecursively(cacheDir)
+            }
+        }
+    }
+
+    @Test
+    fun cancelledAttemptClearsGuardForImmediateRetry() = runBlocking {
+        withTimeout(10_000L) {
+            val cacheDir = createTempTestDirectory("daemon-cancelled-guard")
+            val started = CompletableDeferred<Unit>()
+            var attempts = 0
+            try {
+                HttpClient(MockEngine { respond(autoUpdateTestManifest(TestNextSha256)) }).use { http ->
+                    val first = assertNotNull(ClientAgentAutoUpdater.create(
+                        "https://example.test", http, autoUpdateTestEnv(cacheDir)::get,
+                        nowEpochMillis = { 1_000_000L },
+                        runLauncher = {
+                            attempts++
+                            started.complete(Unit)
+                            awaitCancellation()
+                        },
+                    ))
+                    val job = async { first.checkAndStageUpgrade(force = true) }
+                    started.await()
+                    val guard = Path(cacheDir, "daemon-auto-update-guard.json")
+                    assertTrue(SystemCoroutineFileSystem.exists(guard))
+
+                    job.cancel(CancellationException("shutdown"))
+                    runCatching { job.await() }
+                    assertFalse(SystemCoroutineFileSystem.exists(guard), "Cancelled in-flight guard must be cleared")
+
+                    val restarted = assertNotNull(ClientAgentAutoUpdater.create(
+                        "https://example.test", http, autoUpdateTestEnv(cacheDir)::get,
+                        nowEpochMillis = { 1_000_001L },
+                        runLauncher = {
+                            attempts++
+                            LauncherUpdateResult(0, "1.2.3 $TestNextSha256")
+                        },
+                    ))
+                    assertTrue(restarted.checkAndStageUpgrade(force = true))
+                    assertEquals(2, attempts)
+                }
+            } finally {
+                deleteRecursively(cacheDir)
+            }
+        }
+    }
+
+    @Test
+    fun ungracefullyInterruptedGuardUsesShortBackoffInsteadOfTenMinuteLockout() = runBlocking {
+        withTimeout(10_000L) {
+            val cacheDir = createTempTestDirectory("daemon-sigkill-guard")
+            val started = CompletableDeferred<Unit>()
+            var now = 2_000_000L
+            var attempts = 0
+            try {
+                HttpClient(MockEngine { respond(autoUpdateTestManifest(TestNextSha256)) }).use { http ->
+                    // Simulate SIGKILL: capture the in-flight (completed=false) guard contents before cancelling.
+                    val guard = Path(cacheDir, "daemon-auto-update-guard.json")
+                    var inFlightGuardJson = ""
+                    val killed = assertNotNull(ClientAgentAutoUpdater.create(
+                        "https://example.test", http, autoUpdateTestEnv(cacheDir)::get,
+                        nowEpochMillis = { now },
+                        runLauncher = {
+                            attempts++
+                            inFlightGuardJson = SystemCoroutineFileSystem.readString(guard)
+                            started.complete(Unit)
+                            awaitCancellation()
+                        },
+                    ))
+                    val job = async { killed.checkAndStageUpgrade() }
+                    started.await()
+                    job.cancel(CancellationException("simulate-kill"))
+                    runCatching { job.await() }
+                    // Restore the in-flight guard as if SIGKILL prevented cleanup.
+                    SystemCoroutineFileSystem.writeString(guard, inFlightGuardJson)
+
+                    fun nextUpdater() = assertNotNull(ClientAgentAutoUpdater.create(
+                        "https://example.test", http, autoUpdateTestEnv(cacheDir)::get,
+                        nowEpochMillis = { now },
+                        runLauncher = {
+                            attempts++
+                            LauncherUpdateResult(0, "1.2.3 $TestNextSha256")
+                        },
+                    ))
+
+                    now += 14_999L
+                    assertFalse(nextUpdater().checkAndStageUpgrade(force = true))
+                    assertEquals(1, attempts)
+
+                    now += 1L
+                    assertTrue(nextUpdater().checkAndStageUpgrade(force = true))
+                    assertEquals(2, attempts)
+
+                    // Once completed=true, the full 10-minute cooldown applies again.
+                    now += 599_999L
+                    assertFalse(nextUpdater().checkAndStageUpgrade(force = true))
+                    assertEquals(2, attempts)
                 }
             } finally {
                 deleteRecursively(cacheDir)
