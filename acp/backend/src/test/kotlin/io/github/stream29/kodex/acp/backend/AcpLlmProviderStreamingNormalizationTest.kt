@@ -1,13 +1,17 @@
 package io.github.stream29.kodex.acp.backend
 
+import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
+import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatchToolExecutionResult
@@ -28,6 +32,7 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.WebSearchAction
 import io.github.stream29.kodex.utils.applypatch.AddFileHunk
@@ -517,19 +522,26 @@ class AcpLlmProviderStreamingNormalizationTest {
                 complete(prompt, "end_turn")
             })
             withProvider(host, { wire }, command = "agy") { provider ->
-                val error = assertFailsWith<IllegalStateException> {
-                    request(provider, host, host.accept(user("Work")))
-                }
-                val history = host.history()
-                assertEquals(1, history.count { it is StableReasoning })
-                val messages = history.filterIsInstance<StableAssistantMessage>()
                 if (prefix.isEmpty()) {
+                    val error = assertFailsWith<IllegalStateException> {
+                        request(provider, host, host.accept(user("Work")))
+                    }
+                    val history = host.history()
+                    assertEquals(1, history.count { it is StableReasoning })
                     assertEquals(frame.trim(), error.message)
-                    assertTrue(messages.isEmpty())
+                    assertTrue(history.filterIsInstance<StableAssistantMessage>().isEmpty())
                     assertTrue(host.textDeltas().isEmpty())
                 } else {
-                    assertEquals("ACP turn stopped with reason: end_turn (no final message).", error.message)
-                    assertEquals(assistant(prefix + frame).copy(phase = MessagePhase.Commentary), messages.single())
+                    assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Work"))))
+                    val history = host.history()
+                    assertEquals(1, history.count { it is StableReasoning })
+                    assertEquals(
+                        listOf(
+                            assistant(prefix + frame).copy(phase = MessagePhase.Commentary),
+                            StableAssistantMessage(content = emptyList(), phase = MessagePhase.FinalAnswer),
+                        ),
+                        history.filterIsInstance<StableAssistantMessage>(),
+                    )
                     assertEquals(listOf(prefix, frame), host.textDeltas())
                 }
             }
@@ -555,16 +567,6 @@ class AcpLlmProviderStreamingNormalizationTest {
         }
     }
 
-    private suspend fun ProviderWire.messageChunk(sessionId: String, text: String, updateType: String = "agent_message_chunk") {
-        update(sessionId, buildJsonObject {
-            put("sessionUpdate", updateType)
-            put("content", buildJsonObject {
-                put("type", "text")
-                put("text", text)
-            })
-        }.toString())
-    }
-
     private fun TestHost.textDeltas(): List<String> = outputs.single().filterIsInstance<AgentStreamEvent.TextDelta>().map { it.delta }
 
     @Test
@@ -577,4 +579,193 @@ class AcpLlmProviderStreamingNormalizationTest {
             formatSteerAsPromptParts(listOf(input)),
         )
     }
+}
+
+val acpSilentEndTurnTest by testSuite {
+    val completedToolUpdates = mapOf(
+        AgentCommitType.ToolSpawnTerminal to
+            """{"sessionUpdate":"tool_call","toolCallId":"cmd","name":"run_command","status":"completed","rawInput":{"CommandLine":"pwd"},"rawOutput":{"stdout":"/repo","exit_code":0}}""",
+        AgentCommitType.ToolPatch to
+            """{"sessionUpdate":"tool_call","toolCallId":"edit","name":"edit_file","status":"completed","rawInput":{"Path":"/repo/file","Edits":[{"Target":"old","Replacement":"new"}]}}""",
+        AgentCommitType.AcpToolCall to
+            """{"sessionUpdate":"tool_call","toolCallId":"lookup","title":"Lookup","status":"completed"}""",
+    )
+    for ((toolType, updateJson) in completedToolUpdates) {
+        test("$toolType and thoughts followed by a newline seal the turn without blank commentary") {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(onPrompt = { prompt ->
+                update(prompt.sid, updateJson)
+                messageChunk(prompt.sid, "Reviewing the result", updateType = "agent_thought_chunk")
+                messageChunk(prompt.sid, "\n")
+                complete(prompt, "end_turn")
+            })
+            testScope.withProvider(host, { wire }, command = "agy") { provider ->
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Work"))))
+                val history = host.history()
+                assertEquals(1, history.count { it.commitType == toolType })
+                assertEquals(listOf(silentFinal), history.filterIsInstance<StableAssistantMessage>())
+                assertEquals(1, history.count { it is StableReasoning })
+                assertTrue(history.none { it is StableError })
+                val stream = host.outputs.single()
+                assertEquals(listOf("\n"), stream.filterIsInstance<AgentStreamEvent.TextDelta>().map { it.delta })
+                assertEquals(2, stream.count { it == AgentStreamEvent.PartEnded })
+                assertEquals(AgentStreamEvent.PartEnded, stream.last())
+                host.assertAssistantFinal()
+            }
+        }
+    }
+
+    test("a settled pending tool and trailing thoughts seal in the same batch as continuation and usage") {
+        val host = TestHost(acpSettings())
+        val wire = ProviderWire(onPrompt = { prompt ->
+            update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"lookup","title":"Lookup","status":"in_progress"}""")
+            update(prompt.sid, """{"sessionUpdate":"tool_call_update","toolCallId":"lookup","status":"completed"}""")
+            messageChunk(prompt.sid, "Reviewing the result", updateType = "agent_thought_chunk")
+            update(prompt.sid, """{"sessionUpdate":"usage_update","used":12,"size":42}""")
+            complete(prompt, "end_turn")
+        })
+        testScope.withProvider(host, { wire }, command = "agy") { provider ->
+            assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Work"))))
+            val history = host.history()
+            assertEquals("completed", history.filterIsInstance<StableAcpToolCall>().single().status)
+            assertEquals(listOf(silentFinal), history.filterIsInstance<StableAssistantMessage>())
+            val frontier = host.currentFrontier()
+            val closingBatch = host.storage.getCommitsIn(
+                frontier.mainTrackIndex..frontier.mainTrackIndex, AgentCommitType.All, frontier.revertClock,
+            ).map { it.commit }
+            assertEquals(
+                listOf(ReasoningItemReasoningSummary.SummaryText("Reviewing the result")),
+                assertIs<StableReasoning>(closingBatch[0]).item.summary,
+            )
+            assertEquals(silentFinal, closingBatch[1])
+            assertEquals(LlmRequestMeta.Usage(12, 42), closingBatch[2])
+            assertIs<StableContinuation>(closingBatch[3])
+            assertEquals(1, host.outputs.single().count { it == AgentStreamEvent.PartEnded })
+            host.assertAssistantFinal()
+        }
+    }
+
+    for (planProgress in listOf(false, true)) {
+        test("committed ${if (planProgress) "plan" else "nonblank commentary"} permits a silent end_turn") {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(onPrompt = { prompt ->
+                if (planProgress) {
+                    update(prompt.sid, """{"sessionUpdate":"plan","entries":[{"content":"Build","status":"in_progress"}]}""")
+                } else {
+                    messageChunk(prompt.sid, "Starting work")
+                    messageChunk(prompt.sid, "Thinking", updateType = "agent_thought_chunk")
+                }
+                messageChunk(prompt.sid, "\n")
+                complete(prompt, "end_turn")
+            })
+            testScope.withProvider(host, { wire }) { provider ->
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Work"))))
+                val history = host.history()
+                val messages = if (planProgress) {
+                    assertEquals("Build", history.filterIsInstance<StablePlanUpdate>().single().arguments.plan.single().step)
+                    listOf(silentFinal)
+                } else {
+                    listOf(assistant("Starting work").copy(phase = MessagePhase.Commentary), silentFinal)
+                }
+                assertEquals(messages, history.filterIsInstance<StableAssistantMessage>())
+                host.assertAssistantFinal()
+            }
+        }
+    }
+
+    for (scenario in listOf("no output", "only whitespace", "only orphan tool")) {
+        test("$scenario cannot justify a silent end_turn") {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(onPrompt = { prompt ->
+                if (scenario == "only orphan tool") {
+                    update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"orphan","title":"Lookup","status":"pending"}""")
+                }
+                if (scenario != "no output") messageChunk(prompt.sid, "\n")
+                complete(prompt, "end_turn")
+            })
+            testScope.withProvider(host, { wire }) { provider ->
+                val failure = assertFailsWith<IllegalStateException> {
+                    request(provider, host, host.accept(user("Work")))
+                }
+                assertEquals("ACP turn stopped with reason: end_turn (no final message).", failure.message)
+                val history = host.history()
+                assertTrue(history.none { it is StableAssistantMessage })
+                assertEquals(if (scenario == "no output") 0 else 1, host.outputs.single().count { it == AgentStreamEvent.PartEnded })
+                if (scenario == "only orphan tool") {
+                    val orphan = history.filterIsInstance<StableAcpToolCall>().single()
+                    assertEquals("failed", orphan.status)
+                    assertTrue(orphan.summary.orEmpty().contains("end_turn"))
+                    assertTrue(host.storage.getUnstableAtOrNull(host.storage.latestIndex()).orEmpty().isEmpty())
+                }
+            }
+        }
+    }
+
+    for (beforeBoundary in listOf(false, true)) {
+        test("agy alert ${if (beforeBoundary) "before a boundary" else "in the current message"} overrides completed tool progress") {
+            val host = TestHost(acpSettings())
+            val frame = "\n⚠ Individual quota reached. Resets in 15 minutes.\n"
+            val wire = ProviderWire(onPrompt = { prompt ->
+                update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"lookup","title":"Lookup","status":"completed"}""")
+                messageChunk(prompt.sid, frame)
+                if (beforeBoundary) {
+                    messageChunk(prompt.sid, "Thinking", updateType = "agent_thought_chunk")
+                    messageChunk(prompt.sid, "\n")
+                }
+                complete(prompt, "end_turn")
+            })
+            testScope.withProvider(host, { wire }, command = "agy") { provider ->
+                val failure = assertFailsWith<IllegalStateException> {
+                    request(provider, host, host.accept(user("Work")))
+                }
+                assertEquals(frame.trim(), failure.message)
+                val history = host.history()
+                assertEquals("completed", history.filterIsInstance<StableAcpToolCall>().single().status)
+                assertTrue(history.none { it is StableAssistantMessage })
+            }
+        }
+    }
+
+    for (withProgress in listOf(false, true)) {
+        test("native ask with a blank tail stays pending ${if (withProgress) "after tool progress" else "without other progress"}") {
+            val host = TestHost(acpSettings())
+            val wire = ProviderWire(onPrompt = { prompt ->
+                if (withProgress) {
+                    update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"lookup","title":"Lookup","status":"completed"}""")
+                }
+                update(prompt.sid, """{"sessionUpdate":"tool_call","toolCallId":"ask","name":"ask_question","status":"pending","args":{"questions":[{"id":"q1","question":"Ship now?"}]}}""")
+                messageChunk(prompt.sid, "\n")
+                complete(prompt, "end_turn")
+            })
+            testScope.withProvider(host, { wire }) { provider ->
+                assertEquals(RequestFinish.Finish, request(provider, host, host.accept(user("Work"))))
+                val ask = host.storage.getAskUsersAt(host.storage.latestIndex()).single()
+                assertEquals("q1", ask.questions.questions.single().id)
+                assertEquals(AskUserDeliveryMode.SteerTurn, ask.deliveryMode)
+                assertTrue(ask.isPending)
+                val history = host.history()
+                val calls = history.filterIsInstance<StableAcpToolCall>().map { it.toolCallId }
+                assertEquals(if (withProgress) listOf("lookup") else emptyList(), calls)
+                assertTrue(history.none { it is StableAssistantMessage || it is StableError })
+                assertEquals(AgentStreamEvent.PartEnded, host.outputs.single().last())
+            }
+        }
+    }
+}
+
+private val silentFinal = StableAssistantMessage(emptyList(), phase = MessagePhase.FinalAnswer)
+
+private suspend fun TestHost.assertAssistantFinal() {
+    val frontier = currentFrontier()
+    assertEquals(AgentState.AssistantFinal, storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex))
+}
+
+private suspend fun ProviderWire.messageChunk(sessionId: String, text: String, updateType: String = "agent_message_chunk") {
+    update(sessionId, buildJsonObject {
+        put("sessionUpdate", updateType)
+        put("content", buildJsonObject {
+            put("type", "text")
+            put("text", text)
+        })
+    }.toString())
 }

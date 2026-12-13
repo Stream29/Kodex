@@ -49,7 +49,7 @@ public data class StableAssistantMessage(
         }.joinToString(separator = "")
 
     public fun toResponseHistoryItems(): List<ResponseItem.HistoryItem> =
-        listOf(
+        if (content.isEmpty()) emptyList() else listOf(
             ResponseItem.Message(
                 id = id,
                 role = MessageRole.Assistant,

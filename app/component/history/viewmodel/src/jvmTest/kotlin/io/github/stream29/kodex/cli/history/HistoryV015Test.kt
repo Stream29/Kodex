@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableFallbackJsonTool
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReasoning
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSpawnTerminalResult
@@ -37,6 +38,8 @@ import io.github.stream29.kodex.app.history.contract.item.WorkGroupHistoryItemVi
 import io.github.stream29.kodex.history.testing.HistoryTestStorage
 import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
+import io.github.stream29.kodex.openai.ReasoningItemReasoningSummary
+import io.github.stream29.kodex.openai.ResponseItem
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
 import io.github.stream29.kodex.rpc.models.StreamingDelta
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
@@ -210,6 +213,27 @@ val historyV015Test by testSuite {
                 model.close()
             }
         }
+    }
+
+    test("silent final anchors a collapsed tool and reasoning group without a message row") {
+        val storage = HistoryTestStorage()
+        val prompt = storage.commit(user("Work"))
+        val tool = storage.commit(StableFallbackJsonTool(
+            callId = "lookup", name = "fixture", arguments = JsonObject(emptyMap()),
+            result = JsonPrimitive("ok"), success = true,
+        ))
+        val thought = storage.commit(StableReasoning(ResponseItem.Reasoning(
+            summary = listOf(ReasoningItemReasoningSummary.SummaryText("Review the result")),
+        )))
+        val seal = storage.commit(StableAssistantMessage(emptyList(), phase = MessagePhase.FinalAnswer))
+
+        val page = storage.readHistoryPage(seal, seal)
+        assertEquals(listOf(HistoryRowKey(seal, -1), HistoryRowKey(prompt, 0)), page.items.map { it.rowKey })
+        val group = assertIs<HistoryProjectionItem.WorkGroup>(page.items.first())
+        assertEquals(seal, group.anchorIndex)
+        assertEquals(tool..thought, group.indexRange)
+        assertEquals(2, group.itemCount)
+        assertEquals(page.items.take(1), storage.readNewerHistoryPage(prompt, seal)?.items)
     }
 
     test("replay resumes at a gap and A/O commits keep the typed stream until persisted replacement") {

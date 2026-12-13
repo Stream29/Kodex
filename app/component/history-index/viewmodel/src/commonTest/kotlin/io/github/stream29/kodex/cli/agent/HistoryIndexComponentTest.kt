@@ -9,6 +9,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentComm
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAcpPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAgentMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableDeveloperMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
@@ -27,6 +28,7 @@ import io.github.stream29.kodex.app.agent.contract.HistoryIndexEntryKind
 import io.github.stream29.kodex.app.agent.contract.HistoryIndexViewModel
 import io.github.stream29.kodex.openai.AgentMessageInputContent
 import io.github.stream29.kodex.openai.ContentItem
+import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.PlanItemArg
 import io.github.stream29.kodex.openai.StepStatus
 import io.github.stream29.kodex.openai.UpdatePlanArgs
@@ -347,6 +349,23 @@ val historyIndexComponentTest by testSuite(compartment = { TestCompartment.RealT
             }
             assertEquals(listOf(0..150, 0..86, 0..22), deps.timeline.ranges.value)
             assertEquals("msg 1", assertNotNull(fullWindow.entryAtOrNull(1)).summary)
+        }
+    }
+
+    test("silent final is not a row but still advances the older-page boundary") {
+        val deps = IndexPorts(production = false)
+        for (i in 1..150) deps.timeline.values[i] = message("msg $i")
+        val seal = 87
+        deps.timeline.values[seal] = StableAssistantMessage(emptyList(), phase = MessagePhase.FinalAnswer)
+        deps.latestIndex.value = 150
+        withIndex(deps, dispatcher = Dispatchers.Default) { vm ->
+            val first = vm.awaitWindow { it.indexes == (88..150).toList() }
+            assertNull(first.entryAtOrNull(seal))
+            vm.onRowVisible(first.generation, 88)
+            val older = vm.awaitWindow { it.indexes == (23..150).filter { index -> index != seal } }
+            assertNull(older.entryAtOrNull(seal))
+            assertEquals("msg 86", assertNotNull(older.entryAtOrNull(86)).summary)
+            assertEquals(listOf(0..150, 0..86), deps.timeline.ranges.value)
         }
     }
 

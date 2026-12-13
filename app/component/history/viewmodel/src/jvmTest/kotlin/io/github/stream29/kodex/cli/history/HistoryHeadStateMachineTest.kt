@@ -65,6 +65,51 @@ import kotlin.time.Instant
 private val historyHeadDefaultSeeds: List<Long> = listOf(0L, 1L, -1L, 42L, 101L, 31337L, 20261211L, 0x5eedL)
 
 val historyHeadStateMachineTest by testSuite {
+    test("refresh consumes a silent final after commentary with no work and keeps each visible row once") {
+        withContext(Dispatchers.Default) {
+            val storage = HistoryTestStorage()
+            val prompt = storage.commit(StableUserMessage(listOf(ContentItem.InputText("Work"))))
+            val commentary = storage.commit(StableAssistantMessage(
+                listOf(ContentItem.OutputText("Work completed")), phase = MessagePhase.Commentary,
+            ))
+            val seal = commentary + 1
+            val sealRead = CompletableDeferred<Unit>()
+            val observed = object : KodexAgentStorage by storage {
+                override suspend fun getLastCommitsIn(
+                    range: IntRange, types: Set<AgentCommitType>, limit: Int, expectedRevertClock: RevertClock?,
+                ): List<IndexedAgentCommit> {
+                    val rows = storage.getLastCommitsIn(range, types, limit, expectedRevertClock)
+                    if (range.last == seal && types == AgentCommitType.IndexTypes && rows.any { it.index == seal }) {
+                        sealRead.complete(Unit)
+                    }
+                    return rows
+                }
+            }
+            val model = createAgentHistoryViewModel(
+                AgentHistorySource(observed, storage.latestIndexFlow, head = storage.head),
+                CoroutineScope(coroutineContext + SupervisorJob()), MutableStateFlow(false),
+            )
+            fun HistoryItemWindow.keys() = (0 until size).map { keyAt(it) }
+            try {
+                val initial = withTimeout(5.seconds) { model.historyItems.first { it.size == 2 } }
+                val expected = listOf(HistoryRowKey(commentary, 0), HistoryRowKey(prompt, 0))
+                assertEquals(expected, initial.keys())
+                assertEquals(seal, storage.commit(StableAssistantMessage(emptyList(), phase = MessagePhase.FinalAnswer)))
+                withTimeout(5.seconds) { sealRead.await() }
+                val next = storage.commit(StableUserMessage(listOf(ContentItem.InputText("Next turn"))))
+                val refreshed = withTimeout(5.seconds) {
+                    model.historyItems.first { it.size > 0 && it.keyAt(0) == HistoryRowKey(next, 0) }
+                }
+                assertEquals(listOf(HistoryRowKey(next, 0)) + expected, refreshed.keys())
+                assertFalse(refreshed.hasNewer)
+                assertEquals(AgentHistoryLoadState.Ready, model.loadState.value)
+                assertSame(initial.peek(0), refreshed.peek(1))
+            } finally {
+                model.close()
+            }
+        }
+    }
+
     test("a collapsed multi-page open tail retains its storage targets and resets across sealing and revert") {
         withContext(Dispatchers.Default) {
             val storage = HistoryTestStorage()

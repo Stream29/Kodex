@@ -60,6 +60,15 @@ val stableCleanEventSerializationTest by testSuite {
         }
     }
 
+    test("round trips a silent final without projecting a Responses message") {
+        val event: IndexCommit = StableAssistantMessage(emptyList(), phase = MessagePhase.FinalAnswer)
+        val encoded = stableEventJson.encodeToString(event)
+        val decoded = assertIs<StableAssistantMessage>(stableEventJson.decodeFromString<IndexCommit>(encoded))
+        assertEquals(event, decoded)
+        assertEquals(AgentCommitType.AssistantMessageFinal, decoded.commitType)
+        assertEquals(emptyList(), decoded.toResponseHistoryItems())
+    }
+
     test("round trips flattened inter-agent fields") {
         val event: IndexCommit = StableAgentMessage(
             author = "/root/worker",

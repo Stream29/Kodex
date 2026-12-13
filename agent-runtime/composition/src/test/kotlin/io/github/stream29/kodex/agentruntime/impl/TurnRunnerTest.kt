@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentsession.contract.AcpProviderFactory
 import io.github.stream29.kodex.agentstate.contract.AgentLlmProvider
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
+import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
 import io.github.stream29.kodex.agentstate.contract.SwitchCodec
@@ -26,6 +27,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
@@ -275,6 +279,70 @@ val turnRunnerTest by testSuite {
             assertEquals(StableError(message), record)
             assertEquals(message, f.errors.single().message)
             assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
+        }
+    }
+
+    val backgroundEvents = mapOf<String, AgentCommit.Steerable>(
+        "terminal exit" to StableTerminalExitedEvent(sessionId = 7, name = "Background work", command = "fixture", exitCode = 0),
+        "child completion" to StableSubagentCompletedEvent(AgentId(102)),
+        "schedule" to StableScheduleEvent(3L, "Check progress"),
+    )
+    for ((label, event) in backgroundEvents) {
+        test("an admitted $label leaves Error, is persisted, and samples once") {
+            var beforeConsumeCalls = 0
+            var requests = 0
+            val provider = object : ScriptedProvider({ turn ->
+                requests++
+                assertEquals(listOf(event), turn.inputs)
+                val frontier = currentFrontier()
+                val rows = storage.getCommitsIn(
+                    (turn.beforeInputsIndex + 1)..frontier.mainTrackIndex, setOf(event.commitType), frontier.revertClock,
+                )
+                assertEquals(listOf(event), rows.map { it.commit })
+                append(listOf(StableAssistantMessage(listOf(ContentItem.OutputText("Handled")))))
+                RequestFinish.Finish
+            }) {
+                override suspend fun beforeConsumeSteer(host: ProviderHost, settings: KodexAgentSettings) {
+                    beforeConsumeCalls++
+                    val frontier = host.currentFrontier()
+                    assertEquals(AgentState.Error, host.storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex))
+                }
+            }
+            fixture(provider) { f ->
+                f.storage.append(StableError("previous turn failed"))
+                val before = f.storage.currentHead()
+                f.store.enqueueControl(testAgent, TurnControl.Steer("event", before.revertClock, listOf(event)))
+                f.runtime.drainControls()
+                assertEquals(1, beforeConsumeCalls)
+                assertEquals(1, requests)
+                assertTrue(f.store.listControlsWithVersion(testAgent).commands.isEmpty())
+                assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
+                assertTrue(f.errors.isEmpty())
+                val after = f.storage.currentHead()
+                assertEquals(AgentState.AssistantFinal, f.storage.getStateAt(after.revertClock, after.headIndex))
+            }
+        }
+    }
+
+    test("an empty Error wake and execution reconfiguration do not sample") {
+        fixture(ScriptedProvider { error("A parked Error must not sample without runnable input") }) { f ->
+            f.storage.append(StableError("previous turn failed"))
+            val before = f.storage.currentHead()
+            assertEquals(AgentState.Error, f.storage.getStateAt(before.revertClock, before.headIndex))
+            f.runtime.drainControls()
+            assertEquals(before, f.storage.currentHead())
+            assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
+
+            val model = OpenAiModelId("changed-while-parked")
+            f.store.enqueueControl(testAgent, TurnControl.ReconfigureExecution("model", before.revertClock, Patch.Model(model)))
+            f.runtime.drainControls()
+            val after = f.storage.currentHead()
+            val runner = assertIs<AgentRunnerSettings.Responses>(f.storage.getSettingsAt(after.headIndex).runner)
+            assertEquals(model, runner.providerConfig.model)
+            assertEquals(AgentState.Error, f.storage.getStateAt(after.revertClock, after.headIndex))
+            assertTrue(f.store.listControlsWithVersion(testAgent).commands.isEmpty())
+            assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))
+            assertTrue(f.errors.isEmpty())
         }
     }
 

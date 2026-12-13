@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.agentruntime.impl
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstate.contract.isProviderWriteOwnershipLost
@@ -500,11 +499,9 @@ private class ComposedRuntime(
                 if (candidate != null) {
                     val command = candidate
                     val validEpoch = command.targetEpoch == null || command.targetEpoch == frontier.revertClock
-                    val parkedEvent = phase == AgentState.Error && command is TurnControl.Steer &&
-                        command.events.none { it is StableUserMessage }
                     // ACP checks device availability without attaching or consuming the input first.
                     val unavailable = try {
-                        if (validEpoch && !parkedEvent && command is TurnControl.Steer && command.events.isNotEmpty() && beforeInputs >= 0) {
+                        if (validEpoch && command is TurnControl.Steer && command.events.isNotEmpty() && beforeInputs >= 0) {
                             selectedProvider = provider(frontier)
                             selectedProvider.beforeConsumeSteer(host, storage.getSettingsAt(beforeInputs))
                         }
@@ -529,7 +526,6 @@ private class ComposedRuntime(
                             "Dequeue outcome is unknown for control ${command.commandId}: ${openAiFailureSummary(e)}", e,
                         )
                     }
-                    if (parkedEvent) continue
                     if (command is TurnControl.AwaitTimeout) {
                         if (!validEpoch || phase !is AgentState.AwaitPending ||
                             phase.events.none { it.callId == command.callId }

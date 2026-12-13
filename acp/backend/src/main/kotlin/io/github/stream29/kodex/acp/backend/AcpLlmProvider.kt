@@ -227,6 +227,7 @@ public class AcpLlmProvider(
         private var pendingAlert: PendingAlert? = null
         private var latestUsage: AcpContextUsage? = null
         private var hasNativeAsk = false
+        private var hasPromptProgress = false
 
         suspend fun execute(parts: List<AcpPromptPart>, created: Boolean): RequestFinish {
             var controlCancelArmed = false
@@ -328,19 +329,26 @@ public class AcpLlmProvider(
                 else -> null
             }
             pendingAlert = null
+            val silentProgressEnd = !preempted && segmentAlert == null && stopReason == "end_turn" &&
+                !hasFinalText && !hasNativeAsk && hasPromptProgress
             val error = when {
                 preempted -> null
                 segmentAlert != null -> segmentAlert
                 stopReason == "cancelled" -> "ACP turn cancelled by the remote client."
                 stopReason != "end_turn" -> "ACP turn stopped with reason: $stopReason"
-                !hasFinalText && !hasNativeAsk -> "ACP turn stopped with reason: end_turn (no final message)."
+                !hasFinalText && !hasNativeAsk && !silentProgressEnd ->
+                    "ACP turn stopped with reason: end_turn (no final message)."
                 else -> null
             }
+            val silentFinal = if (silentProgressEnd) {
+                StableAssistantMessage(content = emptyList(), phase = MessagePhase.FinalAnswer)
+            } else null
             val usage = latestUsage ?: result.usage
             val meta = promptMetadata(result, usage, measureAgyResponse = isAgy && error == null && hasFinalText)
             flush(
-                finalMessage = stopReason == "end_turn" && error == null,
-                trailing = listOfNotNull(meta, continuation),
+                finalMessage = stopReason == "end_turn" && error == null && hasFinalText,
+                discardBlankMessage = part == Part.Message && !hasFinalText,
+                trailing = listOfNotNull(silentFinal, meta, continuation),
                 patchSettings = observedConfigPatch(),
             )
             if (error != null) throw IllegalStateException(error)
@@ -395,6 +403,7 @@ public class AcpLlmProvider(
 
         private suspend fun flush(
             finalMessage: Boolean,
+            discardBlankMessage: Boolean = false,
             trailing: List<AgentCommit> = emptyList(),
             retainCursor: Boolean = true,
             publishEnd: Boolean = true,
@@ -411,6 +420,10 @@ public class AcpLlmProvider(
                     pendingAlert = PendingAlert.BeforeBoundary(pending.raw.trim())
                 }
             }
+            if (discardBlankMessage && part == Part.Message && text.isBlank()) {
+                part = null
+                text.clear()
+            }
             val output = when (part) {
                 Part.Reasoning -> StableReasoning(ResponseItem.Reasoning(
                     summary = listOf(ReasoningItemReasoningSummary.SummaryText(text = text.toString())),
@@ -426,6 +439,7 @@ public class AcpLlmProvider(
             }
             val batch = listOfNotNull(output) + trailing
             if (batch.isNotEmpty() || patchSettings != null) commitOutput(batch, retainCursor, patchSettings)
+            if (!finalMessage && output is StableAssistantMessage && output.text.isNotBlank()) hasPromptProgress = true
             part = null
             text.clear()
             if (endingPart != null && publishEnd) sink.emit(AgentStreamEvent.PartEnded)
@@ -458,6 +472,7 @@ public class AcpLlmProvider(
                     flush(finalMessage = false)
                     val updatePlan = StablePlanUpdate("acp-plan-${Uuid.random()}", arguments = plan)
                     commitOutput(listOf(updatePlan), patchSettings = updatePlan.planPatch())
+                    hasPromptProgress = true
                 }
                 "usage_update" -> {
                     val used = (obj["used"] as? JsonPrimitive)?.longOrNull ?: return
@@ -523,6 +538,7 @@ public class AcpLlmProvider(
             } else if (completed != null) {
                 commitOutput(listOf(completed), patchSettings = completed.planPatch())
             }
+            if (completed != null) hasPromptProgress = true
             toolCalls.remove(callId)
             settledToolCalls.add(callId)
         }

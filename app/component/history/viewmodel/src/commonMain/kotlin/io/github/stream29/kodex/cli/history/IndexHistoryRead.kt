@@ -240,6 +240,7 @@ private suspend fun KodexAgentStorage.projectPage(
                 val event = row.commit
                 val isIndex = event is IndexCommit
                 val isWork = event.commitType in AgentCommitType.WorkTypes
+                val silentTurnSeal = event is StableAssistantMessage && event.isSilentTurnSeal()
                 val elapsed = elapsedBetween(
                     when {
                         isIndex -> previousIndexTime
@@ -248,7 +249,7 @@ private suspend fun KodexAgentStorage.projectPage(
                     },
                     row.createdAt,
                 )
-                val duration = if (event is StableAssistantMessage && event.isFinal()) {
+                val duration = if (event is StableAssistantMessage && event.isFinal() && !silentTurnSeal) {
                     if (knownTurnStart) firstUserTime?.let { elapsedBetween(it, row.createdAt) }
                     else firstUserTime?.let { user ->
                         durationResolver.finalDuration(index, row.createdAt, clock) ?: elapsedBetween(user, row.createdAt)
@@ -261,6 +262,7 @@ private suspend fun KodexAgentStorage.projectPage(
                 }
                 if (isIndex) previousIndexTime = row.createdAt
                 if (isWork || event is StableMessageCommit) previousWorkTime = row.createdAt
+                if (silentTurnSeal) continue
                 add(HistoryProjectionItem.Stable(event.toHistoryItemDescriptor(
                     index, if (isWork) HistoryItemSource.Work else HistoryItemSource.Index,
                     elapsed, row.createdAt, duration, ordinal = row.ordinal,
@@ -335,3 +337,5 @@ internal class HistoryTurnDurationResolver(private val storage: KodexAgentStorag
 }
 
 internal fun StableAssistantMessage.isFinal(): Boolean = phase != MessagePhase.Commentary
+
+internal fun StableAssistantMessage.isSilentTurnSeal(): Boolean = isFinal() && content.isEmpty() && alertKind == null

@@ -413,6 +413,9 @@ private fun formatIndexReadFailure(cause: Throwable): String = buildString {
 
 private fun IndexedAgentCommit.toHistoryIndexEntryOrNull(): HistoryIndexEntry? {
     val event = commit as? IndexCommit ?: return null
+    if (event is StableAssistantMessage && event.phase != MessagePhase.Commentary &&
+        event.content.isEmpty() && event.alertKind == null
+    ) return null
     val kind = event.toHistoryIndexEntryKind()
     val summary = event.toHistoryIndexSummary()
     val detail = HistoryIndexEntryDetail(
