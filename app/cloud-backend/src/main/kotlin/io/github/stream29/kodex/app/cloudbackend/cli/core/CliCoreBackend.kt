@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
@@ -153,6 +154,7 @@ internal interface CliCoreBackend {
 
     // --- Agents (entity receipts + async 202 controls; no `agent revert`) ---
     suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot
+    suspend fun readAgentCwd(agentId: AgentId): AgentCwd? = readAgentSnapshot(agentId).settings.cwd
     suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange): TurnControlAccepted
     suspend fun appendMessageCommit(agentId: AgentId, message: String): IndexedAgentCommit
     suspend fun spawnSubagent(request: SubagentSpawnRequest): SubagentSpawnResult

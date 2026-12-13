@@ -71,6 +71,7 @@ import kotlin.time.TimeSource
 internal suspend fun withGlobalBusinessLiveFixture(
     useRedisTurns: Boolean = false,
     terminalStoreOverride: EnvironmentTerminalStore? = null,
+    protocolVersion: String = TestBusinessProtocolVersion,
     block: suspend GlobalLiveFixture.() -> Unit,
 ) {
     val storage = CloudTestServices.fromEnvironment()
@@ -79,7 +80,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
     val redisUri = storage.redisUri
     require(URI(redisUri).host == "127.0.0.1")
     SharedRedisClient.open(RedisConnectionConfig(uri = redisUri)).use { redis ->
-        withStage404LiveServer(env, useRedisTurns = useRedisTurns) { database, tokens, services, cloud, client, oldHttp, _ ->
+        withStage404LiveServer(env, useRedisTurns = useRedisTurns, protocolVersion = protocolVersion) { database, tokens, services, cloud, client, oldHttp, _ ->
             coroutineScope {
                 val config = CloudBackendServerConfig(host = "127.0.0.1", port = 0, insecureHttp = true)
                 val proxies = validateTransportConfig(config)
@@ -96,7 +97,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
                 }
                 val envTerminalStore = checkNotNull(hub.terminalStore)
                 // This listener checks residency; CLI requests use the production listener's host liveness checks.
-                val authentication = CloudBusinessAuthentication(TestBusinessProtocolVersion, config, proxies, database, tokens, registry) { host ->
+                val authentication = CloudBusinessAuthentication(protocolVersion, config, proxies, database, tokens, registry) { host ->
                     val owner = services.sessionRepository.openSessions.value[host.agentId]
                     owner != null && owner.isActive && owner.runtime.invocationId == host.invocationId &&
                         (host.connectionGeneration == null || hub.activeGeneration(host.environmentId) == host.connectionGeneration) &&
@@ -146,7 +147,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
                         }
                     }
                     routing {
-                        installCloudHttpRoutes(TestBusinessProtocolVersion, config, proxies, database, tokens, registry, admin, password, passkey,
+                        installCloudHttpRoutes(protocolVersion, config, proxies, database, tokens, registry, admin, password, passkey,
                             CloudDeviceAuth(), hub, CloudOAuthCallbackHub(), subscriptions::revokeBrowser, { true }, { true })
                         installCloudBusinessRoutes(authentication, subscriptions, admission, access = { access }, observe = { event ->
                             observations.add(event)
@@ -163,7 +164,7 @@ internal suspend fun withGlobalBusinessLiveFixture(
                     val origin = "http://127.0.0.1:${jetty.engine.resolvedConnectors().single().port}"
                     val operator = tokens.createToken("global test operator", TokenRole.FrontendClient).plaintextToken
                     GlobalLiveFixture(database, tokens, services, cloud, client, oldHttp, origin, operator,
-                        observations, dropCreate, eofCatalogChanges).block()
+                        observations, dropCreate, eofCatalogChanges, protocolVersion).block()
                 } finally {
                     withContext(NonCancellable) {
                         detachEnvTokens()
@@ -216,17 +217,18 @@ internal class GlobalLiveFixture(
     val observations: ConcurrentLinkedQueue<BusinessObservationEvent>,
     val dropCreate: AtomicBoolean,
     val eofCatalogChanges: AtomicBoolean,
+    val protocolVersion: String = TestBusinessProtocolVersion,
 ) {
     suspend fun <R> business(
         token: String = operator,
         multiplexSubscriptions: Boolean = false,
         block: suspend CoroutineScope.(GlobalBusiness) -> R,
-    ): R = withBearerBusinessHttpClient(origin, token, TestBusinessProtocolVersion, { HttpClient(CIO, it) }, multiplexSubscriptions) {
+    ): R = withBearerBusinessHttpClient(origin, token, protocolVersion, { HttpClient(CIO, it) }, multiplexSubscriptions) {
         block(httpGlobalBusiness(it, NoTestOAuth))
     }
 
     fun cliCommands(token: String = operator): TestCloudCliCommands =
-        TestCloudCliCommands(http, "$oldHttp$BusinessHttpPrefix", token)
+        TestCloudCliCommands(http, "$oldHttp$BusinessHttpPrefix", token, protocolVersion)
 
     suspend fun cli(vararg args: String, token: String = operator): TestCloudCliReply =
         cliCommands(token).run(*args)

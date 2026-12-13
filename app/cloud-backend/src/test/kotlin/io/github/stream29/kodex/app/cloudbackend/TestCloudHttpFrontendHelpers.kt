@@ -158,11 +158,12 @@ internal suspend fun <R> withTestBearerBusiness(
     origin: String,
     token: String,
     trustCertFile: File? = null,
+    protocolVersion: String = TestBusinessProtocolVersion,
     block: suspend CoroutineScope.(TestBusinessPorts) -> R,
 ): R = withBearerBusinessHttpClient(
     baseUrl = origin,
     token = token,
-    protocolVersion = TestBusinessProtocolVersion,
+    protocolVersion = protocolVersion,
     createClient = { cfg -> createTestBusinessHttpClient(trustCertFile, cfg) },
 ) { client ->
     block(TestBusinessPorts(client))

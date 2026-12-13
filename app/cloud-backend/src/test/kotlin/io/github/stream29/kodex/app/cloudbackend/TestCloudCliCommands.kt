@@ -36,11 +36,12 @@ internal class TestCloudCliCommands(
     private val client: HttpClient,
     private val baseUrl: String,
     private val bearer: String,
+    private val protocolVersion: String = TestBusinessProtocolVersion,
 ) {
     suspend fun run(vararg args: String, source: SessionSpawnSource? = null): TestCloudCliReply {
         val response = client.post(baseUrl + BusinessHttpPrefix + CliWireProtocol.Path) {
             bearerAuth(bearer)
-            header(BusinessProtocolHeader, TestBusinessProtocolVersion)
+            header(BusinessProtocolHeader, protocolVersion)
             source?.let {
                 header(CliWireProtocol.AgentIdHeader, it.agentId.value.toString())
                 header(CliWireProtocol.InvocationIdHeader, it.invocationId)

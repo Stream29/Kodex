@@ -403,7 +403,7 @@ val globalBusinessLiveTest by testSuite(
 
     test("Directory selection, unified session groups, CLI fork, and real spawn receipt loss") {
         withTimeout(90.seconds) {
-            withGlobalBusinessLiveFixture {
+            withGlobalBusinessLiveFixture(protocolVersion = CloudBackendBuildInfo.version) {
                 business { g ->
                     assertEquals(emptyList(), g.getEnvironments())
                     assertEquals(emptyList(), g.getEnvironmentsFlow().first())
@@ -570,7 +570,7 @@ val globalBusinessLiveTest by testSuite(
 
     test("G01-G07 and G11-G28: settings CAS, snapshots, real Access, and current account owner") {
         withTimeout(65.seconds) {
-            withGlobalBusinessLiveFixture {
+            withGlobalBusinessLiveFixture(protocolVersion = CloudBackendBuildInfo.version) {
                 business { g ->
                     val device = g.createDeviceToken(CreateAccessDeviceToken("new frontend", AccessDeviceRole.Frontend, expiresInDays = 1))
                     val daemonDevice = g.createDeviceToken(CreateAccessDeviceToken("new daemon", AccessDeviceRole.Agent, A.value))
@@ -661,7 +661,7 @@ val globalBusinessLiveTest by testSuite(
 
     test("HTTP and CLI parity, SQL, cross-agent schedules, and individual MCP cancellation") {
         withTimeout(75.seconds) {
-            withGlobalBusinessLiveFixture {
+            withGlobalBusinessLiveFixture(protocolVersion = CloudBackendBuildInfo.version) {
                 withGlobalMcpTestPeer { peer ->
                     daemon(A, "auth-probe") { a ->
                         business { g ->
@@ -750,7 +750,7 @@ val globalBusinessLiveTest by testSuite(
                                 assertTrue(g.listAllSchedules().isEmpty())
 
                                 assertContains(productionCli("tool", "list", token = token).requireSuccess(), "kodex fixture-http\t")
-                                val commands = TestCloudCliCommands(http, oldHttp, token)
+                                val commands = TestCloudCliCommands(http, oldHttp, token, protocolVersion)
                                 assertEquals(listOf("probe"), commands.mcpStatus("fixture-http").tools.map { it.toolName })
                                 suspend fun probeTool(): String =
                                     productionCli("fixture-http", "probe", token = token).decode(CallToolResult.serializer())
@@ -777,7 +777,7 @@ val globalBusinessLiveTest by testSuite(
                             }
                             reported(BusinessErrorCode.MCP_SERVER_DISABLED) { g.reconnectMcpServer("fixture-http") }
                             assertTrue(g.getSettings().mcpServers.containsKey("fixture-http"))
-                            assertTrue(TestCloudCliCommands(http, oldHttp, operator).mcpStatus("fixture-http").tools.isEmpty())
+                            assertTrue(TestCloudCliCommands(http, oldHttp, operator, protocolVersion).mcpStatus("fixture-http").tools.isEmpty())
                             assertContains(productionCli("fixture-http", "probe").assertCliRejected(), "is disabled")
                         }
                     }
@@ -791,7 +791,7 @@ val globalBusinessLiveTest by testSuite(
         val executable = File(cliBinary).canonicalFile
         check(executable.canExecute()) { "KODEX_TEST_CLOUD_CLI must point to a built native kodex executable" }
         withTimeout(90.seconds) {
-            withGlobalBusinessLiveFixture {
+            withGlobalBusinessLiveFixture(protocolVersion = CloudBackendBuildInfo.version) {
                 val homeDir = Files.createTempDirectory("kodex-cli-live-home-").toFile()
                 val parentLease = TurnLeaseId("native-cli-parent")
                 var leasedParent: AgentId? = null
@@ -809,6 +809,7 @@ val globalBusinessLiveTest by testSuite(
                             put("KODEX_BACKEND_URL", oldHttp)
                             put("KODEX_BACKEND_TOKEN", token)
                             remove("KODEX_AUTH_CONFIG")
+                            remove("KODEX_LAUNCHER_BIN")
                             remove("KODEX_AGENT_ID")
                             remove("KODEX_INVOCATION_ID")
                             putAll(extraEnv)
@@ -1017,7 +1018,7 @@ private suspend fun GlobalLiveFixture.sessionCatalogIds(includeArchived: Boolean
 }
 
 private suspend fun GlobalLiveFixture.productionCli(vararg args: String, token: String = operator): TestCloudCliReply =
-    TestCloudCliCommands(http, oldHttp, token).run(*args)
+    TestCloudCliCommands(http, oldHttp, token, protocolVersion).run(*args)
 
 private fun TestCloudCliReply.assertCliRejected(expectedExit: Int = 1): String = body.also {
     assertEquals(expectedExit, exitCode, it)
@@ -1047,7 +1048,7 @@ private suspend fun GlobalLiveFixture.request(
     cookie?.let {
         header(HttpHeaders.Cookie, it)
         header(HttpHeaders.Origin, origin)
-        header("X-Kodex-Protocol", TestBusinessProtocolVersion)
+        header("X-Kodex-Protocol", protocolVersion)
     }
     nonce?.let { header(BusinessCommandNonceHeader, it) }
     body?.let { contentType(ContentType.Application.Json); setBody(it) }

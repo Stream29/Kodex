@@ -139,6 +139,9 @@ internal class CloudCliBackend(
         )
     }
 
+    override suspend fun readAgentCwd(agentId: AgentId): AgentCwd? =
+        services.sessionRepository.getAgentCwd(agentId) ?: rejectBusiness(BusinessErrorCode.AGENT_NOT_FOUND)
+
     override suspend fun appendMessageCommit(agentId: AgentId, message: String) = agent.appendMessageCommit(agentId, message)
 
     override suspend fun setAgentConfig(agentId: AgentId, commandId: String, change: CliAgentConfigChange): io.github.stream29.kodex.rpc.models.TurnControlAccepted {

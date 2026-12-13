@@ -32,7 +32,8 @@ internal class CliMediaGateway(
     suspend fun target(env: String?, agentId: AgentId?): CliMediaTarget {
         if (env != null) return explicitTarget(env)
         if (agentId != null) {
-            val cwd = backend.readAgentSnapshot(agentId).settings.cwd
+            val cwd = backend.readAgentCwd(agentId)
+                ?: throw CliMediaFailure("Agent ${agentId.value} was not found.", HttpStatusCode.NotFound)
             val id = EnvironmentId(cwd.environmentId)
             if (onlineEnvironments().none { it.environmentId == id }) {
                 throw CliMediaFailure("The bound environment for Agent ${agentId.value} is offline; specify --env.", HttpStatusCode.ServiceUnavailable)

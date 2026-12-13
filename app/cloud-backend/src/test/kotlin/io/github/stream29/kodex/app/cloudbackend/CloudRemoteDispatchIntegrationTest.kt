@@ -215,6 +215,7 @@ internal suspend fun withStage404LiveServer(
     hubConfig: EnvironmentHubConfig = EnvironmentHubConfig(),
     useRedisTurns: Boolean = false,
     enableTurnWakeups: Boolean = false,
+    protocolVersion: String = TestBusinessProtocolVersion,
     block: suspend (
         database: PostgresDatabase,
         tokenStore: PostgresDeviceTokenStore,
@@ -287,7 +288,7 @@ internal suspend fun withStage404LiveServer(
                     turnKeyPrefix = turnPrefix,
                 )
                 withCloudBackendServer(
-                    protocolVersion = TestBusinessProtocolVersion,
+                    protocolVersion = protocolVersion,
                     config = serverConfig,
                     database = database,
                     tokenStore = tokenStore,

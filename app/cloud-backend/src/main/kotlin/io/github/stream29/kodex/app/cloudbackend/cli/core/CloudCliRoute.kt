@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.app.cloudbackend.AgentCliHostKey
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
@@ -35,6 +36,8 @@ import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.nio.charset.CharacterCodingException
+
+private val cliRouteLogger = KotlinLogging.logger {}
 
 internal class CliContext(
     val identity: CallerIdentity.Cli,
@@ -151,8 +154,9 @@ internal fun Route.installCloudCliRoute(
         } catch (failure: CancellationException) {
             withContext(NonCancellable) { stream?.onDisconnect?.invoke(false) }
             throw failure
-        } catch (_: Exception) {
+        } catch (failure: Exception) {
             // Do not echo request bodies, authentication material or upstream exception strings.
+            cliRouteLogger.warn(failure) { "Unhandled /api/cli failure." }
             cliBusinessFailure(BusinessErrorCode.INTERNAL)
         }
         when (result) {

@@ -90,7 +90,15 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
                 assertEquals(setOf("probe", "wait"), catalog.map { it.toolName }.toSet())
                 val probe = cli.callMcpTool(StdioServer, "probe", arguments("rpc"))
                 assertEquals("environment-b:rpc", probe.content.first().jsonObject.getValue("text").jsonPrimitive.content)
-                assertEquals("image", probe.content.last().jsonObject.getValue("type").jsonPrimitive.content)
+                val probeImage = probe.content.last().jsonObject
+                assertEquals("image_file", probeImage.getValue("type").jsonPrimitive.content)
+                val probeSaved = File(probeImage.getValue("path").jsonPrimitive.content).canonicalFile
+                try {
+                    assertContentEquals(Pixel, probeSaved.readBytes())
+                    assertFalse(fixture.bHome.resolve("media").exists())
+                } finally {
+                    probeSaved.delete()
+                }
                 assertHttpProbe(cli, "healthy")
 
                 coroutineScope {
@@ -130,11 +138,15 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
             }
             fixture.withEnvironmentB { _, generation ->
                 assertNotEquals(firstGeneration, generation)
-                assertEquals(
-                    "environment-b:reconnected",
-                    cli.callMcpTool(StdioServer, "probe", arguments("reconnected"))
-                        .content.first().jsonObject.getValue("text").jsonPrimitive.content,
-                )
+                val reconnected = cli.callMcpTool(StdioServer, "probe", arguments("reconnected"))
+                try {
+                    assertEquals(
+                        "environment-b:reconnected",
+                        reconnected.content.first().jsonObject.getValue("text").jsonPrimitive.content,
+                    )
+                } finally {
+                    reconnected.content.last().jsonObject["path"]?.jsonPrimitive?.content?.let { File(it).delete() }
+                }
                 assertEquals(listOf("cancel", "disconnect"), fixture.stdioStarts().map { it.getValue("label").jsonPrimitive.content })
                 assertEquals(httpCatalog, cli.mcpStatus(HttpServerName).tools.single())
             }
@@ -164,7 +176,7 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
                         body = io.github.stream29.kodex.rpc.models.EnvironmentTerminalSpawnRequest(
                             environmentName = EnvironmentA.value,
                             // The CLI reads non-TTY stdin to EOF. These invocations have no stdin input.
-                            command = "KODEX_HOME=\"\$PWD\" exec ${shellQuote(executable.path)} $args </dev/null",
+                            command = "unset KODEX_LAUNCHER_BIN; KODEX_HOME=\"\$PWD\" exec ${shellQuote(executable.path)} $args </dev/null",
                             cwd = fixture.aHome.absolutePath,
                             timeoutSeconds = 10L,
                             tty = false,
@@ -188,9 +200,16 @@ val cloudRemoteStdioMcpEndToEndTest by testSuite(compartment = { TestCompartment
                 assertEquals("image/png", image.getValue("mimeType").jsonPrimitive.content)
                 assertFalse(image.containsKey("data"))
                 val saved = File(image.getValue("path").jsonPrimitive.content).canonicalFile
-                assertEquals(fixture.aHome.resolve("media/mcp/$StdioServer").canonicalFile, saved.parentFile)
-                assertContentEquals(Pixel, saved.readBytes())
-                assertFalse(fixture.bHome.resolve("media").exists())
+                val expectedKodexHome = synchronized(fixture.handle.environmentHub.stateLock) {
+                    checkNotNull(fixture.handle.environmentHub.liveSessions[EnvironmentA]).kodexHome
+                }
+                try {
+                    assertEquals(File(expectedKodexHome, "media/mcp/$StdioServer").canonicalFile, saved.parentFile)
+                    assertContentEquals(Pixel, saved.readBytes())
+                    assertFalse(fixture.bHome.resolve("media").exists())
+                } finally {
+                    saved.delete()
+                }
             }
         }
     }
@@ -297,7 +316,7 @@ private suspend fun withMcpFixture(
         checkNotNull(McpFixture::class.java.getResourceAsStream("/remote-stdio-mcp.py")).use { input ->
             script.outputStream().use { input.copyTo(it) }
         }
-        withStage404LiveServer(pg) { _, tokens, services, handle, httpClient, baseHttp, baseWs ->
+        withStage404LiveServer(pg, protocolVersion = CloudBackendBuildInfo.version) { _, tokens, services, handle, httpClient, baseHttp, baseWs ->
             val aToken = tokens.createToken("MCP caller node", TokenRole.EnvironmentAgent, EnvironmentA)
             val bToken = tokens.createToken("MCP stdio node", TokenRole.EnvironmentAgent, EnvironmentB)
             tokens.upsertEnvironment(EnvironmentB, "Environment B", OsPlatform.Linux, "env-b", EnvironmentCapabilities(mcpStdio = true))
@@ -342,14 +361,14 @@ private suspend fun withMcpFixture(
                     }
                 }
                 try {
-                    withTestBearerBusiness(baseHttp, bearer.plaintextToken) { ports ->
+                    withTestBearerBusiness(baseHttp, bearer.plaintextToken, protocolVersion = CloudBackendBuildInfo.version) { ports ->
                         val gateway = RemoteEnvironmentExecutionGateway(
                             hub = handle.environmentHub,
                             environmentId = EnvironmentA,
                             agentId = callerAgentId,
                             invocationId = callerOwner.runtime.invocationId,
                         )
-                        val cli = TestCloudCliCommands(httpClient, baseHttp, bearer.plaintextToken)
+                        val cli = TestCloudCliCommands(httpClient, baseHttp, bearer.plaintextToken, CloudBackendBuildInfo.version)
                         block(McpFixture(handle, gateway, ports.global, cli, aHome, bHome, bToken.plaintextToken, httpClient, baseWs))
                     }
                 } finally {
