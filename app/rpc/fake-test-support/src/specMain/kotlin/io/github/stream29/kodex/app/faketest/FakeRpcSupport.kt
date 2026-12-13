@@ -43,7 +43,7 @@ public expect class FakeBackendServices {
     public val session: StatelessSessionBusiness
     public fun upsertEnvironment(descriptor: EnvironmentDescriptor)
     public fun seedWorkspaceEntries(environmentId: String, result: WorkspaceEntriesResult)
-    public fun seedWorkspaceFile(environmentId: String, rootDirectory: String, result: WorkspaceFileReadResult)
+    public fun seedWorkspaceFile(environmentId: String, result: WorkspaceFileReadResult)
     public suspend fun seedHistory(
         cwd: Path,
         name: String,

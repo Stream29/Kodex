@@ -49,9 +49,12 @@ private class HttpGlobalBusiness(
 
     override suspend fun validateDirectory(query: DirectoryQuery) = call(G.validateDirectory, query)
     override suspend fun listDirectories(query: DirectoryQuery) = call(G.listDirectories, query)
-    override suspend fun listWorkspaceEntries(query: WorkspaceEntriesQuery) = call(G.listWorkspaceEntries, query)
-    override suspend fun readWorkspaceFile(query: WorkspaceFileQuery) = call(G.readWorkspaceFile, query)
-    override suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery) = call(G.openWorkspaceFileLocally, query)
+    override suspend fun listWorkspaceEntries(query: WorkspaceEntriesQuery): WorkspaceEntriesResult =
+        call(G.listWorkspaceEntries, query)
+    override suspend fun readWorkspaceFile(query: WorkspaceFileQuery): WorkspaceFileReadResult =
+        call(G.readWorkspaceFile, query)
+    override suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult =
+        call(G.openWorkspaceFileLocally, query)
     override suspend fun evaluateContextPaths(query: ContextPathQuery) = call(G.evaluateContextPaths, query)
 
     override suspend fun getFrontendSettings() = call(G.getFrontendSettings)

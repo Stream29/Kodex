@@ -61,12 +61,18 @@ public interface GlobalBusiness {
     public suspend fun logoutAllBrowserSessions()
     public suspend fun validateDirectory(query: DirectoryQuery): DirectoryValidationResult
     public suspend fun listDirectories(query: DirectoryQuery): DirectoryListResult
-    /** @throws BusinessCallException if the target rejects the read or cannot be reached (UNAVAILABLE). */
+    /**
+     * Lists directory metadata on the requested environment.
+     * @throws BusinessCallException if the target rejects the read or cannot be reached (UNAVAILABLE).
+     */
     public suspend fun listWorkspaceEntries(query: WorkspaceEntriesQuery): WorkspaceEntriesResult
-    /** @throws BusinessCallException if the target rejects the read or cannot be reached (UNAVAILABLE). */
+    /**
+     * Reads a preview on the requested environment and reports the original content revision when available.
+     * @throws BusinessCallException if the target rejects the read or cannot be reached (UNAVAILABLE).
+     */
     public suspend fun readWorkspaceFile(query: WorkspaceFileQuery): WorkspaceFileReadResult
     /**
-     * Opens the original file on the requested environment. A lost reply must not trigger replay.
+     * Opens the original file at the same environment path as a preview. A lost reply must not trigger replay.
      * @throws BusinessCallException if the target rejects the request or cannot be reached (UNAVAILABLE).
      */
     public suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult

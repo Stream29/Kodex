@@ -52,7 +52,8 @@ import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
-import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
+import io.github.stream29.kodex.env.protocol.DirectoryEntry
+import io.github.stream29.kodex.env.protocol.FileKind
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
@@ -395,10 +396,10 @@ private suspend fun connectAgentAndWelcome(
 
 private suspend fun DefaultClientWebSocketSession.replyToDirectoryValidation(
     expectedPath: String,
-    result: EnvironmentOperationResult.DirectoryValidation,
+    result: EnvironmentOperationResult.FileStat,
 ) {
     val call = assertIs<EnvironmentControlFrame.DispatchCall>(receiveNextNonHeartbeatFrame())
-    assertEquals(EnvironmentOperation.ValidateDirectory(expectedPath), call.operation)
+    assertEquals(EnvironmentOperation.StatFile(expectedPath), call.operation)
     assertTrue(call.injectedEnv.isEmpty())
     sendControlFrame(
         EnvironmentControlFrame.CallResult(
@@ -411,7 +412,7 @@ private suspend fun DefaultClientWebSocketSession.replyToDirectoryValidation(
 
 private suspend fun <T> DefaultClientWebSocketSession.withDirectoryValidation(
     expectedPath: String,
-    result: EnvironmentOperationResult.DirectoryValidation,
+    result: EnvironmentOperationResult.FileStat,
     request: suspend () -> T,
 ): T = coroutineScope {
     val response = async { request() }
@@ -534,10 +535,10 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 withTrackOneCloudTestDaemon(baseHttp, handle, a, tokenA.plaintextToken, httpClient = http,
                     handleOperation = { operation ->
                         when (operation) {
-                            is EnvironmentOperation.ValidateDirectory -> {
+                            is EnvironmentOperation.StatFile -> {
                                 val resolved = mapOf("/start" to "/start", "/start/child" to "/canonical/child",
                                     "/absolute" to "/absolute", "~" to "/home/a")[operation.path]
-                                EnvironmentOperationResult.DirectoryValidation(resolved != null, resolved)
+                                resolved?.let(::fixtureDirectoryStat) ?: fixtureMissingStat(operation.path)
                             }
                             is EnvironmentOperation.SpawnTerminal -> {
                                 assertEquals("/home/a", operation.workingDirectory)
@@ -588,8 +589,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     ))
                     withTrackOneCloudTestDaemon(baseHttp, handle, b, tokenB.plaintextToken, httpClient = http,
                         handleOperation = { op ->
-                            if (op is EnvironmentOperation.ValidateDirectory)
-                                EnvironmentOperationResult.DirectoryValidation(op.path == "~/new", "/home/b/new".takeIf { op.path == "~/new" })
+                            if (op is EnvironmentOperation.StatFile)
+                                if (op.path == "~/new") fixtureDirectoryStat("/home/b/new") else fixtureMissingStat(op.path)
                             else null
                         },
                     ) {
@@ -621,11 +622,16 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 val dirs = setOf("/start", sharedDir, childDir)
                 val spawnedOn = mutableListOf<String>()
                 suspend fun handleWsOp(tag: String, op: EnvironmentOperation): EnvironmentOperationResult? = when (op) {
-                    is EnvironmentOperation.ValidateDirectory ->
-                        if (op.path in dirs) EnvironmentOperationResult.DirectoryValidation(true, op.path)
-                        else EnvironmentOperationResult.DirectoryValidation(false, null, "missing ${op.path}")
-                    is EnvironmentOperation.ListDirectories ->
-                        EnvironmentOperationResult.DirectoryListing(op.path.orEmpty(), "/", listOf(childDir))
+                    is EnvironmentOperation.StatFile ->
+                        if (op.path in dirs) fixtureDirectoryStat(op.path)
+                        else fixtureMissingStat(op.path, "/")
+                    is EnvironmentOperation.ListDirectory -> {
+                        assertTrue(op.directoriesOnly)
+                        EnvironmentOperationResult.DirectoryEntries(
+                            op.path.orEmpty(), "/", listOf(DirectoryEntry(childDir.substringAfterLast('/'), childDir, FileKind.Directory)),
+                            truncated = false, totalCount = 1,
+                        )
+                    }
                     is EnvironmentOperation.SpawnTerminal -> {
                         spawnedOn += tag
                         EnvironmentOperationResult.SpawnTerminalStarted
@@ -1047,7 +1053,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
 
                 // 5. Handshake rejections on /agent/v1/connect -> HandshakeRejected + zero registration
                 val baseHello = EnvironmentControlFrame.AgentHello(
-                    protocolVersion = EnvironmentControlProtocolVersion,
+                    protocolVersion = CloudBackendBuildInfo.version,
+                    kodexHome = FixtureKodexHome,
                     expectedBackendInstanceId = handle.backendInstanceId,
                     environmentId = envId,
                     displayName = "Sec Test Host",
@@ -1084,7 +1091,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     expectedCode = HandshakeErrorCode.ENVIRONMENT_MISMATCH,
                 )
                 assertHandshakeRejected(
-                    hello = baseHello.copy(protocolVersion = 99),
+                    hello = baseHello.copy(protocolVersion = "unsupported"),
                     expectedCode = HandshakeErrorCode.UNSUPPORTED_PROTOCOL,
                 )
 
@@ -1124,8 +1131,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 awaitState(StdioEnvironmentOffline)
                 val (socket, welcome) = connectAgentAndWelcome(httpClient, baseWs, agent.plaintextToken,
                     EnvironmentControlFrame.AgentHello(
-                        EnvironmentControlProtocolVersion, handle.backendInstanceId, id,
-                        "MCP Workstation", OsPlatform.Linux, "mcp-host", capabilities,
+                        CloudBackendBuildInfo.version, handle.backendInstanceId, id,
+                        "MCP Workstation", OsPlatform.Linux, "mcp-host", capabilities, FixtureKodexHome,
                     ),
                 )
                 try {
@@ -1240,7 +1247,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
 
                 // 2. Connect Agent advertising Shell/Filesystem/Directory/ContextDiscovery (no LocalMcp/Hooks)
                 val hello = EnvironmentControlFrame.AgentHello(
-                    protocolVersion = EnvironmentControlProtocolVersion,
+                    protocolVersion = CloudBackendBuildInfo.version,
+                    kodexHome = FixtureKodexHome,
                     expectedBackendInstanceId = handle.backendInstanceId,
                     environmentId = envId,
                     displayName = "Dev Workstation",
@@ -1305,7 +1313,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     assertNotNull(injectedToken, "Expected KODEX_BACKEND_TOKEN to be injected into SpawnTerminal")
 
                     // Verify concurrency limit (maxConcurrentCalls = 1) rejects 2nd concurrent call immediately!
-                    val overLimit = gateway.validateDirectory(EnvironmentOperation.ValidateDirectory("/repo"))
+                    val overLimit = gateway.statFile(EnvironmentOperation.StatFile("/repo"))
                     val overLimitFail = assertIs<RemoteExecutionResult.Failure>(overLimit)
                     val limitState = assertIs<RemoteCallState.FailedNotDispatched>(overLimitFail.state)
                     assertEquals(NotDispatchedReason.ConcurrencyLimitReached, limitState.reason)
@@ -1341,7 +1349,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         execDeferred.await(),
                     )
 
-                    // 5. Happy path ApplyPatch, ValidateDirectory, ScanEnvironmentContext
+                    // 5. Happy path ApplyPatch, StatFile, ScanEnvironmentContext
                     val responder = launch {
                         repeat(3) {
                             val req = assertIs<EnvironmentControlFrame.DispatchCall>(
@@ -1354,10 +1362,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                                     summary = "Updated 1 file",
                                     affectedFiles = listOf("README.md"),
                                 )
-                                is EnvironmentOperation.ValidateDirectory -> EnvironmentOperationResult.DirectoryValidation(
-                                    valid = true,
-                                    canonicalPath = "/repo",
-                                )
+                                is EnvironmentOperation.StatFile -> fixtureDirectoryStat("/repo")
                                 is EnvironmentOperation.ScanEnvironmentContext -> EnvironmentOperationResult.EnvironmentContextScanned(
                                     canonicalWorkingDirectory = "/repo",
                                     files = listOf(
@@ -1386,10 +1391,10 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     )
                     assertEquals(listOf("README.md"), patchRes.value.affectedFiles)
 
-                    val dirRes = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.DirectoryValidation>>(
-                        gateway.validateDirectory(EnvironmentOperation.ValidateDirectory("/repo")),
+                    val dirRes = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.FileStat>>(
+                        gateway.statFile(EnvironmentOperation.StatFile("/repo")),
                     )
-                    assertTrue(dirRes.value.valid)
+                    assertTrue(dirRes.value.exists)
                     assertEquals("/repo", dirRes.value.canonicalPath)
 
                     val scanRes = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.EnvironmentContextScanned>>(
@@ -1482,7 +1487,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 val envId = EnvironmentId("env-disconnect")
                 val agentTok = tokenStore.createToken("disc-agent", TokenRole.EnvironmentAgent, envId)
                 val hello = EnvironmentControlFrame.AgentHello(
-                    protocolVersion = EnvironmentControlProtocolVersion,
+                    protocolVersion = CloudBackendBuildInfo.version,
+                    kodexHome = FixtureKodexHome,
                     expectedBackendInstanceId = handle.backendInstanceId,
                     environmentId = envId,
                     displayName = "Flaky Box",
@@ -1581,7 +1587,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 val envId = EnvironmentId("env-preempt")
                 val agentTok = tokenStore.createToken("preempt-agent", TokenRole.EnvironmentAgent, envId)
                 val hello = EnvironmentControlFrame.AgentHello(
-                    protocolVersion = EnvironmentControlProtocolVersion,
+                    protocolVersion = CloudBackendBuildInfo.version,
+                    kodexHome = FixtureKodexHome,
                     expectedBackendInstanceId = handle.backendInstanceId,
                     environmentId = envId,
                     displayName = "Preempt Box",
@@ -1688,7 +1695,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 val envId = EnvironmentId("env-cancel")
                 val agentTok = tokenStore.createToken("cancel-agent", TokenRole.EnvironmentAgent, envId)
                 val hello = EnvironmentControlFrame.AgentHello(
-                    protocolVersion = EnvironmentControlProtocolVersion,
+                    protocolVersion = CloudBackendBuildInfo.version,
+                    kodexHome = FixtureKodexHome,
                     expectedBackendInstanceId = handle.backendInstanceId,
                     environmentId = envId,
                     displayName = "Cancel Box",
@@ -1751,7 +1759,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 val frontendTok = tokenStore.createToken("rev-fe", TokenRole.FrontendClient)
                 val agentTok = tokenStore.createToken("rev-agent", TokenRole.EnvironmentAgent, envId)
                 val hello = EnvironmentControlFrame.AgentHello(
-                    protocolVersion = EnvironmentControlProtocolVersion,
+                    protocolVersion = CloudBackendBuildInfo.version,
+                    kodexHome = FixtureKodexHome,
                     expectedBackendInstanceId = handle.backendInstanceId,
                     environmentId = envId,
                     displayName = "Revoke Box",
@@ -1835,7 +1844,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                 val tokB = tokenStore.createToken("agent-b", TokenRole.EnvironmentAgent, envB)
 
                 val helloA = EnvironmentControlFrame.AgentHello(
-                    protocolVersion = EnvironmentControlProtocolVersion,
+                    protocolVersion = CloudBackendBuildInfo.version,
+                    kodexHome = FixtureKodexHome,
                     expectedBackendInstanceId = handle.backendInstanceId,
                     environmentId = envA,
                     displayName = "Env A",
@@ -1863,7 +1873,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                             }
                             val sessionId = wsA.withDirectoryValidation(
                                 expectedPath = cwd,
-                                result = EnvironmentOperationResult.DirectoryValidation(valid = true, canonicalPath = cwd),
+                                result = fixtureDirectoryStat(cwd),
                             ) { ports.global.spawnTestSession(cwd, environmentId = envA.value) }
                             val boundEnvironment = EnvironmentId(ports.agent.getWorkspace(sessionId).environmentId)
                             assertEquals(envA, boundEnvironment)
@@ -1928,7 +1938,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
 
                     // An offline binding must fail immediately, without routing to env-B.
                     val offlineDir = assertIs<RemoteExecutionResult.Failure>(
-                        gatewayA.validateDirectory(EnvironmentOperation.ValidateDirectory("/tmp")),
+                        gatewayA.statFile(EnvironmentOperation.StatFile("/tmp")),
                     )
                     assertEquals(
                         NotDispatchedReason.EnvironmentOffline,
@@ -2003,7 +2013,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         baseWs,
                         tokMac.plaintextToken,
                         EnvironmentControlFrame.AgentHello(
-                            protocolVersion = EnvironmentControlProtocolVersion,
+                            protocolVersion = CloudBackendBuildInfo.version,
+                            kodexHome = FixtureKodexHome,
                             expectedBackendInstanceId = handle.backendInstanceId,
                             environmentId = envMac,
                             displayName = "MacBook Pro",
@@ -2018,7 +2029,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                         baseWs,
                         tokLinux.plaintextToken,
                         EnvironmentControlFrame.AgentHello(
-                            protocolVersion = EnvironmentControlProtocolVersion,
+                            protocolVersion = CloudBackendBuildInfo.version,
+                            kodexHome = FixtureKodexHome,
                             expectedBackendInstanceId = handle.backendInstanceId,
                             environmentId = envLinux,
                             displayName = "Linux Box",
@@ -2039,10 +2051,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     }
 
                     // Create sessions at the same daemon path. Each validation must reach the selected socket.
-                    val validDirectory = EnvironmentOperationResult.DirectoryValidation(
-                        valid = true,
-                        canonicalPath = sharedPath,
-                    )
+                    val validDirectory = fixtureDirectoryStat(sharedPath)
                     val macRoot = connectedMac.withDirectoryValidation(sharedPath, validDirectory) {
                         global.spawnTestSession(sharedPath, environmentId = envMac.value)
                     }
@@ -2056,7 +2065,7 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     val missingPath = "$sharedPath/missing"
                     connectedMac.withDirectoryValidation(
                         expectedPath = missingPath,
-                        result = EnvironmentOperationResult.DirectoryValidation(valid = false, canonicalPath = null),
+                        result = fixtureMissingStat(missingPath, sharedPath),
                     ) {
                         assertEquals(SessionSpawnResult.Rejected(SessionSpawnRejection.InvalidDirectory),
                             global.spawnSession(SessionSpawnRequest(AgentCwd(envMac.value, missingPath))))
@@ -2136,7 +2145,8 @@ val cloudRemoteDispatchIntegrationTest by testSuite(compartment = { TestCompartm
                     }
                     daemonWs.sendControlFrame(
                         EnvironmentControlFrame.AgentHello(
-                            protocolVersion = EnvironmentControlProtocolVersion,
+                            protocolVersion = CloudBackendBuildInfo.version,
+                            kodexHome = FixtureKodexHome,
                             expectedBackendInstanceId = handle.backendInstanceId,
                             environmentId = envId,
                             displayName = "Cleanup Worker",

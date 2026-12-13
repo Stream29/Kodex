@@ -11,13 +11,14 @@ import kotlin.test.*
 
 val workspaceFilesPaneTest by testSuite {
     test("Files expands one directory, retries it in place, and opens a file on the selected device") { offscreenTest {
-        val root = "/project"
-        val directory = "$root/doc"
+        val root = "/project-link"
+        val canonicalRoot = "/project"
+        val directory = "$canonicalRoot/doc"
         val file = WorkspaceEntry("readme.md", "$directory/readme.md", WorkspaceEntryKind.File, 100, false, true)
         val location = WorkspaceFilesLocation("remote", "Remote", root)
         val rootPage = WorkspaceDirectoryPage(
-            root, root, listOf(WorkspaceEntry("doc", directory, WorkspaceEntryKind.Directory, null, false, true)),
-            truncated = true, totalCount = null,
+            canonicalRoot, "/", listOf(WorkspaceEntry("doc", directory, WorkspaceEntryKind.Directory, null, false, true)),
+            truncated = true, totalCount = 17,
         )
         var state by mutableStateOf(WorkspaceFilesState(
             location = location,
@@ -38,7 +39,7 @@ val workspaceFilesPaneTest by testSuite {
                 )
             }
         }.use { scene ->
-            scene.settle("tree root and truncation") { scene.hasText("Showing first 1 entries") }
+            scene.settle("tree root and truncation") { scene.hasText("Showing 1 of 17 entries") }
             assertFalse(scene.hasText("readme.md"))
             scene.click("doc")
             assertEquals(directory, toggled)
@@ -51,11 +52,11 @@ val workspaceFilesPaneTest by testSuite {
             assertEquals(directory, retried)
 
             state = state.copy(directories = state.directories + (directory to WorkspaceDirectoryState.Loaded(
-                WorkspaceDirectoryPage(root, directory, listOf(file), truncated = false, totalCount = 1),
+                WorkspaceDirectoryPage(directory, canonicalRoot, listOf(file), truncated = false, totalCount = 1),
             )))
             scene.settle("directory children") { scene.hasText(file.name) }
             scene.click(file.name)
-            assertEquals(WorkspaceFileTarget(location.environmentId, location.environmentName, root, file.path), opened)
+            assertEquals(WorkspaceFileTarget(location.environmentId, location.environmentName, canonicalRoot, file.path), opened)
         }
     } }
 }

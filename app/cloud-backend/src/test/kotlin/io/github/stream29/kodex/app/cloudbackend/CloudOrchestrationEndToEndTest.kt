@@ -59,7 +59,13 @@ import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileReadOutcome
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileWriteOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.FileKind
+import io.github.stream29.kodex.env.protocol.FileWriteCondition
+import io.github.stream29.kodex.env.protocol.FileWriteConflictReason
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
@@ -139,7 +145,6 @@ import java.io.File
 import java.nio.file.Files
 import java.security.KeyStore
 import java.security.cert.CertificateFactory
-import java.util.Base64
 import java.util.UUID
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
@@ -1038,6 +1043,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                 )
 
                 val daemonAlpha = ClientAgentDaemon(
+                    protocolVersion = CloudBackendBuildInfo.version,
                     config = ClientAgentConfig(
                         backendUrl = ctx.baseHttps,
                         token = alphaToken.plaintextToken,
@@ -1053,6 +1059,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     httpClient = ctx.httpClient,
                 )
                 val daemonBeta = ClientAgentDaemon(
+                    protocolVersion = CloudBackendBuildInfo.version,
                     config = ClientAgentConfig(
                         backendUrl = ctx.baseHttps,
                         token = betaToken.plaintextToken,
@@ -1118,30 +1125,30 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                         agentId = sessionId,
                     )
 
-                    // 2. ValidateDirectory & ListDirectories isolation.
+                    // 2. VFS metadata stays on the selected environment.
                     val valAlpha = assertIs<RemoteExecutionResult.Success<*>>(
-                        gatewayAlpha.validateDirectory(EnvironmentOperation.ValidateDirectory(alphaWork.absolutePath)),
-                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.DirectoryValidation
-                    assertTrue(valAlpha.valid)
+                        gatewayAlpha.statFile(EnvironmentOperation.StatFile(alphaWork.absolutePath)),
+                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileStat
+                    assertTrue(valAlpha.exists)
                     assertEquals(alphaWork.canonicalPath, valAlpha.canonicalPath)
 
                     val valBeta = assertIs<RemoteExecutionResult.Success<*>>(
-                        gatewayBeta.validateDirectory(EnvironmentOperation.ValidateDirectory(betaWork.absolutePath)),
-                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.DirectoryValidation
-                    assertTrue(valBeta.valid)
+                        gatewayBeta.statFile(EnvironmentOperation.StatFile(betaWork.absolutePath)),
+                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileStat
+                    assertTrue(valBeta.exists)
                     assertEquals(betaWork.canonicalPath, valBeta.canonicalPath)
 
                     val listAlpha = assertIs<RemoteExecutionResult.Success<*>>(
-                        gatewayAlpha.listDirectories(EnvironmentOperation.ListDirectories(alphaWork.absolutePath)),
-                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.DirectoryListing
-                    val alphaDirNames = listAlpha.entries.map { File(it).name }
+                        gatewayAlpha.listDirectory(EnvironmentOperation.ListDirectory(alphaWork.absolutePath, directoriesOnly = true)),
+                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.DirectoryEntries
+                    val alphaDirNames = listAlpha.entries.map { it.name }
                     assertTrue("alpha-sub-1" in alphaDirNames && "alpha-sub-2" in alphaDirNames)
                     assertFalse("beta-sub-1" in alphaDirNames)
 
                     val listBeta = assertIs<RemoteExecutionResult.Success<*>>(
-                        gatewayBeta.listDirectories(EnvironmentOperation.ListDirectories(betaWork.absolutePath)),
-                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.DirectoryListing
-                    val betaDirNames = listBeta.entries.map { File(it).name }
+                        gatewayBeta.listDirectory(EnvironmentOperation.ListDirectory(betaWork.absolutePath, directoriesOnly = true)),
+                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.DirectoryEntries
+                    val betaDirNames = listBeta.entries.map { it.name }
                     assertTrue("beta-sub-1" in betaDirNames && "beta-sub-2" in betaDirNames)
                     assertFalse("alpha-sub-1" in betaDirNames)
 
@@ -1211,30 +1218,89 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     assertEquals("header\nalpha_patched_v2\nfooter\n", File(alphaWork, "notes.txt").readText())
                     assertEquals("header\nbeta_patched_v2\nfooter\n", File(betaWork, "notes.txt").readText())
 
-                    // 5. ReadMedia isolation on both environments.
-                    val alphaMedia = assertIs<RemoteExecutionResult.Success<*>>(
-                        gatewayAlpha.readMedia(
-                            operation = EnvironmentOperation.ReadMedia(
-                                path = "pixel.png",
-                                workingDirectory = alphaWork.absolutePath,
-                                maxBytes = 1024L * 1024L,
-                            ),
-                        ),
-                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.MediaRead
-                    assertEquals("image/png", alphaMedia.mimeType)
-                    assertContentEquals(pngBytes, Base64.getDecoder().decode(alphaMedia.dataBase64))
+                    // 5. File bytes flow over HTTP on both environments.
+                    val alphaMedia = assertIs<RemoteExecutionResult.Success<RemoteFileBytes>>(
+                        gatewayAlpha.readFileBytes("pixel.png", 1024L * 1024L, alphaWork.absolutePath),
+                    ).value
+                    assertContentEquals(pngBytes, alphaMedia.bytes)
 
-                    val betaMedia = assertIs<RemoteExecutionResult.Success<*>>(
-                        gatewayBeta.readMedia(
-                            EnvironmentOperation.ReadMedia(
-                                path = "photo.jpg",
-                                workingDirectory = betaWork.absolutePath,
-                                maxBytes = 1024L * 1024L,
-                            ),
-                        ),
-                    ).value as io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.MediaRead
-                    assertEquals("image/jpeg", betaMedia.mimeType)
-                    assertContentEquals(jpgBytes, Base64.getDecoder().decode(betaMedia.dataBase64))
+                    val betaMedia = assertIs<RemoteExecutionResult.Success<RemoteFileBytes>>(
+                        gatewayBeta.readFileBytes("photo.jpg", 1024L * 1024L, betaWork.absolutePath),
+                    ).value
+                    assertContentEquals(jpgBytes, betaMedia.bytes)
+
+                    val cwd = alphaWork.absolutePath
+                    val editDir = "vfs-edits"
+                    val initialPath = "$editDir/initial.txt"
+                    val movedPath = "$editDir/moved.txt"
+                    val created = assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.FileStat>>(
+                        gatewayAlpha.createDirectory(EnvironmentOperation.CreateDirectory(editDir, cwd)),
+                    )
+                    assertEquals(FileKind.Directory, created.value.kind)
+                    assertIs<RemoteExecutionResult.Failure>(
+                        gatewayAlpha.createDirectory(EnvironmentOperation.CreateDirectory("missing/deep", cwd, createParents = false)),
+                    )
+                    val before = "first revision".encodeToByteArray()
+                    val after = "second revision".encodeToByteArray()
+                    val written = assertIs<FileWriteOutcome.Written>(
+                        assertIs<RemoteExecutionResult.Success<FileWriteOutcome>>(
+                            gatewayAlpha.writeFileBytes(initialPath, before, FileWriteCondition.CreateNew, cwd),
+                        ).value,
+                    )
+                    assertEquals(fixtureSha256(before), written.sha256)
+                    assertEquals(
+                        FileWriteConflictReason.AlreadyExists,
+                        assertIs<FileWriteOutcome.Conflict>(
+                            assertIs<RemoteExecutionResult.Success<FileWriteOutcome>>(
+                                gatewayAlpha.writeFileBytes(initialPath, after, FileWriteCondition.CreateNew, cwd),
+                            ).value,
+                        ).reason,
+                    )
+                    assertIs<FileWriteOutcome.Written>(
+                        assertIs<RemoteExecutionResult.Success<FileWriteOutcome>>(
+                            gatewayAlpha.writeFileBytes(initialPath, after, FileWriteCondition.IfMatch(written.sha256), cwd),
+                        ).value,
+                    )
+                    assertEquals(
+                        FileWriteConflictReason.RevisionMismatch,
+                        assertIs<FileWriteOutcome.Conflict>(
+                            assertIs<RemoteExecutionResult.Success<FileWriteOutcome>>(
+                                gatewayAlpha.writeFileBytes(initialPath, before, FileWriteCondition.IfMatch(written.sha256), cwd),
+                            ).value,
+                        ).reason,
+                    )
+                    assertContentEquals(after, File(alphaWork, initialPath).readBytes())
+                    assertFalse(File(betaWork, editDir).exists())
+                    val slice = assertIs<RemoteExecutionResult.Success<RemoteFileBytes>>(
+                        gatewayAlpha.readFileBytes(initialPath, 128, cwd, offset = 1, length = 3, ifMatchSha256 = fixtureSha256(after)),
+                    ).value
+                    assertContentEquals(after.copyOfRange(1, 4), slice.bytes)
+                    assertIs<FileReadOutcome.RevisionMismatch>(
+                        assertIs<RemoteExecutionResult.Success<RemoteFileBytes>>(
+                            gatewayAlpha.readFileBytes(initialPath, 128, cwd, ifMatchSha256 = written.sha256),
+                        ).value.outcome,
+                    )
+                    assertIs<RemoteExecutionResult.Failure>(
+                        gatewayAlpha.moveFile(EnvironmentOperation.MoveFile("$editDir/missing", movedPath, cwd)),
+                    )
+                    assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.FileStat>>(
+                        gatewayAlpha.moveFile(EnvironmentOperation.MoveFile(initialPath, movedPath, cwd)),
+                    )
+                    assertFalse(File(alphaWork, initialPath).exists())
+                    assertContentEquals(after, File(alphaWork, movedPath).readBytes())
+                    assertIs<RemoteExecutionResult.Failure>(gatewayAlpha.deleteFile(EnvironmentOperation.DeleteFile(editDir, cwd)))
+                    assertEquals(
+                        EnvironmentOperationResult.FileDeleted(true),
+                        assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.FileDeleted>>(
+                            gatewayAlpha.deleteFile(EnvironmentOperation.DeleteFile(editDir, cwd, recursive = true)),
+                        ).value,
+                    )
+                    assertEquals(
+                        EnvironmentOperationResult.FileDeleted(false),
+                        assertIs<RemoteExecutionResult.Success<EnvironmentOperationResult.FileDeleted>>(
+                            gatewayAlpha.deleteFile(EnvironmentOperation.DeleteFile(editDir, cwd, mustExist = false)),
+                        ).value,
+                    )
 
                     // 6. SpawnTerminal on env-alpha verifies real injected KODEX_BACKEND_* vars and uses EXACT AgentCliToken for PG kodex_sql_ro while running, then revokes it upon completion!
                     val cliEnvFile = File(alphaWork, ".cli_env").apply { delete() }
@@ -1409,6 +1475,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                 val alphaExec = DefaultClientAgentExecutor(defaultWorkingDirectory = Path(alphaWork.absolutePath))
                 val betaExec = DefaultClientAgentExecutor(defaultWorkingDirectory = Path(betaWork.absolutePath))
                 val daemonAlpha = ClientAgentDaemon(
+                    protocolVersion = CloudBackendBuildInfo.version,
                     config = ClientAgentConfig(
                         backendUrl = ctx.baseHttps,
                         token = alphaToken.plaintextToken,
@@ -1422,6 +1489,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     httpClient = ctx.httpClient,
                 )
                 val daemonBeta = ClientAgentDaemon(
+                    protocolVersion = CloudBackendBuildInfo.version,
                     config = ClientAgentConfig(
                         backendUrl = ctx.baseHttps,
                         token = betaToken.plaintextToken,
@@ -1585,11 +1653,13 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                     reconnectDelayMillis = 120L,
                 )
                 val daemonAlpha1 = ClientAgentDaemon(
+                    protocolVersion = CloudBackendBuildInfo.version,
                     config = alphaConfig,
                     executor = alphaExec1,
                     httpClient = ctx.httpClient,
                 )
                 val daemonBeta = ClientAgentDaemon(
+                    protocolVersion = CloudBackendBuildInfo.version,
                     config = ClientAgentConfig(
                         backendUrl = ctx.baseHttps,
                         token = betaToken.plaintextToken,
@@ -1723,6 +1793,7 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
 
                     alphaExec2 = DefaultClientAgentExecutor(defaultWorkingDirectory = Path(alphaWork.absolutePath))
                     daemonAlpha2 = ClientAgentDaemon(
+                        protocolVersion = CloudBackendBuildInfo.version,
                         config = alphaConfig,
                         executor = alphaExec2,
                         httpClient = ctx.httpClient,

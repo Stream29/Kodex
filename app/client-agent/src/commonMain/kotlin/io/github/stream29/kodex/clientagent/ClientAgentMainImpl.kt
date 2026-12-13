@@ -90,12 +90,13 @@ public actual suspend fun executeClientAgentRegister(
 
 public actual suspend fun executeClientAgentRun(
     options: ClientAgentDaemonOptions,
+    protocolVersion: String,
     output: (message: String, error: Boolean) -> Unit,
     env: ((String) -> String?)?,
 ): Int {
     val effectiveEnv = env ?: ::environmentVariable
     return try {
-        runDaemonLoop(options, output, effectiveEnv)
+        runDaemonLoop(options, output, effectiveEnv, protocolVersion)
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (failure: IllegalArgumentException) {
@@ -111,11 +112,9 @@ internal suspend fun runDaemonLoop(
     options: ClientAgentDaemonOptions,
     output: (message: String, error: Boolean) -> Unit,
     env: (String) -> String?,
+    protocolVersion: String,
     createDaemon: CoroutineScope.(ClientAgentConfig) -> ClientAgentDaemon = { config ->
-        ClientAgentDaemon(
-            this, config, null, null,
-            createAutoUpdater = { ClientAgentAutoUpdater.create(config.backendUrl, it, env) },
-        )
+        ClientAgentDaemon(this, config, null, null, protocolVersion, env)
     },
 ): Int = coroutineScope {
     val explicitConfigPath = options.configPath?.trim()?.takeIf(String::isNotEmpty)?.let(::Path)

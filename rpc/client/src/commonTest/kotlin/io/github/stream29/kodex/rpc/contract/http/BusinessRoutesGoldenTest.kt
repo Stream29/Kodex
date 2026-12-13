@@ -35,7 +35,11 @@ import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
+import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
+import io.github.stream29.kodex.rpc.models.WorkspaceFileKind
+import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
 import io.github.stream29.kodex.rpc.models.WorkspaceFileQuery
+import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
 import io.github.stream29.kodex.utils.shellclient.ShellKind
 import io.github.stream29.kodex.utils.shellclient.ShellLaunchSpec
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
@@ -177,16 +181,59 @@ class BusinessRoutesGoldenTest {
             assertNull(route.legacyMethod)
         }
         assertEquals(
-            WorkspaceEntriesQuery("env", "/repo", "/repo/docs"),
+            WorkspaceEntriesQuery("env", "docs", "/repo"),
             BusinessJson.decode(
                 assertNotNull(listWorkspaceEntries.requestSerializer),
-                """{"environmentId":"env","rootDirectory":"/repo","directory":"/repo/docs"}""",
+                """{"environmentId":"env","directory":"docs","workingDirectory":"/repo"}""",
             ),
         )
-        val file = WorkspaceFileQuery("env", "/repo", "/repo/docs/index.html")
-        val body = """{"environmentId":"env","rootDirectory":"/repo","path":"/repo/docs/index.html"}"""
-        assertEquals(file, BusinessJson.decode(assertNotNull(readWorkspaceFile.requestSerializer), body))
-        assertEquals(file, BusinessJson.decode(assertNotNull(openWorkspaceFileLocally.requestSerializer), body))
+        val file = WorkspaceFileQuery("env", "docs/index.html", "/repo")
+        val body = """{"environmentId":"env","path":"docs/index.html","workingDirectory":"/repo"}"""
+        val entriesRequest = assertNotNull(listWorkspaceEntries.requestSerializer)
+        val readRequest = assertNotNull(readWorkspaceFile.requestSerializer)
+        val openRequest = assertNotNull(openWorkspaceFileLocally.requestSerializer)
+        assertEquals(file, BusinessJson.decode(readRequest, body))
+        assertEquals(file, BusinessJson.decode(openRequest, body))
+        assertEquals(
+            WorkspaceFileQuery("env", "/repo/docs/index.html"),
+            BusinessJson.decode(readRequest, """{"environmentId":"env","path":"/repo/docs/index.html"}"""),
+        )
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(
+                entriesRequest,
+                """{"environmentId":"env","directory":"/repo/docs","rootDirectory":"/repo"}""",
+            )
+        }
+        for (serializer in listOf(readRequest, openRequest)) {
+            assertFailsWith<SerializationException> {
+                BusinessJson.decode(
+                    serializer,
+                    """{"environmentId":"env","path":"/repo/docs/index.html","rootDirectory":"/repo"}""",
+                )
+            }
+        }
+        assertEquals(
+            WorkspaceEntriesResult("/repo/docs", "/repo", emptyList(), truncated = false, totalCount = 0),
+            BusinessJson.decode(
+                listWorkspaceEntries.responseSerializer,
+                """{"directory":"/repo/docs","parentPath":"/repo","entries":[],"truncated":false,"totalCount":0}""",
+            ),
+        )
+        val hash = "a".repeat(64)
+        assertEquals(
+            WorkspaceFileReadResult(
+                "/repo/docs/index.html", "text/html", WorkspaceFileKind.Html, 6L,
+                textContent = "<p>hi!", contentSha256 = hash,
+            ),
+            BusinessJson.decode(
+                readWorkspaceFile.responseSerializer,
+                """{"canonicalPath":"/repo/docs/index.html","mimeType":"text/html","kind":"Html","sizeBytes":"6","textContent":"<p>hi!","contentSha256":"$hash"}""",
+            ),
+        )
+        assertEquals(
+            WorkspaceFileOpenLocalResult(started = true),
+            BusinessJson.decode(openWorkspaceFileLocally.responseSerializer, """{"started":true}"""),
+        )
         assertEquals(BusinessRecovery.NeverReplay, openWorkspaceFileLocally.recovery)
     }
 

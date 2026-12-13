@@ -2,7 +2,7 @@ package io.github.stream29.kodex.app.application.contract
 
 import kotlinx.coroutines.flow.StateFlow
 
-/** The name is presentation only; environment ID and root identify the tree. */
+/** The environment and starting directory identify the UI tree, not an RPC access boundary. */
 public data class WorkspaceFilesLocation(
     val environmentId: String,
     val environmentName: String?,

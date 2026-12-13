@@ -42,8 +42,8 @@ public interface ClientAgentExecutor : AutoCloseable {
     public suspend fun cleanupDisconnected()
 
     /**
-     * Attaches the daemon's HTTP transport for ordered remote terminal reporting
-     * (`POST /agent/v1/terminals/{ref}/report`).
+     * Attaches the daemon's authenticated HTTP transport for terminal reports and file transfers.
+     * Executors that wrap another executor should forward this call to their delegate.
      */
     public fun attachTerminalReportHttpClient(
         httpClient: HttpClient,

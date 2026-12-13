@@ -38,9 +38,9 @@ internal suspend fun <R> withTrackOneCloudTestDaemon(
             operation: EnvironmentOperation,
             injectedEnv: Map<String, String>,
         ): EnvironmentOperationResult = handleOperation(operation) ?: when (operation) {
-            is EnvironmentOperation.ValidateDirectory -> {
+            is EnvironmentOperation.StatFile -> {
                 val accepted = acceptsDirectory(operation.path)
-                EnvironmentOperationResult.DirectoryValidation(accepted, operation.path.takeIf { accepted })
+                if (accepted) fixtureDirectoryStat(operation.path) else fixtureMissingStat(operation.path)
             }
             is EnvironmentOperation.ScanEnvironmentContext -> {
                 check(acceptsDirectory(operation.workingDirectory))
@@ -64,6 +64,7 @@ internal suspend fun <R> withTrackOneCloudTestDaemon(
         ),
         executor = executor,
         httpClient = httpClient,
+        protocolVersion = CloudBackendBuildInfo.version,
     )
     try {
         daemon.start()

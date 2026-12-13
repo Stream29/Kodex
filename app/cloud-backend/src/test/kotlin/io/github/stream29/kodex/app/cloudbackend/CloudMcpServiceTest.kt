@@ -275,6 +275,7 @@ private class StdioControlTestRig {
             tokenId = "unused",
             generation = ConnectionGeneration(generation),
             capabilities = EnvironmentCapabilities(mcpStdio = supported),
+            kodexHome = FixtureKodexHome,
             wsSession = Proxy.newProxyInstance(
                 DefaultWebSocketServerSession::class.java.classLoader,
                 arrayOf(DefaultWebSocketServerSession::class.java),

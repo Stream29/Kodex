@@ -79,7 +79,7 @@ class UnifiedApplicationViewModelTest {
         val inventory = testEnvironment().apply {
             value += value.single().copy(environmentId = EnvironmentId("env-2"), displayName = "Remote")
         }
-        val opens = mutableListOf<Triple<String, String, String>>()
+        val opens = mutableListOf<Triple<String, String, String?>>()
         val vm = createApplicationViewModel(
             sessions = registry,
             newSessionFactory = DefaultNewSessionViewModelFactory(
@@ -90,8 +90,8 @@ class UnifiedApplicationViewModelTest {
             createDirectoryPicker = { path, envId -> FakeDirectoryPicker(path, envId) },
             newSessionArguments = NewSessionViewModelArguments(),
             ownerScope = backgroundScope,
-            workspaceFilesPort = FakeWorkspaceFilesPort(open = { envId, rootDir, path ->
-                opens += Triple(envId, rootDir, path)
+            workspaceFilesPort = FakeWorkspaceFilesPort(open = { envId, path, workingDirectory ->
+                opens += Triple(envId, path, workingDirectory)
                 WorkspaceOpenLocalResult(true, "Launcher accepted")
             }),
         )
@@ -130,7 +130,7 @@ class UnifiedApplicationViewModelTest {
             assertEquals(WorkspaceFileTarget("env-1", "Local", "/repo", "/repo/page.html"), pinned.target)
             assertEquals(DocumentPreviewMode.Raw, pinned.documentMode)
             assertTrue(assertIs<WorkspaceOpenLocalState.Finished>(pinned.openLocalState).result.started)
-            assertEquals(listOf(Triple("env-1", "/repo", "/repo/page.html")), opens)
+            assertEquals(listOf(Triple<String, String, String?>("env-1", "/repo/page.html", null)), opens)
 
             preview.openReview(second, "Second session", "Remote", "Turn 4", listOf(WorkspaceReviewPatch("file", emptyList())))
             val review = assertIs<WorkspacePreviewState.Review>(preview.state.value)

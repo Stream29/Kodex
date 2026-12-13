@@ -251,6 +251,7 @@ private class McpFixture(
                     allowInsecureLoopback = true,
                 ),
                 httpClient = httpClient,
+                protocolVersion = CloudBackendBuildInfo.version,
             )
             try {
                 daemon.start()
@@ -318,6 +319,7 @@ private suspend fun withMcpFixture(
             val daemon = ClientAgentDaemon(
                 ClientAgentConfig(baseHttp, aToken.plaintextToken, EnvironmentA, "Environment A", allowInsecureLoopback = true),
                 httpClient = httpClient,
+                protocolVersion = CloudBackendBuildInfo.version,
             )
             try {
                 daemon.start()

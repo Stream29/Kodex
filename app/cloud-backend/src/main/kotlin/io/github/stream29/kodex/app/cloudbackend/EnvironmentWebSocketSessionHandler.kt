@@ -13,7 +13,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
-import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
@@ -30,6 +29,7 @@ import io.ktor.util.reflect.typeInfo
 import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
+import io.ktor.websocket.readText
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -44,6 +44,9 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.SerializationException
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
 import kotlin.time.Instant
 
 private val wsSessionLogger = KotlinLogging.logger {}
@@ -60,6 +63,7 @@ internal class LiveAgentSession(
     val tokenId: String,
     val generation: ConnectionGeneration,
     val capabilities: EnvironmentCapabilities,
+    val kodexHome: String,
     val wsSession: DefaultWebSocketServerSession,
     val outgoing: Channel<EnvironmentControlFrame> = Channel(capacity = OutgoingChannelCapacity),
     @Volatile var lastActivityEpochMillis: Long,
@@ -104,6 +108,16 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
         return
     }
     val wsConverter = session.converter ?: DefaultEnvironmentWsConverter
+    val expectedProtocolVersion = CloudBackendBuildInfo.version
+    val legacyVersion = legacyAgentProtocolVersion(firstFrame)
+    if (legacyVersion != null) {
+        sendHandshakeRejection(
+            session,
+            HandshakeErrorCode.UNSUPPORTED_PROTOCOL,
+            unsupportedProtocolMessage(legacyVersion.toString(), expectedProtocolVersion),
+        )
+        return
+    }
     val decodedFirst = try {
         wsConverter.deserialize<EnvironmentControlFrame>(firstFrame)
     } catch (cancelled: CancellationException) {
@@ -140,17 +154,18 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
                 token = tokenContext,
                 backendInstanceId = backendInstanceId,
                 isEnvironmentRevoked = isRevoked,
+                expectedProtocolVersion = expectedProtocolVersion,
             )
             if (rejection != null) {
                 sendHandshakeRejection(
                     session = session,
                     code = rejection,
-                    message = handshakeRejectionMessage(rejection, hello, backendInstanceId),
+                    message = handshakeRejectionMessage(rejection, hello, backendInstanceId, expectedProtocolVersion),
                 )
                 return@withLock null
             }
 
-            val capabilities = if (hello.protocolVersion >= 4) hello.capabilities else hello.capabilities.copy(agyAcp = false)
+            val capabilities = hello.capabilities
             withContext(tokenStore.ioDispatcher) {
                 tokenStore.upsertEnvironment(
                     environmentId = hello.environmentId,
@@ -183,7 +198,7 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
                 allocateNextGenerationLocked(hello.environmentId)
             }
             val welcome = EnvironmentControlFrame.BackendWelcome(
-                protocolVersion = hello.protocolVersion,
+                protocolVersion = expectedProtocolVersion,
                 backendInstanceId = backendInstanceId,
                 environmentId = hello.environmentId,
                 connectionGeneration = nextGeneration,
@@ -209,6 +224,7 @@ internal suspend fun EnvironmentConnectionHub.runAgentWebSocketSession(
                 tokenId = tokenContext.tokenId,
                 generation = nextGeneration,
                 capabilities = capabilities,
+                kodexHome = hello.kodexHome,
                 wsSession = session,
                 lastActivityEpochMillis = nowMs,
                 sessionJob = loopJob,
@@ -534,13 +550,28 @@ private suspend fun DefaultWebSocketServerSession.sendOutboundControlFrame(frame
     }
 }
 
+private fun legacyAgentProtocolVersion(frame: Frame.Text): Int? {
+    val body = try {
+        EnvironmentControlJson.parseToJsonElement(frame.readText()) as? JsonObject
+    } catch (_: SerializationException) {
+        null
+    } ?: return null
+    if ((body["frame_type"] as? JsonPrimitive)?.content != "agent_hello") return null
+    val version = body["protocolVersion"] as? JsonPrimitive ?: return null
+    return if (version.isString) null else version.intOrNull
+}
+
+private fun unsupportedProtocolMessage(actual: String, expected: String): String =
+    "Unsupported EnvironmentControlProtocol version $actual; expected $expected."
+
 private fun handshakeRejectionMessage(
     code: HandshakeErrorCode,
     hello: EnvironmentControlFrame.AgentHello,
     backendInstanceId: BackendInstanceId,
+    expectedProtocolVersion: String,
 ): String = when (code) {
     HandshakeErrorCode.UNSUPPORTED_PROTOCOL ->
-        "Unsupported EnvironmentControlProtocol version ${hello.protocolVersion}; expected $EnvironmentControlProtocolVersion."
+        unsupportedProtocolMessage(hello.protocolVersion, expectedProtocolVersion)
     HandshakeErrorCode.BACKEND_INSTANCE_MISMATCH ->
         "BackendInstanceId mismatch: expected '${hello.expectedBackendInstanceId}', actual '$backendInstanceId'."
     HandshakeErrorCode.UNAUTHORIZED ->
@@ -552,5 +583,5 @@ private fun handshakeRejectionMessage(
     HandshakeErrorCode.ENVIRONMENT_MISMATCH ->
         "Token is not bound to requested environment '${hello.environmentId}'."
     HandshakeErrorCode.INVALID_HELLO ->
-        "Invalid agent_hello payload (displayName and hostname must be non-blank)."
+        "Invalid agent_hello payload (displayName, hostname, and kodexHome must be valid)."
 }

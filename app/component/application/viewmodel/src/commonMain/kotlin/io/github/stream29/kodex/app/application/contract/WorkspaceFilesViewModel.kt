@@ -73,7 +73,7 @@ internal class WorkspaceFilesViewModelImpl(
         publish(path, WorkspaceDirectoryState.Loading)
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val result = try {
-                WorkspaceDirectoryState.Loaded(port.listEntries(location.environmentId, location.rootDirectory, path))
+                WorkspaceDirectoryState.Loaded(port.listEntries(location.environmentId, path))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {

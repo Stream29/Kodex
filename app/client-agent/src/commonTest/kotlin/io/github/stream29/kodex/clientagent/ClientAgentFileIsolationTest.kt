@@ -4,12 +4,11 @@ import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome.Succeeded
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.DirectoryEntries
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileStat
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.LocalFileOpened
-import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.WorkspaceDirectoryListing
-import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.WorkspaceFileContent
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.OsPlatform
-import io.github.stream29.kodex.env.protocol.WorkspaceFilePreviewKind
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.runBlocking
@@ -18,7 +17,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 
-class WorkspaceFilesDualDaemonTest {
+class ClientAgentFileIsolationTest {
     @Test
     fun sameVirtualPathsDispatchToOnlyTheSelectedDaemon(): Unit = runBlocking {
         val temp = createTempTestDirectory("workspace-dual-daemon")
@@ -45,7 +44,7 @@ class WorkspaceFilesDualDaemonTest {
                     userHomeOverride = null,
                     defaultWorkingDirectory = null,
                     virtualRootDirectory = virtualRoot,
-                    openWorkspaceFile = {
+                    openFile = {
                         opened.complete(it)
                         LocalFileOpened(true)
                     },
@@ -61,6 +60,7 @@ class WorkspaceFilesDualDaemonTest {
                             allowInsecureLoopback = true,
                         ),
                         executor = executor,
+                        protocolVersion = TestDaemonProtocolVersion,
                     )
                     try {
                         daemon.start()
@@ -83,23 +83,22 @@ class WorkspaceFilesDualDaemonTest {
                     for ((id, file, opened) in environments) {
                         val label = if (id == linuxId) "linux" else "windows"
                         val listCall = ExecutionCallId("$label-list")
-                        server.dispatch(id, listCall, EnvironmentOperation.ListWorkspaceEntries(rootLogical, rootLogical))
-                        val listing = assertIs<WorkspaceDirectoryListing>(
+                        server.dispatch(id, listCall, EnvironmentOperation.ListDirectory(rootLogical))
+                        val listing = assertIs<DirectoryEntries>(
                             assertIs<Succeeded>(server.awaitResult(listCall).outcome).result,
                         )
                         assertEquals(listOf("index.html", "$label.txt"), listing.entries.map { it.name })
-                        assertEquals(if (id == linuxId) rootLogical else "\\workspace\\app", listing.rootDirectory)
+                        assertEquals(if (id == linuxId) rootLogical else "\\workspace\\app", listing.canonicalPath)
 
-                        val readCall = ExecutionCallId("$label-read")
-                        server.dispatch(id, readCall, EnvironmentOperation.ReadWorkspaceFile(rootLogical, fileLogical))
-                        val content = assertIs<WorkspaceFileContent>(
-                            assertIs<Succeeded>(server.awaitResult(readCall).outcome).result,
+                        val statCall = ExecutionCallId("$label-stat")
+                        server.dispatch(id, statCall, EnvironmentOperation.StatFile(fileLogical, includeSha256 = true))
+                        val stat = assertIs<FileStat>(
+                            assertIs<Succeeded>(server.awaitResult(statCall).outcome).result,
                         )
-                        assertEquals(WorkspaceFilePreviewKind.Html, content.kind)
-                        assertEquals("<h1>$label</h1>", content.textContent)
+                        assertEquals(fs.fileSha256(file), stat.sha256)
 
                         val openCall = ExecutionCallId("$label-open")
-                        server.dispatch(id, openCall, EnvironmentOperation.OpenWorkspaceFileLocally(rootLogical, fileLogical))
+                        server.dispatch(id, openCall, EnvironmentOperation.OpenFileLocally(fileLogical))
                         assertEquals(LocalFileOpened(true), assertIs<Succeeded>(server.awaitResult(openCall).outcome).result)
                         assertEquals(file, opened.await())
                         if (id == linuxId) assertEquals(false, windowsOpened.isCompleted)

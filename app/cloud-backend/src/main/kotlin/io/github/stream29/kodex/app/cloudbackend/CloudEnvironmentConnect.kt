@@ -79,7 +79,7 @@ internal object CloudBackendBuildInfo {
         val fromPackage = CloudBackendServerConfig::class.java.`package`?.implementationVersion
             ?.trim()
             ?.takeIf { it.isNotBlank() }
-        fromResource ?: fromPackage ?: "0.9.1"
+        checkNotNull(fromResource ?: fromPackage) { "Kodex backend version metadata is missing." }
     }
 }
 

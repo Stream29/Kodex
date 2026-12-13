@@ -1,77 +1,33 @@
-package io.github.stream29.kodex.clientagent
+package io.github.stream29.kodex.app.cloudbackend
 
-import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.WorkspaceFileContent
-import io.github.stream29.kodex.env.protocol.WorkspaceFilePreviewKind
+import io.github.stream29.kodex.rpc.models.WorkspaceFileKind
+import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
 import io.github.stream29.kodex.utils.images.InvalidImageException
 import io.github.stream29.kodex.utils.images.detectImageInfo
 import io.github.stream29.kodex.utils.images.detectRawMediaMimeType
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
-import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineRawSource
-import kotlinx.io.Buffer
-import kotlinx.io.readByteArray
 import kotlin.io.encoding.Base64
 
-private const val WorkspaceMaxBytes = 2L * 1024 * 1024
+internal const val WorkspacePreviewMaxBytes = 2L * 1024 * 1024
 private const val WorkspaceTextMaxBytes = 512L * 1024
 private const val WorkspaceImageMaxSide = 4096
 private const val WorkspaceImageMaxPixels = 16_777_216L
-private const val SniffBytes = 12L
 private const val BinaryMime = "application/octet-stream"
 
-internal suspend fun readWorkspaceFilePreview(
-    fileSystem: CoroutineFileSystem,
-    file: ResolvedEnvironmentPath,
-    fileName: String,
-    size: Long,
-    requestedLimit: Long,
-): WorkspaceFileContent {
-    val extension = fileName.substringAfterLast('.', "").lowercase()
+internal fun workspaceFilePreview(path: String, bytes: ByteArray, sha256: String, maxBytes: Long): WorkspaceFileReadResult {
+    val extension = path.workspaceExtension()
     val textMime = workspaceTextMime(extension)
     val imageMime = workspaceImageMime(extension)
     val fontMime = workspaceFontMime(extension)
-    val guessedMime = textMime ?: imageMime ?: fontMime ?: BinaryMime
-    val hardLimit = minOf(requestedLimit, WorkspaceMaxBytes)
-    val textLimit = minOf(hardLimit, WorkspaceTextMaxBytes)
-    val metadataLimit = if (textMime != null) textLimit else hardLimit
-    if (size > metadataLimit) return tooLarge(file.logical, guessedMime, size, metadataLimit)
-
-    return fileSystem.useSource(file.physical) { source ->
-        val prefix = source.readWorkspacePrefix(minOf(SniffBytes, metadataLimit + 1))
-        val detectedMedia = prefix.detectRawMediaMimeType()
-        val detectedFont = prefix.detectWorkspaceFontMime()
-        val limit = if (textMime != null || (detectedMedia == null && detectedFont == null)) textLimit else hardLimit
-        val mime = detectedMedia ?: detectedFont ?: guessedMime
-        if (size > limit || prefix.size > limit) {
-            return@useSource tooLarge(file.logical, mime, maxOf(size, prefix.size.toLong()), limit)
-        }
-        val bytes = prefix + source.readWorkspacePrefix(limit + 1 - prefix.size)
-        if (bytes.size > limit) return@useSource tooLarge(file.logical, mime, maxOf(size, bytes.size.toLong()), limit)
-        classifyWorkspaceFile(file.logical, bytes, extension, textMime, imageMime, fontMime, detectedMedia, detectedFont)
-    }
-}
-
-/** Unlike readBytes(maxByteCount), this leaves further bytes unread instead of requiring EOF. */
-private suspend fun CoroutineRawSource.readWorkspacePrefix(maxBytes: Long): ByteArray {
-    val buffer = Buffer()
-    while (buffer.size < maxBytes) {
-        if (readAtMostTo(buffer, minOf(8192L, maxBytes - buffer.size)) == -1L) break
-    }
-    return buffer.readByteArray()
-}
-
-private fun classifyWorkspaceFile(
-    path: String,
-    bytes: ByteArray,
-    extension: String,
-    textMime: String?,
-    imageMime: String?,
-    fontMime: String?,
-    detectedMedia: String?,
-    detectedFont: String?,
-): WorkspaceFileContent {
+    val detectedMedia = bytes.detectRawMediaMimeType()
+    val detectedFont = bytes.detectWorkspaceFontMime()
+    val textLimit = minOf(maxBytes, WorkspaceTextMaxBytes)
+    val limit = if (textMime != null || (detectedMedia == null && detectedFont == null)) textLimit else maxBytes
+    val mime = detectedMedia ?: detectedFont ?: textMime ?: imageMime ?: fontMime ?: BinaryMime
     val size = bytes.size.toLong()
+    if (size > limit) return tooLarge(path, mime, size, limit).copy(contentSha256 = sha256)
+
     fun unsupported(reason: String, mime: String = BinaryMime) =
-        WorkspaceFileContent(path, mime, WorkspaceFilePreviewKind.UnsupportedBinary, size, reason = reason)
+        WorkspaceFileReadResult(path, mime, WorkspaceFileKind.UnsupportedBinary, size, reason = reason, contentSha256 = sha256)
 
     if (imageMime != null || detectedMedia?.startsWith("image/") == true) {
         if (detectedMedia?.startsWith("image/") != true || (imageMime != null && detectedMedia != imageMime) ||
@@ -85,21 +41,24 @@ private fun classifyWorkspaceFile(
         if (width > WorkspaceImageMaxSide || height > WorkspaceImageMaxSide ||
             width.toLong() * height > WorkspaceImageMaxPixels
         ) {
-            return WorkspaceFileContent(
-                path, detectedMedia, WorkspaceFilePreviewKind.TooLarge, size, imageWidth = width, imageHeight = height,
+            return WorkspaceFileReadResult(
+                path, detectedMedia, WorkspaceFileKind.TooLarge, size, imageWidth = width, imageHeight = height,
                 reason = "Image exceeds the ${WorkspaceImageMaxSide}×$WorkspaceImageMaxSide preview limit.",
+                contentSha256 = sha256,
             )
         }
-        return WorkspaceFileContent(
-            path, detectedMedia, WorkspaceFilePreviewKind.Image, size, dataBase64 = Base64.encode(bytes),
-            imageWidth = width, imageHeight = height,
+        return WorkspaceFileReadResult(
+            path, detectedMedia, WorkspaceFileKind.Image, size, dataBase64 = Base64.encode(bytes),
+            imageWidth = width, imageHeight = height, contentSha256 = sha256,
         )
     }
     if (fontMime != null || detectedFont != null) {
         if (fontMime == null || fontMime != detectedFont || bytes.size < 12) {
             return unsupported("Web font signature does not match the file type.")
         }
-        return WorkspaceFileContent(path, fontMime, WorkspaceFilePreviewKind.Text, size, dataBase64 = Base64.encode(bytes))
+        return WorkspaceFileReadResult(
+            path, fontMime, WorkspaceFileKind.Text, size, dataBase64 = Base64.encode(bytes), contentSha256 = sha256,
+        )
     }
     if (detectedMedia != null || 0.toByte() in bytes) {
         return unsupported("Binary files of this type cannot be previewed.", detectedMedia ?: BinaryMime)
@@ -110,15 +69,22 @@ private fun classifyWorkspaceFile(
         return unsupported("File is not valid UTF-8.")
     }
     val kind = when (extension) {
-        "md", "markdown" -> WorkspaceFilePreviewKind.Markdown
-        "html", "htm" -> WorkspaceFilePreviewKind.Html
-        else -> WorkspaceFilePreviewKind.Text
+        "md", "markdown" -> WorkspaceFileKind.Markdown
+        "html", "htm" -> WorkspaceFileKind.Html
+        else -> WorkspaceFileKind.Text
     }
-    return WorkspaceFileContent(path, textMime ?: "text/plain", kind, size, textContent = text)
+    return WorkspaceFileReadResult(path, textMime ?: "text/plain", kind, size, textContent = text, contentSha256 = sha256)
 }
 
+internal fun workspaceFileTooLarge(path: String, size: Long, limit: Long): WorkspaceFileReadResult {
+    val extension = path.workspaceExtension()
+    return tooLarge(path, workspaceTextMime(extension) ?: workspaceImageMime(extension) ?: workspaceFontMime(extension) ?: BinaryMime, size, limit)
+}
+
+private fun String.workspaceExtension(): String = substringAfterLast('/').substringAfterLast('\\').substringAfterLast('.', "").lowercase()
+
 private fun tooLarge(path: String, mime: String, size: Long, limit: Long) =
-    WorkspaceFileContent(path, mime, WorkspaceFilePreviewKind.TooLarge, size, reason = "File exceeds the $limit-byte preview limit.")
+    WorkspaceFileReadResult(path, mime, WorkspaceFileKind.TooLarge, size, reason = "File exceeds the $limit-byte preview limit.")
 
 private fun workspaceTextMime(extension: String): String? = when (extension) {
     "md", "markdown" -> "text/markdown"

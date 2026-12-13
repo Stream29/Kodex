@@ -4,15 +4,13 @@ import io.github.stream29.kodex.backend.http.BusinessEffect
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
-import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.RemoteCallState
-import io.github.stream29.kodex.env.protocol.WorkspaceEntryKind as DaemonEntryKind
-import io.github.stream29.kodex.env.protocol.WorkspaceFilePreviewKind
+import io.github.stream29.kodex.env.protocol.FileKind
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileReadOutcome
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesQuery
 import io.github.stream29.kodex.rpc.models.WorkspaceEntriesResult
 import io.github.stream29.kodex.rpc.models.WorkspaceEntry
 import io.github.stream29.kodex.rpc.models.WorkspaceEntryKind
-import io.github.stream29.kodex.rpc.models.WorkspaceFileKind
 import io.github.stream29.kodex.rpc.models.WorkspaceFileOpenLocalResult
 import io.github.stream29.kodex.rpc.models.WorkspaceFileQuery
 import io.github.stream29.kodex.rpc.models.WorkspaceFileReadResult
@@ -22,20 +20,20 @@ internal class CloudWorkspaceFiles(
     private val currentHub: () -> EnvironmentConnectionHub?,
 ) : BackendWorkspaceFiles {
     override suspend fun listWorkspaceEntries(query: WorkspaceEntriesQuery): WorkspaceEntriesResult {
-        val listing = gateway(query.environmentId).listWorkspaceEntries(
-            EnvironmentOperation.ListWorkspaceEntries(query.rootDirectory, query.directory, query.maxEntries),
+        val listing = gateway(query.environmentId).listDirectory(
+            EnvironmentOperation.ListDirectory(query.directory, query.workingDirectory, maxEntries = query.maxEntries),
         ).requireValue()
         return WorkspaceEntriesResult(
-            rootDirectory = listing.rootDirectory,
-            directory = listing.directory,
+            directory = listing.canonicalPath,
+            parentPath = listing.parentPath,
             entries = listing.entries.map {
                 WorkspaceEntry(
                     name = it.name,
                     path = it.path,
                     kind = when (it.kind) {
-                        DaemonEntryKind.Directory -> WorkspaceEntryKind.Directory
-                        DaemonEntryKind.File -> WorkspaceEntryKind.File
-                        DaemonEntryKind.Other -> WorkspaceEntryKind.Other
+                        FileKind.Directory -> WorkspaceEntryKind.Directory
+                        FileKind.File -> WorkspaceEntryKind.File
+                        FileKind.Other -> WorkspaceEntryKind.Other
                     },
                     sizeBytes = it.sizeBytes,
                     isSymlink = it.isSymlink,
@@ -48,32 +46,23 @@ internal class CloudWorkspaceFiles(
     }
 
     override suspend fun readWorkspaceFile(query: WorkspaceFileQuery): WorkspaceFileReadResult {
-        val file = gateway(query.environmentId).readWorkspaceFile(
-            EnvironmentOperation.ReadWorkspaceFile(query.rootDirectory, query.path, query.maxBytes),
-        ).requireValue()
-        return WorkspaceFileReadResult(
-            canonicalPath = file.canonicalPath,
-            mimeType = file.mimeType,
-            kind = when (file.kind) {
-                WorkspaceFilePreviewKind.Text -> WorkspaceFileKind.Text
-                WorkspaceFilePreviewKind.Markdown -> WorkspaceFileKind.Markdown
-                WorkspaceFilePreviewKind.Html -> WorkspaceFileKind.Html
-                WorkspaceFilePreviewKind.Image -> WorkspaceFileKind.Image
-                WorkspaceFilePreviewKind.TooLarge -> WorkspaceFileKind.TooLarge
-                WorkspaceFilePreviewKind.UnsupportedBinary -> WorkspaceFileKind.UnsupportedBinary
-            },
-            sizeBytes = file.sizeBytes,
-            textContent = file.textContent,
-            dataBase64 = file.dataBase64,
-            imageWidth = file.imageWidth,
-            imageHeight = file.imageHeight,
-            reason = file.reason,
-        )
+        if (query.maxBytes <= 0) rejectBusiness(BusinessErrorCode.INVALID_REQUEST, "Preview byte limit must be positive.")
+        val limit = minOf(query.maxBytes, WorkspacePreviewMaxBytes)
+        val file = gateway(query.environmentId).readFileBytes(query.path, limit, query.workingDirectory).requireValue()
+        return when (val outcome = file.outcome) {
+            is FileReadOutcome.Completed ->
+                workspaceFilePreview(outcome.stat.canonicalPath, checkNotNull(file.bytes), outcome.sha256, limit)
+            is FileReadOutcome.TooLarge -> workspaceFileTooLarge(
+                outcome.stat.canonicalPath, checkNotNull(outcome.stat.sizeBytes), limit,
+            )
+            is FileReadOutcome.RevisionMismatch ->
+                rejectBusiness(BusinessErrorCode.INTERNAL, "Daemon rejected an unconditional file read.")
+        }
     }
 
     override suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult {
-        val opened = gateway(query.environmentId).openWorkspaceFileLocally(
-            EnvironmentOperation.OpenWorkspaceFileLocally(query.rootDirectory, query.path),
+        val opened = gateway(query.environmentId).openFileLocally(
+            EnvironmentOperation.OpenFileLocally(query.path, query.workingDirectory),
         ).requireValue(sideEffecting = true)
         return WorkspaceFileOpenLocalResult(opened.started, opened.message)
     }
@@ -89,7 +78,7 @@ internal class CloudWorkspaceFiles(
     }
 }
 
-private fun <T : EnvironmentOperationResult> RemoteExecutionResult<T>.requireValue(sideEffecting: Boolean = false): T =
+private fun <T> RemoteExecutionResult<T>.requireValue(sideEffecting: Boolean = false): T =
     when (this) {
         is RemoteExecutionResult.Success -> value
         is RemoteExecutionResult.Failure -> {

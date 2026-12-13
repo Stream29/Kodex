@@ -14,7 +14,6 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
-import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class DualEnvironmentIsolationTest {
@@ -101,6 +100,7 @@ class DualEnvironmentIsolationTest {
                     allowInsecureLoopback = true,
                 ),
                 executor = linuxExecutor,
+                protocolVersion = TestDaemonProtocolVersion,
             )
             val daemonWin = ClientAgentDaemon(
                 config = ClientAgentConfig(
@@ -112,6 +112,7 @@ class DualEnvironmentIsolationTest {
                     allowInsecureLoopback = true,
                 ),
                 executor = winExecutor,
+                protocolVersion = TestDaemonProtocolVersion,
             )
 
             daemonLinux.start()
@@ -214,6 +215,7 @@ class DualEnvironmentIsolationTest {
                     allowInsecureLoopback = true,
                 ),
                 executor = linuxExecutor,
+                protocolVersion = TestDaemonProtocolVersion,
             )
             val daemonWin = ClientAgentDaemon(
                 config = ClientAgentConfig(
@@ -225,6 +227,7 @@ class DualEnvironmentIsolationTest {
                     allowInsecureLoopback = true,
                 ),
                 executor = winExecutor,
+                protocolVersion = TestDaemonProtocolVersion,
             )
 
             daemonLinux.start()
@@ -236,49 +239,49 @@ class DualEnvironmentIsolationTest {
                 // Linux validates exact case, rejects mismatched case.
                 val linuxValidCall = ExecutionCallId("val-linux-ok")
                 val linuxWrongCaseCall = ExecutionCallId("val-linux-case")
-                server.dispatch(envLinux, linuxValidCall, EnvironmentOperation.ValidateDirectory("/workspace//./app"))
-                server.dispatch(envLinux, linuxWrongCaseCall, EnvironmentOperation.ValidateDirectory("/workspace/APP"))
+                server.dispatch(envLinux, linuxValidCall, EnvironmentOperation.StatFile("/workspace//./app"))
+                server.dispatch(envLinux, linuxWrongCaseCall, EnvironmentOperation.StatFile("/workspace/APP"))
 
-                val linuxValid = assertIs<EnvironmentOperationResult.DirectoryValidation>(
+                val linuxValid = assertIs<EnvironmentOperationResult.FileStat>(
                     assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(linuxValidCall).outcome).result,
                 )
-                assertTrue(linuxValid.valid)
+                assertTrue(linuxValid.exists)
                 assertEquals("/workspace/app", linuxValid.canonicalPath)
 
-                val linuxWrongCase = assertIs<EnvironmentOperationResult.DirectoryValidation>(
+                val linuxWrongCase = assertIs<EnvironmentOperationResult.FileStat>(
                     assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(linuxWrongCaseCall).outcome).result,
                 )
-                assertFalse(linuxWrongCase.valid)
-                assertNull(linuxWrongCase.canonicalPath)
+                assertFalse(linuxWrongCase.exists)
+                assertEquals("/workspace", linuxWrongCase.nearestExistingAncestor)
 
                 // Windows normalizes drive & slashes and matches case-insensitively!
                 val winValidCall = ExecutionCallId("val-win-ok")
-                server.dispatch(envWin, winValidCall, EnvironmentOperation.ValidateDirectory("c:/WORKSPACE/App"))
-                val winValid = assertIs<EnvironmentOperationResult.DirectoryValidation>(
+                server.dispatch(envWin, winValidCall, EnvironmentOperation.StatFile("c:/WORKSPACE/App"))
+                val winValid = assertIs<EnvironmentOperationResult.FileStat>(
                     assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(winValidCall).outcome).result,
                 )
-                assertTrue(winValid.valid)
+                assertTrue(winValid.exists)
                 assertEquals("C:\\workspace\\app", winValid.canonicalPath)
 
-                // ListDirectories reflects each environment's own filesystem & separator!
+                // Listings reflect each environment's filesystem and separator.
                 val listLinuxCall = ExecutionCallId("list-linux")
                 val listWinCall = ExecutionCallId("list-win")
-                server.dispatch(envLinux, listLinuxCall, EnvironmentOperation.ListDirectories("/workspace/app"))
-                server.dispatch(envWin, listWinCall, EnvironmentOperation.ListDirectories("c:\\workspace\\app"))
+                server.dispatch(envLinux, listLinuxCall, EnvironmentOperation.ListDirectory("/workspace/app", directoriesOnly = true))
+                server.dispatch(envWin, listWinCall, EnvironmentOperation.ListDirectory("c:\\workspace\\app", directoriesOnly = true))
 
-                val listLinux = assertIs<EnvironmentOperationResult.DirectoryListing>(
+                val listLinux = assertIs<EnvironmentOperationResult.DirectoryEntries>(
                     assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(listLinuxCall).outcome).result,
                 )
-                assertEquals("/workspace/app", listLinux.path)
+                assertEquals("/workspace/app", listLinux.canonicalPath)
                 assertEquals("/workspace", listLinux.parentPath)
-                assertEquals(listOf("/workspace/app/alpha", "/workspace/app/beta"), listLinux.entries)
+                assertEquals(listOf("/workspace/app/alpha", "/workspace/app/beta"), listLinux.entries.map { it.path })
 
-                val listWin = assertIs<EnvironmentOperationResult.DirectoryListing>(
+                val listWin = assertIs<EnvironmentOperationResult.DirectoryEntries>(
                     assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(listWinCall).outcome).result,
                 )
-                assertEquals("C:\\workspace\\app", listWin.path)
+                assertEquals("C:\\workspace\\app", listWin.canonicalPath)
                 assertEquals("C:\\workspace", listWin.parentPath)
-                assertEquals(listOf("C:\\workspace\\app\\delta", "C:\\workspace\\app\\gamma"), listWin.entries)
+                assertEquals(listOf("C:\\workspace\\app\\delta", "C:\\workspace\\app\\gamma"), listWin.entries.map { it.path })
             } finally {
                 daemonLinux.shutdown()
                 daemonWin.shutdown()
@@ -313,6 +316,7 @@ class DualEnvironmentIsolationTest {
                     displayName = "Hook Host A",
                     allowInsecureLoopback = true,
                 ),
+                protocolVersion = TestDaemonProtocolVersion,
             )
             val daemonB = ClientAgentDaemon(
                 ClientAgentConfig(
@@ -322,6 +326,7 @@ class DualEnvironmentIsolationTest {
                     displayName = "Hook Host B",
                     allowInsecureLoopback = true,
                 ),
+                protocolVersion = TestDaemonProtocolVersion,
             )
 
             daemonA.start()

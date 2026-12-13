@@ -86,9 +86,11 @@ public expect class ClientAgentDaemon : CoroutineScope, AutoCloseable {
  * When [httpClient] is `null`, the daemon creates and owns a default WebSocket-capable [HttpClient].
  * When a custom [httpClient] is supplied (must have `WebSockets` installed), the caller retains
  * ownership of its lifetime.
+ * The application supplies [protocolVersion] from the same release version as the Backend.
  */
 public expect fun CoroutineScope.ClientAgentDaemon(
     config: ClientAgentConfig,
     executor: ClientAgentExecutor? = null,
     httpClient: HttpClient? = null,
+    protocolVersion: String,
 ): ClientAgentDaemon

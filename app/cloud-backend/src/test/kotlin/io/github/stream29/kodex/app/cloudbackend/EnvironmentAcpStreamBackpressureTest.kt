@@ -18,7 +18,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
-import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
@@ -340,8 +339,8 @@ private fun withBridgePeer(
             withTimeout(30.seconds) {
                 send(Frame.Text(EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(
                     EnvironmentControlFrame.AgentHello(
-                        EnvironmentControlProtocolVersion, hub.backendInstanceId, FixtureEnv,
-                        "ACP fixture", OsPlatform.Linux, "fixture-host", EnvironmentCapabilities(agyAcp = true),
+                        CloudBackendBuildInfo.version, hub.backendInstanceId, FixtureEnv,
+                        "ACP fixture", OsPlatform.Linux, "fixture-host", EnvironmentCapabilities(agyAcp = true), FixtureKodexHome,
                     ),
                 )))
                 val welcome = receiveControl<EnvironmentControlFrame.BackendWelcome>()

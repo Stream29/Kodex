@@ -62,7 +62,7 @@ val offscreenSessionLayoutTest by testSuite {
             override val state = MutableStateFlow(WorkspaceFilesState(
                 WorkspaceFilesLocation("workstation", "Workstation", root),
                 emptySet(),
-                mapOf(root to WorkspaceDirectoryState.Loaded(WorkspaceDirectoryPage(root, root, listOf(entry), false, 1))),
+                mapOf(root to WorkspaceDirectoryState.Loaded(WorkspaceDirectoryPage(root, "/", listOf(entry), false, 1))),
             ))
             override fun toggleDirectory(path: String) = error("Unexpected directory expansion")
             override fun refreshDirectory(path: String) = error("Unexpected directory refresh")

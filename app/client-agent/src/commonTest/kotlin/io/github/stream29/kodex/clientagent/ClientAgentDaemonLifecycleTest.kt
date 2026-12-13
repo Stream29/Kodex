@@ -21,9 +21,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.io.files.Path
-import kotlin.io.encoding.Base64
 import kotlin.test.Test
-import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -63,6 +61,7 @@ class ClientAgentDaemonLifecycleTest {
                     allowInsecureLoopback = true,
                     reconnectDelayMillis = 30_000L,
                 ),
+                protocolVersion = TestDaemonProtocolVersion,
             )
             try {
                 daemon.start()
@@ -100,12 +99,15 @@ class ClientAgentDaemonLifecycleTest {
                 allowInsecureLoopback = true,
                 reconnectDelayMillis = 100L,
             )
-            val daemon = ClientAgentDaemon(config)
+            val daemon = ClientAgentDaemon(this, config, null, null, TestDaemonProtocolVersion, env = { null })
             daemon.start()
 
             val connectedSnapshot = server.awaitConnection(envId, ConnectionGeneration(1L))
             assertEquals("Bearer $token", connectedSnapshot.authorizationHeader)
             assertEquals(envId, connectedSnapshot.hello.environmentId)
+            assertEquals(TestDaemonProtocolVersion, connectedSnapshot.hello.protocolVersion)
+            val defaultHome = ClientAgentPathResolver(currentOsPlatform(), SystemCoroutineFileSystem).resolveKodexHome(null)
+            assertEquals(defaultHome, connectedSnapshot.hello.kodexHome)
             assertEquals("Linux Dev Box", connectedSnapshot.hello.displayName)
             assertEquals(backendId, connectedSnapshot.hello.expectedBackendInstanceId)
             assertTrue(connectedSnapshot.hello.discoveredShells.isNotEmpty(), "Expected host shells in AgentHello")
@@ -127,6 +129,25 @@ class ClientAgentDaemonLifecycleTest {
             assertEquals(ClientAgentSessionState.Closed, daemon.state.value)
         } finally {
             server.close()
+        }
+    }
+
+    @Test
+    fun aWelcomeWithADifferentVersionIsNotAdmitted(): Unit = runBlocking {
+        MockBackendWsServer(welcomeProtocolVersion = "9.9.9-test").use { server ->
+            val daemon = ClientAgentDaemon(
+                this,
+                ClientAgentConfig(server.start(), "test-token", EnvironmentId("mismatched-welcome"), "Mismatch", allowInsecureLoopback = true),
+                null, null, TestDaemonProtocolVersion,
+                createAutoUpdater = { null },
+            )
+            try {
+                daemon.start()
+                val rejected = withTimeout(5_000L) { daemon.state.first { it is ClientAgentSessionState.Rejected } }
+                assertEquals(HandshakeErrorCode.UNSUPPORTED_PROTOCOL, assertIs<ClientAgentSessionState.Rejected>(rejected).code)
+            } finally {
+                daemon.shutdown()
+            }
         }
     }
 
@@ -155,6 +176,7 @@ class ClientAgentDaemonLifecycleTest {
                         allowInsecureLoopback = true,
                         reconnectDelayMillis = 50L,
                     ),
+                    protocolVersion = TestDaemonProtocolVersion,
                 )
                 daemon.start()
 
@@ -212,6 +234,7 @@ class ClientAgentDaemonLifecycleTest {
                     reconnectDelayMillis = 80L,
                 ),
                 executor = countingExecutor,
+                protocolVersion = TestDaemonProtocolVersion,
             )
             daemon.start()
 
@@ -289,6 +312,7 @@ class ClientAgentDaemonLifecycleTest {
                     reconnectDelayMillis = 100L,
                 ),
                 executor = blockingExecutor,
+                protocolVersion = TestDaemonProtocolVersion,
             )
             daemon.start()
             try {
@@ -341,6 +365,7 @@ class ClientAgentDaemonLifecycleTest {
                     allowInsecureLoopback = true,
                     reconnectDelayMillis = 100L,
                 ),
+                protocolVersion = TestDaemonProtocolVersion,
             )
             daemon.start()
             try {
@@ -419,6 +444,7 @@ class ClientAgentDaemonLifecycleTest {
                     displayName = "OneShot Node",
                     allowInsecureLoopback = true,
                 ),
+                protocolVersion = TestDaemonProtocolVersion,
             )
             daemon.start()
             try {
@@ -508,6 +534,7 @@ class ClientAgentDaemonLifecycleTest {
                     displayName = "Env Injection Node",
                     allowInsecureLoopback = true,
                 ),
+                protocolVersion = TestDaemonProtocolVersion,
             )
             daemon.start()
             try {
@@ -573,6 +600,7 @@ class ClientAgentDaemonLifecycleTest {
                     allowInsecureLoopback = true,
                     reconnectDelayMillis = 80L,
                 ),
+                protocolVersion = TestDaemonProtocolVersion,
             )
             daemon.start()
             try {
@@ -678,7 +706,7 @@ class ClientAgentDaemonLifecycleTest {
     }
 
     @Test
-    fun applyPatchAndReadMediaOperateOnRealLocalFilesAndEnforceMaxBytes(): Unit = runBlocking {
+    fun applyPatchAndStatOperateOnRealLocalFiles(): Unit = runBlocking {
         val tempDir = createTempTestDirectory("kodex-agent-fs")
         val envId = EnvironmentId("env-fs-01")
         val server = MockBackendWsServer(heartbeatIntervalMillis = 500L)
@@ -693,6 +721,7 @@ class ClientAgentDaemonLifecycleTest {
                     displayName = "FS Node",
                     allowInsecureLoopback = true,
                 ),
+                protocolVersion = TestDaemonProtocolVersion,
             )
             daemon.start()
             try {
@@ -744,43 +773,21 @@ class ClientAgentDaemonLifecycleTest {
                     SystemCoroutineFileSystem.readString(Path(tempDir, "notes.txt")),
                 )
 
-                val pngBytes = byteArrayOf(
-                    0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
-                    0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
-                )
-                val pngFile = Path(tempDir, "sample.png")
-                SystemCoroutineFileSystem.writeBytes(pngFile, pngBytes)
-
-                val mediaOkCall = ExecutionCallId("call-media-ok")
+                val statCall = ExecutionCallId("call-file-stat")
                 server.dispatch(
                     environmentId = envId,
-                    callId = mediaOkCall,
-                    operation = EnvironmentOperation.ReadMedia(
+                    callId = statCall,
+                    operation = EnvironmentOperation.StatFile(
                         workingDirectory = tempDir.toString(),
-                        path = "sample.png",
-                        maxBytes = 1024L,
+                        path = "notes.txt",
                     ),
                 )
-                val mediaOkOutcome = assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(mediaOkCall).outcome)
-                val mediaRead = assertIs<EnvironmentOperationResult.MediaRead>(mediaOkOutcome.result)
-                assertEquals("image/png", mediaRead.mimeType)
-                assertEquals(pngBytes.size.toLong(), mediaRead.byteSize)
-                assertContentEquals(pngBytes, Base64.decode(mediaRead.dataBase64))
-
-                val mediaTooBigCall = ExecutionCallId("call-media-too-big")
-                server.dispatch(
-                    environmentId = envId,
-                    callId = mediaTooBigCall,
-                    operation = EnvironmentOperation.ReadMedia(
-                        workingDirectory = tempDir.toString(),
-                        path = "sample.png",
-                        maxBytes = 8L,
-                    ),
+                val stat = assertIs<EnvironmentOperationResult.FileStat>(
+                    assertIs<EnvironmentCallOutcome.Succeeded>(server.awaitResult(statCall).outcome).result,
                 )
-                val mediaTooBigOutcome = assertIs<EnvironmentCallOutcome.ToolError>(
-                    server.awaitResult(mediaTooBigCall).outcome,
-                )
-                assertTrue("maxBytes" in mediaTooBigOutcome.message)
+                assertTrue(stat.exists)
+                assertEquals("hello world\nline updated\n".length.toLong(), stat.sizeBytes)
+                assertNull(stat.sha256)
             } finally {
                 daemon.shutdown()
             }

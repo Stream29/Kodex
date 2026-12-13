@@ -113,10 +113,12 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     // Directories & Context Paths
     unary(G.validateDirectory) { _, body -> global.validateDirectory(body) }
     unary(G.listDirectories) { _, body -> global.listDirectories(body) }
+    unary(G.evaluateContextPaths) { _, body -> global.evaluateContextPaths(body) }
+
+    // Use the production route serializers and forward the complete workspace query unchanged.
     unary(G.listWorkspaceEntries) { _, body -> global.listWorkspaceEntries(body) }
     unary(G.readWorkspaceFile) { _, body -> global.readWorkspaceFile(body) }
     unary(G.openWorkspaceFileLocally) { _, body -> global.openWorkspaceFileLocally(body) }
-    unary(G.evaluateContextPaths) { _, body -> global.evaluateContextPaths(body) }
 
     // Settings
     unary(G.getFrontendSettings) { _, _ -> global.getFrontendSettings() }

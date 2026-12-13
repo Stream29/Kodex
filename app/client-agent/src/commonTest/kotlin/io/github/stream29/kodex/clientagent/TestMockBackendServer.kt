@@ -8,7 +8,7 @@ import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.EnvironmentCliManifestPath
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
-import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
+import io.github.stream29.kodex.env.protocol.AgentFileTransferPathPrefix
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
@@ -35,6 +35,7 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.RoutingCall
 import io.ktor.server.routing.get
 import io.ktor.server.routing.post
+import io.ktor.server.routing.put
 import io.ktor.server.routing.routing
 import io.ktor.server.websocket.DefaultWebSocketServerSession
 import io.ktor.server.websocket.WebSockets
@@ -52,6 +53,8 @@ import kotlinx.io.files.Path
 import kotlinx.io.files.SystemTemporaryDirectory
 import kotlin.io.encoding.Base64
 import kotlin.random.Random
+
+internal const val TestDaemonProtocolVersion = "1.2.3-test"
 
 internal data class ConnectedAgentSnapshot(
     val environmentId: EnvironmentId,
@@ -84,6 +87,9 @@ internal class MockBackendWsServer(
     val deadTimeoutMillis: Long = 10_000L,
     private val manifestHandler: (suspend (RoutingCall) -> Unit)? = null,
     private val httpUpgradeRejection: HttpStatusCode? = null,
+    private val welcomeProtocolVersion: String = TestDaemonProtocolVersion,
+    private val getFile: (suspend (RoutingCall) -> Unit)? = null,
+    private val putFile: (suspend (RoutingCall) -> Unit)? = null,
     private val handshakeDecider: (
         authorizationHeader: String?,
         hello: EnvironmentControlFrame.AgentHello,
@@ -105,6 +111,8 @@ internal class MockBackendWsServer(
             maxFrameSize = 32L * 1024L * 1024L
         }
         routing {
+            if (getFile != null) get("$AgentFileTransferPathPrefix/{transferId}") { getFile.invoke(call) }
+            if (putFile != null) put("$AgentFileTransferPathPrefix/{transferId}") { putFile.invoke(call) }
             if (manifestHandler != null) {
                 get(EnvironmentCliManifestPath) { manifestHandler.invoke(call) }
             }
@@ -199,7 +207,7 @@ internal class MockBackendWsServer(
                 }
 
                 val welcome = EnvironmentControlFrame.BackendWelcome(
-                    protocolVersion = EnvironmentControlProtocolVersion,
+                    protocolVersion = welcomeProtocolVersion,
                     backendInstanceId = backendInstanceId,
                     environmentId = hello.environmentId,
                     connectionGeneration = generation,

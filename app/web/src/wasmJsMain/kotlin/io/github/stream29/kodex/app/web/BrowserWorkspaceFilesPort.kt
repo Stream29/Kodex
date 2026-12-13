@@ -16,14 +16,14 @@ import io.github.stream29.kodex.rpc.models.WorkspaceFileQuery
 internal class BrowserWorkspaceFilesPort(private val global: GlobalBusiness) : WorkspaceFilesPort {
     override suspend fun listEntries(
         environmentId: String,
-        rootDirectory: String,
         directory: String,
+        workingDirectory: String?,
         maxEntries: Int,
     ): WorkspaceDirectoryPage {
-        val listing = global.listWorkspaceEntries(WorkspaceEntriesQuery(environmentId, rootDirectory, directory, maxEntries))
+        val listing = global.listWorkspaceEntries(WorkspaceEntriesQuery(environmentId, directory, workingDirectory, maxEntries))
         return WorkspaceDirectoryPage(
-            rootDirectory = listing.rootDirectory,
             directory = listing.directory,
+            parentPath = listing.parentPath,
             entries = listing.entries.map { entry ->
                 WorkspaceEntry(
                     name = entry.name,
@@ -45,11 +45,11 @@ internal class BrowserWorkspaceFilesPort(private val global: GlobalBusiness) : W
 
     override suspend fun readFile(
         environmentId: String,
-        rootDirectory: String,
         path: String,
+        workingDirectory: String?,
         maxBytes: Long?,
     ): WorkspaceFilePayload {
-        val target = WorkspaceFileQuery(environmentId, rootDirectory, path)
+        val target = WorkspaceFileQuery(environmentId, path, workingDirectory)
         val file = global.readWorkspaceFile(if (maxBytes == null) target else target.copy(maxBytes = maxBytes))
         return WorkspaceFilePayload(
             canonicalPath = file.canonicalPath,
@@ -68,15 +68,16 @@ internal class BrowserWorkspaceFilesPort(private val global: GlobalBusiness) : W
             imageWidth = file.imageWidth,
             imageHeight = file.imageHeight,
             reason = file.reason,
+            contentSha256 = file.contentSha256,
         )
     }
 
     override suspend fun openLocally(
         environmentId: String,
-        rootDirectory: String,
         path: String,
+        workingDirectory: String?,
     ): WorkspaceOpenLocalResult {
-        val result = global.openWorkspaceFileLocally(WorkspaceFileQuery(environmentId, rootDirectory, path))
+        val result = global.openWorkspaceFileLocally(WorkspaceFileQuery(environmentId, path, workingDirectory))
         return WorkspaceOpenLocalResult(started = result.started, message = result.message)
     }
 }

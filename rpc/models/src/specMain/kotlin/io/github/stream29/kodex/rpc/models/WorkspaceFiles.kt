@@ -2,23 +2,23 @@ package io.github.stream29.kodex.rpc.models
 
 import kotlinx.serialization.Serializable
 
-/** Lists one directory inside the selected root, using paths on exactly [environmentId]. */
+/** Lists [directory] on exactly [environmentId]; relative paths use [workingDirectory] when supplied. */
 @Serializable
 public data class WorkspaceEntriesQuery(
     public val environmentId: String,
-    public val rootDirectory: String,
     public val directory: String,
+    public val workingDirectory: String? = null,
     public val maxEntries: Int = 500,
 )
 
-/** The daemon's canonical root and directory, with directories first and names sorted case-insensitively. */
+/** Canonical directory and its parent, with directories first and names sorted case-insensitively. */
 @Serializable
 public data class WorkspaceEntriesResult(
-    public val rootDirectory: String,
     public val directory: String,
+    public val parentPath: String?,
     public val entries: List<WorkspaceEntry>,
     public val truncated: Boolean,
-    public val totalCount: Int? = null,
+    public val totalCount: Int,
 )
 
 @Serializable
@@ -34,12 +34,12 @@ public data class WorkspaceEntry(
 @Serializable
 public enum class WorkspaceEntryKind { Directory, File, Other }
 
-/** Targets a file inside the selected root, using paths on exactly [environmentId]. */
+/** Targets [path] on exactly [environmentId]; relative paths use [workingDirectory] when supplied. */
 @Serializable
 public data class WorkspaceFileQuery(
     public val environmentId: String,
-    public val rootDirectory: String,
     public val path: String,
+    public val workingDirectory: String? = null,
     /** Requested preview byte cap; ignored when opening the original file locally. */
     public val maxBytes: Long = 2L * 1024 * 1024,
 )
@@ -55,6 +55,8 @@ public data class WorkspaceFileReadResult(
     public val imageWidth: Int? = null,
     public val imageHeight: Int? = null,
     public val reason: String? = null,
+    /** SHA-256 of the original full-file bytes in lowercase hex, when available. */
+    public val contentSha256: String? = null,
 )
 
 @Serializable

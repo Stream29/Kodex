@@ -80,13 +80,15 @@ public sealed interface EnvironmentControlFrame {
     @Serializable
     @SerialName("agent_hello")
     public data class AgentHello(
-        public val protocolVersion: Int,
+        public val protocolVersion: String,
         public val expectedBackendInstanceId: BackendInstanceId?,
         public val environmentId: EnvironmentId,
         public val displayName: String,
         public val osPlatform: OsPlatform,
         public val hostname: String,
         public val capabilities: EnvironmentCapabilities,
+        /** Effective KODEX_HOME path on this environment (defaults to `~/.kodex` on the daemon). */
+        public val kodexHome: String,
         public val discoveredShells: List<AutoDetectedShell> = emptyList(),
         public val hostDefaultShell: String? = null,
     ) : EnvironmentControlFrame
@@ -97,7 +99,7 @@ public sealed interface EnvironmentControlFrame {
     @Serializable
     @SerialName("backend_welcome")
     public data class BackendWelcome(
-        public val protocolVersion: Int,
+        public val protocolVersion: String,
         public val backendInstanceId: BackendInstanceId,
         public val environmentId: EnvironmentId,
         public val connectionGeneration: ConnectionGeneration,
@@ -253,6 +255,10 @@ public sealed interface AcpBridgeState {
 
 /**
  * Environment-scoped operation executed on a target Environment Agent.
+ *
+ * File operations use the target OS's path syntax, including `~`. Relative paths resolve against
+ * their optional working directory, or the daemon's default working directory if omitted.
+ * Supplied paths must be non-blank and contain no NUL.
  */
 @Serializable
 public sealed interface EnvironmentOperation {
@@ -304,47 +310,84 @@ public sealed interface EnvironmentOperation {
         public val patch: String,
     ) : EnvironmentOperation
 
+    /** Obtain metadata without reading the file body unless [includeSha256] is requested. */
     @Serializable
-    @SerialName("read_media")
-    public data class ReadMedia(
-        public val workingDirectory: String,
+    @SerialName("stat_file")
+    public data class StatFile(
         public val path: String,
-        public val maxBytes: Long,
+        public val workingDirectory: String? = null,
+        public val includeSha256: Boolean = false,
     ) : EnvironmentOperation
 
+    /** List children of [path], or of the effective working directory when [path] is null. */
     @Serializable
-    @SerialName("validate_directory")
-    public data class ValidateDirectory(
-        public val path: String,
-    ) : EnvironmentOperation
-
-    @Serializable
-    @SerialName("list_directories")
-    public data class ListDirectories(
+    @SerialName("list_directory")
+    public data class ListDirectory(
         public val path: String? = null,
-    ) : EnvironmentOperation
-
-    @Serializable
-    @SerialName("list_workspace_entries")
-    public data class ListWorkspaceEntries(
-        public val rootDirectory: String,
-        public val directory: String,
+        public val workingDirectory: String? = null,
+        public val directoriesOnly: Boolean = false,
         public val maxEntries: Int = 500,
     ) : EnvironmentOperation
 
+    /** Stream bytes via HTTP PUT. [offset] is zero-based; null [length] reads to EOF. */
     @Serializable
-    @SerialName("read_workspace_file")
-    public data class ReadWorkspaceFile(
-        public val rootDirectory: String,
+    @SerialName("read_file")
+    public data class ReadFile(
         public val path: String,
-        public val maxBytes: Long = 2L * 1024 * 1024,
+        public val workingDirectory: String? = null,
+        public val transferId: String,
+        public val offset: Long = 0L,
+        public val length: Long? = null,
+        /** Optional preflight cap on the file size, not just on the requested range. */
+        public val maxBytes: Long? = null,
+        /** Optional full-file SHA-256 precondition, checked before HTTP transfer. */
+        public val ifMatchSha256: String? = null,
+    ) : EnvironmentOperation
+
+    /** Stream bytes via HTTP GET; no request body is part of the control frame. */
+    @Serializable
+    @SerialName("write_file")
+    public data class WriteFile(
+        public val path: String,
+        public val workingDirectory: String? = null,
+        public val transferId: String,
+        public val condition: FileWriteCondition,
+        public val createParents: Boolean = false,
+        public val maxBytes: Long? = null,
     ) : EnvironmentOperation
 
     @Serializable
-    @SerialName("open_workspace_file_locally")
-    public data class OpenWorkspaceFileLocally(
-        public val rootDirectory: String,
+    @SerialName("create_directory")
+    public data class CreateDirectory(
         public val path: String,
+        public val workingDirectory: String? = null,
+        public val createParents: Boolean = true,
+    ) : EnvironmentOperation
+
+    @Serializable
+    @SerialName("move_file")
+    public data class MoveFile(
+        public val sourcePath: String,
+        public val destinationPath: String,
+        public val workingDirectory: String? = null,
+        public val overwrite: Boolean = false,
+    ) : EnvironmentOperation
+
+    @Serializable
+    @SerialName("delete_file")
+    public data class DeleteFile(
+        public val path: String,
+        public val workingDirectory: String? = null,
+        public val recursive: Boolean = false,
+        public val mustExist: Boolean = true,
+    ) : EnvironmentOperation
+
+    /** Ask the target environment's desktop launcher to open the original file. */
+    @Serializable
+    @SerialName("open_file_locally")
+    public data class OpenFileLocally(
+        public val path: String,
+        public val workingDirectory: String? = null,
     ) : EnvironmentOperation
 
     /**
@@ -435,54 +478,85 @@ public sealed interface EnvironmentOperationResult {
         public val affectedFiles: List<String>,
     ) : EnvironmentOperationResult
 
+    /** Metadata for the requested path, or for the destination after a move. */
     @Serializable
-    @SerialName("media_read")
-    public data class MediaRead(
-        public val mimeType: String,
-        public val dataBase64: String,
-        public val byteSize: Long,
-    ) : EnvironmentOperationResult
-
-    @Serializable
-    @SerialName("directory_validation")
-    public data class DirectoryValidation(
-        public val valid: Boolean,
-        public val canonicalPath: String?,
-        public val error: String? = null,
+    @SerialName("file_stat")
+    public data class FileStat(
+        public val exists: Boolean,
+        /** The canonical target when present, or the resolved requested path when absent. */
+        public val canonicalPath: String,
+        /** [FileKind.Other] when the path does not exist. */
+        public val kind: FileKind,
+        public val sizeBytes: Long? = null,
+        /** Modification time in nanoseconds since the Unix epoch, when available. */
+        public val lastModifiedNanos: Long? = null,
+        /** Opaque filesystem identity, when provided by the host. */
+        public val fileKey: String? = null,
+        public val isSymlink: Boolean,
+        public val readable: Boolean,
+        /** Full-file SHA-256 in lowercase hex, when computed. */
+        public val sha256: String? = null,
         public val nearestExistingAncestor: String? = null,
     ) : EnvironmentOperationResult
 
+    /** Directories first, names sorted case-insensitively; [totalCount] is before truncation. */
     @Serializable
-    @SerialName("directory_listing")
-    public data class DirectoryListing(
-        public val path: String,
-        public val parentPath: String?,
-        public val entries: List<String>,
-    ) : EnvironmentOperationResult
-
-    @Serializable
-    @SerialName("workspace_directory_listing")
-    public data class WorkspaceDirectoryListing(
-        public val rootDirectory: String,
-        public val directory: String,
-        public val entries: List<WorkspaceEntryMetadata>,
-        public val truncated: Boolean,
-        public val totalCount: Int? = null,
-    ) : EnvironmentOperationResult
-
-    /** Text-based assets use [textContent]; supported web fonts use [dataBase64] with kind Text. */
-    @Serializable
-    @SerialName("workspace_file_content")
-    public data class WorkspaceFileContent(
+    @SerialName("directory_entries")
+    public data class DirectoryEntries(
         public val canonicalPath: String,
-        public val mimeType: String,
-        public val kind: WorkspaceFilePreviewKind,
-        public val sizeBytes: Long,
-        public val textContent: String? = null,
-        public val dataBase64: String? = null,
-        public val imageWidth: Int? = null,
-        public val imageHeight: Int? = null,
-        public val reason: String? = null,
+        public val parentPath: String?,
+        public val entries: List<DirectoryEntry>,
+        public val truncated: Boolean,
+        public val totalCount: Int,
+    ) : EnvironmentOperationResult
+
+    /** Metadata-only read outcome. The file body travels separately over HTTP. */
+    @Serializable
+    public sealed interface FileReadOutcome : EnvironmentOperationResult {
+        /** [sha256] hashes the bytes actually transferred, which may be a range. */
+        @Serializable
+        @SerialName("file_read_completed")
+        public data class Completed(
+            public val stat: FileStat,
+            public val bytesTransferred: Long,
+            public val sha256: String,
+        ) : FileReadOutcome
+
+        /** The file exceeded the requested cap; no HTTP transfer was started. */
+        @Serializable
+        @SerialName("file_read_too_large")
+        public data class TooLarge(public val stat: FileStat) : FileReadOutcome
+
+        /** The SHA-256 precondition failed; no HTTP transfer was started. */
+        @Serializable
+        @SerialName("file_read_revision_mismatch")
+        public data class RevisionMismatch(public val stat: FileStat) : FileReadOutcome
+    }
+
+    @Serializable
+    public sealed interface FileWriteOutcome : EnvironmentOperationResult {
+        /** The complete file was published; [sha256] hashes the written bytes. */
+        @Serializable
+        @SerialName("file_write_written")
+        public data class Written(
+            public val stat: FileStat,
+            public val bytesWritten: Long,
+            public val sha256: String,
+        ) : FileWriteOutcome
+
+        /** Preflight conflicts start no HTTP transfer; conflicts at publication leave no new file. */
+        @Serializable
+        @SerialName("file_write_conflict")
+        public data class Conflict(
+            public val reason: FileWriteConflictReason,
+            public val actualStat: FileStat?,
+        ) : FileWriteOutcome
+    }
+
+    @Serializable
+    @SerialName("file_deleted")
+    public data class FileDeleted(
+        public val existed: Boolean,
     ) : EnvironmentOperationResult
 
     /** A started launcher accepted the file; the destination application may not have loaded it. */

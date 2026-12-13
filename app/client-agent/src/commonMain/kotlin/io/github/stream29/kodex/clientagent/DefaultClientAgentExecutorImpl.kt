@@ -14,7 +14,6 @@ import io.github.stream29.kodex.tool.applypatch.ApplyPatchToolClient
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.utils.applypatch.parsePatch
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import io.github.stream29.kodex.utils.images.detectRawMediaMimeType
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.shellclient.ProcessSession
@@ -45,7 +44,6 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.io.files.Path
 import kotlin.concurrent.Volatile
-import kotlin.io.encoding.Base64
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -63,7 +61,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
     defaultWorkingDirectory: Path?,
     virtualRootDirectory: Path?,
     private val fileSystem: CoroutineFileSystem = SystemCoroutineFileSystem,
-    openWorkspaceFile: (suspend (Path) -> EnvironmentOperationResult.LocalFileOpened)? = null,
+    openFile: suspend (Path) -> EnvironmentOperationResult.LocalFileOpened = { openFileOnHost(osPlatform, it) },
     private val terminalReportHeartbeatMillis: Long = io.github.stream29.kodex.env.protocol.DefaultTerminalReportHeartbeatMillis,
 ) : ClientAgentExecutor {
     private val ownerScope: CoroutineScope = parentScope.supervisorChildScope()
@@ -80,7 +78,12 @@ public actual class DefaultClientAgentExecutor internal constructor(
         userContextRoots = userContextRoots,
         virtualRootDirectory = virtualRootDirectory,
     )
-    private val workspaceFiles = ClientAgentWorkspaceFiles(pathResolver, openWorkspaceFile)
+    private val fileOperations = ClientAgentFileOperations(pathResolver, {
+        checkNotNull(fileTransferClient) { "File transfer requires an active daemon HTTP transport." }
+    }, openFile)
+
+    @Volatile
+    private var fileTransferClient: ClientAgentFileTransferClient? = null
 
     private val processMutex: Mutex = Mutex()
     private val inFlightCallProcesses: MutableMap<ExecutionCallId, ProcessSession> = linkedMapOf()
@@ -98,6 +101,7 @@ public actual class DefaultClientAgentExecutor internal constructor(
         backendHttpBaseUrl: String,
         token: String,
     ) {
+        fileTransferClient = ClientAgentFileTransferClient(httpClient, backendHttpBaseUrl, token)
         bindTerminalReportTransport(
             HttpTerminalReportTransport(
                 httpClient = httpClient,
@@ -135,12 +139,14 @@ public actual class DefaultClientAgentExecutor internal constructor(
         is EnvironmentOperation.RunOneShotCommand -> executeRunOneShotCommand(callId, operation)
         is EnvironmentOperation.ProbeShells -> handleProbeShells()
         is EnvironmentOperation.ApplyPatch -> executeApplyPatch(operation)
-        is EnvironmentOperation.ReadMedia -> executeReadMedia(operation)
-        is EnvironmentOperation.ValidateDirectory -> pathResolver.validateDirectory(operation.path)
-        is EnvironmentOperation.ListDirectories -> pathResolver.listDirectories(operation.path)
-        is EnvironmentOperation.ListWorkspaceEntries -> workspaceFiles.list(operation)
-        is EnvironmentOperation.ReadWorkspaceFile -> workspaceFiles.read(operation)
-        is EnvironmentOperation.OpenWorkspaceFileLocally -> workspaceFiles.open(operation)
+        is EnvironmentOperation.StatFile -> fileOperations.stat(operation)
+        is EnvironmentOperation.ListDirectory -> fileOperations.list(operation)
+        is EnvironmentOperation.ReadFile -> fileOperations.read(operation)
+        is EnvironmentOperation.WriteFile -> fileOperations.write(operation)
+        is EnvironmentOperation.CreateDirectory -> fileOperations.createDirectory(operation)
+        is EnvironmentOperation.MoveFile -> fileOperations.move(operation)
+        is EnvironmentOperation.DeleteFile -> fileOperations.delete(operation)
+        is EnvironmentOperation.OpenFileLocally -> fileOperations.open(operation)
         is EnvironmentOperation.ScanEnvironmentContext -> contextScanner.scanEnvironmentContext(
             workingDirectory = operation.workingDirectory,
             sources = operation.sources,
@@ -535,42 +541,6 @@ public actual class DefaultClientAgentExecutor internal constructor(
         )
     }
 
-    private suspend fun executeReadMedia(
-        operation: EnvironmentOperation.ReadMedia,
-    ): EnvironmentOperationResult.MediaRead {
-        require(operation.path.isNotBlank()) { "ReadMedia.path must not be blank" }
-        require(operation.maxBytes > 0L) { "ReadMedia.maxBytes must be positive: ${operation.maxBytes}" }
-        val maxEncodedPayloadBytes = 10 * 1024 * 1024
-        val maxRawBytesForBudget = (maxEncodedPayloadBytes.toLong() / 4L) * 3L
-        val effectiveMaxBytes = minOf(operation.maxBytes, maxRawBytesForBudget)
-
-        val resolved = pathResolver.resolveFile(operation.workingDirectory, operation.path)
-        val metadata = fileSystem.metadataOrNull(resolved.physical)
-            ?: throw IllegalArgumentException("Media file does not exist: ${operation.path}")
-        require(metadata.isRegularFile) {
-            "Media path is not a regular file: ${operation.path}"
-        }
-        require(metadata.size <= effectiveMaxBytes) {
-            "Media file size (${metadata.size} bytes) exceeds maxBytes limit ($effectiveMaxBytes bytes; 10 MiB encoded budget)"
-        }
-
-        val bytes = fileSystem.readBytes(resolved.physical, maxByteCount = effectiveMaxBytes + 1L)
-        require(bytes.size.toLong() <= effectiveMaxBytes) {
-            "Media file size (${bytes.size} bytes) exceeds maxBytes limit ($effectiveMaxBytes bytes; 10 MiB encoded budget)"
-        }
-
-        val mimeType = detectMediaMimeType(bytes, resolved.physical.name)
-        val encoded = Base64.encode(bytes)
-        require(encoded.length <= maxEncodedPayloadBytes) {
-            "Encoded media payload (${encoded.length} bytes) exceeds 10 MiB budget"
-        }
-        return EnvironmentOperationResult.MediaRead(
-            mimeType = mimeType,
-            dataBase64 = encoded,
-            byteSize = bytes.size.toLong(),
-        )
-    }
-
     private suspend fun executeEnvironmentHook(
         callId: ExecutionCallId,
         operation: EnvironmentOperation.InvokeEnvironmentHook,
@@ -699,25 +669,6 @@ private class ManagedTerminal(
     var readyWatcherJob: Job? = null
     var stdinWriterJob: Job? = null
     var reporterJob: Job? = null
-}
-
-internal fun detectMediaMimeType(bytes: ByteArray, fileName: String): String {
-    bytes.detectRawMediaMimeType()?.let { return it }
-    return when (fileName.substringAfterLast('.', missingDelimiterValue = "").lowercase()) {
-        "png" -> "image/png"
-        "jpg", "jpeg" -> "image/jpeg"
-        "webp" -> "image/webp"
-        "gif" -> "image/gif"
-        "bmp" -> "image/bmp"
-        "svg" -> "image/svg+xml"
-        "pdf" -> "application/pdf"
-        "mp3" -> "audio/mpeg"
-        "wav" -> "audio/wav"
-        "mp4" -> "video/mp4"
-        "txt" -> "text/plain"
-        "json" -> "application/json"
-        else -> "application/octet-stream"
-    }
 }
 
 private val EnvironmentHookTimeout = 10.seconds

@@ -3,7 +3,6 @@ package io.github.stream29.kodex.app.cloudbackend
 import io.github.stream29.kodex.env.protocol.ConnectionGeneration
 import io.github.stream29.kodex.env.protocol.DisconnectReason
 import io.github.stream29.kodex.env.protocol.EnvironmentId
-import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.RemoteCallState
 
 private val EnvironmentCredential = Regex("""(?<![A-Za-z0-9_])(?:kdx_(?:cli_)?[A-Za-z0-9_-]{43}|kdex_enr_[A-Za-z0-9_-]{32})(?![A-Za-z0-9_-])""")
@@ -24,8 +23,8 @@ internal data class EnvironmentDisconnect(
 /**
  * Typed outcome returned by [RemoteEnvironmentExecutionGateway].
  */
-public sealed interface RemoteExecutionResult<out T : EnvironmentOperationResult> {
-    public data class Success<out T : EnvironmentOperationResult>(
+public sealed interface RemoteExecutionResult<out T> {
+    public data class Success<out T>(
         public val value: T,
     ) : RemoteExecutionResult<T>
 

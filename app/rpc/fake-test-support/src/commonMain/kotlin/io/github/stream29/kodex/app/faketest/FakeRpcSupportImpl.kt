@@ -144,8 +144,8 @@ public actual class FakeBackendServices internal constructor(
     public actual fun upsertEnvironment(descriptor: EnvironmentDescriptor): Unit = globals.upsertEnvironment(descriptor)
     public actual fun seedWorkspaceEntries(environmentId: String, result: WorkspaceEntriesResult): Unit =
         globals.seedWorkspaceEntries(environmentId, result)
-    public actual fun seedWorkspaceFile(environmentId: String, rootDirectory: String, result: WorkspaceFileReadResult): Unit =
-        globals.seedWorkspaceFile(environmentId, rootDirectory, result)
+    public actual fun seedWorkspaceFile(environmentId: String, result: WorkspaceFileReadResult): Unit =
+        globals.seedWorkspaceFile(environmentId, result)
     public actual suspend fun seedHistory(cwd: Path, name: String, events: Map<Int, IndexCommit>, environmentId: String): AgentId =
         kernel.seedHistory(cwd, name, events, environmentId)
 

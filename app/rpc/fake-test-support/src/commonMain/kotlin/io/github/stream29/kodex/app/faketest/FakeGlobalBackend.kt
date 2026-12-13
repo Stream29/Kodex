@@ -50,6 +50,7 @@ import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import io.github.stream29.kodex.env.protocol.OsPlatform
+import io.github.stream29.kodex.env.protocol.normalizePathForPlatform
 import io.github.stream29.kodex.mcp.contract.McpManagedServerState
 import io.github.stream29.kodex.openai.ModelCatalogRefreshOutcome
 import io.github.stream29.kodex.openai.ModelCatalogRefreshResult
@@ -144,8 +145,8 @@ internal class FakeGlobalBackend(
     private val frontendSettings = MutableStateFlow(CliFrontendSettings())
     private val mcpServers = MutableStateFlow<List<McpManagedServerState>>(emptyList())
     private val providerUsage = MutableStateFlow<SettingsAccountUsageState>(SettingsAccountUsageState.Unavailable)
-    private val workspaceEntries = MutableStateFlow<Map<Triple<String, String, String>, WorkspaceEntriesResult>>(emptyMap())
-    private val workspaceFiles = MutableStateFlow<Map<Triple<String, String, String>, WorkspaceFileReadResult>>(emptyMap())
+    private val workspaceEntries = MutableStateFlow<Map<Pair<String, String>, WorkspaceEntriesResult>>(emptyMap())
+    private val workspaceFiles = MutableStateFlow<Map<Pair<String, String>, WorkspaceFileReadResult>>(emptyMap())
     private val shellCatalogs = MutableStateFlow<Map<EnvironmentId, EnvironmentShellCatalog>>(emptyMap())
     private val registryMutex = Mutex()
     private var nextProviderSeq = 1
@@ -156,17 +157,35 @@ internal class FakeGlobalBackend(
     }
 
     fun seedWorkspaceEntries(environmentId: String, result: WorkspaceEntriesResult) {
-        workspaceEntries.update { it + (Triple(environmentId, result.rootDirectory, result.directory) to result) }
+        workspaceEntries.update { it + ((environmentId to result.directory) to result) }
     }
 
-    fun seedWorkspaceFile(environmentId: String, rootDirectory: String, result: WorkspaceFileReadResult) {
-        workspaceFiles.update { it + (Triple(environmentId, rootDirectory, result.canonicalPath) to result) }
+    fun seedWorkspaceFile(environmentId: String, result: WorkspaceFileReadResult) {
+        workspaceFiles.update { it + ((environmentId to result.canonicalPath) to result) }
     }
 
-    private fun requireWorkspaceEnvironment(environmentId: String) {
-        if (environmentsFlow.value.none { it.environmentId.value == environmentId && it.status == EnvironmentStatus.Online }) {
-            rejectFakeRoute(BusinessErrorCode.UNAVAILABLE)
+    // The seeded fixture does lexical lookup only; it never consults the host filesystem.
+    private fun workspaceTarget(environmentId: String, path: String, workingDirectory: String?): Pair<String, String> {
+        val environment = environmentsFlow.value.firstOrNull {
+            it.environmentId.value == environmentId && it.status == EnvironmentStatus.Online
+        } ?: rejectFakeRoute(BusinessErrorCode.UNAVAILABLE)
+        val base = workingDirectory ?: home?.toString() ?: "~"
+        val resolved = try {
+            val normalized = normalizePathForPlatform(path, environment.osPlatform)
+            val absolute = normalized.startsWith('/') || environment.osPlatform == OsPlatform.Windows &&
+                (normalized.startsWith('\\') || normalized.getOrNull(1) == ':')
+            val separator = if (environment.osPlatform == OsPlatform.Windows) '\\' else '/'
+            when {
+                absolute -> normalized
+                normalized == "~" || normalized.startsWith("~$separator") ->
+                    home?.let { normalizePathForPlatform("$it${normalized.drop(1)}", environment.osPlatform) }
+                        ?: normalized
+                else -> normalizePathForPlatform("$base$separator$normalized", environment.osPlatform)
+            }
+        } catch (_: IllegalArgumentException) {
+            rejectFakeRoute(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
         }
+        return environmentId to resolved
     }
 
     private fun activeEnvironmentOrReject(environmentId: EnvironmentId): EnvironmentDescriptor =
@@ -357,25 +376,23 @@ internal class FakeGlobalBackend(
         unary(G.validateDirectory) { _, query -> validateDirectory(query) }
         unary(G.listDirectories) { _, query -> listDirectories(query) }
         unary(G.listWorkspaceEntries) { _, query ->
-            requireWorkspaceEnvironment(query.environmentId)
-            val result = workspaceEntries.value[Triple(query.environmentId, query.rootDirectory, query.directory)]
+            val result = workspaceEntries.value[workspaceTarget(query.environmentId, query.directory, query.workingDirectory)]
                 ?: rejectFakeRoute(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
             val cap = query.maxEntries.coerceIn(1, 2000)
             result.copy(entries = result.entries.take(cap), truncated = result.truncated || result.entries.size > cap)
         }
         unary(G.readWorkspaceFile) { _, query ->
-            requireWorkspaceEnvironment(query.environmentId)
-            val result = workspaceFiles.value[Triple(query.environmentId, query.rootDirectory, query.path)]
+            val result = workspaceFiles.value[workspaceTarget(query.environmentId, query.path, query.workingDirectory)]
                 ?: rejectFakeRoute(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
             if (query.maxBytes <= 0) rejectFakeRoute(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
             if (result.sizeBytes <= query.maxBytes) result else result.copy(
                 kind = WorkspaceFileKind.TooLarge, textContent = null, dataBase64 = null,
                 imageWidth = null, imageHeight = null, reason = "Fixture preview exceeds the requested byte limit.",
+                contentSha256 = null,
             )
         }
         unary(G.openWorkspaceFileLocally) { _, query ->
-            requireWorkspaceEnvironment(query.environmentId)
-            if (Triple(query.environmentId, query.rootDirectory, query.path) !in workspaceFiles.value) {
+            if (workspaceTarget(query.environmentId, query.path, query.workingDirectory) !in workspaceFiles.value) {
                 rejectFakeRoute(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY)
             }
             WorkspaceFileOpenLocalResult(started = false, message = "The test fixture does not launch a desktop application.")

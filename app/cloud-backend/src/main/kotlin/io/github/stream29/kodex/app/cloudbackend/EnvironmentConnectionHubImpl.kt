@@ -129,6 +129,7 @@ public class EnvironmentConnectionHub internal constructor(
     private val admissionLocks: ConcurrentHashMap<EnvironmentId, Mutex> = ConcurrentHashMap()
     private val lastAssignedGenerations: MutableMap<EnvironmentId, ConnectionGeneration> = mutableMapOf()
     internal val liveSessions: MutableMap<EnvironmentId, LiveAgentSession> = mutableMapOf()
+    internal val fileTransfers = FileTransferHub(clock)
     internal val stdioMcp = EnvironmentStdioMcpControl(stateLock, liveSessions)
     internal val terminalCallStates: LinkedHashMap<ExecutionCallId, RemoteCallState> = LinkedHashMap()
     private val lastHeartbeatPersistMs: ConcurrentHashMap<EnvironmentId, Long> = ConcurrentHashMap()

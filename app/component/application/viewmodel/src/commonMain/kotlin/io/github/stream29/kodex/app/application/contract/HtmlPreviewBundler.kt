@@ -31,7 +31,7 @@ internal object HtmlPreviewBundler {
 
     private class BundleContext(
         private val environmentId: String,
-        private val rootDirectory: String,
+        rootDirectory: String,
         private val port: WorkspaceFilesPort,
         private val maxAssets: Int,
         private var bytesLeft: Long,
@@ -73,7 +73,7 @@ internal object HtmlPreviewBundler {
             }
             val requestedBytes = bytesLeft
             val payload = try {
-                port.readFile(environmentId, rootDirectory, path, requestedBytes)
+                port.readFile(environmentId, path, maxBytes = requestedBytes)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -87,7 +87,12 @@ internal object HtmlPreviewBundler {
                     if (encoded.endsWith("==")) 2 else if (encoded.endsWith("=")) 1 else 0
                 val size = maxOf(it.sizeBytes, textBytes + binaryBytes)
                 bytesLeft = (bytesLeft - size.coerceIn(0, bytesLeft)).coerceAtLeast(0)
+                val canonical = WorkspacePath.parse(it.canonicalPath)
                 when {
+                    canonical == null || root == null || canonical !in root -> {
+                        warn(path, "canonical asset path is outside the workspace root")
+                        false
+                    }
                     it.kind == WorkspaceFileKind.TooLarge || size > requestedBytes -> {
                         warn(path, "asset exceeds the remaining byte budget")
                         false

@@ -1,12 +1,10 @@
 package io.github.stream29.kodex.clientagent
 
-import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.normalizePathForPlatform
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.CoroutineFileSystem
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.userHomeDirectory
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.withContext
@@ -45,123 +43,64 @@ internal class ClientAgentPathResolver(
     fun effectiveUserHomePhysical(): Path? = userHomeOverride ?: userHomeDirectory()
 
     fun defaultWorkingDirectoryPhysical(): Path =
-        defaultWorkingDirectory ?: effectiveUserHomePhysical() ?: virtualRootDirectory ?: Path(".")
+        defaultWorkingDirectory ?: (if (virtualRootDirectory == null) effectiveUserHomePhysical() else userHomeOverride)
+        ?: virtualRootDirectory ?: Path(".")
 
     suspend fun resolveWorkingDirectory(rawWorkingDirectory: String): ResolvedEnvironmentPath {
-        requireValidPath(rawWorkingDirectory)
-        val expanded = expandTilde(rawWorkingDirectory)
-        val virtualRoot = virtualRootDirectory
-        if (virtualRoot != null) {
-            val resolved = resolveVirtualHostPath(virtualRoot, expanded)
-            if (!resolved.existsInVirtualFs || contextMetadataOrNull(resolved.physical)?.isDirectory != true) {
-                throw MissingWorkingDirectoryException(resolved.logical)
-            }
-            return resolved
-        }
-
-        val anchored = anchorRealHostPath(expanded)
-        fun missing() = MissingWorkingDirectoryException(normalizePathForPlatform(anchored.toString(), osPlatform))
-        if (contextMetadataOrNull(anchored)?.isDirectory != true) throw missing()
+        val requested = resolveEntry(rawWorkingDirectory)
+        fun missing() = MissingWorkingDirectoryException(requested.logical)
+        if (!requested.existsInVirtualFs || contextMetadataOrNull(requested.physical)?.isDirectory != true) throw missing()
         val physical = try {
-            fileSystem.resolve(anchored)
+            fileSystem.resolve(requested.physical)
         } catch (failure: FileNotFoundException) {
             // Some filesystem implementations also use this exception for inaccessible paths.
-            if (contextMetadataOrNull(anchored)?.isDirectory != true) throw missing()
+            if (contextMetadataOrNull(requested.physical)?.isDirectory != true) throw missing()
             throw failure
         }
-        return ResolvedEnvironmentPath(physical, normalizePathForPlatform(physical.toString(), osPlatform))
+        return ResolvedEnvironmentPath(physical, physicalAsLogical(physical))
     }
 
     suspend fun contextMetadataOrNull(path: Path): FileMetadata? =
         if (fileSystem === SystemCoroutineFileSystem) withContext(Dispatchers.IO) { hostContextMetadataOrNull(path) }
         else fileSystem.metadataOrNull(path)
 
-    suspend fun resolveFile(workingDirectory: String, rawPath: String): ResolvedEnvironmentPath {
-        requireValidPath(rawPath)
-        val expanded = expandTilde(rawPath)
-        val combined = if (isLogicalAbsolute(expanded, osPlatform)) {
-            expanded
-        } else {
-            val base = resolvePath(workingDirectory).logical
-            joinLogical(base, expanded, osPlatform)
-        }
-        return resolvePath(combined)
-    }
-
     suspend fun resolvePath(rawPath: String): ResolvedEnvironmentPath {
-        requireValidPath(rawPath)
-        val expanded = expandTilde(rawPath)
-        val virtualRoot = virtualRootDirectory
-        if (virtualRoot == null) {
-            val physical = resolveRealHostPath(expanded)
-            val logical = normalizePathForPlatform(physical.toString(), osPlatform)
-            return ResolvedEnvironmentPath(physical = physical, logical = logical)
-        }
-        return resolveVirtualHostPath(virtualRoot, expanded)
+        val requested = resolveEntry(rawPath)
+        if (!requested.existsInVirtualFs || contextMetadataOrNull(requested.physical) == null) return requested
+        val canonical = fileSystem.resolve(requested.physical)
+        return ResolvedEnvironmentPath(canonical, physicalAsLogical(canonical))
     }
 
-    suspend fun resolveWorkspacePath(rawPath: String, relativeTo: String? = null): ResolvedEnvironmentPath {
-        val virtualRoot = virtualRootDirectory
-        val expanded = expandTilde(rawPath)
-        val separator = if (osPlatform == OsPlatform.Windows) '\\' else '/'
-        val logical = if (osPlatform == OsPlatform.Windows) expanded.replace('/', '\\') else expanded
-        require(logical.isNotBlank() && '\u0000' !in logical && ".." !in logical.split(separator)) {
-            "Invalid workspace path: parent traversal is not allowed."
-        }
-        if (osPlatform == OsPlatform.Windows) {
-            val afterDrive = logical.takeIf { it.length >= 3 && it[0].isAsciiLetter() && it[1] == ':' && it[2] == '\\' }
-                ?.substring(2) ?: logical
-            require(':' !in afterDrive && !afterDrive.startsWith("\\\\?\\") && !afterDrive.startsWith("\\\\.\\") &&
-                afterDrive.split('\\').none { it != "." && it.isNotEmpty() && it.last() in " ." }) {
-                "Invalid Windows workspace path."
+    /** Resolve the final directory entry without following its last symlink. */
+    suspend fun resolveEntry(rawPath: String?, workingDirectory: String? = null): ResolvedEnvironmentPath {
+        val expandedWorkdir = workingDirectory?.let { expandTilde(it) }
+        val expanded = rawPath?.let { expandTilde(it) }
+        val combined = if (expanded != null && isLogicalAbsolute(expanded, osPlatform)) expanded else {
+            val base = if (expandedWorkdir != null && isLogicalAbsolute(expandedWorkdir, osPlatform)) expandedWorkdir else {
+                val default = formatPhysicalAsLogical(defaultWorkingDirectoryPhysical())
+                expandedWorkdir?.let { joinLogical(default, it, osPlatform) } ?: default
             }
+            expanded?.let { joinLogical(base, it, osPlatform) } ?: base
         }
-        val anchored = if (relativeTo != null && !isLogicalAbsolute(logical, osPlatform)) {
-            "${relativeTo.trimEnd(separator)}$separator$logical"
-        } else {
-            logical
-        }
-        val path = if (virtualRoot == null) {
-            val physical = Path(normalizePathForPlatform(anchored, osPlatform))
-            if (physical.isAbsolute) physical else Path(defaultWorkingDirectory ?: Path("."), physical.toString())
-        } else {
-            val mapped = resolveVirtualHostPath(virtualRoot, anchored, enforceVirtualBoundary = true)
-            require(mapped.existsInVirtualFs) { "Workspace path does not exist or is not accessible: $rawPath" }
-            mapped.physical
-        }
-        val resolved = fileSystem.resolve(path)
-        return ResolvedEnvironmentPath(resolved, formatCanonicalWorkspacePath(resolved))
+        val normalized = normalizePathForPlatform(combined, osPlatform)
+        virtualRootDirectory?.let { return resolveVirtualHostPath(it, normalized) }
+        return ResolvedEnvironmentPath(Path(normalized), normalized)
     }
 
-    suspend fun formatCanonicalWorkspacePath(physical: Path): String {
-        val virtualRoot = virtualRootDirectory ?: return normalizePathForPlatform(physical.toString(), osPlatform)
-        val relative = canonicalPathRelativeTo(fileSystem.resolve(virtualRoot), physical)
-        require(relative != null) { "Workspace path is outside this environment's virtual root." }
-        return when (osPlatform) {
-            OsPlatform.Linux, OsPlatform.Macos -> "/${relative.joinToString("/")}"
-            OsPlatform.Windows -> {
-                val drive = relative.firstOrNull()?.singleOrNull()?.takeIf { it.isAsciiLetter() }
-                if (drive == null) "\\${relative.joinToString("\\")}"
-                else "${drive.uppercaseChar()}:\\${relative.drop(1).joinToString("\\")}"
-            }
-        }
+    suspend fun resolveKodexHome(overridePath: String?): String {
+        val raw = overridePath?.takeUnless(String::isBlank) ?: "~/.kodex"
+        return resolvePath(raw).logical
     }
 
-    suspend fun formatPhysicalAsLogical(physical: Path): String {
-        val resolvedPhysical = runCatching { fileSystem.resolve(physical) }.getOrDefault(physical)
+    suspend fun formatPhysicalAsLogical(physical: Path): String =
+        physicalAsLogical(if (fileSystem.exists(physical)) fileSystem.resolve(physical) else physical)
+
+    suspend fun physicalAsLogical(physical: Path): String {
         val virtualRoot = virtualRootDirectory
-            ?: return normalizePathForPlatform(resolvedPhysical.toString(), osPlatform)
-        val resolvedRoot = runCatching { fileSystem.resolve(virtualRoot) }.getOrDefault(virtualRoot)
-        val rootPrefix = resolvedRoot.toString().trimEnd('/', '\\')
-        val fullString = resolvedPhysical.toString()
-        if (!fullString.startsWith(rootPrefix)) {
-            return normalizePathForPlatform(fullString, osPlatform)
-        }
-        val relative = fullString.removePrefix(rootPrefix).trimStart('/', '\\')
-        if (relative.isEmpty()) {
-            return if (osPlatform == OsPlatform.Windows) "\\" else "/"
-        }
-        val segments = relative.split('/', '\\').filter(String::isNotEmpty)
+            ?: return normalizePathForPlatform(physical.toString(), osPlatform)
+        val resolvedRoot = fileSystem.resolve(virtualRoot)
+        val segments = canonicalPathRelativeTo(resolvedRoot, physical)
+            ?: return normalizePathForPlatform(physical.toString(), osPlatform)
         return when (osPlatform) {
             OsPlatform.Linux, OsPlatform.Macos -> "/${segments.joinToString("/")}"
             OsPlatform.Windows -> {
@@ -177,78 +116,12 @@ internal class ClientAgentPathResolver(
         }
     }
 
-    suspend fun validateDirectory(rawPath: String): EnvironmentOperationResult.DirectoryValidation {
-        if (rawPath.isBlank() || '\u0000' in rawPath) {
-            return EnvironmentOperationResult.DirectoryValidation(
-                valid = false,
-                canonicalPath = null,
-                error = "Invalid directory path",
-            )
-        }
-        return try {
-            val resolved = resolvePath(rawPath)
-            val metadata = if (resolved.existsInVirtualFs) fileSystem.metadataOrNull(resolved.physical) else null
-            if (metadata?.isDirectory == true) {
-                EnvironmentOperationResult.DirectoryValidation(
-                    valid = true,
-                    canonicalPath = resolved.logical,
-                    error = null,
-                    nearestExistingAncestor = null,
-                )
-            } else {
-                val nearestAncestor = if (!resolved.existsInVirtualFs) {
-                    resolved.nearestExistingVirtualAncestor
-                } else {
-                    findNearestExistingAncestor(resolved.physical)
-                }
-                EnvironmentOperationResult.DirectoryValidation(
-                    valid = false,
-                    canonicalPath = null,
-                    error = "Directory does not exist or is not a directory: $rawPath",
-                    nearestExistingAncestor = nearestAncestor,
-                )
-            }
-        } catch (cancelled: CancellationException) {
-            throw cancelled
-        } catch (failure: Exception) {
-            EnvironmentOperationResult.DirectoryValidation(
-                valid = false,
-                canonicalPath = null,
-                error = failure.message ?: "Failed to validate directory: $rawPath",
-            )
-        }
-    }
-
-    suspend fun listDirectories(rawPath: String?): EnvironmentOperationResult.DirectoryListing {
-        val targetInput = rawPath?.takeIf(String::isNotBlank) ?: defaultLogicalDirectory()
-        val resolved = resolvePath(targetInput)
-        val metadata = if (resolved.existsInVirtualFs) fileSystem.metadataOrNull(resolved.physical) else null
-        require(metadata?.isDirectory == true) {
-            "Directory does not exist or is not a directory: $targetInput"
-        }
-        val children = fileSystem.list(resolved.physical)
-            .filter { child -> fileSystem.metadataOrNull(child)?.isDirectory == true }
-            .map { child -> formatPhysicalAsLogical(child) }
-            .sortedWith(compareBy<String> { it.lowercase() }.thenBy { it })
-
-        return EnvironmentOperationResult.DirectoryListing(
-            path = resolved.logical,
-            parentPath = parentLogicalPath(resolved.logical, osPlatform),
-            entries = children,
-        )
-    }
-
-    private suspend fun findNearestExistingAncestor(physical: Path): String? {
-        val boundary = virtualRootDirectory?.let { root ->
-            runCatching { fileSystem.resolve(root) }.getOrDefault(root)
-        }
+    suspend fun nearestExistingDirectory(path: ResolvedEnvironmentPath): String? {
+        if (!path.existsInVirtualFs) return path.nearestExistingVirtualAncestor
+        val physical = path.physical
         var cursor = physical.parent
         while (cursor != null) {
-            if (fileSystem.metadataOrNull(cursor)?.isDirectory == true) {
-                val resolved = runCatching { fileSystem.resolve(cursor) }.getOrDefault(cursor)
-                return formatPhysicalAsLogical(resolved)
-            }
-            if (boundary != null && cursor == boundary) break
+            if (contextMetadataOrNull(cursor)?.isDirectory == true) return formatPhysicalAsLogical(cursor)
             val next = cursor.parent
             if (next == null || next == cursor) break
             cursor = next
@@ -256,48 +129,11 @@ internal class ClientAgentPathResolver(
         return null
     }
 
-    private suspend fun defaultLogicalDirectory(): String {
-        val virtualRoot = virtualRootDirectory
-        if (virtualRoot != null) {
-            val candidate = defaultWorkingDirectory ?: effectiveUserHomePhysical() ?: virtualRoot
-            return formatPhysicalAsLogical(candidate)
-        }
-        val physical = defaultWorkingDirectory ?: effectiveUserHomePhysical() ?: Path(".")
-        val resolved = runCatching { fileSystem.resolve(physical) }.getOrDefault(physical)
-        return normalizePathForPlatform(resolved.toString(), osPlatform)
-    }
-
-    private fun requireValidPath(rawPath: String) {
-        require(rawPath.isNotBlank() && '\u0000' !in rawPath) { "Path must be non-blank and contain no NUL characters" }
-    }
-
-    private fun anchorRealHostPath(expanded: String): Path {
-        val normalized = normalizePathForPlatform(expanded, osPlatform)
-        val raw = Path(normalized)
-        return if (raw.isAbsolute) raw else Path(defaultWorkingDirectory ?: Path("."), normalized)
-    }
-
-    private suspend fun resolveRealHostPath(expanded: String): Path {
-        val anchored = anchorRealHostPath(expanded)
-        return if (fileSystem.exists(anchored)) {
-            fileSystem.resolve(anchored)
-        } else {
-            val parent = anchored.parent
-            if (parent != null && fileSystem.exists(parent)) {
-                Path(fileSystem.resolve(parent), anchored.name)
-            } else {
-                anchored
-            }
-        }
-    }
-
     private suspend fun resolveVirtualHostPath(
         virtualRoot: Path,
-        expanded: String,
-        enforceVirtualBoundary: Boolean = false,
+        normalized: String,
     ): ResolvedEnvironmentPath {
-        val normalized = normalizePathForPlatform(expanded, osPlatform)
-        val resolvedRoot = runCatching { fileSystem.resolve(virtualRoot) }.getOrDefault(virtualRoot)
+        val resolvedRoot = fileSystem.resolve(virtualRoot)
         val (drivePrefix, rawSegments) = splitVirtualSegments(normalized, osPlatform)
         val collapsed = mutableListOf<String>()
         for (segment in rawSegments) {
@@ -332,11 +168,6 @@ internal class ClientAgentPathResolver(
                 allMatched = false
             }
             current = matchedChild ?: Path(current, segment)
-            if (enforceVirtualBoundary && allMatched) {
-                require(canonicalPathRelativeTo(resolvedRoot, fileSystem.resolve(current)) != null) {
-                    "Workspace path is outside this environment's virtual root."
-                }
-            }
             if (allMatched && fileSystem.metadataOrNull(current)?.isDirectory == true) {
                 lastExistingVirtualPhysical = current
             }
@@ -387,12 +218,14 @@ internal class ClientAgentPathResolver(
     }
 
     private suspend fun expandTilde(rawPath: String): String {
-        if (rawPath != "~" && !rawPath.startsWith("~/") && !rawPath.startsWith("~\\")) {
+        require(rawPath.isNotBlank() && '\u0000' !in rawPath) { "Path must be non-blank and contain no NUL characters" }
+        val windows = osPlatform == OsPlatform.Windows
+        if (rawPath != "~" && !rawPath.startsWith("~/") && !(windows && rawPath.startsWith("~\\"))) {
             return rawPath
         }
-        val homePhysical = effectiveUserHomePhysical()
+        val homePhysical = if (virtualRootDirectory == null) effectiveUserHomePhysical() else userHomeOverride ?: virtualRootDirectory
+        val homeLogical = homePhysical?.let { formatPhysicalAsLogical(it) }
             ?: throw IllegalArgumentException("User home directory is unavailable for path expansion: $rawPath")
-        val homeLogical = formatPhysicalAsLogical(homePhysical)
         if (rawPath == "~") return homeLogical
         val suffix = rawPath.substring(2)
         return joinLogical(homeLogical, suffix, osPlatform)
@@ -452,13 +285,8 @@ private fun isLogicalAbsolute(path: String, platform: OsPlatform): Boolean = whe
     }
 }
 
-private fun joinLogical(base: String, relative: String, platform: OsPlatform): String {
-    val sep = if (platform == OsPlatform.Windows) "\\" else "/"
-    val cleanBase = base.trimEnd('/', '\\')
-    val cleanRel = relative.trimStart('/', '\\')
-    val joined = if (cleanBase.isEmpty()) "$sep$cleanRel" else "$cleanBase$sep$cleanRel"
-    return normalizePathForPlatform(joined, platform)
-}
+internal fun joinLogical(base: String, relative: String, platform: OsPlatform): String =
+    if (platform == OsPlatform.Windows) "${base.trimEnd('/', '\\')}\\$relative" else "${base.trimEnd('/')}/$relative"
 
 private fun splitVirtualSegments(normalized: String, platform: OsPlatform): Pair<String?, List<String>> = when (platform) {
     OsPlatform.Linux, OsPlatform.Macos -> {

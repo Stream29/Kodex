@@ -55,6 +55,40 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 val backendServicesTest by testSuite(compartment = { TestCompartment.RealTime }) {
+    test("workspace file operations forward the exact target and return daemon metadata") {
+        val listQuery = WorkspaceEntriesQuery("dev-env", "../docs", "/repo/src", maxEntries = 10)
+        val fileQuery = WorkspaceFileQuery("dev-env", "../docs/index.html", "/repo/src", maxBytes = 64L)
+        val listing = WorkspaceEntriesResult("/repo/docs", "/repo", emptyList(), truncated = false, totalCount = 0)
+        val preview = WorkspaceFileReadResult(
+            "/repo/docs/index.html", "text/html", WorkspaceFileKind.Html, 6L,
+            textContent = "<p>hi!", contentSha256 = "a".repeat(64),
+        )
+        val opened = WorkspaceFileOpenLocalResult(started = false, message = "No graphical desktop session.")
+
+        withServices(onPersistenceCreated = { persistence ->
+            persistence.workspaceFiles = object : BackendWorkspaceFiles {
+                override suspend fun listWorkspaceEntries(query: WorkspaceEntriesQuery): WorkspaceEntriesResult {
+                    assertEquals(listQuery, query)
+                    return listing
+                }
+
+                override suspend fun readWorkspaceFile(query: WorkspaceFileQuery): WorkspaceFileReadResult {
+                    assertEquals(fileQuery, query)
+                    return preview
+                }
+
+                override suspend fun openWorkspaceFileLocally(query: WorkspaceFileQuery): WorkspaceFileOpenLocalResult {
+                    assertEquals(fileQuery, query)
+                    return opened
+                }
+            }
+        }) { services, _ ->
+            assertEquals(listing, services.global.listWorkspaceEntries(listQuery))
+            assertEquals(preview, services.global.readWorkspaceFile(fileQuery))
+            assertEquals(opened, services.global.openWorkspaceFileLocally(fileQuery))
+        }
+    }
+
     test("single-instance settings reload, groups and in-process notifications work without MQ broker") {
         withServices { services, _ ->
             val home = services.settings.contextSettings.value.kodexHome

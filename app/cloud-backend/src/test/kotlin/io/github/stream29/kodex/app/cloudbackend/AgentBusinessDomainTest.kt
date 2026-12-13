@@ -294,6 +294,7 @@ private suspend fun withRealAgentHttp(
                             token = f.environment.plaintextToken, displayName = "FHP-05 fixture",
                             expectedBackendInstanceId = cloud.backendInstanceId, allowInsecureLoopback = true,
                         ), executor,
+                        protocolVersion = CloudBackendBuildInfo.version,
                     )
                     val observations = ConcurrentLinkedQueue<BusinessObservationEvent>()
                     val drop = AtomicReference<String?>()

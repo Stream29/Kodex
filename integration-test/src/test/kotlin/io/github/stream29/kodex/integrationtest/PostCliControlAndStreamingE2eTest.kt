@@ -28,8 +28,10 @@ import java.net.http.HttpResponse
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.MessageDigest
 import java.time.Duration
 import java.util.Base64
+import java.util.HexFormat
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
@@ -48,6 +50,43 @@ import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.minutes
 
 val PostCliControlAndStreamingE2eTest by testSuite {
+    test(
+        "native daemon workspace file reads stream original bytes and expose their full-file digest",
+        testConfig = TestConfig.testScope(isEnabled = true, timeout = 4.minutes),
+    ) {
+        T21bBackendFixture().use { f ->
+            val id = UUID.randomUUID().toString()
+            f.withGroup3Daemon(environmentId = id) { cwd, _ ->
+                val directory = Files.createDirectory(Path.of(cwd, "documents"))
+                val content = "# Native VFS\n\nRead over HTTP.\n"
+                Files.writeString(directory.resolve("readme.md"), content)
+                Files.createFile(directory.resolve("empty.txt"))
+
+                val listing = f.request(
+                    "POST", "/api/workspace/entries/list",
+                    """{"environmentId":${JsonPrimitive(id)},"workingDirectory":${JsonPrimitive(cwd)},"directory":"documents"}""",
+                ).expect(200).objectJson()
+                assertEquals(Path.of(cwd).toRealPath().toString(), listing.field("parentPath"))
+                assertEquals(listOf("empty.txt", "readme.md"), listing.getValue("entries").jsonArray.map { it.jsonObject.field("name") })
+
+                fun read(path: String, maxBytes: Long) = f.request(
+                    "POST", "/api/workspace/files/read",
+                    """{"environmentId":${JsonPrimitive(id)},"workingDirectory":${JsonPrimitive(cwd)},"path":${JsonPrimitive(path)},"maxBytes":"$maxBytes"}""",
+                ).expect(200).objectJson()
+                fun sha256(bytes: ByteArray): String = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes))
+
+                val text = read("documents/readme.md", 1024)
+                assertEquals("Markdown", text.field("kind"))
+                assertEquals(content, text.field("textContent"))
+                assertEquals(sha256(content.encodeToByteArray()), text.field("contentSha256"))
+                val empty = read("documents/empty.txt", 1024)
+                assertEquals("", empty.field("textContent"))
+                assertEquals(sha256(byteArrayOf()), empty.field("contentSha256"))
+                assertEquals("TooLarge", read("documents/readme.md", 1).field("kind"))
+            }
+        }
+    }
+
     test("durable controls deduplicate, settle mailbox waits, issue entity receipts, and reject stale generations") {
         T21bBackendFixture().use { f ->
             Group3Peer().use { peer ->
@@ -553,8 +592,10 @@ private fun T21bBackendFixture.checkImage(peer: Group3Peer, provider: String) {
     assertTrue(peer.imageUploads.isEmpty(), "Image edit must not be replayed")
 }
 
-private fun T21bBackendFixture.withGroup3Daemon(block: (cwd: String, binary: String) -> Unit) {
-    val environmentId = UUID.randomUUID().toString()
+private fun T21bBackendFixture.withGroup3Daemon(
+    environmentId: String = UUID.randomUUID().toString(),
+    block: (cwd: String, binary: String) -> Unit,
+) {
     val token = issueToken("agent", environmentId)
     val cwd = Files.createDirectory(scratch.resolve("group3-workspace")).toString()
     val daemon = startCli(

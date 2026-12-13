@@ -15,6 +15,7 @@ public data class AuthenticatedTokenContext(
 /**
  * Validates an incoming [EnvironmentControlFrame.AgentHello] against the authenticated [token],
  * local [backendInstanceId], and revocation state [isEnvironmentRevoked].
+ * The Backend supplies its runtime version as [expectedProtocolVersion]; an exact match is required.
  *
  * Returns `null` when the handshake is admitted, or a [HandshakeErrorCode] explaining rejection.
  */
@@ -23,6 +24,7 @@ public expect fun validateAgentHandshake(
     token: AuthenticatedTokenContext,
     backendInstanceId: BackendInstanceId,
     isEnvironmentRevoked: Boolean,
+    expectedProtocolVersion: String,
 ): HandshakeErrorCode?
 
 /**

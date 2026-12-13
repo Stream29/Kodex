@@ -234,9 +234,9 @@ private data class UpstreamBehavior(
 )
 
 private val workspaceRequests = mapOf(
-    "/api/workspace/entries/list" to """{"environmentId":"device-a","rootDirectory":"/repo","directory":"/repo"}""",
-    "/api/workspace/files/read" to """{"environmentId":"device-a","rootDirectory":"/repo","path":"/repo/index.html"}""",
-    "/api/workspace/files/open-local" to """{"environmentId":"device-a","rootDirectory":"/repo","path":"/repo/index.html"}""",
+    "/api/workspace/entries/list" to """{"environmentId":"device-a","directory":"/repo"}""",
+    "/api/workspace/files/read" to """{"environmentId":"device-a","path":"index.html","workingDirectory":"/repo"}""",
+    "/api/workspace/files/open-local" to """{"environmentId":"device-a","path":"/repo/index.html"}""",
 )
 
 private suspend fun <R> withFakeUpstreamCloudBackend(

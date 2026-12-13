@@ -257,7 +257,7 @@ internal suspend fun executeCliDaemonCommand(
             }
             executeClientAgentRegister(registration, output = output, env = env)
         }
-        is DaemonRunCommand -> executeClientAgentRun(options, output = output, env = env)
+        is DaemonRunCommand -> executeClientAgentRun(options, GeneratedKodexApplicationVersion, output = output, env = env)
     }
 }
 
@@ -276,6 +276,7 @@ internal suspend fun executeCliDaemonEnrollCommand(
         foreground = command.foreground,
         allowInsecureLocal = command.allowInsecureLocal,
     ),
+    protocolVersion = GeneratedKodexApplicationVersion,
     output = output,
     env = env,
 )

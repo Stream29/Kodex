@@ -106,16 +106,17 @@ class EnvironmentControlFramesTest {
 
         val frames: List<EnvironmentControlFrame> = listOf(
             EnvironmentControlFrame.AgentHello(
-                protocolVersion = EnvironmentControlProtocolVersion,
+                protocolVersion = "0.17.0",
                 expectedBackendInstanceId = backendId,
                 environmentId = envId,
                 displayName = "Workstation Linux",
                 osPlatform = OsPlatform.Linux,
                 hostname = "dev-box.local",
                 capabilities = capabilities,
+                kodexHome = "/home/dev/var/kodex",
             ),
             EnvironmentControlFrame.BackendWelcome(
-                protocolVersion = EnvironmentControlProtocolVersion,
+                protocolVersion = "0.17.0",
                 backendInstanceId = backendId,
                 environmentId = envId,
                 connectionGeneration = gen,
@@ -204,10 +205,14 @@ class EnvironmentControlFramesTest {
 
         val helloJson = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(frames.first())
         assertFalse("token" in helloJson.lowercase(), "AgentHello wire JSON must never carry token fields")
+        assertTrue("\"kodexHome\":\"/home/dev/var/kodex\"" in helloJson)
+        assertTrue("\"protocolVersion\":\"0.17.0\"" in helloJson)
+        val welcomeJson = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(frames[1])
+        assertTrue("\"protocolVersion\":\"0.17.0\"" in welcomeJson)
     }
 
     @Test
-    fun allEnvironmentOperationsRoundTripThroughJson() {
+    fun coreEnvironmentOperationsRoundTripThroughJson() {
         val terminalRef = EnvironmentTerminalRef("BBBBBBBBBBBBBBBBBBBBBA")
         val operations: List<EnvironmentOperation> = listOf(
             EnvironmentOperation.SpawnTerminal(
@@ -248,17 +253,6 @@ class EnvironmentControlFramesTest {
                 workingDirectory = "/repo",
                 patch = "*** Begin Patch\n*** End Patch",
             ),
-            EnvironmentOperation.ReadMedia(
-                workingDirectory = "/repo",
-                path = "diagram.png",
-                maxBytes = 1024L * 1024L,
-            ),
-            EnvironmentOperation.ValidateDirectory(
-                path = "/repo",
-            ),
-            EnvironmentOperation.ListDirectories(
-                path = "/repo",
-            ),
             EnvironmentOperation.ScanEnvironmentContext(
                 workingDirectory = "/repo",
                 sources = AgentContextSourceSettings(codexHomeEnabled = false),
@@ -278,7 +272,7 @@ class EnvironmentControlFramesTest {
     }
 
     @Test
-    fun allOperationResultsAndCallOutcomesRoundTripThroughJson() {
+    fun coreOperationResultsAndCallOutcomesRoundTripThroughJson() {
         val results: List<EnvironmentOperationResult> = listOf(
             EnvironmentOperationResult.SpawnTerminalStarted,
             EnvironmentOperationResult.WriteTerminalAccepted,
@@ -292,22 +286,6 @@ class EnvironmentControlFramesTest {
             EnvironmentOperationResult.PatchApplied(
                 summary = "Updated 1 file",
                 affectedFiles = listOf("src/Main.kt"),
-            ),
-            EnvironmentOperationResult.MediaRead(
-                mimeType = "image/png",
-                dataBase64 = "iVBORw0KGgo=",
-                byteSize = 8L,
-            ),
-            EnvironmentOperationResult.DirectoryValidation(
-                valid = true,
-                canonicalPath = "/home/user/repo",
-                error = null,
-                nearestExistingAncestor = null,
-            ),
-            EnvironmentOperationResult.DirectoryListing(
-                path = "/home/user/repo",
-                parentPath = "/home/user",
-                entries = listOf("src", "build.gradle.kts"),
             ),
             EnvironmentOperationResult.EnvironmentContextScanned(
                 canonicalWorkingDirectory = "/home/user/repo",
@@ -412,25 +390,36 @@ class EnvironmentControlFramesTest {
             ),
         )
         val hello = EnvironmentControlFrame.AgentHello(
-            protocolVersion = EnvironmentControlProtocolVersion,
+            protocolVersion = "0.17.0",
             expectedBackendInstanceId = BackendInstanceId("backend-prod-1"),
             environmentId = EnvironmentId("env-linux-shells"),
             displayName = "Workstation",
             osPlatform = OsPlatform.Linux,
             hostname = "workstation.local",
             capabilities = EnvironmentCapabilities(),
+            kodexHome = "/home/workstation/.kodex",
             discoveredShells = discovered,
             hostDefaultShell = "bash",
         )
         val helloWire = EnvironmentControlJson.encodeToString<EnvironmentControlFrame>(hello)
         assertEquals(hello, EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(helloWire))
 
-        val legacyHelloWire =
-            """{"frame_type":"agent_hello","protocolVersion":4,"expectedBackendInstanceId":"backend-prod-1","environmentId":"env-linux-shells","displayName":"Workstation","osPlatform":"Linux","hostname":"workstation.local","capabilities":{"maxFrameBytes":16777216,"maxConcurrentCalls":32}}"""
-        val decodedLegacy = EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(legacyHelloWire)
+        val minimalHelloWire =
+            """{"frame_type":"agent_hello","protocolVersion":"0.17.0","expectedBackendInstanceId":"backend-prod-1","environmentId":"env-linux-shells","displayName":"Workstation","osPlatform":"Linux","hostname":"workstation.local","capabilities":{"maxFrameBytes":16777216,"maxConcurrentCalls":32},"kodexHome":"/home/workstation/.kodex"}"""
+        val decodedMinimal = EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(minimalHelloWire)
             as EnvironmentControlFrame.AgentHello
-        assertEquals(emptyList(), decodedLegacy.discoveredShells)
-        assertEquals(null, decodedLegacy.hostDefaultShell)
+        assertEquals(emptyList(), decodedMinimal.discoveredShells)
+        assertEquals(null, decodedMinimal.hostDefaultShell)
+        assertFailsWith<SerializationException> {
+            EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(
+                minimalHelloWire.replace("\"protocolVersion\":\"0.17.0\"", "\"protocolVersion\":5"),
+            )
+        }
+        assertFailsWith<SerializationException> {
+            EnvironmentControlJson.decodeFromString<EnvironmentControlFrame>(
+                minimalHelloWire.substringBefore(",\"kodexHome\"") + "}",
+            )
+        }
 
         val probeOp: EnvironmentOperation = EnvironmentOperation.ProbeShells
         val probeWire = EnvironmentControlJson.encodeToString(probeOp)

@@ -308,6 +308,7 @@ public object GlobalBusinessRoutes {
             legacy = null, errors = arrayOf(AGENT_NOT_FOUND))
         .get(agentUrl, SubagentsSnapshot.serializer(), QX)
 
+    // G107–G109 target the requested environment directly; no workspace root is sent.
     public val listWorkspaceEntries: BusinessHttpRoute<Unit, WorkspaceEntriesQuery, WorkspaceEntriesResult> =
         g("G107", GlobalBusiness::listWorkspaceEntries, "/workspace/entries/list", Directory,
             legacy = null, errors = arrayOf(INVALID_ENVIRONMENT_OR_DIRECTORY))

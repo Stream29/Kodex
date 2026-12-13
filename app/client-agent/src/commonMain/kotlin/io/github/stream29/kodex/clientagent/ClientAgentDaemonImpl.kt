@@ -10,7 +10,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentAcpClientProfilesHeader
 import io.github.stream29.kodex.env.protocol.EnvironmentAcpBridgeEnvironmentHeader
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
-import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
 import io.github.stream29.kodex.env.protocol.HandshakeErrorCode
@@ -20,6 +19,7 @@ import io.github.stream29.kodex.env.protocol.classifyHttpUpgradeFailure
 import io.github.stream29.kodex.env.protocol.parseNormalizedBackendEndpoint
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
 import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
+import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import io.github.stream29.kodex.utils.osenvironment.environmentVariable
 import io.github.stream29.kodex.utils.shellclient.HostShellDiscovery
 import io.github.stream29.kodex.utils.shellclient.discoverHostShells
@@ -93,11 +93,18 @@ public actual class ClientAgentDaemon internal constructor(
     public actual val config: ClientAgentConfig,
     suppliedExecutor: ClientAgentExecutor?,
     suppliedHttpClient: HttpClient?,
+    private val protocolVersion: String,
+    private val env: (String) -> String? = ::environmentVariable,
     createAutoUpdater: (HttpClient) -> ClientAgentAutoUpdater? = {
-        ClientAgentAutoUpdater.create(config.backendUrl, it, ::environmentVariable)
+        ClientAgentAutoUpdater.create(config.backendUrl, it, env)
     },
     private val probeHostShells: suspend () -> HostShellDiscovery = ::discoverHostShells,
 ) : CoroutineScope, AutoCloseable {
+    init {
+        require(protocolVersion.isNotBlank()) { "Daemon protocol version must not be blank." }
+    }
+
+    private val pathResolver = ClientAgentPathResolver(config.osPlatform, SystemCoroutineFileSystem)
     private val daemonScope: CoroutineScope = parentScope.supervisorChildScope()
     public actual override val coroutineContext: CoroutineContext = daemonScope.coroutineContext
 
@@ -303,7 +310,7 @@ public actual class ClientAgentDaemon internal constructor(
             val agyAvailable = config.capabilities.agyAcp ||
                 (defaultExecutor != null && isAgyExecutableAvailableOnPath(config.osPlatform))
             val hello = EnvironmentControlFrame.AgentHello(
-                protocolVersion = EnvironmentControlProtocolVersion,
+                protocolVersion = protocolVersion,
                 expectedBackendInstanceId = config.expectedBackendInstanceId,
                 environmentId = config.environmentId,
                 displayName = config.displayName,
@@ -313,12 +320,19 @@ public actual class ClientAgentDaemon internal constructor(
                     mcpStdio = defaultExecutor != null,
                     agyAcp = agyAvailable,
                 ),
+                kodexHome = pathResolver.resolveKodexHome(env("KODEX_HOME")),
                 discoveredShells = shellDiscovery.shells,
                 hostDefaultShell = shellDiscovery.hostDefaultShell,
             )
             sendFrame(hello)
 
             val welcome = awaitBackendWelcome(socket)
+            if (welcome.protocolVersion != protocolVersion) {
+                throw HandshakeTerminalRejection(
+                    code = HandshakeErrorCode.UNSUPPORTED_PROTOCOL,
+                    reason = "Backend control protocol does not match daemon version $protocolVersion.",
+                )
+            }
             if (welcome.environmentId != config.environmentId) {
                 throw HandshakeTerminalRejection(
                     code = HandshakeErrorCode.ENVIRONMENT_MISMATCH,
@@ -702,11 +716,13 @@ public actual fun CoroutineScope.ClientAgentDaemon(
     config: ClientAgentConfig,
     executor: ClientAgentExecutor?,
     httpClient: HttpClient?,
+    protocolVersion: String,
 ): ClientAgentDaemon = ClientAgentDaemon(
     parentScope = this,
     config = config,
     suppliedExecutor = executor,
     suppliedHttpClient = httpClient,
+    protocolVersion = protocolVersion,
 )
 
 private enum class CallAdmission {

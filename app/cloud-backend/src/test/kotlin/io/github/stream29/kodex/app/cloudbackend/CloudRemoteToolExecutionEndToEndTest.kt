@@ -575,6 +575,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                 defaultWorkingDirectory = Path(remoteWorkspace.absolutePath),
                             )
                             val initialDaemon = ClientAgentDaemon(
+                                protocolVersion = CloudBackendBuildInfo.version,
                                 config = agentConfig,
                                 executor = PipeShellFixtureExecutor(initialExec),
                                 httpClient = rpcHttpClient,
@@ -593,6 +594,7 @@ val cloudRemoteToolExecutionEndToEndTest by testSuite(compartment = { TestCompar
                                     defaultWorkingDirectory = Path(recoveryWorkspace.absolutePath),
                                 ).also { exec2 = it }
                                 val recoveryDaemon = ClientAgentDaemon(
+                                    protocolVersion = CloudBackendBuildInfo.version,
                                     config = agentConfig.copy(
                                         token = recoveryToken.plaintextToken,
                                         environmentId = recoveryEnvId,

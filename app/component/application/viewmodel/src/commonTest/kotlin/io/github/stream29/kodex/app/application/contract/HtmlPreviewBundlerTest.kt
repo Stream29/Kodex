@@ -5,16 +5,16 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.*
 
 private class AssetPort(private val contents: Map<String, WorkspaceFilePayload>) : WorkspaceFilesPort {
-    val calls = mutableListOf<Triple<String, String, String>>()
+    val calls = mutableListOf<Triple<String, String?, String>>()
     val budgets = mutableListOf<Long?>()
-    override suspend fun readFile(environmentId: String, rootDirectory: String, path: String, maxBytes: Long?): WorkspaceFilePayload {
-        calls += Triple(environmentId, rootDirectory, path)
+    override suspend fun readFile(environmentId: String, path: String, workingDirectory: String?, maxBytes: Long?): WorkspaceFilePayload {
+        calls += Triple(environmentId, workingDirectory, path)
         budgets += maxBytes
         return contents[path] ?: error("Missing asset")
     }
-    override suspend fun listEntries(environmentId: String, rootDirectory: String, directory: String, maxEntries: Int): WorkspaceDirectoryPage =
+    override suspend fun listEntries(environmentId: String, directory: String, workingDirectory: String?, maxEntries: Int): WorkspaceDirectoryPage =
         error("Bundling must not list directories")
-    override suspend fun openLocally(environmentId: String, rootDirectory: String, path: String): WorkspaceOpenLocalResult =
+    override suspend fun openLocally(environmentId: String, path: String, workingDirectory: String?): WorkspaceOpenLocalResult =
         error("Bundling must not open local files")
 }
 
@@ -22,7 +22,7 @@ private fun text(path: String, value: String, mime: String = "text/plain") =
     WorkspaceFilePayload(path, mime, WorkspaceFileKind.Text, value.encodeToByteArray().size.toLong(), textContent = value)
 
 val htmlPreviewBundlerTest by testSuite {
-    test("nested CSS and HTML assets follow each referencing directory and retain one device and root") {
+    test("nested CSS and HTML assets follow each referencing directory without sending the HTML root") {
         runTest {
             val port = AssetPort(mapOf(
                 "/root/docs/css/site.css" to text("/root/docs/css/site.css", """@import url("theme/inner.css"); body { color: teal; }"""),
@@ -44,7 +44,7 @@ val htmlPreviewBundlerTest by testSuite {
                 "/root/docs/css/site.css", "/root/docs/css/theme/inner.css", "/root/docs/css/font.woff2",
                 "/root/docs/main.js", "/root/picture.svg",
             ), port.calls.map { it.third })
-            assertTrue(port.calls.all { it.first == "device-A" && it.second == "/root" })
+            assertTrue(port.calls.all { it.first == "device-A" && it.second == null })
             assertTrue(bundle.warnings.isEmpty(), bundle.warnings.toString())
             assertTrue(bundle.srcdoc.startsWith("""<!doctype html><meta http-equiv="Content-Security-Policy""""))
             assertContains(bundle.srcdoc, "connect-src 'none'; form-action 'none';")
@@ -56,18 +56,20 @@ val htmlPreviewBundlerTest by testSuite {
 
     test("external and escaping references cause warnings but never fetch or navigate") {
         runTest {
-            val port = AssetPort(emptyMap())
+            val port = AssetPort(mapOf("/root/linked.svg" to text("/outside/linked.svg", "<svg/>", "image/svg+xml")))
             val bundle = HtmlPreviewBundler.bundle("device", "/root", "/root/index.html", """
                 <base href="https://example.invalid/"><meta http-equiv=refresh content="0;url=https://example.invalid/">
                 <img src="../../escape.png"><img src="%2e%2e/escape.png"><img src="//example.invalid/image.png">
                 <link rel="stylesheet" href="file:/tmp/styles.css"><link rel="stylesheet" href="file:///root/styles.css">
                 <img src="file:///root/picture.svg"><script src=javascript:ignored></script>
                 <a href="https://example.invalid/" ping="https://example.invalid/ping">blocked</a><a href="#section">allowed</a>
-                <img src="missing.png">
+                <img src="missing.png"><img src="linked.svg">
             """.trimIndent(), port)
-            assertEquals(listOf(Triple("device", "/root", "/root/missing.png")), port.calls)
+            assertEquals(listOf(Triple<String, String?, String>("device", null, "/root/missing.png"), Triple<String, String?, String>("device", null, "/root/linked.svg")), port.calls)
             assertTrue(bundle.warnings.any { "outside" in it && "escape.png" in it })
             assertTrue(bundle.warnings.any { "missing.png" in it && "Missing asset" in it })
+            assertTrue(bundle.warnings.any { "linked.svg" in it && "canonical asset path" in it })
+            assertFalse("data:image/svg+xml" in bundle.srcdoc)
             assertFalse("https://example.invalid" in bundle.srcdoc)
             assertContains(bundle.srcdoc, """href="#section"""")
         }

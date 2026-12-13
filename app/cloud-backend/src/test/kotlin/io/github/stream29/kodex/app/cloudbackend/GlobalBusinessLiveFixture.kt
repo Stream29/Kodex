@@ -280,13 +280,13 @@ internal class GlobalLiveFixture(
                     if (usageShell != null && operation is EnvironmentOperation.RunOneShotCommand) {
                         return usageShell(agentId, operation, injectedEnv)
                     }
-                    if (operation is EnvironmentOperation.ListDirectories && observed.blockNextList.compareAndSet(true, false)) {
+                    if (operation is EnvironmentOperation.ListDirectory && observed.blockNextList.compareAndSet(true, false)) {
                         observed.listEntered.complete(Unit)
                         try { awaitCancellation() } finally { observed.listCancelled.complete(Unit) }
                     }
                     val kind = when (operation) {
-                        is EnvironmentOperation.ValidateDirectory -> "validate"
-                        is EnvironmentOperation.ListDirectories -> "list"
+                        is EnvironmentOperation.StatFile -> "validate"
+                        is EnvironmentOperation.ListDirectory -> "list"
                         else -> return executor.execute(callId, agentId, operation, injectedEnv)
                     }
                     val started = TimeSource.Monotonic.markNow()
@@ -305,6 +305,7 @@ internal class GlobalLiveFixture(
                 ),
                 wrapping,
                 http,
+                protocolVersion = CloudBackendBuildInfo.version,
             )
             try {
                 daemon.start()

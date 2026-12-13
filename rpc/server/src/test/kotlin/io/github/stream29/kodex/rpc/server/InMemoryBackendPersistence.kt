@@ -865,6 +865,8 @@ internal class InMemoryBackendPersistence(
 
     override val environmentShells: BackendEnvironmentShells = InMemoryBackendEnvironmentShells { remoteEnvironments.value }
 
+    override var workspaceFiles: BackendWorkspaceFiles? = null
+
     override suspend fun revokeEnvironment(environmentId: EnvironmentId): Boolean {
         ensureAdmission()
         var changed = false

@@ -198,6 +198,7 @@ private suspend fun CoroutineScope.withFixture(
                     reconnectDelayMillis = 30,
                 ),
                 executor = executor,
+                protocolVersion = TestDaemonProtocolVersion,
             )
             daemon.start()
             try {

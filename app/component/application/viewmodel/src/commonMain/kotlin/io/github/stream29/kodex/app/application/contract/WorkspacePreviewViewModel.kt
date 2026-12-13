@@ -90,7 +90,7 @@ internal class WorkspacePreviewViewModelImpl(
         mutableState.value = file.copy(openLocalState = WorkspaceOpenLocalState.Opening)
         localOpenJob = scope.launch(start = CoroutineStart.LAZY) {
             val opened = try {
-                WorkspaceOpenLocalState.Finished(port.openLocally(target.environmentId, target.rootDirectory, target.path))
+                WorkspaceOpenLocalState.Finished(port.openLocally(target.environmentId, target.path))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -106,7 +106,7 @@ internal class WorkspacePreviewViewModelImpl(
         mutableState.value = WorkspacePreviewState.File(target)
         loadJob = scope.launch(start = CoroutineStart.LAZY) {
             val loaded = try {
-                WorkspaceFileLoadState.Loaded(port.readFile(target.environmentId, target.rootDirectory, target.path))
+                WorkspaceFileLoadState.Loaded(port.readFile(target.environmentId, target.path))
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {

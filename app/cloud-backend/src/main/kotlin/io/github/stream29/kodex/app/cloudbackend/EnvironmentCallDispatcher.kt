@@ -8,8 +8,10 @@ import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
 import io.github.stream29.kodex.env.protocol.ExecutionCallId
+import io.github.stream29.kodex.env.protocol.FileWriteCondition
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.RemoteCallState
+import io.ktor.utils.io.ByteReadChannel
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
@@ -311,29 +313,98 @@ public class RemoteEnvironmentExecutionGateway(
         operation: EnvironmentOperation.ApplyPatch,
     ): RemoteExecutionResult<EnvironmentOperationResult.PatchApplied> = dispatchTyped(operation)
 
-    public suspend fun readMedia(
-        operation: EnvironmentOperation.ReadMedia,
-    ): RemoteExecutionResult<EnvironmentOperationResult.MediaRead> = dispatchTyped(operation)
+    public suspend fun statFile(
+        operation: EnvironmentOperation.StatFile,
+    ): RemoteExecutionResult<EnvironmentOperationResult.FileStat> = dispatchTyped(operation)
 
-    public suspend fun validateDirectory(
-        operation: EnvironmentOperation.ValidateDirectory,
-    ): RemoteExecutionResult<EnvironmentOperationResult.DirectoryValidation> = dispatchTyped(operation)
+    public suspend fun listDirectory(
+        operation: EnvironmentOperation.ListDirectory,
+    ): RemoteExecutionResult<EnvironmentOperationResult.DirectoryEntries> = dispatchTyped(operation)
 
-    public suspend fun listDirectories(
-        operation: EnvironmentOperation.ListDirectories,
-    ): RemoteExecutionResult<EnvironmentOperationResult.DirectoryListing> = dispatchTyped(operation)
+    public suspend fun createDirectory(
+        operation: EnvironmentOperation.CreateDirectory,
+    ): RemoteExecutionResult<EnvironmentOperationResult.FileStat> = dispatchTyped(operation)
 
-    internal suspend fun listWorkspaceEntries(
-        operation: EnvironmentOperation.ListWorkspaceEntries,
-    ): RemoteExecutionResult<EnvironmentOperationResult.WorkspaceDirectoryListing> = dispatchTyped(operation)
+    public suspend fun moveFile(
+        operation: EnvironmentOperation.MoveFile,
+    ): RemoteExecutionResult<EnvironmentOperationResult.FileStat> = dispatchTyped(operation)
 
-    internal suspend fun readWorkspaceFile(
-        operation: EnvironmentOperation.ReadWorkspaceFile,
-    ): RemoteExecutionResult<EnvironmentOperationResult.WorkspaceFileContent> = dispatchTyped(operation)
+    public suspend fun deleteFile(
+        operation: EnvironmentOperation.DeleteFile,
+    ): RemoteExecutionResult<EnvironmentOperationResult.FileDeleted> = dispatchTyped(operation)
 
-    internal suspend fun openWorkspaceFileLocally(
-        operation: EnvironmentOperation.OpenWorkspaceFileLocally,
+    public suspend fun openFileLocally(
+        operation: EnvironmentOperation.OpenFileLocally,
     ): RemoteExecutionResult<EnvironmentOperationResult.LocalFileOpened> = dispatchTyped(operation)
+
+    /**
+     * Streams provisional bytes into [sink], which may use its buffer only until it returns.
+     * Commit the result only after this function returns [EnvironmentOperationResult.FileReadOutcome.Completed].
+     */
+    public suspend fun readFileStream(
+        path: String,
+        workingDirectory: String? = null,
+        offset: Long = 0,
+        length: Long? = null,
+        maxBytes: Long? = null,
+        ifMatchSha256: String? = null,
+        sink: suspend (buffer: ByteArray, size: Int) -> Unit,
+    ): RemoteExecutionResult<EnvironmentOperationResult.FileReadOutcome> {
+        require(offset >= 0 && (length == null || length >= 0)) { "Invalid file read range." }
+        return hub.fileTransfers.openReadStream(
+            environmentId = environmentId,
+            maxBytes = listOfNotNull(length, maxBytes).minOrNull(),
+            dispatch = { slot ->
+                dispatchTyped<EnvironmentOperationResult.FileReadOutcome>(
+                    EnvironmentOperation.ReadFile(path, workingDirectory, slot.transferId, offset, length, maxBytes, ifMatchSha256),
+                    slot.callId,
+                )
+            },
+            sink = sink,
+        )
+    }
+
+    public suspend fun readFileBytes(
+        path: String,
+        maxBytes: Long,
+        workingDirectory: String? = null,
+        offset: Long = 0,
+        length: Long? = null,
+        ifMatchSha256: String? = null,
+    ): RemoteExecutionResult<RemoteFileBytes> = hub.fileTransfers.readBytesBounded(maxBytes) { sink ->
+        readFileStream(path, workingDirectory, offset, length, maxBytes, ifMatchSha256, sink)
+    }
+
+    /** [source] is opened only once the authenticated daemon requests a body; this call owns it. */
+    public suspend fun writeFileStream(
+        path: String,
+        condition: FileWriteCondition,
+        workingDirectory: String? = null,
+        createParents: Boolean = false,
+        maxBytes: Long? = null,
+        source: suspend () -> ByteReadChannel,
+    ): RemoteExecutionResult<EnvironmentOperationResult.FileWriteOutcome> = hub.fileTransfers.openWriteStream(
+        environmentId = environmentId,
+        maxBytes = maxBytes,
+        dispatch = { slot ->
+            dispatchTyped<EnvironmentOperationResult.FileWriteOutcome>(
+                EnvironmentOperation.WriteFile(path, workingDirectory, slot.transferId, condition, createParents, maxBytes),
+                slot.callId,
+            )
+        },
+        source = source,
+    )
+
+    public suspend fun writeFileBytes(
+        path: String,
+        bytes: ByteArray,
+        condition: FileWriteCondition,
+        workingDirectory: String? = null,
+        createParents: Boolean = false,
+        maxBytes: Long = bytes.size.toLong(),
+    ): RemoteExecutionResult<EnvironmentOperationResult.FileWriteOutcome> = hub.fileTransfers.writeBytes(bytes, maxBytes) { source ->
+        writeFileStream(path, condition, workingDirectory, createParents, maxBytes, source)
+    }
 
     public suspend fun scanEnvironmentContext(
         operation: EnvironmentOperation.ScanEnvironmentContext,
@@ -345,18 +416,14 @@ public class RemoteEnvironmentExecutionGateway(
 
     private suspend inline fun <reified T : EnvironmentOperationResult> dispatchTyped(
         operation: EnvironmentOperation,
-    ): RemoteExecutionResult<T> = dispatchTypedWithSession<T>(operation, exactSession = null).first
-
-    private suspend inline fun <reified T : EnvironmentOperationResult> dispatchTypedWithSession(
-        operation: EnvironmentOperation,
-        exactSession: LiveAgentSession?,
-    ): Pair<RemoteExecutionResult<T>, LiveAgentSession?> {
+        callId: ExecutionCallId? = null,
+    ): RemoteExecutionResult<T> {
         val outcome = hub.dispatchCallWithSession(
             environmentId = environmentId,
             operation = operation,
             agentId = agentId,
             invocationId = invocationId,
-            exactSession = exactSession,
+            callId = callId,
         )
         val result: RemoteExecutionResult<T> = when (val state = outcome.state) {
             is RemoteCallState.Succeeded -> {
@@ -382,6 +449,6 @@ public class RemoteEnvironmentExecutionGateway(
                 agentFacingMessage = formatRemoteCallFailureForAgent(environmentId, state),
             )
         }
-        return result to outcome.liveSession
+        return result
     }
 }

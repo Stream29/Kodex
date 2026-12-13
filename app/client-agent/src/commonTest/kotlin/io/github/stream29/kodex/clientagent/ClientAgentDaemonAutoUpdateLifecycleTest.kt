@@ -195,8 +195,9 @@ private suspend fun withRunningDaemon(
                     ),
                     output = { message, _ -> messages += message },
                     env = env::get,
+                    protocolVersion = TestDaemonProtocolVersion,
                 ) { config ->
-                    ClientAgentDaemon(this, config, null, null, createAutoUpdater = { http ->
+                    ClientAgentDaemon(this, config, null, null, TestDaemonProtocolVersion, env::get, createAutoUpdater = { http ->
                         checkNotNull(ClientAgentAutoUpdater.create(
                             config.backendUrl, http, env::get,
                             pollDelayMillis = { pollDelayMillis },

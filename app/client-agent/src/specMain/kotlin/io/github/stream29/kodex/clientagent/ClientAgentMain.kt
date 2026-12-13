@@ -44,6 +44,7 @@ public expect suspend fun executeClientAgentRegister(
  */
 public expect suspend fun executeClientAgentRun(
     options: ClientAgentDaemonOptions,
+    protocolVersion: String,
     output: (message: String, error: Boolean) -> Unit = { message, _ -> println(message) },
     env: ((String) -> String?)? = null,
 ): Int
@@ -81,6 +82,7 @@ public data class ClientAgentEnrollOptions(
  */
 public expect suspend fun executeClientAgentEnroll(
     options: ClientAgentEnrollOptions,
+    protocolVersion: String,
     output: (message: String, error: Boolean) -> Unit = { message, _ -> println(message) },
     env: ((String) -> String?)? = null,
 ): Int

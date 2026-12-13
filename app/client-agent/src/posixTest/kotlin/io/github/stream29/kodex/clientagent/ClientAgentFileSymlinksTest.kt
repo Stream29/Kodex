@@ -1,9 +1,11 @@
 package io.github.stream29.kodex.clientagent
 
-import io.github.stream29.kodex.env.protocol.EnvironmentOperation.ListWorkspaceEntries
-import io.github.stream29.kodex.env.protocol.EnvironmentOperation.OpenWorkspaceFileLocally
-import io.github.stream29.kodex.env.protocol.EnvironmentOperation.ReadWorkspaceFile
-import io.github.stream29.kodex.env.protocol.WorkspaceEntryKind
+import io.github.stream29.kodex.env.protocol.EnvironmentOperation.DeleteFile
+import io.github.stream29.kodex.env.protocol.EnvironmentOperation.ListDirectory
+import io.github.stream29.kodex.env.protocol.EnvironmentOperation.OpenFileLocally
+import io.github.stream29.kodex.env.protocol.EnvironmentOperation.StatFile
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.LocalFileOpened
+import io.github.stream29.kodex.env.protocol.FileKind
 import io.github.stream29.kodex.utils.kotlinxiocoroutines.SystemCoroutineFileSystem
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.convert
@@ -17,14 +19,13 @@ import platform.posix.symlink
 import platform.posix.unlink
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalForeignApi::class)
-class WorkspaceFileSymlinksTest {
+class ClientAgentFileSymlinksTest {
     @Test
-    fun rootsAndInternalLinksCanonicalizeButExternalAndDanglingLinksAreNotExpandable(): Unit = runBlocking {
+    fun linksResolveWithoutASandboxAndRecursiveDeleteDoesNotFollowThem(): Unit = runBlocking {
         val fs = SystemCoroutineFileSystem
         val sandbox = createTempTestDirectory("workspace-symlinks")
         val root = Path(sandbox, "root")
@@ -37,8 +38,9 @@ class WorkspaceFileSymlinksTest {
         val danglingLink = Path(root, "dangling")
         val unreadableLink = Path(root, "locked-link")
         val links = listOf(rootAlias, internalLink, externalLink, danglingLink, unreadableLink)
-        val files = ClientAgentWorkspaceFiles(ClientAgentPathResolver(currentOsPlatform(), fs)) {
-            error("An out-of-root path must not invoke the launcher")
+        val files = ClientAgentFileOperations(ClientAgentPathResolver(currentOsPlatform(), fs), { error("Unexpected HTTP") }) {
+            assertEquals(fs.resolve(Path(external, "index.html")), it)
+            LocalFileOpened(true)
         }
         try {
             fs.createDirectories(inside)
@@ -53,38 +55,28 @@ class WorkspaceFileSymlinksTest {
             createLink(unreadable, unreadableLink)
             changeMode(unreadable, 0)
 
-            val result = files.list(ListWorkspaceEntries(rootAlias.toString(), rootAlias.toString()))
-            assertEquals(fs.resolve(root).toString(), result.rootDirectory)
-            assertEquals(result.rootDirectory, result.directory)
+            val result = files.list(ListDirectory(rootAlias.toString()))
+            assertEquals(fs.resolve(root).toString(), result.canonicalPath)
             val byName = result.entries.associateBy { it.name }
             val internal = byName.getValue(internalLink.name)
             assertTrue(internal.isSymlink)
             assertTrue(internal.readable)
-            assertEquals(WorkspaceEntryKind.Directory, internal.kind)
-            assertEquals(internalLink.toString(), internal.path)
-            val content = files.read(ReadWorkspaceFile(rootAlias.toString(), "$internalLink/index.html"))
-            assertEquals("inside", content.textContent)
+            assertEquals(FileKind.Directory, internal.kind)
+            assertEquals(Path(fs.resolve(root), internalLink.name).toString(), internal.path)
+            val content = files.stat(StatFile("$internalLink/index.html"))
             assertEquals(fs.resolve(Path(inside, "index.html")).toString(), content.canonicalPath)
 
-            val blocked = if (getuid() == 0u) listOf(externalLink, danglingLink) else listOf(externalLink, danglingLink, unreadableLink)
+            val blocked = if (getuid() == 0u) listOf(danglingLink) else listOf(danglingLink, unreadableLink)
             for (path in blocked) {
                 val entry = byName.getValue(path.name)
                 assertTrue(entry.isSymlink)
                 assertFalse(entry.readable)
-                assertEquals(WorkspaceEntryKind.Other, entry.kind)
+                assertEquals(if (path == danglingLink) FileKind.Other else FileKind.Directory, entry.kind)
             }
-            assertFailsWith<IllegalArgumentException> {
-                files.list(ListWorkspaceEntries(rootAlias.toString(), externalLink.toString()))
-            }
-            assertFailsWith<IllegalArgumentException> {
-                files.open(OpenWorkspaceFileLocally(rootAlias.toString(), "$externalLink/index.html"))
-            }
-            val virtualFiles = ClientAgentWorkspaceFiles(
-                ClientAgentPathResolver(currentOsPlatform(), fs, virtualRootDirectory = root),
-            )
-            assertFailsWith<IllegalArgumentException> {
-                virtualFiles.read(ReadWorkspaceFile("/", "/linked-outside/index.html"))
-            }
+            assertEquals(fs.resolve(external).toString(), files.list(ListDirectory(externalLink.toString())).canonicalPath)
+            assertEquals(LocalFileOpened(true), files.open(OpenFileLocally("linked-outside/index.html", rootAlias.toString())))
+            assertTrue(files.delete(DeleteFile(externalLink.toString(), recursive = true)).existed)
+            assertTrue(fs.exists(Path(external, "index.html")))
         } finally {
             if (fs.exists(unreadable)) changeMode(unreadable, 0x1c0)
             // Unlink the directory entries themselves, including dangling links.

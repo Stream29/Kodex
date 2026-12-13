@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.StateFlow
 public data class WorkspaceFileTarget(
     val environmentId: String,
     val environmentName: String?,
+    /** Local base for resolving HTML preview assets; not sent with file requests. */
     val rootDirectory: String,
     val path: String,
 )

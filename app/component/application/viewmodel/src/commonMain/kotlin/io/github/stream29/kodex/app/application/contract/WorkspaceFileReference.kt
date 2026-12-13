@@ -10,7 +10,7 @@ internal data class WorkspacePath(
 ) {
     private val separator get() = if (windows) "\\" else "/"
 
-    private fun contains(other: WorkspacePath): Boolean =
+    operator fun contains(other: WorkspacePath): Boolean =
         anchor.equals(other.anchor, ignoreCase = windows) && segments.size <= other.segments.size &&
             segments.indices.all { segments[it].equals(other.segments[it], ignoreCase = windows) }
 

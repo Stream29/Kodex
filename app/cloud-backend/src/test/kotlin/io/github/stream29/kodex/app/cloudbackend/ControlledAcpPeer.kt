@@ -10,7 +10,6 @@ import io.github.stream29.kodex.env.protocol.EnvironmentCallOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentControlFrame
 import io.github.stream29.kodex.env.protocol.EnvironmentControlJson
-import io.github.stream29.kodex.env.protocol.EnvironmentControlProtocolVersion
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
 import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult
@@ -70,8 +69,8 @@ internal class ControlledAcpPeer(
             }) {
                 socket = this
                 sendControl(EnvironmentControlFrame.AgentHello(
-                    EnvironmentControlProtocolVersion, handle.backendInstanceId, id,
-                    "Controlled ACP peer", OsPlatform.Linux, "fixture", EnvironmentCapabilities(agyAcp = true),
+                    CloudBackendBuildInfo.version, handle.backendInstanceId, id,
+                    "Controlled ACP peer", OsPlatform.Linux, "fixture", EnvironmentCapabilities(agyAcp = true), FixtureKodexHome,
                 ))
                 val welcome = receiveControl() as EnvironmentControlFrame.BackendWelcome
                 generation = welcome.connectionGeneration
@@ -88,8 +87,8 @@ internal class ControlledAcpPeer(
                                 val result = when (val op = frame.operation) {
                                     is EnvironmentOperation.ScanEnvironmentContext ->
                                         EnvironmentOperationResult.EnvironmentContextScanned(op.workingDirectory, emptyList())
-                                    is EnvironmentOperation.ValidateDirectory ->
-                                        EnvironmentOperationResult.DirectoryValidation(true, if (op.path == "~") "/fixture" else op.path)
+                                    is EnvironmentOperation.StatFile ->
+                                        fixtureDirectoryStat(if (op.path == "~") "/fixture" else op.path)
                                     else -> error("Unexpected environment operation $op")
                                 }
                                 sendControl(EnvironmentControlFrame.CallResult(frame.callId, generation, EnvironmentCallOutcome.Succeeded(result)))

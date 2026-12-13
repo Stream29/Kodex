@@ -53,27 +53,29 @@ internal val browserWorkspaceFilesPortTest by testSuite {
             WorkspaceEntry("large.bin", "/canonical/assets/large.bin", WorkspaceEntryKind.File, 9_007_199_254_740_993L, false, true),
             WorkspaceEntry("outside", "/canonical/assets/outside", WorkspaceEntryKind.Other, null, true, false),
         )
-        for (count in listOf(null, 17)) {
+        for (parent in listOf(null, "/canonical")) {
+            val canonical = if (parent == null) "/" else "/canonical/assets"
             val fixture = WorkspaceHttpFixture { request ->
                 request.assertPost("/api/workspace/entries/list")
                 assertEquals(
-                    WorkspaceEntriesQuery("device-b", "/selected", "/selected/assets", 3),
+                    WorkspaceEntriesQuery("device-b", "assets", workingDirectory = "/selected", maxEntries = 3),
                     BusinessJson.decode(WorkspaceEntriesQuery.serializer(), checkNotNull(request.body)),
                 )
-                val listing = WorkspaceEntriesResult("/canonical", "/canonical/assets", entries, true, count)
+                val listing = WorkspaceEntriesResult(canonical, parent, entries, true, 17)
                 WorkspaceReply(request, BusinessJson.encode(WorkspaceEntriesResult.serializer(), listing))
             }
             assertEquals(
-                WorkspaceDirectoryPage("/canonical", "/canonical/assets", expected, true, count),
-                fixture.port.listEntries("device-b", "/selected", "/selected/assets", maxEntries = 3),
+                WorkspaceDirectoryPage(canonical, parent, expected, true, 17),
+                fixture.port.listEntries("device-b", "assets", workingDirectory = "/selected", maxEntries = 3),
             )
             assertEquals(1, fixture.requests.size)
         }
     }
 
+    val helloSha256 = "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
     val fileCases = listOf(
-        WorkspaceFileReadResult("/actual/plain.txt", "text/plain", RpcFileKind.Text, 5, textContent = "hello") to
-            WorkspaceFilePayload("/actual/plain.txt", "text/plain", WorkspaceFileKind.Text, 5, textContent = "hello"),
+        WorkspaceFileReadResult("/actual/plain.txt", "text/plain", RpcFileKind.Text, 5, textContent = "hello", contentSha256 = helloSha256) to
+            WorkspaceFilePayload("/actual/plain.txt", "text/plain", WorkspaceFileKind.Text, 5, textContent = "hello", contentSha256 = helloSha256),
         WorkspaceFileReadResult("/actual/README.md", "text/markdown", RpcFileKind.Markdown, 6, textContent = "# Docs") to
             WorkspaceFilePayload("/actual/README.md", "text/markdown", WorkspaceFileKind.Markdown, 6, textContent = "# Docs"),
         WorkspaceFileReadResult("/actual/index.html", "text/html", RpcFileKind.Html, 8, textContent = "<p>Hello") to
@@ -106,12 +108,12 @@ internal val browserWorkspaceFilesPortTest by testSuite {
             val fixture = WorkspaceHttpFixture { request ->
                 request.assertPost("/api/workspace/files/read")
                 assertEquals(
-                    WorkspaceFileQuery("device-a", "/selected", "/selected/alias", 8192),
+                    WorkspaceFileQuery("device-a", "alias", workingDirectory = "/selected", maxBytes = 8192),
                     BusinessJson.decode(WorkspaceFileQuery.serializer(), checkNotNull(request.body)),
                 )
                 WorkspaceReply(request, BusinessJson.encode(WorkspaceFileReadResult.serializer(), wire))
             }
-            assertEquals(expected, fixture.port.readFile("device-a", "/selected", "/selected/alias", maxBytes = 8192))
+            assertEquals(expected, fixture.port.readFile("device-a", "alias", workingDirectory = "/selected", maxBytes = 8192))
             assertEquals(1, fixture.requests.size)
         }
     }
@@ -120,7 +122,7 @@ internal val browserWorkspaceFilesPortTest by testSuite {
         val fixture = WorkspaceHttpFixture { request ->
             request.assertPost("/api/workspace/files/read")
             assertEquals(
-                WorkspaceFileQuery("device-a", "/selected", "/selected/empty.txt"),
+                WorkspaceFileQuery("device-a", "/selected/empty.txt"),
                 BusinessJson.decode(WorkspaceFileQuery.serializer(), checkNotNull(request.body)),
             )
             val wire = WorkspaceFileReadResult("/selected/empty.txt", "text/plain", RpcFileKind.Text, 0, textContent = "")
@@ -128,7 +130,7 @@ internal val browserWorkspaceFilesPortTest by testSuite {
         }
         assertEquals(
             WorkspaceFilePayload("/selected/empty.txt", "text/plain", WorkspaceFileKind.Text, 0, textContent = ""),
-            fixture.port.readFile("device-a", "/selected", "/selected/empty.txt"),
+            fixture.port.readFile("device-a", "/selected/empty.txt"),
         )
         assertEquals(1, fixture.requests.size)
     }
@@ -138,7 +140,7 @@ internal val browserWorkspaceFilesPortTest by testSuite {
             val fixture = WorkspaceHttpFixture { request ->
                 request.assertPost("/api/workspace/files/open-local", nonReplayable = true)
                 assertEquals(
-                    WorkspaceFileQuery("device-b", "/selected", "/selected/index.html"),
+                    WorkspaceFileQuery("device-b", "index.html", workingDirectory = "/selected"),
                     BusinessJson.decode(WorkspaceFileQuery.serializer(), checkNotNull(request.body)),
                 )
                 val wire = WorkspaceFileOpenLocalResult(started, message)
@@ -146,20 +148,20 @@ internal val browserWorkspaceFilesPortTest by testSuite {
             }
             assertEquals(
                 WorkspaceOpenLocalResult(started, message),
-                fixture.port.openLocally("device-b", "/selected", "/selected/index.html"),
+                fixture.port.openLocally("device-b", "index.html", workingDirectory = "/selected"),
             )
             assertEquals(1, fixture.requests.size)
         }
     }
 
     test("G107 preserves the typed rejection and exact backend diagnostics") {
-        val detail = "Resolved path is outside the selected workspace root."
+        val detail = "Directory is not readable."
         val fixture = WorkspaceHttpFixture { request ->
             request.assertPost("/api/workspace/entries/list")
             request.reject(BusinessErrorCode.INVALID_ENVIRONMENT_OR_DIRECTORY, detail)
         }
         val failure = assertFailsWith<BusinessCallException> {
-            fixture.port.listEntries("device-b", "/selected", "/outside")
+            fixture.port.listEntries("device-b", "/outside")
         }
         assertSame(fixture.failures.single(), failure)
         assertEquals("G107", failure.routeId)
@@ -176,13 +178,13 @@ internal val browserWorkspaceFilesPortTest by testSuite {
         val fixture = WorkspaceHttpFixture { request ->
             request.assertPost("/api/workspace/files/read")
             assertEquals(
-                WorkspaceFileQuery("device-b", "/selected", "/selected/index.html"),
+                WorkspaceFileQuery("device-b", "/selected/index.html"),
                 BusinessJson.decode(WorkspaceFileQuery.serializer(), checkNotNull(request.body)),
             )
             request.reject(BusinessErrorCode.UNAVAILABLE, detail)
         }
         val failure = assertFailsWith<BusinessCallException> {
-            fixture.port.readFile("device-b", "/selected", "/selected/index.html")
+            fixture.port.readFile("device-b", "/selected/index.html")
         }
         assertSame(fixture.failures.single(), failure)
         assertEquals("G108", failure.routeId)
@@ -197,7 +199,7 @@ internal val browserWorkspaceFilesPortTest by testSuite {
             request.reject(BusinessErrorCode.UNAUTHENTICATED, "Browser session expired.")
         }
         val failure = assertFailsWith<BusinessCallException> {
-            fixture.port.readFile("device-b", "/selected", "/selected/index.html")
+            fixture.port.readFile("device-b", "/selected/index.html")
         }
         assertSame(fixture.failures.single(), failure)
         assertEquals(BusinessErrorCode.UNAUTHENTICATED, assertIs<BusinessCallFailure.Reported>(failure.failure).error.code)
@@ -211,7 +213,7 @@ internal val browserWorkspaceFilesPortTest by testSuite {
             throw BusinessTransportUnavailable("Open result not received.", cause)
         }
         val failure = assertFailsWith<BusinessCallException> {
-            fixture.port.openLocally("device-b", "/selected", "/selected/index.html")
+            fixture.port.openLocally("device-b", "/selected/index.html")
         }
         assertSame(fixture.failures.single(), failure)
         assertEquals("G109", failure.routeId)

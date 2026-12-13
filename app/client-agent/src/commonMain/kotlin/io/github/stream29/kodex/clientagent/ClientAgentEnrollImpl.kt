@@ -50,12 +50,14 @@ internal fun interface EnrollShellRunner {
 
 public actual suspend fun executeClientAgentEnroll(
     options: ClientAgentEnrollOptions,
+    protocolVersion: String,
     output: (message: String, error: Boolean) -> Unit,
     env: ((String) -> String?)?,
 ): Int = executeClientAgentEnrollInternal(
     options = options,
     output = output,
     env = env,
+    runForeground = { daemonOpts, out, e -> executeClientAgentRun(daemonOpts, protocolVersion, out, e) },
 )
 
 internal suspend fun executeClientAgentEnrollInternal(
@@ -67,7 +69,7 @@ internal suspend fun executeClientAgentEnrollInternal(
     osPlatform: OsPlatform = currentOsPlatform(),
     shellRunner: EnrollShellRunner? = null,
     runForeground: suspend (ClientAgentDaemonOptions, (String, Boolean) -> Unit, ((String) -> String?)?) -> Int =
-        { daemonOpts, out, e -> executeClientAgentRun(daemonOpts, out, e) },
+        { _, _, _ -> error("Foreground daemon runner was not supplied.") },
 ): Int {
     val effectiveEnv = env ?: ::environmentVariable
     return try {

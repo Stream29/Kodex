@@ -19,22 +19,22 @@ import kotlin.test.assertTrue
 class WorkspaceViewModelsTest {
     @Test
     fun lazyDirectoryStateIsCachedByDeviceAndRootAndKeepsServerMetadata() = runTest {
-        val calls = mutableListOf<Triple<String, String, String>>()
+        val calls = mutableListOf<Triple<String, String, String?>>()
         var offline = true
         val tree = WorkspaceFilesViewModelImpl(backgroundScope, FakeWorkspaceFilesPort(
-            list = { environmentId, rootDirectory, directory ->
-                calls += Triple(environmentId, rootDirectory, directory)
+            list = { environmentId, directory, workingDirectory ->
+                calls += Triple(environmentId, directory, workingDirectory)
                 if (directory == "/repo/docs" && offline) error("Device offline")
                 if (directory == "/repo" && environmentId == "a") {
                     WorkspaceDirectoryPage(
-                        rootDirectory, directory,
+                        directory, "/",
                         listOf(
                             directoryEntry("docs", "/repo/docs"),
                             directoryEntry("blocked", "/repo/blocked").copy(readable = false, isSymlink = true),
                         ),
                         truncated = true, totalCount = 890,
                     )
-                } else emptyPage(rootDirectory, directory)
+                } else emptyPage(directory)
             },
         ))
         val local = WorkspaceFilesLocation("a", "Desk", "/repo")
@@ -45,9 +45,10 @@ class WorkspaceViewModelsTest {
         runCurrent()
         val root = assertIs<WorkspaceDirectoryState.Loaded>(tree.directory("/repo")).page
         assertTrue(root.truncated)
+        assertEquals("/", root.parentPath)
         assertEquals(890, root.totalCount)
         assertTrue(root.entries.last().isSymlink)
-        assertEquals(listOf(Triple("a", "/repo", "/repo")), calls)
+        assertEquals(listOf(Triple<String, String, String?>("a", "/repo", null)), calls)
 
         tree.toggleDirectory("/repo/blocked")
         tree.toggleDirectory("/repo/unknown")
@@ -74,10 +75,10 @@ class WorkspaceViewModelsTest {
         assertSame(docs, tree.directory("/repo/docs"))
         assertEquals(
             listOf(
-                Triple("a", "/repo", "/repo"),
-                Triple("a", "/repo", "/repo/docs"),
-                Triple("a", "/repo", "/repo/docs"),
-                Triple("b", "/repo", "/repo"),
+                Triple<String, String, String?>("a", "/repo", null),
+                Triple<String, String, String?>("a", "/repo/docs", null),
+                Triple<String, String, String?>("a", "/repo/docs", null),
+                Triple<String, String, String?>("b", "/repo", null),
             ),
             calls,
         )
@@ -89,12 +90,12 @@ class WorkspaceViewModelsTest {
         val second = CompletableDeferred<WorkspaceDirectoryPage>()
         var localReads = 0
         val tree = WorkspaceFilesViewModelImpl(backgroundScope, FakeWorkspaceFilesPort(
-            list = { environmentId, rootDirectory, directory ->
+            list = { environmentId, directory, _ ->
                 if (environmentId == "a") when (++localReads) {
                     1 -> withContext(NonCancellable) { first.await() }
                     2 -> withContext(NonCancellable) { second.await() }
-                    else -> emptyPage(rootDirectory, directory).copy(totalCount = 3)
-                } else emptyPage(rootDirectory, directory).copy(totalCount = 9)
+                    else -> emptyPage(directory).copy(totalCount = 3)
+                } else emptyPage(directory).copy(totalCount = 9)
             },
         ))
         val local = WorkspaceFilesLocation("a", "Desk", "/repo")
@@ -111,8 +112,8 @@ class WorkspaceViewModelsTest {
             runCurrent()
             assertEquals(3, assertIs<WorkspaceDirectoryState.Loaded>(tree.directory("/repo")).page.totalCount)
 
-            second.complete(emptyPage("/repo", "/repo").copy(totalCount = 2))
-            first.complete(emptyPage("/repo", "/repo").copy(totalCount = 1))
+            second.complete(emptyPage("/repo").copy(totalCount = 2))
+            first.complete(emptyPage("/repo").copy(totalCount = 1))
             runCurrent()
             assertEquals(3, assertIs<WorkspaceDirectoryState.Loaded>(tree.directory("/repo")).page.totalCount)
         } finally {
@@ -157,17 +158,17 @@ class WorkspaceViewModelsTest {
     fun latePreviewLoadAndDeviceOpenCannotReplaceNewContent() = runTest {
         val slowRead = CompletableDeferred<WorkspaceFilePayload>()
         val slowOpen = CompletableDeferred<WorkspaceOpenLocalResult>()
-        val opens = mutableListOf<Triple<String, String, String>>()
+        val opens = mutableListOf<Triple<String, String, String?>>()
         val preview = WorkspacePreviewViewModelImpl(backgroundScope, FakeWorkspaceFilesPort(
-            read = { _, _, path ->
+            read = { _, path, _ ->
                 when (path) {
                     "/repo/slow.md" -> withContext(NonCancellable) { slowRead.await() }
                     "/repo/page.html" -> html(path)
                     else -> document(path)
                 }
             },
-            open = { environmentId, rootDirectory, path ->
-                opens += Triple(environmentId, rootDirectory, path)
+            open = { environmentId, path, workingDirectory ->
+                opens += Triple(environmentId, path, workingDirectory)
                 withContext(NonCancellable) { slowOpen.await() }
             },
         ))
@@ -186,7 +187,7 @@ class WorkspaceViewModelsTest {
             preview.openHtmlLocally()
             runCurrent()
             assertEquals(WorkspaceOpenLocalState.Opening, preview.file().openLocalState)
-            assertEquals(listOf(Triple("b", "/repo", "/repo/page.html")), opens)
+            assertEquals(listOf(Triple<String, String, String?>("b", "/repo/page.html", null)), opens)
 
             preview.openReview(AgentId(17), "Original", "Laptop", "Turn 11", listOf(WorkspaceReviewPatch("file", emptyList())))
             val originalReview = assertIs<WorkspacePreviewState.Review>(preview.state.value)
@@ -204,15 +205,15 @@ class WorkspaceViewModelsTest {
     fun failureDiagnosticsAndNonPreviewableContentStayInTheSlot() = runTest {
         var error = true
         val preview = WorkspacePreviewViewModelImpl(backgroundScope, FakeWorkspaceFilesPort(
-            read = { _, _, path ->
-                if (error) throw IllegalStateException("Unable to read", IllegalArgumentException("Outside workspace root"))
+            read = { _, path, _ ->
+                if (error) throw IllegalStateException("Unable to read", IllegalArgumentException("Permission denied"))
                 WorkspaceFilePayload(path, null, WorkspaceFileKind.TooLarge, 8_000_000, reason = "Size limit exceeded")
             },
         ))
         preview.openFile("a", "Desk", "/repo", "/repo/big")
         runCurrent()
         val failure = assertIs<WorkspaceFileLoadState.Failed>(preview.file().loadState)
-        assertTrue("Unable to read" in failure.message && "Outside workspace root" in failure.message)
+        assertTrue("Unable to read" in failure.message && "Permission denied" in failure.message)
         error = false
         preview.retryFile()
         runCurrent()
@@ -227,7 +228,7 @@ class WorkspaceViewModelsTest {
     fun htmlCanExposeOpenRejectionAndTransportFailureWithoutChangingFileContent() = runTest {
         var offline = false
         val preview = WorkspacePreviewViewModelImpl(backgroundScope, FakeWorkspaceFilesPort(
-            read = { _, _, path -> html(path) },
+            read = { _, path, _ -> html(path) },
             open = { _, _, _ ->
                 if (offline) error("Device offline")
                 WorkspaceOpenLocalResult(started = false, message = "No desktop session")
@@ -262,20 +263,20 @@ class WorkspaceViewModelsTest {
 }
 
 internal class FakeWorkspaceFilesPort(
-    private val list: suspend (String, String, String) -> WorkspaceDirectoryPage = { _, root, path -> emptyPage(root, path) },
-    private val read: suspend (String, String, String) -> WorkspaceFilePayload = { _, _, path -> html(path) },
-    private val open: suspend (String, String, String) -> WorkspaceOpenLocalResult = { _, _, _ -> error("Unexpected open") },
+    private val list: suspend (String, String, String?) -> WorkspaceDirectoryPage = { _, path, _ -> emptyPage(path) },
+    private val read: suspend (String, String, String?) -> WorkspaceFilePayload = { _, path, _ -> html(path) },
+    private val open: suspend (String, String, String?) -> WorkspaceOpenLocalResult = { _, _, _ -> error("Unexpected open") },
 ) : WorkspaceFilesPort {
-    override suspend fun listEntries(environmentId: String, rootDirectory: String, directory: String, maxEntries: Int) =
-        list(environmentId, rootDirectory, directory)
+    override suspend fun listEntries(environmentId: String, directory: String, workingDirectory: String?, maxEntries: Int) =
+        list(environmentId, directory, workingDirectory)
 
-    override suspend fun readFile(environmentId: String, rootDirectory: String, path: String, maxBytes: Long?) =
-        read(environmentId, rootDirectory, path)
+    override suspend fun readFile(environmentId: String, path: String, workingDirectory: String?, maxBytes: Long?) =
+        read(environmentId, path, workingDirectory)
 
-    override suspend fun openLocally(environmentId: String, rootDirectory: String, path: String) =
-        open(environmentId, rootDirectory, path)
+    override suspend fun openLocally(environmentId: String, path: String, workingDirectory: String?) =
+        open(environmentId, path, workingDirectory)
 }
 
-private fun emptyPage(root: String, path: String) = WorkspaceDirectoryPage(root, path, emptyList(), false, 0)
+private fun emptyPage(path: String) = WorkspaceDirectoryPage(path, null, emptyList(), false, 0)
 private fun html(path: String) =
     WorkspaceFilePayload(path, "text/html", WorkspaceFileKind.Html, 10, textContent = "<p>Doc</p>")

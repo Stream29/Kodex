@@ -5,8 +5,9 @@ public actual fun validateAgentHandshake(
     token: AuthenticatedTokenContext,
     backendInstanceId: BackendInstanceId,
     isEnvironmentRevoked: Boolean,
+    expectedProtocolVersion: String,
 ): HandshakeErrorCode? {
-    if (hello.protocolVersion !in MinSupportedEnvironmentControlProtocolVersion..EnvironmentControlProtocolVersion) {
+    if (hello.protocolVersion != expectedProtocolVersion) {
         return HandshakeErrorCode.UNSUPPORTED_PROTOCOL
     }
     if (token.revoked) {
@@ -24,7 +25,7 @@ public actual fun validateAgentHandshake(
     if (hello.expectedBackendInstanceId != null && hello.expectedBackendInstanceId != backendInstanceId) {
         return HandshakeErrorCode.BACKEND_INSTANCE_MISMATCH
     }
-    if (hello.displayName.isBlank() || hello.hostname.isBlank()) {
+    if (hello.displayName.isBlank() || hello.hostname.isBlank() || hello.kodexHome.isBlank() || '\u0000' in hello.kodexHome) {
         return HandshakeErrorCode.INVALID_HELLO
     }
     return null

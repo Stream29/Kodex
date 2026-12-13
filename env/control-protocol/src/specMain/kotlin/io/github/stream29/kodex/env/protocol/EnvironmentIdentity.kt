@@ -6,16 +6,6 @@ import kotlinx.serialization.Serializable
 import kotlin.jvm.JvmInline
 
 /**
- * Current wire protocol version for the Backend <-> Environment Agent control channel.
- */
-public const val EnvironmentControlProtocolVersion: Int = 5
-
-/**
- * Minimum wire protocol version accepted from Environment Agents.
- */
-public const val MinSupportedEnvironmentControlProtocolVersion: Int = 5
-
-/**
  * Default maximum serialized frame size in bytes (16 MiB).
  */
 public const val DefaultEnvironmentMaxFrameBytes: Int = 16 * 1024 * 1024
@@ -39,6 +29,9 @@ public const val DefaultEnvironmentDeadTimeoutMillis: Long = 40_000L
  * WebSocket path used by Environment Agents to establish outbound control connections.
  */
 public const val AgentConnectWebSocketPath: String = "/agent/v1/connect"
+
+/** HTTP data-plane path prefix; append `/{transferId}` for PUT (read) or GET (write). */
+public const val AgentFileTransferPathPrefix: String = "/agent/v1/file-transfers"
 
 /**
  * Stable identifier of a single Kodex Backend database instance.

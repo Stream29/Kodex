@@ -8,6 +8,12 @@ plugins {
     id("kodex.kmp-tests")
 }
 
+val generateCliVersion = tasks.register<GenerateKodexVersion>("generateCliVersion") {
+    applicationVersion.set(kodexReleaseVersion)
+    packageName.set("io.github.stream29.kodex.cli.app")
+    outputFile.set(layout.buildDirectory.file("generated/version/CliVersion.kt"))
+}
+
 kotlin {
     targets.withType<KotlinNativeTarget>().configureEach {
         compilations.getByName("main").cinterops.create("loginTerminal") {
@@ -37,6 +43,9 @@ kotlin {
             implementation(project(":utils-kotlinx-io-coroutines"))
             implementation(project(":utils-ktor-client-ext"))
             implementation(project(":utils-os-environment"))
+        }
+        commonMain {
+            kotlin.srcDir(generateCliVersion.map { it.outputFile.get().asFile.parentFile })
         }
         commonTest.dependencies {
             implementation(libs.kotlinx.coroutines.test)

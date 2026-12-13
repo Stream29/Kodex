@@ -30,7 +30,9 @@ import io.github.stream29.kodex.env.protocol.ContextWorkingDirectoryStatus
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.env.protocol.EnvironmentOperation
+import io.github.stream29.kodex.env.protocol.EnvironmentOperationResult.FileReadOutcome
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
+import io.github.stream29.kodex.env.protocol.FileKind
 import io.github.stream29.kodex.env.protocol.NotDispatchedReason
 import io.github.stream29.kodex.env.protocol.OsPlatform
 import io.github.stream29.kodex.env.protocol.RemoteCallState
@@ -96,7 +98,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.decrementAndFetch
 import kotlin.concurrent.atomics.incrementAndFetch
-import kotlin.io.encoding.Base64
 import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -396,18 +397,21 @@ public class CloudEnvironmentRuntimeBridge(
                 details = if (requireAbsoluteOrHome) "Changing environments requires an absolute or home-relative path."
                 else "The directory path could not be resolved against the daemon's launch base.",
             )
-        return when (val result = gateway.validateDirectory(EnvironmentOperation.ValidateDirectory(targetPath))) {
+        return when (val result = gateway.statFile(EnvironmentOperation.StatFile(targetPath))) {
             is RemoteExecutionResult.Success -> {
                 val validated = result.value
                 val canonical = validated.canonicalPath
-                if (validated.valid && !canonical.isNullOrBlank()) {
+                if (validated.exists && validated.kind == FileKind.Directory && validated.readable) {
                     DirectoryValidationResult.Directory(canonical)
                 } else {
                     DirectoryValidationResult.Failure(
                         reason = DirectoryQueryFailure.NotDirectory,
                         parentDirectory = validated.nearestExistingAncestor,
-                        details = validated.error?.protectEnvironmentDiagnostic()?.takeIf(String::isNotBlank)
-                            ?: "Daemon did not return a canonical directory path.".takeIf { validated.valid },
+                        details = when {
+                            !validated.exists -> "Path does not exist."
+                            validated.kind != FileKind.Directory -> "Path is not a directory."
+                            else -> "Directory is not readable."
+                        },
                     )
                 }
             }
@@ -432,20 +436,14 @@ public class CloudEnvironmentRuntimeBridge(
             details = "Environment connection hub changed after validating the directory.",
         )
         val gateway = RemoteEnvironmentExecutionGateway(hub, EnvironmentId(environmentId))
-        return when (val result = gateway.listDirectories(EnvironmentOperation.ListDirectories(canonicalDir))) {
+        return when (val result = gateway.listDirectory(
+            EnvironmentOperation.ListDirectory(canonicalDir, directoriesOnly = true, maxEntries = Int.MAX_VALUE),
+        )) {
             is RemoteExecutionResult.Success -> {
                 val listing = result.value
-                val children = listing.entries.map { entryPath ->
-                    val name = entryPath.trimEnd('/', '\\')
-                        .substringAfterLast('/')
-                        .substringAfterLast('\\')
-                        .ifEmpty { entryPath }
-                    BackendChildDirectory(path = entryPath, name = name)
-                }.sortedWith(
-                    compareBy<BackendChildDirectory> { it.name.lowercase() }.thenBy { it.path },
-                )
+                val children = listing.entries.map { BackendChildDirectory(path = it.path, name = it.name) }
                 DirectoryListResult.Directories(
-                    directory = listing.path,
+                    directory = listing.canonicalPath,
                     parentDirectory = listing.parentPath,
                     children = children,
                 )
@@ -792,12 +790,10 @@ internal fun createRemoteReadMediaTool(
         arguments = pending.arguments,
         result = StableReadMediaResult.Failure(offlineGatewayFailureMessage(environmentId)),
     )
-    val result = gateway.readMedia(
-        EnvironmentOperation.ReadMedia(
-            workingDirectory = workingDir,
-            path = pending.arguments.path,
-            maxBytes = PromptImages.MaxInputBytes,
-        ),
+    val result = gateway.readFileBytes(
+        workingDirectory = workingDir,
+        path = pending.arguments.path,
+        maxBytes = PromptImages.MaxInputBytes,
     )
     when (result) {
         is RemoteExecutionResult.Failure -> StableReadMedia(
@@ -808,7 +804,13 @@ internal fun createRemoteReadMediaTool(
         )
         is RemoteExecutionResult.Success -> {
             try {
-                val rawBytes = Base64.decode(result.value.dataBase64)
+                val rawBytes = result.value.bytes ?: when (val outcome = result.value.outcome) {
+                    is FileReadOutcome.TooLarge ->
+                        error("Media file '${outcome.stat.canonicalPath}' exceeds the ${PromptImages.MaxInputBytes}-byte limit.")
+                    is FileReadOutcome.RevisionMismatch ->
+                        error("Remote media file changed before it could be read.")
+                    is FileReadOutcome.Completed -> error("Remote media body is missing.")
+                }
                 val useOriginal = canRequestOriginalImageDetail && pending.arguments.detail == MediaDetail.Original
                 val mode = if (useOriginal) PromptImageMode.Original else PromptImageMode.ResizeToFit
                 val detail = if (useOriginal) MediaDetail.Original else MediaDetail.High

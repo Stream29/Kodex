@@ -64,6 +64,8 @@ internal fun WorkspaceFilesPane(
         if (location == null) {
             WorkspacePaneMessage("Choose a device and directory to browse.")
         } else {
+            val previewRoot = (state.directories[location.rootDirectory] as? WorkspaceDirectoryState.Loaded)
+                ?.page?.directory ?: location.rootDirectory
             val rows = remember(state) { state.visibleRows(location.rootDirectory) }
             key(location.environmentId, location.rootDirectory) {
                 LazyColumn(
@@ -86,7 +88,7 @@ internal fun WorkspaceFilesPane(
                                 WorkspaceEntryRow(row, selected, entry.path in state.expanded) {
                                     if (directory) onToggleDirectory(entry.path)
                                     else onOpenFile(WorkspaceFileTarget(
-                                        location.environmentId, location.environmentName, location.rootDirectory, entry.path,
+                                        location.environmentId, location.environmentName, previewRoot, entry.path,
                                     ))
                                 }
                             }
@@ -130,8 +132,7 @@ private fun WorkspaceFilesState.visibleRows(root: String): List<WorkspaceTreeRow
                     }
                 }
                 if (page.truncated) {
-                    val summary = page.totalCount?.let { "Showing ${page.entries.size} of $it entries" }
-                        ?: "Showing first ${page.entries.size} entries"
+                    val summary = "Showing ${page.entries.size} of ${page.totalCount} entries"
                     add(WorkspaceTreeRow.Notice(
                         path, depth, summary, kind = "truncated",
                     ))

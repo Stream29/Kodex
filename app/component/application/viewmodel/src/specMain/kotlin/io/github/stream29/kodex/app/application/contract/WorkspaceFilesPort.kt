@@ -2,31 +2,30 @@ package io.github.stream29.kodex.app.application.contract
 
 /**
  * Read-only workspace queries and an explicit request to open an original on its own device.
- * All operations use the specified environment and root. The receiving environment must resolve
- * and validate each target, including symlinks; offline or rejected requests must not fall back
- * to a different environment.
+ * The specified environment resolves relative targets against the supplied working directory,
+ * or its own default when omitted. Requests must not fall back to a different environment.
  */
 public interface WorkspaceFilesPort {
     public suspend fun listEntries(
         environmentId: String,
-        rootDirectory: String,
         directory: String,
+        workingDirectory: String? = null,
         maxEntries: Int = 500,
     ): WorkspaceDirectoryPage
 
     /** Null selects the receiver's normal preview budget. An explicit budget cannot raise its limits. */
     public suspend fun readFile(
         environmentId: String,
-        rootDirectory: String,
         path: String,
+        workingDirectory: String? = null,
         maxBytes: Long? = null,
     ): WorkspaceFilePayload
 
     /** Dispatches once on user request; a started result does not mean the file was displayed. */
     public suspend fun openLocally(
         environmentId: String,
-        rootDirectory: String,
         path: String,
+        workingDirectory: String? = null,
     ): WorkspaceOpenLocalResult
 }
 
@@ -42,26 +41,28 @@ public data class WorkspaceEntry(
 )
 
 public data class WorkspaceDirectoryPage(
-    val rootDirectory: String,
-    val directory: String,
-    val entries: List<WorkspaceEntry>,
-    val truncated: Boolean,
-    /** Null when the receiver stopped scanning at its bound. */
-    val totalCount: Int?,
+    public val directory: String,
+    /** Null at the environment's filesystem root. */
+    public val parentPath: String?,
+    public val entries: List<WorkspaceEntry>,
+    public val truncated: Boolean,
+    public val totalCount: Int,
 )
 
 public enum class WorkspaceFileKind { Text, Markdown, Html, Image, TooLarge, UnsupportedBinary }
 
 public data class WorkspaceFilePayload(
-    val canonicalPath: String,
-    val mimeType: String?,
-    val kind: WorkspaceFileKind,
-    val sizeBytes: Long,
-    val textContent: String? = null,
-    val dataBase64: String? = null,
-    val imageWidth: Int? = null,
-    val imageHeight: Int? = null,
-    val reason: String? = null,
+    public val canonicalPath: String,
+    public val mimeType: String?,
+    public val kind: WorkspaceFileKind,
+    public val sizeBytes: Long,
+    public val textContent: String? = null,
+    public val dataBase64: String? = null,
+    public val imageWidth: Int? = null,
+    public val imageHeight: Int? = null,
+    public val reason: String? = null,
+    /** SHA-256 of the original full-file bytes in lowercase hex, when available. */
+    public val contentSha256: String? = null,
 )
 
 public data class WorkspaceOpenLocalResult(val started: Boolean, val message: String?)
