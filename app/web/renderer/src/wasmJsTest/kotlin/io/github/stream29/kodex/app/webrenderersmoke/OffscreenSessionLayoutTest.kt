@@ -10,6 +10,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -419,7 +420,14 @@ val offscreenSessionLayoutTest by testSuite {
             assertEquals(atMax, scene.layoutDescription("Right sidebar").boundsInWindow.width, "Reversal outside the limit")
             move(-(idleBody - 330f))
             scene.settle("right resize re-enters bounds") { scene.layoutDescription("Right sidebar").boundsInWindow.width == atMax - 10 }
-            scene.key(androidx.compose.ui.input.key.Key.Escape)
+            val dragWidth = scene.layoutDescription("Right sidebar").boundsInWindow.width
+            assertFalse(scene.key(Key.Escape, shift = true))
+            assertFalse(scene.key(Key.Escape, ctrl = true))
+            assertFalse(scene.key(Key.Escape, alt = true))
+            assertFalse(scene.key(Key.Escape, meta = true))
+            scene.advance()
+            assertEquals(dragWidth, scene.layoutDescription("Right sidebar").boundsInWindow.width)
+            assertTrue(scene.key(Key.Escape))
             scene.settle("Escape rolls back the right preview") { scene.layoutDescription("Right sidebar").boundsInWindow.width == otherWidth }
             scene.scene.sendPointerEvent(PointerEventType.Release, rightStart, buttons = PointerButtons(), button = PointerButton.Primary)
             scene.advance()

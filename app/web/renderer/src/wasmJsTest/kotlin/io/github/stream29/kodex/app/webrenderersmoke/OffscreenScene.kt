@@ -181,14 +181,17 @@ internal class OffscreenScene private constructor(
         )
     }
 
-    // The pinned window host maps Escape to NavigationEventInput, not directly to scene key input.
+    // Direct Back only, without the window host's preceding scene key dispatch.
     fun escape() { navigation.backCompleted() }
 
     /** Fixed-version public opt-in factory for scene input only, not an OS/window keyboard assertion. */
     @OptIn(androidx.compose.ui.InternalComposeUiApi::class)
-    fun key(key: Key, shift: Boolean = false, ctrl: Boolean = false) {
-        scene.sendKeyEvent(KeyEvent(key, KeyEventType.KeyDown, isShiftPressed = shift, isCtrlPressed = ctrl))
-        scene.sendKeyEvent(KeyEvent(key, KeyEventType.KeyUp, isShiftPressed = shift, isCtrlPressed = ctrl))
+    fun key(key: Key, shift: Boolean = false, ctrl: Boolean = false, alt: Boolean = false, meta: Boolean = false): Boolean {
+        val consumed = scene.sendKeyEvent(KeyEvent(key, KeyEventType.KeyDown,
+            isShiftPressed = shift, isCtrlPressed = ctrl, isAltPressed = alt, isMetaPressed = meta))
+        scene.sendKeyEvent(KeyEvent(key, KeyEventType.KeyUp,
+            isShiftPressed = shift, isCtrlPressed = ctrl, isAltPressed = alt, isMetaPressed = meta))
+        return consumed
     }
 
     private fun clickNode(node: SemanticsNode) {

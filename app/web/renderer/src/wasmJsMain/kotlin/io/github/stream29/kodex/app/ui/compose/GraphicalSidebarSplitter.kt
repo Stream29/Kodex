@@ -129,7 +129,9 @@ internal fun GraphicalSidebarSplitter(
             .onPreviewKeyEvent {
                 if (it.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                 when (it.key) {
-                    Key.Escape -> if (latestInput.active) { latestInput.cancel(); true } else false
+                    Key.Escape -> if (latestInput.active && admitted() &&
+                        !it.isShiftPressed && !it.isCtrlPressed && !it.isAltPressed && !it.isMetaPressed
+                    ) { latestInput.cancel(); true } else false
                     Key.DirectionLeft -> adjust(width - direction * columnPixels.roundToInt())
                     Key.DirectionRight -> adjust(width + direction * columnPixels.roundToInt())
                     else -> false
@@ -180,6 +182,7 @@ internal fun GraphicalSidebarSplitter(
                                     else input.cancel()
                                 },
                                 release = { finish(viewportX(it) * pixelDensity) },
+                                canCancelWithEscape = admitted,
                                 cancel = input::cancel,
                             )
                             return@awaitEachGesture
@@ -228,6 +231,7 @@ private fun captureSplitterPointer(
     event: BrowserPointerEvent,
     move: (BrowserPointerEvent) -> Unit,
     release: (BrowserPointerEvent) -> Unit,
+    canCancelWithEscape: () -> Boolean,
     cancel: () -> Unit,
 ): AutoCloseable? {
     val target = event.target as? HTMLElement
@@ -250,9 +254,10 @@ private fun captureSplitterPointer(
     val blur: (Event) -> Unit = { cancel() }
     val preventDrag: (Event) -> Unit = { it.preventDefault() }
     val escape: (Event) -> Unit = {
-        if ((it as KeyboardEvent).key == "Escape") {
-            it.preventDefault()
-            it.stopPropagation()
+        val key = it as KeyboardEvent
+        if (key.key == "Escape" && !key.shiftKey && !key.ctrlKey && !key.altKey && !key.metaKey && canCancelWithEscape()) {
+            key.preventDefault()
+            key.stopPropagation()
             cancel()
         }
     }

@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -12,6 +13,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
@@ -23,6 +25,9 @@ import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.navigationevent.NavigationEventInfo
+import androidx.navigationevent.compose.NavigationBackHandler
+import androidx.navigationevent.compose.rememberNavigationEventState
 import io.github.stream29.kodex.app.agent.contract.AgentCoreSyncState
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.history.contract.AgentHistoryViewModel
@@ -30,6 +35,7 @@ import io.github.stream29.kodex.app.history.contract.HistoryStreamingItem
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.ui.UiEditorOverlay
+import io.github.stream29.kodex.app.ui.isUiEditorObscured
 import io.github.stream29.kodex.app.ui.rememberUiEditorFocusHandle
 import io.github.stream29.kodex.cli.app.*
 import io.github.stream29.kodex.cli.historyindex.LocalHistoryIndexNavigation
@@ -168,6 +174,8 @@ private fun GraphicalApplication(
     )
 
     val indexNavigation = rememberApplicationIndexNavigation(viewModel, frame, onOperationFailure)
+    val overlayBack = remember { InSceneOverlayBack() }
+    var workspaceHasFocus by remember { mutableStateOf(false) }
     Surface(Modifier.fillMaxSize()) {
         CompositionLocalProvider(
             LocalSidebarFocusRestoreAllowed provides {
@@ -177,7 +185,10 @@ private fun GraphicalApplication(
             LocalSettingsEntryFocus provides settingsFocus,
         ) {
         Box(Modifier.fillMaxSize()) {
-            Column(Modifier.fillMaxSize()) {
+            Column(
+                Modifier.fillMaxSize().onKeyEvent(overlayBack::onKeyEvent)
+                    .onFocusChanged { workspaceHasFocus = it.hasFocus }.focusGroup(),
+            ) {
                 WorkspaceTopBar({ openSettings { viewModel.openSettingsPopup(null, SettingsPage.General) } }) { tabMaximum ->
                     ApplicationTabBarContent(
                         viewModel, frame.navigation, frame.tabs, rememberComposeSessionTabBarRenderer(tabMaximum),
@@ -238,8 +249,13 @@ private fun GraphicalApplication(
                             viewModel.initializeWorkspaceFiles()
                         }
                     }
-                    val enlargedHtml = rightShown && rightTool == ToolWindowId.Preview &&
-                        previewFile?.expandedInApp == true && previewFile.documentMode == DocumentPreviewMode.Render && htmlBundle != null
+                    val previewShown = rightShown && rightTool == ToolWindowId.Preview
+                    val htmlPreviewShown = previewShown && previewFile?.documentMode == DocumentPreviewMode.Render && htmlBundle != null
+                    val enlargedHtml = htmlPreviewShown && previewFile.expandedInApp
+                    // The button is remounted at a different call site when the preview moves.
+                    val previewFocusPending = remember(preview, previewFile?.target, htmlPreviewShown) {
+                        mutableStateOf(false)
+                    }
                     val drawerSide = narrowSide.takeIf { canShowPanel && !dockSingle }
                     val leftDocked = leftShown && drawerSide == null
                     val rightDocked = rightShown && drawerSide == null
@@ -257,7 +273,8 @@ private fun GraphicalApplication(
                     val requests = sidebarSettings.requestedWidths.value.let { if (it == observed) observed else it }
                     val layout = allocateDockedSidebars(space, requests, layoutHistory.previous)
                     SideEffect { layoutHistory.previous = layout }
-                    val resizeEnabled = frame.popup == ApplicationPopupState.Closed && overlays.menu == null
+                    val overlaysUncovered = frame.popup == ApplicationPopupState.Closed && overlays.menu == null
+                    val resizeEnabled = overlaysUncovered && !enlargedHtml && !isUiEditorObscured()
                     val leftPreview = remember(layout, resizeEnabled) { mutableStateOf<Int?>(null) }
                     val rightPreview = remember(layout, resizeEnabled) { mutableStateOf<Int?>(null) }
                     val leftPixels = leftPreview.value ?: layout.left
@@ -293,14 +310,27 @@ private fun GraphicalApplication(
                         if (!dockBoth) preferredNarrowSide = side
                         collapse(side)
                     }
+                    fun togglePreviewExpansion() {
+                        val model = preview ?: return
+                        val current = model.state.value as? WorkspacePreviewState.File ?: return
+                        if (current.target != previewFile?.target || current.expandedInApp != enlargedHtml ||
+                            current.documentMode != DocumentPreviewMode.Render || current.htmlBundleState !is WorkspaceHtmlBundleState.Loaded
+                        ) return
+                        model.toggleExpanded()
+                        previewFocusPending.value = true
+                    }
                     val previewPanel: @Composable () -> Unit = {
                         if (preview != null) {
                             WorkspacePreviewPane(
                                 previewState, preview, htmlPlacement, previewEnvironment?.displayName,
                                 onCollapse = {
-                                    if (enlargedHtml) preview.toggleExpanded()
+                                    if (enlargedHtml) togglePreviewExpansion()
                                     else collapsePanel(ToolWindowSide.Right)
                                 },
+                                onToggleExpanded = ::togglePreviewExpansion,
+                                focusExpansionButton = overlaysUncovered &&
+                                    (previewFocusPending.value || enlargedHtml && !workspaceHasFocus),
+                                onExpansionButtonFocused = { previewFocusPending.value = false },
                             )
                         } else {
                             WorkspacePaneMessage("Preview unavailable.")
@@ -447,14 +477,7 @@ private fun GraphicalApplication(
                             }
                         }
                     }
-                    Row(Modifier.fillMaxSize().onKeyEvent { event ->
-                        if (drawerSide != null && frame.popup == ApplicationPopupState.Closed && overlays.menu == null &&
-                            event.type == KeyEventType.KeyDown && event.key == Key.Escape
-                        ) {
-                            collapsePanel(drawerSide)
-                            true
-                        } else false
-                    }) {
+                    Row(Modifier.fillMaxSize()) {
                         ComposeToolWindowRail(
                             ToolWindowSide.Left, configuration.activeLeft.takeIf { leftShown || !canShowPanel }, ::toggle,
                             Modifier.width(railWidth).focusRequester(leftRailFocus),
@@ -569,8 +592,22 @@ private fun GraphicalApplication(
                                 val drawerWidth = (columns * columnPixels)
                                     .coerceIn(drawerMinimum.toFloat(), minOf(panelSpace, maxDrawerWidth).toFloat())
                                 UiEditorOverlay {
+                                    val enabled = !isUiEditorObscured() && !enlargedHtml && overlaysUncovered
+                                    overlayBack.Handler(
+                                        enabled = enabled,
+                                        onClose = { collapsePanel(drawerSide) },
+                                    )
+                                    val dismissFocus = remember { FocusRequester() }
+                                    // A Canvas with no focused Compose child bypasses onKeyEvent.
+                                    LaunchedEffect(enabled, workspaceHasFocus) {
+                                        if (enabled && !workspaceHasFocus) {
+                                            withFrameNanos { }
+                                            dismissFocus.requestFocus()
+                                        }
+                                    }
                                     Box(
                                         Modifier.matchParentSize().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.25f))
+                                            .focusRequester(dismissFocus)
                                             .clickable(onClickLabel = "Dismiss sidebar") { collapsePanel(drawerSide) }
                                             .semantics { contentDescription = "Dismiss sidebar" },
                                     )
@@ -621,20 +658,19 @@ private fun GraphicalApplication(
                         ToolWindowSide.Right, viewportWidth - railPixels - rightPixels - splitterPixels, rightPixels, rightPreview,
                     )
                     if (enlargedHtml && preview != null) {
-                        UiEditorOverlay {
-                            Surface(
-                                Modifier.matchParentSize().zIndex(2f)
-                                    .clickable(interactionSource = null, indication = null, onClick = {})
-                                    .onKeyEvent { event ->
-                                        if (frame.popup == ApplicationPopupState.Closed && overlays.menu == null &&
-                                            event.type == KeyEventType.KeyDown && event.key == Key.Escape
-                                        ) {
-                                            preview.toggleExpanded()
-                                            true
-                                        } else false
-                                    },
-                                color = MaterialTheme.colorScheme.surfaceContainer,
-                            ) { previewPanel() }
+                        // A Drawer introduced by a viewport resize still belongs below the preview.
+                        key(drawerSide != null) {
+                            UiEditorOverlay {
+                                overlayBack.Handler(
+                                    enabled = !isUiEditorObscured() && overlaysUncovered,
+                                    onClose = ::togglePreviewExpansion,
+                                )
+                                Surface(
+                                    Modifier.matchParentSize().zIndex(2f)
+                                        .clickable(interactionSource = null, indication = null, onClick = {}),
+                                    color = MaterialTheme.colorScheme.surfaceContainer,
+                                ) { previewPanel() }
+                            }
                         }
                     }
                     if (htmlBundle != null) {
@@ -713,6 +749,34 @@ private fun GraphicalApplication(
             )
         }
         }
+    }
+}
+
+/** Share the active Back action with the Canvas focus tree, including the rails and top bar. */
+private class InSceneOverlayBack {
+    private var close: (() -> Unit)? = null
+
+    @Composable
+    fun Handler(enabled: Boolean, onClose: () -> Unit) {
+        val latestClose by rememberUpdatedState(onClose)
+        NavigationBackHandler(
+            rememberNavigationEventState(NavigationEventInfo.None),
+            isBackEnabled = enabled,
+            onBackCompleted = { latestClose() },
+        )
+        DisposableEffect(enabled) {
+            val registration: () -> Unit = { latestClose() }
+            if (enabled) close = registration
+            onDispose { if (close === registration) close = null }
+        }
+    }
+
+    fun onKeyEvent(event: KeyEvent): Boolean {
+        val close = close ?: return false
+        if (event.type != KeyEventType.KeyDown || event.key != Key.Escape) return false
+        if (!event.isShiftPressed && !event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed) close()
+        // The window's Back adapter no longer preserves modifiers.
+        return true
     }
 }
 

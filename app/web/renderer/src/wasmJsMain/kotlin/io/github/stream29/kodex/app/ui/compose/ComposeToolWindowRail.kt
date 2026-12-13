@@ -1,8 +1,10 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.MutatePriority
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
@@ -10,6 +12,7 @@ import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -35,6 +38,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.cli.settings.ToolWindowId
 import io.github.stream29.kodex.cli.settings.ToolWindowSide
+import kotlinx.coroutines.delay
 
 @Composable
 internal fun ComposeToolWindowRail(
@@ -166,11 +170,26 @@ internal fun ToolWindowTooltip(
         ToolWindowSide.Right -> TooltipAnchorPosition.Start
         null -> TooltipAnchorPosition.Above
     }
+    // Show tooltips on pointer hover only so programmatic focus restoration does not mount a
+    // sticky TooltipBox popup layer over the Compose Wasm accessibility root.
+    val tooltipState = rememberTooltipState()
+    val hoverSource = remember { MutableInteractionSource() }
+    val hovered by hoverSource.collectIsHoveredAsState()
+    LaunchedEffect(hovered, tooltipState) {
+        if (hovered) {
+            delay(400)
+            tooltipState.show(MutatePriority.UserInput)
+        } else {
+            tooltipState.dismiss()
+        }
+    }
     TooltipBox(
         positionProvider = TooltipDefaults.rememberTooltipPositionProvider(anchor),
         tooltip = { PlainTooltip { Text(label) } },
-        state = rememberTooltipState(),
+        state = tooltipState,
+        modifier = Modifier.hoverable(hoverSource),
         focusable = false,
+        enableUserInput = false,
         content = content,
     )
 }

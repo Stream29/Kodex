@@ -11,6 +11,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.decodeToImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.contentDescription
@@ -20,6 +22,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.ui.browser.browserMonospaceFontFamily
+import io.github.stream29.kodex.app.ui.isUiEditorObscured
 import kotlin.io.encoding.Base64
 
 @Composable
@@ -29,6 +32,9 @@ internal fun WorkspacePreviewPane(
     htmlPlacement: WorkspaceHtmlPlacement,
     environmentName: String?,
     onCollapse: () -> Unit,
+    onToggleExpanded: () -> Unit,
+    focusExpansionButton: Boolean,
+    onExpansionButtonFocused: () -> Unit,
 ) {
     val file = state as? WorkspacePreviewState.File
     val review = state as? WorkspacePreviewState.Review
@@ -66,10 +72,18 @@ internal fun WorkspacePreviewPane(
                 WorkspaceModeControl(file.documentMode, viewModel::setMode)
             }
             if (file != null && canEnlarge) {
+                val focus = remember(file.target) { FocusRequester() }
+                val shouldFocus = focusExpansionButton && !isUiEditorObscured()
+                LaunchedEffect(focus, shouldFocus) {
+                    if (shouldFocus) {
+                        withFrameNanos { }
+                        if (focus.requestFocus()) onExpansionButtonFocused()
+                    }
+                }
                 ToolWindowIconButton(
                     if (file.expandedInApp) "Restore preview to sidebar" else "Enlarge preview",
                     if (file.expandedInApp) ToolWindowIcon.Restore else ToolWindowIcon.Enlarge,
-                    viewModel::toggleExpanded, size = 26.dp,
+                    onToggleExpanded, modifier = Modifier.focusRequester(focus), size = 26.dp,
                 )
             }
             if (file != null && html) {
