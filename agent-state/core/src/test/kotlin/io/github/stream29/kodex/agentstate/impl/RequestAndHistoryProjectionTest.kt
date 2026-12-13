@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.ProviderTurn
@@ -9,29 +10,56 @@ import io.github.stream29.kodex.agentstate.contract.SwitchLlmResult
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.MessagePhase
-import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.Response
-import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
+import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
+import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 
-val modelHistoryProjectionTest by testSuite {
-    test("only state-track commits become model input and their order is preserved") {
+val requestAndHistoryProjectionTest by testSuite(compartment = { TestCompartment.Concurrent }) {
+    test("request projection routes replay and continuation to the same thread/window and preserves promptCacheKey overrides") {
+        val settings = testResponsesSettings().copy(threadId = "stored-thread", windowNumber = 7)
+        val metadata = settings.toResponsesMetadata(CodexResponsesRequestKind.Turn, "fallback").toCodexClientMetadata()
+        val incremental = settings.toResponsesApiRequest(emptyList(), metadata, emptyList(), previousResponseId = "prior")
+        val replay = settings.toResponsesApiRequest(emptyList(), metadata, emptyList(), previousResponseId = null)
+        assertEquals("prior", incremental.previousResponseId)
+        assertNull(replay.previousResponseId)
+        assertEquals(incremental.copy(previousResponseId = null), replay)
+        assertEquals("stored-thread", replay.promptCacheKey)
+        assertEquals("stored-thread:7", replay.clientMetadata?.windowId)
+
+        for (override in listOf(null, "", " ", "explicit")) {
+            val s = testResponsesSettings(
+                runner = AgentRunnerSettings.Responses(
+                    providerConfig = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test")),
+                    promptCacheKey = override,
+                ),
+            )
+            for (thread in listOf("thread-a", "thread-b")) {
+                for (window in listOf("0", "1")) {
+                    for (kind in listOf("turn", "compaction")) {
+                        val cm = CodexResponsesClientMetadata(threadId = thread, turnId = "turn-$window", windowId = "$thread:$window", turnMetadata = kind)
+                        val req = s.toResponsesApiRequest(emptyList(), cm, emptyList(), previousResponseId = null)
+                        val encoded = OpenAiJsonCodec.encodeToJsonElement(ResponsesApiRequest.serializer(), req).jsonObject
+                        assertEquals(override ?: thread, req.promptCacheKey)
+                        assertEquals(JsonPrimitive(override ?: thread), encoded["prompt_cache_key"])
+                        assertEquals(override, s.responsesRunner.promptCacheKey)
+                    }
+                }
+            }
+        }
+    }
+
+    test("only state-track commits project into model input in order and persisted spawn_terminal replays cleanly") {
         val settings = testResponsesSettings()
         val user = StableUserMessage(listOf(ContentItem.InputText("real input")))
-        val checkpoint = StableContextCompaction(
-            encryptedContent = "native checkpoint",
-            retainedItems = listOf(user),
-        )
+        val checkpoint = StableContextCompaction(encryptedContent = "native checkpoint", retainedItems = listOf(user))
         val cursor = StableContinuation(
             ContinuationCursor.Responses("test-provider", OpenAiModelId("test-model"), settings.cwd, previousResponseId = "remote"),
             revertClock = 1,
@@ -44,29 +72,24 @@ val modelHistoryProjectionTest by testSuite {
             StableContinuationInvalid(), user,
         ))
         assertEquals(checkpoint.toResponseHistoryItems() + user.toResponseHistoryItems(), projected)
-    }
 
-    test("replays persisted spawn_terminal records cleanly") {
         val historical = StableSpawnTerminal(
             callId = "spawn-call",
             arguments = SpawnTerminalArguments(cmd = "pwd", name = "Inspect cwd", timeout = 1),
             result = StableSpawnTerminalResult.Failure("interrupted"),
         )
-        val decoded = assertIs<StableSpawnTerminal>(
-            historical.commitType.decodePayloadJson(historical.encodePayloadJson()),
-        )
+        val decoded = assertIs<StableSpawnTerminal>(historical.commitType.decodePayloadJson(historical.encodePayloadJson()))
         assertEquals(historical, decoded)
-        val projected = ModelHistoryProjection().project(listOf(decoded))
-        assertEquals("spawn_terminal", assertIs<ResponseItem.FunctionCall>(projected[0]).name)
-        assertEquals(historical.callId, assertIs<ResponseItem.FunctionCallOutput>(projected[1]).callId)
+        val spawnProjected = ModelHistoryProjection().project(listOf(decoded))
+        assertEquals("spawn_terminal", assertIs<ResponseItem.FunctionCall>(spawnProjected[0]).name)
+        assertEquals(historical.callId, assertIs<ResponseItem.FunctionCallOutput>(spawnProjected[1]).callId)
     }
 
     test("ACP silent final remains terminal when switching to Responses, without a replay item") {
         val target = AgentProviderConfig.Responses("test-provider", OpenAiModelId("switched-model"))
         val source = testResponsesSettings().copy(runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("test-acp")))
         val storage = InMemoryKodexAgentStorage(source)
-        val host = ProjectionTestHost(storage)
-        host.acquire()
+        val host = TestProviderHost(storage).also { it.acquire() }
         val prompt = StableUserMessage(listOf(ContentItem.InputText("Work")))
         val commentary = StableAssistantMessage(listOf(ContentItem.OutputText("Working")), phase = MessagePhase.Commentary)
         val silentFinal = StableAssistantMessage(emptyList(), phase = MessagePhase.FinalAnswer)
@@ -81,25 +104,23 @@ val modelHistoryProjectionTest by testSuite {
 
         var requests = 0
         mockOpenAiClient {
-            createResponse { request ->
+            createResponse { req ->
                 requests++
-                assertEquals(target.model, request.model)
-                assertNull(request.previousResponseId)
+                assertEquals(target.model, req.model)
+                assertNull(req.previousResponseId)
                 assertEquals(
                     listOf(
                         ResponseItem.Message(role = MessageRole.User, content = prompt.content),
                         ResponseItem.Message(role = MessageRole.Assistant, content = commentary.content, phase = MessagePhase.Commentary),
                     ),
-                    request.input,
+                    req.input,
                 )
                 flowOf(ResponsesStreamEvent.Completed(Response(id = "after-switch")))
             }
         }.use { client ->
-            val provider = ResponsesLlmProvider(client)
+            val provider = testResponsesProvider(client)
             val state = KodexAgentState(storage, { _, _ -> error("Unexpected AskUser answer") }, AgentStateExecution(provider, host))
-            val switched = assertIs<SwitchLlmResult.Applied>(
-                state.switchLlm(SwitchLlmRequest(source.cwd, target), provider.switchCodec),
-            )
+            val switched = assertIs<SwitchLlmResult.Applied>(state.switchLlm(SwitchLlmRequest(source.cwd, target), provider.switchCodec))
             assertFalse(switched.continuationReused)
             val after = host.currentFrontier()
             assertEquals(AgentState.AssistantFinal, storage.getStateAt(after.revertClock, after.mainTrackIndex))

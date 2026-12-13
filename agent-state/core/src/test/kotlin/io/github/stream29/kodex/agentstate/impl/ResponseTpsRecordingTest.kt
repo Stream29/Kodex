@@ -1,231 +1,161 @@
 package io.github.stream29.kodex.agentstate.impl
 
+import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstate.contract.RequestFinish
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.contract.*
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
-import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
-import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.openai.ContentItem
-import io.github.stream29.kodex.openai.FailedResponse
-import io.github.stream29.kodex.openai.MessageRole
-import io.github.stream29.kodex.openai.OpenAiModelId
-import io.github.stream29.kodex.openai.Response
-import io.github.stream29.kodex.openai.ResponseError
-import io.github.stream29.kodex.openai.ResponseItem
-import io.github.stream29.kodex.openai.ResponsesStreamEvent
-import io.github.stream29.kodex.openai.TokenUsage
-import io.github.stream29.kodex.openai.client.contract.ObservedResponseCompletion
-import io.github.stream29.kodex.openai.client.contract.ObservedResponseEvent
-import io.github.stream29.kodex.openai.client.contract.OpenAiResponseObservationSource
-import io.github.stream29.kodex.openai.client.contract.OpenAiResponseHeaders
-import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
-import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
-import io.github.stream29.kodex.utils.coroutines.supervisorChildScope
-import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.Flow
+import io.github.stream29.kodex.openai.*
+import io.github.stream29.kodex.openai.client.contract.*
+import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.map
-import kotlin.test.assertEquals
-import kotlin.test.assertFalse
-import kotlin.test.assertFailsWith
-import kotlin.test.assertIs
-import kotlin.test.assertNull
+import kotlin.test.*
 import kotlin.time.Duration.Companion.microseconds
 
-val responseTpsRecordingTest by testSuite {
-    test("fallback replaces text deltas with completed parts and distinguishes absent from visible empty output") {
+val responseTpsRecordingTest by testSuite(compartment = { TestCompartment.Concurrent }) {
+    test("output estimate counts terminal, streamed text, reasoning, and tools at most once and distinguishes absent vs empty") {
         val estimate = ResponseOutputEstimate()
-        assertNull(estimate.estimatedTokens(Response(id = "unknown", output = listOf(ResponseItem.Reasoning(encryptedContent = "hidden")))))
-        assertEquals(0L, estimate.estimatedTokens(Response(id = "empty", outputText = "")))
-        estimate.observe(ResponsesStreamEvent.OutputTextDelta("msg", 1, 0, "first"))
-        estimate.observe(ResponsesStreamEvent.OutputTextDelta("msg", 1, 0, "second"))
-        estimate.observe(ResponsesStreamEvent.OutputTextDone("msg", 1, 0, "whole"))
-        assertEquals(2L, estimate.estimatedTokens(Response(id = "delta")))
+        estimate.observe(ResponsesStreamEvent.OutputTextDelta("msg", 0, 0, "stale delta"))
+        estimate.observe(ResponsesStreamEvent.ContentPartDone("msg", 0, 0, ContentItem.OutputText("abcd")))
+        estimate.observe(ResponsesStreamEvent.ReasoningSummaryTextDelta("reason", 1, "summary", 0))
+        estimate.observe(ResponsesStreamEvent.ReasoningTextDone("reason", 1, "1234", 0))
+        estimate.observe(ResponsesStreamEvent.OutputItemDone(2, ResponseItem.CustomToolCall(name = "fixture", callId = "tool", input = "xyz")))
+        val response = Response(
+            "response",
+            output = listOf(ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText("hello"))), ResponseItem.Reasoning(encryptedContent = "ignored")),
+            outputText = "hello",
+        )
+        assertEquals(3L, estimate.estimatedTokens(response)) // ceil((5 + 4 + 3) / 4)
+        assertNull(ResponseOutputEstimate().estimatedTokens(response.copy(output = listOf(ResponseItem.Reasoning(encryptedContent = "ignored")), outputText = null)))
+
+        val fallback = ResponseOutputEstimate()
+        assertNull(fallback.estimatedTokens(Response(id = "unknown", output = listOf(ResponseItem.Reasoning(encryptedContent = "hidden")))))
+        assertEquals(0L, fallback.estimatedTokens(Response(id = "empty", outputText = "")))
+        fallback.observe(ResponsesStreamEvent.OutputTextDelta("msg", 1, 0, "first"))
+        fallback.observe(ResponsesStreamEvent.OutputTextDelta("msg", 1, 0, "second"))
+        fallback.observe(ResponsesStreamEvent.OutputTextDone("msg", 1, 0, "whole"))
+        assertEquals(2L, fallback.estimatedTokens(Response(id = "delta")))
     }
 
-    testFixture { testSuiteCoroutineScope.supervisorChildScope() } closeWith { cancelAndJoin() } asContextForEach {
-        test("completed response retains the adopted turn state after output without persisting previousResponseId when stateless") {
-            val storage = responseTpsStorage()
-            val message = ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText("Done")))
-            var requests = 0
-            val execution = testResponsesExecution(
-                mockOpenAiClient {
-                    createResponse { request, onResponseHeaders ->
-                        val number = ++requests
-                        assertFalse(request.store)
-                        assertNull(request.previousResponseId)
-                        onResponseHeaders(OpenAiResponseHeaders("turn-$number", "request-$number"))
-                        flowOf(
-                            ObservedResponseEvent(ResponsesStreamEvent.OutputItemDone(0, message)),
-                            timedCompletion(Response(id = "response-$number", endTurn = true), 1L, 10L),
-                        ).wireEvents()
-                    }
-                },
-                storage,
-            )
-            execution.state.appendUserMessage(listOf(ContentItem.InputText("input")))
-            for (number in 1..2) {
-                assertEquals(RequestFinish.Finish, execution.request())
-                val frontier = storage.currentMainTrackFrontier()
-                val cursor = storage.latestActiveContinuation(frontier.revertClock.value, frontier.mainTrackIndex)?.cursor
-                val responses = assertIs<ContinuationCursor.Responses>(cursor)
+    test("completed response retains adopted turn state across stateless calls with accurate diagnostics") {
+        val storage = responseTpsStorage()
+        val message = ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText("Done")))
+        var requests = 0
+        withTestExecution(storage, mock = {
+            createResponse { request, onHeaders ->
+                val n = ++requests
+                assertFalse(request.store)
+                assertNull(request.previousResponseId)
+                onHeaders(OpenAiResponseHeaders("turn-$n", "request-$n"))
+                flowOf(ObservedResponseEvent(ResponsesStreamEvent.OutputItemDone(0, message)), timedCompletion(Response(id = "response-$n", endTurn = true), 1L, 10L)).asObservedWireFlow()
+            }
+        }) {
+            state.appendUserMessage(listOf(ContentItem.InputText("input")))
+            for (n in 1..2) {
+                assertEquals(RequestFinish.Finish, request())
+                val f = storage.currentMainTrackFrontier()
+                val responses = assertIs<ContinuationCursor.Responses>(storage.latestActiveContinuation(f.revertClock.value, f.mainTrackIndex)?.cursor)
                 assertEquals("turn-1", responses.turnState)
                 assertNull(responses.previousResponseId)
-                val metadata = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(frontier.mainTrackIndex))
-                val diagnostics = requireNotNull(metadata.diagnostics)
-                assertEquals(number == 2, diagnostics.turnStateSent)
-                assertEquals(true, diagnostics.turnStateReceived)
-                assertEquals(number == 1, diagnostics.turnStateAdopted)
-                assertEquals(frontier.mainTrackIndex, storage.getCommitAtOrBefore(
-                    frontier.mainTrackIndex, setOf(AgentCommitType.LlmRequestMetaResponse),
-                )?.index)
+                val diag = requireNotNull(assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(f.mainTrackIndex)).diagnostics)
+                assertEquals(n == 2, diag.turnStateSent)
+                assertEquals(true, diag.turnStateReceived)
+                assertEquals(n == 1, diag.turnStateAdopted)
+                assertEquals(f.mainTrackIndex, storage.getCommitAtOrBefore(f.mainTrackIndex, setOf(AgentCommitType.LlmRequestMetaResponse))?.index)
             }
         }
+    }
 
-        test("successful completion prefers provider output including zero and keeps genuine usage") {
-            for (reported in listOf(0L, 21L)) {
-                val storage = responseTpsStorage()
-                val usage = TokenUsage(inputTokens = 700, outputTokens = reported, totalTokens = 721)
-                val response = Response(id = "ok", outputText = "never estimate over genuine usage", usage = usage)
-                val stream = flowOf(timedCompletion(response, reported, usage.totalTokens))
-                val execution = testResponsesExecution(mockOpenAiClient { createResponse { _ -> stream.wireEvents() } }, storage)
-                execution.state.appendUserMessage(listOf(ContentItem.InputText("not model output")))
-                assertEquals(RequestFinish.Finish, execution.request())
-                val saved = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
-                assertEquals(500_000L, saved.elapsedNanoseconds)
-                assertEquals(reported, saved.outputTokens)
-                assertEquals(usage, saved.usage)
-                assertEquals(721L, saved.totalTokens)
+    test("usage accounting table: reported output, reasoning_removals, missing-usage estimation, and no-start completion") {
+        for (reported in listOf(0L, 21L)) {
+            val s = responseTpsStorage()
+            val usage = TokenUsage(700, reported, 721)
+            val stream = flowOf(timedCompletion(Response(id = "ok", outputText = "never estimate over genuine usage", usage = usage), reported, usage.totalTokens))
+            withTestExecution(s, mock = { createResponse { stream.asObservedWireFlow() } }) {
+                state.appendUserMessage(listOf(ContentItem.InputText("not model output")))
+                assertEquals(RequestFinish.Finish, request())
             }
+            val saved = assertIs<LlmRequestMeta.Response>(s.getLlmRequestMetaAtOrNull(s.latestIndex()))
+            assertEquals(500_000L, saved.elapsedNanoseconds)
+            assertEquals(reported, saved.outputTokens)
+            assertEquals(usage, saved.usage)
+            assertEquals(721L, saved.totalTokens)
         }
 
-        test("non-empty reasoning_removals persist in TokenCountDiagnostics while empty maps stay null") {
-            val cases = listOf(
-                mapOf("prefix_mismatch" to 2L, "turn_boundary" to 1L) to mapOf("prefix_mismatch" to 2L, "turn_boundary" to 1L),
-                emptyMap<String, Long>() to null,
-                null to null,
-            )
-            for ((reported, expected) in cases) {
-                val storage = responseTpsStorage()
-                val usage = TokenUsage(inputTokens = 100, outputTokens = 10, totalTokens = 110)
-                val response = Response(id = "ok", usage = usage)
-                val stream = flowOf(
-                    ObservedResponseEvent(
-                        ResponsesStreamEvent.Completed(response),
-                        ObservedResponseCompletion(
-                            elapsed = 500.microseconds,
-                            reportedOutputTokens = 10L,
-                            reportedTotalTokens = 110L,
-                            reasoningRemovals = reported,
-                        ),
-                    ),
-                )
-                val execution = testResponsesExecution(mockOpenAiClient { createResponse { _ -> stream.wireEvents() } }, storage)
-                execution.state.appendUserMessage(listOf(ContentItem.InputText("check removals")))
-                assertEquals(RequestFinish.Finish, execution.request())
-                val saved = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
-                assertEquals(expected, saved.diagnostics?.reasoningRemovals)
+        for ((reported, expected) in listOf(
+            mapOf("prefix_mismatch" to 2L, "turn_boundary" to 1L) to mapOf("prefix_mismatch" to 2L, "turn_boundary" to 1L),
+            emptyMap<String, Long>() to null, null to null,
+        )) {
+            val s = responseTpsStorage()
+            val stream = flowOf(ObservedResponseEvent(ResponsesStreamEvent.Completed(Response(id = "ok", usage = TokenUsage(100, 10, 110))), ObservedResponseCompletion(500.microseconds, 10L, 110L, reasoningRemovals = reported)))
+            withTestExecution(s, mock = { createResponse { stream.asObservedWireFlow() } }) {
+                state.appendUserMessage(listOf(ContentItem.InputText("check removals")))
+                assertEquals(RequestFinish.Finish, request())
             }
+            assertEquals(expected, assertIs<LlmRequestMeta.Response>(s.getLlmRequestMetaAtOrNull(s.latestIndex())).diagnostics?.reasoningRemovals)
         }
 
-        test("missing output usage estimates message and tool strings once without replacing the context budget") {
-            for (reportedTotal in listOf(null, 670L)) {
-                val storage = responseTpsStorage()
-                storage.appendTestCommits(LlmRequestMeta.Usage(totalTokens = 330L))
-                val message = ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText("abcde")))
-                val response = Response(
-                    id = "estimated",
-                    outputText = "abcde",
-                    output = listOf(
-                        message,
-                        ResponseItem.FunctionCall(name = "fixture", arguments = """{"k":"v"}""", callId = "function"),
-                        ResponseItem.CustomToolCall(name = "fixture", input = "xy", callId = "custom"),
-                        ResponseItem.Reasoning(encryptedContent = "not model-visible output"),
-                    ),
-                )
-                val stream = flowOf(
-                    ObservedResponseEvent(ResponsesStreamEvent.OutputTextDelta("msg", 0, 0, "abcde")),
-                    ObservedResponseEvent(ResponsesStreamEvent.OutputItemDone(0, message)),
-                    timedCompletion(response, null, reportedTotal),
-                )
-                val execution = testResponsesExecution(mockOpenAiClient { createResponse { _ -> stream.wireEvents() } }, storage)
-                execution.state.appendUserMessage(listOf(ContentItem.InputText("never estimate me either")))
-                assertEquals(RequestFinish.Continue, execution.request())
-                val saved = assertIs<LlmRequestMeta.Response>(storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
-                assertEquals(4L, saved.outputTokens) // ceil((5 + 9 + 2) / 4)
-                assertNull(saved.usage)
-                assertEquals(reportedTotal ?: 330L, saved.totalTokens)
+        for (reportedTotal in listOf(null, 670L)) {
+            val s = responseTpsStorage()
+            s.appendTestCommits(LlmRequestMeta.Usage(totalTokens = 330L))
+            val msg = ResponseItem.Message(role = MessageRole.Assistant, content = listOf(ContentItem.OutputText("abcde")))
+            val resp = Response(id = "estimated", outputText = "abcde", output = listOf(
+                msg, ResponseItem.FunctionCall(name = "fixture", arguments = """{"k":"v"}""", callId = "function"),
+                ResponseItem.CustomToolCall(name = "fixture", input = "xy", callId = "custom"), ResponseItem.Reasoning(encryptedContent = "hidden"),
+            ))
+            val stream = flowOf(ObservedResponseEvent(ResponsesStreamEvent.OutputTextDelta("msg", 0, 0, "abcde")), ObservedResponseEvent(ResponsesStreamEvent.OutputItemDone(0, msg)), timedCompletion(resp, null, reportedTotal))
+            withTestExecution(s, mock = { createResponse { stream.asObservedWireFlow() } }) {
+                state.appendUserMessage(listOf(ContentItem.InputText("never estimate me either")))
+                assertEquals(RequestFinish.Continue, request())
             }
+            val saved = assertIs<LlmRequestMeta.Response>(s.getLlmRequestMetaAtOrNull(s.latestIndex()))
+            assertEquals(4L, saved.outputTokens) // ceil((5 + 9 + 2) / 4)
+            assertNull(saved.usage)
+            assertEquals(reportedTotal ?: 330L, saved.totalTokens)
         }
 
-        test("a completed wire response without a start preserves only the reported context budget") {
-            val storage = responseTpsStorage()
-            val response = Response(id = "no-created", usage = TokenUsage(10, 0, 10))
-            val execution = testResponsesExecution(
-                mockOpenAiClient { createResponse { _ -> flowOf(ResponsesStreamEvent.Completed(response)) } },
-                storage,
-            )
-            execution.state.appendUserMessage(listOf(ContentItem.InputText("input")))
-            assertEquals(RequestFinish.Finish, execution.request())
-            assertNull(storage.responseMeasurement())
-            assertEquals(LlmRequestMeta.Usage(10), storage.getLlmRequestMetaAtOrNull(storage.latestIndex()))
-            val cursor = storage.latestActiveContinuation(storage.currentHead().revertClock.value, storage.latestIndex())?.cursor
-            assertNull(cursor)
+        val noStart = responseTpsStorage()
+        withTestExecution(noStart, mock = { createResponse { flowOf(ResponsesStreamEvent.Completed(Response(id = "no-created", usage = TokenUsage(10, 0, 10)))) } }) {
+            state.appendUserMessage(listOf(ContentItem.InputText("input")))
+            assertEquals(RequestFinish.Finish, request())
         }
+        assertNull(noStart.responseMeasurement())
+        assertEquals(LlmRequestMeta.Usage(10), noStart.getLlmRequestMetaAtOrNull(noStart.latestIndex()))
+        assertNull(noStart.latestActiveContinuation(noStart.currentHead().revertClock.value, noStart.latestIndex())?.cursor)
+    }
 
-        test("a trailing failure or cancellation before settlement emits no response measurement") {
-            val completion = timedCompletion(Response(id = "not-settled", outputText = "output"), null, null)
-            val failedStorage = responseTpsStorage()
-            val failedStream = flowOf(completion, ObservedResponseEvent(ResponsesStreamEvent.Failed(
-                FailedResponse(id = "not-settled", error = ResponseError(code = "invalid_request_error")),
-            )))
-            val failedExecution = testResponsesExecution(
-                mockOpenAiClient { createResponse { _ -> failedStream.wireEvents() } }, failedStorage,
-            )
-            failedExecution.state.appendUserMessage(listOf(ContentItem.InputText("input")))
-            assertFailsWith<IllegalStateException> { failedExecution.request() }
-            assertNull(failedStorage.responseMeasurement())
-            assertNull(failedStorage.latestActiveContinuation(failedStorage.currentHead().revertClock.value, failedStorage.latestIndex()))
+    test("a trailing failure or cancellation before settlement emits no response measurement") {
+        val completion = timedCompletion(Response(id = "not-settled", outputText = "output"), null, null)
+        val failedStorage = responseTpsStorage()
+        val failedStream = flowOf(completion, ObservedResponseEvent(ResponsesStreamEvent.Failed(FailedResponse(id = "not-settled", error = ResponseError(code = "invalid_request_error")))))
+        withTestExecution(failedStorage, mock = { createResponse { failedStream.asObservedWireFlow() } }) {
+            state.appendUserMessage(listOf(ContentItem.InputText("input")))
+            assertFailsWith<IllegalStateException> { request() }
+        }
+        assertNull(failedStorage.responseMeasurement())
+        assertNull(failedStorage.latestActiveContinuation(failedStorage.currentHead().revertClock.value, failedStorage.latestIndex()))
 
-            val cancelledStorage = responseTpsStorage()
-            val completionDelivered = CompletableDeferred<Unit>()
-            val cancelledStream = flow {
-                emit(completion)
-                completionDelivered.complete(Unit)
-                awaitCancellation()
+        withTimeout(5_000) {
+            coroutineScope {
+                val cancelledStorage = responseTpsStorage()
+                val delivered = CompletableDeferred<Unit>()
+                val cancelledStream = flow { emit(completion); delivered.complete(Unit); awaitCancellation() }
+                withTestExecution(cancelledStorage, mock = { createResponse { cancelledStream.asObservedWireFlow() } }) {
+                    state.appendUserMessage(listOf(ContentItem.InputText("input")))
+                    val req = async { request() }
+                    try { delivered.await() } finally { req.cancelAndJoin() }
+                }
+                assertNull(cancelledStorage.responseMeasurement())
             }
-            val cancelledExecution = testResponsesExecution(
-                mockOpenAiClient { createResponse { _ -> cancelledStream.wireEvents() } }, cancelledStorage,
-            )
-            cancelledExecution.state.appendUserMessage(listOf(ContentItem.InputText("input")))
-            val request = async { cancelledExecution.request() }
-            completionDelivered.await()
-            request.cancelAndJoin()
-            assertNull(cancelledStorage.responseMeasurement())
         }
     }
 }
 
-private fun responseTpsStorage(): InMemoryKodexAgentStorage =
-    InMemoryKodexAgentStorage(testResponsesSettings(model = OpenAiModelId("fixture")))
-
-private fun timedCompletion(response: Response, outputTokens: Long?, totalTokens: Long?): ObservedResponseEvent =
+private fun responseTpsStorage() = InMemoryKodexAgentStorage(testResponsesSettings(model = OpenAiModelId("fixture")))
+private fun timedCompletion(response: Response, outputTokens: Long?, totalTokens: Long?) =
     ObservedResponseEvent(ResponsesStreamEvent.Completed(response), ObservedResponseCompletion(500.microseconds, outputTokens, totalTokens))
-
-@OptIn(ExperimentalCoroutinesApi::class)
-private fun Flow<ObservedResponseEvent>.wireEvents(): Flow<ResponsesStreamEvent> =
-    object : Flow<ResponsesStreamEvent> by map({ it.event }), OpenAiResponseObservationSource {
-        override val eventsWithObservations = this@wireEvents
-    }
-
 private suspend fun InMemoryKodexAgentStorage.responseMeasurement(): LlmRequestMeta.Response? =
     getCommitAtOrBefore(latestIndex(), setOf(AgentCommitType.LlmRequestMetaResponse))?.commit as? LlmRequestMeta.Response

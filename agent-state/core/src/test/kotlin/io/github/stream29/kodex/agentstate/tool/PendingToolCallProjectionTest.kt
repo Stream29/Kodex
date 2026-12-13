@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentstate.tool
 
+import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
 import io.github.stream29.kodex.openai.PlanItemArg
@@ -28,20 +29,16 @@ import kotlin.time.Instant
 private val CallTimestamp = Instant.parse("2026-11-18T00:00:00.001Z")
 private val ItemId = ResponseItemId("item_1")
 
-val pendingToolEventProjectionTest by testSuite {
+val pendingToolEventProjectionTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     test("projects spawn_terminal with zero timeout and with explicit options") {
-        val name = SpawnTerminalTools.Name
         val defaults = SpawnTerminalArguments(cmd = "pwd", name = "  检查结果 🧪  ", timeout = 0)
         for ((args, expected) in listOf(
             """{"cmd":"pwd","name":"  检查结果 🧪  ","timeout":0}""" to defaults,
             """{"cmd":"pwd","name":"  检查结果 🧪  ","timeout":3,"notify_on_exit":false,"workdir":".","max_output_tokens":50}""" to
                 defaults.copy(timeout = 3, notifyOnExit = false, workdir = ".", maxOutputTokens = 50),
         )) {
-            val call = functionCall(name, args)
-            assertEquals(
-                PendingSpawnTerminal(call.callId, ItemId, expected),
-                call.toPendingToolEvent(CallTimestamp),
-            )
+            val call = functionCall(SpawnTerminalTools.Name, args)
+            assertEquals(PendingSpawnTerminal(call.callId, ItemId, expected), call.toPendingToolEvent(CallTimestamp))
         }
     }
 
@@ -63,20 +60,12 @@ val pendingToolEventProjectionTest by testSuite {
         }
     }
 
-    test("await_event projects a required deadline anchored to the call timestamp") {
+    test("await_event projects deadline anchored to timestamp and rejects legacy/malformed payloads") {
         val call = functionCall(AwaitEventTools.Name, """{"message":"Wait for terminal results","timeout":3}""")
         assertEquals(
-            PendingAwait(
-                callId = call.callId,
-                itemId = ItemId,
-                arguments = AwaitEventArguments(message = "Wait for terminal results", timeoutSeconds = 3),
-                timeoutAt = CallTimestamp + 3.seconds,
-            ),
+            PendingAwait(call.callId, ItemId, AwaitEventArguments("Wait for terminal results", 3), CallTimestamp + 3.seconds),
             call.toPendingToolEvent(CallTimestamp),
         )
-    }
-
-    test("await_event rejects legacy filters, missing and malformed timeouts, and unknown keys") {
         val message = """"message":"Wait for work""""
         for (args in listOf(
             "[]", "{}", "{$message}", """{"timeout":3}""",
@@ -91,7 +80,7 @@ val pendingToolEventProjectionTest by testSuite {
         }
     }
 
-    test("retired exec_command, set_cwd and write_stdin are unsupported even with valid legacy arguments") {
+    test("projects read_media, update_plan, apply_patch, and rejects retired or unknown namespaced calls") {
         for ((name, arguments) in listOf(
             "exec_command" to """{"cmd":"pwd","name":"Inspect cwd","yield_time_ms":250}""",
             "set_cwd" to """{"cwd":"dev:/repo"}""",
@@ -99,39 +88,20 @@ val pendingToolEventProjectionTest by testSuite {
         )) {
             val call = functionCall(name, arguments)
             assertEquals(
-                PendingInvalidToolCall(
-                    call.callId, ItemId, PendingInvalidToolInvocation.Function(name, arguments = arguments),
-                    "Unknown or unsupported tool call: $name.",
-                ),
+                PendingInvalidToolCall(call.callId, ItemId, PendingInvalidToolInvocation.Function(name, arguments = arguments), "Unknown or unsupported tool call: $name."),
                 call.toPendingToolEvent(CallTimestamp),
             )
         }
-    }
 
-    test("projects read_media and update_plan into direct pending branches") {
         val readMedia = ReadMediaToolArguments(path = "diagram.png", detail = MediaDetail.Original)
-        val plan = UpdatePlanArgs(
-            explanation = "Cut over model surface.",
-            plan = listOf(PlanItemArg("Verify tools.", StepStatus.InProgress)),
-        )
+        val plan = UpdatePlanArgs("Cut over model surface.", listOf(PlanItemArg("Verify tools.", StepStatus.InProgress)))
         val readCall = functionCall(ReadMediaTools.Name, OpenAiJsonCodec.encodeToString(ReadMediaToolArguments.serializer(), readMedia))
         val planCall = functionCall("update_plan", OpenAiJsonCodec.encodeToString(UpdatePlanArgs.serializer(), plan))
         assertEquals(PendingReadMedia(readCall.callId, ItemId, readMedia), readCall.toPendingToolEvent(CallTimestamp))
         assertEquals(PendingPlanUpdate(planCall.callId, ItemId, plan), planCall.toPendingToolEvent(CallTimestamp))
-    }
 
-    test("projects retired client tool search to invalid tool call and apply patch to patch event") {
-        val searchArguments = buildJsonObject {
-            put("query", "connected drive tools")
-            put("limit", 3)
-        }
+        val searchArguments = buildJsonObject { put("query", "connected drive tools"); put("limit", 3) }
         val searchCall = ResponseItem.ClientToolSearchCall(id = ItemId, callId = "call_search", arguments = searchArguments)
-        val patchText = """
-            *** Begin Patch
-            *** Delete File: obsolete.txt
-            *** End Patch
-        """.trimIndent()
-        val patchCall = ResponseItem.CustomToolCall(id = ItemId, callId = "call_patch", name = ApplyPatchTools.Name, input = patchText)
         assertEquals(
             PendingInvalidToolCall(
                 searchCall.callId, ItemId,
@@ -140,18 +110,19 @@ val pendingToolEventProjectionTest by testSuite {
             ),
             searchCall.toPendingToolEvent(CallTimestamp),
         )
-        assertEquals(PendingPatch(patchCall.callId, ItemId, patchText.parsePatch()), patchCall.toPendingToolEvent(CallTimestamp))
-    }
 
-    test("routes unknown namespaced function calls to pending invalid tool calls") {
-        val function = functionCall("search", """{"query":"design context"}""").copy(namespace = "google_drive")
+        val patchText = "*** Begin Patch\n*** Delete File: obsolete.txt\n*** End Patch"
+        val patchCall = ResponseItem.CustomToolCall(id = ItemId, callId = "call_patch", name = ApplyPatchTools.Name, input = patchText)
+        assertEquals(PendingPatch(patchCall.callId, ItemId, patchText.parsePatch()), patchCall.toPendingToolEvent(CallTimestamp))
+
+        val namespaced = functionCall("search", """{"query":"design context"}""").copy(namespace = "google_drive")
         assertEquals(
             PendingInvalidToolCall(
-                function.callId, ItemId,
-                PendingInvalidToolInvocation.Function(function.name, function.namespace, function.arguments),
+                namespaced.callId, ItemId,
+                PendingInvalidToolInvocation.Function(namespaced.name, namespaced.namespace, namespaced.arguments),
                 "Unknown or unsupported tool call: google_drive.search.",
             ),
-            function.toPendingToolEvent(CallTimestamp),
+            namespaced.toPendingToolEvent(CallTimestamp),
         )
     }
 }

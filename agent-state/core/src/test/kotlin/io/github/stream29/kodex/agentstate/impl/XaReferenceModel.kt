@@ -6,35 +6,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
 import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
-import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
-import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
-import io.github.stream29.kodex.agentstorage.contract.RevertClock
-import io.github.stream29.kodex.agentstorage.contract.TimelineHead
-import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
-import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
-import io.github.stream29.kodex.agentturn.contract.StopResult
-import io.github.stream29.kodex.agentturn.contract.TurnControl
-import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
-import io.github.stream29.kodex.agentturn.contract.TurnPhase
-import io.github.stream29.kodex.agentturn.contract.TurnState
-import io.github.stream29.kodex.agentturn.contract.canonicalIdentity
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.*
+import io.github.stream29.kodex.agentstorage.contract.*
+import io.github.stream29.kodex.agentturn.contract.*
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
+import io.github.stream29.kodex.tool.readmedia.*
+import io.github.stream29.kodex.tool.requestuserinput.*
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
-import io.github.stream29.kodex.tool.readmedia.MediaDetail
-import io.github.stream29.kodex.tool.readmedia.ReadMediaToolArguments
-import io.github.stream29.kodex.tool.readmedia.ReadMediaToolOutput
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
-import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.serialization.json.JsonObject
 import kotlin.random.Random
 import kotlin.time.Clock
@@ -42,52 +22,76 @@ import kotlin.time.Instant
 
 internal val OracleAgentId = AgentId(42)
 internal val OracleTimestamp = Instant.fromEpochSeconds(1_700_000_000L)
-internal val OracleClock = object : Clock {
-    override fun now(): Instant = OracleTimestamp
-}
-
-internal val ProviderAConfig = AgentProviderConfig.Responses(
-    providerId = "provider-a",
-    model = OpenAiModelId("model-a"),
-    reasoningEffort = ReasoningEffort.Medium,
-)
+internal val OracleClock = object : Clock { override fun now(): Instant = OracleTimestamp }
+internal val ProviderAConfig = AgentProviderConfig.Responses("provider-a", OpenAiModelId("model-a"), ReasoningEffort.Medium)
 internal val ProviderAAltModelConfig = ProviderAConfig.copy(model = OpenAiModelId("model-a-2"))
 internal val ProviderAAliasConfig = ProviderAConfig.copy(providerId = "provider-a-alias")
-internal val ProviderBConfig = AgentProviderConfig.Responses(
-    providerId = "provider-b",
-    model = OpenAiModelId("model-b"),
-    reasoningEffort = ReasoningEffort.Medium,
-)
+internal val ProviderBConfig = AgentProviderConfig.Responses("provider-b", OpenAiModelId("model-b"), ReasoningEffort.Medium)
 internal val AcpConfig1 = AgentProviderConfig.Acp("acp-1")
 internal val AcpConfig2 = AgentProviderConfig.Acp("acp-2")
 internal val CwdA = AgentCwd("env-a", "/repo/a")
 internal val CwdB = AgentCwd("env-b", "/repo/b")
-
 internal val OracleInitialSettings = KodexAgentSettings(
-    cwd = CwdA,
-    name = "oracle-agent",
-    instructions = "Follow the math model.",
-    runner = AgentRunnerSettings.Responses(ProviderAConfig),
-    threadId = "oracle-thread",
-    turnId = "initial-turn",
-    windowNumber = 0L,
-    firstWindowId = "win-0",
-    previousWindowId = null,
-    windowId = "win-0",
+    cwd = CwdA, name = "oracle-agent", instructions = "Follow the math model.",
+    runner = AgentRunnerSettings.Responses(ProviderAConfig), threadId = "oracle-thread",
+    turnId = "initial-turn", windowNumber = 0L, firstWindowId = "win-0", previousWindowId = null, windowId = "win-0",
 )
 
 internal enum class TrackKind { HState, HMeta, P, A, O }
 
-internal fun classifyTrack(commit: AgentCommit): TrackKind = when (commit.commitType.track) {
-    AgentCommitTrack.State -> TrackKind.HState
-    AgentCommitTrack.Meta -> TrackKind.HMeta
-    AgentCommitTrack.Pending -> TrackKind.P
-    AgentCommitTrack.AskUser -> TrackKind.A
-    AgentCommitTrack.Observation -> TrackKind.O
+/** Independent five-track classifier defined over concrete [AgentCommit] variants (never calls production `commitType.track`). */
+internal fun classifyTrack(commit: AgentCommit): TrackKind = when (commit) {
+    is StableUserMessage, is StableAskUserEvent, is StableScheduleEvent, is StableTerminalExitedEvent,
+    is StableSubagentCreatedEvent, is StableSubagentCompletedEvent, is StableAssistantMessage,
+    is StableDeveloperMessage, is StableAgentMessage, is StablePlanUpdate, is StableAcpPlanUpdate,
+    is StableContextCompaction, is StableSummaryCompaction, is StableTurnAborted, is StableReasoning,
+    is StableSpawnTerminal, is StableAwait, is StablePatch, is StableReadMedia, is StableFallbackJsonTool,
+    is StableAcpToolCall, is StableInvalidToolCall, is StableServerToolSearch, is StableWebSearchCall,
+    is StableImageGenerationCall, is StableError,
+    -> TrackKind.HState
+    is KodexAgentSettings, is StableContinuation, is StableContinuationInvalid -> TrackKind.HMeta
+    is UnstableSnapshot -> TrackKind.P
+    is AskUserSnapshot -> TrackKind.A
+    is LlmRequestMeta.Usage, is LlmRequestMeta.Initialization, is LlmRequestMeta.Compaction,
+    is LlmRequestMeta.Response, is StableRetry, is StableMessageCommit,
+    -> TrackKind.O
 }
 
-internal enum class ObservationKind { Retry, Error, Usage, MessageCommit }
+internal fun isContinuationInvalidatingCommit(commit: AgentCommit): Boolean = when (commit) {
+    is StableAssistantMessage, is StableTurnAborted, is StableReasoning, is StableAcpToolCall,
+    is StableAcpPlanUpdate, is StableWebSearchCall, is StableImageGenerationCall,
+    -> true
+    else -> false
+}
 
+internal fun independentTrackVectors(): List<Pair<AgentCommit, TrackKind>> = listOf(
+    StableUserMessage(listOf(ContentItem.InputText("u"))) to TrackKind.HState,
+    StableAssistantMessage(listOf(ContentItem.OutputText("c")), phase = MessagePhase.Commentary) to TrackKind.HState,
+    StableAssistantMessage(listOf(ContentItem.OutputText("f")), phase = MessagePhase.FinalAnswer) to TrackKind.HState,
+    StableDeveloperMessage(listOf(ContentItem.InputText("d"))) to TrackKind.HState,
+    StableSubagentCreatedEvent(AgentId(7), "child", "prompt") to TrackKind.HState,
+    StablePlanUpdate("p1", arguments = UpdatePlanArgs(plan = emptyList())) to TrackKind.HState,
+    StableContextCompaction(encryptedContent = "enc") to TrackKind.HState,
+    StableSummaryCompaction(summary = "sum") to TrackKind.HState,
+    StableTurnAborted(TurnAbortReason.Cancelled, "abort") to TrackKind.HState,
+    StableError("err") to TrackKind.HState,
+    oracleCompletedTool(oraclePendingReadMedia(1)) to TrackKind.HState,
+    StableWebSearchCall(ResponseItem.WebSearchCall(status = "completed")) to TrackKind.HState,
+    StableImageGenerationCall(ResponseItem.ImageGenerationCall(id = ResponseItemId("img"), status = "completed", result = "b64")) to TrackKind.HState,
+    OracleInitialSettings to TrackKind.HMeta,
+    StableContinuation(ContinuationCursor.Responses("provider-a", OpenAiModelId("model-a"), CwdA, "ts", "resp"), 1L) to TrackKind.HMeta,
+    StableContinuationInvalid("reason") to TrackKind.HMeta,
+    UnstableSnapshot(listOf(oraclePendingReadMedia(1))) to TrackKind.P,
+    AskUserSnapshot(emptyList()) to TrackKind.A,
+    StableRetry(1, "transient") to TrackKind.O,
+    StableMessageCommit("progress") to TrackKind.O,
+    LlmRequestMeta.Initialization(0L) to TrackKind.O,
+    LlmRequestMeta.Usage(64L) to TrackKind.O,
+    LlmRequestMeta.Compaction(0L) to TrackKind.O,
+    LlmRequestMeta.Response(100L, 1_000L, 10L) to TrackKind.O,
+)
+
+internal enum class ObservationKind { Retry, Error, Usage, MessageCommit }
 internal sealed interface MainTrackBatchKind {
     data class UserText(val tag: Int) : MainTrackBatchKind
     data class AssistantCommentary(val tag: Int) : MainTrackBatchKind
@@ -107,24 +111,10 @@ internal sealed interface MainTrackBatchKind {
 }
 
 internal enum class SwitchTargetKind {
-    ResponsesSameBindingReasoning,
-    ResponsesAltModel,
-    ResponsesSameUpstreamAlias,
-    ResponsesOtherUpstream,
-    ResponsesProviderA,
-    ResponsesDifferentCwd,
-    Acp1,
-    Acp2,
-    StaleEpochAcp,
+    ResponsesSameBindingReasoning, ResponsesAltModel, ResponsesSameUpstreamAlias, ResponsesOtherUpstream,
+    ResponsesProviderA, ResponsesDifferentCwd, Acp1, Acp2, StaleEpochAcp,
 }
-
-internal enum class BudgetBoundary(val deltaFromEstimated: Long?) {
-    Unlimited(null),
-    UnderByOne(1L), // budget = estimated + 1 => estimated = B - 1 (must succeed)
-    Exact(0L), // budget = estimated => estimated = B (must succeed)
-    OverByOne(-1L), // budget = estimated - 1 => estimated = B + 1 (must reject)
-}
-
+internal enum class BudgetBoundary(val deltaFromEstimated: Long?) { Unlimited(null), UnderByOne(1L), Exact(0L), OverByOne(-1L) }
 internal enum class ControlKind { Steer, AwaitTimeout, Resume, Compact, ClearPending }
 internal enum class EnqueueIdMode { New, SameIdSamePayload, SameIdDifferentPayload }
 internal enum class RevertTarget { Empty, InitialSettings, Middle, HeadNoOp }
@@ -153,105 +143,108 @@ internal fun generateXaTrace(random: Random): List<XaAction> {
     val length = random.nextInt(18, 30)
     var tag = 1
     return buildList(length) {
-        // Start with an active turn so stateful operations exercise real transitions early.
         add(XaAction.BeginTurn)
         repeat(length - 1) {
             val roll = random.nextInt(100)
-            val action = when {
+            add(when {
                 roll < 8 -> XaAction.BeginTurn
-                roll < 28 -> XaAction.CommitMainTrack(
-                    when (random.nextInt(13)) {
-                        0 -> MainTrackBatchKind.UserText(tag++)
-                        1 -> MainTrackBatchKind.AssistantCommentary(tag++)
-                        2 -> MainTrackBatchKind.AssistantFinal(tag++)
-                        3 -> MainTrackBatchKind.TurnAborted(tag++)
-                        4 -> MainTrackBatchKind.SubagentCreated(tag++)
-                        5 -> MainTrackBatchKind.PlanUpdate(tag++)
-                        6 -> MainTrackBatchKind.UserWithContinuation(tag++)
-                        7 -> MainTrackBatchKind.MultiRowUserAndObservation(tag++)
-                        8 -> MainTrackBatchKind.PendingTwoTools(tag++, tag++)
-                        9 -> MainTrackBatchKind.PendingMixed(tag++, tag++)
-                        10 -> MainTrackBatchKind.PendingAwaitOnly(tag++)
-                        11 -> MainTrackBatchKind.CompactionNative(tag++)
-                        else -> MainTrackBatchKind.CompactionSummary(tag++)
-                    },
-                )
+                roll < 28 -> XaAction.CommitMainTrack(when (random.nextInt(13)) {
+                    0 -> MainTrackBatchKind.UserText(tag++)
+                    1 -> MainTrackBatchKind.AssistantCommentary(tag++)
+                    2 -> MainTrackBatchKind.AssistantFinal(tag++)
+                    3 -> MainTrackBatchKind.TurnAborted(tag++)
+                    4 -> MainTrackBatchKind.SubagentCreated(tag++)
+                    5 -> MainTrackBatchKind.PlanUpdate(tag++)
+                    6 -> MainTrackBatchKind.UserWithContinuation(tag++)
+                    7 -> MainTrackBatchKind.MultiRowUserAndObservation(tag++)
+                    8 -> MainTrackBatchKind.PendingTwoTools(tag++, tag++)
+                    9 -> MainTrackBatchKind.PendingMixed(tag++, tag++)
+                    10 -> MainTrackBatchKind.PendingAwaitOnly(tag++)
+                    11 -> MainTrackBatchKind.CompactionNative(tag++)
+                    else -> MainTrackBatchKind.CompactionSummary(tag++)
+                })
                 roll < 35 -> XaAction.CommitObservationOnly(ObservationKind.entries.random(random))
                 roll < 40 -> XaAction.AttemptStaleTurnClockWrite
-                roll < 50 -> XaAction.CreateAskUser(
-                    if (random.nextBoolean()) AskUserDeliveryMode.SynchronousCli else AskUserDeliveryMode.SteerTurn,
-                )
+                roll < 50 -> XaAction.CreateAskUser(if (random.nextBoolean()) AskUserDeliveryMode.SynchronousCli else AskUserDeliveryMode.SteerTurn)
                 roll < 55 -> XaAction.AnswerAskUser(random.nextInt(0, 4), random.nextBoolean())
                 roll < 59 -> XaAction.CancelAskUser(random.nextInt(0, 4), AskUserCancellationReason.entries.random(random))
                 roll < 62 -> XaAction.CancelPendingAskUsers(AskUserCancellationReason.entries.random(random))
                 roll < 64 -> XaAction.CompleteToolCall(random.nextBoolean())
                 roll < 70 -> XaAction.ClearPending(random.nextBoolean())
-                roll < 82 -> XaAction.SwitchLlm(
-                    target = SwitchTargetKind.entries.random(random),
-                    budget = BudgetBoundary.entries.random(random),
-                )
+                roll < 82 -> XaAction.SwitchLlm(SwitchTargetKind.entries.random(random), BudgetBoundary.entries.random(random))
                 roll < 86 -> XaAction.RevertTo(RevertTarget.entries.random(random))
                 roll < 93 -> XaAction.EnqueueControl(
-                    kind = ControlKind.entries.random(random),
-                    idMode = when (random.nextInt(5)) {
-                        0 -> EnqueueIdMode.SameIdSamePayload
-                        1 -> EnqueueIdMode.SameIdDifferentPayload
-                        else -> EnqueueIdMode.New
-                    },
+                    ControlKind.entries.random(random),
+                    when (random.nextInt(5)) { 0 -> EnqueueIdMode.SameIdSamePayload; 1 -> EnqueueIdMode.SameIdDifferentPayload; else -> EnqueueIdMode.New },
                 )
                 roll < 96 -> XaAction.SignalCancel
                 else -> XaAction.SafePointStep
-            }
-            add(action)
+            })
         }
     }
 }
 
-internal data class XaRow(val index: Int, val ordinal: Int, val commit: AgentCommit, val track: TrackKind)
+internal enum class XaPhaseTag { Empty, UserMessage, AssistantCommentary, AssistantFinal, ToolPending, AwaitPending, ToolCompleted, Compacted, Error }
 
-internal data class XaGroup(val index: Int, val rows: List<XaRow>) {
-    val isMainTrack: Boolean get() = rows.any {
-        it.track != TrackKind.A && it.commit !is StableMessageCommit && it.commit !is StableSubagentCreatedEvent
-    }
+internal fun AgentState.toPhaseTag(): XaPhaseTag = when (this) {
+    AgentState.Empty -> XaPhaseTag.Empty
+    AgentState.UserMessage -> XaPhaseTag.UserMessage
+    AgentState.AssistantCommentary -> XaPhaseTag.AssistantCommentary
+    AgentState.AssistantFinal -> XaPhaseTag.AssistantFinal
+    is AgentState.ToolPending -> XaPhaseTag.ToolPending
+    is AgentState.AwaitPending -> XaPhaseTag.AwaitPending
+    AgentState.ToolCompleted -> XaPhaseTag.ToolCompleted
+    AgentState.Compacted -> XaPhaseTag.Compacted
+    AgentState.Error -> XaPhaseTag.Error
 }
 
+internal data class XaRow(val index: Int, val ordinal: Int, val commit: AgentCommit, val track: TrackKind)
+internal data class XaGroup(val index: Int, val rows: List<XaRow>) {
+    val isMainTrack: Boolean get() = rows.any { it.track != TrackKind.A && it.commit !is StableMessageCommit && it.commit !is StableSubagentCreatedEvent }
+}
+
+/** Coarse structural witness compared by `stateMachineSuite`; fine-grained fields are checked in numbered invariants. */
 internal data class XaObservation(
-    val head: TimelineHead,
-    val frontier: MainTrackFrontier,
-    val phaseAtMain: AgentState,
-    val phaseAtHead: AgentState,
-    val activeWindowSize: Int,
-    val activeSettings: KodexAgentSettings?,
-    val activeContinuation: ContinuationCursor?,
-    val askUsers: List<AskUserEntry>,
-    val cancelledByAction: List<AskUserEntry>,
-    val controls: ControlsSnapshot,
-    val turnState: TurnState,
-    val lastOutcome: String,
+    val head: TimelineHead, val frontier: MainTrackFrontier, val phaseTagAtMain: XaPhaseTag, val phaseTagAtHead: XaPhaseTag,
+    val activeWindowSize: Int, val pendingCount: Int, val askCount: Int, val controlCount: Int, val turnPhase: TurnPhase?,
 )
 
-/**
- * Pure reference state machine for X_a = (H_state, H_meta, P, A, O, revertClock, turnClock,
- * headIndex, mainTrackIndex, controls, turnState).
- *
- * Computes all projections independently from persisted track lists without calling production
- * state-machine transitions or storage query helpers.
- */
+internal data class XaDetailedSnapshot(
+    val head: TimelineHead, val frontier: MainTrackFrontier, val phaseAtMain: AgentState, val phaseAtHead: AgentState,
+    val activeWindow: List<AgentCommit>, val pendingRecords: List<PendingRecord>, val activeSettings: KodexAgentSettings?,
+    val activeContinuation: ContinuationCursor?, val askUsers: List<AskUserEntry>, val cancelledByAction: List<AskUserEntry>,
+    val controls: ControlsSnapshot, val turnState: TurnState, val lastOutcome: String, val lastRejectionCategory: String?,
+    val groupRowCounts: List<Pair<Int, Int>>, val allRows: List<IndexedAgentCommit>,
+) {
+    fun toCoarseObservation() = XaObservation(
+        head, frontier, phaseAtMain.toPhaseTag(), phaseAtHead.toPhaseTag(),
+        activeWindow.size, pendingRecords.size, askUsers.size, controls.commands.size, (turnState as? TurnState.Active)?.phase,
+    )
+}
+
+internal fun rejectionCategoryOf(outcome: String): String? = when {
+    outcome.startsWith("switch_rejected:") -> outcome
+    outcome.startsWith("ask_answer_not_found:") -> "ask_answer_not_found"
+    outcome.startsWith("ask_answer_already_answered:") -> "ask_answer_already_answered"
+    outcome.startsWith("ask_answer_already_cancelled:") -> "ask_answer_already_cancelled"
+    outcome == "complete_tool_no_owner" || outcome == "complete_tool_unmatched" || outcome == "clear_pending_no_owner" || outcome == "stale_turn_fenced" -> outcome
+    outcome.startsWith("enqueue:PayloadConflict:") -> "enqueue:PayloadConflict"
+    outcome == "safepoint_no_lease" || outcome == "safepoint_cancelling_preempt" -> outcome
+    else -> null
+}
+
+/** Pure reference state machine for X_a = (H_state, H_meta, P, A, O, clocks, indices, controls, turnState). */
 internal class XaOracleModel {
     val groups = mutableListOf<XaGroup>()
     var revertClock: Long = 1L
     var turnClock: Long = 0L
     var headIndex: Int = -1
     var mainTrackIndex: Int = -1
-
-    // Explicit five-track views derived from groups.
     val hState: List<XaRow> get() = groups.flatMap { it.rows }.filter { it.track == TrackKind.HState }
     val hMeta: List<XaRow> get() = groups.flatMap { it.rows }.filter { it.track == TrackKind.HMeta }
     val pTrack: List<XaRow> get() = groups.flatMap { it.rows }.filter { it.track == TrackKind.P }
     val aTrack: List<XaRow> get() = groups.flatMap { it.rows }.filter { it.track == TrackKind.A }
-    val oTrack: List<XaRow> get() = groups.flatMap { it.rows }.filter { it.track == TrackKind.O }
 
-    // Control queue & TurnState model.
     private var leaseSeq = 0
     private var cmdSeq = 0
     var turnState: TurnState = TurnState.NotActive
@@ -260,7 +253,6 @@ internal class XaOracleModel {
     private val dedupFingerprints = mutableMapOf<String, String>()
     private var lastEnqueuedControl: TurnControl? = null
 
-    // Per-step verification metadata.
     var lastAction: XaAction? = null
     var previousHeadIndex: Int = -1
     var previousMainTrackIndex: Int = -1
@@ -274,24 +266,21 @@ internal class XaOracleModel {
     var cancelledByAction: List<AskUserEntry> = emptyList()
         private set
 
-    init {
-        appendGroup(listOf(OracleInitialSettings, LlmRequestMeta.Initialization(0L)))
-    }
+    init { appendGroup(listOf(OracleInitialSettings, LlmRequestMeta.Initialization(0L))) }
 
-    fun observe(): XaObservation = XaObservation(
+    fun detailedSnapshot() = XaDetailedSnapshot(
         head = TimelineHead(RevertClock(revertClock), headIndex),
         frontier = MainTrackFrontier(RevertClock(revertClock), TurnClock(turnClock), mainTrackIndex),
-        phaseAtMain = projectStateAt(mainTrackIndex),
-        phaseAtHead = projectStateAt(headIndex),
-        activeWindowSize = activeWindowAt(headIndex).size,
-        activeSettings = settingsAt(mainTrackIndex),
-        activeContinuation = activeContinuationAt(mainTrackIndex),
-        askUsers = currentAskUsers(),
-        cancelledByAction = cancelledByAction,
-        controls = ControlsSnapshot(controlVersion, controls.toList()),
-        turnState = turnState,
-        lastOutcome = lastOutcome,
+        phaseAtMain = projectStateAt(mainTrackIndex), phaseAtHead = projectStateAt(headIndex),
+        activeWindow = activeWindowAt(headIndex), pendingRecords = currentPendingRecords(),
+        activeSettings = settingsAt(mainTrackIndex), activeContinuation = activeContinuationAt(mainTrackIndex),
+        askUsers = currentAskUsers(), cancelledByAction = cancelledByAction,
+        controls = ControlsSnapshot(controlVersion, controls.toList()), turnState = turnState,
+        lastOutcome = lastOutcome, lastRejectionCategory = rejectionCategoryOf(lastOutcome),
+        groupRowCounts = groups.map { it.index to it.rows.size }, allRows = emptyList(),
     )
+
+    fun observe(): XaObservation = detailedSnapshot().toCoarseObservation()
 
     fun apply(action: XaAction) {
         lastAction = action
@@ -307,138 +296,77 @@ internal class XaOracleModel {
         when (action) {
             XaAction.BeginTurn -> {
                 turnClock += 1L
-                val leaseId = TurnLeaseId("lease-${++leaseSeq}")
-                turnState = TurnState.Active(leaseId, TurnClock(turnClock), TurnPhase.Running)
+                turnState = TurnState.Active(TurnLeaseId("lease-${++leaseSeq}"), TurnClock(turnClock), TurnPhase.Running)
                 lastOutcome = "begin_turn:$turnClock"
             }
-
-            is XaAction.CommitMainTrack -> {
-                val batch = buildMainTrackBatch(action.kind, revertClock, settingsAt(mainTrackIndex))
-                appendGroup(batch)
-                lastOutcome = "commit_main:$headIndex"
-            }
-
-            is XaAction.CommitObservationOnly -> {
-                val commit = buildObservationCommit(action.kind)
-                appendGroup(listOf(commit))
-                lastOutcome = "commit_obs:$headIndex"
-            }
-
-            XaAction.AttemptStaleTurnClockWrite -> {
-                lastOutcome = if (turnClock > 0L) "stale_turn_fenced" else "stale_turn_noop"
-            }
-
+            is XaAction.CommitMainTrack -> { appendGroup(buildMainTrackBatch(action.kind, revertClock, settingsAt(mainTrackIndex))); lastOutcome = "commit_main:$headIndex" }
+            is XaAction.CommitObservationOnly -> { appendGroup(listOf(buildObservationCommit(action.kind))); lastOutcome = "commit_obs:$headIndex" }
+            XaAction.AttemptStaleTurnClockWrite -> lastOutcome = if (turnClock > 0L) "stale_turn_fenced" else "stale_turn_noop"
             is XaAction.CreateAskUser -> {
                 val existing = currentAskUsers()
                 val nextId = (existing.maxOfOrNull { it.askId.value } ?: 0) + 1
-                val created = AskUserEntry(
-                    askId = AskId(nextId),
-                    questions = oracleAskQuestions(nextId),
-                    createdAt = OracleTimestamp,
-                    deliveryMode = action.deliveryMode,
-                )
+                val created = AskUserEntry(askId = AskId(nextId), questions = oracleAskQuestions(nextId), createdAt = OracleTimestamp, deliveryMode = action.deliveryMode)
                 appendGroup(listOf(AskUserSnapshot(existing + created)))
                 lastOutcome = "ask_created:${created.askId.value}"
             }
-
             is XaAction.AnswerAskUser -> {
                 val existing = currentAskUsers()
                 val targetId = AskId(action.slot + 1)
                 val pos = existing.indexOfFirst { it.askId == targetId }
-                if (pos < 0) {
-                    lastOutcome = "ask_answer_not_found:${targetId.value}"
-                } else if (!existing[pos].isPending) {
-                    lastOutcome = if (existing[pos].cancelled != null) {
-                        "ask_answer_already_cancelled:${targetId.value}"
-                    } else {
-                        "ask_answer_already_answered:${targetId.value}"
+                lastOutcome = when {
+                    pos < 0 -> "ask_answer_not_found:${targetId.value}"
+                    !existing[pos].isPending -> if (existing[pos].cancelled != null) "ask_answer_already_cancelled:${targetId.value}" else "ask_answer_already_answered:${targetId.value}"
+                    else -> {
+                        val answered = existing[pos].copy(answer = AskUserAnswer(oracleAskResponse(targetId.value), OracleTimestamp))
+                        appendGroup(listOf(AskUserSnapshot(existing.toMutableList().apply { set(pos, answered) })))
+                        if (answered.deliveryMode == AskUserDeliveryMode.SteerTurn) steerTurnWakeupCount++
+                        "ask_answered:${targetId.value}:${answered.deliveryMode}"
                     }
-                } else {
-                    val answered = existing[pos].copy(answer = AskUserAnswer(oracleAskResponse(targetId.value), OracleTimestamp))
-                    val updated = existing.toMutableList().apply { set(pos, answered) }
-                    appendGroup(listOf(AskUserSnapshot(updated)))
-                    if (answered.deliveryMode == AskUserDeliveryMode.SteerTurn) {
-                        steerTurnWakeupCount++
-                    }
-                    lastOutcome = "ask_answered:${targetId.value}:${answered.deliveryMode}"
                 }
             }
-
             is XaAction.CancelAskUser -> {
                 val targetId = AskId(action.slot + 1)
                 cancelAsks(action.reason) { it.askId == targetId }
                 lastOutcome = "ask_cancel:${targetId.value}:${cancelledByAction.isNotEmpty()}"
             }
-
-            is XaAction.CancelPendingAskUsers -> {
-                cancelAsks(action.reason) { true }
-                lastOutcome = "ask_cancel_pending:${cancelledByAction.size}"
-            }
-
+            is XaAction.CancelPendingAskUsers -> { cancelAsks(action.reason) { true }; lastOutcome = "ask_cancel_pending:${cancelledByAction.size}" }
             is XaAction.CompleteToolCall -> {
-                if (turnState !is TurnState.Active) {
-                    lastOutcome = "complete_tool_no_owner"
-                    return
-                }
+                if (turnState !is TurnState.Active) { lastOutcome = "complete_tool_no_owner"; return }
                 val pending = (projectStateAt(headIndex) as? AgentState.ToolPending)?.events.orEmpty()
-                val candidates = pending.filterIsInstance<PendingReadMedia>()
-                val chosen = if (action.pickFromBack) candidates.lastOrNull() else candidates.firstOrNull()
-                if (chosen == null) {
-                    lastOutcome = "complete_tool_unmatched"
-                } else {
-                    val remaining = pending.toMutableList().apply { removeAt(indexOf(chosen)) }
-                    val completed = oracleCompletedTool(chosen)
-                    appendGroup(listOf(UnstableSnapshot(remaining), completed))
+                val chosen = pending.filterIsInstance<PendingReadMedia>().let { if (action.pickFromBack) it.lastOrNull() else it.firstOrNull() }
+                if (chosen == null) { lastOutcome = "complete_tool_unmatched" } else {
+                    appendGroup(listOf(UnstableSnapshot(pending.toMutableList().apply { removeAt(indexOf(chosen)) }), oracleCompletedTool(chosen)))
                     lastOutcome = "complete_tool:${chosen.callId}"
                 }
             }
-
             is XaAction.AddPendingOverCurrent -> {
-                val record: PendingRecord = if (action.orphan) {
-                    oraclePendingServerToolSearch(action.tag)
-                } else {
-                    oraclePendingReadMedia(action.tag)
-                }
+                val record: PendingRecord = if (action.orphan) oraclePendingServerToolSearch(action.tag) else oraclePendingReadMedia(action.tag)
                 appendGroup(listOf(UnstableSnapshot(currentPendingRecords() + record)))
                 lastOutcome = "add_pending:$headIndex:${action.orphan}"
             }
-
             is XaAction.SingleTransactionFailActiveTurn -> {
                 val pending = currentPendingRecords()
-                val commits = buildList {
-                    if (pending.isNotEmpty()) {
-                        add(UnstableSnapshot(emptyList()))
-                        addAll(pending.mapNotNull { it.toFailedCommitOrNull(INTERRUPTED_MESSAGE) })
-                    }
+                appendGroup(buildList {
+                    if (pending.isNotEmpty()) { add(UnstableSnapshot(emptyList())); addAll(pending.mapNotNull { it.toFailedCommitOrNull(INTERRUPTED_MESSAGE) }) }
                     add(StableError("fail-active-turn-${action.tag}"))
-                }
-                appendGroup(commits)
+                })
                 lastOutcome = "fail_active_turn:$headIndex:cleared=${pending.size}"
             }
-
             is XaAction.ClearPending -> {
-                if (turnState !is TurnState.Active) {
-                    lastOutcome = "clear_pending_no_owner"
-                    return
-                }
+                if (turnState !is TurnState.Active) { lastOutcome = "clear_pending_no_owner"; return }
                 var cleared = 0
-                val snapshotAtStart = currentPendingRecords()
-                for (record in snapshotAtStart) {
+                for (record in currentPendingRecords()) {
                     if (!action.includeAwaits && record is PendingAwaitRecord) continue
-                    val current = currentPendingRecords()
-                    val pos = current.indexOf(record)
+                    val cur = currentPendingRecords()
+                    val pos = cur.indexOf(record)
                     if (pos >= 0) {
-                        val remaining = current.toMutableList().apply { removeAt(pos) }
-                        val failed = record.toFailedCommitOrNull(INTERRUPTED_MESSAGE)
-                        appendGroup(listOfNotNull(UnstableSnapshot(remaining), failed))
+                        appendGroup(listOfNotNull(UnstableSnapshot(cur.toMutableList().apply { removeAt(pos) }), record.toFailedCommitOrNull(INTERRUPTED_MESSAGE)))
                         cleared++
                     }
                 }
                 lastOutcome = "clear_pending:$cleared:${action.includeAwaits}"
             }
-
             is XaAction.SwitchLlm -> applySwitchLlm(action)
-
             is XaAction.RevertTo -> {
                 val targetIndex = resolveRevertIndex(action.target, headIndex)
                 val oldClock = revertClock
@@ -447,114 +375,58 @@ internal class XaOracleModel {
                 headIndex = groups.lastOrNull()?.index ?: -1
                 mainTrackIndex = groups.lastOrNull { it.isMainTrack }?.index ?: -1
                 val existingAsks = currentAskUsers()
-                val syncCancelled = existingAsks.filter {
-                    it.isPending && it.deliveryMode == AskUserDeliveryMode.SynchronousCli
-                }.associate { entry ->
-                    entry.askId to entry.copy(
-                        cancelled = AskUserCancellation(AskUserCancellationReason.WaiterDisconnected, OracleTimestamp),
-                    )
-                }
-                if (syncCancelled.isNotEmpty()) {
-                    appendGroup(listOf(AskUserSnapshot(existingAsks.map { syncCancelled[it.askId] ?: it })))
-                }
+                val syncCancelled = existingAsks.filter { it.isPending && it.deliveryMode == AskUserDeliveryMode.SynchronousCli }
+                    .associate { it.askId to it.copy(cancelled = AskUserCancellation(AskUserCancellationReason.WaiterDisconnected, OracleTimestamp)) }
+                if (syncCancelled.isNotEmpty()) appendGroup(listOf(AskUserSnapshot(existingAsks.map { syncCancelled[it.askId] ?: it })))
                 val removed = controls.filter { it.targetEpoch?.value?.let { e -> e <= oldClock } == true }
-                if (removed.isNotEmpty()) {
-                    controls.removeAll(removed)
-                    controlVersion++
-                }
+                if (removed.isNotEmpty()) { controls.removeAll(removed); controlVersion++ }
                 lastOutcome = "revert_to:$targetIndex:clock=$revertClock:pruned=${removed.size}"
             }
-
             is XaAction.EnqueueControl -> applyEnqueueControl(action)
-
             XaAction.SignalCancel -> {
                 val active = turnState as? TurnState.Active
                 val result = when {
                     active == null -> StopResult.NoActiveLease
                     active.phase == TurnPhase.Cancelling -> StopResult.AlreadyRequested
-                    else -> {
-                        turnState = active.copy(phase = TurnPhase.Cancelling)
-                        StopResult.Requested
-                    }
+                    else -> { turnState = active.copy(phase = TurnPhase.Cancelling); StopResult.Requested }
                 }
                 lastOutcome = "signal_cancel:$result"
             }
-
             XaAction.SafePointStep -> applySafePointStep()
         }
     }
 
     private fun cancelAsks(reason: AskUserCancellationReason, matches: (AskUserEntry) -> Boolean) {
         val existing = currentAskUsers()
-        val cancelled = existing.filter { it.isPending && matches(it) }.associate { entry ->
-            entry.askId to entry.copy(cancelled = AskUserCancellation(reason, OracleTimestamp))
-        }
+        val cancelled = existing.filter { it.isPending && matches(it) }.associate { it.askId to it.copy(cancelled = AskUserCancellation(reason, OracleTimestamp)) }
         if (cancelled.isEmpty()) return
         appendGroup(listOf(AskUserSnapshot(existing.map { cancelled[it.askId] ?: it })))
         cancelledByAction = cancelled.values.toList()
     }
 
     private fun applySwitchLlm(action: XaAction.SwitchLlm) {
-        if (turnState !is TurnState.Active) {
-            lastSwitchRejected = true
-            lastOutcome = "switch_rejected:InvalidState"
-            return
-        }
+        fun reject(outcome: String) { lastSwitchRejected = true; lastOutcome = outcome }
+        if (turnState !is TurnState.Active) return reject("switch_rejected:InvalidState")
         val request = buildSwitchRequest(action.target, RevertClock(revertClock))
-        val expectedEpoch = request.expectedRevertClock
-        if (expectedEpoch != null && expectedEpoch.value != revertClock) {
-            lastSwitchRejected = true
-            lastOutcome = "switch_rejected:StaleEpoch"
-            return
-        }
+        if (request.expectedRevertClock != null && request.expectedRevertClock?.value != revertClock) return reject("switch_rejected:StaleEpoch")
         when (projectStateAt(mainTrackIndex)) {
-            is AgentState.ToolPending, is AgentState.AwaitPending -> {
-                lastSwitchRejected = true
-                lastOutcome = "switch_rejected:PendingTools"
-                return
-            }
+            is AgentState.ToolPending, is AgentState.AwaitPending -> return reject("switch_rejected:PendingTools")
             else -> Unit
         }
-        val source = settingsAt(mainTrackIndex)
-        if (source == null) {
-            lastSwitchRejected = true
-            lastOutcome = "switch_rejected:InvalidState"
-            return
-        }
+        val source = settingsAt(mainTrackIndex) ?: return reject("switch_rejected:InvalidState")
         val targetSettings = computeSwitchedSettings(source, request)
         val activeCursor = activeContinuationAt(mainTrackIndex)
         val reuse = activeCursor != null && canReuseContinuation(source, activeCursor, request)
-        if (targetSettings == source && (reuse || activeCursor == null)) {
-            lastOutcome = "switch_noop:reuse=$reuse"
-            return
-        }
-        val targetProviderConfig = request.providerConfig
-        if (!reuse && targetProviderConfig is AgentProviderConfig.Responses) {
-            val window = activeWindowAt(headIndex)
-            val nativeCheckpoints = window.filterIsInstance<StableContextCompaction>()
-            if (nativeCheckpoints.isNotEmpty()) {
-                val originProviderId = latestCheckpointProviderId(mainTrackIndex)
-                val targetProviderId = targetProviderConfig.providerId
-                val readable = nativeCheckpoints.none { it.encryptedContent.isBlank() } &&
-                    sameUpstream(originProviderId, targetProviderId)
-                if (!readable) {
-                    lastSwitchRejected = true
-                    lastOutcome = "switch_rejected:MigrationFailed:UnreadableNativeCheckpoint"
-                    return
-                }
+        if (targetSettings == source && (reuse || activeCursor == null)) { lastOutcome = "switch_noop:reuse=$reuse"; return }
+        val targetCfg = request.providerConfig
+        if (!reuse && targetCfg is AgentProviderConfig.Responses) {
+            val nativeCps = activeWindowAt(headIndex).filterIsInstance<StableContextCompaction>()
+            if (nativeCps.isNotEmpty() && (nativeCps.any { it.encryptedContent.isBlank() } || !sameUpstream(latestCheckpointProviderId(mainTrackIndex), targetCfg.providerId))) {
+                return reject("switch_rejected:MigrationFailed:UnreadableNativeCheckpoint")
             }
-            if (action.budget == BudgetBoundary.OverByOne) {
-                lastSwitchRejected = true
-                lastOutcome = "switch_rejected:MigrationFailed:ContextBudgetExceeded"
-                return
-            }
+            if (action.budget == BudgetBoundary.OverByOne) return reject("switch_rejected:MigrationFailed:ContextBudgetExceeded")
         }
-        val commits = if (!reuse && activeCursor != null) {
-            listOf(targetSettings, StableContinuationInvalid("switch_llm"))
-        } else {
-            listOf(targetSettings)
-        }
-        appendGroup(commits)
+        appendGroup(if (!reuse && activeCursor != null) listOf(targetSettings, StableContinuationInvalid("switch_llm")) else listOf(targetSettings))
         lastOutcome = "switch_applied:$headIndex:reuse=$reuse"
     }
 
@@ -562,29 +434,14 @@ internal class XaOracleModel {
         val control = when (action.idMode) {
             EnqueueIdMode.New -> buildControl("cmd-${++cmdSeq}", action.kind, RevertClock(revertClock))
             EnqueueIdMode.SameIdSamePayload -> lastEnqueuedControl ?: buildControl("cmd-${++cmdSeq}", action.kind, RevertClock(revertClock))
-            EnqueueIdMode.SameIdDifferentPayload -> {
-                val prior = lastEnqueuedControl
-                if (prior == null) {
-                    buildControl("cmd-${++cmdSeq}", action.kind, RevertClock(revertClock))
-                } else {
-                    val alternateKind = when (prior) {
-                        is TurnControl.Steer -> ControlKind.Compact
-                        else -> ControlKind.Steer
-                    }
-                    buildControl(prior.commandId, alternateKind, RevertClock(revertClock))
-                }
-            }
+            EnqueueIdMode.SameIdDifferentPayload -> lastEnqueuedControl?.let { prior ->
+                buildControl(prior.commandId, if (prior is TurnControl.Steer) ControlKind.Compact else ControlKind.Steer, RevertClock(revertClock))
+            } ?: buildControl("cmd-${++cmdSeq}", action.kind, RevertClock(revertClock))
         }
         val fp = control.canonicalIdentity()
         val existingFp = dedupFingerprints[control.commandId]
         val admission = when {
-            existingFp == null -> {
-                dedupFingerprints[control.commandId] = fp
-                controls.add(control)
-                controlVersion++
-                lastEnqueuedControl = control
-                ControlAdmission.Accepted
-            }
+            existingFp == null -> { dedupFingerprints[control.commandId] = fp; controls.add(control); controlVersion++; lastEnqueuedControl = control; ControlAdmission.Accepted }
             existingFp == fp -> ControlAdmission.AlreadyAccepted
             else -> ControlAdmission.PayloadConflict
         }
@@ -592,15 +449,8 @@ internal class XaOracleModel {
     }
 
     private fun applySafePointStep() {
-        val active = turnState as? TurnState.Active
-        if (active == null) {
-            lastOutcome = "safepoint_no_lease"
-            return
-        }
-        if (active.phase == TurnPhase.Cancelling) {
-            lastOutcome = "safepoint_cancelling_preempt"
-            return
-        }
+        val active = turnState as? TurnState.Active ?: run { lastOutcome = "safepoint_no_lease"; return }
+        if (active.phase == TurnPhase.Cancelling) { lastOutcome = "safepoint_cancelling_preempt"; return }
         val phase = projectStateAt(mainTrackIndex)
         val head = controls.firstOrNull()
         val selectedIndex = when {
@@ -608,25 +458,19 @@ internal class XaOracleModel {
             phase !is AgentState.ToolPending || (head !is TurnControl.Steer && head !is TurnControl.AwaitTimeout) -> 0
             else -> {
                 val firstNonPrefix = controls.indexOfFirst { it !is TurnControl.Steer && it !is TurnControl.AwaitTimeout }
-                when (controls.getOrNull(firstNonPrefix)) {
-                    is TurnControl.Resume, is TurnControl.ClearPending -> firstNonPrefix
-                    else -> -1
-                }
+                when (controls.getOrNull(firstNonPrefix)) { is TurnControl.Resume, is TurnControl.ClearPending -> firstNonPrefix; else -> -1 }
             }
         }
-        if (selectedIndex < 0) {
-            lastOutcome = "safepoint_none"
-        } else {
+        lastOutcome = if (selectedIndex < 0) "safepoint_none" else {
             val removed = controls.removeAt(selectedIndex)
             controlVersion++
-            lastOutcome = "safepoint_dequeued:${removed.commandId}:${removed::class.simpleName}"
+            "safepoint_dequeued:${removed.commandId}:${removed::class.simpleName}"
         }
     }
 
     private fun appendGroup(commits: List<AgentCommit>) {
         val nextIndex = headIndex + 1
-        val rows = commits.mapIndexed { ord, commit -> XaRow(nextIndex, ord, commit, classifyTrack(commit)) }
-        val group = XaGroup(nextIndex, rows)
+        val group = XaGroup(nextIndex, commits.mapIndexed { ord, commit -> XaRow(nextIndex, ord, commit, classifyTrack(commit)) })
         groups.add(group)
         headIndex = nextIndex
         if (group.isMainTrack) mainTrackIndex = nextIndex
@@ -638,161 +482,79 @@ internal class XaOracleModel {
         val latestPending = (latestPendingRow?.commit as? UnstableSnapshot)?.events.orEmpty()
         val latestStateRow = hState.lastOrNull { it.index <= commitIndex && it.commit !is StableSubagentCreatedEvent }
         val latestState = latestStateRow?.commit
-        if (latestPending.isNotEmpty() &&
-            (latestState !is StableError || checkNotNull(latestPendingRow).index > checkNotNull(latestStateRow).index)
-        ) {
+        if (latestPending.isNotEmpty() && (latestState !is StableError || checkNotNull(latestPendingRow).index > checkNotNull(latestStateRow).index)) {
             val awaits = latestPending.filterIsInstance<PendingAwaitRecord>()
             return if (awaits.size == latestPending.size) AgentState.AwaitPending(awaits) else AgentState.ToolPending(latestPending)
         }
-        if (latestState is StableError) return AgentState.Error
-        return projectNonPendingState(latestState)
+        return if (latestState is StableError) AgentState.Error else projectNonPendingState(latestState)
     }
 
     fun projectErrorPredecessorAt(commitIndex: Int): AgentState {
         require(commitIndex >= -1)
-        val latestNonError = hState.lastOrNull {
-            it.index <= commitIndex &&
-                it.commit !is StableSubagentCreatedEvent &&
-                it.commit !is StableError
-        }?.commit
-        return projectNonPendingState(latestNonError)
+        return projectNonPendingState(hState.lastOrNull { it.index <= commitIndex && it.commit !is StableSubagentCreatedEvent && it.commit !is StableError }?.commit)
     }
 
-    private fun projectNonPendingState(latestState: AgentCommit?): AgentState {
-        if (latestState == null) return AgentState.Empty
-        return when (latestState) {
-            is StableUserMessage,
-            is StableAgentMessage,
-            is StableAskUserEvent,
-            is StableScheduleEvent,
-            is StableTerminalExitedEvent,
-            is StableSubagentCompletedEvent,
-            -> AgentState.UserMessage
-
-            is StableAssistantMessage -> if (latestState.phase == MessagePhase.Commentary) {
-                AgentState.AssistantCommentary
-            } else {
-                AgentState.AssistantFinal
-            }
-
-            is StableTurnAborted -> AgentState.AssistantFinal
-            is StableContextCompaction, is StableSummaryCompaction -> AgentState.Compacted
-            is StablePlanUpdate,
-            is StableAcpPlanUpdate,
-            is StableSpawnTerminal,
-            is StableAwait,
-            is StablePatch,
-            is StableReadMedia,
-            is StableFallbackJsonTool,
-            is StableAcpToolCall,
-            is StableInvalidToolCall,
-            is StableServerToolSearch,
-            is StableWebSearchCall,
-            is StableImageGenerationCall,
-            -> AgentState.ToolCompleted
-
-            else -> AgentState.AssistantCommentary
-        }
+    private fun projectNonPendingState(latestState: AgentCommit?): AgentState = when (latestState) {
+        null -> AgentState.Empty
+        is StableUserMessage, is StableAgentMessage, is StableAskUserEvent,
+        is StableScheduleEvent, is StableTerminalExitedEvent, is StableSubagentCompletedEvent,
+        -> AgentState.UserMessage
+        is StableAssistantMessage -> if (latestState.phase == MessagePhase.Commentary) AgentState.AssistantCommentary else AgentState.AssistantFinal
+        is StableTurnAborted -> AgentState.AssistantFinal
+        is StableContextCompaction, is StableSummaryCompaction -> AgentState.Compacted
+        is StablePlanUpdate, is StableAcpPlanUpdate, is StableSpawnTerminal, is StableAwait,
+        is StablePatch, is StableReadMedia, is StableFallbackJsonTool, is StableAcpToolCall,
+        is StableInvalidToolCall, is StableServerToolSearch, is StableWebSearchCall, is StableImageGenerationCall,
+        -> AgentState.ToolCompleted
+        else -> AgentState.AssistantCommentary
     }
 
     fun activeWindowAt(throughIndex: Int): List<AgentCommit> {
         if (throughIndex < 0) return emptyList()
-        val checkpoint = hState.lastOrNull {
-            it.index <= throughIndex && (it.commit is StableContextCompaction || it.commit is StableSummaryCompaction)
-        }
-        return hState.filter { row ->
-            row.index <= throughIndex && (
-                checkpoint == null || row.index > checkpoint.index ||
-                    (row.index == checkpoint.index && row.ordinal >= checkpoint.ordinal)
-                )
-        }.map { it.commit }
+        val cp = hState.lastOrNull { it.index <= throughIndex && (it.commit is StableContextCompaction || it.commit is StableSummaryCompaction) }
+        return hState.filter { row -> row.index <= throughIndex && (cp == null || row.index > cp.index || (row.index == cp.index && row.ordinal >= cp.ordinal)) }.map { it.commit }
     }
 
-    fun settingsAt(throughIndex: Int): KodexAgentSettings? {
-        if (throughIndex < 0) return null
-        return hMeta.lastOrNull { it.index <= throughIndex && it.commit is KodexAgentSettings }?.commit as? KodexAgentSettings
-    }
+    fun settingsAt(throughIndex: Int): KodexAgentSettings? =
+        if (throughIndex < 0) null else hMeta.lastOrNull { it.index <= throughIndex && it.commit is KodexAgentSettings }?.commit as? KodexAgentSettings
 
     fun activeContinuationAt(throughIndex: Int): ContinuationCursor? {
         if (throughIndex < 0) return null
-        val contextStart = hState.lastOrNull {
-            it.index <= throughIndex && (it.commit is StableContextCompaction || it.commit is StableSummaryCompaction)
-        }?.index ?: 0
-        val latest = hMeta.lastOrNull {
-            it.index in contextStart..throughIndex &&
-                (it.commit is StableContinuation || it.commit is StableContinuationInvalid)
-        } ?: return null
-        val continuation = latest.commit as? StableContinuation ?: return null
-        if (continuation.revertClock != revertClock) return null
-        val invalidated = hState.any {
-            it.index in (latest.index + 1)..throughIndex && it.commit.commitType in AgentCommitType.ContinuationInvalidatingTypes
-        }
-        return if (invalidated) null else continuation.cursor
+        val start = hState.lastOrNull { it.index <= throughIndex && (it.commit is StableContextCompaction || it.commit is StableSummaryCompaction) }?.index ?: 0
+        val latest = hMeta.lastOrNull { it.index in start..throughIndex && (it.commit is StableContinuation || it.commit is StableContinuationInvalid) } ?: return null
+        val cont = (latest.commit as? StableContinuation)?.takeIf { it.revertClock == revertClock } ?: return null
+        return if (hState.any { it.index in (latest.index + 1)..throughIndex && isContinuationInvalidatingCommit(it.commit) }) null else cont.cursor
     }
 
-    fun currentAskUsers(): List<AskUserEntry> =
-        (aTrack.lastOrNull()?.commit as? AskUserSnapshot)?.entries.orEmpty()
+    fun currentAskUsers(): List<AskUserEntry> = (aTrack.lastOrNull()?.commit as? AskUserSnapshot)?.entries.orEmpty()
+    private fun currentPendingRecords(): List<PendingRecord> = (pTrack.lastOrNull()?.commit as? UnstableSnapshot)?.events.orEmpty()
+    private fun latestCheckpointProviderId(throughIndex: Int): String? = hState.lastOrNull {
+        it.index <= throughIndex && (it.commit is StableContextCompaction || it.commit is StableSummaryCompaction)
+    }?.index?.let { (settingsAt(it)?.runner as? AgentRunnerSettings.Responses)?.providerConfig?.providerId }
 
-    private fun currentPendingRecords(): List<PendingRecord> =
-        (pTrack.lastOrNull()?.commit as? UnstableSnapshot)?.events.orEmpty()
-
-    private fun latestCheckpointProviderId(throughIndex: Int): String? {
-        val cpIndex = hState.lastOrNull {
-            it.index <= throughIndex && (it.commit is StableContextCompaction || it.commit is StableSummaryCompaction)
-        }?.index ?: return null
-        val cpSettings = settingsAt(cpIndex) ?: return null
-        return (cpSettings.runner as? AgentRunnerSettings.Responses)?.providerConfig?.providerId
+    private fun canReuseContinuation(source: KodexAgentSettings, cursor: ContinuationCursor, request: SwitchLlmRequest): Boolean = when (val t = request.providerConfig) {
+        is AgentProviderConfig.Responses -> cursor is ContinuationCursor.Responses && matchesResponses(cursor, source.runner.providerConfig, source.cwd) && matchesResponses(cursor, t, request.cwd)
+        is AgentProviderConfig.Acp -> cursor is ContinuationCursor.Acp && cursor.clientConfigId == t.clientConfigId && cursor.cwd == request.cwd
     }
 
-    private fun canReuseContinuation(
-        source: KodexAgentSettings,
-        cursor: ContinuationCursor,
-        request: SwitchLlmRequest,
-    ): Boolean = when (val targetConfig = request.providerConfig) {
-        is AgentProviderConfig.Responses -> cursor is ContinuationCursor.Responses &&
-            matchesResponses(cursor, source.runner.providerConfig, source.cwd) &&
-            matchesResponses(cursor, targetConfig, request.cwd)
-        is AgentProviderConfig.Acp -> cursor is ContinuationCursor.Acp &&
-            cursor.clientConfigId == targetConfig.clientConfigId &&
-            cursor.cwd == request.cwd
-    }
-
-    private fun matchesResponses(
-        cursor: ContinuationCursor.Responses,
-        config: AgentProviderConfig,
-        cwd: AgentCwd,
-    ): Boolean = config is AgentProviderConfig.Responses &&
-        cursor.providerId == config.providerId &&
-        cursor.model == config.model &&
-        cursor.cwd == cwd
+    private fun matchesResponses(c: ContinuationCursor.Responses, cfg: AgentProviderConfig, cwd: AgentCwd): Boolean =
+        cfg is AgentProviderConfig.Responses && c.providerId == cfg.providerId && c.model == cfg.model && c.cwd == cwd
 
     private fun computeSwitchedSettings(source: KodexAgentSettings, request: SwitchLlmRequest): KodexAgentSettings {
         val nextRunner = when (val target = request.providerConfig) {
             is AgentProviderConfig.Acp -> AgentRunnerSettings.Acp(target)
             is AgentProviderConfig.Responses -> {
                 val existing = source.runner as? AgentRunnerSettings.Responses
-                val defaults = existing ?: AgentRunnerSettings.Responses(target)
                 val sameBinding = existing?.takeIf { source.cwd == request.cwd && it.providerConfig.providerId == target.providerId }
-                defaults.copy(
-                    providerConfig = target,
-                    installationId = sameBinding?.installationId,
-                    sessionId = sameBinding?.sessionId,
-                )
+                (existing ?: AgentRunnerSettings.Responses(target)).copy(providerConfig = target, installationId = sameBinding?.installationId, sessionId = sameBinding?.sessionId)
             }
         }
         return source.copy(cwd = request.cwd, runner = nextRunner)
     }
 
-    private fun sameUpstream(originProviderId: String?, targetProviderId: String): Boolean {
-        if (originProviderId == targetProviderId) return true
-        val upstreamA = setOf("provider-a", "provider-a-alias")
-        return originProviderId in upstreamA && targetProviderId in upstreamA
-    }
+    private fun sameUpstream(originId: String?, targetId: String): Boolean =
+        originId == targetId || (originId in setOf("provider-a", "provider-a-alias") && targetId in setOf("provider-a", "provider-a-alias"))
 }
-
-// ============================================================================
-// Deterministic fixture builders for actions
-// ============================================================================
 
 internal const val INTERRUPTED_MESSAGE = "tool execution interrupted before completion"
 
@@ -803,152 +565,45 @@ internal fun buildObservationCommit(kind: ObservationKind): AgentCommit = when (
     ObservationKind.MessageCommit -> StableMessageCommit("progress note")
 }
 
-internal fun buildMainTrackBatch(
-    kind: MainTrackBatchKind,
-    revertClock: Long,
-    settings: KodexAgentSettings?,
-): List<AgentCommit> = when (kind) {
+internal fun buildMainTrackBatch(kind: MainTrackBatchKind, revertClock: Long, settings: KodexAgentSettings?): List<AgentCommit> = when (kind) {
     is MainTrackBatchKind.UserText -> listOf(StableUserMessage(listOf(ContentItem.InputText("user-${kind.tag}"))))
-    is MainTrackBatchKind.AssistantCommentary -> listOf(
-        StableAssistantMessage(listOf(ContentItem.OutputText("commentary-${kind.tag}")), phase = MessagePhase.Commentary),
-    )
-    is MainTrackBatchKind.AssistantFinal -> listOf(
-        StableAssistantMessage(listOf(ContentItem.OutputText("final-${kind.tag}")), phase = MessagePhase.FinalAnswer),
-    )
+    is MainTrackBatchKind.AssistantCommentary -> listOf(StableAssistantMessage(listOf(ContentItem.OutputText("commentary-${kind.tag}")), phase = MessagePhase.Commentary))
+    is MainTrackBatchKind.AssistantFinal -> listOf(StableAssistantMessage(listOf(ContentItem.OutputText("final-${kind.tag}")), phase = MessagePhase.FinalAnswer))
     is MainTrackBatchKind.TurnAborted -> listOf(StableTurnAborted(TurnAbortReason.Cancelled, "aborted-${kind.tag}"))
-    is MainTrackBatchKind.SubagentCreated -> listOf(
-        StableSubagentCreatedEvent(
-            childAgentId = AgentId(100 + kind.tag),
-            childName = "child-${kind.tag}",
-            prompt = "work-${kind.tag}",
-        ),
-    )
-    is MainTrackBatchKind.PlanUpdate -> listOf(
-        StablePlanUpdate(
-            callId = "plan-${kind.tag}",
-            arguments = UpdatePlanArgs(
-                explanation = "step-${kind.tag}",
-                plan = listOf(PlanItemArg("task-${kind.tag}", StepStatus.InProgress)),
-            ),
-        ),
-    )
+    is MainTrackBatchKind.SubagentCreated -> listOf(StableSubagentCreatedEvent(AgentId(100 + kind.tag), "child-${kind.tag}", "work-${kind.tag}"))
+    is MainTrackBatchKind.PlanUpdate -> listOf(StablePlanUpdate("plan-${kind.tag}", arguments = UpdatePlanArgs("step-${kind.tag}", listOf(PlanItemArg("task-${kind.tag}", StepStatus.InProgress)))))
     is MainTrackBatchKind.UserWithContinuation -> {
         val cursor = when (val runner = settings?.runner) {
-            is AgentRunnerSettings.Responses -> ContinuationCursor.Responses(
-                providerId = runner.providerConfig.providerId,
-                model = runner.providerConfig.model,
-                cwd = settings.cwd,
-                turnState = "ts-${kind.tag}",
-                previousResponseId = "resp-${kind.tag}",
-            )
-            is AgentRunnerSettings.Acp -> ContinuationCursor.Acp(
-                clientConfigId = runner.providerConfig.clientConfigId,
-                cwd = settings.cwd,
-                externalSessionId = "acp-session-${kind.tag}",
-            )
-            null -> ContinuationCursor.Responses(
-                providerId = ProviderAConfig.providerId,
-                model = ProviderAConfig.model,
-                cwd = CwdA,
-                turnState = "ts-${kind.tag}",
-                previousResponseId = "resp-${kind.tag}",
-            )
+            is AgentRunnerSettings.Responses -> ContinuationCursor.Responses(runner.providerConfig.providerId, runner.providerConfig.model, settings.cwd, "ts-${kind.tag}", "resp-${kind.tag}")
+            is AgentRunnerSettings.Acp -> ContinuationCursor.Acp(runner.providerConfig.clientConfigId, settings.cwd, "acp-session-${kind.tag}")
+            null -> ContinuationCursor.Responses(ProviderAConfig.providerId, ProviderAConfig.model, CwdA, "ts-${kind.tag}", "resp-${kind.tag}")
         }
-        listOf(
-            StableUserMessage(listOf(ContentItem.InputText("user-cont-${kind.tag}"))),
-            StableContinuation(cursor, revertClock),
-            LlmRequestMeta.Usage(64L),
-        )
+        listOf(StableUserMessage(listOf(ContentItem.InputText("user-cont-${kind.tag}"))), StableContinuation(cursor, revertClock), LlmRequestMeta.Usage(64L))
     }
-    is MainTrackBatchKind.MultiRowUserAndObservation -> listOf(
-        StableUserMessage(listOf(ContentItem.InputText("multi-${kind.tag}"))),
-        StableRetry(1, "multi-retry-${kind.tag}"),
-        LlmRequestMeta.Usage(96L),
-    )
-    is MainTrackBatchKind.PendingTwoTools -> listOf(
-        UnstableSnapshot(listOf(oraclePendingReadMedia(kind.tag1), oraclePendingReadMedia(kind.tag2))),
-    )
-    is MainTrackBatchKind.PendingMixed -> listOf(
-        UnstableSnapshot(listOf(oraclePendingReadMedia(kind.toolTag), oraclePendingAwait(kind.awaitTag), oracleSpawnAwait(kind.awaitTag))),
-    )
-    is MainTrackBatchKind.PendingAwaitOnly -> listOf(
-        UnstableSnapshot(listOf(oraclePendingAwait(kind.awaitTag), oracleSpawnAwait(kind.awaitTag))),
-    )
-    is MainTrackBatchKind.CompactionNative -> listOf(
-        StableContextCompaction(
-            encryptedContent = "opaque-native-${kind.tag}",
-            retainedItems = listOf(StableUserMessage(listOf(ContentItem.InputText("retained-${kind.tag}")))),
-        ),
-        StableContinuationInvalid("compaction"),
-    )
-    is MainTrackBatchKind.CompactionSummary -> listOf(
-        StableSummaryCompaction(
-            summary = "summary-${kind.tag}",
-            retainedItems = listOf(StableUserMessage(listOf(ContentItem.InputText("retained-${kind.tag}")))),
-        ),
-        StableContinuationInvalid("compaction_summary"),
-    )
-    is MainTrackBatchKind.LegacyDirtyErrorWithPending -> listOf(
-        UnstableSnapshot(listOf(oraclePendingReadMedia(kind.toolTag))),
-        StableError("dirty-error-${kind.errorTag}"),
-    )
+    is MainTrackBatchKind.MultiRowUserAndObservation -> listOf(StableUserMessage(listOf(ContentItem.InputText("multi-${kind.tag}"))), StableRetry(1, "multi-retry-${kind.tag}"), LlmRequestMeta.Usage(96L))
+    is MainTrackBatchKind.PendingTwoTools -> listOf(UnstableSnapshot(listOf(oraclePendingReadMedia(kind.tag1), oraclePendingReadMedia(kind.tag2))))
+    is MainTrackBatchKind.PendingMixed -> listOf(UnstableSnapshot(listOf(oraclePendingReadMedia(kind.toolTag), oraclePendingAwait(kind.awaitTag), oracleSpawnAwait(kind.awaitTag))))
+    is MainTrackBatchKind.PendingAwaitOnly -> listOf(UnstableSnapshot(listOf(oraclePendingAwait(kind.awaitTag), oracleSpawnAwait(kind.awaitTag))))
+    is MainTrackBatchKind.CompactionNative -> listOf(StableContextCompaction(encryptedContent = "opaque-native-${kind.tag}", retainedItems = listOf(StableUserMessage(listOf(ContentItem.InputText("retained-${kind.tag}"))))), StableContinuationInvalid("compaction"))
+    is MainTrackBatchKind.CompactionSummary -> listOf(StableSummaryCompaction(summary = "summary-${kind.tag}", retainedItems = listOf(StableUserMessage(listOf(ContentItem.InputText("retained-${kind.tag}"))))), StableContinuationInvalid("compaction_summary"))
+    is MainTrackBatchKind.LegacyDirtyErrorWithPending -> listOf(UnstableSnapshot(listOf(oraclePendingReadMedia(kind.toolTag))), StableError("dirty-error-${kind.errorTag}"))
     MainTrackBatchKind.ReinitializeSettings -> listOf(OracleInitialSettings, LlmRequestMeta.Initialization(0L))
 }
 
 internal fun buildSwitchRequest(kind: SwitchTargetKind, currentClock: RevertClock): SwitchLlmRequest = when (kind) {
-    SwitchTargetKind.ResponsesSameBindingReasoning -> SwitchLlmRequest(
-        cwd = CwdA,
-        providerConfig = ProviderAConfig.copy(reasoningEffort = ReasoningEffort.High, serviceTier = ServiceTier.Fast),
-        expectedRevertClock = currentClock,
-    )
-    SwitchTargetKind.ResponsesAltModel -> SwitchLlmRequest(
-        cwd = CwdA,
-        providerConfig = ProviderAAltModelConfig,
-        expectedRevertClock = currentClock,
-    )
-    SwitchTargetKind.ResponsesSameUpstreamAlias -> SwitchLlmRequest(
-        cwd = CwdA,
-        providerConfig = ProviderAAliasConfig,
-        expectedRevertClock = currentClock,
-    )
-    SwitchTargetKind.ResponsesOtherUpstream -> SwitchLlmRequest(
-        cwd = CwdA,
-        providerConfig = ProviderBConfig,
-        expectedRevertClock = currentClock,
-    )
-    SwitchTargetKind.ResponsesProviderA -> SwitchLlmRequest(
-        cwd = CwdA,
-        providerConfig = ProviderAConfig,
-        expectedRevertClock = currentClock,
-    )
-    SwitchTargetKind.ResponsesDifferentCwd -> SwitchLlmRequest(
-        cwd = CwdB,
-        providerConfig = ProviderAConfig,
-        expectedRevertClock = currentClock,
-    )
-    SwitchTargetKind.Acp1 -> SwitchLlmRequest(
-        cwd = CwdA,
-        providerConfig = AcpConfig1,
-        expectedRevertClock = currentClock,
-    )
-    SwitchTargetKind.Acp2 -> SwitchLlmRequest(
-        cwd = CwdB,
-        providerConfig = AcpConfig2,
-        expectedRevertClock = currentClock,
-    )
-    SwitchTargetKind.StaleEpochAcp -> SwitchLlmRequest(
-        cwd = CwdA,
-        providerConfig = AcpConfig1,
-        expectedRevertClock = RevertClock(currentClock.value + 1L),
-    )
+    SwitchTargetKind.ResponsesSameBindingReasoning -> SwitchLlmRequest(CwdA, ProviderAConfig.copy(reasoningEffort = ReasoningEffort.High, serviceTier = ServiceTier.Fast), currentClock)
+    SwitchTargetKind.ResponsesAltModel -> SwitchLlmRequest(CwdA, ProviderAAltModelConfig, currentClock)
+    SwitchTargetKind.ResponsesSameUpstreamAlias -> SwitchLlmRequest(CwdA, ProviderAAliasConfig, currentClock)
+    SwitchTargetKind.ResponsesOtherUpstream -> SwitchLlmRequest(CwdA, ProviderBConfig, currentClock)
+    SwitchTargetKind.ResponsesProviderA -> SwitchLlmRequest(CwdA, ProviderAConfig, currentClock)
+    SwitchTargetKind.ResponsesDifferentCwd -> SwitchLlmRequest(CwdB, ProviderAConfig, currentClock)
+    SwitchTargetKind.Acp1 -> SwitchLlmRequest(CwdA, AcpConfig1, currentClock)
+    SwitchTargetKind.Acp2 -> SwitchLlmRequest(CwdB, AcpConfig2, currentClock)
+    SwitchTargetKind.StaleEpochAcp -> SwitchLlmRequest(CwdA, AcpConfig1, RevertClock(currentClock.value + 1L))
 }
 
 internal fun buildControl(commandId: String, kind: ControlKind, epoch: RevertClock): TurnControl = when (kind) {
-    ControlKind.Steer -> TurnControl.Steer(
-        commandId = commandId,
-        targetEpoch = epoch,
-        events = listOf(StableUserMessage(listOf(ContentItem.InputText("steer-$commandId")))),
-    )
+    ControlKind.Steer -> TurnControl.Steer(commandId, epoch, listOf(StableUserMessage(listOf(ContentItem.InputText("steer-$commandId")))))
     ControlKind.AwaitTimeout -> TurnControl.AwaitTimeout(commandId, epoch, callId = "await-$commandId")
     ControlKind.Resume -> TurnControl.Resume(commandId = commandId, targetEpoch = epoch)
     ControlKind.Compact -> TurnControl.Compact(commandId = commandId, targetEpoch = epoch)
@@ -962,47 +617,18 @@ internal fun resolveRevertIndex(target: RevertTarget, headIndex: Int): Int = whe
     RevertTarget.HeadNoOp -> headIndex.coerceAtLeast(-1)
 }
 
-internal fun oraclePendingReadMedia(tag: Int) = PendingReadMedia(
-    callId = "media-$tag",
-    itemId = ResponseItemId("item-media-$tag"),
-    arguments = ReadMediaToolArguments(path = "img-$tag.png"),
-)
-
-internal fun oraclePendingServerToolSearch(tag: Int) = PendingServerToolSearch(
-    call = ResponseItem.ServerToolSearchCall(
-        id = ResponseItemId("item-search-$tag"),
-        arguments = JsonObject(emptyMap()),
-    ),
-)
-
+internal fun oraclePendingReadMedia(tag: Int) = PendingReadMedia("media-$tag", ResponseItemId("item-media-$tag"), ReadMediaToolArguments(path = "img-$tag.png"))
+internal fun oraclePendingServerToolSearch(tag: Int) = PendingServerToolSearch(ResponseItem.ServerToolSearchCall(id = ResponseItemId("item-search-$tag"), arguments = JsonObject(emptyMap())))
 internal fun oracleCompletedTool(pending: PendingReadMedia) = StableReadMedia(
-    callId = pending.callId,
-    itemId = pending.itemId,
-    arguments = pending.arguments,
-    result = StableReadMediaResult.Success(
-        ReadMediaToolOutput(imageUrl = "data:image/png;base64,ok-${pending.callId}", detail = MediaDetail.High),
-    ),
+    pending.callId, pending.itemId, pending.arguments, StableReadMediaResult.Success(ReadMediaToolOutput("data:image/png;base64,ok-${pending.callId}", MediaDetail.High)),
 )
-
 internal fun oraclePendingAwait(tag: Int) = PendingAwait(
-    callId = "await-$tag",
-    itemId = ResponseItemId("item-await-$tag"),
-    arguments = AwaitEventArguments(message = "wait-$tag", timeoutSeconds = 10),
-    timeoutAt = Instant.fromEpochSeconds(OracleTimestamp.epochSeconds + 10),
+    "await-$tag", ResponseItemId("item-await-$tag"), AwaitEventArguments("wait-$tag", 10), Instant.fromEpochSeconds(OracleTimestamp.epochSeconds + 10),
 )
-
 internal fun oracleSpawnAwait(tag: Int) = PendingSpawnTerminalAwait(
-    callId = "spawn-$tag",
-    arguments = SpawnTerminalArguments(cmd = "pwd", name = "spawn-$tag", timeout = 5),
-    terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
-    startedAt = OracleTimestamp,
+    callId = "spawn-$tag", arguments = SpawnTerminalArguments(cmd = "pwd", name = "spawn-$tag", timeout = 5),
+    terminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"), startedAt = OracleTimestamp,
     timeoutAt = Instant.fromEpochSeconds(OracleTimestamp.epochSeconds + 5),
 )
-
-internal fun oracleAskQuestions(id: Int) = RequestUserInputArgs(
-    listOf(RequestUserInputQuestion(id = "q-$id", header = "Q$id", question = "Proceed with $id?")),
-)
-
-internal fun oracleAskResponse(id: Int) = RequestUserInputResponse(
-    mapOf("q-$id" to RequestUserInputAnswer(answers = listOf("yes-$id"))),
-)
+internal fun oracleAskQuestions(id: Int) = RequestUserInputArgs(listOf(RequestUserInputQuestion("q-$id", "Q$id", "Proceed with $id?")))
+internal fun oracleAskResponse(id: Int) = RequestUserInputResponse(mapOf("q-$id" to RequestUserInputAnswer(answers = listOf("yes-$id"))))

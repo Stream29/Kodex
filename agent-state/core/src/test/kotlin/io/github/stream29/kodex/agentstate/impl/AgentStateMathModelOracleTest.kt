@@ -2,27 +2,34 @@ package io.github.stream29.kodex.agentstate.impl
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstate.contract.AgentState
 import io.github.stream29.kodex.agentstate.contract.errorPredecessorAt
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitTrack
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
-import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
-import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
-import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.utils.testmodeldsl.stateMachineSuite
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 private val OracleSeeds: List<Long> = (0L until 100L).toList()
+
+private val XaInvariants: List<suspend (XaOracleModel, XaSut) -> Unit> = listOf(
+    ::assertInv01FrontierTracksAndGroupCounts,
+    ::assertInv02OrderedActiveWindowAndSwitchNoMutation,
+    ::assertInv03PendingIdentityOrderSettingsAndContinuation,
+    ::assertInv04RejectionCategoryOutcomeAndAsks,
+    ::assertInv05PhasePartitionAndIndependentTrackErasure,
+    ::assertInv06StaleTurnClockFence,
+    ::assertInv07ControlsAndTurnState,
+)
 
 val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.Concurrent }) {
     stateMachineSuite(
@@ -34,18 +41,28 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
         applySut = { sut, action -> sut.apply(action) },
         observeModel = XaOracleModel::observe,
         observeSut = { sut -> sut.observe() },
-        invariants = listOf(
-            ::assertFiveTrackAndFrontierInvariants,
-            ::assertEightStatePartitionAndTrackErasureInvariance,
-            ::assertStaleTurnClockFenceEvenWhenMainTrackUnchanged,
-            ::assertSwitchLlmPreservesWindowAndNeverCompacts,
-            ::assertSafePointAndControlQueueInvariants,
-        ),
+        invariants = XaInvariants,
         edgeCases = xaNamedEdgeCases(),
         seeds = OracleSeeds,
         seedOverride = System.getenv("KODEX_TEST_SEED")?.toLong(),
         closeSut = { sut -> sut.close() },
     )
+
+    test("independent commit-to-track vector agrees with production AgentCommitType.track") {
+        val vectors = independentTrackVectors()
+        assertEquals(TrackKind.entries.toSet(), vectors.map { it.second }.toSet())
+        for ((commit, expectedTrack) in vectors) {
+            assertEquals(expectedTrack, classifyTrack(commit), "Independent classifier drifted on ${commit::class.simpleName}")
+            val expectedProd = when (expectedTrack) {
+                TrackKind.HState -> AgentCommitTrack.State
+                TrackKind.HMeta -> AgentCommitTrack.Meta
+                TrackKind.P -> AgentCommitTrack.Pending
+                TrackKind.A -> AgentCommitTrack.AskUser
+                TrackKind.O -> AgentCommitTrack.Observation
+            }
+            assertEquals(expectedProd, commit.commitType.track, "Production track drifted for ${commit.commitType}")
+        }
+    }
 
     test("oracle detects broken turn_clock fence mutant and shrinks to minimal counterexample") {
         val noisyTrace = listOf(
@@ -103,6 +120,25 @@ val agentStateMathModelOracleTest by testSuite(compartment = { TestCompartment.C
             assertEquals(XaAction.SafePointStep, minimal.last())
         }
     }
+
+    test("oracle catches equal-length active-window reorder via INV-02 even when coarse observation agrees") {
+        val noisyTrace = listOf(
+            XaAction.BeginTurn,
+            XaAction.CommitObservationOnly(ObservationKind.Retry),
+            XaAction.CommitMainTrack(MainTrackBatchKind.UserText(1)),
+            XaAction.CommitObservationOnly(ObservationKind.Usage),
+            XaAction.CommitMainTrack(MainTrackBatchKind.AssistantFinal(2)),
+        )
+        val (minimal, failure) = shrinkMutantFailure(noisyTrace, MutantKind.EqualLengthWindowReorder)
+        assertTrue("[INV-02 ordered-active-window]" in failure.message.orEmpty(), "Unexpected failure: ${failure.message}")
+        assertEquals(
+            listOf(
+                XaAction.CommitMainTrack(MainTrackBatchKind.UserText(1)),
+                XaAction.CommitMainTrack(MainTrackBatchKind.AssistantFinal(2)),
+            ),
+            minimal,
+        )
+    }
 }
 
 private fun xaNamedEdgeCases(): Map<String, List<XaAction>> = mapOf(
@@ -113,7 +149,7 @@ private fun xaNamedEdgeCases(): Map<String, List<XaAction>> = mapOf(
         XaAction.CreateAskUser(AskUserDeliveryMode.SteerTurn),
         XaAction.AnswerAskUser(slot = 0, expectWaitForAnswer = true),
         XaAction.AnswerAskUser(slot = 1, expectWaitForAnswer = false),
-        XaAction.AnswerAskUser(slot = 0, expectWaitForAnswer = true), // duplicate answer rejected
+        XaAction.AnswerAskUser(slot = 0, expectWaitForAnswer = true),
         XaAction.CommitMainTrack(MainTrackBatchKind.AssistantFinal(2)),
     ),
     "single AskUser cancellation is terminal and leaves the main frontier unchanged" to listOf(
@@ -121,15 +157,15 @@ private fun xaNamedEdgeCases(): Map<String, List<XaAction>> = mapOf(
         XaAction.CommitMainTrack(MainTrackBatchKind.UserText(1)),
         XaAction.CreateAskUser(AskUserDeliveryMode.SteerTurn),
         XaAction.CreateAskUser(AskUserDeliveryMode.SynchronousCli),
-        XaAction.CancelAskUser(slot = 3, AskUserCancellationReason.WaiterDisconnected), // missing
+        XaAction.CancelAskUser(slot = 3, AskUserCancellationReason.WaiterDisconnected),
         XaAction.CancelAskUser(slot = 0, AskUserCancellationReason.WaiterDisconnected),
-        XaAction.CancelAskUser(slot = 0, AskUserCancellationReason.AgentCompleted), // cannot change the reason
-        XaAction.AnswerAskUser(slot = 0, expectWaitForAnswer = false), // rejected without a wakeup
+        XaAction.CancelAskUser(slot = 0, AskUserCancellationReason.AgentCompleted),
+        XaAction.AnswerAskUser(slot = 0, expectWaitForAnswer = false),
         XaAction.AnswerAskUser(slot = 1, expectWaitForAnswer = true),
-        XaAction.CancelAskUser(slot = 1, AskUserCancellationReason.AgentCompleted), // already answered
+        XaAction.CancelAskUser(slot = 1, AskUserCancellationReason.AgentCompleted),
     ),
     "batch AskUser cancellation closes only pending entries in a single snapshot" to listOf(
-        XaAction.CancelPendingAskUsers(AskUserCancellationReason.AgentCompleted), // empty snapshot
+        XaAction.CancelPendingAskUsers(AskUserCancellationReason.AgentCompleted),
         XaAction.CreateAskUser(AskUserDeliveryMode.SynchronousCli),
         XaAction.AnswerAskUser(slot = 0, expectWaitForAnswer = true),
         XaAction.CreateAskUser(AskUserDeliveryMode.SteerTurn),
@@ -137,102 +173,95 @@ private fun xaNamedEdgeCases(): Map<String, List<XaAction>> = mapOf(
         XaAction.CreateAskUser(AskUserDeliveryMode.SynchronousCli),
         XaAction.CreateAskUser(AskUserDeliveryMode.SteerTurn),
         XaAction.CancelPendingAskUsers(AskUserCancellationReason.AgentCompleted),
-        XaAction.CancelPendingAskUsers(AskUserCancellationReason.WaiterDisconnected), // already closed
+        XaAction.CancelPendingAskUsers(AskUserCancellationReason.WaiterDisconnected),
         XaAction.AnswerAskUser(slot = 2, expectWaitForAnswer = true),
-        XaAction.AnswerAskUser(slot = 3, expectWaitForAnswer = false), // rejected without a wakeup
+        XaAction.AnswerAskUser(slot = 3, expectWaitForAnswer = false),
     ),
     "all 8 durable phases plus H_meta and O noise" to listOf(
         XaAction.BeginTurn,
         XaAction.CommitObservationOnly(ObservationKind.Retry),
-        XaAction.CommitMainTrack(MainTrackBatchKind.SubagentCreated(1)), // still Empty
-        XaAction.CommitMainTrack(MainTrackBatchKind.UserText(2)), // UserMessage
-        XaAction.CommitObservationOnly(ObservationKind.MessageCommit), // still UserMessage, no main-track advance
-        XaAction.CommitMainTrack(MainTrackBatchKind.AssistantCommentary(3)), // AssistantCommentary
-        XaAction.CommitMainTrack(MainTrackBatchKind.AssistantFinal(4)), // AssistantFinal
-        XaAction.CommitMainTrack(MainTrackBatchKind.PendingMixed(5, 6)), // ToolPending
-        XaAction.ClearPending(includeAwaits = false), // AwaitPending
-        XaAction.CommitObservationOnly(ObservationKind.MessageCommit), // still awaiting both records
-        XaAction.ClearPending(includeAwaits = true), // ToolCompleted
-        XaAction.CommitMainTrack(MainTrackBatchKind.CompactionSummary(7)), // Compacted
-        XaAction.CommitObservationOnly(ObservationKind.Error), // Error
+        XaAction.CommitMainTrack(MainTrackBatchKind.SubagentCreated(1)),
+        XaAction.CommitMainTrack(MainTrackBatchKind.UserText(2)),
+        XaAction.CommitObservationOnly(ObservationKind.MessageCommit),
+        XaAction.CommitMainTrack(MainTrackBatchKind.AssistantCommentary(3)),
+        XaAction.CommitMainTrack(MainTrackBatchKind.AssistantFinal(4)),
+        XaAction.CommitMainTrack(MainTrackBatchKind.PendingMixed(5, 6)),
+        XaAction.ClearPending(includeAwaits = false),
+        XaAction.CommitObservationOnly(ObservationKind.MessageCommit),
+        XaAction.ClearPending(includeAwaits = true),
+        XaAction.CommitMainTrack(MainTrackBatchKind.CompactionSummary(7)),
+        XaAction.CommitObservationOnly(ObservationKind.Error),
     ),
     "Error and pending pIdx > sIdx precedence: Resume(Error)->addPending, orphan empty snapshot re-exposes Error, v8 dirty prefix rewind, single-tx failActiveTurn" to listOf(
         XaAction.BeginTurn,
         XaAction.CommitMainTrack(MainTrackBatchKind.UserText(1)),
-        // v8 dirty prefix: pending before Error (pIdx < sIdx) and same-index [P, Error] (pIdx == sIdx) keep Error dominant.
         XaAction.CommitMainTrack(MainTrackBatchKind.PendingTwoTools(2, 3)),
-        XaAction.CommitObservationOnly(ObservationKind.Error), // Error dominates dirty P
-        XaAction.CommitMainTrack(MainTrackBatchKind.LegacyDirtyErrorWithPending(4, 5)), // same-index pIdx == sIdx -> Error
-        // Single-transaction failActiveTurn clears P and writes StableError together.
+        XaAction.CommitObservationOnly(ObservationKind.Error),
+        XaAction.CommitMainTrack(MainTrackBatchKind.LegacyDirtyErrorWithPending(4, 5)),
         XaAction.SingleTransactionFailActiveTurn(6),
-        // Empty pending single-transaction failActiveTurn omits UnstableSnapshot(emptyList()).
         XaAction.SingleTransactionFailActiveTurn(7),
-        // Resume(Error) -> addPending (pIdx > sIdx) immediately leaves Error.
         XaAction.AddPendingOverCurrent(tag = 8, orphan = true),
-        // Clearing stateless orphan pending writes P=[] and re-exposes Error.
         XaAction.ClearPending(includeAwaits = true),
-        // Resume(Error) -> addPending(tool) leaves Error, then single-tx failActiveTurn clears cleanly.
         XaAction.AddPendingOverCurrent(tag = 9, orphan = false),
         XaAction.SingleTransactionFailActiveTurn(10),
-        // Rewinding back into the v8 dirty prefix keeps Error dominant (pIdx <= sIdx).
         XaAction.RevertTo(RevertTarget.Middle),
     ),
     "stale turn_clock fenced even when MainTrackCommitIndex is unchanged" to listOf(
         XaAction.BeginTurn,
         XaAction.CommitMainTrack(MainTrackBatchKind.UserText(1)),
-        XaAction.BeginTurn, // turnClock advances; mainTrackIndex unchanged
+        XaAction.BeginTurn,
         XaAction.AttemptStaleTurnClockWrite,
-        XaAction.CreateAskUser(AskUserDeliveryMode.SynchronousCli), // head advances; mainTrackIndex still unchanged
+        XaAction.CreateAskUser(AskUserDeliveryMode.SynchronousCli),
         XaAction.AttemptStaleTurnClockWrite,
     ),
     "switchLlm exact B-1, B, B+1 budget boundaries without mutating W or compacting" to listOf(
         XaAction.BeginTurn,
         XaAction.CommitMainTrack(MainTrackBatchKind.UserWithContinuation(1)),
         XaAction.CommitMainTrack(MainTrackBatchKind.AssistantFinal(2)),
-        XaAction.SwitchLlm(SwitchTargetKind.ResponsesAltModel, BudgetBoundary.OverByOne), // B+1 -> Rejected, zero mutation
-        XaAction.SwitchLlm(SwitchTargetKind.ResponsesAltModel, BudgetBoundary.Exact), // B -> Applied, W unchanged
-        XaAction.SwitchLlm(SwitchTargetKind.ResponsesSameUpstreamAlias, BudgetBoundary.UnderByOne), // B-1 -> Applied, W unchanged
-        XaAction.SwitchLlm(SwitchTargetKind.ResponsesOtherUpstream, BudgetBoundary.OverByOne), // B+1 -> Rejected
-        XaAction.SwitchLlm(SwitchTargetKind.ResponsesSameBindingReasoning, BudgetBoundary.OverByOne), // same binding reuses K if active or checks budget
+        XaAction.SwitchLlm(SwitchTargetKind.ResponsesAltModel, BudgetBoundary.OverByOne),
+        XaAction.SwitchLlm(SwitchTargetKind.ResponsesAltModel, BudgetBoundary.Exact),
+        XaAction.SwitchLlm(SwitchTargetKind.ResponsesSameUpstreamAlias, BudgetBoundary.UnderByOne),
+        XaAction.SwitchLlm(SwitchTargetKind.ResponsesOtherUpstream, BudgetBoundary.OverByOne),
+        XaAction.SwitchLlm(SwitchTargetKind.ResponsesSameBindingReasoning, BudgetBoundary.OverByOne),
     ),
     "switchLlm rejects unreadable native checkpoint and PendingTools and StaleEpoch" to listOf(
         XaAction.BeginTurn,
         XaAction.CommitMainTrack(MainTrackBatchKind.CompactionNative(1)),
-        XaAction.SwitchLlm(SwitchTargetKind.ResponsesOtherUpstream, BudgetBoundary.Unlimited), // UnreadableNativeCheckpoint
-        XaAction.SwitchLlm(SwitchTargetKind.ResponsesSameUpstreamAlias, BudgetBoundary.Unlimited), // readable same upstream
-        XaAction.SwitchLlm(SwitchTargetKind.StaleEpochAcp, BudgetBoundary.Unlimited), // StaleEpoch
+        XaAction.SwitchLlm(SwitchTargetKind.ResponsesOtherUpstream, BudgetBoundary.Unlimited),
+        XaAction.SwitchLlm(SwitchTargetKind.ResponsesSameUpstreamAlias, BudgetBoundary.Unlimited),
+        XaAction.SwitchLlm(SwitchTargetKind.StaleEpochAcp, BudgetBoundary.Unlimited),
         XaAction.CommitMainTrack(MainTrackBatchKind.PendingMixed(2, 3)),
-        XaAction.SwitchLlm(SwitchTargetKind.Acp1, BudgetBoundary.Unlimited), // PendingTools (ToolPending)
+        XaAction.SwitchLlm(SwitchTargetKind.Acp1, BudgetBoundary.Unlimited),
         XaAction.ClearPending(includeAwaits = false),
-        XaAction.SwitchLlm(SwitchTargetKind.Acp1, BudgetBoundary.Unlimited), // PendingTools (AwaitPending)
+        XaAction.SwitchLlm(SwitchTargetKind.Acp1, BudgetBoundary.Unlimited),
         XaAction.ClearPending(includeAwaits = true),
-        XaAction.SwitchLlm(SwitchTargetKind.Acp1, BudgetBoundary.Unlimited), // Applied
-        XaAction.SwitchLlm(SwitchTargetKind.ResponsesProviderA, BudgetBoundary.Exact), // back to Responses at exact B
+        XaAction.SwitchLlm(SwitchTargetKind.Acp1, BudgetBoundary.Unlimited),
+        XaAction.SwitchLlm(SwitchTargetKind.ResponsesProviderA, BudgetBoundary.Exact),
     ),
     "out-of-order tool completions and mixed multi-row commits" to listOf(
         XaAction.BeginTurn,
         XaAction.CommitMainTrack(MainTrackBatchKind.MultiRowUserAndObservation(1)),
         XaAction.CommitMainTrack(MainTrackBatchKind.PendingTwoTools(2, 3)),
-        XaAction.CompleteToolCall(pickFromBack = true), // complete second first
-        XaAction.CompleteToolCall(pickFromBack = false), // complete remaining first
-        XaAction.CompleteToolCall(pickFromBack = false), // no pending tool -> rejected cleanly
+        XaAction.CompleteToolCall(pickFromBack = true),
+        XaAction.CompleteToolCall(pickFromBack = false),
+        XaAction.CompleteToolCall(pickFromBack = false),
     ),
     "safe-point priority: Cancelling > ToolPending prefix bypass > strict FIFO" to listOf(
         XaAction.BeginTurn,
         XaAction.CommitMainTrack(MainTrackBatchKind.PendingMixed(1, 2)),
         XaAction.EnqueueControl(ControlKind.Steer, EnqueueIdMode.New),
-        XaAction.EnqueueControl(ControlKind.Steer, EnqueueIdMode.SameIdSamePayload), // idempotent dedup
-        XaAction.EnqueueControl(ControlKind.Compact, EnqueueIdMode.SameIdDifferentPayload), // PayloadConflict
+        XaAction.EnqueueControl(ControlKind.Steer, EnqueueIdMode.SameIdSamePayload),
+        XaAction.EnqueueControl(ControlKind.Compact, EnqueueIdMode.SameIdDifferentPayload),
         XaAction.EnqueueControl(ControlKind.Resume, EnqueueIdMode.New),
-        XaAction.SafePointStep, // jumps leading Steer and dequeues Resume ONLY
+        XaAction.SafePointStep,
         XaAction.EnqueueControl(ControlKind.Compact, EnqueueIdMode.New),
         XaAction.EnqueueControl(ControlKind.Resume, EnqueueIdMode.New),
-        XaAction.SafePointStep, // Compact sits between Steer and Resume -> blocked, no jump!
-        XaAction.SignalCancel, // Cancelling preempts all
-        XaAction.SafePointStep, // blocked by Cancelling, FIFO untouched
-        XaAction.BeginTurn, // new lease
+        XaAction.SafePointStep,
+        XaAction.SignalCancel,
+        XaAction.SafePointStep,
+        XaAction.BeginTurn,
         XaAction.ClearPending(includeAwaits = true),
-        XaAction.SafePointStep, // not ToolPending -> strict FIFO pops leading Steer
+        XaAction.SafePointStep,
     ),
     "ToolPending selects the first recovery after an AwaitTimeout/Steer prefix, but never crosses Compact" to listOf(
         XaAction.BeginTurn,
@@ -241,15 +270,15 @@ private fun xaNamedEdgeCases(): Map<String, List<XaAction>> = mapOf(
         XaAction.EnqueueControl(ControlKind.Steer, EnqueueIdMode.New),
         XaAction.EnqueueControl(ControlKind.ClearPending, EnqueueIdMode.New),
         XaAction.EnqueueControl(ControlKind.Resume, EnqueueIdMode.New),
-        XaAction.SafePointStep, // ClearPending first; cannot prefer the later Resume
-        XaAction.SafePointStep, // Resume, still behind the same prefix
-        XaAction.SafePointStep, // prefix only, so nothing dequeues
+        XaAction.SafePointStep,
+        XaAction.SafePointStep,
+        XaAction.SafePointStep,
         XaAction.EnqueueControl(ControlKind.Compact, EnqueueIdMode.New),
         XaAction.EnqueueControl(ControlKind.ClearPending, EnqueueIdMode.New),
-        XaAction.SafePointStep, // Compact blocks ClearPending
-        XaAction.ClearPending(includeAwaits = false), // AwaitPending, bypass no longer applies
-        XaAction.SafePointStep, // FIFO pops AwaitTimeout
-        XaAction.SafePointStep, // FIFO pops Steer
+        XaAction.SafePointStep,
+        XaAction.ClearPending(includeAwaits = false),
+        XaAction.SafePointStep,
+        XaAction.SafePointStep,
     ),
     "revertTo advances revertClock, rewinds all tracks, and prunes stale epoch controls" to listOf(
         XaAction.BeginTurn,
@@ -258,155 +287,150 @@ private fun xaNamedEdgeCases(): Map<String, List<XaAction>> = mapOf(
         XaAction.EnqueueControl(ControlKind.Steer, EnqueueIdMode.New),
         XaAction.EnqueueControl(ControlKind.Resume, EnqueueIdMode.New),
         XaAction.RevertTo(RevertTarget.InitialSettings),
-        XaAction.RevertTo(RevertTarget.HeadNoOp), // no-op still bumps revertClock
-        XaAction.RevertTo(RevertTarget.Empty), // headIndex = -1
-        XaAction.SwitchLlm(SwitchTargetKind.Acp1, BudgetBoundary.Unlimited), // Rejected(InvalidState)
+        XaAction.RevertTo(RevertTarget.HeadNoOp),
+        XaAction.RevertTo(RevertTarget.Empty),
+        XaAction.SwitchLlm(SwitchTargetKind.Acp1, BudgetBoundary.Unlimited),
         XaAction.CommitMainTrack(MainTrackBatchKind.ReinitializeSettings),
-        XaAction.SwitchLlm(SwitchTargetKind.Acp1, BudgetBoundary.Unlimited), // Applied
+        XaAction.SwitchLlm(SwitchTargetKind.Acp1, BudgetBoundary.Unlimited),
     ),
 )
 
 // ============================================================================
-// Per-step mathematical model invariants
+// Per-step numbered invariants over the shared single-capture XaDetailedSnapshot
 // ============================================================================
 
-private suspend fun assertFiveTrackAndFrontierInvariants(model: XaOracleModel, sut: XaSut) {
-    val head = sut.storage.currentHead()
-    val frontier = sut.storage.currentMainTrackFrontier()
-    assertEquals(RevertClock(model.revertClock), head.revertClock, "revertClock mismatch")
-    assertEquals(model.headIndex, head.headIndex, "headIndex mismatch")
-    assertEquals(RevertClock(model.revertClock), frontier.revertClock, "frontier.revertClock mismatch")
-    assertEquals(TurnClock(model.turnClock), frontier.turnClock, "frontier.turnClock mismatch")
-    assertEquals(model.mainTrackIndex, frontier.mainTrackIndex, "frontier.mainTrackIndex mismatch")
-    assertTrue(frontier.mainTrackIndex <= head.headIndex, "MainTrackCommitIndex must never exceed HeadIndex")
+private suspend fun assertInv01FrontierTracksAndGroupCounts(model: XaOracleModel, sut: XaSut) {
+    val expected = model.detailedSnapshot()
+    val actual = sut.requireSnapshot()
+    assertEquals(RevertClock(model.revertClock), actual.head.revertClock, "[INV-01 frontier-and-tracks] revertClock mismatch")
+    assertEquals(model.headIndex, actual.head.headIndex, "[INV-01 frontier-and-tracks] headIndex mismatch")
+    assertEquals(RevertClock(model.revertClock), actual.frontier.revertClock, "[INV-01 frontier-and-tracks] frontier.revertClock mismatch")
+    assertEquals(TurnClock(model.turnClock), actual.frontier.turnClock, "[INV-01 frontier-and-tracks] frontier.turnClock mismatch")
+    assertEquals(model.mainTrackIndex, actual.frontier.mainTrackIndex, "[INV-01 frontier-and-tracks] frontier.mainTrackIndex mismatch")
+    assertTrue(actual.frontier.mainTrackIndex <= actual.head.headIndex, "[INV-01 frontier-and-tracks] mainTrackIndex > headIndex")
+    assertEquals(expected.groupRowCounts, actual.groupRowCounts, "[INV-01 frontier-and-tracks] written group count/layout mismatch")
 
-    // Ask-user writes and progress notes advance HeadIndex without advancing the main frontier.
     when (model.lastAction) {
         XaAction.CommitObservationOnly(ObservationKind.MessageCommit) -> {
-            assertEquals(model.previousHeadIndex + 1, head.headIndex)
-            assertEquals(model.previousMainTrackIndex, frontier.mainTrackIndex)
+            assertEquals(model.previousHeadIndex + 1, actual.head.headIndex, "[INV-01 frontier-and-tracks] MessageCommit head delta")
+            assertEquals(model.previousMainTrackIndex, actual.frontier.mainTrackIndex, "[INV-01 frontier-and-tracks] MessageCommit main delta")
         }
         is XaAction.CreateAskUser -> {
-            assertEquals(model.previousHeadIndex + 1, head.headIndex, "CreateAskUser must advance HeadIndex by 1")
-            assertEquals(model.previousMainTrackIndex, frontier.mainTrackIndex, "CreateAskUser must not advance MainTrackCommitIndex")
+            assertEquals(model.previousHeadIndex + 1, actual.head.headIndex, "[INV-01 frontier-and-tracks] CreateAskUser head delta")
+            assertEquals(model.previousMainTrackIndex, actual.frontier.mainTrackIndex, "[INV-01 frontier-and-tracks] CreateAskUser main delta")
         }
         is XaAction.AnswerAskUser -> {
-            if (model.lastOutcome.startsWith("ask_answered:")) {
-                assertEquals(model.previousHeadIndex + 1, head.headIndex, "AnswerAskUser must advance HeadIndex by 1")
-                assertEquals(model.previousMainTrackIndex, frontier.mainTrackIndex, "AnswerAskUser must not advance MainTrackCommitIndex")
-            } else {
-                assertEquals(model.previousHeadIndex, head.headIndex, "Rejected AnswerAskUser must not advance HeadIndex")
-                assertEquals(model.previousMainTrackIndex, frontier.mainTrackIndex, "Rejected AnswerAskUser must not advance MainTrackCommitIndex")
-            }
-            assertEquals(model.steerTurnWakeupCount, sut.steerTurnWakeupCount, "SteerTurn wakeup accounting mismatch")
+            val delta = if (model.lastOutcome.startsWith("ask_answered:")) 1 else 0
+            assertEquals(model.previousHeadIndex + delta, actual.head.headIndex, "[INV-01 frontier-and-tracks] AnswerAskUser head delta")
+            assertEquals(model.previousMainTrackIndex, actual.frontier.mainTrackIndex, "[INV-01 frontier-and-tracks] AnswerAskUser main delta")
+            assertEquals(model.steerTurnWakeupCount, sut.steerTurnWakeupCount, "[INV-01 frontier-and-tracks] SteerTurn wakeup mismatch")
         }
         is XaAction.CancelAskUser, is XaAction.CancelPendingAskUsers -> {
-            val commits = if (model.cancelledByAction.isEmpty()) 0 else 1
-            assertEquals(model.previousHeadIndex + commits, head.headIndex, "Cancellation appends a snapshot only when it closes an entry")
-            assertEquals(model.previousMainTrackIndex, frontier.mainTrackIndex, "Cancellation must not move the main track")
-            assertEquals(model.steerTurnWakeupCount, sut.steerTurnWakeupCount, "Cancellation must not wake a SteerTurn")
+            val delta = if (model.cancelledByAction.isEmpty()) 0 else 1
+            assertEquals(model.previousHeadIndex + delta, actual.head.headIndex, "[INV-01 frontier-and-tracks] CancelAsk head delta")
+            assertEquals(model.previousMainTrackIndex, actual.frontier.mainTrackIndex, "[INV-01 frontier-and-tracks] CancelAsk main delta")
+            assertEquals(model.steerTurnWakeupCount, sut.steerTurnWakeupCount, "[INV-01 frontier-and-tracks] CancelAsk SteerTurn wakeup")
         }
         else -> Unit
     }
 }
 
-private suspend fun assertEightStatePartitionAndTrackErasureInvariance(model: XaOracleModel, sut: XaSut) {
-    val head = sut.storage.currentHead()
-    val allRows = if (head.headIndex >= 0) {
-        sut.storage.getCommitsIn(0..head.headIndex, AgentCommitType.All, head.revertClock)
-    } else {
-        emptyList()
+private suspend fun assertInv02OrderedActiveWindowAndSwitchNoMutation(model: XaOracleModel, sut: XaSut) {
+    val expected = model.detailedSnapshot()
+    val actual = sut.requireSnapshot()
+    assertEquals(expected.activeWindow, actual.activeWindow, "[INV-02 ordered-active-window] Active window content/order diverged")
+
+    val action = model.lastAction as? XaAction.SwitchLlm ?: return
+    assertEquals(model.previousWindow, actual.activeWindow, "[INV-02 ordered-active-window] switchLlm($action) mutated W")
+    val checkpointCountNow = actual.allRows.count {
+        it.commit is StableContextCompaction || it.commit is StableSummaryCompaction
     }
-    // Strip H_meta, O, and A tracks completely to prove getStateAt depends strictly on (H_state, P).
-    val strippedRows = allRows.filter {
-        it.commit.commitType.track == AgentCommitTrack.State || it.commit.commitType.track == AgentCommitTrack.Pending
+    assertEquals(model.previousCheckpointCount, checkpointCountNow, "[INV-02 ordered-active-window] switchLlm($action) implicitly compacted")
+}
+
+private suspend fun assertInv03PendingIdentityOrderSettingsAndContinuation(model: XaOracleModel, sut: XaSut) {
+    val expected = model.detailedSnapshot()
+    val actual = sut.requireSnapshot()
+    assertEquals(expected.pendingRecords, actual.pendingRecords, "[INV-03 pending-identity-and-order] pending records diverged")
+    assertEquals(expected.phaseAtMain, actual.phaseAtMain, "[INV-03 pending-identity-and-order] phaseAtMain diverged")
+    assertEquals(expected.phaseAtHead, actual.phaseAtHead, "[INV-03 pending-identity-and-order] phaseAtHead diverged")
+    assertEquals(expected.activeSettings, actual.activeSettings, "[INV-03 pending-identity-and-order] activeSettings diverged")
+    assertEquals(expected.activeContinuation, actual.activeContinuation, "[INV-03 pending-identity-and-order] activeContinuation diverged")
+}
+
+private suspend fun assertInv04RejectionCategoryOutcomeAndAsks(model: XaOracleModel, sut: XaSut) {
+    val expected = model.detailedSnapshot()
+    val actual = sut.requireSnapshot()
+    assertEquals(expected.lastRejectionCategory, actual.lastRejectionCategory, "[INV-04 rejection-category-and-outcome] rejection category mismatch")
+    assertEquals(expected.lastOutcome, actual.lastOutcome, "[INV-04 rejection-category-and-outcome] lastOutcome mismatch")
+    assertEquals(expected.askUsers, actual.askUsers, "[INV-04 rejection-category-and-outcome] askUsers mismatch")
+    assertEquals(expected.cancelledByAction, actual.cancelledByAction, "[INV-04 rejection-category-and-outcome] cancelledByAction mismatch")
+
+    if (model.lastAction is XaAction.SwitchLlm) {
+        if (model.lastSwitchRejected) {
+            assertEquals(model.previousHeadBeforeStep, actual.head, "[INV-04 rejection-category-and-outcome] rejected switch mutated Head")
+            assertEquals(model.previousFrontierBeforeStep, actual.frontier, "[INV-04 rejection-category-and-outcome] rejected switch mutated Frontier")
+        }
+        sut.lastBudgetCheck?.let { (boundary, estimated, budget) ->
+            when (boundary) {
+                BudgetBoundary.UnderByOne -> assertEquals(budget - 1L, estimated, "[INV-04 rejection-category-and-outcome] B-1 boundary")
+                BudgetBoundary.Exact -> assertEquals(budget, estimated, "[INV-04 rejection-category-and-outcome] B boundary")
+                BudgetBoundary.OverByOne -> assertEquals(budget + 1L, estimated, "[INV-04 rejection-category-and-outcome] B+1 boundary")
+                BudgetBoundary.Unlimited -> Unit
+            }
+        }
+    }
+}
+
+private suspend fun assertInv05PhasePartitionAndIndependentTrackErasure(model: XaOracleModel, sut: XaSut) {
+    val actual = sut.requireSnapshot()
+    val head = actual.head
+    // Strip H_meta, O, and A using the independent classifier to prove getStateAt depends strictly on (H_state, P).
+    val strippedRows = actual.allRows.filter {
+        val track = classifyTrack(it.commit)
+        track == TrackKind.HState || track == TrackKind.P
     }
     val stripped = InMemoryKodexAgentStorage.importCommits(null, strippedRows)
     val strippedClock = stripped.currentHead().revertClock
 
     for (pos in -1..head.headIndex) {
-        val expected = model.projectStateAt(pos)
-        val actual = sut.storage.getStateAt(head.revertClock, pos)
-        val afterErasure = stripped.getStateAt(strippedClock, pos)
-        assertEquals(expected, actual, "getStateAt($pos) diverged from independent 8-state oracle")
-        assertEquals(actual, afterErasure, "getStateAt($pos) was NOT invariant to H_meta/O/A track removal")
-        val expectedErrorPred = model.projectErrorPredecessorAt(pos)
-        val actualErrorPred = sut.storage.errorPredecessorAt(head.revertClock, pos)
-        val erasedErrorPred = stripped.errorPredecessorAt(strippedClock, pos)
-        assertEquals(expectedErrorPred, actualErrorPred, "errorPredecessorAt($pos) diverged from oracle")
-        assertEquals(actualErrorPred, erasedErrorPred, "errorPredecessorAt($pos) was NOT invariant to H_meta/O/A track removal")
-        // Verify exact 9-state partition membership.
-        val partitionTag = when (actual) {
-            AgentState.Empty -> 1
-            AgentState.UserMessage -> 2
-            AgentState.AssistantCommentary -> 3
-            AgentState.AssistantFinal -> 4
-            is AgentState.ToolPending -> 5
-            is AgentState.AwaitPending -> 6
-            AgentState.ToolCompleted -> 7
-            AgentState.Compacted -> 8
-            AgentState.Error -> 9
-        }
-        assertTrue(partitionTag in 1..9)
+        val expectedState = model.projectStateAt(pos)
+        val actualState = sut.storage.getStateAt(head.revertClock, pos)
+        val erasedState = stripped.getStateAt(strippedClock, pos)
+        assertEquals(expectedState, actualState, "[INV-05 phase-partition-and-track-erasure] getStateAt($pos) diverged")
+        assertEquals(actualState, erasedState, "[INV-05 phase-partition-and-track-erasure] getStateAt($pos) changed under track erasure")
+
+        val expectedPred = model.projectErrorPredecessorAt(pos)
+        val actualPred = sut.storage.errorPredecessorAt(head.revertClock, pos)
+        val erasedPred = stripped.errorPredecessorAt(strippedClock, pos)
+        assertEquals(expectedPred, actualPred, "[INV-05 phase-partition-and-track-erasure] errorPredecessorAt($pos) diverged")
+        assertEquals(actualPred, erasedPred, "[INV-05 phase-partition-and-track-erasure] errorPredecessorAt($pos) changed under track erasure")
+        assertTrue(actualState.toPhaseTag() in XaPhaseTag.entries)
     }
 }
 
-private suspend fun assertStaleTurnClockFenceEvenWhenMainTrackUnchanged(model: XaOracleModel, sut: XaSut) {
-    val frontier = sut.storage.currentMainTrackFrontier()
+private suspend fun assertInv06StaleTurnClockFence(model: XaOracleModel, sut: XaSut) {
+    val snapshot = sut.requireSnapshot()
+    val frontier = snapshot.frontier
     if (frontier.turnClock.value <= 0L) return
-    val beforeHead = sut.storage.currentHead()
     val staleClock = TurnClock(frontier.turnClock.value - 1L)
     assertFailsWith<MainTrackFrontierMismatchException>(
-        "Stale turn_clock ${staleClock.value} write must be fenced even when MainTrackCommitIndex=${frontier.mainTrackIndex} matches",
+        "[INV-06 stale-turn-clock-fence] Stale turn_clock ${staleClock.value} must be fenced (model.turnClock=${model.turnClock})",
     ) {
         sut.storage.commitIfAt(
-            frontier.revertClock,
-            staleClock,
-            frontier.mainTrackIndex,
-            listOf(StableError("invariant-stale-probe")),
-            OracleTimestamp,
+            frontier.revertClock, staleClock, frontier.mainTrackIndex,
+            listOf(StableError("invariant-stale-probe")), OracleTimestamp,
         )
     }
-    assertEquals(beforeHead, sut.storage.currentHead(), "Fenced stale turn_clock write must not mutate Head")
-    assertEquals(frontier, sut.storage.currentMainTrackFrontier(), "Fenced stale turn_clock write must not mutate Frontier")
+    assertEquals(snapshot.head, sut.storage.currentHead(), "[INV-06 stale-turn-clock-fence] fenced write mutated Head")
+    assertEquals(frontier, sut.storage.currentMainTrackFrontier(), "[INV-06 stale-turn-clock-fence] fenced write mutated Frontier")
 }
 
-private suspend fun assertSwitchLlmPreservesWindowAndNeverCompacts(model: XaOracleModel, sut: XaSut) {
-    val head = sut.storage.currentHead()
-    val frontier = sut.storage.currentMainTrackFrontier()
-    val actualWindow = if (head.headIndex >= 0) {
-        sut.storage.activeMessageWindowAt(head.headIndex, head.revertClock)
-    } else {
-        emptyList()
-    }
-    assertEquals(model.activeWindowAt(model.headIndex), actualWindow, "Active window W diverged from oracle")
-
-    val action = model.lastAction as? XaAction.SwitchLlm ?: return
-    // Explicit switchLlm MUST NEVER mutate active window W or write any compaction checkpoint.
-    assertEquals(model.previousWindow, actualWindow, "switchLlm($action) must never mutate active window W")
-    val checkpointCountNow = if (head.headIndex >= 0) {
-        sut.storage.getCommitsIn(0..head.headIndex, AgentCommitType.CompactionCheckpointTypes, head.revertClock).size
-    } else {
-        0
-    }
-    assertEquals(model.previousCheckpointCount, checkpointCountNow, "switchLlm($action) must never implicitly compact")
-    if (model.lastSwitchRejected) {
-        assertEquals(model.previousHeadBeforeStep, head, "Rejected switchLlm($action) must leave Head unchanged")
-        assertEquals(model.previousFrontierBeforeStep, frontier, "Rejected switchLlm($action) must leave Frontier unchanged")
-    }
-    sut.lastBudgetCheck?.let { (boundary, estimated, budget) ->
-        when (boundary) {
-            BudgetBoundary.UnderByOne -> assertEquals(budget - 1L, estimated)
-            BudgetBoundary.Exact -> assertEquals(budget, estimated)
-            BudgetBoundary.OverByOne -> assertEquals(budget + 1L, estimated)
-            BudgetBoundary.Unlimited -> Unit
-        }
-    }
-}
-
-private suspend fun assertSafePointAndControlQueueInvariants(model: XaOracleModel, sut: XaSut) {
-    assertEquals(ControlsSnapshot(model.controlVersion, model.controls.toList()), sut.turnStore.listControlsWithVersion(OracleAgentId))
-    assertEquals(model.turnState, sut.turnStore.getTurnState(OracleAgentId))
+private suspend fun assertInv07ControlsAndTurnState(model: XaOracleModel, sut: XaSut) {
+    val expected = model.detailedSnapshot()
+    val actual = sut.requireSnapshot()
+    assertEquals(expected.controls, actual.controls, "[INV-07 controls-and-turn-state] controls snapshot mismatch")
+    assertEquals(expected.turnState, actual.turnState, "[INV-07 controls-and-turn-state] turnState mismatch")
 }
 
 private suspend fun runTraceAgainstMutant(trace: List<XaAction>, mutant: MutantKind): AssertionError? {
@@ -421,11 +445,9 @@ private suspend fun runTraceAgainstMutant(trace: List<XaAction>, mutant: MutantK
             if (expected != actual) {
                 return AssertionError("observation mismatch at step ${step + 1} ($action)\nexpected=$expected\nactual=$actual")
             }
-            assertFiveTrackAndFrontierInvariants(model, sut)
-            assertEightStatePartitionAndTrackErasureInvariance(model, sut)
-            assertStaleTurnClockFenceEvenWhenMainTrackUnchanged(model, sut)
-            assertSwitchLlmPreservesWindowAndNeverCompacts(model, sut)
-            assertSafePointAndControlQueueInvariants(model, sut)
+            for (invariant in XaInvariants) {
+                invariant(model, sut)
+            }
         }
         null
     } catch (error: AssertionError) {
