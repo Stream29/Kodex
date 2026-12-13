@@ -4,6 +4,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -11,6 +14,8 @@ import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.app.ui.*
+import io.github.stream29.kodex.app.ui.compose.CompactSubmitAction
+import io.github.stream29.kodex.app.ui.compose.ComposerPrimaryActionButton
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSettingsRootRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSettingsRenderer
 import io.github.stream29.kodex.cli.settings.SettingsNavigationEntry
@@ -18,6 +23,50 @@ import kotlin.io.encoding.Base64
 import kotlin.test.*
 
 val offscreenMaterialDesignTest by testSuite {
+    for (dark in listOf(false, true)) {
+        test("primary actions and Stop draw one contrasting inner edge dark=$dark") { offscreenTest {
+            val colors = if (dark) darkColorScheme() else lightColorScheme()
+            var clicks = 0
+            val scene = OffscreenScene.create {
+                MaterialTheme(colorScheme = colors) {
+                    Surface {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            BrowserUiAction("Primary", { clicks++ }, true, false, UiActionRole.Primary)
+                            CompactSubmitAction("Submit", true) { clicks++ }
+                            ComposerPrimaryActionButton("Send", true) { clicks++ }
+                            ComposerPrimaryActionButton("Stop", true, stopStyle = true) { clicks++ }
+                        }
+                    }
+                }
+            }
+            try {
+                scene.settle { scene.hasText("Stop") }
+                for (label in listOf("Primary", "Submit", "Send", "Stop")) {
+                    val fill = if (label == "Stop") colors.errorContainer else colors.primary
+                    val stroke = if (label == "Stop") colors.error else colors.onPrimary
+                    val bounds = scene.text(label).boundsInWindow
+                    val x = bounds.center.x.toInt()
+                    val rows = (bounds.top.toInt() - 14)..(bounds.top.toInt() - 1)
+                    val quiet = scene.pixels(x, rows)
+                    val expected = clicks + 1
+                    scene.click(label)
+                    scene.settle { clicks == expected && scene.overlayTextFocused(label) }
+                    val focused = scene.pixels(x, rows)
+                    val strokes = focused.indices.filter { focused[it] == stroke }
+                    assertTrue(contrast(fill, stroke) >= 3f, "$label must have a high contrast edge")
+                    assertTrue(strokes.size in 1..2, "$label must have one narrow edge: $focused")
+                    val originalSurface = quiet.indexOfFirst { it == fill }
+                    assertTrue(originalSurface >= 0, "$label idle fill must be visible")
+                    assertTrue(strokes.first() in (originalSurface - 2)..originalSurface, "$label stroke must hug its fill")
+                    assertEquals(colors.surface, focused.first(), "$label must not paint on the surrounding surface")
+                    assertEquals(bounds, scene.text(label).boundsInWindow)
+                }
+                scene.key(Key.Enter)
+                scene.settle { clicks == 5 }
+            } finally { scene.close() }
+        } }
+    }
+
     test("action hierarchy wraps at compact widths and keeps exact command admission") { offscreenTest {
         val calls = mutableListOf<String>()
         val scene = OffscreenScene.create(width = 320, height = 500) {
@@ -88,4 +137,10 @@ val offscreenMaterialDesignTest by testSuite {
             } finally { scene.close() }
         } }
     }
+}
+
+private fun contrast(a: Color, b: Color): Float {
+    val first = a.luminance()
+    val second = b.luminance()
+    return (maxOf(first, second) + 0.05f) / (minOf(first, second) + 0.05f)
 }

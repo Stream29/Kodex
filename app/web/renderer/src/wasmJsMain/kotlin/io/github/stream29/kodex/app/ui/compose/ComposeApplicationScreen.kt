@@ -554,7 +554,10 @@ private fun GraphicalApplication(
                                             } else {
                                                 Text(detail)
                                             }
-                                            if (onRetry != null) Button(onClick = onRetry) { Text("Retry") }
+                                            if (onRetry != null) {
+                                                val (focus, border) = kodexFocusBorder(tone = FocusRingTone.OnPrimary)
+                                                Button(onClick = onRetry, modifier = focus, border = border) { Text("Retry") }
+                                            }
                                         }
                                     })
                                 },

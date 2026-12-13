@@ -1,18 +1,24 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.border
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.text.selection.LocalTextSelectionColors
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -101,12 +107,14 @@ private class ComposeUserInputScope(private val focus: ComposeUserInputFocus) : 
 internal fun CompactSubmitAction(label: String, enabled: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
     val admitted by rememberUpdatedState(enabled)
     val invoke by rememberUpdatedState(onClick)
+    val (focus, border) = kodexFocusBorder(enabled, FocusRingTone.OnPrimary)
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 32.dp) {
         Button(
             onClick = { if (admitted) invoke() },
-            modifier = modifier.defaultMinSize(minWidth = 32.dp, minHeight = 32.dp),
+            modifier = modifier.then(focus).defaultMinSize(minWidth = 32.dp, minHeight = 32.dp),
             enabled = enabled,
             shape = RoundedCornerShape(4.dp),
+            border = border,
             contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
         ) { Text(label) }
     }
@@ -142,23 +150,67 @@ private class ComposeUserInputQuestion(
                     val edit by rememberUpdatedState(onChange)
                     val submit by rememberUpdatedState(onSubmitted)
                     BindUiEditorFocus { admitted && requester.tryRequest() }
-                    OutlinedTextField(
+                    UserInputPasswordField(
                         value = text,
                         onValueChange = { if (admitted) edit(it) },
-                        modifier = Modifier.fillMaxWidth().focusRequester(requester)
-                            .semantics { contentDescription = label },
-                        label = { Text(label) },
+                        modifier = Modifier.fillMaxWidth().focusRequester(requester),
+                        label = label,
                         enabled = interactive,
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { if (admitted) submit() }),
+                        onDone = { if (admitted) submit() },
                     )
                 } else {
                     UiTextInput(text, { onChange(it) }, label = label, enabled = enabled, onSubmit = onSubmitted)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun UserInputPasswordField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier,
+    label: String,
+    enabled: Boolean,
+    onDone: () -> Unit,
+) {
+    val interactions = remember { MutableInteractionSource() }
+    val masking = remember { PasswordVisualTransformation() }
+    val colors = MaterialTheme.colorScheme
+    val (focus, border) = kodexFocusBorder(
+        enabled,
+        idleBorder = BorderStroke(1.dp, if (enabled) colors.outline else colors.onSurface.copy(alpha = 0.12f)),
+    )
+    CompositionLocalProvider(LocalTextSelectionColors provides OutlinedTextFieldDefaults.colors().textSelectionColors) {
+        BasicTextField(
+            value = value,
+            onValueChange = onValueChange,
+            modifier = modifier.then(focus)
+                .semantics(mergeDescendants = true) { contentDescription = label }
+                .padding(top = 8.dp)
+                .defaultMinSize(minHeight = OutlinedTextFieldDefaults.MinHeight),
+            enabled = enabled,
+            singleLine = true,
+            visualTransformation = masking,
+            textStyle = LocalTextStyle.current.copy(
+                color = if (enabled) colors.onSurface else colors.onSurface.copy(alpha = 0.38f),
+            ),
+            cursorBrush = SolidColor(colors.primary),
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+            keyboardActions = KeyboardActions(onDone = { onDone() }),
+            interactionSource = interactions,
+            decorationBox = { field ->
+                OutlinedTextFieldDefaults.DecorationBox(
+                    value = value, innerTextField = field, enabled = enabled, singleLine = true,
+                    visualTransformation = masking, interactionSource = interactions, label = { Text(label) },
+                    // Keep Material's label cutout and replace only the visible outline.
+                    container = {
+                        Box(Modifier.fillMaxSize().border(checkNotNull(border), OutlinedTextFieldDefaults.shape))
+                    },
+                )
+            },
+        )
     }
 }
 
@@ -170,10 +222,16 @@ internal fun UserInputChoiceRow(
 ) {
     val admitted by rememberUpdatedState(enabled)
     val invoke by rememberUpdatedState(onClick)
+    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(4.dp)
     Surface(
-        color = if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerLow,
-        contentColor = if (enabled) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurface.copy(alpha = .38f),
-        shape = RoundedCornerShape(4.dp),
+        color = if (selected) colors.secondaryContainer else colors.surfaceContainerLow,
+        contentColor = when {
+            !enabled -> colors.onSurface.copy(alpha = .38f)
+            selected -> colors.onSecondaryContainer
+            else -> colors.onSurface
+        },
+        shape = shape,
     ) {
         val selection = if (multiSelect) {
             Modifier.toggleable(selected, enabled = enabled, role = Role.Checkbox, onValueChange = { if (admitted) invoke() })
@@ -181,7 +239,7 @@ internal fun UserInputChoiceRow(
             Modifier.selectable(selected, enabled = enabled, role = Role.RadioButton, onClick = { if (admitted) invoke() })
         }
         Row(
-            modifier.fillMaxWidth().heightIn(min = 32.dp).then(selection)
+            modifier.fillMaxWidth().heightIn(min = 32.dp).kodexFocusRing(shape, enabled).then(selection)
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,

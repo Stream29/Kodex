@@ -10,6 +10,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
@@ -18,6 +19,7 @@ import androidx.navigationevent.DirectNavigationEventInput
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -31,6 +33,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import org.jetbrains.skiko.wasm.onWasmReady
+import org.jetbrains.skia.Bitmap
 import io.github.stream29.kodex.app.ui.WithUiRenderer
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -70,6 +73,18 @@ internal class OffscreenScene private constructor(
         } finally { image.close() }
     }
 
+    fun pixels(x: Int, rows: IntRange): List<Color> {
+        checkFailures()
+        val image = scene.render(++frame * 16_666_667)
+        try {
+            checkFailures()
+            val bitmap = Bitmap.makeFromImage(image)
+            try {
+                return rows.map { y -> Color(bitmap.getColor(x, y)) }
+            } finally { bitmap.close() }
+        } finally { image.close() }
+    }
+
     suspend fun settle(label: String = "scene condition", waitForIdle: Boolean = true, until: () -> Boolean) {
         try {
             withTimeout(10_000) {
@@ -104,6 +119,21 @@ internal class OffscreenScene private constructor(
     }
 
     fun semanticsOwnerCount(): Int = scene.semanticsOwners.size
+
+    fun hasTextInSeparateOwnerFromDescription(text: String, anchorDescription: String): Boolean {
+        fun SemanticsNode.matches(predicate: (SemanticsNode) -> Boolean): Boolean =
+            predicate(this) || children.any { it.matches(predicate) }
+        val anchorOwner = scene.semanticsOwners.firstOrNull { owner ->
+            owner.unmergedRootSemanticsNode.matches {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(anchorDescription) == true
+            }
+        } ?: return false
+        return scene.semanticsOwners.any { owner ->
+            owner !== anchorOwner && owner.unmergedRootSemanticsNode.matches {
+                it.config.getOrNull(SemanticsProperties.Text)?.any { entry -> entry.text == text } == true
+            }
+        }
+    }
 
     fun text(value: String): SemanticsNode = nodes().first { node ->
         node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == value } == true
@@ -156,9 +186,9 @@ internal class OffscreenScene private constructor(
 
     /** Fixed-version public opt-in factory for scene input only, not an OS/window keyboard assertion. */
     @OptIn(androidx.compose.ui.InternalComposeUiApi::class)
-    fun key(key: Key, shift: Boolean = false) {
-        scene.sendKeyEvent(KeyEvent(key, KeyEventType.KeyDown, isShiftPressed = shift))
-        scene.sendKeyEvent(KeyEvent(key, KeyEventType.KeyUp, isShiftPressed = shift))
+    fun key(key: Key, shift: Boolean = false, ctrl: Boolean = false) {
+        scene.sendKeyEvent(KeyEvent(key, KeyEventType.KeyDown, isShiftPressed = shift, isCtrlPressed = ctrl))
+        scene.sendKeyEvent(KeyEvent(key, KeyEventType.KeyUp, isShiftPressed = shift, isCtrlPressed = ctrl))
     }
 
     private fun clickNode(node: SemanticsNode) {
@@ -208,4 +238,8 @@ internal class OffscreenScene private constructor(
             return OffscreenScene(scene, navigation, failures)
         }
     }
+}
+
+internal fun OffscreenScene.requestFocus(node: SemanticsNode) {
+    assertTrue(assertNotNull(node.config.getOrNull(SemanticsActions.RequestFocus)?.action)())
 }

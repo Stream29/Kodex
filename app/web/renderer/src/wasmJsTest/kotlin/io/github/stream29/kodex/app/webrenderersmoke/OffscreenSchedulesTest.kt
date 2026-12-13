@@ -8,6 +8,8 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.Modifier
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
@@ -29,6 +31,39 @@ import kotlin.test.*
 import kotlin.time.Instant
 
 val offscreenSchedulesTest by testSuite {
+    test("selected schedule chip keeps its stroke at the 32dp surface inside its 48dp slot") { offscreenTest {
+        val entry = webSchedule(10, "Chip focus")
+        val port = WebSchedulesPort(listOf(entry))
+        val model = createSchedulesCatalogViewModel(CoroutineScope(currentCoroutineContext()), port, UnifiedCatalogFixture(emptyList()))
+        val scene = OffscreenScene.create(width = 800, height = 650) {
+            CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 48.dp) {
+                ComposeSchedulesCatalog(model, 0.dp, { throw it })
+            }
+        }
+        fun chip(label: String) = generateSequence(scene.text(label)) { it.parent }.first {
+            it.config.contains(SemanticsProperties.Selected)
+        }
+        try {
+            scene.settle { scene.hasText(entry.record.description) }
+            scene.openScheduleEditor(entry.record.description)
+            val label = "One-shot at"
+            assertEquals(true, chip(label).config.getOrNull(SemanticsProperties.Selected))
+            val bounds = scene.text(label).boundsInWindow
+            val center = chip(label).boundsInWindow.center
+            val rows = (center.y.toInt() - 24)..(center.y.toInt() - 10)
+            val quiet = scene.pixels(center.x.toInt(), rows)
+            scene.requestFocus(chip(label))
+            scene.settle { scene.overlayTextFocused(label) }
+            val focused = scene.pixels(center.x.toInt(), rows)
+            val edge = focused.indices.filter { focused[it] != quiet[it] }
+            assertTrue(edge.isNotEmpty(), "The selected chip must gain a visible stroke")
+            assertTrue(edge.first() in 7..9, "The stroke must start at the chip, not the touch box: $edge")
+            assertEquals(true, chip(label).config.getOrNull(SemanticsProperties.Selected))
+            assertEquals(bounds, scene.text(label).boundsInWindow)
+            assertTrue(port.updates.isEmpty())
+        } finally { scene.close(); model.close() }
+    } }
+
     test("Schedules uses the same four levels for one and many children and keeps commands typed") { offscreenTest {
         val daily = webSchedule(1, "Daily build", cron = "0 9 * * *").copy(sessionRunning = true, sessionHasPendingAsk = true)
         val hourly = daily.copy(record = daily.record.copy(scheduleId = 2, description = "Hourly check", cron = "0 * * * *"))

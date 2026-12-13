@@ -21,7 +21,6 @@ import io.github.stream29.kodex.app.workingdirectory.createWorkingDirectoryViewM
 import io.github.stream29.kodex.app.workingdirectory.createWorkspaceDirectoryViewModel
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkingDirectoryDependencies
 import io.github.stream29.kodex.app.ui.UiText
-import io.github.stream29.kodex.app.ui.UiTheme
 import io.github.stream29.kodex.app.ui.compose.rememberComposeDirectoryPickerRenderer
 import io.github.stream29.kodex.cli.pathpicker.*
 import io.github.stream29.kodex.cli.workingdirectory.WorkingDirectoryContent
@@ -34,7 +33,6 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.receiveAsFlow
-import kotlinx.io.files.Path
 import kotlin.test.*
 
 val offscreenDirectoryPickerTest by testSuite {
@@ -281,7 +279,7 @@ val offscreenDirectoryPickerTest by testSuite {
             scene.settle {
                 scene.hasText("Filter: chz") &&
                     scene.hasText("0 matches") &&
-                    scene.hasText("No matching directories")
+                    scene.overlayTextFocused("No matching directories")
             }
             scene.key(Key.Enter)
             scene.settle { scene.hasText("No matching directories") }

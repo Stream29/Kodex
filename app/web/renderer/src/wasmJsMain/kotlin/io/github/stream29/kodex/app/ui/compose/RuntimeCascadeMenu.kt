@@ -1,7 +1,7 @@
 package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.ScrollState
-import androidx.compose.foundation.border
+import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.selectable
@@ -10,7 +10,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -321,18 +321,21 @@ private fun CascadeSurface(
                     key(entry.key) {
                         val requester = panel.requesters.getOrPut(entry.key) { FocusRequester() }
                         val eventTarget = target(entry.key)?.takeIf { it.generation == generation }
-                        val textColor = if (entry.enabled) LocalContentColor.current
-                            else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.38f)
-                        var itemFocused by remember { mutableStateOf(false) }
+                        val colors = MaterialTheme.colorScheme
+                        val shape = MaterialTheme.shapes.extraSmall
+                        val textColor = when {
+                            !entry.enabled -> colors.onSurface.copy(alpha = 0.38f)
+                            entry.selected -> colors.onSecondaryContainer
+                            else -> LocalContentColor.current
+                        }
                         Row(
                             modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 32.dp)
+                                .clip(shape)
+                                .then(if (entry.selected) Modifier.background(colors.secondaryContainer) else Modifier)
+                                .kodexFocusRing(shape, entry.enabled)
                                 .focusRequester(requester).onFocusChanged {
-                                itemFocused = it.isFocused
-                                if (it.isFocused) onFocus(entry.key)
-                            }.border(
-                                1.dp, if (itemFocused && entry.enabled) MaterialTheme.colorScheme.primary else Color.Transparent,
-                                MaterialTheme.shapes.extraSmall,
-                            ).selectable(
+                                    if (it.isFocused) onFocus(entry.key)
+                                }.selectable(
                                 selected = entry.selected,
                                 enabled = entry.enabled,
                                 role = Role.Button,

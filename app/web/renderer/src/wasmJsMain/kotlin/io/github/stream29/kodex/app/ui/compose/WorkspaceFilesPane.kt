@@ -166,6 +166,7 @@ private fun WorkspaceEntryRow(row: WorkspaceTreeRow.Entry, isSelected: Boolean, 
     Row(
         Modifier.fillMaxWidth().clip(shape)
             .background(if (isSelected) colors.secondaryContainer else colors.surfaceContainer)
+            .kodexFocusRing(shape, enabled)
             .semantics {
                 if (!directory) selected = isSelected
                 if (status.isNotEmpty()) stateDescription = status

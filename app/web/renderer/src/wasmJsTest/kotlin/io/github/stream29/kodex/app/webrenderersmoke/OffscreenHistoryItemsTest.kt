@@ -1,26 +1,36 @@
+@file:OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class, androidx.compose.ui.InternalComposeUiApi::class,
+    kotlin.js.ExperimentalWasmJsInterop::class)
+
 package io.github.stream29.kodex.app.webrenderersmoke
 
 import androidx.compose.runtime.*
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.pointer.PointerButton
+import androidx.compose.ui.input.pointer.PointerButtons
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.window.LocalActiveClipEventsTarget
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
@@ -31,6 +41,7 @@ import io.github.stream29.kodex.app.history.contract.HistoryReadFailure
 import io.github.stream29.kodex.app.history.contract.item.*
 import io.github.stream29.kodex.app.ui.UiTheme
 import io.github.stream29.kodex.app.ui.compose.ComposeHistoryViewState
+import io.github.stream29.kodex.app.ui.compose.CompactTextButton
 import io.github.stream29.kodex.app.ui.compose.LocalHistoryNestingDepth
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryItemRenderer
 import io.github.stream29.kodex.app.ui.compose.rememberComposeHistoryListRenderer
@@ -45,6 +56,7 @@ import io.github.stream29.kodex.utils.applypatch.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.browser.document
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.*
@@ -53,8 +65,61 @@ import kotlin.time.Duration.Companion.microseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Duration
 import kotlin.time.Instant
+import org.w3c.dom.HTMLElement
 
 val offscreenHistoryItemsTest by testSuite {
+    test("history focus is local to its target and does not steal native drag selection or copy") { offscreenTest {
+        val text = "Copy exactly this history text"
+        val clipboardTarget = document.createElement("div") as HTMLElement
+        var primary = Color.Unspecified
+        var clicks = 0
+        val scene = OffscreenScene.create {
+            primary = MaterialTheme.colorScheme.primary
+            CompositionLocalProvider(LocalActiveClipEventsTarget provides { clipboardTarget }) {
+                val renderer = rememberComposeHistoryItemRenderer()
+                val item = remember { ReasoningHistoryItemViewModel(0, Duration.ZERO, "") }
+                renderer.Entry(item, 0) {
+                    Column {
+                        SelectionContainer { Text(text) }
+                        CompactTextButton({ clicks++ }) { Text("Child action") }
+                    }
+                }
+            }
+        }
+        fun row() = scene.nodes().single {
+            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("History entry 0") == true
+        }
+        fun rowFocused() = row().config.getOrNull(SemanticsProperties.Focused) == true
+        fun rowRing(): Boolean {
+            val bounds = row().boundsInWindow
+            return primary in scene.pixels(bounds.center.x.toInt(), bounds.top.toInt()..(bounds.top.toInt() + 1))
+        }
+        try {
+            scene.settle { scene.hasText(text) }
+            scene.requestFocus(row())
+            scene.settle { rowFocused() }
+            assertTrue(rowRing())
+            scene.click("Child action")
+            scene.settle { clicks == 1 && scene.overlayTextFocused("Child action") }
+            assertFalse(rowFocused())
+            assertFalse(rowRing(), "A focused descendant must not light the history row")
+
+            val bounds = scene.text(text).boundsInWindow
+            val start = Offset(bounds.left + 0.5f, bounds.center.y)
+            val end = Offset(bounds.right - 0.5f, bounds.center.y)
+            val pressed = PointerButtons(isPrimaryPressed = true)
+            scene.scene.sendPointerEvent(PointerEventType.Press, start, buttons = pressed, button = PointerButton.Primary)
+            scene.scene.sendPointerEvent(PointerEventType.Move, bounds.center, buttons = pressed)
+            scene.scene.sendPointerEvent(PointerEventType.Move, end, buttons = pressed)
+            scene.scene.sendPointerEvent(PointerEventType.Release, end, buttons = PointerButtons(), button = PointerButton.Primary)
+            scene.settle { !scene.overlayTextFocused("Child action") }
+            assertFalse(rowFocused(), "SelectionContainer, not the history row, owns drag focus")
+            scene.key(Key.C, ctrl = true)
+            assertEquals(text, dispatchHistoryCopy(clipboardTarget))
+            assertEquals(1, clicks)
+        } finally { scene.close() }
+    } }
+
     test("built-in Reasoning keeps a plain Think row for blanks and toggles a nonblank summary") { offscreenTest {
         val withSummary = ReasoningHistoryItemViewModel(0, Duration.ZERO, "Recorded reasoning summary")
         val blank = ReasoningHistoryItemViewModel(1, Duration.ZERO, " ")
@@ -1234,6 +1299,13 @@ val offscreenHistoryItemsTest by testSuite {
         }
     } }
 }
+
+// The browser, rather than the Compose key dispatcher, sends this event for its copy shortcut.
+private fun dispatchHistoryCopy(target: HTMLElement): String = js("""{
+    const clipboardData = new DataTransfer();
+    target.dispatchEvent(new ClipboardEvent("copy", { clipboardData, cancelable: true }));
+    return clipboardData.getData("text/plain");
+}""")
 
 private suspend fun OffscreenScene.awaitAnimatedState(description: String, state: String) {
     settle("$description reaches $state", waitForIdle = false) {

@@ -230,10 +230,19 @@ private fun WorkspaceReviewSelector(
                 review.patches.forEachIndexed { index, patch ->
                     val shortName = workspaceFileName(patch.path)
                     val label = if (duplicateNames[shortName] == 1) shortName else patch.path
+                    val isSelected = index == review.selectedIndex
+                    val colors = MaterialTheme.colorScheme
+                    val shape = MaterialTheme.shapes.extraSmall
                     DropdownMenuItem(
-                        text = { Text(label, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                        text = {
+                            Text(
+                                label, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                                color = if (isSelected) colors.onSecondaryContainer else LocalContentColor.current,
+                            )
+                        },
                         onClick = { expanded = false; onSelect(index) },
-                        modifier = Modifier.semantics { this.selected = index == review.selectedIndex },
+                        modifier = (if (isSelected) Modifier.background(colors.secondaryContainer, shape) else Modifier)
+                            .kodexFocusRing(shape).semantics { this.selected = isSelected },
                     )
                 }
             }

@@ -9,6 +9,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerButton
 import androidx.compose.ui.input.pointer.PointerButtons
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -23,7 +24,6 @@ import androidx.compose.ui.window.ComposeViewport
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.app.agent.contract.AgentSettingsViewModel
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.*
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
@@ -134,6 +134,15 @@ val offscreenSessionLayoutTest by testSuite {
                 }
                 scene.clickDescription("Files")
                 scene.settle("Files drawer still has the same tree") { scene.hasText("readme.md") && scene.hasDescription("Left sidebar") }
+                fun fileRow() = generateSequence(scene.text("readme.md")) { it.parent }.first {
+                    it.config.contains(SemanticsProperties.Selected)
+                }
+                assertEquals(true, fileRow().config.getOrNull(SemanticsProperties.Selected))
+                val activationCount = preview.activationRequests.value
+                scene.requestFocus(fileRow())
+                scene.settle { fileRow().config.getOrNull(SemanticsProperties.Focused) == true }
+                assertEquals(true, fileRow().config.getOrNull(SemanticsProperties.Selected))
+                assertEquals(activationCount, preview.activationRequests.value, "Focus alone does not reopen a selected file")
                 val patch = io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePatch(
                     "recorded",
                     diff = io.github.stream29.kodex.utils.applypatch.Patch(
@@ -272,7 +281,9 @@ val offscreenSessionLayoutTest by testSuite {
         val newLineKey = MutableStateFlow(NewLineKey.ShiftEnter)
         val failures = mutableListOf<Throwable>()
         var viewport by mutableStateOf(600.dp)
+        var primary = Color.Unspecified
         val scene = OffscreenScene.create(width = 1440, height = 800) {
+            primary = MaterialTheme.colorScheme.primary
             Box(Modifier.width(viewport)) {
                 WithUiRenderer(LayoutRasterRenderer) {
                     ComposeApplicationScreen(app, newLineKey, preferences, failures::add, { false })
@@ -299,6 +310,15 @@ val offscreenSessionLayoutTest by testSuite {
             assertFalse(scene.hasDescription("Right sidebar"))
             scene.assertReadable("Sessions")
             scene.assertReadable("Unknown:project")
+            val rail = scene.layoutDescription("Sessions")
+            scene.requestFocus(rail)
+            scene.settle {
+                scene.layoutDescription("Sessions").config.getOrNull(SemanticsProperties.Focused) == true
+            }
+            val railBounds = rail.boundsInWindow
+            assertTrue(primary in scene.pixels(
+                railBounds.center.x.toInt(), railBounds.top.toInt()..(railBounds.top.toInt() + 1),
+            ), "The rail remains visibly focused while the same-scene Drawer is open")
 
             scene.clickDescription("History Index")
             scene.settle { !scene.hasDescription("Left sidebar") && scene.hasDescription("Right sidebar") }

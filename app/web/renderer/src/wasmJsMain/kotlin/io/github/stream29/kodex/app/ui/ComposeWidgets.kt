@@ -26,6 +26,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import io.github.stream29.kodex.app.ui.compose.FocusRingTone
+import io.github.stream29.kodex.app.ui.compose.kodexFocusBorder
 import io.github.stream29.kodex.app.ui.compose.rememberInitialFocusModifier
 
 @Composable
@@ -76,7 +78,12 @@ internal fun BrowserUiAction(
     val admitted by rememberUpdatedState(enabled)
     val invoke by rememberUpdatedState(onClick)
     val click = { if (admitted) invoke() }
-    val modifier = rememberInitialFocusModifier(autoFocus, enabled)
+    val (focus, border) = kodexFocusBorder(enabled, when (role) {
+        UiActionRole.Primary -> FocusRingTone.OnPrimary
+        UiActionRole.Destructive -> FocusRingTone.Error
+        else -> FocusRingTone.Primary
+    })
+    val modifier = rememberInitialFocusModifier(autoFocus, enabled).then(focus)
     val buttonShape = RoundedCornerShape(6.dp)
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 32.dp) {
       when (role) {
@@ -85,6 +92,7 @@ internal fun BrowserUiAction(
             modifier.defaultMinSize(minHeight = 36.dp),
             enabled = enabled,
             shape = buttonShape,
+            border = border,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
         ) { Text(label) }
         UiActionRole.Secondary -> FilledTonalButton(
@@ -92,6 +100,7 @@ internal fun BrowserUiAction(
             modifier.defaultMinSize(minHeight = 36.dp),
             enabled = enabled,
             shape = buttonShape,
+            border = border,
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
         ) { Text(label) }
         UiActionRole.Normal -> TextButton(
@@ -99,6 +108,7 @@ internal fun BrowserUiAction(
             modifier.defaultMinSize(minWidth = 1.dp, minHeight = 32.dp),
             enabled = enabled,
             shape = buttonShape,
+            border = border,
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
         ) { Text(label) }
         UiActionRole.Destructive -> TextButton(
@@ -107,6 +117,7 @@ internal fun BrowserUiAction(
                 .defaultMinSize(minWidth = 1.dp, minHeight = 32.dp),
             enabled = enabled,
             shape = buttonShape,
+            border = border,
             colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.error),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
         ) { Text(label) }

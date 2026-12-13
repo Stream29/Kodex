@@ -20,9 +20,37 @@ import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import io.github.stream29.kodex.app.ui.UiEditorOverlay
 
+private class ModalSceneOverlayStack {
+    private val layers = mutableStateListOf<Any>()
+    fun enter(layer: Any) { layers.add(layer) }
+    fun exit(layer: Any) { layers.remove(layer) }
+    fun covers(layer: Any?): Boolean = layers.lastOrNull()?.let { it !== layer } == true
+}
+
+private val LocalModalSceneOverlayStack = staticCompositionLocalOf<ModalSceneOverlayStack?> { null }
+private val LocalModalSceneOverlay = compositionLocalOf<Any?> { null }
+
+@Composable
+internal fun isCoveredByModalSceneOverlay(): Boolean =
+    LocalModalSceneOverlayStack.current?.covers(LocalModalSceneOverlay.current) == true
+
+@Composable
+private fun ModalSceneOverlay(content: @Composable () -> Unit) {
+    val stack = LocalModalSceneOverlayStack.current
+    val layer = remember(stack) { Any() }
+    DisposableEffect(stack, layer) {
+        stack?.enter(layer)
+        onDispose { stack?.exit(layer) }
+    }
+    CompositionLocalProvider(LocalModalSceneOverlay provides layer) { UiEditorOverlay(content) }
+}
+
 @Composable
 internal fun DirectionalFocusBoundary(content: @Composable () -> Unit) {
-    Box(Modifier.directionalFocusFallback()) { content() }
+    val stack = LocalModalSceneOverlayStack.current ?: remember { ModalSceneOverlayStack() }
+    CompositionLocalProvider(LocalModalSceneOverlayStack provides stack) {
+        Box(Modifier.directionalFocusFallback()) { content() }
+    }
 }
 
 private fun Modifier.directionalFocusFallback(): Modifier = composed {
@@ -65,7 +93,7 @@ internal fun EditorDialog(
         )
     }
     androidx.compose.ui.window.Dialog(onDismissRequest, interopProperties) {
-        UiEditorOverlay {
+        ModalSceneOverlay {
             val focus = remember { FocusRequester() }
             var placed by remember { mutableStateOf(false) }
             var hasFocus by remember { mutableStateOf(false) }
@@ -91,7 +119,7 @@ internal fun EditorPopup(
     content: @Composable () -> Unit,
 ) {
     androidx.compose.ui.window.Popup(popupPositionProvider, onDismissRequest, properties) {
-        if (properties.focusable) UiEditorOverlay { DirectionalFocusBoundary(content) }
+        if (properties.focusable) ModalSceneOverlay { DirectionalFocusBoundary(content) }
         else content()
     }
 }
@@ -105,6 +133,6 @@ internal fun EditorDropdownMenu(
 ) {
     androidx.compose.material3.DropdownMenu(expanded, onDismissRequest, modifier.directionalFocusFallback()) {
         val column = this
-        UiEditorOverlay { column.content() }
+        ModalSceneOverlay { column.content() }
     }
 }

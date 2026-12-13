@@ -18,7 +18,6 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.geometry.Offset
@@ -442,6 +441,9 @@ private class ComposeHistoryListRenderer(
                         true
                     } else false
                 }
+                .then(if (streamingMenu.value != null && eligible) {
+                    Modifier.kodexFocusRing(MaterialTheme.shapes.extraSmall)
+                } else Modifier)
                 .focusable(enabled = streamingMenu.value != null && eligible),
         ) {
             CompositionLocalProvider(

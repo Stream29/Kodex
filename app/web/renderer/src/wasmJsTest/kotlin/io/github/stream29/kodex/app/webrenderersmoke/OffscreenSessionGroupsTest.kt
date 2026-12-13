@@ -280,6 +280,10 @@ val offscreenSessionGroupsTest by testSuite {
             assertTrue(scene.hasText("directory") && scene.hasText("two"))
             assertFalse(scene.hasText("Show archived"))
             assertTrue(scene.isSelected("Row seven"))
+            scene.requestFocus(scene.control("Row seven"))
+            scene.settle { scene.isFocused("Row seven") }
+            assertTrue(scene.isSelected("Row seven"))
+            assertTrue(events.isEmpty(), "Focusing the selected row does not open it")
             val panelOptions = "Sessions options"
             val panelArchive = "Show archived"
             scene.clickDescription(panelOptions)

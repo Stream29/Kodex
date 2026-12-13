@@ -42,7 +42,9 @@ val offscreenSessionTabBarTest by testSuite {
                 for (index in tabs.indices) {
                     scene.key(key)
                     scene.settle("natural traversal tab $index") { focused("Session tab: nav-$index") }
+                    assertEquals(index == 0, scene.tabSelected("nav-$index"))
                 }
+                assertTrue(calls.isEmpty(), "Traversing tabs does not select them")
                 assertFalse(scene.hasDescription("New Session"))
                 for (index in (tabs.lastIndex - 1) downTo 0) {
                     scene.key(if (key == Key.Tab) Key.Tab else Key.DirectionLeft, shift = key == Key.Tab)

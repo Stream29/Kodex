@@ -3,13 +3,24 @@
 package io.github.stream29.kodex.app.webrenderersmoke
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -41,6 +52,77 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.*
 
 val offscreenApplicationOverlaysTest by testSuite {
+    for (kind in FocusOverlayKind.entries) {
+        test("$kind hides only the underlying independent scene's focus ring") { offscreenTest {
+            var open by mutableStateOf(false)
+            var color = Color.Unspecified
+            val position = object : PopupPositionProvider {
+                override fun calculatePosition(
+                    anchorBounds: IntRect, windowSize: IntSize, layoutDirection: LayoutDirection, popupContentSize: IntSize,
+                ): IntOffset = IntOffset(160, 90)
+            }
+            val scene = OffscreenScene.create(width = 440, height = 360) {
+                color = MaterialTheme.colorScheme.primary
+                Surface {
+                    Row {
+                        ToolWindowIconButton("Main rail", ToolWindowIcon.Sessions, {})
+                        Box(Modifier.padding(start = 160.dp, top = 90.dp)) {
+                            val layer: @Composable () -> Unit = {
+                                Column {
+                                    Text("Overlay")
+                                    CompactTextButton({}, modifier = Modifier.width(100.dp)) { Text("Layer action") }
+                                }
+                            }
+                            when (kind) {
+                                FocusOverlayKind.Dialog -> if (open) EditorDialog(
+                                    { open = false }, DialogProperties(scrimColor = Color.Transparent), content = layer,
+                                )
+                                FocusOverlayKind.Popup -> if (open) EditorPopup(
+                                    position, { open = false }, PopupProperties(focusable = true), layer,
+                                )
+                                FocusOverlayKind.Dropdown -> EditorDropdownMenu(open, { open = false }) { layer() }
+                                FocusOverlayKind.PassivePopup -> if (open) EditorPopup(position, content = { Text("Overlay") })
+                            }
+                        }
+                    }
+                }
+            }
+            fun rail() = scene.nodes().single {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Main rail") == true
+            }
+            fun focused() = rail().config.getOrNull(SemanticsProperties.Focused) == true
+            fun hasRing(): Boolean {
+                val bounds = rail().boundsInWindow
+                return color in scene.pixels(bounds.center.x.toInt(), bounds.top.toInt()..(bounds.top.toInt() + 1))
+            }
+            try {
+                scene.settle { scene.hasDescription("Main rail") }
+                scene.requestFocus(rail())
+                scene.settle { focused() }
+                assertTrue(hasRing())
+                open = true
+                scene.settle { scene.hasTextInSeparateOwnerFromDescription("Overlay", "Main rail") }
+                assertTrue(focused(), "The main scene retains physical focus")
+                assertEquals(kind == FocusOverlayKind.PassivePopup, hasRing())
+                if (kind != FocusOverlayKind.PassivePopup) {
+                    val action = generateSequence(scene.text("Layer action")) { it.parent }.first {
+                        it.config.contains(SemanticsProperties.Focused)
+                    }
+                    scene.requestFocus(action)
+                    scene.settle { scene.overlayTextFocused("Layer action") }
+                    val bounds = scene.text("Layer action").boundsInWindow
+                    assertTrue(color in scene.pixels(
+                        bounds.center.x.toInt(), (bounds.top.toInt() - 10)..(bounds.top.toInt() - 1),
+                    ))
+                }
+                open = false
+                scene.settle { !scene.hasText("Overlay") }
+                assertTrue(focused())
+                assertTrue(hasRing())
+            } finally { scene.close() }
+        } }
+    }
+
     test("catalog menu dismissal cannot steal focus from the root dialog its action opened") { offscreenTest {
         var dialog by mutableStateOf(false)
         val entry = catalogFixtureRow(AgentId(88), "Dialog source")
@@ -242,6 +324,8 @@ val offscreenApplicationOverlaysTest by testSuite {
         } finally { scene.close(); rename.close(); index.close() }
     } }
 }
+
+private enum class FocusOverlayKind { Dialog, Popup, Dropdown, PassivePopup }
 
 /** Real sidebar/menu/hover renderer, without an Application dialog or DOM editor host. */
 @Composable

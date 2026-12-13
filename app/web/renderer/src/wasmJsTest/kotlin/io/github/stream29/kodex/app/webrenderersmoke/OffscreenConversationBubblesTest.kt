@@ -5,7 +5,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
@@ -42,7 +41,6 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
@@ -163,6 +161,20 @@ val offscreenConversationBubblesTest by testSuite {
                 assertEquals(11.sp, metaStyle.fontSize)
                 assertEquals(scheme.onSurfaceVariant, metaStyle.color)
 
+                val row = scene.nodes().single {
+                    it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("History entry 0") == true
+                }
+                scene.requestFocus(row)
+                scene.settle {
+                    scene.nodes().any {
+                        it.id == row.id && it.config.getOrNull(SemanticsProperties.Focused) == true
+                    }
+                }
+                val focusedBounds = row.boundsInWindow
+                assertTrue(scheme.primary in scene.pixels(
+                    focusedBounds.center.x.toInt(), focusedBounds.top.toInt()..(focusedBounds.top.toInt() + 1),
+                ))
+                assertEquals(shortBubble, scene.nodes().first { it.id == bubbles[0].id }.boundsInRoot)
                 scene.contextDescription("History entry 0")
                 assertEquals(listOf(0), openedMenus, "Right-click context menu must remain wired on user entries")
             } finally { scene.close() }

@@ -146,7 +146,10 @@ private class ComposeSessionSidebarRenderer(
 
     @Composable override fun ShellStatus(message: String, failed: Boolean, onRetry: (() -> Unit)?) {
         Column(Modifier.fillMaxSize().padding(8.dp)) {
-            if (onRetry != null) TextButton(onClick = onRetry) { Text("Retry") }
+            if (onRetry != null) {
+                val (focus, border) = kodexFocusBorder()
+                TextButton(onClick = onRetry, modifier = focus, border = border) { Text("Retry") }
+            }
             SelectionContainer(Modifier.weight(1f).verticalScroll(rememberScrollState())) {
                 Text(message, style = MaterialTheme.typography.bodySmall,
                     color = if (failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant)

@@ -19,7 +19,6 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.layout.boundsInWindow
@@ -78,7 +77,6 @@ internal fun SidebarPopupRow(
     badge: String? = null,
 ) {
     val focus = remember(origin) { FocusRequester() }
-    var focused by remember(origin) { mutableStateOf(false) }
     var hovered by remember(origin) { mutableStateOf(false) }
     DisposableEffect(origin) {
         onDispose {
@@ -116,13 +114,12 @@ internal fun SidebarPopupRow(
     ) {
         Row(
             modifier = Modifier.weight(1f).heightIn(min = 32.dp)
-                .background(if (focused) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent)
+                .kodexFocusRing(MaterialTheme.shapes.extraSmall)
                 .semantics {
                     contentDescription = rowDescription
                     if (rowStateDescription.isNotEmpty()) stateDescription = rowStateDescription
                 }
                 .onFocusChanged {
-                    focused = it.isFocused
                     if (it.isFocused) onFocused?.invoke()
                 }
                 .focusRequester(focus)

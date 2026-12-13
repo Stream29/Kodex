@@ -164,6 +164,9 @@ val offscreenUserInputTest by testSuite {
         try {
             scene.settle { scene.nodes().any { it.config.getOrNull(SemanticsProperties.Focused) == true } }
             val row = scene.nodes().single { it.config.getOrNull(SemanticsProperties.Role) == Role.RadioButton }
+            assertEquals(true, row.config.getOrNull(SemanticsProperties.Focused))
+            assertEquals(false, row.config.getOrNull(SemanticsProperties.Selected))
+            assertEquals(0, calls)
             val retained = assertNotNull(row.config.getOrNull(SemanticsActions.OnClick)?.action)
             scene.key(Key.Spacebar)
             scene.settle { scene.nodes().any {

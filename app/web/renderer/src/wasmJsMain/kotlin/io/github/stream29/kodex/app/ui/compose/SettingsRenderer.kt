@@ -4,7 +4,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import io.github.stream29.kodex.app.ui.compose.EditorDropdownMenu as DropdownMenu
 import androidx.compose.runtime.*
@@ -14,8 +13,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.input.KeyboardType
-import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.stream29.kodex.app.ui.LocalInlineUiActions
@@ -99,13 +96,16 @@ private class ComposeSettingsRenderer : PasswordSettingsRenderer {
         val admitted by rememberUpdatedState(enabled)
         val invoke by rememberUpdatedState(onClick)
         val focusModifier = rememberInitialFocusModifier(autoFocus, enabled)
+        val (focus, border) = kodexFocusBorder(
+            enabled, idleBorder = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+        )
         Surface(
             onClick = { if (admitted) invoke() },
-            modifier = focusModifier.fillMaxWidth().semantics { role = Role.Button },
+            modifier = focusModifier.then(focus).fillMaxWidth().semantics { role = Role.Button },
             enabled = enabled,
             shape = RoundedCornerShape(6.dp),
             color = MaterialTheme.colorScheme.surfaceContainerLow,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+            border = border,
         ) {
             Column(
                 Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
@@ -210,6 +210,7 @@ private class ComposeSettingsRenderer : PasswordSettingsRenderer {
         Column(Modifier.fillMaxWidth()) {
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 32.dp)
+                    .kodexFocusRing(MaterialTheme.shapes.extraSmall, enabled)
                     .toggleable(checked, enabled = enabled, role = Role.Checkbox,
                         onValueChange = { if (admitted) invoke(it) }),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -233,6 +234,7 @@ private class ComposeSettingsRenderer : PasswordSettingsRenderer {
         val invoke by rememberUpdatedState(onChange)
         Row(
             Modifier.heightIn(min = 32.dp)
+                .kodexFocusRing(MaterialTheme.shapes.extraSmall, enabled)
                 .toggleable(checked, enabled = enabled, role = Role.Checkbox, onValueChange = { if (admitted) invoke(it) })
                 .semantics { this.contentDescription = contentDescription },
             horizontalArrangement = Arrangement.spacedBy(4.dp),

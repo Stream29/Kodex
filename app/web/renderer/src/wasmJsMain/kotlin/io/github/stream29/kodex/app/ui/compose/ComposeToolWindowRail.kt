@@ -2,7 +2,6 @@ package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
@@ -12,20 +11,15 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.InputMode
-import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -128,9 +122,7 @@ internal fun ToolWindowIconButton(
 ) {
     val interaction = remember { MutableInteractionSource() }
     val hovered by interaction.collectIsHoveredAsState()
-    var focused by remember { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
-    val inputMode = LocalInputModeManager.current
     val shape = RoundedCornerShape(8.dp)
     val indication = LocalIndication.current
     val action = if (selected == null) {
@@ -149,14 +141,7 @@ internal fun ToolWindowIconButton(
                     hovered -> colors.onSurface.copy(alpha = 0.08f)
                     else -> Color.Transparent
                 })
-                .onFocusChanged { focused = it.isFocused }
-                .then(
-                    if (focused && inputMode.inputMode == InputMode.Keyboard) {
-                        Modifier.border(1.5.dp, colors.primary, shape)
-                    } else {
-                        Modifier
-                    },
-                )
+                .kodexFocusRing(shape)
                 .semantics { contentDescription = label }
                 .then(action),
             contentAlignment = Alignment.Center,

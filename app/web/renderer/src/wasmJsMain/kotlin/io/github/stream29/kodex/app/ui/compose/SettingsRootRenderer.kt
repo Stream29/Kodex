@@ -162,10 +162,12 @@ private class ComposeSettingsRoot(
                                             selected = isSelected
                                         }
                                     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 36.dp) {
+                                        val (focus, border) = kodexFocusBorder()
                                         TextButton(
                                             onClick = { onSelect(entry.page) },
-                                            modifier = modifier.defaultMinSize(minWidth = 1.dp, minHeight = 36.dp),
+                                            modifier = modifier.then(focus).defaultMinSize(minWidth = 1.dp, minHeight = 36.dp),
                                             shape = RoundedCornerShape(6.dp),
+                                            border = border,
                                             colors = ButtonDefaults.textButtonColors(
                                                 containerColor = if (isSelected) MaterialTheme.colorScheme.secondaryContainer else Color.Transparent,
                                                 contentColor = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,

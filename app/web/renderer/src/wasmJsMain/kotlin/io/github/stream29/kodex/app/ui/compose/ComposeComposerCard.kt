@@ -125,6 +125,7 @@ internal fun ComposerPrimaryActionButton(
             )
         },
         border = if (stopStyle) BorderStroke(1.dp, colors.error.copy(alpha = 0.35f)) else null,
+        focusTone = if (stopStyle) FocusRingTone.Error else FocusRingTone.OnPrimary,
         contentPadding = PaddingValues(horizontal = 13.dp, vertical = 6.dp),
     ) {
         Text(label, style = MaterialTheme.typography.labelLarge, maxLines = 1)

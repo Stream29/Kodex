@@ -213,6 +213,11 @@ val offscreenRuntimeConfigurationTest by testSuite {
                     assertTrue(first.contentEquals(scene.frame()), "The first focused raster must be stable.")
                     scene.key(Key.DirectionDown)
                     scene.settle { scene.focusedDescription("Runtime model: Beta") }
+                    val options = scene.nodes().filter { it.config.contains(SemanticsProperties.Selected) }
+                    assertTrue(options.any {
+                        it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Runtime model: Alpha") == true &&
+                            it.config.getOrNull(SemanticsProperties.Selected) == true
+                    }, "The selected option stays selected while focus moves")
                     repeat(30) { scene.advance() }
                     val second = scene.frame()
                     assertTrue(second.contentEquals(scene.frame()), "The second focused raster must be stable.")

@@ -277,7 +277,8 @@ private class ComposeHistoryItemRenderer(
                 }
                 .then(
                     if (hasPrimaryDisclosure) Modifier
-                    else Modifier.focusRequester(disclosure.requester).focusable(),
+                    else Modifier.focusRequester(disclosure.requester)
+                        .kodexFocusRing(MaterialTheme.shapes.extraSmall).focusable(),
                 ),
         ) {
             CompositionLocalProvider(

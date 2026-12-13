@@ -350,6 +350,8 @@ val offscreenSettingsRootTest by testSuite {
                     assertTrue(first.contentEquals(scene.frame()), "The first focused raster must be stable.")
                     assertTrue(assertNotNull(option("Two").config.getOrNull(SemanticsActions.RequestFocus)?.action)())
                     scene.settle { option("Two").config.getOrNull(SemanticsProperties.Focused) == true }
+                    assertEquals(true, option("One").config.getOrNull(SemanticsProperties.Selected))
+                    assertEquals(false, option("Two").config.getOrNull(SemanticsProperties.Selected))
                     repeat(30) { scene.advance() }
                     val second = scene.frame()
                     assertTrue(second.contentEquals(scene.frame()), "The focused raster must be stable.")
@@ -453,6 +455,10 @@ val offscreenSettingsRootTest by testSuite {
         try {
             scene.settle { scene.hasText("Guarded toggle") }
             val retained = assertNotNull(toggle().config.getOrNull(SemanticsActions.OnClick)?.action)
+            scene.requestFocus(toggle())
+            scene.settle { toggle().config.getOrNull(SemanticsProperties.Focused) == true }
+            assertEquals(1, scene.nodes().count { it.config.getOrNull(SemanticsProperties.Focused) == true })
+            assertTrue(changes.isEmpty(), "Moving focus onto the toggle does not check it")
             scene.click("Guarded toggle")
             assertEquals(listOf(true), changes)
             enabled.value = false

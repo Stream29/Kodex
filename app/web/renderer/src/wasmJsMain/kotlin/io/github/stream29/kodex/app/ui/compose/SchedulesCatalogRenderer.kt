@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -310,14 +311,21 @@ private fun ScheduleMutationDialog(
             UiTextInput(draft.description, { draft = draft.copy(description = it) }, "Description", autoFocus = true, enabled = !pending)
             UiText("Trigger")
             FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                for (mode in ScheduleEditMode.entries) FilterChip(
-                    selected = draft.mode == mode, enabled = !pending, onClick = { draft = draft.copy(mode = mode) },
-                    label = { Text(when (mode) {
-                        ScheduleEditMode.At -> "One-shot at"
-                        ScheduleEditMode.DelaySeconds -> "Delay seconds"
-                        ScheduleEditMode.Cron -> "Cron"
-                    }) },
-                )
+                for (mode in ScheduleEditMode.entries) {
+                    val selected = draft.mode == mode
+                    val (focus, border) = kodexFocusBorder(
+                        enabled = !pending, idleBorder = FilterChipDefaults.filterChipBorder(!pending, selected),
+                    )
+                    FilterChip(
+                        selected = selected, enabled = !pending, onClick = { draft = draft.copy(mode = mode) },
+                        modifier = focus, border = border,
+                        label = { Text(when (mode) {
+                            ScheduleEditMode.At -> "One-shot at"
+                            ScheduleEditMode.DelaySeconds -> "Delay seconds"
+                            ScheduleEditMode.Cron -> "Cron"
+                        }) },
+                    )
+                }
             }
             when (draft.mode) {
                 ScheduleEditMode.At ->

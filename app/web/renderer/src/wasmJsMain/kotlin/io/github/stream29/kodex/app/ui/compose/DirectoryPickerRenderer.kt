@@ -2,6 +2,7 @@
 
 package io.github.stream29.kodex.app.ui.compose
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -20,7 +21,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -297,11 +297,15 @@ private fun DirectoryEnvironmentField(presentation: DirectoryPickerPresentation)
         Text("Environment", style = MaterialTheme.typography.labelMedium)
         Box(Modifier.fillMaxWidth()) {
             val shape = RoundedCornerShape(4.dp)
+            val tone = if (unavailable) FocusRingTone.Error else FocusRingTone.Primary
             Row(
                 Modifier.fillMaxWidth().defaultMinSize(minHeight = 32.dp)
                     .clip(shape)
                     .background(if (unavailable) colors.errorContainer.copy(alpha = 0.25f) else colors.surfaceContainerLowest)
-                    .border(1.dp, if (unavailable) colors.error else colors.outlineVariant, shape)
+                    .kodexFocusRing(
+                        shape, enabled = chooseEnvironment != null, tone = tone,
+                        idleBorder = BorderStroke(1.dp, if (unavailable) colors.error else colors.outlineVariant),
+                    )
                     .then(if (chooseEnvironment != null) Modifier.clickable(role = Role.Button) { expanded = true } else Modifier)
                     .semantics { contentDescription = "Target environment: $label" }
                     .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -344,8 +348,10 @@ private fun DirectoryEnvironmentField(presentation: DirectoryPickerPresentation)
 private fun OnlineEnvironmentRow(option: DirectoryPickerEnvironmentOption, onChoose: ((String) -> Unit)?) {
     val enabled = option.enabled && onChoose != null
     val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(4.dp)
     Row(
-        Modifier.fillMaxWidth().defaultMinSize(minHeight = 28.dp).clip(RoundedCornerShape(4.dp))
+        Modifier.fillMaxWidth().defaultMinSize(minHeight = 28.dp).clip(shape)
+            .kodexFocusRing(shape, enabled)
             .clickable(enabled = enabled, role = Role.Button) { if (enabled) onChoose(option.id) }
             .padding(horizontal = 8.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -363,25 +369,18 @@ private fun DirectoryListRow(
     focusRequester: FocusRequester?,
 ) {
     val activate by rememberUpdatedState(row.onActivate)
-    var isFocused by remember { mutableStateOf(false) }
     var isHovered by remember { mutableStateOf(false) }
-    val bgColor = when {
-        isFocused -> MaterialTheme.colorScheme.primaryContainer
-        isHovered -> MaterialTheme.colorScheme.surfaceContainerHighest
-        else -> Color.Transparent
-    }
-    val borderColor = if (isFocused) MaterialTheme.colorScheme.primary else Color.Transparent
-    val contentColor = if (isFocused) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(4.dp)
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = 28.dp)
-            .clip(RoundedCornerShape(4.dp))
-            .background(bgColor, RoundedCornerShape(4.dp))
-            .border(1.dp, borderColor, RoundedCornerShape(4.dp))
+            .clip(shape)
+            .background(if (isHovered) colors.surfaceContainerHighest else Color.Transparent)
+            .kodexFocusRing(shape, enabled = row.onActivate != null)
             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier)
-            .onFocusChanged { isFocused = it.isFocused }
             .onPointerEvent(PointerEventType.Enter) { isHovered = true }
             .onPointerEvent(PointerEventType.Exit) { isHovered = false }
             .onPreviewKeyEvent { event ->
@@ -400,15 +399,14 @@ private fun DirectoryListRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (row.role == DirectoryPickerRowRole.Parent) {
-            ParentDirectoryVectorIcon(color = contentColor)
+            ParentDirectoryVectorIcon(color = colors.onSurface)
         } else {
-            FolderVectorIcon(color = if (isFocused) contentColor else MaterialTheme.colorScheme.primary)
+            FolderVectorIcon(color = colors.primary)
         }
         Text(
             text = row.label,
             style = MaterialTheme.typography.bodyMedium,
-            fontWeight = if (isFocused) FontWeight.SemiBold else FontWeight.Normal,
-            color = contentColor,
+            color = colors.onSurface,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -421,20 +419,20 @@ private fun NoMatchDirectoryRow(
     label: String,
     focusRequester: FocusRequester,
 ) {
-    var isFocused by remember { mutableStateOf(false) }
+    val colors = MaterialTheme.colorScheme
+    val shape = RoundedCornerShape(4.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .defaultMinSize(minHeight = 28.dp)
-            .clip(RoundedCornerShape(4.dp))
-            .background(MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f), RoundedCornerShape(4.dp))
-            .border(
-                width = 1.dp,
-                color = if (isFocused) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.error.copy(alpha = 0.6f),
-                shape = RoundedCornerShape(4.dp),
+            .clip(shape)
+            .background(colors.errorContainer.copy(alpha = 0.35f))
+            .kodexFocusRing(
+                shape = shape,
+                tone = FocusRingTone.Error,
+                idleBorder = BorderStroke(1.dp, colors.error.copy(alpha = 0.6f)),
             )
             .focusRequester(focusRequester)
-            .onFocusChanged { isFocused = it.isFocused }
             .onPreviewKeyEvent { event ->
                 // Consume Enter/Space when focused on no-match row so it never triggers parent Select.
                 event.type == KeyEventType.KeyDown &&

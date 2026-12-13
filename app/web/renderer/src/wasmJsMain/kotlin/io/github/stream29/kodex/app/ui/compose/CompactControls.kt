@@ -2,7 +2,6 @@ package io.github.stream29.kodex.app.ui.compose
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.PaddingValues
@@ -34,12 +33,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.layout.onGloballyPositioned
-import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -72,23 +68,17 @@ internal fun CompactTextButton(
     border: BorderStroke? = null,
     contentPadding: PaddingValues = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
     interactionSource: MutableInteractionSource? = null,
+    focusTone: FocusRingTone = FocusRingTone.Primary,
     content: @Composable RowScope.() -> Unit,
 ) {
     val admitted by rememberUpdatedState(enabled)
     val invoke by rememberUpdatedState(onClick)
-    val inputMode = LocalInputModeManager.current
-    var focused by remember { mutableStateOf(false) }
-    val showKeyboardFocus = focused && enabled && inputMode.inputMode == InputMode.Keyboard
-    val resolvedBorder = if (showKeyboardFocus) {
-        BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
-    } else {
-        border
-    }
+    val (focus, resolvedBorder) = kodexFocusBorder(enabled, focusTone, border)
     CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides 32.dp) {
         TextButton(
             { if (admitted) invoke() },
             modifier
-                .onFocusChanged { focused = it.isFocused }
+                .then(focus)
                 .defaultMinSize(minWidth = 1.dp, minHeight = 32.dp),
             enabled = enabled,
             shape = shape,
@@ -112,22 +102,15 @@ internal fun CompactChoiceMenuItem(
 ) {
     val admitted by rememberUpdatedState(enabled)
     val invoke by rememberUpdatedState(onClick)
-    var focused by remember { mutableStateOf(false) }
     var mounted by remember { mutableStateOf(true) }
     DisposableEffect(Unit) { onDispose { mounted = false } }
     val shape = RoundedCornerShape(6.dp)
     val colors = MaterialTheme.colorScheme
-    val containerColor = when {
-        focused && enabled && selected -> colors.secondaryContainer
-        focused && enabled -> colors.onSurface.copy(alpha = 0.10f)
-        selected -> colors.secondaryContainer.copy(alpha = 0.65f)
-        else -> Color.Transparent
-    }
     Row(
         modifier.then(rememberInitialFocusModifier(autoFocus, enabled)).fillMaxWidth().defaultMinSize(minHeight = 32.dp)
             .clip(shape)
-            .background(containerColor)
-            .onFocusChanged { focused = it.isFocused }
+            .background(if (selected) colors.secondaryContainer else Color.Transparent)
+            .kodexFocusRing(shape, enabled)
             .semantics { this.selected = selected }
             .clickable(enabled = enabled, role = Role.Button) { if (mounted && admitted) invoke() }
             .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -137,8 +120,11 @@ internal fun CompactChoiceMenuItem(
             label,
             style = MaterialTheme.typography.bodyMedium,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            color = if (enabled) MaterialTheme.colorScheme.onSurface
-                else MaterialTheme.colorScheme.onSurface.copy(alpha = .38f),
+            color = when {
+                !enabled -> colors.onSurface.copy(alpha = .38f)
+                selected -> colors.onSecondaryContainer
+                else -> colors.onSurface
+            },
         )
     }
 }
