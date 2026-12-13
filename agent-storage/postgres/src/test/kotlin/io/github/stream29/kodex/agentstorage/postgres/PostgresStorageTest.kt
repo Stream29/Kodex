@@ -14,8 +14,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -30,6 +32,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
+import io.github.stream29.kodex.agentstorage.contract.AgentAlreadyCompletedException
+import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
@@ -55,6 +60,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import io.github.stream29.kodex.utils.applypatch.Patch
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -828,6 +834,127 @@ val postgresStorageTest by testSuite(compartment = { TestCompartment.RealTime })
                 }
             }
             assertEquals(PostgresErrorKind.SyntaxOrAccessError, failure.kind)
+        }
+    }
+
+    test("v9 frontier projection, single-entry StableError, root vs child error isolation, and AskUser completion/unarchive rules") {
+        withIsolatedPostgresDatabaseSuspend { db ->
+            db.seedRootZero()
+            val root = AgentId(0)
+            val child = AgentId(1)
+            db.transaction { insertTestAgent(1, root = 0, parent = 0) }
+            val rootStorage = PostgresAgentStorage.open(db, root)
+            val childStorage = PostgresAgentStorage.open(db, child)
+
+            fun readAgentCols(id: AgentId) = db.transaction {
+                val row = AgentsTable.select(
+                    AgentsTable.completionStatus,
+                    AgentsTable.frontierKind,
+                    AgentsTable.lastErrorTurnClock,
+                    AgentsTable.hasPendingAsk,
+                ).where { AgentsTable.agentId eq id.value }.single()
+                listOf(
+                    row[AgentsTable.completionStatus],
+                    row[AgentsTable.frontierKind],
+                    row[AgentsTable.lastErrorTurnClock],
+                    row[AgentsTable.hasPendingAsk],
+                )
+            }
+
+            // Single-entry StableError enforcement on commitInitial, patchSettingsIfAt, and settlePendingIfAt.
+            assertFailsWith<IllegalArgumentException> {
+                rootStorage.commitInitial(RevertClock(1), listOf(StableError("forbidden")), Clock.System.now())
+            }
+            rootStorage.initialize(pgSettings("v9"))
+            val (_, turn1) = rootStorage.beginTurn()
+            assertFailsWith<IllegalArgumentException> {
+                rootStorage.patchSettingsIfAt(
+                    turn1.revertClock,
+                    turn1.turnClock,
+                    trailingCommits = listOf(StableError("forbidden")),
+                    timestamp = Clock.System.now(),
+                ) { null }
+            }
+            val patchPending = PendingPatch("call-p1", diff = Patch("*** Begin Patch\n*** End Patch", emptyList()))
+            val awaitPending = PendingAwait(
+                callId = "call-a1",
+                arguments = AwaitEventArguments("wait", timeoutSeconds = 60),
+                timeoutAt = Instant.parse("2040-01-01T00:00:00Z"),
+            )
+            rootStorage.addPendingIfAt(turn1.revertClock, turn1.turnClock, patchPending, Clock.System.now())
+            assertEquals(listOf(null, ExecutionFrontierKind.ToolPending.wireName, null, false), readAgentCols(root))
+            assertFailsWith<IllegalArgumentException> {
+                rootStorage.settlePendingIfAt(
+                    turn1.revertClock,
+                    turn1.turnClock,
+                    patchPending,
+                    completed = null,
+                    trailingCommits = listOf(StableError("forbidden")),
+                )
+            }
+
+            // Root StableError deletes await-timeout:*, records lastErrorTurnClock, does NOT complete/archive root or cancel pending AskUser.
+            rootStorage.addPendingIfAt(turn1.revertClock, turn1.turnClock, awaitPending, Clock.System.now())
+            val rootAsk = rootStorage.createAskUser(questions, deliveryMode = AskUserDeliveryMode.SynchronousCli)
+            assertEquals(listOf(null, ExecutionFrontierKind.ToolPending.wireName, null, true), readAgentCols(root))
+            assertEquals(1, db.transaction { exec("SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id = 0") { it.next(); it.getInt(1) } })
+
+            val frontierBeforeError = rootStorage.currentMainTrackFrontier()
+            rootStorage.commitIfAt(
+                frontierBeforeError.revertClock,
+                frontierBeforeError.turnClock,
+                frontierBeforeError.mainTrackIndex,
+                listOf(UnstableSnapshot(emptyList()), StableError("root boom")),
+                Clock.System.now(),
+            )
+            assertEquals(turn1.turnClock, rootStorage.lastErrorTurnClock())
+            assertEquals(listOf(null, ExecutionFrontierKind.Error.wireName, turn1.turnClock.value, true), readAgentCols(root))
+            assertEquals(0, db.transaction { exec("SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id = 0") { it.next(); it.getInt(1) } })
+            assertTrue(rootStorage.getAskUsersAt(rootStorage.latestIndex()).single().isPending)
+
+            // Resume(Error) -> addPending leaves Error (last_error_turn_clock = NULL) -> orphan settlePending re-exposes Error with last_error_turn_clock = NULL.
+            val (_, turn2) = rootStorage.beginTurn()
+            rootStorage.addPendingIfAt(turn2.revertClock, turn2.turnClock, patchPending, Clock.System.now())
+            assertNull(rootStorage.lastErrorTurnClock())
+            assertEquals(listOf(null, ExecutionFrontierKind.ToolPending.wireName, null, true), readAgentCols(root))
+            rootStorage.settlePendingIfAt(turn2.revertClock, turn2.turnClock, patchPending, completed = null)
+            assertNull(rootStorage.lastErrorTurnClock())
+            assertEquals(listOf(null, ExecutionFrontierKind.Error.wireName, null, true), readAgentCols(root))
+
+            // Answering AskUser on an archived & completed root reopens completion_status and clears archived_at atomically;
+            // duplicate answer throws AskUserAlreadyAnswered and does not unarchive after re-archiving.
+            db.transaction {
+                AgentsTable.update({ AgentsTable.agentId eq 0 }) { it[completionStatus] = "success" }
+                SessionsTable.update({ SessionsTable.rootAgentId eq 0 }) { it[archivedAt] = Instant.parse("2026-12-10T00:00:00Z") }
+            }
+            assertFailsWith<AgentAlreadyCompletedException> { rootStorage.createAskUser(questions) }
+            rootStorage.answerAskUser(rootAsk.askId, answer)
+            assertEquals(listOf(null, ExecutionFrontierKind.Error.wireName, null, false), readAgentCols(root))
+            assertNull(db.transaction {
+                SessionsTable.select(SessionsTable.archivedAt).where { SessionsTable.rootAgentId eq 0 }.single()[SessionsTable.archivedAt]
+            })
+            db.transaction {
+                SessionsTable.update({ SessionsTable.rootAgentId eq 0 }) { it[archivedAt] = Instant.parse("2026-12-10T01:00:00Z") }
+            }
+            assertFailsWith<AskUserAlreadyAnswered> { rootStorage.answerAskUser(rootAsk.askId, answer) }
+            assertNotNull(db.transaction {
+                SessionsTable.select(SessionsTable.archivedAt).where { SessionsTable.rootAgentId eq 0 }.single()[SessionsTable.archivedAt]
+            })
+
+            // Child answerAskUser reopens child without clearing root's archived_at, and child revert recomputes child frontier_kind.
+            val childAsk = childStorage.createAskUser(questions, deliveryMode = AskUserDeliveryMode.SynchronousCli)
+            val (_, childTurn) = childStorage.beginTurn()
+            childStorage.commitIfAt(childTurn.revertClock, childTurn.turnClock, null, listOf(message("child work")))
+            db.transaction {
+                AgentsTable.update({ AgentsTable.agentId eq 1 }) { it[completionStatus] = "success" }
+            }
+            childStorage.answerAskUser(childAsk.askId, answer)
+            assertEquals(listOf(null, ExecutionFrontierKind.UserMessage.wireName, null, false), readAgentCols(child))
+            assertNotNull(db.transaction {
+                SessionsTable.select(SessionsTable.archivedAt).where { SessionsTable.rootAgentId eq 0 }.single()[SessionsTable.archivedAt]
+            })
+            childStorage.revertTo(childTurn.revertClock, childTurn.turnClock, -1)
+            assertEquals(listOf(null, ExecutionFrontierKind.Empty.wireName, null, false), readAgentCols(child))
         }
     }
 }

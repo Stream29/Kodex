@@ -6,11 +6,16 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
+import io.github.stream29.kodex.agentstorage.postgres.PostgresChannelBinding
+import io.github.stream29.kodex.agentstorage.postgres.PostgresConfig
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
 import io.github.stream29.kodex.agentstorage.postgres.PostgresInstantColumnType
+import io.github.stream29.kodex.agentstorage.postgres.PostgresPoolConfig
+import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.insertTestAgent
 import io.github.stream29.kodex.agentstorage.postgres.insertTestSession
+import io.github.stream29.kodex.agentstorage.postgres.readPgTestEnv
 import io.github.stream29.kodex.agentstorage.postgres.withIsolatedPostgresDatabaseSuspend
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
@@ -32,6 +37,7 @@ import kotlin.time.Clock
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
+import kotlin.time.TimeSource
 
 private fun await(callId: String, deadline: Instant) =
     PendingAwait(callId, arguments = AwaitEventArguments("Await $callId", timeoutSeconds = 1), timeoutAt = deadline)
@@ -90,7 +96,7 @@ val wakeupOutboxWorkerTest by testSuite(compartment = { TestCompartment.RealTime
             db.jdbcDataSource.connection.use { assertNull(it.nextFutureDelay()) }
             val delivered = Channel<String>(Channel.UNLIMITED)
             coroutineScope {
-                WakeupOutboxWorker(db, this, { delivered.send(it.commandId) }).use {
+                WakeupOutboxWorker(db, this, { _, entry -> delivered.send(entry.commandId) }).use {
                     assertEquals("probe", withTimeout(5.seconds) { delivered.receive() })
                     withTimeout(5.seconds) {
                         while (db.wakeups().any { it.commandId == "probe" }) delay(15.milliseconds)
@@ -174,7 +180,7 @@ val wakeupOutboxWorkerTest by testSuite(compartment = { TestCompartment.RealTime
             val delivered = Channel<Pair<WakeupOutboxEntry, Instant>>(Channel.UNLIMITED)
             coroutineScope {
                 db.enqueue("probe", Clock.System.now())
-                WakeupOutboxWorker(db, this, { delivered.send(it to Clock.System.now()) }, outboxSweepInterval = 30.seconds).use {
+                WakeupOutboxWorker(db, this, { _, entry -> delivered.send(entry to Clock.System.now()) }, outboxSweepInterval = 30.seconds).use {
                     assertEquals("probe", withTimeout(5.seconds) { delivered.receive() }.first.commandId)
                     db.waitUntilEmpty()
                     val deadline = Clock.System.now() + 1.seconds
@@ -203,9 +209,9 @@ val wakeupOutboxWorkerTest by testSuite(compartment = { TestCompartment.RealTime
             val attempts = AtomicInteger()
             val delivered = Channel<String>(Channel.UNLIMITED)
             coroutineScope {
-                WakeupOutboxWorker(db, this, delivery = {
-                    if (it.commandId == "timed-out" && attempts.incrementAndGet() == 1) awaitCancellation()
-                    delivered.send(it.commandId)
+                WakeupOutboxWorker(db, this, delivery = { _, entry ->
+                    if (entry.commandId == "timed-out" && attempts.incrementAndGet() == 1) awaitCancellation()
+                    delivered.send(entry.commandId)
                 }, outboxSweepInterval = 100.milliseconds, deliveryTimeout = 200.milliseconds).use {
                     assertEquals("ready", withTimeout(5.seconds) { delivered.receive() })
                     assertEquals("timed-out", withTimeout(5.seconds) { delivered.receive() })
@@ -227,20 +233,100 @@ val wakeupOutboxWorkerTest by testSuite(compartment = { TestCompartment.RealTime
             val release = CompletableDeferred<Unit>()
             val delivered = Channel<String>(Channel.UNLIMITED)
             coroutineScope {
-                WakeupOutboxWorker(db, this, delivery = {
-                    if (it.commandId == "locked") {
+                WakeupOutboxWorker(db, this, delivery = { _, entry ->
+                    if (entry.commandId == "locked") {
                         claimed.complete(Unit)
                         release.await()
                     }
-                    delivered.send(it.commandId)
+                    delivered.send(entry.commandId)
                 }, deliveryTimeout = 10.seconds).use {
                     withTimeout(5.seconds) { claimed.await() }
-                    WakeupOutboxWorker(db, this, delivery = { delivered.send(it.commandId) }).use {
+                    WakeupOutboxWorker(db, this, delivery = { _, entry -> delivered.send(entry.commandId) }).use {
                         assertEquals("available", withTimeout(5.seconds) { delivered.receive() })
                         release.complete(Unit)
                         assertEquals("locked", withTimeout(5.seconds) { delivered.receive() })
                         db.waitUntilEmpty()
                         assertTrue(delivered.tryReceive().isFailure)
+                    }
+                }
+            }
+        }
+    }
+
+    test("single-connection pool uses short polling, reuses the locked connection in delivery, and yields between rows") {
+        withIsolatedPostgresDatabaseSuspend(maxPoolSize = 1) { db ->
+            db.seed()
+            val now = Clock.System.now()
+            db.enqueue("single-1", now)
+            db.enqueue("single-2", now)
+            db.enqueue("single-3", now)
+            val delivered = Channel<Pair<String, Int>>(Channel.UNLIMITED)
+            coroutineScope {
+                WakeupOutboxWorker(db, this, delivery = { conn, entry ->
+                    // Pre-check query runs on the worker's own locked connection (no nested pool borrow!).
+                    val agentFromSameConn = conn.prepareStatement("SELECT agent_id FROM agents WHERE agent_id = ?").use { stmt ->
+                        stmt.setInt(1, entry.agentId.value)
+                        stmt.executeQuery().use { rs -> check(rs.next()); rs.getInt(1) }
+                    }
+                    delivered.send(entry.commandId to agentFromSameConn)
+                }, outboxSweepInterval = 30.seconds).use {
+                    val received = List(3) { withTimeout(5.seconds) { delivered.receive() } }
+                    assertEquals(listOf("single-1" to 12, "single-2" to 12, "single-3" to 12), received)
+                    db.waitUntilEmpty()
+                }
+            }
+        }
+    }
+
+    test("small pool bounds delivery by monotonic borrow budget strictly under connectionTimeoutMillis / 4") {
+        withIsolatedPostgresDatabaseSuspend(maxPoolSize = 2) { baseDb ->
+            baseDb.seed()
+            val env = readPgTestEnv()
+            val constrainedConfig = PostgresConfig(
+                host = env.host,
+                port = env.port,
+                database = env.database,
+                schema = baseDb.config.schema,
+                sslMode = PostgresSslMode.Disable,
+                channelBinding = PostgresChannelBinding.Disable,
+                appPool = PostgresPoolConfig(
+                    poolName = "small-budget-${baseDb.config.schema}",
+                    maximumPoolSize = 2,
+                    minimumIdle = 0,
+                    connectionTimeoutMillis = 1_000L,
+                ),
+            )
+            PostgresDatabase.open(constrainedConfig, env.appCredentials).use { smallDb ->
+                baseDb.enqueue("slow-budget", Clock.System.now())
+                val firstAttemptElapsed = CompletableDeferred<kotlin.time.Duration>()
+                val attempts = AtomicInteger(0)
+                val delivered = Channel<String>(Channel.UNLIMITED)
+                coroutineScope {
+                    WakeupOutboxWorker(
+                        database = smallDb,
+                        scope = this,
+                        delivery = { _, entry ->
+                            if (attempts.incrementAndGet() == 1) {
+                                val started = TimeSource.Monotonic.markNow()
+                                try {
+                                    awaitCancellation()
+                                } finally {
+                                    firstAttemptElapsed.complete(started.elapsedNow())
+                                }
+                            }
+                            delivered.send(entry.commandId)
+                        },
+                        outboxSweepInterval = 30.seconds,
+                        // Intentionally much larger than connectionTimeoutMillis / 4 (250ms).
+                        deliveryTimeout = 10.seconds,
+                    ).use {
+                        val elapsed = withTimeout(5.seconds) { firstAttemptElapsed.await() }
+                        assertTrue(
+                            elapsed < 500.milliseconds,
+                            "Expected small-pool borrow budget (< 250ms) to cancel stalled delivery promptly, took $elapsed",
+                        )
+                        assertEquals("slow-budget", withTimeout(5.seconds) { delivered.receive() })
+                        baseDb.waitUntilEmpty()
                     }
                 }
             }

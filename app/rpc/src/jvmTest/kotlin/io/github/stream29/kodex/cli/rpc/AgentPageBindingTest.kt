@@ -204,7 +204,9 @@ val agentPageBindingTest by testSuite(compartment = { TestCompartment.RealTime }
             val catalog = io.github.stream29.kodex.cli.app.rpcApplicationSessionCatalog(
                 global = services.global,
                 reads = RpcCatalogReads(owner, services.global, global.environments),
-                openEntry = { id, name, environment, outcome -> views.openImmediate(id, name, environment, outcome) },
+                openEntry = { id, name, environment, outcome, lifecycle, hasError ->
+                    views.openImmediate(id, name, environment, outcome, lifecycle, hasError)
+                },
                 renameEntry = services.agent::renameSession,
             )
             try {

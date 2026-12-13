@@ -119,6 +119,10 @@ public class PostgresSchemaCatalog(connection: Connection) {
         requireLayout(missing.isEmpty()) { "Missing indexes on '$table': $missing." }
     }
 
+    internal fun rejectIndex(table: String, name: String) {
+        requireLayout(name !in indexes[table].orEmpty()) { "Retired index '$table.$name' still exists." }
+    }
+
     private inline fun requireLayout(ok: Boolean, detail: () -> String) {
         check(ok) {
             "PostgreSQL schema '$schema' is not current. ${detail()} Apply the applicable maintenance migrations before starting the backend."

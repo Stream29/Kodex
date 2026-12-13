@@ -10,6 +10,8 @@ import com.jakewharton.mosaic.testing.runMosaicTest
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.cli.components.TuiPopupHost
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -25,7 +27,7 @@ import kotlin.time.Duration.Companion.minutes
 
 val unifiedSessionCatalogTuiTest by testSuite {
     for (tasks in listOf(false, true)) {
-        test("${if (tasks) "Tasks" else "Sessions"} uses typed rows and applies both filters independently") {
+        test("${if (tasks) "Tasks" else "Sessions"} uses 3-partition lifecycle rows and separates Archive from Complete") {
             runMosaicTest {
                 val reads = SidebarReads()
                 val actions = SidebarActions()
@@ -34,28 +36,31 @@ val unifiedSessionCatalogTuiTest by testSuite {
                 val taskCatalog = createTasksCatalogViewModel(scope, reads, actions)
                 try {
                     setContentAndSnapshot {
-                        TuiPopupHost(Modifier.width(80).height(22)) {
-                            val renderer = rememberMosaicSessionGroupsRenderer(32)
+                        TuiPopupHost(Modifier.width(80).height(28)) {
+                            val renderer = rememberMosaicSessionGroupsRenderer(40)
                             if (tasks) TasksCatalogContent(taskCatalog, null, renderer, onFailure = { throw it })
                             else SessionGroupsContent(sessions, null, renderer, onFailure = { throw it })
                             renderer.Overlays()
                         }
                     }
-                    val first = screen { "Local draft" in it && "Review" in it }
+                    val first = screen { "Local draft" in it && "Review" in it && "Broken" in it }
                     assertFalse("[ACP]" in first, first)
                     val reply = first.lines().first { "Review" in it }
                     assertTrue(Regex("[⠋-⠿]Review \\(Offline\\)").containsMatchIn(reply), first)
                     assertFalse("5m ago" in reply, reply)
                     val localLine = first.lines().first { "Local draft" in it }
                     assertTrue("5m ago" in localLine, localLine)
+                    val brokenLine = first.lines().first { "Broken" in it }
+                    assertTrue("[Error] Broken" in brokenLine, brokenLine)
                     if (tasks) {
-                        val headings = listOf("Awaiting reply (1)", "Idle (1)")
+                        val headings = listOf("Awaiting reply (1)", "Error (1)", "Idle (1)")
                         assertEquals(headings, first.lines().map(String::trim).filter { it in headings })
                         assertFalse("Running (" in first || "Awaiting event (" in first, first)
                         assertTrue("▾ Unknown (offline)" in first, first)
                         assertTrue(first.indexOf("Awaiting reply") < first.indexOf("▾ Unknown (offline)"), first)
                         assertTrue(first.indexOf("▾ Unknown (offline)") < first.indexOf("Review"), first)
-                        assertTrue(first.indexOf("Review") < first.indexOf("Idle (1)"), first)
+                        assertTrue(first.indexOf("Review") < first.indexOf("Error (1)"), first)
+                        assertTrue(first.indexOf("Error (1)") < first.indexOf("Idle (1)"), first)
                         assertTrue(reply.startsWith(" ["), first)
                         assertFalse("workspace" in first, first)
                     } else {
@@ -65,8 +70,13 @@ val unifiedSessionCatalogTuiTest by testSuite {
 
                     suspend fun filters(archived: Boolean, scheduled: Boolean): String {
                         val visible = screen {
+                            val failedVisibleOrPaged = if (!tasks && archived && scheduled) {
+                                "Show more (1)" in it
+                            } else {
+                                ("Failed job" in it) == scheduled
+                            }
                             ("Old draft" in it) == archived && ("Reminder" in it) == scheduled &&
-                                ("Retired plan" in it) == (archived && scheduled) && "Show scheduled" !in it
+                                failedVisibleOrPaged && "Show scheduled" !in it
                         }
                         return visible
                     }
@@ -76,14 +86,16 @@ val unifiedSessionCatalogTuiTest by testSuite {
                     }
                     filters(false, false)
                     toggle("Show archived")
-                    filters(true, false)
+                    val archivedOnly = filters(true, false)
+                    assertTrue("[Completed] [Archived] Old draft" in archivedOnly, archivedOnly)
                     toggle("Show scheduled")
                     val all = filters(true, true)
                     if (tasks) {
                         assertTrue(all.indexOf("Running") < all.indexOf("Reminder"), all)
                         assertTrue(all.indexOf("Reminder") < all.indexOf("Awaiting event"), all)
                         assertTrue(all.indexOf("Awaiting event") < all.indexOf("Old draft"), all)
-                        assertTrue(all.indexOf("Old draft") < all.indexOf("Idle"), all)
+                        assertTrue(all.indexOf("Old draft") < all.indexOf("Error (1)"), all)
+                        assertTrue(all.indexOf("Error (1)") < all.indexOf("Idle"), all)
                     }
                     toggle("Show archived")
                     filters(false, true)
@@ -106,10 +118,13 @@ val unifiedSessionCatalogTuiTest by testSuite {
                     screen { actions.renamed.isNotEmpty() && "Rename" !in it }
                     rowAction("Review", 8, "Complete as successful")
                     screen { actions.completions.isNotEmpty() && "Rename" !in it }
+                    rowAction("Local draft", 4, "Archive")
+                    screen { actions.archived.isNotEmpty() && "Rename" !in it }
                     rowAction("Local draft", 4, "Delete")
                     screen { actions.deleteRequested.isNotEmpty() && "Rename" !in it }
                     assertEquals(listOf(reads.review.rootAgentId), actions.renamed)
                     assertEquals(listOf<Pair<AgentId, AgentCompletionOutcome?>>(reads.review.rootAgentId to AgentCompletionOutcome.Success), actions.completions)
+                    assertEquals(listOf(reads.local.rootAgentId to true), actions.archived)
                     assertEquals(listOf(reads.local.rootAgentId), actions.deleteRequested)
                 } finally {
                     taskCatalog.close()
@@ -127,27 +142,37 @@ private class SidebarReads : SessionGroupReads {
     private val tenMinutesAgo = Clock.System.now() - 10.minutes
     val local = entry(AgentId(4), "Local draft").copy(createdAt = tenMinutesAgo, updatedAt = fiveMinutesAgo)
     val review = entry(AgentId(8), "Review", runnerKind = SessionRunnerKind.Acp).copy(
-        running = true, hasPendingAsk = true, environmentOnline = false, taskStatus = TaskSessionStatus.AwaitingReply,
+        running = true, hasPendingAsk = true, environmentOnline = false,
         createdAt = tenMinutesAgo, updatedAt = fiveMinutesAgo,
     )
+    private val broken = entry(AgentId(9), "Broken").copy(hasError = true)
     private val rows = listOf(
-        review, local,
+        review, broken, local,
         entry(AgentId(5), "Old draft").copy(
-            completionStatus = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Success,
-            awaitingEvent = true, taskStatus = TaskSessionStatus.AwaitingEvent,
+            lifecycle = SessionLifecycle.Archived(tenMinutesAgo),
+            completionStatus = AgentCompletionOutcome.Success,
+            awaitingEvent = true,
         ),
         entry(AgentId(6), "Reminder").copy(
-            hasSchedule = true, running = true, taskStatus = TaskSessionStatus.Running,
+            lifecycle = SessionLifecycle.Scheduled,
+            running = true,
         ),
-        entry(AgentId(7), "Retired plan").copy(
-            completionStatus = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Failure,
-            hasSchedule = true,
+        entry(AgentId(7), "Failed job").copy(
+            lifecycle = SessionLifecycle.Scheduled,
+            completionStatus = AgentCompletionOutcome.Failure,
         ),
     )
     override fun unifiedSessionCatalogNonce() = nonce
     override suspend fun listSessionGroups() = listOf(
-        UnifiedSessionGroupSummary("host", "/workspace", null, hasRunning = true, hasDefaultVisible = true,
-            hasArchivedOnly = true, hasScheduledOnly = true, hasArchivedAndScheduled = true),
+        UnifiedSessionGroupSummary(
+            environmentId = "host",
+            cwd = "/workspace",
+            partitions = mapOf(
+                SessionLifecycleKind.Active to UnifiedSessionGroupPartition(hasRunning = true, hasError = true, latestUpdatedAt = fiveMinutesAgo),
+                SessionLifecycleKind.Scheduled to UnifiedSessionGroupPartition(hasRunning = true, hasError = false, latestUpdatedAt = fiveMinutesAgo),
+                SessionLifecycleKind.Archived to UnifiedSessionGroupPartition(hasRunning = false, hasError = false, latestUpdatedAt = tenMinutesAgo),
+            ),
+        ),
     )
     override suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
         val matches = visible(query.includeArchived, query.includeScheduled)
@@ -157,7 +182,13 @@ private class SidebarReads : SessionGroupReads {
     override suspend fun listTaskSessions(query: UnifiedTasksQuery) =
         UnifiedTasksSnapshot(visible(query.includeArchived, query.includeScheduled))
     private fun visible(archived: Boolean, scheduled: Boolean) =
-        rows.filter { (archived || !it.archived) && (scheduled || !it.hasSchedule) }
+        rows.filter {
+            when (it.lifecycle.kind) {
+                SessionLifecycleKind.Active -> true
+                SessionLifecycleKind.Scheduled -> scheduled
+                SessionLifecycleKind.Archived -> archived
+            }
+        }
 
     private fun entry(
         rootAgentId: AgentId,
@@ -168,12 +199,12 @@ private class SidebarReads : SessionGroupReads {
         name = title,
         cwd = "/workspace",
         environmentId = "host",
-        archived = false,
-        hasSchedule = false,
+        lifecycle = SessionLifecycle.Active,
+        completionStatus = null,
+        hasError = false,
         running = false,
         hasPendingAsk = false,
         awaitingEvent = false,
-        taskStatus = TaskSessionStatus.Idle,
         environmentOnline = true,
         createdAt = null,
         updatedAt = null,
@@ -185,10 +216,12 @@ private class SidebarActions : SessionGroupActions {
     val opened = mutableListOf<AgentId>()
     val renamed = mutableListOf<AgentId>()
     val completions = mutableListOf<Pair<AgentId, AgentCompletionOutcome?>>()
+    val archived = mutableListOf<Pair<AgentId, Boolean>>()
     val deleteRequested = mutableListOf<AgentId>()
     override suspend fun open(row: SessionCatalogRow) { opened += row.rootAgentId }
     override suspend fun rename(row: SessionCatalogRow) { renamed += row.rootAgentId }
     override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) { completions += agentId to outcome }
+    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { this.archived += rootAgentId to archived }
     override suspend fun requestDelete(row: SessionCatalogRow) { deleteRequested += row.rootAgentId }
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) = Unit
 }

@@ -1,8 +1,9 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
-
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
 import kotlinx.coroutines.flow.Flow
@@ -13,6 +14,15 @@ public data class SessionGroupKey(public val environmentId: String, public val c
 
 public inline val UnifiedSessionGroupSummary.key: SessionGroupKey
     get() = SessionGroupKey(environmentId, cwd)
+
+public val UnifiedSessionGroupSummary.hasRunning: Boolean
+    get() = partitions.values.any { it.hasRunning }
+
+public val UnifiedSessionGroupSummary.hasError: Boolean
+    get() = partitions.values.any { it.hasError }
+
+public val UnifiedSessionGroupSummary.latestUpdatedAt: Instant?
+    get() = partitions.values.mapNotNull { it.latestUpdatedAt }.maxOrNull()
 
 public expect fun defaultSessionCatalogEnvironmentsState(): StateFlow<List<EnvironmentDescriptor>>
 
@@ -46,19 +56,21 @@ public data class SessionCatalogRow(
     public val name: String?,
     public val cwd: String?,
     public val environmentId: String,
-    public val archived: Boolean,
-    public val hasSchedule: Boolean,
+    public val lifecycle: SessionLifecycle = SessionLifecycle.Active,
     public val running: Boolean,
     public val hasPendingAsk: Boolean,
+    public val hasError: Boolean = false,
     public val offline: Boolean,
     public val updatedAt: Instant?,
     public val createdAt: Instant?,
     public val runnerKind: SessionRunnerKind = SessionRunnerKind.Responses,
     public val clientConfigId: String? = null,
     public val environmentDisplayName: String? = null,
-    public val completionStatus: AgentCompletionOutcome? = AgentCompletionOutcome.Success.takeIf { archived },
+    public val completionStatus: AgentCompletionOutcome? = null,
     public val isChild: Boolean = false,
 ) {
+    public val archived: Boolean get() = !isChild && lifecycle.isArchived
+    public val hasSchedule: Boolean get() = !isChild && lifecycle.isScheduled
     public val completionLabel: String? get() = when (completionStatus) {
         AgentCompletionOutcome.Success -> "Completed"
         AgentCompletionOutcome.Failure -> "Failed"
@@ -88,22 +100,15 @@ public data class SessionGroupsState(
     public val manualEnvironmentExpansion: Map<String, Boolean> = emptyMap(),
     public val failure: Throwable? = null,
 ) {
+    public fun isLifecycleVisible(kind: SessionLifecycleKind): Boolean = when (kind) {
+        SessionLifecycleKind.Active -> true
+        SessionLifecycleKind.Scheduled -> showScheduled
+        SessionLifecycleKind.Archived -> showArchived
+    }
+
     public val visibleGroups: List<UnifiedSessionGroupSummary>? = groups?.mapNotNull { summary ->
-        if (summary.partitions.isNotEmpty()) {
-            val visible = summary.partitions.filter { (showArchived || !it.archived) && (showScheduled || !it.scheduled) }
-            summary.takeIf { visible.isNotEmpty() }?.copy(
-                hasRunning = visible.any { it.hasRunning },
-                latestUpdatedAt = visible.mapNotNull { it.latestUpdatedAt }.maxOrNull(),
-            )
-        } else {
-            // A legacy aggregate is safe to display only if none of its partitions are hidden.
-            val visible = summary.hasDefaultVisible || (showArchived && summary.hasArchivedOnly) ||
-                (showScheduled && summary.hasScheduledOnly) ||
-                (showArchived && showScheduled && summary.hasArchivedAndScheduled)
-            val hidden = (!showArchived && summary.hasArchivedOnly) || (!showScheduled && summary.hasScheduledOnly) ||
-                ((!showArchived || !showScheduled) && summary.hasArchivedAndScheduled)
-            summary.takeIf { visible }?.let { if (hidden) it.copy(hasRunning = false, latestUpdatedAt = null) else it }
-        }
+        val visible = summary.visiblePartitions(includeScheduled = showScheduled, includeArchived = showArchived)
+        summary.takeIf { visible.isNotEmpty() }?.copy(partitions = visible)
     }?.sortedWith(
         compareBy<UnifiedSessionGroupSummary> { it.cwd == null }.thenByDescending { it.latestUpdatedAt }
             .thenBy { it.environmentId }.thenBy { it.cwd },
@@ -123,7 +128,7 @@ public data class SessionGroupsState(
     public fun visibleEntries(key: SessionGroupKey): List<SessionCatalogRow> {
         if (key !in visibleKeys) return emptyList()
         return pages[key]?.entries.orEmpty().asSequence()
-            .filter { (showArchived || it.completionStatus == null) && (showScheduled || !it.hasSchedule) }
+            .filter { isLifecycleVisible(it.lifecycle.kind) }
             .take(pageLimit(key)).toList()
     }
 }
@@ -138,6 +143,7 @@ public val TaskSessionStatus.displayTitle: String
         TaskSessionStatus.AwaitingReply -> "Awaiting reply"
         TaskSessionStatus.Running -> "Running"
         TaskSessionStatus.AwaitingEvent -> "Awaiting event"
+        TaskSessionStatus.Error -> "Error"
         TaskSessionStatus.Idle -> "Idle"
     }
 
@@ -148,7 +154,7 @@ public data class TaskSessionGroup(
     public val title: String get() = status.displayTitle
 }
 
-/** Null groups means loading; otherwise all four groups are present in priority order. */
+/** Null groups means loading; otherwise all five groups are present in priority order. */
 public data class TasksCatalogState(
     public val groups: List<TaskSessionGroup>? = null,
     public val showArchived: Boolean = false,

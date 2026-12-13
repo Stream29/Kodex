@@ -2,18 +2,13 @@ package io.github.stream29.kodex.app.cloudbackend
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
-import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
-import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
-import io.github.stream29.kodex.agentsession.inmemory.InMemoryKodexSessionRepository
-import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -44,10 +39,6 @@ import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
-import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlin.coroutines.CoroutineContext
 import org.jetbrains.exposed.v1.jdbc.insert
 import java.util.UUID
 import kotlin.test.assertEquals
@@ -62,57 +53,49 @@ val cloudTurnControlEndToEndTestPersistenceOps by testSuite(compartment = { Test
     test("postgresWatchdogSnapshotStates") { postgresWatchdogSnapshotStates() }
     test("postgresWatchdogReconcilesExpiredTurns") { postgresWatchdogReconcilesExpiredTurns() }
 
-    test("completion cleanup reaches an already completed Agent whether or not it has an active lease") {
-        coroutineScope {
+    test("completion cleanup and schedule wakeups reach an already completed Agent on the caller connection") {
+        withIsolatedTurnPostgres { database ->
             val wakeups = mutableListOf<AgentId>()
             InMemoryTurnStore(nowMs = { 0L }, onWakeup = { wakeups += it }).use { turns ->
-                val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies(turnStore = turns))
-                val sessions = object : KodexSessionRepository, SessionApplicationService by repository {
-                    override val coroutineContext: CoroutineContext get() = repository.coroutineContext
-                    override val openSessions: StateFlow<Map<AgentId, KodexAgentSession>> = MutableStateFlow(emptyMap())
-                    override val turnStore = turns
-                    override suspend fun getAgentStorage(agentId: AgentId): MutableKodexAgentStorage? = repository.storageOrNull(agentId)
-                    override suspend fun openAgent(agentId: AgentId): KodexAgentSession? = error("Unused in wakeup test")
-                    override suspend fun open(rootAgentId: AgentId): KodexAgentSession = error("Unused in wakeup test")
-                    override suspend fun closeSession(rootAgentId: AgentId) = Unit
-                    override suspend fun closeAllSessions() = Unit
-                }
-                val provider = AgentProviderConfig.Responses(providerId = "fixture", model = OpenAiModelId("test"))
-                val cwd = AgentCwd("fixture", "/work")
-                val idle = repository.create(cwd, provider)
-                val active = repository.create(cwd, provider)
-                turns.startTurn(active, TurnLeaseId("active-completion"))
+                val idleStorage = database.seedTurnTestAgent(AgentId(101), completed = true)
+                val activeStorage = database.seedTurnTestAgent(AgentId(102), completed = true)
+                turns.startTurn(activeStorage.agentId, TurnLeaseId("active-completion"))
 
-                suspend fun deliver(id: AgentId, control: TurnControl) {
-                    val entry = WakeupOutboxEntry(id, control.commandId, TurnControlJson.encodeToJsonElement(
-                        TurnControl.serializer(), control,
-                    ))
-                    deliverCloudEventWakeup(entry, turns, sessions)
-                }
+                database.jdbcDataSource.connection.use { connection ->
+                    suspend fun deliver(id: AgentId, control: TurnControl) {
+                        val entry = WakeupOutboxEntry(id, control.commandId, TurnControlJson.encodeToJsonElement(
+                            TurnControl.serializer(), control,
+                        ))
+                        deliverCloudEventWakeup(connection, entry, turns)
+                    }
 
-                for (id in listOf(idle, active)) {
-                    assertTrue(repository.completeAgent(id).completed)
-                    val state = turns.getTurnState(id)
-                    val head = assertNotNull(sessions.getAgentStorage(id)).currentHead()
-                    val background = TurnControl.Steer(
-                        "background-${id.value}", head.revertClock, listOf(StableTerminalExitedEvent(17, "worker", "exit 0", 0)),
-                    )
-                    deliver(id, background)
-                    assertTrue(turns.listControlsWithVersion(id).commands.isEmpty())
+                    for (storage in listOf(idleStorage, activeStorage)) {
+                        val id = storage.agentId
+                        val state = turns.getTurnState(id)
+                        val head = storage.currentHead()
+                        val background = TurnControl.Steer(
+                            "background-${id.value}", head.revertClock, listOf(StableTerminalExitedEvent(17, "worker", "exit 0", 0)),
+                        )
+                        deliver(id, background)
+                        assertTrue(turns.listControlsWithVersion(id).commands.isEmpty())
 
-                    val cleanup = TurnControl.ClearPending(
-                        "complete-clear-pending:${id.value}:test", head.revertClock,
-                        completedByTerminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
-                        fromCompletion = true,
-                        allowedPendingKeys = emptyList(),
-                        completionHeadIndex = head.headIndex,
-                    )
-                    repeat(2) { deliver(id, cleanup) }
-                    assertEquals(listOf(cleanup), turns.listControlsWithVersion(id).commands)
-                    assertEquals(state, turns.getTurnState(id))
-                    assertTrue(assertNotNull(repository.getAgentRecord(id)).completed)
+                        val cleanup = TurnControl.ClearPending(
+                            "complete-clear-pending:${id.value}:test", head.revertClock,
+                            completedByTerminalId = EnvironmentTerminalRef("AAAAAAAAAAAAAAAAAAAAAA"),
+                            fromCompletion = true,
+                            allowedPendingKeys = emptyList(),
+                            completionHeadIndex = head.headIndex,
+                        )
+                        repeat(2) { deliver(id, cleanup) }
+                        val scheduled = TurnControl.Steer(
+                            "schedule-${id.value}", head.revertClock, listOf(StableScheduleEvent(1L, "nightly")),
+                        )
+                        repeat(2) { deliver(id, scheduled) }
+                        assertEquals(listOf(cleanup, scheduled), turns.listControlsWithVersion(id).commands)
+                        assertEquals(state, turns.getTurnState(id))
+                    }
                 }
-                assertEquals(listOf(idle), wakeups)
+                assertEquals(listOf(idleStorage.agentId), wakeups)
             }
         }
     }
@@ -160,6 +143,19 @@ internal suspend fun postgresWatchdogSnapshotStates() = withIsolatedTurnPostgres
     assertEquals(storage.currentHead(), readCloudAgentFrontier(database, database.ioDispatcher, storage.agentId))
     assertEquals(compacted, storage.currentMainTrackFrontier())
     checkSnapshot("Compacted with a later AskUser commit", WatchdogAgentPhase.Parked)
+
+    val (_, errorFrontier) = storage.beginTurn()
+    storage.appendWatchdogHistory(StableError("boom"))
+    val errorSnap = assertNotNull(inspectPostgresAgentSnapshot(database, storage.agentId))
+    assertEquals(WatchdogAgentPhase.Parked, errorSnap.phase)
+    assertTrue(errorSnap.isError)
+    assertEquals(errorFrontier.turnClock, errorSnap.lastErrorTurnClock)
+
+    storage.appendWatchdogHistory(StableUserMessage(listOf(ContentItem.InputText("retry"))))
+    val recoveredSnap = assertNotNull(inspectPostgresAgentSnapshot(database, storage.agentId))
+    assertEquals(WatchdogAgentPhase.NeedsResume, recoveredSnap.phase)
+    assertFalse(recoveredSnap.isError)
+    assertNull(recoveredSnap.lastErrorTurnClock)
 }
 
 internal suspend fun postgresWatchdogReconcilesExpiredTurns() = withIsolatedTurnPostgres { database ->

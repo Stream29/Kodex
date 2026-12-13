@@ -12,8 +12,11 @@ import io.github.stream29.kodex.cli.sessiontabbar.MosaicSessionTabMenuPlacement
 @Composable
 internal fun BoxScope.SessionTabContextMenuPopup(
     target: PersistedSessionViewModel, anchor: TuiPopupAnchor, clickPosition: IntOffset?,
-    onDismiss: () -> Unit, onClose: () -> Unit, onCloseAndArchive: (PersistedSessionViewModel) -> Unit,
-    onRename: () -> Unit, onDelete: () -> Unit, createdAt: String? = null, updatedAt: String? = null,
+    onDismiss: () -> Unit, onClose: () -> Unit, onArchiveAndClose: (PersistedSessionViewModel) -> Unit,
+    onRename: () -> Unit, onDelete: () -> Unit,
+    onSetArchived: (Boolean) -> Unit = {},
+    onComplete: (AgentCompletionOutcome) -> Unit = {},
+    createdAt: String? = null, updatedAt: String? = null,
 ) {
     val renderer = remember(this) { MosaicApplicationMenuRenderer(this) }
     renderer.Tab(
@@ -22,8 +25,12 @@ internal fun BoxScope.SessionTabContextMenuPopup(
             agentId = target.rootAgentId, title = target.name.value, isRoot = true, openReady = true,
             completionStatus = target.completionStatus.value, createdAt = createdAt, updatedAt = updatedAt,
             deleteEnabled = true, onCopyText = null, onRename = onRename, onClose = onClose,
-            onCompleteAndClose = { if (it == AgentCompletionOutcome.Success) onCloseAndArchive(target) },
+            onCompleteAndClose = onComplete,
             onReopen = {}, onDelete = onDelete,
+            sessionLifecycle = target.sessionLifecycle.value,
+            onSetArchived = onSetArchived,
+            onArchiveAndClose = { onArchiveAndClose(target) },
+            onComplete = onComplete,
         ),
         onDismiss,
     )

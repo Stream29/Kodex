@@ -182,6 +182,30 @@ class CliContractTest {
         assertEquals(CliNamespace.RemoteStatic, usage("agent", "unknown").namespace)
     }
 
+    @Test
+    fun sessionArchiveAndUnarchiveRequireAgentAndRejectLegacySession() {
+        val archive = parsed("session", "archive", "--agent", "7")
+        assertEquals(CliCommand.Static(CliCommandId.SessionArchive), archive.command)
+        assertEquals("7", archive.arguments.option("--agent"))
+        assertNull(archive.stdinSpec)
+        assertEquals(listOf("session", "archive", "--agent=7"), archive.remoteArgs)
+        assertEquals(archive.remoteArgs, parsed(*archive.remoteArgs.toTypedArray()).remoteArgs)
+
+        val unarchive = parsed("session", "unarchive", "-a", "7")
+        assertEquals(CliCommand.Static(CliCommandId.SessionUnarchive), unarchive.command)
+        assertEquals("7", unarchive.arguments.option("--agent"))
+        assertNull(unarchive.stdinSpec)
+        assertEquals(listOf("session", "unarchive", "--agent=7"), unarchive.remoteArgs)
+        assertEquals(unarchive.remoteArgs, parsed(*unarchive.remoteArgs.toTypedArray()).remoteArgs)
+
+        usage("session", "archive")
+        usage("session", "unarchive")
+        usage("session", "archive", "--session", "7")
+        usage("session", "unarchive", "--session", "7")
+        usage("session", "archive", "--agent", "-1")
+        usage("session", "unarchive", "--agent", "not-an-id")
+    }
+
     private fun parsed(vararg args: String): CliParseResult.ParsedCommand =
         assertIs<CliParseResult.ParsedCommand>(CliContract.parse(args.toList()))
 

@@ -31,6 +31,7 @@ import java.sql.Connection
 import kotlin.random.Random
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -116,6 +117,64 @@ val postgresAskUserAnswerTransactionTest by testSuite(compartment = { TestCompar
             }
         }
     }
+
+    for (mode in AskUserDeliveryMode.entries) {
+        test("root $mode answer unarchives and soft-reopens; duplicate answer after re-archive is a no-op") {
+            withPostgresAgent { db, storage ->
+                val ask = storage.createAskUser(pgQuestions, deliveryMode = mode)
+                db.transaction {
+                    exec("UPDATE agents SET completion_status = 'success' WHERE agent_id = 17")
+                    exec("UPDATE sessions SET archived_at = TIMESTAMPTZ '2026-01-01T00:00:00Z' WHERE root_agent_id = 17")
+                }
+
+                val transaction = postgresAskUserAnswerTransaction()
+                assertEquals(pgResponse, transaction.answer(storage, ask.askId, pgResponse).answer?.response)
+                assertEquals(null to null, db.readRootStatus(AgentId(17)))
+
+                // Re-archive and re-complete; answering the same askId again must throw without mutating state.
+                db.transaction {
+                    exec("UPDATE agents SET completion_status = 'success' WHERE agent_id = 17")
+                    exec("UPDATE sessions SET archived_at = TIMESTAMPTZ '2026-01-02T00:00:00Z' WHERE root_agent_id = 17")
+                }
+                assertFailsWith<AskUserAlreadyAnswered> { transaction.answer(storage, ask.askId, pgResponse) }
+                val (statusAfterDup, archivedAfterDup) = db.readRootStatus(AgentId(17))
+                assertEquals("success", statusAfterDup)
+                assertNotNull(archivedAfterDup)
+            }
+        }
+    }
+
+    test("child answer soft-reopens the child without unarchiving its archived root session") {
+        withPostgresAgent { db, _ ->
+            db.transaction {
+                exec(
+                    """
+                    INSERT INTO agents (agent_id, root_agent_id, parent_agent_id, cwd_environment, cwd_path, provider_config)
+                    VALUES (18, 17, 17, 'test-env', '/work', '{"type":"acp","clientConfigId":"test-acp"}')
+                    """.trimIndent(),
+                )
+            }
+            val childStorage = PostgresAgentStorage.open(db, AgentId(18))
+            val ask = childStorage.createAskUser(pgQuestions, deliveryMode = AskUserDeliveryMode.SteerTurn)
+            db.transaction {
+                exec("UPDATE agents SET completion_status = 'success' WHERE agent_id = 18")
+                exec("UPDATE sessions SET archived_at = TIMESTAMPTZ '2026-01-01T00:00:00Z' WHERE root_agent_id = 17")
+            }
+
+            val transaction = postgresAskUserAnswerTransaction()
+            assertEquals(pgResponse, transaction.answer(childStorage, ask.askId, pgResponse).answer?.response)
+
+            val childStatus = db.suspendTransaction {
+                exec("SELECT completion_status FROM agents WHERE agent_id = 18") { rows ->
+                    check(rows.next())
+                    rows.getString(1)
+                }
+            }
+            assertNull(childStatus)
+            val (_, rootArchivedAt) = db.readRootStatus(AgentId(17))
+            assertNotNull(rootArchivedAt, "Child answer must not unarchive the root session")
+        }
+    }
 }
 
 private val pgQuestions = RequestUserInputArgs(listOf(RequestUserInputQuestion("choice", "Color", "Pick a color")))
@@ -127,6 +186,19 @@ private data class OutboxRow(
     val control: TurnControl,
     val deliverImmediately: Boolean,
 )
+
+private suspend fun PostgresDatabase.readRootStatus(rootAgentId: AgentId): Pair<String?, String?> = suspendTransaction {
+    checkNotNull(exec(
+        """
+        SELECT a.completion_status, s.archived_at::text
+        FROM agents a JOIN sessions s ON s.root_agent_id = a.agent_id
+        WHERE a.agent_id = ${rootAgentId.value}
+        """.trimIndent(),
+    ) { rows ->
+        check(rows.next())
+        rows.getString(1) to rows.getString(2)
+    })
+}
 
 private suspend fun PostgresDatabase.readOutbox(): List<OutboxRow> = suspendTransaction {
     checkNotNull(exec(

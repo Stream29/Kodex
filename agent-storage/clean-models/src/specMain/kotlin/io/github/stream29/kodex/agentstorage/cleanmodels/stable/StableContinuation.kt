@@ -36,10 +36,18 @@ public sealed interface ContinuationCursor {
         public val clientConfigId: String,
         public val cwd: AgentCwd,
         public val externalSessionId: String,
+        /**
+         * Highest commit index known to have been dispatched on this external ACP session, or `null`
+         * for legacy v8 cursors whose dispatch watermark is unknown.
+         */
+        public val lastDispatchedCommitIndex: Int? = null,
     ) : ContinuationCursor {
         init {
             require(clientConfigId.isNotBlank()) { "ACP continuation clientConfigId must not be blank." }
             require(externalSessionId.isNotBlank()) { "ACP continuation externalSessionId must not be blank." }
+            require(lastDispatchedCommitIndex == null || lastDispatchedCommitIndex >= 0) {
+                "ACP continuation lastDispatchedCommitIndex must be >= 0: $lastDispatchedCommitIndex"
+            }
         }
     }
 }

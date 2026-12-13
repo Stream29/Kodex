@@ -3,7 +3,11 @@
 package io.github.stream29.kodex.app.cloudbackend.cli.core
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
+import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
+import io.github.stream29.kodex.utils.rpcexception.SessionHasSchedules
+import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
@@ -340,8 +344,40 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         assertContains(legacySession.body, "Option --session has been removed")
 
         assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "rename", "--agent", "7", "--name", "Renamed")))).exitCode)
-        assertTrue(assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "archive", "--agent", "7")))).exitCode != 0)
-        assertTrue(assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "unarchive", "--agent", "7")))).exitCode != 0)
+        val archived = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "archive", "--agent", "7"))))
+        assertEquals(0, archived.exitCode)
+        val archivedResult = Json.parseToJsonElement(archived.body).jsonObject["result"]!!.jsonObject
+        assertEquals(7, archivedResult["root_agent_id"]?.jsonPrimitive?.int)
+        assertTrue(archivedResult["changed"]?.jsonPrimitive?.boolean == true)
+        assertEquals("archived", archivedResult["lifecycle"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        val archivedAgain = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "archive", "--agent", "7"))))
+        assertEquals(0, archivedAgain.exitCode)
+        assertFalse(Json.parseToJsonElement(archivedAgain.body).jsonObject["result"]!!.jsonObject["changed"]!!.jsonPrimitive.boolean)
+        val listWithoutArchived = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "list"))))
+        assertEquals(0, listWithoutArchived.exitCode)
+        assertTrue(Json.parseToJsonElement(listWithoutArchived.body).jsonObject["result"]!!.jsonObject["sessions"]!!.jsonArray.isEmpty())
+        val listWithArchived = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "list", "--include-archived"))))
+        assertEquals(0, listWithArchived.exitCode)
+        val listedRow = Json.parseToJsonElement(listWithArchived.body).jsonObject["result"]!!.jsonObject["sessions"]!!.jsonArray.single().jsonObject
+        assertEquals("archived", listedRow["lifecycle"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        assertEquals(false, listedRow["has_error"]?.jsonPrimitive?.boolean)
+        val unarchived = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "unarchive", "--agent", "7"))))
+        assertEquals(0, unarchived.exitCode)
+        val unarchivedResult = Json.parseToJsonElement(unarchived.body).jsonObject["result"]!!.jsonObject
+        assertTrue(unarchivedResult["changed"]?.jsonPrimitive?.boolean == true)
+        assertEquals("active", unarchivedResult["lifecycle"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+
+        // Archiving a scheduled session is rejected with HTTP 409 session_has_schedules.
+        val sched = fake.createSchedule(AgentId(7), ScheduleTriggerSpec.DelaySeconds(300), "keep active")
+        val blockedArchive = assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "archive", "--agent", "7"))))
+        assertEquals(1, blockedArchive.exitCode)
+        assertEquals(HttpStatusCode.Conflict, blockedArchive.status)
+        assertEquals(
+            "session_has_schedules",
+            Json.parseToJsonElement(blockedArchive.body).jsonObject["error"]?.jsonObject?.get("code")?.jsonPrimitive?.content,
+        )
+        assertTrue(fake.deleteSchedule(sched.scheduleId))
+
         assertEquals(0, assertIs<CliResult.Text>(engine.execute(operatorContext(listOf("session", "delete", "--agent", "7")))).exitCode)
 
         val aSpawn = assertIs<CliResult.Text>(
@@ -362,6 +398,8 @@ val cliCoreCommandMatrixTest by testSuite(compartment = { TestCompartment.RealTi
         val statusResult = Json.parseToJsonElement(status.body).jsonObject["result"]!!.jsonObject
         assertEquals(7, statusResult["agent_id"]?.jsonPrimitive?.int)
         assertEquals("workstation:/repo", statusResult["cwd"]?.jsonPrimitive?.content)
+        assertEquals("active", statusResult["lifecycle"]?.jsonObject?.get("type")?.jsonPrimitive?.content)
+        assertEquals(false, statusResult["has_error"]?.jsonPrimitive?.boolean)
         assertEquals(950L, statusResult["context_window"]?.jsonObject?.get("effective_window_tokens")?.jsonPrimitive?.content?.toLong())
 
         val submit = assertIs<CliResult.Text>(
@@ -1044,19 +1082,31 @@ internal class FakeCliCoreBackend : CliCoreBackend {
 
     override suspend fun deleteSchedule(scheduleId: Long): Boolean = schedules.remove(scheduleId) != null
 
-    override suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> = listOf(
-        SessionCatalogEntry(
-            rootAgentId = AgentId(7),
-            cwd = AgentCwd("env-raw-1", "/repo"),
-            providerConfig = AgentProviderConfig.Responses("prov-1", OpenAiModelId("gpt-5")),
-            name = "Main",
-            createdAt = FixedNow,
-            updatedAt = FixedNow,
-            archived = false,
-            running = true,
-            isActive = true,
-        ),
-    )
+    private val archivedSessions = mutableSetOf<AgentId>()
+
+    override suspend fun getSessionCatalog(includeArchived: Boolean): List<SessionCatalogEntry> {
+        val id = AgentId(7)
+        val isArchived = id in archivedSessions
+        if (!includeArchived && isArchived) return emptyList()
+        val lifecycle = SessionLifecycle.fromFacts(
+            archivedAt = FixedNow.takeIf { isArchived },
+            hasSchedule = schedules.values.any { it.agentId == id },
+        )
+        return listOf(
+            SessionCatalogEntry(
+                rootAgentId = id,
+                cwd = AgentCwd("env-raw-1", "/repo"),
+                providerConfig = AgentProviderConfig.Responses("prov-1", OpenAiModelId("gpt-5")),
+                name = "Main",
+                createdAt = FixedNow,
+                updatedAt = FixedNow,
+                lifecycle = lifecycle,
+                hasError = false,
+                running = true,
+                isActive = true,
+            ),
+        )
+    }
 
     override suspend fun isRootAgent(agentId: AgentId): Boolean = agentId.value == 7 || agentId.value == 10
 
@@ -1066,6 +1116,24 @@ internal class FakeCliCoreBackend : CliCoreBackend {
     }
 
     override suspend fun renameSession(rootAgentId: AgentId, name: String) = Unit
+
+    override suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt {
+        if (!isRootAgent(rootAgentId)) throw SessionNotFound()
+        if (schedules.values.any { it.agentId == rootAgentId }) throw SessionHasSchedules()
+        val changed = archivedSessions.add(rootAgentId)
+        return SessionArchiveReceipt(rootAgentId, SessionLifecycle.Archived(FixedNow), changed)
+    }
+
+    override suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveReceipt {
+        if (!isRootAgent(rootAgentId)) throw SessionNotFound()
+        val changed = archivedSessions.remove(rootAgentId)
+        val lifecycle = SessionLifecycle.fromFacts(
+            archivedAt = null,
+            hasSchedule = schedules.values.any { it.agentId == rootAgentId },
+        )
+        return SessionArchiveReceipt(rootAgentId, lifecycle, changed)
+    }
+
     override suspend fun deleteSession(rootAgentId: AgentId): Boolean = true
 
     override suspend fun readAgentSnapshot(agentId: AgentId): CliAgentSnapshot {
@@ -1076,6 +1144,14 @@ internal class FakeCliCoreBackend : CliCoreBackend {
             reasoningEffort = ReasoningEffort.Medium,
             serviceTier = ServiceTier.Default,
         )
+        val lifecycle = if (isRootAgent(agentId)) {
+            SessionLifecycle.fromFacts(
+                archivedAt = FixedNow.takeIf { agentId in archivedSessions },
+                hasSchedule = schedules.values.any { it.agentId == agentId },
+            )
+        } else {
+            null
+        }
         return CliAgentSnapshot(
             latestIndex = 5,
             settings = KodexAgentSettings(
@@ -1086,6 +1162,8 @@ internal class FakeCliCoreBackend : CliCoreBackend {
             ),
             running = true,
             tokenMeta = LlmRequestMeta.Usage(totalTokens = 200L),
+            lifecycle = lifecycle,
+            hasError = false,
         )
     }
 

@@ -327,10 +327,10 @@ private open class OverlayApplication(tab: NavigationSession) : NavigationApplic
                 listOf(catalogFixtureRow(AgentId(500), "Escape child").copy(isChild = true)))),
         ))
         override val environments = emptyFlow<List<EnvironmentDescriptor>>()
-        override val showArchived = MutableStateFlow(false)
+        override val includeCompleted = MutableStateFlow(false)
         override fun setVisible(visible: Boolean) = Unit
         override fun retry() = error("Unexpected retry")
-        override fun setShowArchived(enabled: Boolean) = error("Unexpected archive change")
+        override fun setIncludeCompleted(enabled: Boolean) = error("Unexpected includeCompleted change")
         override fun showMoreIdle() = error("Unexpected show more")
         override fun showLessIdle() = error("Unexpected show less")
         override fun toggleEnvironment(key: TaskEnvironmentKey) = error("Unexpected group change")

@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
@@ -161,7 +162,12 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
     }
 
     test("selects loading tab before first HTTP reply, overlaps core reads, enforces dependencies, and isolates slow/failed auxiliaries") {
-        val http = GatedSessionHttp(completionStatus = AgentCompletionOutcome.Success)
+        val archivedAt = Instant.fromEpochMilliseconds(1_700_000_000_000L)
+        val http = GatedSessionHttp(
+            completionStatus = AgentCompletionOutcome.Success,
+            sessionLifecycle = SessionLifecycle.Archived(archivedAt),
+            hasError = true,
+        )
         http.appendMetadata(LlmRequestMeta.Response(64_000, 2_000_000_000, 40))
         val headGate = http.gate(S.headChanges.id)
         val turnGate = http.gate(S.turnState.id)
@@ -191,6 +197,8 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
                 val tab = assertNotNull(root.navigation.value.selectedSession)
                 assertEquals(SessionAId, tab.rootAgentId)
                 assertEquals(PersistedSessionLifecycleState.Loading, tab.lifecycle.value)
+                assertEquals(SessionLifecycle.Archived(archivedAt), tab.sessionLifecycle.value)
+                assertTrue(tab.hasError.value)
                 assertNull(tab.rootAgent.value)
                 assertEquals("Alpha Session", tab.name.value)
 
@@ -322,7 +330,10 @@ val httpSessionOpenBootstrapTest by testSuite(compartment = { TestCompartment.Re
     }
 
     test("switching away while loading does not steal focus; closing cancels in-flight reads/streams and reopening creates a clean binding") {
-        val http = GatedSessionHttp(completionStatus = AgentCompletionOutcome.Success)
+        val http = GatedSessionHttp(
+            completionStatus = AgentCompletionOutcome.Success,
+            sessionLifecycle = SessionLifecycle.Archived(Instant.fromEpochMilliseconds(1_700_000_000_000L)),
+        )
         val firstHead = http.gate(S.headChanges.id)
         withFrontendApplication(httpFrontendServices(http), workingDirectory = "/workspace") { app ->
             val root = app.viewModel
@@ -577,6 +588,8 @@ private class Gate {
 private class GatedSessionHttp(
     private val includeSecondSession: Boolean = false,
     private val completionStatus: AgentCompletionOutcome? = null,
+    private val sessionLifecycle: SessionLifecycle = SessionLifecycle.Active,
+    private val hasError: Boolean = false,
 ) : BusinessHttpClient {
     private val env = EnvironmentDescriptor(
         EnvironmentId("local"), "local", OsPlatform.Linux, "local",
@@ -711,11 +724,15 @@ private class GatedSessionHttp(
             G.getEnvironments.id -> listOf(env)
             G.listSessionGroupHeads.id -> listOf(
                 UnifiedSessionGroupSummary(
-                    "local", "/workspace", ts, false,
-                    hasDefaultVisible = completionStatus == null,
-                    hasArchivedOnly = completionStatus != null,
-                    hasScheduledOnly = false,
-                    hasArchivedAndScheduled = false,
+                    environmentId = "local",
+                    cwd = "/workspace",
+                    partitions = mapOf(
+                        sessionLifecycle.kind to UnifiedSessionGroupPartition(
+                            hasRunning = false,
+                            hasError = hasError,
+                            latestUpdatedAt = ts,
+                        ),
+                    ),
                 ),
             )
             G.listUnifiedSessionsInGroup.id -> UnifiedSessionGroupPage(
@@ -725,11 +742,11 @@ private class GatedSessionHttp(
                     cwd = "/workspace",
                     createdAt = ts,
                     updatedAt = ts,
+                    lifecycle = sessionLifecycle,
                     running = false,
-                    hasSchedule = false,
                     hasPendingAsk = false,
                     awaitingEvent = false,
-                    taskStatus = TaskSessionStatus.Idle,
+                    hasError = hasError,
                     environmentOnline = true,
                     environmentId = "local",
                     completionStatus = completionStatus,
@@ -747,13 +764,28 @@ private class GatedSessionHttp(
                 val id = (parameters as BusinessParameters.Agent).agentId
                 if (!(body as io.github.stream29.kodex.rpc.models.SubagentsQuery).metadataOnly) {
                     subagentReads.update { it + id }
-                    SubagentsSnapshot(emptyList(), null)
+                    SubagentsSnapshot(emptyList(), null, selectedSessionLifecycle = sessionLifecycle)
                 } else {
                     val settings = settingsCommit.commit as KodexAgentSettings
-                    SubagentsSnapshot(emptyList(), null, selected = io.github.stream29.kodex.rpc.models.SubagentSummary(
-                        id, null, id, if (id == SessionAId) "Alpha Session" else "Beta Session", settings.cwd,
-                        settings.runner.providerConfig, TaskSessionStatus.Idle, false, completionStatus, null, true,
-                    ))
+                    SubagentsSnapshot(
+                        children = emptyList(),
+                        parent = null,
+                        selected = io.github.stream29.kodex.rpc.models.SubagentSummary(
+                            agentId = id,
+                            parentAgentId = null,
+                            rootAgentId = id,
+                            name = if (id == SessionAId) "Alpha Session" else "Beta Session",
+                            cwd = settings.cwd,
+                            providerConfig = settings.runner.providerConfig,
+                            status = if (hasError) TaskSessionStatus.Error else TaskSessionStatus.Idle,
+                            running = false,
+                            completionStatus = completionStatus,
+                            updatedAt = null,
+                            online = true,
+                            hasError = hasError,
+                        ),
+                        selectedSessionLifecycle = sessionLifecycle,
+                    )
                 }
             }
             G.listEnvironmentTerminals.id -> error("The frontend must bootstrap terminals with G71 only")

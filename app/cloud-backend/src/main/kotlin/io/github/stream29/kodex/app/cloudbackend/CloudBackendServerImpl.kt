@@ -355,8 +355,8 @@ public suspend fun <R> withCloudBackendServer(
     try {
         // Register in-process bounded notification hook dispatcher BEFORE readiness (§2.3.4).
         notificationHookDispatcher.start()
-        outboxWorker = WakeupOutboxWorker(database, backgroundScope, delivery = { entry ->
-            deliverCloudEventWakeup(entry, activeTurnStore, services.sessionRepository)
+        outboxWorker = WakeupOutboxWorker(database, backgroundScope, delivery = { connection, entry ->
+            deliverCloudEventWakeup(connection, entry, activeTurnStore)
         })
         engine.startSuspend(wait = false)
         if (bootstrapCode != null) {

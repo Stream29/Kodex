@@ -1,7 +1,6 @@
 package io.github.stream29.kodex.cli.app
 
 import de.infix.testBalloon.framework.core.testSuite
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
@@ -80,7 +79,7 @@ val sessionTreeCliSessionDeletionTest by testSuite {
             val input = vm.newSession.composer.state.value
             assertTrue(assertNotNull(vm.openDeleteSessionPopup(deleted.rootAgentId)).viewModel.delete())
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
-            assertTrue(vm.completeAndCloseAgent(archived, AgentCompletionOutcome.Success))
+            assertTrue(vm.archiveAndCloseSession(archived))
             assertTrue(vm.navigation.value.tabs.isEmpty())
             assertEquals(ApplicationTabSelection.NewSession, vm.navigation.value.selection)
             assertEquals(input, vm.newSession.composer.state.value)

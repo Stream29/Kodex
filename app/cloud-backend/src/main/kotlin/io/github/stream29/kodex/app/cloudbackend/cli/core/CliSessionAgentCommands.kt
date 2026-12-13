@@ -18,6 +18,7 @@ import io.github.stream29.kodex.acp.contract.AcpConfigOption
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.wireKind
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.app.cloudbackend.BusinessRejected
@@ -70,6 +71,7 @@ import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
+import io.github.stream29.kodex.utils.rpcexception.SessionHasSchedules
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import io.github.stream29.kodex.utils.rpcexception.SubagentCompletionNoticeFailed
 import io.github.stream29.kodex.utils.shellclient.StdoutSlice
@@ -375,7 +377,9 @@ private fun CliHandlers.registerSessionCommands(backend: CliCoreBackend) {
                 CliSessionCatalogRow(
                     rootAgentId = entry.rootAgentId,
                     name = entry.name,
+                    lifecycle = entry.lifecycle,
                     completionStatus = entry.completionStatus,
+                    hasError = entry.hasError,
                     running = entry.running,
                     isActive = entry.isActive,
                     createdAt = entry.createdAt?.toString(),
@@ -436,6 +440,32 @@ private fun CliHandlers.registerSessionCommands(backend: CliCoreBackend) {
             buildJsonObject {
                 put("root_agent_id", rootId.value)
                 put("name", name)
+            }
+        }
+    }
+
+    command(CliCommandId.SessionArchive) { args ->
+        args.operands(0)
+        val rootId = args.requiredAgentId()
+        executeSessionAgentEnvelope(initialRootAgentId = rootId, initialPhase = "archive") {
+            val receipt = backend.archiveSession(rootId)
+            buildJsonObject {
+                put("root_agent_id", receipt.rootAgentId.value)
+                put("lifecycle", CliJson.encodeToJsonElement(SessionLifecycle.serializer(), receipt.lifecycle))
+                put("changed", receipt.changed)
+            }
+        }
+    }
+
+    command(CliCommandId.SessionUnarchive) { args ->
+        args.operands(0)
+        val rootId = args.requiredAgentId()
+        executeSessionAgentEnvelope(initialRootAgentId = rootId, initialPhase = "unarchive") {
+            val receipt = backend.unarchiveSession(rootId)
+            buildJsonObject {
+                put("root_agent_id", receipt.rootAgentId.value)
+                put("lifecycle", CliJson.encodeToJsonElement(SessionLifecycle.serializer(), receipt.lifecycle))
+                put("changed", receipt.changed)
             }
         }
     }
@@ -908,7 +938,9 @@ private suspend fun buildAgentStatus(backend: CliCoreBackend, agentId: AgentId):
         serviceTier = responses?.serviceTier,
         requestUserInputMode = settings.requestUserInputMode,
         running = snapshot.running,
+        lifecycle = snapshot.lifecycle,
         completionStatus = snapshot.completionStatus,
+        hasError = snapshot.hasError,
         latestIndex = snapshot.latestIndex,
         now = backend.clock.now().toString(),
         contextWindow = contextWindow,
@@ -1058,6 +1090,16 @@ private suspend fun executeSessionAgentEnvelope(
         operationFailure("agent_not_active", "The target Agent is not active.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId)
     } catch (_: SessionHasRunningSubagents) {
         operationFailure("running_subagents", "The Session still has running subagents.", phase, CliOperationOutcome.Rejected, agentId, rootAgentId)
+    } catch (_: SessionHasSchedules) {
+        operationFailure(
+            "session_has_schedules",
+            "The Session still has active schedules.",
+            phase,
+            CliOperationOutcome.Rejected,
+            agentId,
+            rootAgentId,
+            status = HttpStatusCode.Conflict,
+        )
     } catch (ask: AskAnswerRejected) {
         val (code, msg) = if (ask.alreadyAnswered) {
             "already_answered" to "The question has already been answered."

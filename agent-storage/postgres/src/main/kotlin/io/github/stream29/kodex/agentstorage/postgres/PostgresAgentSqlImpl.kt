@@ -583,9 +583,12 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
                 pgColumn("agent_id", "INTEGER"),
                 pgColumn("root_agent_id", "INTEGER"),
                 pgColumn("parent_agent_id", "INTEGER", nullable = true),
-                pgColumn("completion_status", "TEXT"),
+                pgColumn("completion_status", "TEXT", nullable = true),
                 pgColumn("cache_nonce", "BIGINT"),
                 pgColumn("turn_clock", "BIGINT"),
+                pgColumn("frontier_kind", "TEXT"),
+                pgColumn("last_error_turn_clock", "BIGINT", nullable = true),
+                pgColumn("has_pending_ask", "BOOLEAN"),
                 pgColumn("cwd_environment", "TEXT"),
                 pgColumn("cwd_path", "TEXT"),
                 pgColumn("provider_config", "JSONB"),
@@ -594,6 +597,7 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
             indices = listOf(
                 "idx_agents_root_agent(root_agent_id)",
                 "idx_agents_roots(agent_id) WHERE parent_agent_id IS NULL",
+                "idx_agents_roots_active_frontier(frontier_kind, has_pending_ask, agent_id) WHERE parent_agent_id IS NULL AND (has_pending_ask OR frontier_kind IN ('await_pending', 'error'))",
                 "idx_agents_acp_client_config((provider_config->>'clientConfigId')) WHERE provider_config->>'type' = 'acp'",
                 "idx_agents_responses_provider((provider_config->>'providerId')) WHERE provider_config->>'type' = 'responses' AND provider_config->>'providerId' IS NOT NULL",
             ),
@@ -639,7 +643,10 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
                 pgColumn("cwd_path", "TEXT"),
                 pgColumn("provider_config", "JSONB"),
                 pgColumn("name", "TEXT", nullable = true),
-                pgColumn("completion_status", "TEXT"),
+                pgColumn("archived_at", "TIMESTAMPTZ", nullable = true),
+                pgColumn("session_lifecycle", "TEXT"),
+                pgColumn("completion_status", "TEXT", nullable = true),
+                pgColumn("frontier_is_error", "BOOLEAN"),
                 pgColumn("created_at", "TIMESTAMPTZ", nullable = true),
                 pgColumn("updated_at", "TIMESTAMPTZ", nullable = true),
             ),
@@ -687,8 +694,8 @@ private val DefaultPostgresAgentSqlSchema = PostgresAgentSqlSchemaResult(
     examples = listOf(
         PostgresAgentSqlExample(
             title = "Recently updated sessions (Responses and ACP)",
-            sql = "SELECT root_agent_id, cwd_environment, cwd_path, provider_config, name, updated_at FROM session_catalog_view " +
-                "WHERE completion_status IS NULL ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT 30",
+            sql = "SELECT root_agent_id, cwd_environment, cwd_path, provider_config, name, session_lifecycle, frontier_is_error, updated_at FROM session_catalog_view " +
+                "WHERE archived_at IS NULL ORDER BY updated_at DESC NULLS LAST, root_agent_id DESC LIMIT 30",
         ),
         PostgresAgentSqlExample(
             title = "Turn and revert clocks for Agent 12",

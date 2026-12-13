@@ -296,15 +296,16 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                             stateless.getStateAt(AgentStatePosition(childId, head.revertClock, head.headIndex)) ==
                                 AgentStateSnapshot.AssistantFinal
                         }
-                        stateless.observeTurnState(childId).first { it == TurnState.NotActive }
-                        val subagents = global.listSubagents(rootId)
-                        assertEquals(listOf(childId), subagents.children.map { it.agentId })
-
                         val storage = assertIs<MutableKodexAgentStorage>(backend.sessionRepository.getAgentStorage(childId))
+                        // An open AskUser pauses subagent incomplete auto-resume so the child parks cleanly before completion.
                         val parkedAsk = backend.agent.createAskUser(
                             childId,
                             BusinessRequests.CreateAsk(RequestUserInputArgs(listOf(RequestUserInputQuestion("parked", "Question", "Proceed?")))),
                         )
+                        stateless.observeTurnState(childId).first { it == TurnState.NotActive }
+                        val subagents = global.listSubagents(rootId)
+                        assertEquals(listOf(childId), subagents.children.map { it.agentId })
+
                         val awaitedCancellation = async(start = CoroutineStart.UNDISPATCHED) {
                             assertFailsWith<AskAnswerRejected> { backend.agent.awaitAskUserAnswer(childId, parkedAsk.askId) }
                         }
@@ -333,6 +334,23 @@ val inMemoryBackendServicesFixtureTest by testSuite(compartment = { TestCompartm
                         stateless.observeTurnState(rootId).first { it == TurnState.NotActive }
                         val forkedId = backend.global.forkAgent(rootId)
                         assertTrue(global.isRootAgent(forkedId))
+
+                        // 3b. Archive / unarchive routes and scheduled archive rejection over HTTP.
+                        val archiveReceipt = global.archiveSession(forkedId)
+                        assertTrue(archiveReceipt.changed)
+                        assertTrue(archiveReceipt.lifecycle.isArchived)
+                        val scheduledFuture = backend.global.createSchedule(
+                            forkedId,
+                            ScheduleTriggerSpec.DelaySeconds(3_600),
+                            "future scheduled check",
+                        )
+                        val rejectedArchive = assertFailsWith<BusinessCallException> {
+                            global.archiveSession(forkedId)
+                        }
+                        assertEquals(BusinessErrorCode.SESSION_HAS_SCHEDULES, rejectedArchive.reportedError?.code)
+                        assertTrue(global.deleteSchedule(scheduledFuture.scheduleId))
+                        val unarchiveNoop = global.unarchiveSession(forkedId)
+                        assertEquals(false, unarchiveNoop.changed)
 
                         // 4. Schedule runner fires a due schedule onto the forked root agent.
                         val headBeforeSchedule = stateless.getHead(forkedId)

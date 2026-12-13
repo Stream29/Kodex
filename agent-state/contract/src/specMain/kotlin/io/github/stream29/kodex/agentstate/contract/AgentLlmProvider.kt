@@ -168,6 +168,23 @@ public interface ProviderHost {
 
     /** Records a provider-raised question using the host's normal ask persistence and delivery. */
     public suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode): AskUserEntry
+
+    /**
+     * Rolls back an unattempted ACP continuation or watermark write using durable storage as the
+     * single source of truth.
+     *
+     * Implementations inspect the current durable frontier under write ownership:
+     * - If the durable active ACP cursor does not match [externalSessionId], no-op and return `false`.
+     * - If [created] is `true`, append `StableContinuationInvalid("prompt_not_attempted")` and return `true`.
+     * - If [created] is `false` and `lastDispatchedCommitIndex == expectedNextWatermark`, rewrite
+     *   `StableContinuation` restoring `lastDispatchedCommitIndex = previousWatermark` and return `true`.
+     */
+    public suspend fun rollbackAcpContinuationIfPresent(
+        externalSessionId: String,
+        created: Boolean,
+        expectedNextWatermark: Int,
+        previousWatermark: Int?,
+    ): Boolean
 }
 
 /** Typed output sink scoped to the stream that produced it, not to the current output slot. */

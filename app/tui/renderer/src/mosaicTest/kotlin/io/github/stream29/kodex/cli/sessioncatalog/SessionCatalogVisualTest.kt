@@ -16,6 +16,8 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Text
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.cli.components.TuiPopupAnchor
 import io.github.stream29.kodex.cli.components.TuiPopupHost
@@ -75,6 +77,29 @@ val sessionCatalogVisualTest by testSuite {
             runningAcpAwaitingReply.copy(running = false, updatedAt = Instant.parse("2026-09-28T10:29:00Z"))
                 .sessionBrowserLabel(80, now, "⠹").text,
         )
+        assertEquals(
+            "⠹[Error] Review",
+            runningAcpAwaitingReply.copy(hasError = true).sessionBrowserLabel(80, now, "⠹").text,
+        )
+        assertEquals(
+            "[Error] [Failed] [Archived] Build",
+            catalogRow(
+                AgentId(3),
+                "Build",
+                lifecycle = SessionLifecycle.Archived(now),
+                completionStatus = AgentCompletionOutcome.Failure,
+                hasError = true,
+            ).sessionBrowserLabel(80, now).text,
+        )
+        assertEquals(
+            "[Completed] Worker",
+            catalogRow(
+                AgentId(4),
+                "Worker",
+                lifecycle = SessionLifecycle.Archived(now),
+                completionStatus = AgentCompletionOutcome.Success,
+            ).copy(isChild = true).sessionBrowserLabel(80, now).text,
+        )
     }
 
     test("menu dates retain second resolution, system-offset syntax and null omission") {
@@ -96,7 +121,7 @@ val sessionCatalogVisualTest by testSuite {
         test("keyboard menu ${key.codepoint} renders captured dates and routes reopen") {
             var anchor by mutableStateOf<TuiPopupAnchor?>(null)
             var result by mutableStateOf("none")
-            val entry = catalogRow(AgentId(9), "archived", archived = true)
+            val entry = catalogRow(AgentId(9), "completed", completionStatus = AgentCompletionOutcome.Success)
             runMosaicTest {
                 setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {

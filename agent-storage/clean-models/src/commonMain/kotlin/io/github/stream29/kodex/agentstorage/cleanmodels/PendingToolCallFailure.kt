@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAcpToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolCall
@@ -20,8 +21,18 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPatch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
+
+/** Converts any [PendingRecord] into its matching durable failed commit, or `null` when retired without output. */
+public actual fun PendingRecord.toFailedCommitOrNull(message: String): AgentCommit? =
+    when (this) {
+        is PendingToolCall -> toFailedToolEvent(message)
+        is PendingAcpToolCall -> toFailedStableToolCall(message)
+        is PendingServerToolSearch -> null
+    }
 
 /** Converts one pending local call into its matching durable failed tool event. */
 public actual fun PendingToolCall.toFailedToolEvent(message: String): AgentCommit.CompletedTool =

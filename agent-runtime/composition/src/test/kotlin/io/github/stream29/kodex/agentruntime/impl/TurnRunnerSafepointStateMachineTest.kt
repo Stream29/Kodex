@@ -226,7 +226,7 @@ private class SafepointOracleModel(
     private enum class WatchdogState { None, QueuedWork, ExpiredTurnClaim }
 
     private var basePhase: ObservedPhase = ObservedPhase.Empty
-    private var hasReplayableHistory: Boolean = false
+    private var lastNonErrorBasePhase: ObservedPhase = ObservedPhase.Empty
     private val pendingTools = mutableSetOf<String>()
     private var pendingAwait: String? = null
     private val queue = mutableListOf<QueuedCmd>()
@@ -243,7 +243,6 @@ private class SafepointOracleModel(
     private var lastOutcome: StepOutcome = StepOutcome.Ok
 
     fun effectivePhase(): ObservedPhase = when {
-        basePhase == ObservedPhase.Error -> ObservedPhase.Error
         pendingTools.isNotEmpty() -> ObservedPhase.ToolPending
         pendingAwait != null -> ObservedPhase.AwaitPending
         else -> basePhase
@@ -256,7 +255,7 @@ private class SafepointOracleModel(
         if (pendingTools.isNotEmpty()) {
             pendingTools.clear()
             basePhase = ObservedPhase.ToolCompleted
-            hasReplayableHistory = true
+            lastNonErrorBasePhase = ObservedPhase.ToolCompleted
         }
     }
 
@@ -264,12 +263,12 @@ private class SafepointOracleModel(
         if (pendingTools.isNotEmpty() || pendingAwait != null) {
             pendingTools.clear()
             pendingAwait = null
-            hasReplayableHistory = true
+            lastNonErrorBasePhase = ObservedPhase.ToolCompleted
         }
         basePhase = ObservedPhase.Error
         errorCodes += "stop" to "CANCELLED"
         leaseHeld = false
-        watchdogState = WatchdogState.None
+        watchdogState = if (queue.isNotEmpty()) WatchdogState.QueuedWork else WatchdogState.None
         lastOutcome = StepOutcome.Cancelled
     }
 
@@ -361,7 +360,7 @@ private class SafepointOracleModel(
                             pendingAwait = null
                         }
                         basePhase = ObservedPhase.UserMessage
-                        hasReplayableHistory = true
+                        lastNonErrorBasePhase = ObservedPhase.UserMessage
                         inputs = listOf(cmd.id)
                         continuation = true
                     }
@@ -369,20 +368,20 @@ private class SafepointOracleModel(
                         if (phase == ObservedPhase.AwaitPending && pendingAwait == cmd.callId) {
                             pendingAwait = null
                             basePhase = ObservedPhase.ToolCompleted
-                            hasReplayableHistory = true
+                            lastNonErrorBasePhase = ObservedPhase.ToolCompleted
                             continuation = true
                         }
                         continue
                     }
                     is QueuedCmd.Resume -> {
-                        if (phase == ObservedPhase.Error && !hasReplayableHistory) {
+                        if (phase == ObservedPhase.Error && !canRequestLlm(lastNonErrorBasePhase)) {
                             errorCodes += cmd.id to "PRECONDITION_FAILED"
                             continue
                         }
                         if (phase == ObservedPhase.ToolPending) {
                             pendingTools.clear()
                             basePhase = ObservedPhase.ToolCompleted
-                            hasReplayableHistory = true
+                            lastNonErrorBasePhase = ObservedPhase.ToolCompleted
                         }
                         continuation = phase != ObservedPhase.AwaitPending
                         continue
@@ -392,7 +391,7 @@ private class SafepointOracleModel(
                             pendingTools.clear()
                             pendingAwait = null
                             basePhase = ObservedPhase.ToolCompleted
-                            hasReplayableHistory = true
+                            lastNonErrorBasePhase = ObservedPhase.ToolCompleted
                         }
                         continuation = false
                         continue
@@ -419,7 +418,7 @@ private class SafepointOracleModel(
                 when (val outcome = nextSampleOutcome) {
                     SampleOutcome.Finish -> {
                         basePhase = ObservedPhase.AssistantFinal
-                        hasReplayableHistory = true
+                        lastNonErrorBasePhase = ObservedPhase.AssistantFinal
                         continuation = false
                     }
                     is SampleOutcome.ParkAwait -> {

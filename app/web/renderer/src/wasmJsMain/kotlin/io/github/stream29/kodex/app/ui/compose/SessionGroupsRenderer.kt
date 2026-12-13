@@ -91,6 +91,7 @@ private class ComposeSessionGroupsRenderer(
         rows: List<SessionGroupRow>,
         title: String,
         showArchived: Boolean,
+        showArchivedLabel: String,
         showScheduled: Boolean,
         onShowArchived: (Boolean) -> Unit,
         onShowScheduled: ((Boolean) -> Unit)?,
@@ -118,7 +119,7 @@ private class ComposeSessionGroupsRenderer(
                     "$title options", if (onNewSession == null) fallback else remember { FocusRequester() },
                     restoration, onOpen = { groupHover.value = null },
                     filters = buildList {
-                        add(SidebarFilter("Show archived", showArchived, onShowArchived))
+                        add(SidebarFilter(showArchivedLabel, showArchived, onShowArchived))
                         onShowScheduled?.let { add(SidebarFilter("Show scheduled", showScheduled, it)) }
                     },
                 )
@@ -204,10 +205,11 @@ private class ComposeSessionGroupsRenderer(
         deleteEnabled: Boolean,
         onCopyId: ((AgentId) -> Unit)?,
         copyIdLabel: String,
+        onSetArchived: ((AgentId, Boolean) -> Unit)?,
         onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
     ) = CatalogContextMenu(
         row, origin, restoration, onDismiss, onRename, onDelete, deleteEnabled && row.entry.rootAgentId !in runningRoots.value,
-        onCopyId, copyIdLabel, onSetCompletion,
+        onCopyId, copyIdLabel, onSetArchived, onSetCompletion,
     )
 
 }
@@ -257,6 +259,7 @@ private fun SessionEnvironmentHeader(
                 stateDescription = buildList {
                     add(if (header.expanded) "Expanded" else "Collapsed")
                     if (header.hasRunning) add("Running")
+                    if (header.hasError) add("Error")
                     when (header.status) {
                         EnvironmentStatus.Offline -> add("Offline")
                         EnvironmentStatus.Revoked -> add("Revoked")
@@ -296,6 +299,15 @@ private fun SessionEnvironmentHeader(
                 if (header.hasRunning) {
                     Spacer(Modifier.width(4.dp))
                     RunningSpinner()
+                }
+                if (header.hasError) {
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "Error",
+                        color = colors.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                    )
                 }
                 Spacer(Modifier.width(4.dp))
                 Text(
@@ -372,6 +384,7 @@ private fun SessionGroupHeader(
                     stateDescription = buildList {
                         add(if (header.expanded) "Expanded" else "Collapsed")
                         if (header.hasRunning) add("Running")
+                        if (header.hasError) add("Error")
                         when (resolvedStatus) {
                             EnvironmentStatus.Offline -> add("Offline")
                             EnvironmentStatus.Revoked -> add("Revoked")
@@ -406,6 +419,15 @@ private fun SessionGroupHeader(
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
+                }
+                if (!header.expanded && header.hasError) {
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        "Error",
+                        color = colors.error,
+                        style = MaterialTheme.typography.bodySmall,
+                        maxLines = 1,
+                    )
                 }
             }
         }

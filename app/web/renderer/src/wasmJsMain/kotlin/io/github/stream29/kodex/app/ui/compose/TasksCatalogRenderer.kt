@@ -101,6 +101,7 @@ internal fun TaskEnvironmentHeaderRow(
                 stateDescription = buildList {
                     add(if (header.expanded) "Expanded" else "Collapsed")
                     if (header.hasRunning) add("Running")
+                    if (header.hasError) add("Error")
                     when (header.environmentStatus) {
                         EnvironmentStatus.Offline -> add("Offline")
                         EnvironmentStatus.Revoked -> add("Revoked")
@@ -140,6 +141,15 @@ internal fun TaskEnvironmentHeaderRow(
             if (!header.expanded && header.hasRunning) {
                 Spacer(Modifier.width(4.dp))
                 RunningSpinner()
+            }
+            if (!header.expanded && header.hasError) {
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    "Error",
+                    color = colors.error,
+                    style = MaterialTheme.typography.bodySmall,
+                    maxLines = 1,
+                )
             }
             Spacer(Modifier.width(6.dp))
             Text(

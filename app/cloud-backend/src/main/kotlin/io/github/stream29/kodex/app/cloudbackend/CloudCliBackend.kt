@@ -14,6 +14,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderSelection
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks.Validation
+import io.github.stream29.kodex.agentstate.contract.AgentState
+import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getLlmRequestMetaAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
@@ -122,6 +124,8 @@ internal class CloudCliBackend(
     override suspend fun isRootAgent(agentId: AgentId) = global.isRootAgent(agentId)
     override suspend fun spawnSession(request: SessionSpawnRequest) = global.spawnSession(request)
     override suspend fun renameSession(rootAgentId: AgentId, name: String) = agent.renameSession(rootAgentId, name)
+    override suspend fun archiveSession(rootAgentId: AgentId) = global.archiveSession(rootAgentId)
+    override suspend fun unarchiveSession(rootAgentId: AgentId) = global.unarchiveSession(rootAgentId)
     override suspend fun deleteSession(rootAgentId: AgentId) = global.deleteSession(rootAgentId)
 
     private suspend fun storage(agentId: AgentId) =
@@ -132,10 +136,22 @@ internal class CloudCliBackend(
         val head = storage.currentHead()
         val settings = storage.getSettingsAt(head.headIndex)
         val meta = storage.getLlmRequestMetaAtOrNull(head.headIndex)
+        val state = storage.getStateAt(head.revertClock, head.headIndex)
         if (storage.currentHead().revertClock != head.revertClock) rejectBusiness(BusinessErrorCode.REVERT_CLOCK_MISMATCH)
+        val record = services.sessionRepository.getAgentRecord(agentId)
+        val lifecycle = if (record != null && record.parentAgentId == null) {
+            services.sessionRepository.getEntry(agentId).lifecycle
+        } else {
+            null
+        }
         return CliAgentSnapshot(
-            head.headIndex, settings, turnStore.getTurnState(agentId) is TurnState.Active, meta,
-            services.sessionRepository.getAgentRecord(agentId)?.completionStatus,
+            latestIndex = head.headIndex,
+            settings = settings,
+            running = turnStore.getTurnState(agentId) is TurnState.Active,
+            tokenMeta = meta,
+            completionStatus = record?.completionStatus,
+            lifecycle = lifecycle,
+            hasError = state == AgentState.Error,
         )
     }
 

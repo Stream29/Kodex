@@ -5,12 +5,13 @@ import io.github.stream29.kodex.agentstate.contract.SwitchLlmRequest
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
-import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedToolEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
@@ -34,6 +35,7 @@ import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
+import kotlinx.serialization.json.JsonObject
 import kotlin.random.Random
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -100,6 +102,7 @@ internal sealed interface MainTrackBatchKind {
     data class PendingAwaitOnly(val awaitTag: Int) : MainTrackBatchKind
     data class CompactionNative(val tag: Int) : MainTrackBatchKind
     data class CompactionSummary(val tag: Int) : MainTrackBatchKind
+    data class LegacyDirtyErrorWithPending(val toolTag: Int, val errorTag: Int) : MainTrackBatchKind
     data object ReinitializeSettings : MainTrackBatchKind
 }
 
@@ -136,6 +139,8 @@ internal sealed interface XaAction {
     data class CancelAskUser(val slot: Int, val reason: AskUserCancellationReason) : XaAction
     data class CancelPendingAskUsers(val reason: AskUserCancellationReason) : XaAction
     data class CompleteToolCall(val pickFromBack: Boolean) : XaAction
+    data class AddPendingOverCurrent(val tag: Int, val orphan: Boolean = false) : XaAction
+    data class SingleTransactionFailActiveTurn(val tag: Int) : XaAction
     data class ClearPending(val includeAwaits: Boolean) : XaAction
     data class SwitchLlm(val target: SwitchTargetKind, val budget: BudgetBoundary) : XaAction
     data class RevertTo(val target: RevertTarget) : XaAction
@@ -375,7 +380,7 @@ internal class XaOracleModel {
                     lastOutcome = "complete_tool_no_owner"
                     return
                 }
-                val pending = currentPendingRecords()
+                val pending = (projectStateAt(headIndex) as? AgentState.ToolPending)?.events.orEmpty()
                 val candidates = pending.filterIsInstance<PendingReadMedia>()
                 val chosen = if (action.pickFromBack) candidates.lastOrNull() else candidates.firstOrNull()
                 if (chosen == null) {
@@ -386,6 +391,29 @@ internal class XaOracleModel {
                     appendGroup(listOf(UnstableSnapshot(remaining), completed))
                     lastOutcome = "complete_tool:${chosen.callId}"
                 }
+            }
+
+            is XaAction.AddPendingOverCurrent -> {
+                val record: PendingRecord = if (action.orphan) {
+                    oraclePendingServerToolSearch(action.tag)
+                } else {
+                    oraclePendingReadMedia(action.tag)
+                }
+                appendGroup(listOf(UnstableSnapshot(currentPendingRecords() + record)))
+                lastOutcome = "add_pending:$headIndex:${action.orphan}"
+            }
+
+            is XaAction.SingleTransactionFailActiveTurn -> {
+                val pending = currentPendingRecords()
+                val commits = buildList {
+                    if (pending.isNotEmpty()) {
+                        add(UnstableSnapshot(emptyList()))
+                        addAll(pending.mapNotNull { it.toFailedCommitOrNull(INTERRUPTED_MESSAGE) })
+                    }
+                    add(StableError("fail-active-turn-${action.tag}"))
+                }
+                appendGroup(commits)
+                lastOutcome = "fail_active_turn:$headIndex:cleared=${pending.size}"
             }
 
             is XaAction.ClearPending -> {
@@ -401,12 +429,8 @@ internal class XaOracleModel {
                     val pos = current.indexOf(record)
                     if (pos >= 0) {
                         val remaining = current.toMutableList().apply { removeAt(pos) }
-                        val failed = when (record) {
-                            is PendingReadMedia -> record.toFailedToolEvent(INTERRUPTED_MESSAGE)
-                            is PendingAwaitRecord -> record.toFailedToolEvent(INTERRUPTED_MESSAGE)
-                            else -> error("Unexpected pending record in oracle: $record")
-                        }
-                        appendGroup(listOf(UnstableSnapshot(remaining), failed))
+                        val failed = record.toFailedCommitOrNull(INTERRUPTED_MESSAGE)
+                        appendGroup(listOfNotNull(UnstableSnapshot(remaining), failed))
                         cleared++
                     }
                 }
@@ -550,7 +574,7 @@ internal class XaOracleModel {
                 lastEnqueuedControl = control
                 ControlAdmission.Accepted
             }
-            existingFp == fp -> ControlAdmission.Accepted
+            existingFp == fp -> ControlAdmission.AlreadyAccepted
             else -> ControlAdmission.PayloadConflict
         }
         lastOutcome = "enqueue:$admission:${control.commandId}"
@@ -599,13 +623,17 @@ internal class XaOracleModel {
 
     fun projectStateAt(commitIndex: Int): AgentState {
         require(commitIndex >= -1)
-        val latestPending = (pTrack.lastOrNull { it.index <= commitIndex }?.commit as? UnstableSnapshot)?.events.orEmpty()
-        val latestState = hState.lastOrNull { it.index <= commitIndex && it.commit !is StableSubagentCreatedEvent }?.commit
-        if (latestState is StableError) return AgentState.Error
-        if (latestPending.isNotEmpty()) {
+        val latestPendingRow = pTrack.lastOrNull { it.index <= commitIndex }
+        val latestPending = (latestPendingRow?.commit as? UnstableSnapshot)?.events.orEmpty()
+        val latestStateRow = hState.lastOrNull { it.index <= commitIndex && it.commit !is StableSubagentCreatedEvent }
+        val latestState = latestStateRow?.commit
+        if (latestPending.isNotEmpty() &&
+            (latestState !is StableError || checkNotNull(latestPendingRow).index > checkNotNull(latestStateRow).index)
+        ) {
             val awaits = latestPending.filterIsInstance<PendingAwaitRecord>()
             return if (awaits.size == latestPending.size) AgentState.AwaitPending(awaits) else AgentState.ToolPending(latestPending)
         }
+        if (latestState is StableError) return AgentState.Error
         if (latestState == null) return AgentState.Empty
         return when (latestState) {
             is StableUserMessage,
@@ -835,6 +863,10 @@ internal fun buildMainTrackBatch(
         ),
         StableContinuationInvalid("compaction_summary"),
     )
+    is MainTrackBatchKind.LegacyDirtyErrorWithPending -> listOf(
+        UnstableSnapshot(listOf(oraclePendingReadMedia(kind.toolTag))),
+        StableError("dirty-error-${kind.errorTag}"),
+    )
     MainTrackBatchKind.ReinitializeSettings -> listOf(OracleInitialSettings, LlmRequestMeta.Initialization(0L))
 }
 
@@ -909,6 +941,13 @@ internal fun oraclePendingReadMedia(tag: Int) = PendingReadMedia(
     callId = "media-$tag",
     itemId = ResponseItemId("item-media-$tag"),
     arguments = ReadMediaToolArguments(path = "img-$tag.png"),
+)
+
+internal fun oraclePendingServerToolSearch(tag: Int) = PendingServerToolSearch(
+    call = ResponseItem.ServerToolSearchCall(
+        id = ResponseItemId("item-search-$tag"),
+        arguments = JsonObject(emptyMap()),
+    ),
 )
 
 internal fun oracleCompletedTool(pending: PendingReadMedia) = StableReadMedia(

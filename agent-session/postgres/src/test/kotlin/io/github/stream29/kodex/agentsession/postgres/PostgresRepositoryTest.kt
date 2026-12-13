@@ -4,23 +4,30 @@ package io.github.stream29.kodex.agentsession.postgres
 
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
+import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
+import io.github.stream29.kodex.agentstorage.contract.AgentAlreadyCompletedException
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
@@ -32,6 +39,7 @@ import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.PostgresFailure
+import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionCatalogViewTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
@@ -73,7 +81,10 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import org.jetbrains.exposed.v1.core.eq
+import org.jetbrains.exposed.v1.core.vendors.ForUpdateOption
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import kotlin.test.assertEquals
@@ -231,7 +242,12 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     assertNotNull(repo.newRuntime(child.agentId))
                     val rootView = assertNotNull(repo.readAgentNeighborhood(root))
                     assertNull(rootView.parent)
+                    assertEquals(SessionLifecycle.Active, rootView.selectedSessionLifecycle)
                     assertEquals(listOf(child.agentId, acp.agentId), rootView.children.map { it.identity.agentId })
+                    assertEquals(
+                        listOf(acp.agentId),
+                        assertNotNull(repo.readAgentNeighborhood(root, includeCompleted = false)).children.map { it.identity.agentId },
+                    )
                     val children = rootView.children.associateBy { it.identity.agentId }
                     assertEquals(acpProvider, children.getValue(acp.agentId).providerConfig)
                     assertEquals(childCwd, children.getValue(child.agentId).cwd)
@@ -240,11 +256,23 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     assertFalse(children.getValue(acp.agentId).identity.completed)
                     val nested = assertNotNull(repo.readAgentNeighborhood(child.agentId))
                     assertEquals(listOf(grandchild), nested.children.map { it.identity })
+                    assertEquals(SessionLifecycle.Active, nested.selectedSessionLifecycle)
                     assertEquals("parent", nested.parent?.name)
                     assertEquals(root, nested.parent?.identity?.agentId)
                     assertNotNull(nested.parent?.updatedAt)
                     assertEquals(child.agentId, repo.readAgentNeighborhood(grandchild.agentId)?.parent?.identity?.agentId)
                     assertEquals("worker", repo.readAgentNeighborhood(grandchild.agentId)?.parent?.name)
+                    // Error child is an active bucket and must not be truncated by idleLimit = 0; archived lifecycle reflects on root and child views.
+                    val errorChildStorage = repo.fixtureStorage(acp.agentId)
+                    val (_, acpTurn) = errorChildStorage.beginTurn()
+                    errorChildStorage.commitIfAt(acpTurn.revertClock, acpTurn.turnClock, null, listOf(StableError("acp boom")))
+                    val capped = assertNotNull(repo.readAgentNeighborhood(root, includeCompleted = true, idleLimit = 0))
+                    assertEquals(listOf(acp.agentId), capped.children.map { it.identity.agentId })
+                    assertTrue(capped.children.single().hasError)
+                    assertEquals(ExecutionFrontierKind.Error, capped.children.single().frontierKind)
+                    assertEquals(1, capped.hiddenIdleCount)
+                    assertNotNull(repo.archiveSession(root))
+                    assertTrue(assertNotNull(repo.readAgentNeighborhood(child.agentId, metadataOnly = true)).selectedSessionLifecycle.isArchived)
                     assertNull(repo.readAgentNeighborhood(AgentId(Int.MAX_VALUE)))
                     assertTrue(repo.openSessions.value.isEmpty())
                 }
@@ -815,6 +843,206 @@ val postgresRepositoryTest by testSuite(compartment = { TestCompartment.RealTime
                     reopened.delete(rootId)
                     assertFalse(reopened.compareAndSetDefaultSessionName(rootId, "deleted"))
                     assertFailsWith<SessionNotFound> { reopened.renameSession(rootId, "deleted") }
+                }
+            }
+        }
+    }
+
+    test("archiveSession, unarchiveSession, admitInteractiveControl, and spawnSubagent preserve v9 invariants even on a single-connection pool") {
+        withIsolatedSessionPostgres(maxPoolSize = 1) { db ->
+            db.pgFixture {
+                withPgDependencies { dependencies ->
+                    PostgresKodexSessionRepository(db, dependencies).use { repo ->
+                        val root = repo.createFixture()
+                        val storage = repo.fixtureStorage(root)
+                        storage.initialize(settings("interactive"))
+
+                        // Scheduled session rejects archive with SchedulesPreventArchiving; unarchive is idempotent.
+                        db.transaction {
+                            SchedulesTable.insert {
+                                it[rootAgentId] = root.value
+                                it[triggerAt] = Instant.parse("2030-01-01T00:00:00Z")
+                                it[description] = "scheduled"
+                                it[createdAt] = Instant.parse("2026-12-13T00:00:00Z")
+                            }
+                        }
+                        assertFailsWith<SchedulesPreventArchiving> { repo.archiveSession(root) }
+                        val unarchiveScheduled = assertNotNull(repo.unarchiveSession(root))
+                        assertEquals(SessionLifecycle.Scheduled, unarchiveScheduled.lifecycle)
+                        assertFalse(unarchiveScheduled.changed)
+                        db.transaction { SchedulesTable.deleteWhere { SchedulesTable.rootAgentId eq root.value } }
+
+                        // Archive and idempotent re-archive.
+                        val archived = assertNotNull(repo.archiveSession(root))
+                        assertTrue(archived.changed)
+                        assertTrue(archived.lifecycle.isArchived)
+                        val archivedAgain = assertNotNull(repo.archiveSession(root))
+                        assertFalse(archivedAgain.changed)
+                        assertEquals(archived.lifecycle, archivedAgain.lifecycle)
+
+                        // Complete root orthogonally, then test admitInteractiveControl under single-connection pool.
+                        repo.completeAgent(root, AgentCompletionOutcome.Success, null)
+                        val already = assertNotNull(repo.admitInteractiveControl(root) { ControlAdmission.AlreadyAccepted })
+                        assertEquals(InteractiveControlAdmissionResult(ControlAdmission.AlreadyAccepted, false, false), already)
+                        assertTrue(repo.getEntry(root).lifecycle.isArchived)
+                        assertEquals(AgentCompletionOutcome.Success, repo.getEntry(root).completionStatus)
+
+                        val conflict = assertNotNull(repo.admitInteractiveControl(root) { ControlAdmission.PayloadConflict })
+                        assertEquals(InteractiveControlAdmissionResult(ControlAdmission.PayloadConflict, false, false), conflict)
+                        assertTrue(repo.getEntry(root).lifecycle.isArchived)
+
+                        // Failed admission callback must roll back without touching durable state.
+                        assertFailsWith<IllegalStateException> {
+                            repo.admitInteractiveControl(root) { error("redis unreachable") }
+                        }
+                        assertTrue(repo.getEntry(root).lifecycle.isArchived)
+                        assertEquals(AgentCompletionOutcome.Success, repo.getEntry(root).completionStatus)
+
+                        // First Accepted admission reopens and unarchives root in one single-connection transaction.
+                        val accepted = assertNotNull(repo.admitInteractiveControl(root) { ControlAdmission.Accepted })
+                        assertEquals(InteractiveControlAdmissionResult(ControlAdmission.Accepted, reopenedAgent = true, unarchivedSession = true), accepted)
+                        assertEquals(SessionLifecycle.Active, repo.getEntry(root).lifecycle)
+                        assertNull(repo.getEntry(root).completionStatus)
+
+                        // Child interactive admission reopens child without unarchiving root; child archive returns null.
+                        val child = repo.createChild(root, AgentCwd(TestDaemonId, "."), Provider)
+                        assertNull(repo.archiveSession(child.agentId))
+                        assertNull(repo.unarchiveSession(child.agentId))
+                        assertNotNull(repo.archiveSession(root))
+                        repo.completeAgent(child.agentId, AgentCompletionOutcome.Success, null)
+                        val childAccepted = assertNotNull(repo.admitInteractiveControl(child.agentId) { ControlAdmission.Accepted })
+                        assertEquals(InteractiveControlAdmissionResult(ControlAdmission.Accepted, reopenedAgent = true, unarchivedSession = false), childAccepted)
+                        assertTrue(repo.getEntry(root).lifecycle.isArchived)
+                        assertNull(repo.getAgentRecord(child.agentId)?.completionStatus)
+                        assertNotNull(repo.unarchiveSession(root))
+
+                        // spawnSubagent uses touchSessionCatalogTimestamp and preserves parent's last_error_turn_clock.
+                        val (_, turn) = storage.beginTurn()
+                        storage.commitIfAt(turn.revertClock, turn.turnClock, null, listOf(StableError("root error")))
+                        assertEquals(turn.turnClock, storage.lastErrorTurnClock())
+                        repo.spawnSubagent(root, settings("spawned"), StableUserMessage(listOf(ContentItem.InputText("go"))))
+                        assertEquals(turn.turnClock, storage.lastErrorTurnClock())
+                    }
+                }
+            }
+        }
+    }
+
+    test("concurrent deleteSession, spawnSubagent, completeAgent, archiveSession, schedule creation, and createAskUser obey global lock DAG without deadlocks") {
+        isolatedPgFixture { db ->
+            withPgDependencies { dependencies ->
+                var deleteCallbacks = 0
+                PostgresKodexSessionRepository(
+                    database = db,
+                    dependencies = dependencies,
+                    onDeleteInTransaction = { _, _ ->
+                        { deleteCallbacks++ }
+                    },
+                ).use { repo ->
+                    // 1. delete(root) x concurrent spawnSubagent -> completeAgent(child) + child StableError.
+                    repeat(6) { round ->
+                        val root = repo.createFixture()
+                        repo.fixtureStorage(root).initialize(settings("tree-$round"))
+                        val existingChild = repo.spawnSubagent(
+                            root,
+                            settings("seed-child-$round"),
+                            StableUserMessage(listOf(ContentItem.InputText("seed"))),
+                        )
+                        val seedChildStorage = repo.fixtureStorage(existingChild.agentId)
+                        val (_, childTurn) = seedChildStorage.beginTurn()
+                        coroutineScope {
+                            val spawnJob = async(Dispatchers.IO) {
+                                runCatching {
+                                    val spawned = repo.spawnSubagent(
+                                        root,
+                                        settings("race-child-$round"),
+                                        StableUserMessage(listOf(ContentItem.InputText("race"))),
+                                    )
+                                    repo.completeAgent(spawned.agentId, AgentCompletionOutcome.Success, null)
+                                }
+                            }
+                            val failChildJob = async(Dispatchers.IO) {
+                                runCatching {
+                                    seedChildStorage.commitIfAt(
+                                        childTurn.revertClock,
+                                        childTurn.turnClock,
+                                        null,
+                                        listOf(StableError("race fail")),
+                                    )
+                                }
+                            }
+                            val deleteJob = async(Dispatchers.IO) { repo.delete(root) }
+                            withTimeout(10_000) {
+                                listOf(spawnJob, failChildJob, deleteJob).awaitAll()
+                            }
+                        }
+                        assertNull(repo.getAgentRecord(root))
+                    }
+                    assertEquals(6, deleteCallbacks)
+
+                    // 2. archiveSession(root) x concurrent schedule insert (agents -> sessions -> schedules):
+                    //    zero deadlocks and Archived => schedules = empty always holds.
+                    repeat(8) { round ->
+                        val root = repo.createFixture()
+                        coroutineScope {
+                            val archiveJob = async(Dispatchers.IO) { runCatching { repo.archiveSession(root) } }
+                            val scheduleJob = async(Dispatchers.IO) {
+                                db.suspendTransaction(Dispatchers.IO) {
+                                    AgentsTable.select(AgentsTable.agentId)
+                                        .where { AgentsTable.agentId eq root.value }
+                                        .forUpdate(ForUpdateOption.PostgreSQL.ForNoKeyUpdate())
+                                        .single()
+                                    val archivedAt = SessionsTable.select(SessionsTable.archivedAt)
+                                        .where { SessionsTable.rootAgentId eq root.value }
+                                        .forUpdate()
+                                        .single()[SessionsTable.archivedAt]
+                                    if (archivedAt != null) {
+                                        SessionsTable.update({ SessionsTable.rootAgentId eq root.value }) {
+                                            it[SessionsTable.archivedAt] = null
+                                        }
+                                    }
+                                    SchedulesTable.insert {
+                                        it[rootAgentId] = root.value
+                                        it[triggerAt] = Instant.parse("2030-01-01T00:00:00Z")
+                                        it[description] = "race-$round"
+                                        it[createdAt] = Instant.parse("2026-12-13T00:00:00Z")
+                                    }
+                                }
+                            }
+                            withTimeout(10_000) {
+                                val archiveOutcome = archiveJob.await()
+                                scheduleJob.await()
+                                val failure = archiveOutcome.exceptionOrNull()
+                                assertTrue(failure == null || failure is SchedulesPreventArchiving, "Unexpected archive error: $failure")
+                            }
+                        }
+                        val entry = repo.getEntry(root)
+                        assertEquals(SessionLifecycle.Scheduled, entry.lifecycle)
+                    }
+
+                    // 3. createAskUser x concurrent completeAgent: row-lock serialized, never leaves a pending AskUser on a completed agent.
+                    val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q1", "Confirm", "Proceed?")))
+                    repeat(8) {
+                        val root = repo.createFixture()
+                        val storage = repo.fixtureStorage(root)
+                        coroutineScope {
+                            val askJob = async(Dispatchers.IO) { runCatching { storage.createAskUser(questions) } }
+                            val completeJob = async(Dispatchers.IO) {
+                                repo.completeAgent(root, AgentCompletionOutcome.Success, null)
+                            }
+                            withTimeout(10_000) {
+                                val askResult = askJob.await()
+                                completeJob.await()
+                                val askErr = askResult.exceptionOrNull()
+                                assertTrue(askErr == null || askErr is AgentAlreadyCompletedException, "Unexpected ask error: $askErr")
+                            }
+                        }
+                        assertEquals(AgentCompletionOutcome.Success, repo.getEntry(root).completionStatus)
+                        assertTrue(storage.getAskUsersAt(Int.MAX_VALUE).none { it.isPending })
+                        assertFalse(db.transaction {
+                            AgentsTable.select(AgentsTable.hasPendingAsk).where { AgentsTable.agentId eq root.value }.single()[AgentsTable.hasPendingAsk]
+                        })
+                    }
                 }
             }
         }

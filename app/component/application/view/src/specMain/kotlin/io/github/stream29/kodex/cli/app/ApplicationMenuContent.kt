@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.app
 import androidx.compose.runtime.Composable
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.history.contract.item.HistoryItemViewModel
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
@@ -84,6 +85,10 @@ public expect fun applicationTabMenuEntries(
     onCompleteAndClose: (AgentCompletionOutcome) -> Unit,
     onReopen: () -> Unit,
     onDelete: () -> Unit,
+    sessionLifecycle: SessionLifecycle = SessionLifecycle.Active,
+    onSetArchived: (Boolean) -> Unit = {},
+    onArchiveAndClose: () -> Unit = {},
+    onComplete: (AgentCompletionOutcome) -> Unit = onCompleteAndClose,
 ): List<ApplicationMenuEntry>
 
 public expect fun applicationHistoryMenuEntries(
@@ -108,6 +113,9 @@ public expect fun ApplicationTabMenuContent(
     onDelete: (ApplicationTabMenuTarget) -> Unit,
     deleteEnabled: Boolean,
     onCopyText: ((ApplicationTabMenuTarget, text: String, toast: String) -> Unit)? = null,
+    onSetArchived: (ApplicationTabMenuTarget, Boolean) -> Unit = { _, _ -> },
+    onArchiveAndClose: (ApplicationTabMenuTarget) -> Unit = {},
+    onComplete: (ApplicationTabMenuTarget, AgentCompletionOutcome) -> Unit = onCompleteAndClose,
 ): Unit
 
 @Composable

@@ -3,6 +3,8 @@ package io.github.stream29.kodex.app.sessioncatalog
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.env.protocol.EnvironmentCapabilities
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
@@ -49,7 +51,13 @@ val unifiedCatalogViewModelTest by testSuite {
                 vm.open(BuiltIn)
                 vm.open(Acp)
                 vm.rename(Acp)
+                vm.setArchived(BuiltIn, true)
                 vm.setCompletion(BuiltIn, AgentCompletionOutcome.Success)
+                // Scheduled session rejects archive at the catalog owner gate.
+                val scheduledKey = SessionGroupKey("env", "/scheduled")
+                if (!vm.state.value.isDirectoryExpanded(scheduledKey, null)) vm.toggleGroup(scheduledKey, null)
+                runCurrent()
+                vm.setArchived(AgentId(3), true)
                 vm.requestDelete(Acp)
                 assertFalse(actions.calls.any { it.first == "delete" })
                 reads.entries = reads.entries.map { if (it.rootAgentId == Acp) it.copy(running = false) else it }
@@ -58,7 +66,7 @@ val unifiedCatalogViewModelTest by testSuite {
                 vm.requestDelete(Acp)
                 vm.requestNewSession(key.environmentId, key.cwd)
                 assertEquals(listOf("open" to BuiltIn, "open" to Acp, "rename" to Acp,
-                    "completion:Success" to BuiltIn, "delete" to Acp), actions.calls)
+                    "archive:true" to BuiltIn, "completion:Success" to BuiltIn, "delete" to Acp), actions.calls)
                 assertEquals("env" to "/default", actions.creation)
             }
             runCurrent()
@@ -66,7 +74,7 @@ val unifiedCatalogViewModelTest by testSuite {
         }
     }
 
-    test("Tasks retains four ordered groups, precedence and independent running/offline markers") {
+    test("Tasks retains five ordered groups, precedence and independent running/error/offline markers") {
         runTest {
             val reads = CatalogReads()
             createTasksCatalogViewModel(backgroundScope, reads, RecordingActions()).use { vm ->
@@ -77,14 +85,19 @@ val unifiedCatalogViewModelTest by testSuite {
                     runCurrent()
                     assertEquals(UnifiedTasksQuery(archive, scheduled, idleLimit = 20), reads.taskQueries.last())
                     val groups = assertNotNull(vm.state.value.groups)
-                    assertEquals(listOf("Awaiting reply", "Running", "Awaiting event", "Idle"), groups.map { it.title })
+                    assertEquals(listOf("Awaiting reply", "Running", "Awaiting event", "Error", "Idle"), groups.map { it.title })
                     val awaiting = groups.first().rows.single()
                     assertEquals(Acp, awaiting.rootAgentId)
                     assertEquals(SessionRunnerKind.Acp, awaiting.runnerKind)
                     assertEquals("client-1", awaiting.clientConfigId)
                     assertTrue(awaiting.running && awaiting.offline && awaiting.hasPendingAsk)
-                    assertEquals(reads.entries.count { (!it.archived || archive) && (!it.hasSchedule || scheduled) },
-                        groups.sumOf { it.rows.size })
+                    assertEquals(reads.entries.count { entry ->
+                        when (entry.lifecycle.kind) {
+                            SessionLifecycleKind.Active -> true
+                            SessionLifecycleKind.Archived -> archive
+                            SessionLifecycleKind.Scheduled -> scheduled
+                        }
+                    }, groups.sumOf { it.rows.size })
                 }
             }
         }
@@ -224,7 +237,7 @@ val unifiedCatalogViewModelTest by testSuite {
                     runCurrent()
                     assertTrue(tasks.state.value.groups.orEmpty().flatMap { it.rows }.none { it.cwd == "/scheduled" })
                     assertTrue(sessions.state.value.visibleGroups.orEmpty().none { it.cwd == "/scheduled" })
-                    reads.entries = reads.entries.map { if (it.cwd == "/scheduled") it.copy(hasSchedule = false) else it }
+                    reads.entries = reads.entries.map { if (it.cwd == "/scheduled") it.copy(lifecycle = SessionLifecycle.Active) else it }
                     reads.signal.value++
                     runCurrent()
                     assertTrue(tasks.state.value.groups.orEmpty().flatMap { it.rows }.any { it.cwd == "/scheduled" })
@@ -276,9 +289,9 @@ val unifiedCatalogViewModelTest by testSuite {
                 entry(BuiltIn, "/work/BuildKodex", TaskSessionStatus.Running).copy(environmentId = "macbook"),
                 entry(idleMac, "/work/BuildKodex", TaskSessionStatus.Idle).copy(environmentId = "macbook"),
                 entry(runningLinux, "/work/BuildKodex", TaskSessionStatus.Running).copy(environmentId = "thinkpad"),
-                entry(AgentId(23), "/work/BuildKodex", TaskSessionStatus.Idle, archived = true)
+                entry(AgentId(23), "/work/BuildKodex", TaskSessionStatus.Idle, lifecycle = SessionLifecycle.Archived(Instant.DISTANT_PAST))
                     .copy(environmentId = "macbook"),
-                entry(AgentId(24), "/work/BuildKodex", TaskSessionStatus.AwaitingEvent, scheduled = true)
+                entry(AgentId(24), "/work/BuildKodex", TaskSessionStatus.AwaitingEvent, lifecycle = SessionLifecycle.Scheduled)
                     .copy(environmentId = "macbook"),
             )
             val runningMacKey = TaskEnvironmentKey(TaskSessionStatus.Running, "macbook")
@@ -367,7 +380,7 @@ val unifiedCatalogViewModelTest by testSuite {
 
                     // BuiltIn stops with latest timestamp t2 -> restores visibleUpdatedAt to t2.
                     reads.entries = reads.entries.map {
-                        if (it.rootAgentId == BuiltIn) it.copy(running = false, taskStatus = TaskSessionStatus.Idle, updatedAt = t2) else it
+                        if (it.rootAgentId == BuiltIn) it.copy(running = false, updatedAt = t2) else it
                     }
                     reads.signal.value++
                     runCurrent()
@@ -383,7 +396,7 @@ val unifiedCatalogViewModelTest by testSuite {
 private val BuiltIn = AgentId(1)
 private val Acp = AgentId(101)
 private val combinations = listOf(Triple(false, false, 1), Triple(true, false, 2),
-    Triple(false, true, 2), Triple(true, true, 4))
+    Triple(false, true, 2), Triple(true, true, 3))
 
 private class CatalogReads : SessionGroupReads {
     override val environments = MutableStateFlow(listOf(onlineCatalogEnvironment("env")))
@@ -397,22 +410,25 @@ private class CatalogReads : SessionGroupReads {
     var entries = listOf(
         entry(BuiltIn, "/default", TaskSessionStatus.Running),
         entry(Acp, "/default", TaskSessionStatus.AwaitingReply, runnerKind = SessionRunnerKind.Acp, clientConfigId = "client-1"),
-        entry(AgentId(2), "/archived", TaskSessionStatus.Idle, archived = true),
-        entry(AgentId(3), "/scheduled", TaskSessionStatus.AwaitingEvent, scheduled = true),
-        entry(AgentId(4), "/both", TaskSessionStatus.Idle, archived = true, scheduled = true),
+        entry(AgentId(2), "/archived", TaskSessionStatus.Idle, lifecycle = SessionLifecycle.Archived(Instant.DISTANT_PAST)),
+        entry(AgentId(3), "/scheduled", TaskSessionStatus.AwaitingEvent, lifecycle = SessionLifecycle.Scheduled),
     )
 
     override fun unifiedSessionCatalogNonce() = nonces
     override suspend fun listSessionGroups(): List<UnifiedSessionGroupSummary> {
         groupHeadQueries++
         return entries.groupBy { SessionGroupKey(it.environmentId, it.cwd) }.map { (key, rows) ->
-            UnifiedSessionGroupSummary(key.environmentId, key.cwd, rows.mapNotNull { it.updatedAt }.maxOrNull(), rows.any { it.running },
-                rows.any { !it.archived && !it.hasSchedule }, rows.any { it.archived && !it.hasSchedule },
-                rows.any { !it.archived && it.hasSchedule }, rows.any { it.archived && it.hasSchedule },
-                rows.groupBy { it.archived to it.hasSchedule }.map { (flags, partition) ->
-                    UnifiedSessionGroupPartition(flags.first, flags.second, partition.any { it.running },
-                        partition.mapNotNull { it.updatedAt }.maxOrNull())
-                })
+            UnifiedSessionGroupSummary(
+                environmentId = key.environmentId,
+                cwd = key.cwd,
+                partitions = rows.groupBy { it.lifecycle.kind }.mapValues { (_, partition) ->
+                    UnifiedSessionGroupPartition(
+                        hasRunning = partition.any { it.running },
+                        hasError = partition.any { it.hasError },
+                        latestUpdatedAt = partition.mapNotNull { it.updatedAt }.maxOrNull(),
+                    )
+                },
+            )
         }
     }
     override suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
@@ -433,7 +449,13 @@ private class CatalogReads : SessionGroupReads {
     }
 
     private fun visible(archive: Boolean, scheduled: Boolean) =
-        entries.filter { (archive || !it.archived) && (scheduled || !it.hasSchedule) }
+        entries.filter {
+            when (it.lifecycle.kind) {
+                SessionLifecycleKind.Active -> true
+                SessionLifecycleKind.Archived -> archive
+                SessionLifecycleKind.Scheduled -> scheduled
+            }
+        }
 }
 
 internal fun onlineCatalogEnvironment(id: String): EnvironmentDescriptor = EnvironmentDescriptor(
@@ -449,8 +471,8 @@ private fun entry(
     rootAgentId: AgentId,
     cwd: String,
     status: TaskSessionStatus,
-    archived: Boolean = false,
-    scheduled: Boolean = false,
+    lifecycle: SessionLifecycle = SessionLifecycle.Active,
+    completionStatus: AgentCompletionOutcome? = null,
     runnerKind: SessionRunnerKind = SessionRunnerKind.Responses,
     clientConfigId: String? = null,
 ) = UnifiedSessionEntry(
@@ -459,12 +481,12 @@ private fun entry(
     name = null,
     cwd = cwd,
     environmentId = "env",
-    archived = archived,
-    hasSchedule = scheduled,
+    lifecycle = lifecycle,
+    completionStatus = completionStatus,
     running = status == TaskSessionStatus.Running || status == TaskSessionStatus.AwaitingReply,
     hasPendingAsk = status == TaskSessionStatus.AwaitingReply,
     awaitingEvent = status == TaskSessionStatus.AwaitingEvent,
-    taskStatus = status,
+    hasError = status == TaskSessionStatus.Error,
     environmentOnline = rootAgentId != Acp,
     createdAt = null,
     updatedAt = null,
@@ -476,6 +498,9 @@ private class RecordingActions : SessionGroupActions {
     var creation: Pair<String?, String?>? = null
     override suspend fun open(row: SessionCatalogRow) { calls += "open" to row.rootAgentId }
     override suspend fun rename(row: SessionCatalogRow) { calls += "rename" to row.rootAgentId }
+    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) {
+        calls += "archive:$archived" to rootAgentId
+    }
     override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) {
         calls += "completion:$outcome" to agentId
     }

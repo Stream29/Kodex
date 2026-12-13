@@ -8,16 +8,20 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
 
 /** Reads from durable sources without opening a session, attaching ACP or renewing residency. */
 public interface AgentReadService {
@@ -38,12 +42,65 @@ public data class AgentCompletionResult(
     public val askUsersCancelled: Boolean,
 )
 
+/** Default upper bound for the TurnStore admission callback executed inside [SessionApplicationService.admitInteractiveControl]. */
+public val DefaultInteractiveControlAdmissionTimeout: Duration = 5.seconds
+
+/** Result of a durable root-session archive or unarchive transaction. */
+public data class SessionArchiveResult(
+    public val lifecycle: SessionLifecycle,
+    public val changed: Boolean,
+)
+
+/**
+ * Result of an explicit interactive turn-control admission (`submit` / `resume`) executed under
+ * the durable `agents -> sessions` lock order (Invariant 2).
+ */
+public data class InteractiveControlAdmissionResult(
+    public val admission: ControlAdmission,
+    public val reopenedAgent: Boolean = false,
+    public val unarchivedSession: Boolean = false,
+)
+
 /** Entity operations return durable results, not Turn queue admission. */
 public interface SessionApplicationService : AgentReadService {
     public suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry
     public suspend fun listEntries(includeArchived: Boolean = true): List<KodexSessionEntry>
     public suspend fun create(cwd: AgentCwd, providerConfig: AgentProviderConfig): AgentId
     public suspend fun delete(rootAgentId: AgentId)
+
+    /**
+     * Idempotently archives a root Session (`Active -> Archived`).
+     *
+     * Acquires locks in `agents -> sessions` order and rejects scheduled sessions with
+     * [SchedulesPreventArchiving]. Returns `null` when [rootAgentId] does not address a root Session.
+     */
+    public suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveResult?
+
+    /**
+     * Idempotently unarchives a root Session (`Archived -> Active`; `Active` and `Scheduled` are no-ops).
+     *
+     * Acquires locks in `agents -> sessions` order and clears `sessions.archived_at`.
+     * Returns `null` when [rootAgentId] does not address a root Session.
+     */
+    public suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveResult?
+
+    /**
+     * Executes an explicit interactive turn-control admission (`submit` / `resume`) while holding
+     * the durable lock on [agentId] (and its root `sessions` row when [agentId] is a root).
+     *
+     * The [admit] callback must invoke only a bounded TurnStore admission bounded by [admitTimeout]
+     * without borrowing a nested database connection. Only when [admit] returns
+     * [ControlAdmission.Accepted] (first admission, never [ControlAdmission.AlreadyAccepted] or
+     * [ControlAdmission.PayloadConflict]) does this transaction reopen [agentId] and, if [agentId]
+     * is a root, clear `sessions.archived_at`.
+     *
+     * Returns `null` if [agentId] does not exist when the lock is acquired.
+     */
+    public suspend fun admitInteractiveControl(
+        agentId: AgentId,
+        admitTimeout: Duration = DefaultInteractiveControlAdmissionTimeout,
+        admit: suspend () -> ControlAdmission,
+    ): InteractiveControlAdmissionResult?
 
     /** Returns the persisted root title, or `null` if it is absent or blank. */
     public suspend fun getSessionName(rootAgentId: AgentId): String?
@@ -62,7 +119,8 @@ public interface SessionApplicationService : AgentReadService {
     ): StoredAgent
 
     /**
-     * Completes a child (including its parent notification obligation) or archives a root.
+     * Marks an Agent completed with [outcome] (for a child, also recording its parent notification
+     * obligation). Does not alter root Session archive lifecycle.
      * [callerTerminalId] is present only when the target Agent's own terminal made the request.
      */
     public suspend fun completeAgent(
@@ -108,7 +166,11 @@ public interface SessionApplicationService : AgentReadService {
 
 /** Validates the caller and Agent, then admits controls without opening a session. */
 public interface TurnApplicationService {
-    public suspend fun enqueue(agentId: AgentId, control: TurnControl): ControlAdmission
+    public suspend fun enqueue(
+        agentId: AgentId,
+        control: TurnControl,
+        deduplicationScope: ControlDeduplicationScope = ControlDeduplicationScope.Client,
+    ): ControlAdmission
 
     /** Cancellation bypasses the queue and preserves commands that have not been claimed. */
     public suspend fun stop(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult

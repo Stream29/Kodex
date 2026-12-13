@@ -12,14 +12,19 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import java.sql.Connection
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeMark
 import kotlin.time.TimeSource
 
 private val logger = KotlinLogging.logger {}
+private const val OutboxListenMinPoolSize = 6
+private val ShortPollMaxInterval: Duration = 100.milliseconds
 
 /** Durable timeout identity within an Agent's revert generation. */
 public fun awaitTimeoutCommandId(revertClock: RevertClock, callId: String): String =
@@ -32,15 +37,22 @@ public data class WakeupOutboxEntry(
 )
 
 /**
- * Dispatches committed outbox rows using one coroutine and one LISTEN connection per worker.
- * [delivery] must return only after idempotent admission and wakeup, deduplicating by agent and
- * command ID. It must not wait for the consuming turn to finish: the outbox row stays locked
- * until delivery returns and the worker deletes it.
+ * Dispatches committed outbox rows using one coroutine per worker.
+ *
+ * When the application pool has at least 6 connections (`maximumPoolSize >= 6`), the worker pins a
+ * dedicated `LISTEN` connection. On smaller pools (`maximumPoolSize < 6`), it uses short polling
+ * with a monotonic checkout deadline and step budget, yielding the connection back to HikariCP
+ * between slices.
+ *
+ * [delivery] receives the worker's currently locked JDBC [Connection] so pre-checks run on the same
+ * connection without borrowing a second pool slot. It must return only after idempotent admission
+ * and wakeup, deduplicating by agent and command ID, and must not wait for the consuming turn to
+ * finish.
  */
 public class WakeupOutboxWorker(
     private val database: PostgresDatabase,
     scope: CoroutineScope,
-    private val delivery: suspend (WakeupOutboxEntry) -> Unit,
+    private val delivery: suspend (Connection, WakeupOutboxEntry) -> Unit,
     private val outboxSweepInterval: Duration = 5.seconds,
     private val deliveryTimeout: Duration = 3.seconds,
 ) : AutoCloseable {
@@ -50,18 +62,31 @@ public class WakeupOutboxWorker(
     }
 
     private val job = scope.launch(database.ioDispatcher) {
+        if (database.config.appPool.maximumPoolSize >= OutboxListenMinPoolSize) {
+            runListenLoop()
+        } else {
+            runShortPollLoop()
+        }
+    }
+
+    private suspend fun runListenLoop() {
         while (true) {
-            ensureActive()
+            currentCoroutineContext().ensureActive()
             try {
                 database.jdbcDataSource.connection.use { connection ->
                     WakeupOutboxNotifications(connection, database.config.schema).use { notifications ->
                         while (true) {
-                            ensureActive()
+                            currentCoroutineContext().ensureActive()
                             // Read before draining so a row crossing its deadline mid-scan cannot
                             // disappear between the due scan and the next-future lookup.
                             val started = TimeSource.Monotonic.markNow()
                             val nextFuture = connection.nextFutureDelay()
-                            val hadFailure = connection.drainDue()
+                            connection.drainDue(
+                                startAfter = 0L,
+                                maxSteps = Int.MAX_VALUE,
+                                borrowDeadline = null,
+                                commitBuffer = Duration.ZERO,
+                            )
                             val next = nextFuture?.let { it - started.elapsedNow() } ?: outboxSweepInterval
                             val wait = minOf(outboxSweepInterval, next)
                             notifications.waitForChange(wait)
@@ -77,19 +102,95 @@ public class WakeupOutboxWorker(
         }
     }
 
-    private suspend fun Connection.drainDue(): Boolean {
-        var after = 0L
+    private suspend fun runShortPollLoop() {
+        val poolConfig = database.config.appPool
+        val maxStepsPerBorrow = if (poolConfig.maximumPoolSize <= 2) 1 else 8
+        // Keep the monotonic borrow budget strictly below connectionTimeoutMillis / 4 (even at the
+        // 250ms pool minimum: 250 / 5 = 50ms < 62.5ms) and reserve a buffer for commit/rollback.
+        val borrowBudgetMillis = (poolConfig.connectionTimeoutMillis / 5L).coerceAtLeast(25L)
+        val commitBufferMillis = (borrowBudgetMillis / 5L).coerceIn(10L, 100L)
+            .coerceAtMost((borrowBudgetMillis - 1L).coerceAtLeast(0L))
+        val borrowBudget = borrowBudgetMillis.milliseconds
+        val commitBuffer = commitBufferMillis.milliseconds
+        val pollCap = minOf(outboxSweepInterval, ShortPollMaxInterval)
+
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            try {
+                var after = 0L
+                val sweepStarted = TimeSource.Monotonic.markNow()
+                var nextFuture: Duration? = null
+                var exhausted = false
+                while (!exhausted) {
+                    currentCoroutineContext().ensureActive()
+                    val outcome = database.jdbcDataSource.connection.use { connection ->
+                        val borrowDeadline = TimeSource.Monotonic.markNow() + borrowBudget
+                        if (after == 0L) {
+                            // Capture the earliest future row before draining the sweep.
+                            nextFuture = connection.nextFutureDelay()
+                        }
+                        connection.drainDue(
+                            startAfter = after,
+                            maxSteps = maxStepsPerBorrow,
+                            borrowDeadline = borrowDeadline,
+                            commitBuffer = commitBuffer,
+                        )
+                    }
+                    after = outcome.lastId
+                    exhausted = outcome.exhausted
+                    if (!exhausted) {
+                        // Return the connection and yield so contending transactions can acquire it.
+                        yield()
+                    }
+                }
+                val next = nextFuture?.let { it - sweepStarted.elapsedNow() } ?: pollCap
+                val wait = minOf(pollCap, next)
+                if (wait > Duration.ZERO) {
+                    delay(wait)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.warn(e) { "Could not process the PostgreSQL wakeup outbox" }
+                delay(minOf(outboxSweepInterval, ShortPollMaxInterval))
+            }
+        }
+    }
+
+    private suspend fun Connection.drainDue(
+        startAfter: Long,
+        maxSteps: Int,
+        borrowDeadline: TimeMark?,
+        commitBuffer: Duration,
+    ): DrainOutcome {
+        var after = startAfter
+        var steps = 0
         var hadFailure = false
         autoCommit = false
         try {
-            while (true) {
+            while (steps < maxSteps) {
                 currentCoroutineContext().ensureActive()
-                val row = claimDueAfter(after) ?: return hadFailure
+                if (borrowDeadline != null && borrowDeadline.remainingForDelivery(commitBuffer) <= Duration.ZERO) {
+                    return DrainOutcome(lastId = after, exhausted = false, hadFailure = hadFailure)
+                }
+                val row = claimDueAfter(after) ?: return DrainOutcome(lastId = after, exhausted = true, hadFailure = hadFailure)
                 after = row.id
+                steps++
+                val effectiveTimeout = if (borrowDeadline == null) {
+                    deliveryTimeout
+                } else {
+                    val remaining = borrowDeadline.remainingForDelivery(commitBuffer)
+                    if (remaining <= Duration.ZERO) {
+                        rollback()
+                        logger.warn { "Wakeup ${row.commandId} skipped due to exhausted pool borrow budget" }
+                        return DrainOutcome(lastId = after, exhausted = false, hadFailure = true)
+                    }
+                    minOf(deliveryTimeout, remaining)
+                }
                 val delivered = try {
                     val entry = WakeupOutboxEntry(row.agentId, row.commandId, Json.parseToJsonElement(row.payload))
-                    val completed = withTimeoutOrNull(deliveryTimeout) {
-                        delivery(entry)
+                    val completed = withTimeoutOrNull(effectiveTimeout) {
+                        delivery(this@drainDue, entry)
                         true
                     } ?: false
                     if (!completed) logger.warn { "Wakeup ${row.commandId} timed out and remains pending" }
@@ -112,6 +213,7 @@ public class WakeupOutboxWorker(
                     hadFailure = true
                 }
             }
+            return DrainOutcome(lastId = after, exhausted = false, hadFailure = hadFailure)
         } finally {
             rollback()
             autoCommit = true
@@ -122,6 +224,15 @@ public class WakeupOutboxWorker(
         job.cancel()
     }
 }
+
+private data class DrainOutcome(
+    val lastId: Long,
+    val exhausted: Boolean,
+    val hadFailure: Boolean,
+)
+
+private fun TimeMark.remainingForDelivery(commitBuffer: Duration): Duration =
+    -elapsedNow() - commitBuffer
 
 private data class ClaimedWakeup(val id: Long, val agentId: AgentId, val commandId: String, val payload: String)
 

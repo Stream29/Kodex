@@ -15,6 +15,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
@@ -206,10 +209,10 @@ val globalBusinessLiveTest by testSuite(
                         val askingRef = daemon(A, "unified") {
                             val asking = g.spawnTestSession(shared, A.value)
                             val waiting = g.spawnTestSession(shared, A.value)
+                            val errored = g.spawnTestSession(shared, A.value)
                             val idle = g.spawnTestSession(shared, A.value)
                             val archived = g.spawnTestSession(shared, A.value)
                             val scheduled = g.spawnTestSession(shared, A.value)
-                            val both = g.spawnTestSession(shared, A.value)
                             val idleSettings = checkNotNull(sessions.getAgentStorage(idle)).getSettingsAt(0)
                             val child = sessions.createChild(idle, idleSettings.cwd, idleSettings.runner.providerConfig).agentId
                             val questions = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Decision", "Proceed?")))
@@ -219,16 +222,16 @@ val globalBusinessLiveTest by testSuite(
                             checkNotNull(sessions.openAgentStorage(waiting) {}).seedCommits(UnstableSnapshot(listOf(PendingAwait(
                                 "wait", arguments = AwaitEventArguments(listOf(AwaitEventInput.TerminalExited(9)), name = "permanent"),
                             ))))
+                            checkNotNull(sessions.openAgentStorage(errored) {}).seedCommits(StableError("provider failure"))
                             sessions.turnStore.startTurn(asking, TurnLeaseId("catalog-root"))
                             sessions.turnStore.startTurn(child, TurnLeaseId("catalog-child"))
                             val schedule = createDelaySchedule(scheduled, 3_600, "future")
-                            createDelaySchedule(both, 3_600, "archived future")
-                            services.agent.completeAgent(archived, CompleteAgent())
-                            services.agent.completeAgent(both, CompleteAgent())
+                            assertTrue(g.archiveSession(archived).lifecycle.isArchived)
+                            reported(BusinessErrorCode.SESSION_HAS_SCHEDULES) { g.archiveSession(scheduled) }
                             productionCli("schedule", "create", "--agent", child.value.toString(), "--delay-seconds", "3600", "-d", "not allowed")
                                 .assertCliRejected()
                             productionCli("schedule", "list", "--agent", child.value.toString()).assertCliRejected()
-                            assertEquals(setOf(scheduled, both), g.listAllSchedules().map { it.rootAgentId }.toSet())
+                            assertEquals(setOf(scheduled), g.listAllSchedules().map { it.rootAgentId }.toSet())
                             reported(BusinessErrorCode.INVALID_REQUEST) { g.listUnifiedSessionsInGroup(query.copy(limit = -1)) }
                             val restricted = restricted(asking, A)
                             business(restricted.plaintextToken, multiplexSubscriptions = true) { cli ->
@@ -239,18 +242,23 @@ val globalBusinessLiveTest by testSuite(
                             }
 
                             val openBefore = sessions.openSessions.value
-                            val default = setOf(asking, waiting, idle)
+                            val default = setOf(asking, waiting, errored, idle)
                             val head = g.listSessionGroupHeads().single()
                             assertEquals(A.value, head.environmentId)
                             assertEquals(shared, head.cwd)
-                            assertTrue(head.hasRunning && head.hasDefaultVisible && head.hasArchivedOnly &&
-                                head.hasScheduledOnly && head.hasArchivedAndScheduled)
+                            assertEquals(
+                                setOf(SessionLifecycleKind.Active, SessionLifecycleKind.Scheduled, SessionLifecycleKind.Archived),
+                                head.partitions.keys,
+                            )
+                            val activePart = head.partitions.getValue(SessionLifecycleKind.Active)
+                            assertTrue(activePart.hasRunning && activePart.hasError)
+                            assertFalse(head.partitions.getValue(SessionLifecycleKind.Scheduled).hasError)
+                            assertFalse(head.partitions.getValue(SessionLifecycleKind.Archived).hasError)
                             for (a in listOf(false, true)) for (s in listOf(false, true)) {
                                 val expected = buildSet {
                                     addAll(default)
                                     if (a) add(archived)
                                     if (s) add(scheduled)
-                                    if (a && s) add(both)
                                 }
                                 val q = query.copy(includeArchived = a, includeScheduled = s)
                                 val complete = g.listUnifiedSessionsInGroup(q.copy(limit = 20))
@@ -269,9 +277,14 @@ val globalBusinessLiveTest by testSuite(
                                 assertEquals(TaskSessionStatus.AwaitingReply, taskStatus)
                             }
                             assertEquals(TaskSessionStatus.AwaitingEvent, byId.getValue(waiting).taskStatus)
+                            with(byId.getValue(errored)) {
+                                assertTrue(hasError)
+                                assertEquals(TaskSessionStatus.Error, taskStatus)
+                            }
                             assertEquals(TaskSessionStatus.Idle, byId.getValue(idle).taskStatus)
+                            assertTrue(byId.getValue(archived).lifecycle.isArchived)
                             with(byId.getValue(scheduled)) {
-                                assertTrue(hasSchedule)
+                                assertEquals(SessionLifecycle.Scheduled, lifecycle)
                                 assertFalse(awaitingEvent)
                                 assertEquals(TaskSessionStatus.Idle, taskStatus)
                             }
@@ -281,13 +294,13 @@ val globalBusinessLiveTest by testSuite(
                             val summary = g.listAllSchedules().single { it.record.scheduleId == askSchedule.scheduleId }
                             assertEquals(asking, summary.rootAgentId)
                             assertTrue(summary.sessionRunning && summary.sessionHasPendingAsk && summary.environmentOnline)
-                            assertFalse(summary.sessionArchived)
+                            assertFalse(summary.sessionHasError)
                             assertTrue(g.deleteSchedule(askSchedule.scheduleId))
 
                             // Fresh subscriptions are invalidations, not globally ordered versions.
                             assertTrue(g.deleteSchedule(schedule.scheduleId))
                             g.unifiedSessionCatalogNonce().first()
-                            assertTrue(g.listTaskSessions().entries.any { it.rootAgentId == scheduled && !it.hasSchedule })
+                            assertTrue(g.listTaskSessions().entries.any { it.rootAgentId == scheduled && it.lifecycle == SessionLifecycle.Active })
                             asking
                         }
                         g.getEnvironmentsFlow().first { envs -> envs.none { it.environmentId == A && it.status == EnvironmentStatus.Online } }
@@ -333,7 +346,8 @@ val globalBusinessLiveTest by testSuite(
                         val runningLease = TurnLeaseId("running-archived")
                         val scheduledLease = TurnLeaseId("running-scheduled")
                         services.agent.completeAgent(running, CompleteAgent(outcome = AgentCompletionOutcome.Failure))
-                        createDelaySchedule(scheduled, 3_600, "archived future")
+                        assertTrue(g.archiveSession(running).lifecycle.isArchived)
+                        createDelaySchedule(scheduled, 3_600, "scheduled future")
                         services.agent.completeAgent(scheduled, CompleteAgent(outcome = AgentCompletionOutcome.Failure))
                         sessions.turnStore.startTurn(running, runningLease)
                         sessions.turnStore.startTurn(scheduled, scheduledLease)
@@ -350,8 +364,8 @@ val globalBusinessLiveTest by testSuite(
                                     assertEquals(510, it.executeUpdate())
                                 }
                                 exec("""
-                                    INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path, created_at, updated_at)
-                                    SELECT agent_id, cwd_environment, cwd_path, '2099-01-01 UTC', '2099-01-01 UTC'
+                                    INSERT INTO sessions (root_agent_id, cwd_environment, cwd_path, archived_at, created_at, updated_at)
+                                    SELECT agent_id, cwd_environment, cwd_path, '2099-01-01 UTC', '2099-01-01 UTC', '2099-01-01 UTC'
                                     FROM agents WHERE agent_id BETWEEN 100000 AND 100509
                                 """.trimIndent())
                                 exec("""
@@ -363,12 +377,14 @@ val globalBusinessLiveTest by testSuite(
                                     WHERE a.agent_id BETWEEN 100000 AND 100509
                                 """.trimIndent())
                             }
-                            val partitions = g.listSessionGroupHeads().single().partitions.associateBy { it.archived to it.scheduled }
-                            val visible = partitions.getValue(false to false)
-                            assertFalse(visible.hasRunning)
-                            assertTrue(checkNotNull(visible.latestUpdatedAt) < checkNotNull(partitions.getValue(true to false).latestUpdatedAt))
-                            assertTrue(partitions.getValue(true to false).hasRunning)
-                            assertTrue(partitions.getValue(true to true).hasRunning)
+                            val partitions = g.listSessionGroupHeads().single().partitions
+                            val activePart = partitions.getValue(SessionLifecycleKind.Active)
+                            val archivedPart = partitions.getValue(SessionLifecycleKind.Archived)
+                            val scheduledPart = partitions.getValue(SessionLifecycleKind.Scheduled)
+                            assertFalse(activePart.hasRunning)
+                            assertTrue(checkNotNull(activePart.latestUpdatedAt) < checkNotNull(archivedPart.latestUpdatedAt))
+                            assertTrue(archivedPart.hasRunning)
+                            assertTrue(scheduledPart.hasRunning)
                             val tasks = g.listTaskSessions(UnifiedTasksQuery(includeArchived = true, idleLimit = 20))
                             reported(BusinessErrorCode.INVALID_REQUEST) { g.listTaskSessions(UnifiedTasksQuery(idleLimit = -1)) }
                             reported(BusinessErrorCode.INVALID_REQUEST) { g.listSubagents(root, SubagentsQuery(idleLimit = -1)) }
@@ -453,8 +469,11 @@ val globalBusinessLiveTest by testSuite(
                             val before = checkNotNull(services.sessionRepository.getAgentStorage(rootA)).currentHead()
                             assertFalse(rootA in services.sessionRepository.openSessions.value)
                             services.agent.completeAgent(rootA, CompleteAgent())
+                            assertEquals(setOf(rootA, rootB), sessionCatalogIds().toSet())
+                            assertTrue(g.archiveSession(rootA).lifecycle.isArchived)
                             assertEquals(listOf(rootB), sessionCatalogIds())
                             assertEquals(setOf(rootA, rootB), sessionCatalogIds(includeArchived = true).toSet())
+                            assertFalse(g.unarchiveSession(rootA).lifecycle.isArchived)
                             services.agent.reopenAgent(rootA)
                             assertFalse(rootA in services.sessionRepository.openSessions.value)
 

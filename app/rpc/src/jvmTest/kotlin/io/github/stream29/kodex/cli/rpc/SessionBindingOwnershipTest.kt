@@ -176,19 +176,9 @@ val sessionBindingOwnershipTest by testSuite(compartment = { TestCompartment.Rea
     }
 
     test("gated registry release cannot close a fresh view registered by an opener waiting on its mutex") {
-        var inlineUnarchive = false
-        sessionFrontend(decorate = { delegate ->
-            object : RpcClient by delegate {
-                @Suppress("UNCHECKED_CAST")
-                override suspend fun <T> call(call: RpcCall): T {
-                    if (inlineUnarchive && call.callableName == "unarchiveSession") return Unit as T
-                    return delegate.call(call)
-                }
-            }
-        }) {
+        sessionFrontend {
             val first = create("release-race")
             val tasks = CompletableDeferred<Pair<Deferred<Unit>, Deferred<Result<PersistedSessionViewModel>>>>()
-            inlineUnarchive = true
             val observer = launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
                 first.status.first { it == SessionViewStatus.Closed }
                 val rawRelease = async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
@@ -210,7 +200,6 @@ val sessionBindingOwnershipTest by testSuite(compartment = { TestCompartment.Rea
                 assertSame(reopened, views.open(first.rootAgentId))
                 assertTrue(services.global.getSessionCatalog(true).single().isActive)
             } finally {
-                inlineUnarchive = false
                 observer.cancelAndJoin()
             }
         }

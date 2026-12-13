@@ -2,8 +2,10 @@ package io.github.stream29.kodex.rpc.contract
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogEntry
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.rpc.client.RpcWireSerializers
@@ -23,21 +25,24 @@ val sessionCatalogValuesTest by testSuite {
     val providerConfig = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("fixture"))
     val locationFields = """"cwd":{"environmentId":"env-remote","path":"/work"},"providerConfig":{"type":"responses","providerId":"test-provider","model":"fixture"}"""
 
-    test("catalog entry preserves cwd, provider config, metadata, and sampled flags") {
+    test("catalog entry preserves cwd, provider config, lifecycle, completion, error, and sampled flags") {
+        val archivedAt = Instant.parse("2026-01-02T03:04:05Z")
         val entry = SessionCatalogEntry(
             rootAgentId = AgentId(42),
             cwd = cwd,
             providerConfig = AgentProviderConfig.Acp("client-1"),
             name = "Test session",
             createdAt = Instant.parse("2026-01-01T00:00:00Z"),
-            updatedAt = Instant.parse("2026-01-02T03:04:05Z"),
-            archived = true,
+            updatedAt = archivedAt,
+            lifecycle = SessionLifecycle.Archived(archivedAt),
+            completionStatus = AgentCompletionOutcome.Success,
+            hasError = true,
             running = true,
             isActive = true,
         )
         val encoded = json.encodeToJsonElement(serializer, entry)
         assertEquals(
-            setOf("rootAgentId", "cwd", "providerConfig", "name", "createdAt", "updatedAt", "completionStatus", "running", "isActive"),
+            setOf("rootAgentId", "cwd", "providerConfig", "name", "createdAt", "updatedAt", "lifecycle", "completionStatus", "hasError", "running", "isActive"),
             encoded.jsonObject.keys,
         )
         assertEquals("Test session", encoded.jsonObject.getValue("name").jsonPrimitive.content)
@@ -56,14 +61,24 @@ val sessionCatalogValuesTest by testSuite {
         }
     }
 
-    test("active idle and running snapshots are independent of archived and default to false") {
+    test("active idle and running snapshots are independent of lifecycle and default to active non-error") {
         val defaultEntry = SessionCatalogEntry(AgentId(0), cwd, providerConfig)
+        assertEquals(SessionLifecycle.Active, defaultEntry.lifecycle)
+        assertEquals(false, defaultEntry.hasError)
         assertEquals(false, defaultEntry.running)
         assertEquals(false, defaultEntry.isActive)
         assertEquals(defaultEntry, json.decodeFromString(serializer, """{"rootAgentId":0,$locationFields}"""))
-        for (archived in listOf(false, true)) {
+        val archivedAt = Instant.parse("2026-12-13T00:00:00Z")
+        for (lifecycle in listOf(SessionLifecycle.Active, SessionLifecycle.Scheduled, SessionLifecycle.Archived(archivedAt))) {
             for ((active, running) in listOf(false to false, true to false, true to true)) {
-                val entry = SessionCatalogEntry(AgentId(1), cwd, providerConfig, archived = archived, running = running, isActive = active)
+                val entry = SessionCatalogEntry(
+                    AgentId(1),
+                    cwd,
+                    providerConfig,
+                    lifecycle = lifecycle,
+                    running = running,
+                    isActive = active,
+                )
                 assertEquals(
                     entry,
                     json.decodeFromString(serializer, json.encodeToString(serializer, entry)),

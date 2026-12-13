@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentstorage.contract.ext
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionCheckpoint
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.CompactionRetainedItem
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
@@ -30,6 +31,40 @@ public expect suspend fun KodexAgentStorage.activeMessageWindowAt(
     index: Int,
     expectedRevertClock: RevertClock? = null,
 ): List<AgentCommit>
+
+/** Active continuation cursor together with the commit [index] and [revertClock] at which it was recorded. */
+public data class IndexedContinuation<out C : ContinuationCursor>(
+    public val index: Int,
+    public val cursor: C,
+    public val revertClock: Long,
+) {
+    init {
+        require(index >= 0) { "IndexedContinuation index must be >= 0: $index" }
+        require(revertClock >= 1L) { "IndexedContinuation revertClock must be >= 1: $revertClock" }
+    }
+
+    public val continuation: StableContinuation
+        get() = StableContinuation(cursor, revertClock)
+}
+
+/**
+ * Returns the latest active [StableContinuation] visible at [throughIndex] for [revertClock],
+ * together with its persisted commit index, or `null` if none is active.
+ */
+public expect suspend fun KodexAgentStorage.latestActiveContinuationWithIndex(
+    revertClock: Long,
+    throughIndex: Int,
+): IndexedContinuation<ContinuationCursor>?
+
+/**
+ * Resolves the active ACP continuation cursor matching [settings]'s runner binding and working
+ * directory at [frontier], together with its persisted commit index, or `null` when absent,
+ * invalidated, or bound to a different ACP target.
+ */
+public expect suspend fun KodexAgentStorage.activeAcpContinuationWithIndex(
+    settings: KodexAgentSettings,
+    frontier: MainTrackFrontier,
+): IndexedContinuation<ContinuationCursor.Acp>?
 
 /**
  * Returns the latest active [StableContinuation] visible at [throughIndex] for [revertClock],

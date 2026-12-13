@@ -19,6 +19,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.app.history.contract.item.MessageHistoryItemState
@@ -29,6 +30,7 @@ import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.application.contract.FrontendToastHost
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
+import io.github.stream29.kodex.app.session.contract.PersistedSessionViewModel
 import io.github.stream29.kodex.app.ui.UiText
 import io.github.stream29.kodex.app.ui.compose.*
 import io.github.stream29.kodex.cli.agent.*
@@ -43,21 +45,37 @@ import kotlin.time.Instant
 import kotlin.time.Duration.Companion.milliseconds
 
 val offscreenApplicationMenusTest by testSuite {
-    test("whole-tab menus copy exact IDs, close with a typed outcome, and disable subtree deletion live") { offscreenTest {
+    test("whole-tab menus copy exact IDs, separate archive from completion, and disable subtree deletion live") { offscreenTest {
         val root = NavigationSession(61, "Root fixture", NavigationAgent())
         val childAgent = NavigationAgent()
         val child = NavigationAgentTab(62, "Child fixture", childAgent)
-        val operations = mutableListOf<Pair<AgentId, AgentCompletionOutcome?>>()
+        val operations = mutableListOf<String>()
         val closed = mutableListOf<AgentId>()
         val copied = mutableListOf<String>()
         val toastHost = FrontendToastHost(CoroutineScope(currentCoroutineContext()))
         val app = object : NavigationApplication(listOf(root, child)) {
+            override suspend fun archiveSession(target: PersistedSessionViewModel): Boolean {
+                operations += "archive:${target.agentId.value}"
+                return true
+            }
+            override suspend fun archiveAndCloseSession(target: PersistedSessionViewModel): Boolean {
+                operations += "archive-and-close:${target.agentId.value}"
+                return true
+            }
+            override suspend fun unarchiveSession(target: PersistedSessionViewModel): Boolean {
+                operations += "unarchive:${target.agentId.value}"
+                return true
+            }
+            override suspend fun completeAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean {
+                operations += "complete:${target.agentId.value}:$outcome"
+                return true
+            }
             override suspend fun completeAndCloseAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean {
-                operations += target.agentId to outcome
+                operations += "complete-close:${target.agentId.value}:$outcome"
                 return true
             }
             override suspend fun reopenAgent(target: AgentTabViewModel): Boolean {
-                operations += target.agentId to null
+                operations += "reopen:${target.agentId.value}"
                 return true
             }
             override suspend fun closeTab(target: AgentTabViewModel): Boolean {
@@ -68,7 +86,7 @@ val offscreenApplicationMenusTest by testSuite {
         app.navigation.value = builtInNavigation(listOf(root, child), ApplicationTabSelection.SelectedTab(0),
             mapOf(child.agentId to root.agentId))
         var opening by mutableStateOf<ApplicationTabMenuTarget?>(null)
-        val scene = OffscreenScene.create(width = 550, height = 410) {
+        val scene = OffscreenScene.create(width = 550, height = 460) {
             val navigation by app.navigation.collectAsState()
             val tabs = collectApplicationTabBar(navigation)
             val copy = rememberBrowserIdCopy(toastHost) { copied += it; true }
@@ -87,7 +105,8 @@ val offscreenApplicationMenusTest by testSuite {
             scene.settle { scene.hasDescription("Close tab: Root fixture") && scene.hasDescription("Close tab: Child fixture") }
             scene.contextDescription("Close tab: Root fixture")
             scene.settle { scene.menuFocused("copy-id") }
-            assertTrue(scene.hasText("Archive and close") && scene.hasText("Complete as failed and close"))
+            assertTrue(scene.hasText("Archive") && scene.hasText("Archive and close"))
+            assertTrue(scene.hasText("Complete as successful") && scene.hasText("Complete as failed"))
             assertTrue(closed.isEmpty())
             childAgent.turnState.value = activeTestTurnState()
             scene.settle(waitForIdle = false) {
@@ -108,26 +127,40 @@ val offscreenApplicationMenusTest by testSuite {
             scene.contextDescription("Close tab: Root fixture")
             scene.settle { scene.hasText("Archive and close") }
             scene.click("Archive and close")
-            scene.settle { operations == listOf(root.agentId to AgentCompletionOutcome.Success) }
+            scene.settle { operations == listOf("archive-and-close:61") }
             scene.contextDescription("Close tab: Root fixture")
-            scene.settle { scene.hasText("Complete as failed and close") }
-            scene.click("Complete as failed and close")
-            scene.settle { operations.lastOrNull() == (root.agentId to AgentCompletionOutcome.Failure) }
+            scene.settle { scene.hasText("Complete as failed") }
+            scene.click("Complete as failed")
+            scene.settle { operations.lastOrNull() == "complete:61:Failure" }
+            root.sessionLifecycle.value = SessionLifecycle.Scheduled
+            scene.contextDescription("Close tab: Root fixture")
+            scene.settle { scene.hasText("Archive") && !scene.hasText("Archive and close") }
+            assertTrue(scene.nodes().any {
+                it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains("Application menu action: archive") == true &&
+                    it.config.getOrNull(SemanticsProperties.Disabled) != null
+            })
+            scene.escape()
+            scene.settle { opening == null }
+            root.sessionLifecycle.value = SessionLifecycle.Archived(Instant.parse("2026-12-01T00:00:00Z"))
             root.completionStatus.value = AgentCompletionOutcome.Failure
+            scene.contextDescription("Close tab: Root fixture")
+            scene.settle { scene.hasText("Unarchive") && scene.hasText("Reopen") }
+            scene.click("Unarchive")
+            scene.settle { operations.lastOrNull() == "unarchive:61" }
             scene.contextDescription("Close tab: Root fixture")
             scene.settle { scene.hasText("Reopen") }
             scene.click("Reopen")
-            scene.settle { operations.size == 3 && operations.last() == (root.agentId to null) }
+            scene.settle { operations.size == 4 && operations.last() == "reopen:61" }
 
             scene.contextDescription("Close tab: Child fixture")
             scene.settle { scene.menuFocused("copy-id") && scene.hasText("Copy agent ID") }
-            assertFalse(scene.hasText("Rename") || scene.hasText("Delete"))
+            assertFalse(scene.hasText("Rename") || scene.hasText("Archive") || scene.hasText("Unarchive") || scene.hasText("Delete"))
             scene.key(Key.Enter)
             scene.settle { copied == listOf("61", "62") && scene.hasText("Agent ID copied") && opening == null }
             scene.key(Key.F10, shift = true)
             scene.settle { scene.hasText("Complete as successful and close") }
             scene.click("Complete as successful and close")
-            scene.settle { operations.size == 4 && operations.last() == (child.agentId to AgentCompletionOutcome.Success) }
+            scene.settle { operations.size == 5 && operations.last() == "complete-close:62:Success" }
             child.lifecycle.value = PersistedSessionLifecycleState.Failed("open failed")
             child.agent.value = null
             scene.contextDescription("Close tab: Child fixture")
@@ -371,7 +404,7 @@ val offscreenApplicationMenusTest by testSuite {
             val actions = scene.nodes().filter {
                 it.config.getOrNull(SemanticsProperties.ContentDescription)?.any { text -> text.startsWith("Application menu action: ") } == true
             }
-            assertEquals(6, actions.size)
+            assertEquals(8, actions.size)
             assertTrue(actions.all { it.boundsInRoot.height < baselineHeight })
             val first = assertNotNull(opening)
             assertEquals(1, reads)

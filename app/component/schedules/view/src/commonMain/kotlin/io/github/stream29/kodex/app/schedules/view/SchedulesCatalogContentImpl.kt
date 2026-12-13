@@ -77,7 +77,6 @@ public actual fun SchedulesCatalogContent(
                     }
                 }
                 override fun refresh() = viewModel.refresh()
-                override fun showArchived(enabled: Boolean) = viewModel.setShowArchived(enabled)
                 override fun toggleSession(rootAgentId: AgentId) = viewModel.toggleSession(rootAgentId)
                 override fun openSession(rootAgentId: AgentId) = command { viewModel.open(rootAgentId) }
                 override fun renameSession(rootAgentId: AgentId) = command { viewModel.rename(rootAgentId) }

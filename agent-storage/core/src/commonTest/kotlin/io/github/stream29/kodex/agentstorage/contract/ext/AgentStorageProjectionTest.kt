@@ -112,4 +112,39 @@ val agentStorageProjectionTest by testSuite {
         )
         assertNull(storage.latestActiveContinuation(clock1, idx6))
     }
+
+    test("activeAcpContinuationWithIndex returns index and watermark and enforces ACP runner binding") {
+        val storage = InMemoryKodexAgentStorage.empty()
+        val stamp = Instant.parse("2026-11-18T00:00:00Z")
+        val cwd = AgentCwd("env-1", "/repo")
+        val acpSettings = KodexAgentSettings(
+            cwd = cwd,
+            runner = AgentRunnerSettings.fresh(AgentProviderConfig.Acp("acp-1")),
+        )
+        val responsesSettings = KodexAgentSettings(
+            cwd = cwd,
+            runner = AgentRunnerSettings.fresh(AgentProviderConfig.Responses("p-1", OpenAiModelId("fixture"))),
+        )
+        val otherClientSettings = KodexAgentSettings(
+            cwd = cwd,
+            runner = AgentRunnerSettings.fresh(AgentProviderConfig.Acp("acp-2")),
+        )
+        val otherCwdSettings = KodexAgentSettings(
+            cwd = AgentCwd("env-1", "/other"),
+            runner = AgentRunnerSettings.fresh(AgentProviderConfig.Acp("acp-1")),
+        )
+        val clock = storage.cacheNonce()
+        val cursor = ContinuationCursor.Acp("acp-1", cwd, "ext-1", lastDispatchedCommitIndex = 1)
+        val cont = StableContinuation(cursor = cursor, revertClock = clock)
+        val idx0 = storage.appendFixture(listOf(acpSettings), stamp)
+        val idx1 = storage.appendFixture(listOf(StableUserMessage(listOf(ContentItem.InputText("hi"))), cont), stamp)
+        val frontier = storage.currentMainTrackFrontier()
+
+        assertEquals(0, idx0)
+        assertEquals(IndexedContinuation(idx1, cursor, clock), storage.latestActiveContinuationWithIndex(clock, idx1))
+        assertEquals(IndexedContinuation(idx1, cursor, clock), storage.activeAcpContinuationWithIndex(acpSettings, frontier))
+        assertNull(storage.activeAcpContinuationWithIndex(responsesSettings, frontier))
+        assertNull(storage.activeAcpContinuationWithIndex(otherClientSettings, frontier))
+        assertNull(storage.activeAcpContinuationWithIndex(otherCwdSettings, frontier))
+    }
 }

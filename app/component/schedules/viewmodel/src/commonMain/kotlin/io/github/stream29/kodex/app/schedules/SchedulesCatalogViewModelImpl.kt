@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
 import io.github.stream29.kodex.agentschedule.contract.ScheduleTriggerSpec
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupActions
 import kotlinx.coroutines.CancellationException
@@ -101,29 +102,24 @@ private class SchedulesCatalogViewModelImpl(
         refreshRequests.update { it + 1 }
     }
 
-    override fun setShowArchived(enabled: Boolean) {
-        mutableState.update { it.copy(showArchived = enabled, groups = visibleGroups(enabled)) }
-    }
-
     override fun toggleSession(rootAgentId: AgentId) {
         if (row(rootAgentId) == null) return
         if (!collapsed.add(rootAgentId)) collapsed.remove(rootAgentId)
-        mutableState.update { it.copy(groups = visibleGroups(it.showArchived)) }
+        mutableState.update { it.copy(groups = visibleGroups()) }
     }
 
     private fun row(rootAgentId: AgentId): SessionCatalogRow? {
         owner.ensureActive()
         val entry = catalog[rootAgentId]?.first() ?: return null
-        if (entry.sessionArchived && !state.value.showArchived) return null
         return SessionCatalogRow(
             rootAgentId = rootAgentId,
             name = entry.sessionName,
             cwd = entry.cwd,
             environmentId = entry.environmentId,
-            archived = entry.sessionArchived,
-            hasSchedule = true,
+            lifecycle = SessionLifecycle.Scheduled,
             running = entry.sessionRunning,
             hasPendingAsk = entry.sessionHasPendingAsk,
+            hasError = entry.sessionHasError,
             offline = !entry.environmentOnline,
             updatedAt = entry.updatedAt,
             createdAt = entry.createdAt,
@@ -174,7 +170,7 @@ private class SchedulesCatalogViewModelImpl(
         catalog = entries.sortedWith(compareBy({ it.record.triggerAt }, { it.record.scheduleId })).groupBy { it.rootAgentId }
         collapsed.retainAll(catalog.keys)
         mutableState.update {
-            it.copy(groups = visibleGroups(it.showArchived), loading = false, loadError = null)
+            it.copy(groups = visibleGroups(), loading = false, loadError = null)
         }
     }
 
@@ -182,8 +178,8 @@ private class SchedulesCatalogViewModelImpl(
         mutableState.update { it.copy(loading = false, loadError = message) }
     }
 
-    private fun visibleGroups(showArchived: Boolean): List<ScheduleEnvironmentGroup> =
-        catalog.values.filter { showArchived || !it.first().sessionArchived }
+    private fun visibleGroups(): List<ScheduleEnvironmentGroup> =
+        catalog.values
             .groupBy { it.first().environmentId }.map { (environment, sessions) ->
                 ScheduleEnvironmentGroup(environment, sessions.groupBy { it.first().cwd }.map { (cwd, directorySessions) ->
                     ScheduleDirectoryGroup(cwd, directorySessions.map { entries ->
@@ -202,6 +198,7 @@ private class SchedulesCatalogViewModelImpl(
                             },
                             createdAt = session.createdAt,
                             updatedAt = session.updatedAt,
+                            hasError = session.sessionHasError,
                         )
                     })
                 })

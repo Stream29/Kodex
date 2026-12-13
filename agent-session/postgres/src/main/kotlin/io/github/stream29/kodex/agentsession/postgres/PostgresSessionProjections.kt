@@ -1,12 +1,11 @@
 package io.github.stream29.kodex.agentsession.postgres
 
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
+import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
 import io.github.stream29.kodex.agentsession.contract.SessionCatalogNotifier
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
-import io.github.stream29.kodex.agentstorage.postgres.markAgentCompletedInTransaction
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.reopenAgent
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgent
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.archiveRootSession
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.unarchiveRootSession
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
@@ -25,11 +24,13 @@ import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.isNull
 import org.jetbrains.exposed.v1.jdbc.select
+import kotlin.time.Clock
 
 internal class PostgresSessionProjections(
     private val database: PostgresDatabase,
     private val dispatcher: CoroutineDispatcher,
     private val turnStore: TurnStore,
+    private val clock: Clock,
     private val catalogNotifier: SessionCatalogNotifier,
     private val requireOpen: () -> Unit,
     private val publish: suspend () -> Unit,
@@ -56,7 +57,7 @@ internal class PostgresSessionProjections(
         val rows = database.suspendTransaction(dispatcher) {
             requireOpen()
             SessionCatalogViewTable.select(SessionCatalogViewTable.columns)
-                .where { if (includeArchived) Op.TRUE else SessionCatalogViewTable.completionStatus.isNull() }
+                .where { if (includeArchived) Op.TRUE else SessionCatalogViewTable.archivedAt.isNull() }
                 .orderBy(SessionCatalogViewTable.rootAgentId to SortOrder.ASC)
                 .map { it.toPostgresSessionCatalogRow() }
         }
@@ -81,7 +82,16 @@ internal class PostgresSessionProjections(
             requireOpen()
             readSessionGroupHeads(running)
         }
-        return heads.map { row -> StoredSessionGroup(row.cwd, row.latestUpdatedAt, row.hasRunning, row.hasUnarchived) }
+        return heads.map { row ->
+            StoredSessionGroup(
+                cwd = row.cwd,
+                latestUpdatedAt = row.latestUpdatedAt,
+                hasRunning = row.hasRunning,
+                hasUnarchived = row.hasUnarchived,
+                hasError = row.hasError,
+                partitions = row.partitions,
+            )
+        }
     }
 
     suspend fun groupFingerprint(cwd: AgentCwd): Pair<Long, Long> {
@@ -104,29 +114,44 @@ internal class PostgresSessionProjections(
     suspend fun runningAgents(agentIds: Collection<AgentId>? = null): Set<AgentId> =
         turnStore.listActiveAgents(agentIds)
 
-    private suspend fun archive(rootAgentId: AgentId, value: Boolean) {
-        val changed = database.suspendTransaction(dispatcher) {
+    suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveResult? {
+        val result = database.suspendTransaction(dispatcher) {
             requireOpen()
-            lockAgent(rootAgentId)
-            requireRoot(rootAgentId)
-            if (value) {
-                markAgentCompletedInTransaction(rootAgentId, AgentCompletionOutcome.Success, null)?.transitioned == true
-            } else reopenAgent(rootAgentId)
+            archiveRootSession(rootAgentId, clock.now())
         }
-        if (changed) publish()
+        if (result?.changed == true) publish()
+        return result
+    }
+
+    suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveResult? {
+        val result = database.suspendTransaction(dispatcher) {
+            requireOpen()
+            unarchiveRootSession(rootAgentId)
+        }
+        if (result?.changed == true) publish()
+        return result
     }
 
     private fun toEntry(row: PostgresSessionCatalogRow, runningAgents: Set<AgentId>): KodexSessionEntry =
         object : KodexSessionEntry {
             override val rootAgentId = row.rootAgentId
-            override val completionStatus = row.completionStatus
             override val name = row.name
             override val createdAt = row.createdAt
             override val lastActivityAt = row.updatedAt
+            override val lifecycle = row.lifecycle
+            override val completionStatus = row.completionStatus
+            override val hasError = row.hasError
             override val running = rootAgentId in runningAgents
             override val cwd = row.cwd
             override val providerConfig = row.providerConfig
-            override suspend fun archive() = archive(rootAgentId, true)
-            override suspend fun unarchive() = archive(rootAgentId, false)
+            override suspend fun archive() {
+                archiveSession(rootAgentId)
+                    ?: throw IllegalArgumentException("Session $rootAgentId does not exist.")
+            }
+
+            override suspend fun unarchive() {
+                unarchiveSession(rootAgentId)
+                    ?: throw IllegalArgumentException("Session $rootAgentId does not exist.")
+            }
         }
 }

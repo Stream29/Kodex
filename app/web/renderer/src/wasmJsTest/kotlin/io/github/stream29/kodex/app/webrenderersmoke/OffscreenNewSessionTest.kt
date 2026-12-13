@@ -89,6 +89,8 @@ val offscreenNewSessionTest by testSuite {
                 override suspend fun openAgent(agentId: AgentId): Nothing = error("Unexpected openAgent")
                 override suspend fun releaseAgent(target: AgentTabViewModel) = error("Unexpected releaseAgent")
                 override suspend fun release(rootAgentId: AgentId) = error("Unexpected release")
+                override suspend fun archiveSession(rootAgentId: AgentId) = error("Unexpected archiveSession")
+                override suspend fun unarchiveSession(rootAgentId: AgentId) = error("Unexpected unarchiveSession")
                 override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome) = error("Unexpected completeAgent")
                 override suspend fun reopenAgent(agentId: AgentId) = error("Unexpected reopenAgent")
                 override suspend fun delete(rootAgentId: AgentId): Nothing = error("Unexpected delete")

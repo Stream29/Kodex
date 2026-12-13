@@ -227,6 +227,26 @@ public enum class AgentCommitType(
 
         public val CleanEventTypes: Set<AgentCommitType> = IndexTypes + WorkTypes
 
+        /**
+         * State-track commit types that participate in execution frontier projection.
+         * Excludes [EventSubagentCreated], which is an index anchor rather than a phase transition.
+         */
+        public val StateHistoryTypes: Set<AgentCommitType> =
+            entries.filter { it.track == AgentCommitTrack.State && it != EventSubagentCreated }.toSet()
+
+        /**
+         * Inbound steerable commit types eligible for ACP catch-up delivery after a verified watermark.
+         * Strictly excludes assistant messages (including silent `FinalAnswer` closure commits).
+         */
+        public val InboundSteerTypes: Set<AgentCommitType> = setOf(
+            UserMessage,
+            AgentMessage,
+            EventAskUser,
+            EventSchedule,
+            EventTerminalExited,
+            EventSubagentCompleted,
+        )
+
         public val LlmRequestMetaTypes: Set<AgentCommitType> =
             entries.filter { it.family == AgentCommitFamily.LlmRequestMeta }.toSet()
 

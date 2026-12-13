@@ -18,6 +18,7 @@ import com.jakewharton.mosaic.ui.Layout
 import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.application.contract.ApplicationNavigationState
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
@@ -28,6 +29,7 @@ import io.github.stream29.kodex.app.application.contract.SidebarSettingsViewMode
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsViewModel
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.SettingsPage
 import io.github.stream29.kodex.cli.settings.ToolWindowId
@@ -155,7 +157,9 @@ val sessionTreeCliScreenResizeTest by testSuite(compartment = { TestCompartment.
             val catalog = requireNotNull(app.viewModel.sessionCatalog)
             val fixedCatalog = object : SessionGroupsViewModel by catalog {
                 override val state = MutableStateFlow(catalog.state.value.copy(groups = listOf(
-                    UnifiedSessionGroupSummary("", cwd, null, false, true, false, false, false),
+                    UnifiedSessionGroupSummary(
+                        "", cwd, mapOf(SessionLifecycleKind.Active to UnifiedSessionGroupPartition()),
+                    ),
                 )))
             }
             val root = loadingRoot(app.viewModel, catalog = fixedCatalog)

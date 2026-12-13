@@ -23,6 +23,7 @@ import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
+import io.github.stream29.kodex.utils.rpcexception.SessionHasSchedules
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import io.ktor.http.decodeURLPart
 import io.ktor.http.parseQueryString
@@ -153,6 +154,7 @@ private fun rejection(cause: Throwable, request: BusinessHttpRequest): BusinessE
         is SessionNotFound -> BusinessErrorCode.SESSION_NOT_FOUND
         is AgentCompleted -> BusinessErrorCode.AGENT_COMPLETED
         is SessionHasRunningSubagents -> BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS
+        is SessionHasSchedules -> BusinessErrorCode.SESSION_HAS_SCHEDULES
         is CacheNonceMismatch -> BusinessErrorCode.CACHE_NONCE_MISMATCH
         is AskAnswerRejected -> if (cause.alreadyAnswered) BusinessErrorCode.ASK_ALREADY_ANSWERED else BusinessErrorCode.ASK_NOT_FOUND
         else -> return null

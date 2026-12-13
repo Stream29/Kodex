@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.app
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.application.contract.*
 import io.github.stream29.kodex.app.session.contract.AgentTabViewModel
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
@@ -38,7 +39,7 @@ internal class SubagentsSidebarViewModelImpl(
     private var observed: Observation? = null
     private val queryState = MutableStateFlow(SubagentsQuery(idleLimit = 20))
     private val query: SubagentsQuery get() = queryState.value
-    override val showArchived = queryState.map { it.includeArchived }.distinctUntilChanged()
+    override val includeCompleted = queryState.map { it.includeCompleted }.distinctUntilChanged()
     private var collapsedEnvironments = emptySet<TaskEnvironmentKey>()
 
     private class Observation(val tab: AgentTabViewModel) {
@@ -157,14 +158,14 @@ internal class SubagentsSidebarViewModelImpl(
         }
     }
 
-    override fun setShowArchived(enabled: Boolean) = updateQuery(query.copy(includeArchived = enabled))
+    override fun setIncludeCompleted(enabled: Boolean) = updateQuery(query.copy(includeCompleted = enabled))
     override fun showMoreIdle() = updateQuery(query.copy(idleLimit = (query.idleLimit ?: 20).coerceAtMost(Int.MAX_VALUE - 25) + 25))
     override fun showLessIdle() = updateQuery(query.copy(idleLimit = 20))
 
     private fun updateQuery(next: SubagentsQuery) {
         if (query == next) return
         queryState.value = next
-        updateReady { it.copy(showArchived = next.includeArchived, idleLimit = next.idleLimit ?: 20) }
+        updateReady { it.copy(includeCompleted = next.includeCompleted, idleLimit = next.idleLimit ?: 20) }
         observed?.takeIf { it.hasFrame && isCurrent(it) }?.let(::refresh)
     }
 
@@ -221,8 +222,13 @@ internal fun SubagentsSnapshot.sidebarState(agentId: AgentId, query: SubagentsQu
         })
     }
     return SubagentsSidebarState.Ready(
-        agentId, parent?.takeUnless { it.agentId == agentId }?.let { it.toRow(it.title()) }, groups,
-        showArchived = query.includeArchived, idleLimit = query.idleLimit ?: 20, hiddenIdleCount = hiddenIdleCount,
+        agentId = agentId,
+        parent = parent?.takeUnless { it.agentId == agentId }?.let { it.toRow(it.title()) },
+        groups = groups,
+        includeCompleted = query.includeCompleted,
+        idleLimit = query.idleLimit ?: 20,
+        hiddenIdleCount = hiddenIdleCount,
+        selectedSessionLifecycle = selectedSessionLifecycle,
     )
 }
 
@@ -234,10 +240,10 @@ private fun SubagentSummary.toRow(title: String) = SessionCatalogRow(
     name = title,
     cwd = cwd.path.takeIf(String::isNotBlank),
     environmentId = cwd.environmentId,
-    archived = completed,
-    hasSchedule = false,
+    lifecycle = SessionLifecycle.Active,
     running = running,
     hasPendingAsk = status == TaskSessionStatus.AwaitingReply,
+    hasError = hasError,
     offline = !online,
     updatedAt = updatedAt,
     createdAt = createdAt,

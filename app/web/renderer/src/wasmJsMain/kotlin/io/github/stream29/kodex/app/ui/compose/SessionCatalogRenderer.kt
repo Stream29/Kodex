@@ -61,6 +61,7 @@ internal fun CatalogContextMenu(
     deleteEnabled: Boolean,
     onCopyId: ((AgentId) -> Unit)?,
     copyIdLabel: String,
+    onSetArchived: ((AgentId, Boolean) -> Unit)?,
     onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
 ) {
     val entry = row.entry
@@ -80,7 +81,16 @@ internal fun CatalogContextMenu(
             available = false
             command()
         }
-        val actions = sessionCatalogMenuActions(row.entry, onRename, onDelete, deleteEnabled, onCopyId, copyIdLabel, onSetCompletion)
+        val actions = sessionCatalogMenuActions(
+            row = row.entry,
+            onRename = onRename,
+            onDelete = onDelete,
+            deleteEnabled = deleteEnabled,
+            onCopyId = onCopyId,
+            copyIdLabel = copyIdLabel,
+            onSetCompletion = onSetCompletion,
+            onSetArchived = onSetArchived,
+        )
         CatalogMenuPopup(origin, bounds, graphical.point, onDismiss = { run(onDismiss) },
             enabledKeys = actions.filter { it.enabled }.map { it.label }) { focus ->
             UiText(entry.title, UiTextRole.Title)
@@ -207,16 +217,24 @@ internal fun CatalogRow(
                 if (entry.running) add("Running")
                 if (entry.hasPendingAsk) add("Awaiting reply")
                 if (awaitingEvent) add("Awaiting event")
+                if (entry.hasError) add("Error")
                 if (entry.offline) add("Offline")
                 entry.completionLabel?.let(::add)
+                if (entry.archived) add("Archived")
                 if (entry.hasSchedule) add("Scheduled")
             }.joinToString("; ")
         },
     ) {
         SidebarSessionTitle(entry.title, entry.running, time)
         SidebarCompletionLabel(entry.completionLabel, entry.completionStatus)
-        SidebarSessionStatus(taskStatus == null && entry.hasPendingAsk, false, entry.hasSchedule,
-            offline = taskStatus != null && entry.offline, awaitingEvent = awaitingEvent)
+        SidebarSessionStatus(
+            awaitingReply = taskStatus == null && entry.hasPendingAsk,
+            archived = entry.archived,
+            scheduled = entry.hasSchedule,
+            error = entry.hasError,
+            offline = taskStatus != null && entry.offline,
+            awaitingEvent = awaitingEvent,
+        )
         if (taskStatus != null) TaskDirectoryContext(entry.cwd)
     }
 }
@@ -329,15 +347,17 @@ internal fun SidebarSessionTitle(
 @Composable
 internal fun SidebarSessionStatus(
     awaitingReply: Boolean, archived: Boolean, scheduled: Boolean = false,
+    error: Boolean = false,
     offline: Boolean = false, awaitingEvent: Boolean = false,
     modifier: Modifier = Modifier, alignment: Alignment.Horizontal = Alignment.Start,
 ) {
-    if (!awaitingReply && !archived && !scheduled && !offline && !awaitingEvent) return
+    if (!awaitingReply && !archived && !scheduled && !error && !offline && !awaitingEvent) return
     val colors = MaterialTheme.colorScheme
     FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(6.dp, alignment)) {
         val style = MaterialTheme.typography.bodySmall
         if (awaitingReply) Text("Awaiting reply", style = style, color = colors.primary)
         if (awaitingEvent) Text("Awaiting event", style = style, color = colors.primary)
+        if (error) Text("Error", style = style, color = colors.error)
         if (offline) Text("Offline", style = style, color = colors.error)
         if (archived) Text("Archived", style = style, color = colors.onSurfaceVariant)
         if (scheduled) Text("Scheduled", style = style, color = colors.onSurfaceVariant)

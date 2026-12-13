@@ -1154,6 +1154,15 @@ private class ResponsesTestHost(
     override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode): AskUserEntry =
         error("Unexpected question")
 
+    override suspend fun rollbackAcpContinuationIfPresent(
+        externalSessionId: String,
+        created: Boolean,
+        expectedNextWatermark: Int,
+        previousWatermark: Int?,
+    ): Boolean = storage.rollbackAcpContinuationAt(
+        owned, externalSessionId, created, expectedNextWatermark, previousWatermark, OracleTimestamp,
+    )
+
     suspend fun append(vararg commits: AgentCommit): Int = commit(currentFrontier(), commits.toList())
     fun continuation(id: String, turnState: String? = null) = StableContinuation(
         ContinuationCursor.Responses(providerConfig.providerId, providerConfig.model, providerSettings.cwd, turnState, id),

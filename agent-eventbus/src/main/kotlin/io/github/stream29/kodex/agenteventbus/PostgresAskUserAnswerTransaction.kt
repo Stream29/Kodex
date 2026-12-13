@@ -15,9 +15,11 @@ import kotlin.time.Clock
 private val logger = System.getLogger("io.github.stream29.kodex.agenteventbus.PostgresAskUserAnswerTransaction")
 
 /**
- * Persists the answer and any wakeup in one transaction. If provided, [onAfterCommit] receives the
- * current durable head after a successful commit. Publication is best-effort; the saved answer
- * remains authoritative if publication fails.
+ * Persists the answer, soft-reopens the agent, clears `sessions.archived_at` for root sessions
+ * (via [PostgresAgentStorage.answerAskUser] under `agents -> sessions` lock order), and records any
+ * `SteerTurn` wakeup in one transaction. Duplicate answers fail before any state mutation.
+ * If provided, [onAfterCommit] receives the current durable head after a successful commit.
+ * Publication is best-effort; the saved answer remains authoritative if publication fails.
  */
 public fun postgresAskUserAnswerTransaction(
     clock: Clock = Clock.System,

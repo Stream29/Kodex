@@ -14,6 +14,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StablePlanUpdateResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -22,6 +23,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.callId
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCall
+import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
@@ -445,6 +447,21 @@ val turnToolDispatchTest by testSuite {
             val backing = InMemoryKodexAgentStorage(testSettings, testAgent)
             var secondAttempts = 0
             val storage = object : MutableKodexAgentStorage by backing {
+                override suspend fun commitIfAt(
+                    revertClock: RevertClock,
+                    turnClock: TurnClock,
+                    mainTrackIndex: MainTrackCommitIndex?,
+                    commits: List<AgentCommit>,
+                    timestamp: Instant,
+                ): Int {
+                    if (commits.any { it is StableError }) {
+                        cleanupEntered.complete(Unit)
+                        retryQueued.await()
+                        throw PendingSettlementFailure("terminal")
+                    }
+                    return backing.commitIfAt(revertClock, turnClock, mainTrackIndex, commits, timestamp)
+                }
+
                 override suspend fun settlePendingIfAt(
                     revertClock: RevertClock, turnClock: TurnClock, pending: PendingRecord,
                     completed: AgentCommit.CompletedTool?, timestamp: Instant, trailingCommits: List<AgentCommit>,
@@ -453,11 +470,6 @@ val turnToolDispatchTest by testSuite {
                     if (pending == second) when (++secondAttempts) {
                         1 -> error("explicit clear failed")
                         2 -> throw PendingSettlementFailure("worker")
-                        3 -> {
-                            cleanupEntered.complete(Unit)
-                            retryQueued.await()
-                            throw PendingSettlementFailure("terminal")
-                        }
                     }
                     return backing.settlePendingIfAt(revertClock, turnClock, pending, completed, timestamp, trailingCommits, patchSettings)
                 }

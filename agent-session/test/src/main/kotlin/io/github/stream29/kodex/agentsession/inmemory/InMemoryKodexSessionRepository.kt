@@ -8,16 +8,19 @@ import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentruntime.composition.buildMasterAgentRuntime
 import io.github.stream29.kodex.agentruntime.contract.ExecutionReconfigureHooks
 import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
 import io.github.stream29.kodex.agentsession.contract.AskUserApplicationService
-import io.github.stream29.kodex.agentsession.contract.ChildCompletionResult
+import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
 import io.github.stream29.kodex.agentsession.contract.KodexAgentDependencies
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
+import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
+import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentsession.contract.StoredAgentSummary
 import io.github.stream29.kodex.agentsession.contract.TurnApplicationService
@@ -35,6 +38,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
@@ -46,6 +50,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.completionScopeKey
+import io.github.stream29.kodex.agentstorage.contract.AgentAlreadyCompletedException
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackCommitIndex
 import io.github.stream29.kodex.agentstorage.contract.MutableObservableKodexAgentStorage
@@ -55,7 +60,6 @@ import io.github.stream29.kodex.agentstorage.contract.TerminalCompletionPreempte
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
-import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getCommitAtOrBefore
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
@@ -63,6 +67,7 @@ import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
@@ -70,7 +75,6 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
-import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
@@ -92,6 +96,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeout
 import kotlin.time.Duration
 import kotlin.time.Instant
 import kotlin.uuid.ExperimentalUuidApi
@@ -100,13 +105,25 @@ import kotlin.uuid.Uuid
 private val FixtureCwd = AgentCwd(TestDaemonId, ".")
 private val FixtureProvider = AgentProviderConfig.Responses("test-provider", OpenAiModelId("test-model"))
 
-/** Timeline, metadata and pending timeout jobs shared by peer fixture repositories. */
+/** Timeline, metadata, schedules and pending timeout jobs shared by peer fixture repositories. */
 public class InMemorySessionStore {
     internal val mutex = Mutex()
     internal val agents = linkedMapOf<AgentId, SessionNode>()
+    internal val schedules = linkedMapOf<Long, ScheduleRecord>()
     internal var nextId = 0
+    internal var nextScheduleId = 1L
     internal val roots = MutableStateFlow<List<AgentId>>(emptyList())
     internal val turnStore = InMemoryTurnStore()
+    internal val nextTriggerAt = MutableStateFlow<Instant?>(null)
+    internal val scheduleChangesNonce = MutableStateFlow(0L)
+
+    internal fun hasSchedulesLocked(rootAgentId: AgentId): Boolean =
+        schedules.values.any { it.agentId == rootAgentId }
+
+    internal fun publishScheduleChangeLocked() {
+        nextTriggerAt.value = schedules.values.minOfOrNull { it.triggerAt }
+        scheduleChangesNonce.value += 1L
+    }
 }
 
 /** The test host scope owns delayed timeout delivery jobs; no runtime or Turn lease is retained. */
@@ -188,9 +205,82 @@ public class InMemoryKodexSessionRepository internal constructor(
 
     private suspend fun isRunning(id: AgentId) = turnStore.getTurnState(id) is TurnState.Active
 
-    public override suspend fun enqueue(agentId: AgentId, control: TurnControl): ControlAdmission = locked {
+    public override suspend fun enqueue(
+        agentId: AgentId,
+        control: TurnControl,
+        deduplicationScope: ControlDeduplicationScope,
+    ): ControlAdmission = locked {
         check(agentId in store.agents) { "Missing Agent $agentId." }
-        turnStore.enqueueControl(agentId, control)
+        turnStore.enqueueControl(agentId, control, deduplicationScope)
+    }
+
+    public override suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveResult? {
+        val (result, cwd) = locked {
+            val node = store.agents[rootAgentId]?.takeIf { it.identity.parentAgentId == null }
+                ?: return@locked null to null
+            if (store.hasSchedulesLocked(rootAgentId)) throw SchedulesPreventArchiving()
+            val existing = node.archivedAt
+            if (existing != null) {
+                SessionArchiveResult(SessionLifecycle.Archived(existing), changed = false) to null
+            } else {
+                val now = dependencies.clock.now()
+                node.archivedAt = now
+                SessionArchiveResult(SessionLifecycle.Archived(now), changed = true) to node.storage.getWorkspace()
+            }
+        }
+        cwd?.let { onSessionGroupsChanged(setOf(it)) }
+        return result
+    }
+
+    public override suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveResult? {
+        val (result, cwd) = locked {
+            val node = store.agents[rootAgentId]?.takeIf { it.identity.parentAgentId == null }
+                ?: return@locked null to null
+            val hasSchedule = store.hasSchedulesLocked(rootAgentId)
+            if (node.archivedAt == null) {
+                SessionArchiveResult(SessionLifecycle.fromFacts(null, hasSchedule), changed = false) to null
+            } else {
+                node.archivedAt = null
+                SessionArchiveResult(SessionLifecycle.fromFacts(null, hasSchedule), changed = true) to
+                    node.storage.getWorkspace()
+            }
+        }
+        cwd?.let { onSessionGroupsChanged(setOf(it)) }
+        return result
+    }
+
+    public override suspend fun admitInteractiveControl(
+        agentId: AgentId,
+        admitTimeout: Duration,
+        admit: suspend () -> ControlAdmission,
+    ): InteractiveControlAdmissionResult? {
+        val (result, cwd) = locked {
+            val node = store.agents[agentId] ?: return@locked null to null
+            val admission = withTimeout(admitTimeout) { admit() }
+            if (admission != ControlAdmission.Accepted) {
+                return@locked InteractiveControlAdmissionResult(admission = admission) to null
+            }
+            val (reopened, unarchived, group) = node.pendingMutex.withLock {
+                val wasCompleted = node.identity.completed
+                if (wasCompleted) {
+                    node.identity = node.identity.copy(completionStatus = null)
+                    node.completionGuards.remove(null)
+                }
+                val wasArchived = node.identity.parentAgentId == null && node.archivedAt != null
+                if (wasArchived) {
+                    node.archivedAt = null
+                }
+                val affected = if (wasCompleted || wasArchived) node.storage.getWorkspace() else null
+                Triple(wasCompleted, wasArchived, affected)
+            }
+            InteractiveControlAdmissionResult(
+                admission = admission,
+                reopenedAgent = reopened,
+                unarchivedSession = unarchived,
+            ) to group
+        }
+        cwd?.let { onSessionGroupsChanged(setOf(it)) }
+        return result
     }
 
     public override suspend fun stop(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult = locked {
@@ -223,7 +313,9 @@ public class InMemoryKodexSessionRepository internal constructor(
         agentId: AgentId, questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode,
     ): AskUserEntry =
         locked {
-            val storage = checkNotNull(store.agents[agentId]).storage
+            val node = checkNotNull(store.agents[agentId])
+            if (node.identity.completed) throw AgentAlreadyCompletedException(agentId)
+            val storage = node.storage
             storage.createAskUser(questions, dependencies.clock.now(), deliveryMode).also {
                 turnStore.publishHead(agentId, storage.currentHead())
             } to storage.getWorkspace()
@@ -236,21 +328,39 @@ public class InMemoryKodexSessionRepository internal constructor(
         agentId: AgentId, askId: AskId, response: RequestUserInputResponse,
     ): AskUserEntry =
         locked {
-            val storage = checkNotNull(store.agents[agentId]).storage
+            val node = checkNotNull(store.agents[agentId])
+            val storage = node.storage
             val entry = storage.answerAskUser(askId, response, dependencies.clock.now())
+            softReopenAndUnarchiveOnAnswerLocked(node)
             val head = storage.currentHead()
             turnStore.publishHead(agentId, head)
             if (entry.deliveryMode == AskUserDeliveryMode.SteerTurn) {
-                turnStore.enqueueControl(agentId, TurnControl.Steer(
-                    "ask-answer:${agentId.value}:${head.revertClock.value}:${askId.value}", head.revertClock,
-                    listOf(StableAskUserEvent(askId, entry.questions, response)),
-                ))
+                turnStore.enqueueControl(
+                    agentId,
+                    TurnControl.Steer(
+                        "ask-answer:${agentId.value}:${head.revertClock.value}:${askId.value}", head.revertClock,
+                        listOf(StableAskUserEvent(askId, entry.questions, response)),
+                    ),
+                    ControlDeduplicationScope.System,
+                )
             }
             entry to storage.getWorkspace()
         }.let { (ask, cwd) ->
             onSessionGroupsChanged(setOf(cwd))
             ask
         }
+
+    private suspend fun softReopenAndUnarchiveOnAnswerLocked(node: SessionNode) {
+        node.pendingMutex.withLock {
+            if (node.identity.completed) {
+                node.identity = node.identity.copy(completionStatus = null)
+                node.completionGuards.remove(null)
+            }
+            if (node.identity.parentAgentId == null && node.archivedAt != null) {
+                node.archivedAt = null
+            }
+        }
+    }
 
     public override suspend fun spawnSubagent(
         parentAgentId: AgentId,
@@ -269,9 +379,13 @@ public class InMemoryKodexSessionRepository internal constructor(
         val id = child.identity.agentId
         turnStore.publishHead(parentAgentId, parent.storage.currentHead())
         turnStore.publishHead(id, child.storage.currentHead())
-        turnStore.enqueueControl(id, TurnControl.Steer(
-            "agent:${id.value}:initial", child.storage.currentHead().revertClock, listOf(initialMessage),
-        ))
+        turnStore.enqueueControl(
+            id,
+            TurnControl.Steer(
+                "agent:${id.value}:initial", child.storage.currentHead().revertClock, listOf(initialMessage),
+            ),
+            ControlDeduplicationScope.System,
+        )
         child.identity to parent.storage.getWorkspace()
     }.let { (child, cwd) ->
         onSessionGroupsChanged(setOf(cwd))
@@ -327,10 +441,14 @@ public class InMemoryKodexSessionRepository internal constructor(
         val cancelled = node.storage.cancelPendingAskUsers(AskUserCancellationReason.AgentCompleted).isNotEmpty()
         if (transitioned && parent != null && !parent.identity.completed) {
             val epoch = parent.storage.currentHead().revertClock
-            turnStore.enqueueControl(parent.identity.agentId, TurnControl.Steer(
-                "agent:${agentId.value}:completed:${Uuid.generateV7()}", epoch,
-                listOf(StableSubagentCompletedEvent(agentId, outcome, reason)),
-            ))
+            turnStore.enqueueControl(
+                parent.identity.agentId,
+                TurnControl.Steer(
+                    "agent:${agentId.value}:completed:${Uuid.generateV7()}", epoch,
+                    listOf(StableSubagentCompletedEvent(agentId, outcome, reason)),
+                ),
+                ControlDeduplicationScope.System,
+            )
         }
         return AgentCompletionResult(previous ?: outcome, transitioned, cancelled) to
             if (transitioned || cancelled) (parent ?: node).storage.getWorkspace() else null
@@ -340,15 +458,19 @@ public class InMemoryKodexSessionRepository internal constructor(
     private suspend fun enqueueCompletionCleanup(
         agentId: AgentId, epoch: RevertClock, terminalId: EnvironmentTerminalRef?, authorization: CompletionAuthorization,
     ) {
-        turnStore.enqueueControl(agentId, TurnControl.ClearPending(
-            commandId = "complete-clear-pending:${agentId.value}:${Uuid.generateV7()}",
-            targetEpoch = epoch,
-            includeAwaits = true,
-            completedByTerminalId = terminalId,
-            fromCompletion = true,
-            allowedPendingKeys = authorization.keys,
-            completionHeadIndex = authorization.headIndex,
-        ))
+        turnStore.enqueueControl(
+            agentId,
+            TurnControl.ClearPending(
+                commandId = "complete-clear-pending:${agentId.value}:${Uuid.generateV7()}",
+                targetEpoch = epoch,
+                includeAwaits = true,
+                completedByTerminalId = terminalId,
+                fromCompletion = true,
+                allowedPendingKeys = authorization.keys,
+                completionHeadIndex = authorization.headIndex,
+            ),
+            ControlDeduplicationScope.System,
+        )
     }
 
     public override suspend fun reopenAgent(agentId: AgentId): Boolean {
@@ -398,7 +520,7 @@ public class InMemoryKodexSessionRepository internal constructor(
     }?.also { onSessionGroupsChanged(setOf(it.boundarySettings.cwd)) }
 
     public override suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> = locked {
-        store.roots.value.mapNotNull { id -> root(id).takeIf { includeArchived || !it.archived }?.toEntry() }
+        store.roots.value.mapNotNull { id -> root(id).takeIf { includeArchived || it.archivedAt == null }?.toEntry() }
     }
 
     public override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry = locked { root(rootAgentId).toEntry() }
@@ -413,7 +535,9 @@ public class InMemoryKodexSessionRepository internal constructor(
             storage.getCommitExact(0).firstOrNull()?.createdAt?.takeUnless { it == Instant.DISTANT_PAST }
         } else null
         val updated = storage.getCommitAtOrBefore(latest)?.createdAt?.takeUnless { it == Instant.DISTANT_PAST }
+        val lifecycle = SessionLifecycle.fromFacts(archivedAt, store.hasSchedulesLocked(id))
         val outcome = identity.completionStatus
+        val frontierError = storage.currentFrontierKind().isError
         val hasLease = isRunning(id)
         return object : KodexSessionEntry {
             override val rootAgentId = id
@@ -422,10 +546,12 @@ public class InMemoryKodexSessionRepository internal constructor(
             override val name = name
             override val createdAt = created
             override val lastActivityAt = updated
+            override val lifecycle = lifecycle
             override val completionStatus = outcome
+            override val hasError = frontierError
             override val running = hasLease
-            override suspend fun archive() { completeAgent(id, AgentCompletionOutcome.Success, null) }
-            override suspend fun unarchive() { reopenAgent(id) }
+            override suspend fun archive() { archiveSession(id) }
+            override suspend fun unarchive() { unarchiveSession(id) }
         }
     }
 
@@ -475,6 +601,9 @@ public class InMemoryKodexSessionRepository internal constructor(
                 store.agents.remove(id)
                 id
             }
+            if (store.schedules.values.removeAll { it.agentId in ids }) {
+                store.publishScheduleChangeLocked()
+            }
             store.roots.value -= rootAgentId
             ids to cwd
         }
@@ -509,21 +638,38 @@ public class InMemoryKodexSessionRepository internal constructor(
 
     public suspend fun readAgentNeighborhood(agentId: AgentId, metadataOnly: Boolean = false): AgentNeighborhood? = locked {
         val selected = store.agents[agentId]?.identity ?: return@locked null
+        val selectedRoot = store.agents[selected.rootAgentId]
+        val selectedSessionLifecycle = selectedRoot?.let {
+            SessionLifecycle.fromFacts(it.archivedAt, store.hasSchedulesLocked(it.identity.agentId))
+        } ?: SessionLifecycle.Active
         suspend fun SessionNode.summary(): StoredAgentSummary {
             val (cwd, provider) = storage.getExecutionBinding()
             val latest = storage.latestIndex()
             val name = if (identity.parentAgentId == null) sessionName
                 else if (latest >= 0) storage.getSettingsAtOrNull(latest)?.name else null
-            return StoredAgentSummary(identity, name, cwd, provider,
-                storage.getCommitAtOrBefore(latest)?.createdAt,
-                storage.getCommitExact(0).firstOrNull()?.createdAt)
+            return StoredAgentSummary(
+                identity = identity,
+                name = name,
+                cwd = cwd,
+                providerConfig = provider,
+                updatedAt = storage.getCommitAtOrBefore(latest)?.createdAt,
+                createdAt = if (latest >= 0) storage.getCommitExact(0).firstOrNull()?.createdAt else null,
+                frontierKind = storage.currentFrontierKind(),
+                hasPendingAsk = storage.hasPendingAsk(),
+            )
         }
         if (metadataOnly) return@locked AgentNeighborhood(
-            emptyList(), store.agents[selected.parentAgentId]?.summary(), selected = store.agents[agentId]?.summary(),
+            children = emptyList(),
+            parent = store.agents[selected.parentAgentId]?.summary(),
+            selected = store.agents[agentId]?.summary(),
+            selectedSessionLifecycle = selectedSessionLifecycle,
         )
-        AgentNeighborhood(store.agents.values.filter { it.identity.parentAgentId == agentId }.map { it.summary() }
-            .sortedWith(compareByDescending<StoredAgentSummary> { it.updatedAt }.thenByDescending { it.identity.agentId }),
-            store.agents[selected.parentAgentId]?.summary())
+        AgentNeighborhood(
+            children = store.agents.values.filter { it.identity.parentAgentId == agentId }.map { it.summary() }
+                .sortedWith(compareByDescending<StoredAgentSummary> { it.updatedAt }.thenByDescending { it.identity.agentId }),
+            parent = store.agents[selected.parentAgentId]?.summary(),
+            selectedSessionLifecycle = selectedSessionLifecycle,
+        )
     }
 
     @OptIn(ExperimentalCoroutinesApi::class)
@@ -543,34 +689,31 @@ public class InMemoryKodexSessionRepository internal constructor(
                 sessionName = session.name, cwd = session.cwd, environmentId = session.environmentId,
                 sessionCompletionStatus = session.completionStatus, sessionRunning = session.running,
                 createdAt = session.createdAt, updatedAt = session.updatedAt,
-                sessionHasPendingAsk = session.hasPendingAsk, environmentOnline = session.environmentOnline,
+                sessionHasPendingAsk = session.hasPendingAsk, sessionHasError = session.hasError,
+                environmentOnline = session.environmentOnline,
             )
         }
     }
 
     internal suspend fun unifiedEntries(targets: Set<AgentId>, online: Set<String>): List<UnifiedSessionEntry> = locked {
-        store.roots.value.asReversed().map { id ->
+        store.roots.value.map { id ->
             val node = root(id)
             val entry = node.toEntry()
-            val latest = node.storage.latestIndex()
-            val ask = latest >= 0 && node.storage.getAskUsersAt(latest).any { it.isPending }
-            val waiting = latest >= 0 && node.storage.getUnstableAtOrNull(latest).orEmpty().any { it is PendingAwaitRecord }
+            val frontier = node.storage.currentFrontierKind()
+            val ask = node.storage.hasPendingAsk()
+            val waiting = frontier.isAwaitPending
+            val hasError = frontier.isError
+            val lifecycle = SessionLifecycle.fromFacts(node.archivedAt, id in targets)
             val acp = entry.providerConfig as? AgentProviderConfig.Acp
             UnifiedSessionEntry(
                 rootAgentId = id, runnerKind = if (acp == null) SessionRunnerKind.Responses else SessionRunnerKind.Acp,
                 name = entry.name, cwd = entry.cwd.path, environmentId = entry.cwd.environmentId,
-                completionStatus = entry.completionStatus, hasSchedule = id in targets, running = entry.running,
-                hasPendingAsk = ask, awaitingEvent = waiting,
-                taskStatus = when {
-                    ask -> TaskSessionStatus.AwaitingReply
-                    entry.running -> TaskSessionStatus.Running
-                    waiting -> TaskSessionStatus.AwaitingEvent
-                    else -> TaskSessionStatus.Idle
-                },
+                lifecycle = lifecycle, completionStatus = entry.completionStatus, running = entry.running,
+                hasPendingAsk = ask, awaitingEvent = waiting, hasError = hasError,
                 environmentOnline = entry.cwd.environmentId in online, createdAt = entry.createdAt,
                 updatedAt = entry.lastActivityAt, clientConfigId = acp?.clientConfigId,
             )
-        }.sortedByDescending { it.updatedAt }
+        }.sortedWith(compareByDescending<UnifiedSessionEntry> { it.updatedAt }.thenByDescending { it.rootAgentId })
     }
 
     private inner class SessionTimeline(
@@ -608,9 +751,14 @@ public class InMemoryKodexSessionRepository internal constructor(
                 locked {
                     node.pendingMutex.withLock {
                         val written = commit()
-                        val (_, group) = completeLocked(
-                            node, AgentCompletionOutcome.Failure, failure.message, null, enqueueSelfCleanup = false,
-                        )
+                        node.cancelTimeouts()
+                        val group = if (node.identity.parentAgentId != null) {
+                            completeLocked(
+                                node, AgentCompletionOutcome.Failure, failure.message, null, enqueueSelfCleanup = false,
+                            ).second
+                        } else {
+                            null
+                        }
                         written to group
                     }
                 }
@@ -656,7 +804,11 @@ public class InMemoryKodexSessionRepository internal constructor(
                 delay(wait)
                 node.pendingMutex.withLock {
                     node.timeouts.remove(key)
-                    turnStore.enqueueControl(node.identity.agentId, TurnControl.AwaitTimeout(key, revertClock, pending.callId))
+                    turnStore.enqueueControl(
+                        node.identity.agentId,
+                        TurnControl.AwaitTimeout(key, revertClock, pending.callId),
+                        ControlDeduplicationScope.System,
+                    )
                 }
             }
         }
@@ -779,11 +931,22 @@ public class InMemoryKodexSessionRepository internal constructor(
         override suspend fun createAskUser(
             questions: RequestUserInputArgs, timestamp: Instant, deliveryMode: AskUserDeliveryMode,
             expectedRevertClock: RevertClock?,
-        ) = mutation { storage.createAskUser(questions, timestamp, deliveryMode, expectedRevertClock) }
+        ) = mutation {
+            locked {
+                if (node.identity.completed) throw AgentAlreadyCompletedException(node.identity.agentId)
+                storage.createAskUser(questions, timestamp, deliveryMode, expectedRevertClock)
+            }
+        }
 
         override suspend fun answerAskUser(
             askId: AskId, response: RequestUserInputResponse, timestamp: Instant, expectedRevertClock: RevertClock?,
-        ) = mutation { storage.answerAskUser(askId, response, timestamp, expectedRevertClock) }
+        ) = mutation {
+            locked {
+                storage.answerAskUser(askId, response, timestamp, expectedRevertClock).also {
+                    softReopenAndUnarchiveOnAnswerLocked(node)
+                }
+            }
+        }
     }
 }
 
@@ -802,7 +965,7 @@ internal class SessionNode(var identity: StoredAgent, val storage: InMemoryKodex
     val pendingMutex = Mutex()
     val timeouts = mutableMapOf<String, Job>()
     val completionGuards = mutableMapOf<EnvironmentTerminalRef?, CompletionAuthorization>()
-    val archived get() = identity.completed
+    var archivedAt: Instant? = null
     var sessionName: String? = null
 
     fun cancelTimeouts() {

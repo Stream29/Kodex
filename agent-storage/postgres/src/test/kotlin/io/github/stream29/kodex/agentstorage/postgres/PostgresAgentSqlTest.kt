@@ -129,6 +129,15 @@ val postgresAgentSqlTest by testSuite(compartment = { TestCompartment.RealTime }
             assertTrue(commits.columns.contains(PostgresAgentSqlColumn("ordinal", "INTEGER", false)))
             val agents = schema.relations.single { it.name == "agents" }
             assertTrue(agents.columns.contains(PostgresAgentSqlColumn("turn_clock", "BIGINT", false)))
+            assertTrue(agents.columns.contains(PostgresAgentSqlColumn("completion_status", "TEXT", true)))
+            assertTrue(agents.columns.contains(PostgresAgentSqlColumn("frontier_kind", "TEXT", false)))
+            assertTrue(agents.columns.contains(PostgresAgentSqlColumn("last_error_turn_clock", "BIGINT", true)))
+            assertTrue(agents.columns.contains(PostgresAgentSqlColumn("has_pending_ask", "BOOLEAN", false)))
+            val catalog = schema.relations.single { it.name == "session_catalog_view" }
+            assertTrue(catalog.columns.contains(PostgresAgentSqlColumn("archived_at", "TIMESTAMPTZ", true)))
+            assertTrue(catalog.columns.contains(PostgresAgentSqlColumn("session_lifecycle", "TEXT", false)))
+            assertTrue(catalog.columns.contains(PostgresAgentSqlColumn("completion_status", "TEXT", true)))
+            assertTrue(catalog.columns.contains(PostgresAgentSqlColumn("frontier_is_error", "BOOLEAN", false)))
             assertTrue(schema.payloadPaths.keys.containsAll(listOf("continuation", "continuation_invalid", "retry", "error")))
             assertEquals(listOf("$.message"), schema.payloadPaths["message_commit"])
             val preview = schema.relations.single { it.name == "agent_timeline_preview_view" }

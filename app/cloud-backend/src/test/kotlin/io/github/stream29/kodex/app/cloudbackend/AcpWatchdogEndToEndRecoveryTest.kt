@@ -417,7 +417,12 @@ private suspend fun InMemoryKodexAgentStorage.watchdogSnapshot(): TurnAgentSnaps
         is AgentState.ToolPending -> WatchdogAgentPhase.ToolPending
         AgentState.UserMessage, AgentState.AssistantCommentary, AgentState.ToolCompleted -> WatchdogAgentPhase.NeedsResume
     }
-    return TurnAgentSnapshot(frontier, phase, isError = state == AgentState.Error)
+    return TurnAgentSnapshot(
+        frontier = frontier,
+        phase = phase,
+        isError = state == AgentState.Error,
+        lastErrorTurnClock = lastErrorTurnClock(),
+    )
 }
 
 private class EndToEndAcpTransport(

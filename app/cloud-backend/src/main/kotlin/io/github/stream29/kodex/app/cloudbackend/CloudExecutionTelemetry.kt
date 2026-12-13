@@ -62,7 +62,8 @@ internal fun CloudTelemetry.controlEnqueueObserver() = ControlEnqueueObserver { 
             enqueue(command.withQueueObservation(traceparent, System.currentTimeMillis()))
         }.also { admission ->
             span.setAttribute("outcome", when (admission) {
-                ControlAdmission.Accepted -> "accepted_or_duplicate"
+                ControlAdmission.Accepted -> "accepted"
+                ControlAdmission.AlreadyAccepted -> "duplicate"
                 ControlAdmission.PayloadConflict -> "conflict"
             })
         }

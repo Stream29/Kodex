@@ -141,6 +141,18 @@ public interface ApplicationViewModel : AutoCloseable {
      */
     public suspend fun closeTab(target: AgentTabViewModel): Boolean
 
+    /** Archives an exact owned root Session without altering Agent completion or closing its tab. */
+    public suspend fun archiveSession(target: PersistedSessionViewModel): Boolean
+
+    /** Archives an exact owned root Session and closes its tab only after archiving succeeds. */
+    public suspend fun archiveAndCloseSession(target: PersistedSessionViewModel): Boolean
+
+    /** Unarchives an exact owned root Session without altering Agent completion. */
+    public suspend fun unarchiveSession(target: PersistedSessionViewModel): Boolean
+
+    /** Completes an exact owned root or subagent without closing its tab or altering Session archive state. */
+    public suspend fun completeAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean
+
     /**
      * Completes an exact owned root or subagent and closes its tab only after completion succeeds.
      * Returns false when [target] is no longer owned.

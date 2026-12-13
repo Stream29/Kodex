@@ -2,6 +2,7 @@ package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
+import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -13,11 +14,13 @@ import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.openai.ModelInfo
 import io.github.stream29.kodex.rpc.contract.http.BusinessRequests
 import io.github.stream29.kodex.rpc.contract.http.StatelessSessionBusiness
+import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRejection
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
+import io.github.stream29.kodex.utils.rpcexception.SessionHasSchedules
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.Flow
@@ -49,7 +52,9 @@ public class BackendSessionManagement internal constructor(
                 name = it.name,
                 createdAt = it.createdAt,
                 updatedAt = it.lastActivityAt,
+                lifecycle = it.lifecycle,
                 completionStatus = it.completionStatus,
+                hasError = it.hasError,
                 running = it.running,
             )
         }.sortedWith(compareByDescending<SessionCatalogEntry> { it.updatedAt }.thenByDescending { it.rootAgentId })
@@ -103,6 +108,22 @@ public class BackendSessionManagement internal constructor(
             throw SessionHasRunningSubagents()
         }
         return true
+    }
+
+    override suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt {
+        checkAdmission()
+        val result = try {
+            repository.archiveSession(rootAgentId) ?: throw SessionNotFound()
+        } catch (_: SchedulesPreventArchiving) {
+            throw SessionHasSchedules()
+        }
+        return SessionArchiveReceipt(rootAgentId = rootAgentId, lifecycle = result.lifecycle, changed = result.changed)
+    }
+
+    override suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveReceipt {
+        checkAdmission()
+        val result = repository.unarchiveSession(rootAgentId) ?: throw SessionNotFound()
+        return SessionArchiveReceipt(rootAgentId = rootAgentId, lifecycle = result.lifecycle, changed = result.changed)
     }
 
     override suspend fun forkAgent(agentId: AgentId): AgentId = fork(agentId, null, null)

@@ -16,12 +16,14 @@ import io.github.stream29.kodex.agentstate.contract.SwitchReplayFailure
 import io.github.stream29.kodex.agentstate.contract.SwitchReplayRejection
 import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
@@ -31,14 +33,18 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableRetry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSummaryCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.stateFrontierKind
+import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingPlanUpdate
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingServerToolSearch
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -47,11 +53,13 @@ import io.github.stream29.kodex.openai.ContentItem
 import io.github.stream29.kodex.openai.MessagePhase
 import io.github.stream29.kodex.openai.OpenAiModelId
 import io.github.stream29.kodex.openai.ResponseItem
+import io.github.stream29.kodex.openai.ResponseItemId
 import io.github.stream29.kodex.openai.UpdatePlanArgs
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import kotlinx.coroutines.flow.emptyFlow
+import kotlinx.serialization.json.JsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -171,6 +179,87 @@ val agentStateHardCutoverTest by testSuite {
         }
         assertEquals(latest, storage.currentHead())
     }
+
+    test("consumeSteer works without any LLM provider bound") {
+        val storage = InMemoryKodexAgentStorage(settings)
+        val (_, initial) = storage.beginTurn()
+        val host = TestStateHost(storage, initial)
+        val providerless = KodexAgentState(
+            storage,
+            { id, answer -> storage.answerAskUser(id, answer) },
+            AgentStateExecution(provider = null, host = host),
+        )
+        val event = StableUserMessage(listOf(ContentItem.InputText("providerless steer")))
+        val index = providerless.consumeSteer(listOf(event))
+        assertEquals(listOf(event), storage.getCommitExact(index).map { it.commit })
+        assertEquals(AgentState.UserMessage, storage.getStateAt(initial.revertClock, index))
+    }
+
+    test("getStateAt applies pIdx > sIdx precedence for Error, orphan pending cleanup, and v8 dirty prefix rewind") {
+        val storage = InMemoryKodexAgentStorage(settings)
+        val (_, turn) = storage.beginTurn()
+        val clock = turn.revertClock
+        val tool = PendingPlanUpdate("plan-1", arguments = plan)
+        val orphan = PendingServerToolSearch(
+            ResponseItem.ServerToolSearchCall(id = ResponseItemId("orphan-search"), arguments = JsonObject(emptyMap())),
+        )
+
+        // v8 dirty prefix: pending committed before or at the same index as Error -> Error dominates.
+        val dirtyPendingAt = storage.append(UnstableSnapshot(listOf(tool)))
+        val errorAt = storage.append(StableError("v8 failure"))
+        assertEquals(AgentState.ToolPending(listOf(tool)), storage.getStateAt(clock, dirtyPendingAt))
+        assertEquals(AgentState.Error, storage.getStateAt(clock, errorAt))
+
+        // Single-transaction cleanup clears P and writes StableError together.
+        val failedCommit = checkNotNull(tool.toFailedCommitOrNull("cancelled"))
+        val cleanErrorAt = storage.append(UnstableSnapshot(emptyList()), failedCommit, StableError("clean failure"))
+        assertEquals(AgentState.Error, storage.getStateAt(clock, cleanErrorAt))
+        assertEquals(emptyList(), storage.getUnstableAtOrNull(cleanErrorAt))
+
+        // Resume(Error) -> addPending (pIdx > sIdx) immediately leaves Error.
+        val pendingAfterErrorAt = storage.addPendingIfAt(clock, turn.turnClock, orphan, OracleTimestamp)
+        assertTrue(pendingAfterErrorAt > cleanErrorAt)
+        assertEquals(AgentState.ToolPending(listOf(orphan)), storage.getStateAt(clock, pendingAfterErrorAt))
+
+        // Stateless orphan settlement (completed = null) empties P -> re-exposes Error.
+        val settledEmptyAt = storage.settlePendingIfAt(clock, turn.turnClock, orphan, completed = null, timestamp = OracleTimestamp)
+        assertEquals(emptyList(), storage.getUnstableAtOrNull(settledEmptyAt))
+        assertEquals(AgentState.Error, storage.getStateAt(clock, settledEmptyAt))
+
+        // Rewinding back to the v8 dirty prefix keeps Error dominant because pIdx <= sIdx.
+        val rewound = storage.revertTo(clock, turn.turnClock, errorAt)
+        assertEquals(AgentState.Error, storage.getStateAt(rewound.revertClock, errorAt))
+        assertEquals(listOf(tool), storage.getUnstableAtOrNull(errorAt))
+    }
+
+    test("error predecessor distinguishes Resume(Error) canRequestLlm from Compact(Error) canCompact") {
+        val nonErrorTypes = AgentCommitType.StateHistoryTypes - AgentCommitType.Error
+        suspend fun predecessorKind(storage: InMemoryKodexAgentStorage): ExecutionFrontierKind {
+            val head = storage.currentHead()
+            val latest = storage.getLastCommitsIn(0..head.headIndex, nonErrorTypes, 1, head.revertClock).lastOrNull()
+            return stateFrontierKind(latest?.commit?.commitType)
+        }
+
+        val emptyError = InMemoryKodexAgentStorage(settings).apply { append(StableError("empty error")) }
+        assertFalse(predecessorKind(emptyError).canRequestLlm)
+        assertFalse(predecessorKind(emptyError).canCompact)
+
+        val finalError = InMemoryKodexAgentStorage(settings).apply {
+            append(StableUserMessage(listOf(ContentItem.InputText("q"))))
+            append(assistant(MessagePhase.FinalAnswer))
+            append(StableError("after final 1"))
+            append(StableError("after final 2"))
+        }
+        assertFalse(predecessorKind(finalError).canRequestLlm)
+        assertTrue(predecessorKind(finalError).canCompact)
+
+        val userError = InMemoryKodexAgentStorage(settings).apply {
+            append(StableUserMessage(listOf(ContentItem.InputText("q"))))
+            append(StableError("mid-turn error"))
+        }
+        assertTrue(predecessorKind(userError).canRequestLlm)
+        assertTrue(predecessorKind(userError).canCompact)
+    }
 }
 
 private val responses = AgentProviderConfig.Responses("source", OpenAiModelId("test"))
@@ -251,4 +340,13 @@ private class TestStateHost(
         error("Unexpected pending replacement")
     override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode) =
         storage.createAskUser(questions, deliveryMode = deliveryMode)
+
+    override suspend fun rollbackAcpContinuationIfPresent(
+        externalSessionId: String,
+        created: Boolean,
+        expectedNextWatermark: Int,
+        previousWatermark: Int?,
+    ): Boolean = storage.rollbackAcpContinuationAt(
+        owned, externalSessionId, created, expectedNextWatermark, previousWatermark, OracleTimestamp,
+    )
 }

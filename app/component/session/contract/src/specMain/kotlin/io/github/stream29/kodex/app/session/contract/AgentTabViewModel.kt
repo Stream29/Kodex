@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.session.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
 import io.github.stream29.kodex.app.agent.contract.defaultAgentEnvironmentIdState
 import kotlinx.coroutines.flow.Flow
@@ -16,8 +17,12 @@ public interface AgentTabViewModel : AutoCloseable {
     public val name: StateFlow<String>
     public val agent: StateFlow<AgentViewModel?>
     public val lifecycle: StateFlow<PersistedSessionLifecycleState>
-    /** Persisted completion, independent of the local binding and runtime turn. */
+    /** Persisted root Session lifecycle (`Active | Scheduled | Archived(at)`), independent of completion. */
+    public val sessionLifecycle: StateFlow<SessionLifecycle> get() = activeSessionLifecycle
+    /** Persisted completion, independent of the local binding, root Session lifecycle, and runtime turn. */
     public val completionStatus: StateFlow<AgentCompletionOutcome?> get() = noCompletion
+    /** Whether this Agent's current frontier holds an unresolved error, independent of completion/archive. */
+    public val hasError: StateFlow<Boolean> get() = noError
     /** Live display name of the immediate parent, where applicable. */
     public val parentNameFlow: StateFlow<String?> get() = noParentName
     public suspend fun readCreatedAt(): Instant? = null
@@ -38,5 +43,7 @@ public interface AgentTabViewModel : AutoCloseable {
     ): Unit = Unit
 }
 
+private val activeSessionLifecycle: StateFlow<SessionLifecycle> = MutableStateFlow(SessionLifecycle.Active)
 private val noCompletion: StateFlow<AgentCompletionOutcome?> = MutableStateFlow(null)
+private val noError: StateFlow<Boolean> = MutableStateFlow(false)
 private val noParentName: StateFlow<String?> = MutableStateFlow(null)

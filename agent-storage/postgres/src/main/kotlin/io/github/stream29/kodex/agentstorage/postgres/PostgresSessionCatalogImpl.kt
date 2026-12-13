@@ -6,7 +6,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.determineExecutionFrontierKind
 import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.ResultRow
 import org.jetbrains.exposed.v1.core.and
@@ -23,19 +26,29 @@ public data class PostgresSessionCatalogRow(
     public val providerConfig: AgentProviderConfig,
     public val name: String?,
     public val completionStatus: AgentCompletionOutcome?,
+    public val lifecycle: SessionLifecycle,
+    public val hasError: Boolean,
     public val createdAt: Instant?,
     public val updatedAt: Instant?,
-) {
-    public val archived: Boolean get() = completionStatus != null
-}
+)
 
 public fun ResultRow.toPostgresSessionCatalogRow(): PostgresSessionCatalogRow = with(SessionCatalogViewTable) {
+    val archived = this@toPostgresSessionCatalogRow[archivedAt]
+    val lifecycle = when (SessionLifecycleKind.fromWireName(this@toPostgresSessionCatalogRow[sessionLifecycle])) {
+        SessionLifecycleKind.Active -> SessionLifecycle.Active
+        SessionLifecycleKind.Scheduled -> SessionLifecycle.Scheduled
+        SessionLifecycleKind.Archived -> SessionLifecycle.Archived(
+            checkNotNull(archived) { "Archived session_catalog_view row missing archived_at." },
+        )
+    }
     PostgresSessionCatalogRow(
         rootAgentId = AgentId(this@toPostgresSessionCatalogRow[rootAgentId]),
         cwd = AgentCwd(this@toPostgresSessionCatalogRow[cwdEnvironment], this@toPostgresSessionCatalogRow[cwdPath]),
         providerConfig = this@toPostgresSessionCatalogRow[providerConfig],
         name = this@toPostgresSessionCatalogRow[name]?.takeIf(String::isNotBlank),
         completionStatus = this@toPostgresSessionCatalogRow[completionStatus]?.let(AgentCompletionOutcome::fromWireName),
+        lifecycle = lifecycle,
+        hasError = this@toPostgresSessionCatalogRow[frontierIsError],
         createdAt = this@toPostgresSessionCatalogRow[createdAt],
         updatedAt = this@toPostgresSessionCatalogRow[updatedAt],
     )
@@ -57,19 +70,12 @@ public fun JdbcTransaction.queryAgentCwd(agentId: AgentId): AgentCwd? =
         .singleOrNull()
         ?.let { AgentCwd(it[AgentsTable.cwdEnvironment], it[AgentsTable.cwdPath]) }
 
-internal fun syncAgentExecution(id: Int, settings: KodexAgentSettings) {
-    AgentsTable.update({ AgentsTable.agentId eq id }) {
-        it[cwdEnvironment] = settings.cwd.environmentId
-        it[cwdPath] = settings.cwd.path
-        it[providerConfig] = settings.runner.providerConfig
-    }
-}
-
 internal fun JdbcTransaction.appendSessionCatalog(
     rootAgentId: Int,
     commitIndex: Int,
     timestamp: Instant,
     settings: KodexAgentSettings?,
+    clearArchivedAt: Boolean = false,
 ) {
     val updated = SessionsTable.update({ SessionsTable.rootAgentId eq rootAgentId }) {
         if (commitIndex == 0) it[SessionsTable.createdAt] = timestamp
@@ -78,18 +84,41 @@ internal fun JdbcTransaction.appendSessionCatalog(
             it[cwdEnvironment] = settings.cwd.environmentId
             it[cwdPath] = settings.cwd.path
         }
+        if (clearArchivedAt) {
+            it[archivedAt] = null
+        }
     }
     check(updated == 1) { "Missing session catalog row for root agent $rootAgentId." }
 }
 
 /**
- * Rebuilds the Agent projection and, for a root, its session catalog after a revert or fork.
- * If history is empty, retain the last non-null execution binding, as for an uninitialized Agent.
+ * Rebuilds the Agent execution/frontier projections and, for a root, its session catalog after a
+ * revert or fork. Clears `last_error_turn_clock` so historical errors are never confused with an
+ * in-flight turn settlement. If history is empty, retains the last non-null execution binding.
  */
 public fun JdbcTransaction.recomputeAgentExecution(agentId: AgentId, isRoot: Boolean) {
     val id = agentId.value
     val decodedSettings = latestAgentSettings(id)
-    decodedSettings?.let { syncAgentExecution(id, it) }
+    val latestState = latestStateHistoryCommit(id)
+    val latestPending = latestPendingSnapshotWithIndex(id)
+    val frontierKind = determineExecutionFrontierKind(
+        stateIndex = latestState?.first,
+        stateType = latestState?.second,
+        pendingIndex = latestPending?.first,
+        pending = latestPending?.second.orEmpty(),
+    )
+    val hasPendingAsk = latestAskUserEntries(id).any { it.isPending }
+
+    AgentsTable.update({ AgentsTable.agentId eq id }) {
+        if (decodedSettings != null) {
+            it[cwdEnvironment] = decodedSettings.cwd.environmentId
+            it[cwdPath] = decodedSettings.cwd.path
+            it[providerConfig] = decodedSettings.runner.providerConfig
+        }
+        it[AgentsTable.frontierKind] = frontierKind.wireName
+        it[AgentsTable.lastErrorTurnClock] = null
+        it[AgentsTable.hasPendingAsk] = hasPendingAsk
+    }
     if (!isRoot) return
 
     val createdAt = AgentCommitsTable

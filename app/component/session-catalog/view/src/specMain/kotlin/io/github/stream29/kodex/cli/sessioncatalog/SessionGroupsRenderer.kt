@@ -34,6 +34,7 @@ public sealed interface SessionGroupRow {
         public val expanded: Boolean,
         public val hasRunning: Boolean,
         public val directoryCount: Int,
+        public val hasError: Boolean = false,
     ) : SessionGroupRow
 
     public data class TaskEnvironmentHeader(
@@ -44,6 +45,7 @@ public sealed interface SessionGroupRow {
         public val expanded: Boolean,
         public val hasRunning: Boolean,
         public val taskCount: Int,
+        public val hasError: Boolean = false,
     ) : SessionGroupRow {
         public val key: TaskEnvironmentKey
             get() = TaskEnvironmentKey(status = status, environmentId = environmentId)
@@ -58,6 +60,7 @@ public sealed interface SessionGroupRow {
         public val environmentId: String = "",
         public val environmentLabel: String? = null,
         public val environmentStatus: EnvironmentStatus? = null,
+        public val hasError: Boolean = false,
     ) : SessionGroupRow {
         public val key: SessionGroupKey
             get() = SessionGroupKey(environmentId = environmentId, cwd = cwd)
@@ -113,6 +116,7 @@ public expect fun sessionCatalogMenuActions(
     onCopyId: ((AgentId) -> Unit)?,
     copyIdLabel: String,
     onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
+    onSetArchived: ((AgentId, Boolean) -> Unit)? = null,
 ): List<SessionCatalogMenuAction>
 
 public interface SessionGroupsRenderer {
@@ -121,6 +125,7 @@ public interface SessionGroupsRenderer {
         rows: List<SessionGroupRow>,
         title: String,
         showArchived: Boolean,
+        showArchivedLabel: String,
         showScheduled: Boolean,
         onShowArchived: (Boolean) -> Unit,
         onShowScheduled: ((Boolean) -> Unit)?,
@@ -148,6 +153,7 @@ public interface SessionGroupsRenderer {
         deleteEnabled: Boolean,
         onCopyId: ((AgentId) -> Unit)?,
         copyIdLabel: String,
+        onSetArchived: ((AgentId, Boolean) -> Unit)?,
         onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
     )
 

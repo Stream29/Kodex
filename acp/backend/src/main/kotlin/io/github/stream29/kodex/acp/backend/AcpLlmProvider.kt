@@ -46,9 +46,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingToolCal
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationWithIndex
 import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.buildCompactionRetainedItems
-import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
+import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.mcp.contract.formatMcpDiagnostic
@@ -100,11 +101,7 @@ private fun isAgyAlertSegment(s: CharSequence): Boolean = isAgyWireAlertFrame(s)
 public suspend fun KodexAgentStorage.activeAcpContinuation(
     settings: KodexAgentSettings,
     frontier: MainTrackFrontier,
-): ContinuationCursor.Acp? {
-    val runner = settings.runner as? AgentRunnerSettings.Acp ?: return null
-    val cursor = latestActiveContinuation(frontier.revertClock.value, frontier.mainTrackIndex)?.cursor as? ContinuationCursor.Acp
-    return cursor?.takeIf { it.clientConfigId == runner.providerConfig.clientConfigId && it.cwd == settings.cwd }
-}
+): ContinuationCursor.Acp? = activeAcpContinuationWithIndex(settings, frontier)?.cursor
 
 /** ACP Turn execution; bridge residency belongs to the registry. */
 public class AcpLlmProvider(
@@ -123,21 +120,49 @@ public class AcpLlmProvider(
         turn: ProviderTurn,
         prefix: suspend (KodexAgentSettings) -> List<ResponseItem.HistoryItem>,
     ): RequestFinish {
-        val inputs = formatSteerAsPromptParts(turn.inputs)
-        if (turn.inputs.isNotEmpty() && inputs.isEmpty()) return RequestFinish.Skipped
+        val directInputs = formatSteerAsPromptParts(turn.inputs)
 
         try {
-            val frontier = host.currentFrontier()
+            var frontier = host.currentFrontier()
             if (frontier.mainTrackIndex < 0) return RequestFinish.Skipped
             val settings = host.storage.acpSettingsAt(frontier)
-            val active = host.storage.activeAcpContinuation(settings, frontier)
-            val historyIndex = if (inputs.isEmpty()) host.storage.headIndexAt(frontier) else turn.beforeInputsIndex
+            val initialActive = host.storage.activeAcpContinuationWithIndex(settings, frontier)
+            val active: ContinuationCursor.Acp? = when {
+                initialActive == null -> null
+                initialActive.cursor.lastDispatchedCommitIndex == null -> {
+                    // Legacy v8 continuation carries no delivery watermark proof; invalidate and rebuild
+                    // with historyInstruction rather than assuming prior inbound commits were delivered.
+                    host.requireActiveTurn()
+                    host.append(listOf(StableContinuationInvalid("legacy_watermark_unknown")))
+                    frontier = host.currentFrontier()
+                    null
+                }
+                else -> initialActive.cursor
+            }
+            val previousWatermark = active?.lastDispatchedCommitIndex
+            val catchUpEnd = if (turn.inputs.isNotEmpty()) turn.beforeInputsIndex else frontier.mainTrackIndex
+            val catchUpCommits = if (previousWatermark != null && catchUpEnd > previousWatermark) {
+                host.storage.getCommitsIn(
+                    (previousWatermark + 1)..catchUpEnd,
+                    AgentCommitType.InboundSteerTypes,
+                    frontier.revertClock,
+                ).mapNotNull { it.commit as? AgentCommit.Steerable }
+            } else {
+                emptyList()
+            }
+            val catchUpInputs = formatSteerAsPromptParts(catchUpCommits)
+            // Only skip an unrenderable direct input batch when there is also no catch-up debt.
+            if (turn.inputs.isNotEmpty() && directInputs.isEmpty() && catchUpInputs.isEmpty()) {
+                return RequestFinish.Skipped
+            }
+
+            val historyIndex = if (directInputs.isEmpty()) host.storage.headIndexAt(frontier) else turn.beforeInputsIndex
             suspend fun hasHistory() = historyIndex >= 0 && host.storage.getLastCommitsIn(
                 0..historyIndex, AgentCommitType.CleanEventTypes - AgentCommitType.Error,
                 limit = 1, expectedRevertClock = frontier.revertClock,
             ).isNotEmpty()
             val initialHistory = active == null && hasHistory()
-            if (active == null && inputs.isEmpty() && !initialHistory) return RequestFinish.Skipped
+            if (active == null && directInputs.isEmpty() && !initialHistory) return RequestFinish.Skipped
 
             val key = settings.bridgeKey()
             val client = registry.resolveClient(key)
@@ -147,7 +172,10 @@ public class AcpLlmProvider(
                     handle.attach(settings, client, it.externalSessionId).also { result ->
                         if (result is AcpAttachResult.ExternalMissing) {
                             result.logMissing()
-                            result.keepCause { host.append(listOf(StableContinuationInvalid(ExternalMissing))) }
+                            result.keepCause {
+                                host.append(listOf(StableContinuationInvalid(ExternalMissing)))
+                                frontier = host.currentFrontier()
+                            }
                         }
                     }
                 }
@@ -165,23 +193,43 @@ public class AcpLlmProvider(
                     }
                     else -> restored
                 }
-                val cursor = ContinuationCursor.Acp(client.id, settings.cwd, attached.externalSessionId)
+                val created = attached is AcpAttachResult.Created
+                val effectivePreviousWatermark = if (created) null else previousWatermark
+                val nextWatermark = maxOf(effectivePreviousWatermark ?: 0, frontier.mainTrackIndex)
+                val cursor = ContinuationCursor.Acp(
+                    clientConfigId = client.id,
+                    cwd = settings.cwd,
+                    externalSessionId = attached.externalSessionId,
+                    lastDispatchedCommitIndex = nextWatermark,
+                )
                 val continuation = StableContinuation(cursor, frontier.revertClock.value)
+                val effectiveInputs = if (created) directInputs else catchUpInputs + directInputs
                 val parts = buildList {
-                    if (attached is AcpAttachResult.Created && !attached.systemPromptAppendApplied) {
+                    if (created && !attached.systemPromptAppendApplied) {
                         historyInstruction?.let { add(AcpPromptPart.Text(it)) }
                     }
                     val reason = turn.resumeReason ?: ResumeReason.RecoveryAfterDisconnect
-                    if (inputs.isEmpty() || reason == ResumeReason.ExecutionReconfigured) {
+                    if (effectiveInputs.isEmpty() ||
+                        reason == ResumeReason.ExecutionReconfigured ||
+                        reason == ResumeReason.SubagentCompletionRequired
+                    ) {
                         add(AcpPromptPart.Text(continuationPrompt(reason)))
                     }
-                    addAll(inputs)
+                    addAll(effectiveInputs)
                 }
                 // Never publish a stream or send a prompt for a turn that lost ownership on attach.
                 host.requireActiveTurn()
                 val finish = host.withStreamingOutput {
-                    PromptOutput(host, handle, this, continuation, isAgyCommand(client.command))
-                        .execute(parts, attached is AcpAttachResult.Created)
+                    PromptOutput(
+                        host = host,
+                        handle = handle,
+                        sink = this,
+                        continuation = continuation,
+                        isAgy = isAgyCommand(client.command),
+                        created = created,
+                        previousWatermark = effectivePreviousWatermark,
+                        nextWatermark = nextWatermark,
+                    ).execute(parts)
                 }
                 // The prompt reply may win the race with transport retirement.
                 if (!handle.isAttachedTo(cursor.clientConfigId, cursor.cwd, cursor.externalSessionId)) {
@@ -212,6 +260,9 @@ public class AcpLlmProvider(
         private val sink: ProviderStreamSink,
         private val continuation: StableContinuation,
         private val isAgy: Boolean,
+        private val created: Boolean,
+        private val previousWatermark: Int?,
+        private val nextWatermark: Int,
     ) {
         private sealed interface PendingAlert {
             // Can still be ordinary text if this message continues.
@@ -230,9 +281,12 @@ public class AcpLlmProvider(
         private var hasNativeAsk = false
         private var hasPromptProgress = false
 
-        suspend fun execute(parts: List<AcpPromptPart>, created: Boolean): RequestFinish {
+        suspend fun execute(parts: List<AcpPromptPart>): RequestFinish {
             var controlCancelArmed = false
             var bound = !created
+            var attemptedWatermarkWrite = false
+            var sendEntered = false
+            val shouldWriteContinuation = created || previousWatermark == null || nextWatermark > previousWatermark
             return try {
                 val result = coroutineScope {
                     // The resident RPC reader must not perform host writes or inherit their
@@ -246,14 +300,19 @@ public class AcpLlmProvider(
                                 preemptingControlChanges = host.observePreemptingControl(),
                                 beforePrompt = {
                                     host.requireActiveTurn()
+                                    handle.requireTransportReady(cursor.externalSessionId)
                                     val patchSettings = observedConfigPatch()
-                                    if (created || patchSettings != null) {
-                                        host.append(listOfNotNull(continuation.takeIf { created }), patchSettings)
+                                    if (shouldWriteContinuation) {
+                                        attemptedWatermarkWrite = true
+                                    }
+                                    if (shouldWriteContinuation || patchSettings != null) {
+                                        host.append(listOfNotNull(continuation.takeIf { shouldWriteContinuation }), patchSettings)
                                     }
                                     bound = true
                                     host.requireActiveTurn()
                                     handle.setUpdateHandler { updates.trySend(it) }
                                 },
+                                onSendEntered = { sendEntered = true },
                             ) {
                                 host.requireActiveTurn()
                                 host.hasValidPreemptingControl().also { controlCancelArmed = it }
@@ -283,7 +342,19 @@ public class AcpLlmProvider(
                 val disconnected = !missing && (failure is RecoverableTurnInterruptionException ||
                     (!failure.isProviderWriteOwnershipLost() && AcpBridgeHandle.isDisconnectError(failure)))
                 withContext(NonCancellable) {
-                    if (bound) {
+                    if (!sendEntered && attemptedWatermarkWrite) {
+                        // Zero bytes touched the wire: roll back the continuation/watermark against PG's durable frontier.
+                        // Mutually exclusive with flush/retirePendingTools so `continuation` cannot overwrite the rollback.
+                        failure.suppressCleanup {
+                            host.rollbackAcpContinuationIfPresent(
+                                externalSessionId = cursor.externalSessionId,
+                                created = created,
+                                expectedNextWatermark = nextWatermark,
+                                previousWatermark = previousWatermark,
+                            )
+                        }
+                    } else if (sendEntered && bound) {
+                        // sendLine was entered (PossiblySent): retain nextWatermark conservatively without replaying.
                         if (missing) {
                             failure.suppressCleanup {
                                 host.append(listOf(StableContinuationInvalid(ExternalMissing)))

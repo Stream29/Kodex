@@ -42,6 +42,9 @@ public class PostgresDatabase internal constructor(
     public val jdbcDataSource: javax.sql.DataSource
         get() = appDataSource
 
+    /** Maps a PostgreSQL/JDBC failure using this database's configured secret redaction list. */
+    public fun mapJdbcFailure(error: Throwable): PostgresFailure = mapPostgresException(error, secrets)
+
     public val hasReadOnlyPool: Boolean
         get() = readOnlyDataSource != null
 

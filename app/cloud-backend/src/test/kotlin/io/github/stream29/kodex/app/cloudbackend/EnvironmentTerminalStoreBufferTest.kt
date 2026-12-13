@@ -230,8 +230,12 @@ val environmentTerminalStoreBufferTest by testSuite(compartment = { TestCompartm
                 val mailbox = InMemoryTurnStore()
                 var failOnce = true
                 val turns = object : TurnStore by mailbox {
-                    override suspend fun enqueueControl(agentId: AgentId, control: TurnControl): io.github.stream29.kodex.agentturn.contract.ControlAdmission {
-                        val result = mailbox.enqueueControl(agentId, control)
+                    override suspend fun enqueueControl(
+                        agentId: AgentId,
+                        control: TurnControl,
+                        deduplicationScope: io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope,
+                    ): io.github.stream29.kodex.agentturn.contract.ControlAdmission {
+                        val result = mailbox.enqueueControl(agentId, control, deduplicationScope)
                         if (control.commandId == "terminal-exit:${asyncExit.value}" && failOnce) {
                             failOnce = false
                             error("Simulated loss of acknowledgement after mailbox admission")

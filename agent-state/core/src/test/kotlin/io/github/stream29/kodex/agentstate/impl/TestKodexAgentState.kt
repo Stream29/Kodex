@@ -18,6 +18,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableReadMediaResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
@@ -26,8 +28,10 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationWithIndex
 import io.github.stream29.kodex.agentstorage.contract.getCommitExact
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.openai.CompactionPhase
 import io.github.stream29.kodex.openai.CompactionReason
@@ -54,6 +58,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.time.Clock
+import kotlin.time.Instant
 
 internal suspend fun testResponsesExecution(
     client: OpenAiClient,
@@ -155,6 +160,47 @@ internal class TestProviderHost(
 
     override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode) =
         storage.createAskUser(questions, clock.now(), deliveryMode, owner.revertClock)
+
+    override suspend fun rollbackAcpContinuationIfPresent(
+        externalSessionId: String,
+        created: Boolean,
+        expectedNextWatermark: Int,
+        previousWatermark: Int?,
+    ): Boolean {
+        requireActiveTurn()
+        return storage.rollbackAcpContinuationAt(
+            owner, externalSessionId, created, expectedNextWatermark, previousWatermark, clock.now(),
+        )
+    }
+}
+
+internal suspend fun MutableKodexAgentStorage.rollbackAcpContinuationAt(
+    owner: MainTrackFrontier,
+    externalSessionId: String,
+    created: Boolean,
+    expectedNextWatermark: Int,
+    previousWatermark: Int?,
+    timestamp: Instant,
+): Boolean {
+    val frontier = currentMainTrackFrontier()
+    if (frontier.revertClock != owner.revertClock || frontier.turnClock != owner.turnClock) {
+        error("Turn ownership changed")
+    }
+    if (frontier.mainTrackIndex < 0) return false
+    val settings = getSettingsAtOrNull(frontier.mainTrackIndex) ?: return false
+    val active = activeAcpContinuationWithIndex(settings, frontier) ?: return false
+    if (active.cursor.externalSessionId != externalSessionId) return false
+    val rollbackCommit: AgentCommit = if (created) {
+        StableContinuationInvalid("prompt_not_attempted")
+    } else {
+        if (active.cursor.lastDispatchedCommitIndex != expectedNextWatermark) return false
+        StableContinuation(
+            active.cursor.copy(lastDispatchedCommitIndex = previousWatermark),
+            frontier.revertClock.value,
+        )
+    }
+    commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(rollbackCommit), timestamp)
+    return true
 }
 
 internal fun testResponsesSettings(

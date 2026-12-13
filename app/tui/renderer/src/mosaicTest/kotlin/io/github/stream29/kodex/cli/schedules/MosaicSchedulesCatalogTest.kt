@@ -45,7 +45,6 @@ val mosaicSchedulesCatalogTest by testSuite {
             state.size.value = Terminal.Size(90, 28)
             setContentAndSnapshot { CatalogScene(catalog) }
             withTimeoutOrNull(100) { awaitSnapshot() }
-            sendKeyEvent(KeyboardEvent(9)) // Environment
             var environment = draw().render(AnsiLevel.TRUECOLOR, false).lines().single { "▾ Unknown" in it }
             repeat(8) {
                 if ("\u001B[4m" in environment || ";4m" in environment) return@repeat
@@ -67,26 +66,32 @@ val mosaicSchedulesCatalogTest by testSuite {
         }
     }
 
-    test("renders ordered groups and entries, collapses, filters, and opens the exact target") {
+    test("renders ordered groups and entries, collapses, shows error and failed sessions without showArchived, and opens the exact target") {
         val first = schedule(10, "Earlier trigger")
         val second = schedule(11, "Later trigger", cron = "0 9 * * *")
         val other = schedule(12, "Other trigger")
-        val release = group(1, "Release", first, second).copy(running = true, hasPendingAsk = true, environmentOnline = false)
-        val archived = group(2, "Old project", other).copy(completionStatus = AgentCompletionOutcome.Failure)
-        val catalog = RecordingSchedulesCatalog(release, archived)
+        val release = group(1, "Release", first, second).copy(
+            running = true, hasPendingAsk = true, hasError = true, environmentOnline = false,
+        )
+        val failedSession = group(2, "Old project", other).copy(completionStatus = AgentCompletionOutcome.Failure)
+        val catalog = RecordingSchedulesCatalog(release, failedSession)
         runMosaicTest {
             state.size.value = Terminal.Size(90, 28)
             val screen = setContentAndSnapshot { CatalogScene(catalog) }
-            for (label in listOf("Schedules", "Unknown", "/workspace", "Release", "Once", "Daily 09:00", "Awaiting reply", "Offline")) {
+            for (label in listOf(
+                "Schedules", "Unknown", "/workspace", "Release", "Once", "Daily 09:00",
+                "Awaiting reply", "Error", "Offline", "Old project", "Failed", "Other trigger",
+            )) {
                 assertTrue(label in screen, screen)
             }
+            assertFalse("[…]" in screen, screen)
+            assertFalse("Show archived" in screen, screen)
             val lines = screen.lines()
             val titleRow = lines.indexOfFirst { "Earlier trigger" in it }
             assertTrue(titleRow >= 0 && titleRow < lines.indexOfFirst { "Later trigger" in it }, screen)
             assertTrue(scheduleTriggerTimeLabel(first.nextTriggerAt) in screen, screen)
             assertTrue(lines.first { "Release" in it }.contains(Regex("[⠋-⠿]Release")), screen)
             assertFalse("Awaiting reply" in lines.drop(titleRow).joinToString("\n"), screen)
-            assertFalse("Other trigger" in screen, screen)
 
             assertFalse("internal-workstation" in screen, screen)
             clickText(screen, "Unknown")
@@ -101,16 +106,11 @@ val mosaicSchedulesCatalogTest by testSuite {
             awaitText("Later trigger", ready = { catalog.opened.isNotEmpty() })
             assertEquals(listOf(release.rootAgentId), catalog.opened)
 
-            assertFalse("Show archived" in screen, screen)
-            clickText(awaitText("[…]"), "[…]")
-            clickText(awaitText("Show archived"), "Show archived")
-            val filtered = awaitText("Other trigger")
-            assertTrue("Failed" in filtered, filtered)
-            assertTrue(catalog.state.value.showArchived)
-            clickText(filtered, "Old project", MouseEvent.Button.Right)
+            clickText(awaitText("Old project"), "Old project", MouseEvent.Button.Right)
             val failed = awaitText("Reopen")
             assertTrue("Environment: Unknown" in failed, failed)
             assertFalse("Complete as successful" in failed, failed)
+            assertFalse("Archive" in failed || "Unarchive" in failed, failed)
         }
     }
 
@@ -295,7 +295,7 @@ private fun schedule(
 
 private fun group(id: Int, title: String, vararg items: ScheduleItem): ScheduleSessionGroup = ScheduleSessionGroup(
     AgentId(id), title, expanded = true, running = false, hasPendingAsk = false,
-    completionStatus = null, environmentOnline = true, items = items.toList(),
+    hasError = false, completionStatus = null, environmentOnline = true, items = items.toList(),
 )
 
 private data class ScheduleUpdate(val id: Long, val trigger: ScheduleTriggerSpec?, val description: String?)
@@ -309,22 +309,21 @@ private class RecordingSchedulesCatalog(vararg initial: ScheduleSessionGroup) : 
     val requestedDelete = mutableListOf<AgentId>()
     val deleted = mutableListOf<Long>()
     val updated = mutableListOf<ScheduleUpdate>()
-    init { setShowArchived(false) }
+    init { publish() }
 
     fun replace(vararg groups: ScheduleSessionGroup) {
         this.groups = groups.toList()
-        setShowArchived(state.value.showArchived)
+        publish()
+    }
+
+    private fun publish() {
+        state.value = state.value.copy(
+            groups = if (groups.isEmpty()) emptyList()
+                else listOf(ScheduleEnvironmentGroup("internal-workstation", listOf(ScheduleDirectoryGroup("/workspace", groups)))),
+        )
     }
 
     override fun refresh() = Unit
-    override fun setShowArchived(enabled: Boolean) {
-        val visible = groups.filter { enabled || !it.archived }
-        state.value = state.value.copy(
-            groups = if (visible.isEmpty()) emptyList()
-                else listOf(ScheduleEnvironmentGroup("internal-workstation", listOf(ScheduleDirectoryGroup("/workspace", visible)))),
-            showArchived = enabled,
-        )
-    }
     override fun toggleSession(rootAgentId: AgentId) {
         replace(*groups.map { if (it.rootAgentId == rootAgentId) it.copy(expanded = !it.expanded) else it }.toTypedArray())
     }

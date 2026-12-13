@@ -166,6 +166,8 @@ public interface GlobalBusiness {
     ): ScheduleRecord
     public suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long): AgentId
     public suspend fun deleteSession(rootAgentId: AgentId): Boolean
+    public suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt
+    public suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveReceipt
     public suspend fun spawnEnvironmentTerminal(request: EnvironmentTerminalSpawnRequest): EnvironmentTerminalOutputResult
     public suspend fun listEnvironmentTerminals(
         environmentName: String? = null,

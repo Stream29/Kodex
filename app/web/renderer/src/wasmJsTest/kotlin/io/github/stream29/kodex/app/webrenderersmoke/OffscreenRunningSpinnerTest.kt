@@ -12,6 +12,8 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabIdentity
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabPresentation
 import io.github.stream29.kodex.app.ui.compose.rememberComposeSessionGroupsRenderer
@@ -31,6 +33,7 @@ val offscreenRunningSpinnerTest by testSuite {
                 rows = listOf(SessionGroupRow.Entry(null, entry, selected = false)),
                 title = "Sessions",
                 showArchived = false,
+                showArchivedLabel = "Show archived",
                 showScheduled = false,
                 onShowArchived = {},
                 onShowScheduled = {},
@@ -55,10 +58,11 @@ val offscreenRunningSpinnerTest by testSuite {
             assertTrue(scene.runningSpinners().single().boundsInWindow.right <= scene.text("catalog spinner").boundsInWindow.left)
             scene.assertRunningSpinnerAnimates()
             entry = entry.copy(
-                running = false, archived = true,
-                completionStatus = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Failure,
+                running = false,
+                lifecycle = SessionLifecycle.Archived(kotlin.time.Instant.DISTANT_PAST),
+                completionStatus = AgentCompletionOutcome.Failure,
             )
-            scene.settle { scene.runningSpinners().isEmpty() && scene.hasText("Failed") }
+            scene.settle { scene.runningSpinners().isEmpty() && scene.hasText("Failed") && scene.hasText("Archived") }
             scene.assertIdleFrameIsStable()
         } finally { scene.close() }
     } }

@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.agent.contract.AgentHistoryActionState
 import io.github.stream29.kodex.app.agent.contract.AgentLifecycleState
 import io.github.stream29.kodex.app.agent.contract.AgentViewModel
@@ -38,6 +39,10 @@ public actual fun applicationTabMenuEntries(
     onCompleteAndClose: (AgentCompletionOutcome) -> Unit,
     onReopen: () -> Unit,
     onDelete: () -> Unit,
+    sessionLifecycle: SessionLifecycle,
+    onSetArchived: (Boolean) -> Unit,
+    onArchiveAndClose: () -> Unit,
+    onComplete: (AgentCompletionOutcome) -> Unit,
 ): List<ApplicationMenuEntry> = buildList {
     val kind = if (isRoot) "Session" else "Agent"
     add(ApplicationMenuEntry.Information("tab-information", buildList {
@@ -54,20 +59,44 @@ public actual fun applicationTabMenuEntries(
     if (isRoot && openReady) add(ApplicationMenuEntry.Action("rename", "Rename", onClick = onRename))
     add(ApplicationMenuEntry.Action("close", "Close tab", onClick = onClose))
     if (!openReady) return@buildList
-    if (completionStatus == null) {
-        add(ApplicationMenuEntry.Action(
-            if (isRoot) "close-and-archive" else "complete-success",
-            if (isRoot) "Archive and close" else "Complete as successful and close",
-        ) { onCompleteAndClose(AgentCompletionOutcome.Success) })
-        add(ApplicationMenuEntry.Action("complete-failure", "Complete as failed and close", destructive = true) {
-            onCompleteAndClose(AgentCompletionOutcome.Failure)
+    if (isRoot) {
+        when (sessionLifecycle) {
+            SessionLifecycle.Active -> {
+                add(ApplicationMenuEntry.Action("archive", "Archive") { onSetArchived(true) })
+                add(ApplicationMenuEntry.Action("archive-and-close", "Archive and close", onClick = onArchiveAndClose))
+            }
+            is SessionLifecycle.Archived -> {
+                add(ApplicationMenuEntry.Action("unarchive", "Unarchive") { onSetArchived(false) })
+            }
+            SessionLifecycle.Scheduled -> {
+                add(ApplicationMenuEntry.Action("archive", "Archive", enabled = false) {})
+            }
+        }
+        if (completionStatus == null) {
+            add(ApplicationMenuEntry.Action("complete-success", "Complete as successful") {
+                onComplete(AgentCompletionOutcome.Success)
+            })
+            add(ApplicationMenuEntry.Action("complete-failure", "Complete as failed", destructive = true) {
+                onComplete(AgentCompletionOutcome.Failure)
+            })
+        } else {
+            add(ApplicationMenuEntry.Action("reopen", "Reopen", onClick = onReopen))
+        }
+        add(ApplicationMenuEntry.Action("delete", "Delete", enabled = deleteEnabled, destructive = true) {
+            if (deleteEnabled) onDelete()
         })
     } else {
-        add(ApplicationMenuEntry.Action("reopen", "Reopen", onClick = onReopen))
+        if (completionStatus == null) {
+            add(ApplicationMenuEntry.Action("complete-success", "Complete as successful and close") {
+                onCompleteAndClose(AgentCompletionOutcome.Success)
+            })
+            add(ApplicationMenuEntry.Action("complete-failure", "Complete as failed and close", destructive = true) {
+                onCompleteAndClose(AgentCompletionOutcome.Failure)
+            })
+        } else {
+            add(ApplicationMenuEntry.Action("reopen", "Reopen", onClick = onReopen))
+        }
     }
-    if (isRoot) add(ApplicationMenuEntry.Action("delete", "Delete", enabled = deleteEnabled, destructive = true) {
-        if (deleteEnabled) onDelete()
-    })
 }
 
 public actual fun applicationHistoryMenuEntries(
@@ -109,6 +138,9 @@ public actual fun ApplicationTabMenuContent(
     onDelete: (ApplicationTabMenuTarget) -> Unit,
     deleteEnabled: Boolean,
     onCopyText: ((ApplicationTabMenuTarget, text: String, toast: String) -> Unit)?,
+    onSetArchived: (ApplicationTabMenuTarget, Boolean) -> Unit,
+    onArchiveAndClose: (ApplicationTabMenuTarget) -> Unit,
+    onComplete: (ApplicationTabMenuTarget, AgentCompletionOutcome) -> Unit,
 ) {
     val current = opening ?: return
     val lifecycle = current.target.lifecycle.collectAsState().value
@@ -128,6 +160,7 @@ public actual fun ApplicationTabMenuContent(
             current.target.lifecycle.value == openedLifecycle && current.target.agent.value == null
         }
     val name = current.target.name.collectAsState().value
+    val sessionLifecycle = current.target.sessionLifecycle.collectAsState().value
     val completion = current.target.completionStatus.collectAsState().value
     val created = if (openReady) rememberApplicationMenuTimestamp(current) { current.target.readCreatedAt() } else null
     val updated = if (openReady) rememberApplicationMenuTimestamp(current) { current.target.readUpdatedAt() } else null
@@ -142,6 +175,21 @@ public actual fun ApplicationTabMenuContent(
         },
         onReopen = { if (isCurrent() && current.target.completionStatus.value != null) onReopen(current) },
         onDelete = { if (isCurrent()) onDelete(current) },
+        sessionLifecycle = sessionLifecycle,
+        onSetArchived = { archived ->
+            val live = current.target.sessionLifecycle.value
+            if (isCurrent() && ((archived && live == SessionLifecycle.Active) || (!archived && live.isArchived))) {
+                onSetArchived(current, archived)
+            }
+        },
+        onArchiveAndClose = {
+            if (isCurrent() && current.target.sessionLifecycle.value == SessionLifecycle.Active) {
+                onArchiveAndClose(current)
+            }
+        },
+        onComplete = { outcome ->
+            if (isCurrent() && current.target.completionStatus.value == null) onComplete(current, outcome)
+        },
     )
     key(current) { renderer.Tab(current.placement, entries) { onDismiss(current) } }
 }

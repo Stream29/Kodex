@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 public interface SessionGroupActions {
     public suspend fun open(row: SessionCatalogRow)
     public suspend fun rename(row: SessionCatalogRow)
+    public suspend fun setArchived(rootAgentId: AgentId, archived: Boolean)
     public suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?)
     public suspend fun requestDelete(row: SessionCatalogRow)
     public suspend fun requestNewSession(environmentId: String?, cwd: String?)
@@ -35,6 +36,7 @@ public interface SessionGroupsViewModel : SessionRowActions, AutoCloseable {
     public fun toggleGroup(key: SessionGroupKey, focus: SessionGroupFocus?)
     public fun showMore(key: SessionGroupKey)
     public fun showLess(key: SessionGroupKey)
+    public suspend fun setArchived(rootAgentId: AgentId, archived: Boolean)
     public suspend fun requestNewSession(environmentId: String?, cwd: String?)
 }
 
@@ -48,6 +50,7 @@ public interface TasksCatalogViewModel : SessionRowActions, AutoCloseable {
     public fun toggleEnvironment(key: TaskEnvironmentKey)
     public fun showMoreIdle()
     public fun showLessIdle()
+    public suspend fun setArchived(rootAgentId: AgentId, archived: Boolean)
 }
 
 public expect fun createSessionGroupsViewModel(

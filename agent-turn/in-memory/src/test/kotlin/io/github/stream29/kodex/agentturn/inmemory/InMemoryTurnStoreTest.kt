@@ -8,9 +8,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessag
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlClaim
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
+import io.github.stream29.kodex.agentturn.contract.StopResult
+import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
+import io.github.stream29.kodex.agentturn.contract.TurnInvalidException
 import io.github.stream29.kodex.agentturn.contract.TurnLeaseId
+import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.test.TurnStoreContractTests
 import io.github.stream29.kodex.openai.ContentItem
@@ -23,6 +29,7 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
@@ -156,43 +163,155 @@ val inMemoryTurnStoreTest by testSuite(
         }
     }
 
-    test("idle wakeups are coalesced; conflicts, active enqueues, and Stop do not wake") {
+    test("idle wakeups coalesce; duplicates and conflicts do not wake; Stop release wakes remaining work") {
         val clock = FakeClock()
         val wakes = mutableListOf<AgentId>()
         val agent = AgentId(1)
         val command = TurnControl.Resume("first")
         InMemoryTurnStore(nowMs = clock::now, onWakeup = { wakes.add(it) }).use { store ->
-            store.enqueueControl(agent, command)
-            store.enqueueControl(agent, command)
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, command))
+            assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, command))
             assertEquals(listOf(agent), wakes)
             store.clearPendingWakeup(agent)
             assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, command.copy(targetEpoch = RevertClock(1))))
             assertEquals(listOf(agent), wakes, "conflict did not wake")
-            store.enqueueControl(agent, command)
-            assertEquals(listOf(agent, agent), wakes, "an idempotent retry can wake outstanding work")
+            assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, command))
+            assertEquals(listOf(agent), wakes, "an idempotent duplicate does not wake again")
             clock.advance(10_000L)
-            store.enqueueControl(agent, command)
-            assertEquals(3, wakes.size, "the marker is not permanent if the wakeup consumer disappears")
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, TurnControl.Resume("fresh")))
+            assertEquals(2, wakes.size, "a fresh control wakes after marker expiry")
 
             val firstLease = store.startTurn(agent, TurnLeaseId("running")).leaseId
-            store.enqueueControl(agent, TurnControl.Resume("second"))
-            assertEquals(3, wakes.size)
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, TurnControl.Resume("second")))
+            assertEquals(2, wakes.size)
             store.releaseAndWake(agent, firstLease)
-            assertEquals(4, wakes.size)
+            assertEquals(3, wakes.size)
 
             val stopped = store.startTurn(agent, TurnLeaseId("stopped")).leaseId
             store.signalCancel(agent, stopped)
             store.releaseAndWake(agent, stopped)
-            assertEquals(4, wakes.size)
+            assertEquals(4, wakes.size, "Stop release wakes remaining queued work")
+            assertEquals(listOf("first", "fresh", "second"), store.listControlsWithVersion(agent).commands.map { it.commandId })
             clock.advance(10_000L)
-            assertTrue(store.claimExpiredWatchdog().isEmpty(), "clean Stop disarms Watchdog")
-            assertEquals(listOf("first", "second"), store.listControlsWithVersion(agent).commands.map { it.commandId })
+            assertEquals(1, store.claimExpiredWatchdog().size, "Stop release re-armed Watchdog for remaining work")
 
             val cleanup = store.startTurn(agent, TurnLeaseId("cleanup")).leaseId
-            repeat(2) { assertTrue(store.dequeueHead(agent, cleanup, assertNotNull(store.claimHead(agent, cleanup)))) }
+            repeat(3) { assertTrue(store.dequeueHead(agent, cleanup, assertNotNull(store.claimHead(agent, cleanup)))) }
             assertTrue(store.finishTurnIfIdle(agent, cleanup))
-            store.enqueueControl(agent, command)
+            assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, command))
             assertEquals(4, wakes.size, "a deduplicated retry does not wake an empty queue")
+        }
+    }
+
+    test("dequeueFailTurn atomically pops FailTurn, transitions to Cancelling, and coalesces concurrent Stop") {
+        InMemoryTurnStore().use { store ->
+            val agent = AgentId(3)
+            val fail = TurnControl.FailTurn("fail-1", RevertClock(1), "Turn cancelled.")
+            val steer = TurnControl.Steer("steer-1", events = listOf(StableUserMessage(listOf(ContentItem.InputText("next")))))
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, steer))
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, fail, ControlDeduplicationScope.System))
+
+            val lease = store.startTurn(agent, TurnLeaseId("owner")).leaseId
+            val claim = assertNotNull(store.claimHead(agent, lease))
+            assertEquals(fail, claim.control)
+            // Non-FailTurn or wrong selection returns false without mutating phase or queue.
+            assertFalse(store.dequeueFailTurn(agent, lease, ControlClaim(steer, claim.version, ControlSelection.Head)))
+            assertEquals(TurnPhase.Running, (store.getTurnState(agent) as TurnState.Active).phase)
+
+            assertTrue(store.dequeueFailTurn(agent, lease, claim))
+            assertEquals(TurnPhase.Cancelling, (store.getTurnState(agent) as TurnState.Active).phase)
+            assertEquals(listOf(steer), store.listControlsWithVersion(agent).commands)
+            // Ordinary dequeueHead still rejects Cancelling.
+            assertFailsWith<TurnCancellingException> { store.dequeueHead(agent, lease, claim) }
+
+            // Coalesces when lease is already Cancelling and a second FailTurn is at head.
+            val fail2 = TurnControl.FailTurn("fail-2", RevertClock(1), "Turn cancelled.")
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, fail2, ControlDeduplicationScope.System))
+            val snap = store.listControlsWithVersion(agent)
+            assertTrue(store.dequeueFailTurn(agent, lease, ControlClaim(fail2, snap.version, ControlSelection.Head)))
+            assertEquals(listOf(steer), store.listControlsWithVersion(agent).commands)
+
+            // Non-owner lease is fenced with TurnInvalidException.
+            assertFailsWith<TurnInvalidException> {
+                store.dequeueFailTurn(agent, TurnLeaseId("other"), ControlClaim(fail2, snap.version + 1, ControlSelection.Head))
+            }
+        }
+    }
+
+    test("releaseAndWake(Cancelling) and wakeWatchdog(stopped, null) pop leading FailTurns and respect remaining queue") {
+        val clock = FakeClock()
+        val wakes = mutableListOf<AgentId>()
+        InMemoryTurnStore(nowMs = clock::now, onWakeup = { wakes += it }).use { store ->
+            val agent = AgentId(4)
+            val f1 = TurnControl.FailTurn("f1", RevertClock(1), "cancel-1")
+            val f2 = TurnControl.FailTurn("f2", RevertClock(1), "cancel-2")
+            val steer = TurnControl.Steer("s1", events = listOf(StableUserMessage(listOf(ContentItem.InputText("after-stop")))))
+            val lease1 = store.startTurn(agent, TurnLeaseId("l1")).leaseId
+            assertEquals(StopResult.Requested, store.signalCancel(agent, lease1))
+            store.enqueueControl(agent, steer)
+            store.enqueueControl(agent, f1, ControlDeduplicationScope.System)
+            store.enqueueControl(agent, f2, ControlDeduplicationScope.System)
+            val versionBefore = store.listControlsWithVersion(agent).version
+
+            store.releaseAndWake(agent, lease1)
+            val afterRelease = store.listControlsWithVersion(agent)
+            assertEquals(listOf(steer), afterRelease.commands)
+            assertEquals(versionBefore + 1, afterRelease.version, "popLeadingFailTurns bumps version once")
+            assertEquals(listOf(agent), wakes)
+
+            // Release(Cancelling) with only leading FailTurns pops them and does NOT wake.
+            val lease2 = store.startTurn(agent, TurnLeaseId("l2")).leaseId
+            assertTrue(store.dequeueHead(agent, lease2, assertNotNull(store.claimHead(agent, lease2))))
+            assertEquals(StopResult.Requested, store.signalCancel(agent, lease2))
+            store.enqueueControl(agent, TurnControl.FailTurn("f3", RevertClock(1), "cancel-3"), ControlDeduplicationScope.System)
+            wakes.clear()
+            store.releaseAndWake(agent, lease2)
+            assertTrue(store.listControlsWithVersion(agent).commands.isEmpty())
+            assertTrue(wakes.isEmpty())
+
+            // Watchdog settled-stop path (stopped && recovery == null) pops leading FailTurns too.
+            val lease3 = store.startTurn(agent, TurnLeaseId("l3")).leaseId
+            assertEquals(StopResult.Requested, store.signalCancel(agent, lease3))
+            store.enqueueControl(agent, TurnControl.FailTurn("f4", RevertClock(1), "cancel-4"), ControlDeduplicationScope.System)
+            store.enqueueControl(agent, TurnControl.FailTurn("f5", RevertClock(1), "cancel-5"), ControlDeduplicationScope.System)
+            clock.advance(5_001L)
+            val entry = store.claimExpiredWatchdog().single()
+            assertFalse(store.wakeWatchdogWorkIfClaimed(entry, recovery = null))
+            assertTrue(store.listControlsWithVersion(agent).commands.isEmpty())
+            assertTrue(store.removeWatchdogIfClaimed(entry))
+        }
+    }
+
+    test("enqueueControl preserves Cancelling Watchdog claim and isolates Client vs System deduplication scopes") {
+        val clock = FakeClock()
+        val wakes = mutableListOf<AgentId>()
+        InMemoryTurnStore(nowMs = clock::now, onWakeup = { wakes += it }).use { store ->
+            val agent = AgentId(5)
+            val lease = store.startTurn(agent, TurnLeaseId("stopping")).leaseId
+            assertEquals(StopResult.Requested, store.signalCancel(agent, lease))
+            clock.advance(5_001L)
+            val claim = store.claimExpiredWatchdog().single()
+
+            // Concurrent enqueueControl while Cancelling claim is active must preserve the claim & not wake yet.
+            val steer = TurnControl.Steer("shared-id", events = listOf(StableUserMessage(listOf(ContentItem.InputText("hi")))))
+            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, steer, ControlDeduplicationScope.Client))
+            assertTrue(wakes.isEmpty(), "Cancelling claim must not be superseded before Stop reconciliation")
+            // Non-empty queue prevents removeWatchdogIfClaimed even after Stop.
+            assertFalse(store.removeWatchdogIfClaimed(claim))
+
+            // Same commandId in System scope does not conflict with Client scope.
+            val fail = TurnControl.FailTurn("shared-id", RevertClock(1), "Turn cancelled.")
+            assertTrue(store.wakeWatchdogWorkIfClaimed(claim, fail))
+            assertEquals(listOf(fail, steer), store.listControlsWithVersion(agent).commands)
+            assertEquals(listOf(agent), wakes)
+            // Duplicate in Client scope is AlreadyAccepted; different payload in Client scope is PayloadConflict.
+            assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, steer, ControlDeduplicationScope.Client))
+            assertEquals(
+                ControlAdmission.PayloadConflict,
+                store.enqueueControl(agent, TurnControl.Resume("shared-id"), ControlDeduplicationScope.Client),
+            )
+            // System scope retains its own fingerprint independently.
+            assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, fail, ControlDeduplicationScope.System))
         }
     }
 

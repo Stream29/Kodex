@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentturn.core
 
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 
 /** Durable Agent state as seen by Watchdog recovery. */
 public enum class WatchdogAgentPhase {
@@ -19,6 +20,7 @@ public data class TurnAgentSnapshot(
     public val frontier: MainTrackFrontier,
     public val phase: WatchdogAgentPhase,
     public val isError: Boolean = false,
+    public val lastErrorTurnClock: TurnClock? = null,
 )
 
 /**

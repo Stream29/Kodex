@@ -8,20 +8,24 @@ import io.github.stream29.kodex.agentruntime.contract.AgentRuntime
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentNeighborhood
 import io.github.stream29.kodex.agentsession.contract.AgentCompletionResult
+import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
+import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
 import io.github.stream29.kodex.agentsession.contract.SessionResidencyTable
 import io.github.stream29.kodex.agentsession.contract.SessionCatalogNotifier
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.acquireSessionTreeExclusiveLock
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createChild
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.createRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.discardUninitializedChild
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.get
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.idsInSession
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgent
-import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.reopenAgent as reopenAgentRow
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.insertChildWithRevertClock
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockAgentForChildInsert
+import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.lockSessionTreeBottomUp
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.readRootName
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.renameRoot
 import io.github.stream29.kodex.agentsession.postgres.PostgresAgentRecords.requireRoot
@@ -31,6 +35,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionO
 import io.github.stream29.kodex.agentstorage.postgres.enqueueAgentTurnWakeup
 import io.github.stream29.kodex.agentstorage.postgres.hasTerminalCompletionGuard
 import io.github.stream29.kodex.agentstorage.postgres.markAgentCompletedInTransaction
+import io.github.stream29.kodex.agentstorage.postgres.reopenAgentInTransaction
+import io.github.stream29.kodex.agentstorage.postgres.touchSessionCatalogTimestamp
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
@@ -46,7 +52,7 @@ import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
 import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.queryAgentCwd
-import io.github.stream29.kodex.agentstorage.postgres.recomputeAgentExecution
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -64,6 +70,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin as cancelJobAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -74,12 +82,14 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.core.max
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.select
+import java.sql.SQLException
 import kotlin.time.Duration
 import kotlin.time.TimeMark
 
@@ -115,6 +125,7 @@ public class PostgresKodexSessionRepository internal constructor(
         database = database,
         dispatcher = dispatcher,
         turnStore = turnStore,
+        clock = dependencies.agent.clock,
         catalogNotifier = catalogNotifier,
         requireOpen = ::requireOpen,
         publish = ::publishCatalogChange,
@@ -205,12 +216,12 @@ public class PostgresKodexSessionRepository internal constructor(
     /** Reads direct neighbors without acquiring a session owner; null means the selected Agent is missing. */
     public suspend fun readAgentNeighborhood(
         agentId: AgentId,
-        includeArchived: Boolean = true,
+        includeCompleted: Boolean = true,
         idleLimit: Int? = null,
         running: Set<AgentId> = emptySet(),
         metadataOnly: Boolean = false,
     ): AgentNeighborhood? =
-        dbTransaction { readAgentNeighborhood(agentId, includeArchived, idleLimit, running, metadataOnly) }
+        dbTransaction { readAgentNeighborhood(agentId, includeCompleted, idleLimit, running, metadataOnly) }
 
     /** Returns `true` if [agentId] exists and is a root Session Agent (`parent_agent_id IS NULL`). */
     public suspend fun isRootAgent(agentId: AgentId): Boolean =
@@ -241,8 +252,110 @@ public class PostgresKodexSessionRepository internal constructor(
         removed
     }
 
+    public override suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveResult? =
+        projections.archiveSession(rootAgentId)
+
+    public override suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveResult? =
+        projections.unarchiveSession(rootAgentId)
+
+    public override suspend fun admitInteractiveControl(
+        agentId: AgentId,
+        admitTimeout: Duration,
+        admit: suspend () -> ControlAdmission,
+    ): InteractiveControlAdmissionResult? {
+        require(admitTimeout.isFinite() && admitTimeout.isPositive()) {
+            "admitTimeout must be finite and positive: $admitTimeout"
+        }
+        currentCoroutineContext().ensureActive()
+        val result = withContext(dispatcher) {
+            requireOpen()
+            val conn = try {
+                database.jdbcDataSource.connection
+            } catch (error: SQLException) {
+                throw database.mapJdbcFailure(error)
+            }
+            conn.use { jdbc ->
+                val previousAutoCommit = try {
+                    jdbc.autoCommit.also { jdbc.autoCommit = false }
+                } catch (error: SQLException) {
+                    throw database.mapJdbcFailure(error)
+                }
+                var committed = false
+                try {
+                    val isRoot = try {
+                        jdbc.prepareStatement(
+                            "SELECT parent_agent_id FROM agents WHERE agent_id = ? FOR NO KEY UPDATE",
+                        ).use { stmt ->
+                            stmt.setInt(1, agentId.value)
+                            stmt.executeQuery().use { rs ->
+                                if (!rs.next()) null else rs.getObject(1) == null
+                            }
+                        }
+                    } catch (error: SQLException) {
+                        throw database.mapJdbcFailure(error)
+                    } ?: return@withContext null
+
+                    if (isRoot) {
+                        try {
+                            jdbc.prepareStatement(
+                                "SELECT 1 FROM sessions WHERE root_agent_id = ? FOR UPDATE",
+                            ).use { stmt ->
+                                stmt.setInt(1, agentId.value)
+                                stmt.executeQuery().use { rs ->
+                                    check(rs.next()) { "Missing session catalog row for root agent $agentId." }
+                                }
+                            }
+                        } catch (error: SQLException) {
+                            throw database.mapJdbcFailure(error)
+                        }
+                    }
+
+                    // Bounded TurnStore admission under the durable lock; never borrows a second PG connection.
+                    val admission = withTimeout(admitTimeout) {
+                        admit()
+                    }
+
+                    var reopened = false
+                    var unarchived = false
+                    try {
+                        if (admission == ControlAdmission.Accepted) {
+                            reopened = jdbc.reopenAgentInTransaction(agentId)
+                            if (isRoot) {
+                                unarchived = jdbc.prepareStatement(
+                                    "UPDATE sessions SET archived_at = NULL WHERE root_agent_id = ? AND archived_at IS NOT NULL",
+                                ).use { stmt ->
+                                    stmt.setInt(1, agentId.value)
+                                    stmt.executeUpdate() != 0
+                                }
+                            }
+                        }
+                        jdbc.commit()
+                        committed = true
+                    } catch (error: SQLException) {
+                        throw database.mapJdbcFailure(error)
+                    }
+
+                    InteractiveControlAdmissionResult(
+                        admission = admission,
+                        reopenedAgent = reopened,
+                        unarchivedSession = unarchived,
+                    )
+                } finally {
+                    if (!committed) {
+                        runCatching { jdbc.rollback() }
+                    }
+                    runCatching { jdbc.autoCommit = previousAutoCommit }
+                }
+            }
+        }
+        if (result != null && (result.reopenedAgent || result.unarchivedSession)) {
+            publishCatalogChange()
+        }
+        return result
+    }
+
     public override suspend fun reopenAgent(agentId: AgentId): Boolean =
-        dbTransaction { reopenAgentRow(agentId) }
+        dbTransaction { reopenAgentInTransaction(agentId) }
             .also { if (it) publishCatalogChange() }
 
     public override suspend fun completeAgent(
@@ -262,10 +375,15 @@ public class PostgresKodexSessionRepository internal constructor(
         settings: KodexAgentSettings,
         initialMessage: StableUserMessage,
     ): StoredAgent = dbTransaction {
-        check(lockAgent(parentAgentId)) { "Parent Agent $parentAgentId does not exist." }
-        val parent = checkNotNull(get(parentAgentId))
+        val parent = lockAgentForChildInsert(parentAgentId)
+            ?: throw IllegalStateException("Parent Agent $parentAgentId does not exist.")
         check(!parent.completed) { "Parent Agent $parentAgentId is complete." }
-        val agent = createChild(parentAgentId, settings.cwd, settings.runner.providerConfig)
+        val (agent, childRevertClock) = insertChildWithRevertClock(
+            parent.agentId,
+            parent.rootAgentId,
+            settings.cwd,
+            settings.runner.providerConfig,
+        )
         val timestamp = dependencies.agent.clock.now()
         val maxIndex = AgentCommitsTable.commitIndex.max()
         val parentHead = AgentCommitsTable.select(maxIndex)
@@ -286,10 +404,10 @@ public class PostgresKodexSessionRepository internal constructor(
         append(parentAgentId, index,
             StableSubagentCreatedEvent(agent.agentId, settings.name.orEmpty()),
         )
-        if (parent.parentAgentId == null) recomputeAgentExecution(parentAgentId, isRoot = true)
+        if (parent.parentAgentId == null) touchSessionCatalogTimestamp(parentAgentId, timestamp)
         enqueueAgentTurnWakeup(agent.agentId, TurnControl.Steer(
             "agent:${agent.agentId.value}:initial",
-            RevertClock(checkNotNull(PostgresAgentRecords.run { lockAgentCacheNonce(agent.agentId) })),
+            childRevertClock,
             listOf(initialMessage),
         ))
         agent
@@ -503,7 +621,8 @@ public class PostgresKodexSessionRepository internal constructor(
                     projections.withLockOnDispatcher {
                         requireOpen()
                         val onSchedulesDeleted = database.suspendTransaction(dispatcher) {
-                            lockAgent(rootAgentId)
+                            acquireSessionTreeExclusiveLock(rootAgentId)
+                            lockSessionTreeBottomUp(rootAgentId)
                             requireRoot(rootAgentId)
                             val onSchedulesDeleted = onDeleteInTransaction(this, rootAgentId)
                             AgentsTable.deleteWhere { AgentsTable.agentId eq rootAgentId.value }

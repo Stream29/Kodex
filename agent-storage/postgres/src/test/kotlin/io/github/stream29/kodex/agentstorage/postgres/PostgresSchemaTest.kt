@@ -5,7 +5,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTurnAborted
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.TurnAbortReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.encodePayloadJson
@@ -147,12 +149,22 @@ val postgresSchemaTest by testSuite {
 
             db.transaction {
                 rootAgent(0)
-                val agentRow = AgentsTable.select(AgentsTable.cacheNonce, AgentsTable.completionStatus, AgentsTable.turnClock)
+                val agentRow = AgentsTable.select(
+                    AgentsTable.cacheNonce,
+                    AgentsTable.completionStatus,
+                    AgentsTable.turnClock,
+                    AgentsTable.frontierKind,
+                    AgentsTable.lastErrorTurnClock,
+                    AgentsTable.hasPendingAsk,
+                )
                     .where { AgentsTable.agentId eq 0 }
                     .single()
                 assertEquals(1L, agentRow[AgentsTable.cacheNonce])
                 assertEquals(null, agentRow[AgentsTable.completionStatus])
                 assertEquals(0L, agentRow[AgentsTable.turnClock])
+                assertEquals(ExecutionFrontierKind.Empty.wireName, agentRow[AgentsTable.frontierKind])
+                assertNull(agentRow[AgentsTable.lastErrorTurnClock])
+                assertFalse(agentRow[AgentsTable.hasPendingAsk])
             }
 
             val checkNonce = assertFailsWith<PostgresFailure> {
@@ -179,6 +191,27 @@ val postgresSchemaTest by testSuite {
             assertEquals("23514", assertFailsWith<PostgresFailure> {
                 db.transaction { exec("UPDATE agents SET turn_clock = -1 WHERE agent_id = 0") }
             }.sqlState)
+
+            assertEquals("23514", assertFailsWith<PostgresFailure> {
+                db.transaction { exec("UPDATE agents SET frontier_kind = 'bogus_frontier' WHERE agent_id = 0") }
+            }.sqlState)
+
+            assertEquals("23514", assertFailsWith<PostgresFailure> {
+                db.transaction { exec("UPDATE agents SET last_error_turn_clock = 0 WHERE agent_id = 0") }
+            }.sqlState)
+
+            assertEquals("23514", assertFailsWith<PostgresFailure> {
+                db.transaction { exec("UPDATE agents SET frontier_kind = 'error', last_error_turn_clock = 1 WHERE agent_id = 0") }
+            }.sqlState)
+
+            db.transaction {
+                exec("UPDATE agents SET frontier_kind = 'error', last_error_turn_clock = 0 WHERE agent_id = 0")
+                val row = SessionCatalogViewTable.selectAll().where { SessionCatalogViewTable.rootAgentId eq 0 }.single()
+                assertTrue(row[SessionCatalogViewTable.frontierIsError])
+                assertEquals("active", row[SessionCatalogViewTable.sessionLifecycle])
+                assertNull(row[SessionCatalogViewTable.archivedAt])
+                exec("UPDATE agents SET frontier_kind = 'empty', last_error_turn_clock = NULL WHERE agent_id = 0")
+            }
 
             val negIndex = assertFailsWith<PostgresFailure> {
                 db.transaction { put(0, "user_message", -1, "{}") }
@@ -296,7 +329,7 @@ val postgresSchemaTest by testSuite {
             db.transaction { rootAgent(0) }
             requireKodexPostgresSchema(db)
 
-            db.transaction { exec("DROP TABLE schedules") }
+            db.transaction { exec("DROP TABLE schedules CASCADE") }
             assertFailsWith<IllegalStateException> { requireKodexPostgresSchema(db) }
         }
     }
@@ -387,7 +420,12 @@ val postgresSchemaTest by testSuite {
             reject("""UPDATE agents SET provider_config = '{"type":"acp"}' WHERE agent_id = 1""", "23514")
             reject("""UPDATE agents SET provider_config = '{"type":"acp","clientConfigId":"  "}' WHERE agent_id = 1""", "23514")
             reject("UPDATE session_catalog_view SET name = 'forbidden' WHERE root_agent_id = 1", "55000")
-            db.transaction { assertEquals(1, SessionCatalogViewTable.selectAll().single()[SessionCatalogViewTable.rootAgentId]) }
+            db.transaction {
+                val catalogRow = SessionCatalogViewTable.selectAll().single().toPostgresSessionCatalogRow()
+                assertEquals(AgentId(1), catalogRow.rootAgentId)
+                assertEquals(SessionLifecycle.Active, catalogRow.lifecycle)
+                assertFalse(catalogRow.hasError)
+            }
         }
     }
 
@@ -499,12 +537,18 @@ val postgresSchemaTest by testSuite {
 
             ensureKodexPostgresSchema(db)
             ensureKodexPostgresSchema(db)
+            db.transaction { exec("DROP INDEX idx_sessions_unarchived_updated") }
+            val missingUnarchivedIndex = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
+            assertTrue(missingUnarchivedIndex.message.orEmpty().contains("idx_sessions_unarchived_updated"))
             db.transaction { exec("DROP INDEX idx_agents_acp_client_config") }
             val missingIndex = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
             assertTrue(missingIndex.message.orEmpty().contains("idx_agents_acp_client_config"))
             db.transaction { exec("ALTER TABLE agents DROP CONSTRAINT agents_provider_config_check") }
             val missingCheck = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
             assertTrue(missingCheck.message.orEmpty().contains("agents_provider_config_check"))
+            db.transaction { exec("ALTER TABLE agents DROP CONSTRAINT agents_last_error_turn_clock_check") }
+            val missingErrorClockCheck = assertFailsWith<IllegalStateException> { ensureKodexPostgresSchema(db) }
+            assertTrue(missingErrorClockCheck.message.orEmpty().contains("agents_last_error_turn_clock_check"))
         }
     }
 }

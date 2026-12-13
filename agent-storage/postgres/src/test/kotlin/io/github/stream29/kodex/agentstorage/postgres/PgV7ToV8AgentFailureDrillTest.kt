@@ -11,23 +11,13 @@ import kotlin.test.assertTrue
 
 val PgV7ToV8AgentFailureDrillTest by testSuite {
     test("v7 completion facts and legacy error survive migration with read-only catalog access") {
-        withIsolatedPostgresDatabaseSuspend(withReadOnlyPool = true) { db ->
+        withIsolatedPostgresDatabaseSuspend(initializeSchema = false, withReadOnlyPool = true) { db ->
             val root = generateSequence(File("").absoluteFile) { it.parentFile }
                 .first { it.resolve("scripts/maintenance/v7-to-v8.sql").isFile }
             val combined = root.resolve("scripts/maintenance/v7-to-v8.sql")
+            db.transaction { createV6Layout() }
+            db.migrate(v6ToV7Migration)
             db.transaction {
-                exec("DROP VIEW session_catalog_view")
-                exec("DROP INDEX idx_agents_roots_completion")
-                exec("ALTER TABLE agents DROP COLUMN completion_status, ADD COLUMN completed BOOLEAN NOT NULL DEFAULT FALSE")
-                exec("ALTER TABLE agents ADD CONSTRAINT agents_root_not_completed_check CHECK (parent_agent_id IS NOT NULL OR NOT completed)")
-                exec("ALTER TABLE sessions ADD COLUMN archived BOOLEAN NOT NULL DEFAULT FALSE")
-                exec("CREATE INDEX idx_sessions_archived_updated ON sessions(archived, updated_at DESC NULLS LAST, root_agent_id DESC)")
-                exec("""
-                    CREATE VIEW session_catalog_view AS
-                    SELECT s.root_agent_id, s.cwd_environment, s.cwd_path, a.provider_config,
-                           s.name, s.archived, s.created_at, s.updated_at
-                    FROM sessions s JOIN agents a ON a.agent_id = s.root_agent_id
-                """.trimIndent())
                 insertTestAgent(1)
                 insertTestAgent(2)
                 insertTestAgent(3, root = 1, parent = 1)
@@ -38,7 +28,6 @@ val PgV7ToV8AgentFailureDrillTest by testSuite {
                 exec("UPDATE agents SET completed = TRUE WHERE agent_id = 3")
                 exec("""INSERT INTO agent_commits(agent_id, commit_index, type, created_at, payload_json)
                     VALUES (3, 0, 'error', now(), '{"message":"legacy failure"}')""")
-                exec("UPDATE schema_version SET version = 7")
             }
             grantReadOnlySqlRole(db, readPgTestEnv().roCredentials.username, enforceReadOnlyRole = false)
             val source = combined.readText()
@@ -58,7 +47,6 @@ val PgV7ToV8AgentFailureDrillTest by testSuite {
             }
             val (code, output) = migrate()
             assertEquals(0, code, output)
-            ensureKodexPostgresSchema(db)
             val sql = PostgresAgentSql(db)
             val catalog = sql.query("SELECT root_agent_id::text FROM session_catalog_view WHERE completion_status = 'success'")
             assertEquals(listOf(listOf(JsonPrimitive("1"))), catalog.rows)
@@ -71,6 +59,19 @@ val PgV7ToV8AgentFailureDrillTest by testSuite {
             }
             assertEquals(StableError("legacy failure"), AgentCommitType.Error.decodePayloadJson(checkNotNull(legacyPayload)))
             assertTrue(migrate().first != 0)
+
+            db.migrate(v8ToV9Migration)
+            ensureKodexPostgresSchema(db)
+            val v9Archived = sql.query("SELECT root_agent_id::text, session_lifecycle FROM session_catalog_view ORDER BY root_agent_id")
+            assertEquals(
+                listOf(
+                    listOf(JsonPrimitive("1"), JsonPrimitive("archived")),
+                    listOf(JsonPrimitive("2"), JsonPrimitive("active")),
+                ),
+                v9Archived.rows,
+            )
+            val v9Completed = sql.query("SELECT agent_id::text, frontier_kind FROM agents WHERE completion_status = 'success' ORDER BY agent_id")
+            assertEquals(listOf(listOf(JsonPrimitive("3"), JsonPrimitive("error"))), v9Completed.rows)
         }
     }
 }

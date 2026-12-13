@@ -226,10 +226,19 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
                 markAgentCompletedInTransaction(detached, AgentCompletionOutcome.Success, null, callerTerminalId = terminal)
             }
             val failedStorage = PostgresAgentStorage(db, failed)
+            val failedChild = db.transaction { createChild(failed, CompletionCwd, CompletionProvider).agentId }
+            val failedChildStorage = PostgresAgentStorage(db, failedChild)
             failedStorage.append(UnstableSnapshot(listOf(terminalAwait("failed"))))
             failedStorage.append(StableError("failed"))
+            failedChildStorage.append(UnstableSnapshot(listOf(terminalAwait("failed-child"))))
+            failedChildStorage.append(StableError("failed-child"))
             assertTrue(db.cleanups(idle).isEmpty())
             assertTrue(db.cleanups(failed).isEmpty())
+            assertTrue(db.cleanups(failedChild).isEmpty())
+            db.transaction {
+                assertNull(assertNotNull(get(failed)).completionStatus)
+                assertEquals(AgentCompletionOutcome.Failure, assertNotNull(get(failedChild)).completionStatus)
+            }
             assertEquals(emptyList(), db.cleanups(acp).single().allowedPendingKeys)
             assertEquals(terminal, db.cleanups(detached).single().completedByTerminalId)
             db.transaction {
@@ -286,7 +295,7 @@ val postgresChildCompletionTest by testSuite(compartment = { TestCompartment.Rea
                     if (deliveredBeforeSettle) {
                         val delivered = Channel<String>(1)
                         val commandId = db.cleanups(id).single().commandId
-                        WakeupOutboxWorker(db, this, delivery = { delivered.send(it.commandId) }).use {
+                        WakeupOutboxWorker(db, this, delivery = { _, entry -> delivered.send(entry.commandId) }).use {
                             assertEquals(commandId, withTimeout(5.seconds) { delivered.receive() })
                             withTimeout(5.seconds) { while (db.cleanups(id).isNotEmpty()) delay(15.milliseconds) }
                         }

@@ -4,7 +4,9 @@ package io.github.stream29.kodex.app.cloudbackend.cli.core
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
+import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.acp.contract.AcpEnvironmentSummary
@@ -81,6 +83,8 @@ internal data class CliAgentSnapshot(
     val running: Boolean,
     val tokenMeta: LlmRequestMeta? = null,
     val completionStatus: AgentCompletionOutcome? = null,
+    val lifecycle: SessionLifecycle? = null,
+    val hasError: Boolean = false,
 )
 
 /**
@@ -150,6 +154,8 @@ internal interface CliCoreBackend {
     suspend fun isRootAgent(agentId: AgentId): Boolean
     suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
     suspend fun renameSession(rootAgentId: AgentId, name: String)
+    suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt
+    suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveReceipt
     suspend fun deleteSession(rootAgentId: AgentId): Boolean
 
     // --- Agents (entity receipts + async 202 controls; no `agent revert`) ---
@@ -317,7 +323,9 @@ internal data class CliSessionCatalogOutput(val sessions: List<CliSessionCatalog
 internal data class CliSessionCatalogRow(
     @SerialName("root_agent_id") val rootAgentId: AgentId,
     val name: String?,
+    val lifecycle: SessionLifecycle = SessionLifecycle.Active,
     @SerialName("completion_status") val completionStatus: AgentCompletionOutcome?,
+    @SerialName("has_error") val hasError: Boolean = false,
     val running: Boolean,
     @SerialName("is_active") val isActive: Boolean,
     @SerialName("created_at") val createdAt: String?,
@@ -338,7 +346,9 @@ internal data class CliAgentStatusOutput(
     @SerialName("request_user_input_mode") val requestUserInputMode: RequestUserInputMode,
     val running: Boolean,
     @SerialName("latest_index") val latestIndex: Int,
+    val lifecycle: SessionLifecycle? = null,
     @SerialName("completion_status") val completionStatus: AgentCompletionOutcome?,
+    @SerialName("has_error") val hasError: Boolean = false,
     val now: String,
     @SerialName("context_window") val contextWindow: CliContextWindowSummary? = null,
 )

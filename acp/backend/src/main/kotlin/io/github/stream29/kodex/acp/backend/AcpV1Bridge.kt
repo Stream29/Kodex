@@ -346,6 +346,15 @@ public class AcpV1Bridge(
         return result.copy(usage = result.usage ?: latestUsageBySession[externalSessionId])
     }
 
+    internal fun requireTransportReady() {
+        transportFailure?.let {
+            throw AcpPromptNotAttemptedException(
+                "ACP transport closed before sending prompt: ${it.message ?: it.javaClass.simpleName}",
+                it.forCaller(),
+            )
+        }
+    }
+
     /**
      * The session owner controls just the transport write, not the lifetime of the RPC.
      * Returning false proves that no write was attempted.
@@ -353,6 +362,7 @@ public class AcpV1Bridge(
     internal suspend fun promptFenced(
         externalSessionId: String,
         parts: List<AcpPromptPart>,
+        onSendEntered: () -> Unit = {},
         transmit: suspend (send: suspend () -> Unit, awaitingResponse: () -> Boolean) -> Boolean,
     ): AcpV1PromptResult {
         ensureInitialized()
@@ -382,7 +392,13 @@ public class AcpV1Bridge(
             )
         }
         // Prompt turns can run for many minutes; no short RPC timeout on session/prompt.
-        val response = rpcCall("session/prompt", params, timeoutMs = null, transmit = transmit)
+        val response = rpcCall(
+            "session/prompt",
+            params,
+            timeoutMs = null,
+            onSendEntered = onSendEntered,
+            transmit = transmit,
+        )
         val result = response.value
         val stopReason = (result["stopReason"] as? JsonPrimitive)?.content
         val usageObj = result["usage"] as? JsonObject
@@ -447,6 +463,7 @@ public class AcpV1Bridge(
         params: JsonObject,
         timeoutMs: Long? = rpcTimeoutMs,
         observeResult: (JsonObject) -> Unit = {},
+        onSendEntered: () -> Unit = {},
         transmit: suspend (send: suspend () -> Unit, awaitingResponse: () -> Boolean) -> Boolean = { send, _ -> send(); true },
     ): RpcResult {
         val id = nextId.getAndIncrement()
@@ -460,12 +477,29 @@ public class AcpV1Bridge(
             put("params", params)
         }
         try {
-            transportFailure?.let { throw it.forCaller() }
+            transportFailure?.let {
+                if (method == "session/prompt") {
+                    throw AcpPromptNotAttemptedException(
+                        "ACP transport closed before sending prompt: ${it.message ?: it.javaClass.simpleName}",
+                        it.forCaller(),
+                    )
+                }
+                throw it.forCaller()
+            }
             val line = AcpContractJson.encodeToString(JsonObject.serializer(), req)
             val send: suspend () -> Unit = {
                 // Start only when the session owner's send fence lets this RPC through.
-                transportFailure?.let { throw it.forCaller() }
+                transportFailure?.let {
+                    if (method == "session/prompt") {
+                        throw AcpPromptNotAttemptedException(
+                            "ACP transport closed before sending prompt: ${it.message ?: it.javaClass.simpleName}",
+                            it.forCaller(),
+                        )
+                    }
+                    throw it.forCaller()
+                }
                 call.sentAtNanos = System.nanoTime()
+                onSendEntered()
                 transport.sendLine(line)
             }
             if (!transmit(send) { !deferred.isCompleted }) {
@@ -653,6 +687,11 @@ public class AcpRpcException(
 })) {
     public val rpcMessage: String = message
 }
+
+internal class AcpPromptNotAttemptedException(
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
 
 internal class AcpTransportClosedException(
     private val reason: String,

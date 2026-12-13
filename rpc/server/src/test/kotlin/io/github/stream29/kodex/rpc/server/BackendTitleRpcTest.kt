@@ -103,6 +103,34 @@ val backendTitleRpcTest by testSuite(compartment = { TestCompartment.RealTime })
             }
         }
     }
+
+    test("duplicate submit admission does not trigger title generation again after dequeue") {
+        var calls = 0
+        val firstDone = CompletableDeferred<Unit>()
+        withServices(titleGenerator = SessionTitleGenerator { _, _, _ ->
+            calls++
+            firstDone.complete(Unit)
+            SessionTitleGenerationResult.Rejected("Transient")
+        }) { services, _ ->
+            val id = services.global.spawnTestSession()
+            val store = services.sessionRepository.turnStore
+            val lease = TurnLeaseId("held-dedup-title")
+            store.startTurn(id, lease)
+            try {
+                val request = titleSubmit("same-cmd")
+                services.agent.submit(id, request)
+                withTimeout(5.seconds) { firstDone.await() }
+                val claimed = checkNotNull(store.claimHead(id, lease))
+                store.dequeueHead(id, lease, claimed)
+                // Re-submitting the exact same commandId returns AlreadyAccepted; title generator must not run again.
+                services.agent.submit(id, request)
+                delay(50)
+                assertEquals(1, calls)
+            } finally {
+                store.releaseAndWake(id, lease)
+            }
+        }
+    }
 }
 
 private fun titleSubmit(id: String) = TurnControlRequests.Submit(id, listOf(ContentItem.InputText("Title this session")))

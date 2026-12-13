@@ -2,6 +2,7 @@ package io.github.stream29.kodex.cli.sessioncatalog
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupFocus
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
@@ -9,6 +10,8 @@ import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupsState
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.TasksCatalogState
+import io.github.stream29.kodex.app.sessioncatalog.contract.hasError
+import io.github.stream29.kodex.app.sessioncatalog.contract.hasRunning
 import io.github.stream29.kodex.app.sessioncatalog.contract.key
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import io.github.stream29.kodex.env.protocol.EnvironmentStatus
@@ -23,10 +26,21 @@ public actual fun sessionCatalogMenuActions(
     onCopyId: ((AgentId) -> Unit)?,
     copyIdLabel: String,
     onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
+    onSetArchived: ((AgentId, Boolean) -> Unit)?,
 ): List<SessionCatalogMenuAction> = buildList {
     val id = row.rootAgentId
     onCopyId?.let { add(SessionCatalogMenuAction(copyIdLabel, { it(id) })) }
     if (!row.isChild) onRename?.let { add(SessionCatalogMenuAction("Rename", it)) }
+    if (!row.isChild) onSetArchived?.let { archiveAction ->
+        when (row.lifecycle) {
+            SessionLifecycle.Active ->
+                add(SessionCatalogMenuAction("Archive", { archiveAction(id, true) }))
+            is SessionLifecycle.Archived ->
+                add(SessionCatalogMenuAction("Unarchive", { archiveAction(id, false) }))
+            SessionLifecycle.Scheduled ->
+                add(SessionCatalogMenuAction("Archive", {}, enabled = false))
+        }
+    }
     if (row.completionStatus == null) {
         add(SessionCatalogMenuAction("Complete as successful", { onSetCompletion(id, AgentCompletionOutcome.Success) }))
         add(SessionCatalogMenuAction("Complete as failed", { onSetCompletion(id, AgentCompletionOutcome.Failure) }, destructive = true))
@@ -63,6 +77,7 @@ internal fun SessionGroupsState.rows(
                     expanded = envExpanded,
                     hasRunning = envGroups.any { it.hasRunning },
                     directoryCount = envGroups.size,
+                    hasError = envGroups.any { it.hasError },
                 ),
             )
             if (!envExpanded) return@forEach
@@ -83,6 +98,7 @@ internal fun SessionGroupsState.rows(
                         environmentId = envId,
                         environmentLabel = envLabel,
                         environmentStatus = descriptor?.status,
+                        hasError = group.hasError,
                     ),
                 )
                 if (!expanded) return@groupRows
@@ -99,7 +115,7 @@ internal fun SessionGroupsState.rows(
                     ))
                 }
                 val hidden = page.hiddenCount + (page.entries.count {
-                    (showArchived || it.completionStatus == null) && (showScheduled || !it.hasSchedule)
+                    isLifecycleVisible(it.lifecycle.kind)
                 } - entries.size)
                 if (hidden > 0) add(SessionGroupRow.Limit(cwd, hidden, envId))
                 if (pageLimit(key) > 5) add(SessionGroupRow.Limit(cwd, null, envId))
@@ -141,6 +157,7 @@ internal fun TasksCatalogState.rows(
                         expanded = expanded,
                         hasRunning = envEntries.any { it.running },
                         taskCount = envEntries.size,
+                        hasError = envEntries.any { it.hasError },
                     ),
                 )
                 if (!expanded) return@envRows

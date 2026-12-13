@@ -89,7 +89,6 @@ private class SchedulesRenderer(
             deleteEnabled = deleteEnabled.value,
         ) { state, actions ->
             val list = rememberLazyListState()
-            val options = rememberTuiDropdownState(openOverlay.value)
             val collapsedEnvironments = remember { mutableStateMapOf<String, Unit>() }
             val collapsedDirectories = remember { mutableStateMapOf<SessionGroupKey, Unit>() }
             fun openMenu(target: ScheduleRowTarget, anchor: TuiPopupAnchor, click: IntOffset?) {
@@ -105,7 +104,6 @@ private class SchedulesRenderer(
             Column(Modifier.fillMaxSize().background(colors.surfaceContainer)) {
                 Row(Modifier.fillMaxWidth().background(colors.surfaceContainerHigh)) {
                     EllipsizedText("Schedules", Modifier.weight(1f), textStyle = TuiTheme.typography.headline)
-                    TuiDropdownTrigger(options, "…")
                     collapse.value?.let { onCollapse -> TuiButton("‹", onClick = onCollapse) }
                 }
                 if (state.loadError != null) {
@@ -160,6 +158,9 @@ private class SchedulesRenderer(
                                         onMenu = { anchor, click -> openMenu(sessionTarget, anchor, click) },
                                     ) {
                                         if (session.hasPendingAsk) ScheduleMetadata("Awaiting reply")
+                                        if (session.hasError) {
+                                            EllipsizedText("Error", color = colors.error, textStyle = TuiTheme.typography.supporting)
+                                        }
                                         session.completionLabel?.let { label ->
                                             if (session.completionStatus == AgentCompletionOutcome.Failure) {
                                                 EllipsizedText(label, color = colors.error, textStyle = TuiTheme.typography.supporting)
@@ -187,11 +188,6 @@ private class SchedulesRenderer(
             }
             overlays.Publish {
                 with(host) {
-                    TuiDropdownMenu(options) {
-                        TuiPopupMenuItem(key = "archived", selected = state.showArchived, onClick = {
-                            actions.showArchived(!model.state.value.showArchived)
-                        }) { Text("Show archived") }
-                    }
                     MenusAndDialogs(state, actions)
                 }
             }

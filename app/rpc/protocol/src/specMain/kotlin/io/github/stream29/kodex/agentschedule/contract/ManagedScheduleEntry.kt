@@ -18,13 +18,12 @@ public data class ManagedScheduleEntry(
     public val environmentId: String = "",
     public val sessionRunning: Boolean = false,
     public val sessionHasPendingAsk: Boolean = false,
+    public val sessionHasError: Boolean = false,
     public val environmentOnline: Boolean = false,
     public val sessionCompletionStatus: AgentCompletionOutcome? = null,
     public val createdAt: Instant? = null,
     public val updatedAt: Instant? = null,
 ) {
-    public val sessionArchived: Boolean get() = sessionCompletionStatus != null
-
     init {
         require(rootAgentId == record.agentId) {
             "ManagedScheduleEntry.rootAgentId must match record.agentId."

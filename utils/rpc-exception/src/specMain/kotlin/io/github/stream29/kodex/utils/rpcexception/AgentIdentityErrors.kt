@@ -21,3 +21,7 @@ public class SubagentCompletionNoticeFailed : RemoteException()
 /** Deletion was rejected without stopping the Session's running children. */
 @Serializable
 public class SessionHasRunningSubagents : RemoteException()
+
+/** Archiving was rejected because the Session still has active schedules. */
+@Serializable
+public class SessionHasSchedules : RemoteException()

@@ -153,7 +153,28 @@ private fun xaNamedEdgeCases(): Map<String, List<XaAction>> = mapOf(
         XaAction.CommitObservationOnly(ObservationKind.MessageCommit), // still awaiting both records
         XaAction.ClearPending(includeAwaits = true), // ToolCompleted
         XaAction.CommitMainTrack(MainTrackBatchKind.CompactionSummary(7)), // Compacted
-        XaAction.CommitObservationOnly(ObservationKind.Error), // still Compacted
+        XaAction.CommitObservationOnly(ObservationKind.Error), // Error
+    ),
+    "Error and pending pIdx > sIdx precedence: Resume(Error)->addPending, orphan empty snapshot re-exposes Error, v8 dirty prefix rewind, single-tx failActiveTurn" to listOf(
+        XaAction.BeginTurn,
+        XaAction.CommitMainTrack(MainTrackBatchKind.UserText(1)),
+        // v8 dirty prefix: pending before Error (pIdx < sIdx) and same-index [P, Error] (pIdx == sIdx) keep Error dominant.
+        XaAction.CommitMainTrack(MainTrackBatchKind.PendingTwoTools(2, 3)),
+        XaAction.CommitObservationOnly(ObservationKind.Error), // Error dominates dirty P
+        XaAction.CommitMainTrack(MainTrackBatchKind.LegacyDirtyErrorWithPending(4, 5)), // same-index pIdx == sIdx -> Error
+        // Single-transaction failActiveTurn clears P and writes StableError together.
+        XaAction.SingleTransactionFailActiveTurn(6),
+        // Empty pending single-transaction failActiveTurn omits UnstableSnapshot(emptyList()).
+        XaAction.SingleTransactionFailActiveTurn(7),
+        // Resume(Error) -> addPending (pIdx > sIdx) immediately leaves Error.
+        XaAction.AddPendingOverCurrent(tag = 8, orphan = true),
+        // Clearing stateless orphan pending writes P=[] and re-exposes Error.
+        XaAction.ClearPending(includeAwaits = true),
+        // Resume(Error) -> addPending(tool) leaves Error, then single-tx failActiveTurn clears cleanly.
+        XaAction.AddPendingOverCurrent(tag = 9, orphan = false),
+        XaAction.SingleTransactionFailActiveTurn(10),
+        // Rewinding back into the v8 dirty prefix keeps Error dominant (pIdx <= sIdx).
+        XaAction.RevertTo(RevertTarget.Middle),
     ),
     "stale turn_clock fenced even when MainTrackCommitIndex is unchanged" to listOf(
         XaAction.BeginTurn,

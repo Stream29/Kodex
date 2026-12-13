@@ -19,7 +19,9 @@ import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import org.jetbrains.exposed.v1.core.TextColumnType
+import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
+import org.jetbrains.exposed.v1.jdbc.update
 import java.sql.Connection
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -135,6 +137,48 @@ public fun JdbcTransaction.hasTerminalCompletionGuard(agentId: AgentId, terminal
 /** Reopening revokes nonterminal cleanup but must not erase a self-completing terminal's guard. */
 public fun JdbcTransaction.deletePendingCompletionGuard(agentId: AgentId) {
     deleteCompletionGuard(agentId, null)
+}
+
+/**
+ * Clears `completion_status` if currently set and revokes any nonterminal completion guard
+ * inside the caller's JDBC transaction. Returns `true` iff the agent transitioned to open.
+ */
+public fun Connection.reopenAgentInTransaction(agentId: AgentId): Boolean {
+    val reopened = prepareStatement(
+        "UPDATE agents SET completion_status = NULL WHERE agent_id = ? AND completion_status IS NOT NULL",
+    ).use { stmt ->
+        stmt.setInt(1, agentId.value)
+        stmt.executeUpdate() != 0
+    }
+    if (reopened) {
+        prepareStatement(
+            "DELETE FROM pg_wakeup_outbox WHERE agent_id = ? AND command_id = ?",
+        ).use { stmt ->
+            stmt.setInt(1, agentId.value)
+            stmt.setString(2, guardCommandId(agentId, null))
+            stmt.executeUpdate()
+        }
+    }
+    return reopened
+}
+
+/**
+ * Clears `completion_status` if currently set and revokes any nonterminal completion guard
+ * inside the caller's transaction. Returns `true` iff the agent transitioned to open.
+ */
+public fun JdbcTransaction.reopenAgentInTransaction(agentId: AgentId): Boolean =
+    (connection.connection as Connection).reopenAgentInTransaction(agentId)
+
+/**
+ * Advances a root session's catalog `updated_at` timestamp after an index-only commit
+ * (such as `event_subagent_created`) without recomputing frontier projections or clearing
+ * `agents.last_error_turn_clock`.
+ */
+public fun JdbcTransaction.touchSessionCatalogTimestamp(rootAgentId: AgentId, timestamp: Instant) {
+    val updated = SessionsTable.update({ SessionsTable.rootAgentId eq rootAgentId.value }) {
+        it[SessionsTable.updatedAt] = timestamp
+    }
+    check(updated == 1) { "Missing session catalog row for root agent $rootAgentId." }
 }
 
 internal fun JdbcTransaction.deleteCompletionGuard(agentId: AgentId, terminalId: EnvironmentTerminalRef?) {

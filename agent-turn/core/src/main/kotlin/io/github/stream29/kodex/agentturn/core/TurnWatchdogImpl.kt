@@ -66,28 +66,33 @@ private class TurnWatchdogImpl(
         // Claiming evicts the expired lease and publishes NotActive. Later effects are fenced
         // by the same claim so a new Turn or another Watchdog can supersede this inspection.
         val snapshot = inspectAgent(entry.agentId)
-        val cancelling = entry.expiredTurn?.phase == TurnPhase.Cancelling
-        val removed = when {
-            snapshot == null -> turnStore.discardWatchdogWorkIfClaimed(entry)
-            snapshot.isError -> turnStore.removeWatchdogIfClaimed(entry)
-            else -> {
-                val recovery = if (cancelling) {
+        val removed = if (snapshot == null) {
+            turnStore.discardWatchdogWorkIfClaimed(entry)
+        } else {
+            val expiredTurn = entry.expiredTurn
+            val cancelling = expiredTurn?.phase == TurnPhase.Cancelling
+            val recovery: TurnControl? = if (cancelling) {
+                val stopSettled = expiredTurn.turnClock != null && snapshot.lastErrorTurnClock == expiredTurn.turnClock
+                if (stopSettled) {
+                    null
+                } else {
                     TurnControl.FailTurn(
-                        commandId = "stop-recovery:${entry.expiredTurn?.leaseId?.value}",
+                        commandId = "stop-recovery:${expiredTurn.leaseId.value}",
                         targetEpoch = snapshot.frontier.revertClock,
                         message = "Turn cancelled.",
                     )
-                } else when (snapshot.phase) {
-                    WatchdogAgentPhase.Parked -> null
-                    WatchdogAgentPhase.ToolPending, WatchdogAgentPhase.NeedsResume -> snapshot.recoveryResume()
                 }
-                if (turnStore.wakeWatchdogWorkIfClaimed(entry, recovery)) {
-                    watchdogLogger.info { "Watchdog woke work for agent=${entry.agentId.value}" }
-                    return true
-                }
-                if (recovery != null) return false
-                turnStore.removeWatchdogIfClaimed(entry)
+            } else if (snapshot.isError || snapshot.phase == WatchdogAgentPhase.Parked) {
+                null
+            } else {
+                snapshot.recoveryResume()
             }
+            if (turnStore.wakeWatchdogWorkIfClaimed(entry, recovery)) {
+                watchdogLogger.info { "Watchdog woke work for agent=${entry.agentId.value}" }
+                return true
+            }
+            if (recovery != null) return false
+            turnStore.removeWatchdogIfClaimed(entry)
         }
         if (removed) {
             entry.expiredTurn?.turnClock?.let { turnClock ->

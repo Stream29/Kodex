@@ -62,7 +62,7 @@ val postgresCatalogBroadcastTest by testSuite(compartment = { TestCompartment.Re
                                         checkNotNull(a.newRuntime(id)).drainControls()
                                         next { it.singleOrNull()?.cwd == target }
                                         a.getEntry(id).archive()
-                                        next { it.singleOrNull()?.archived == true }
+                                        next { it.singleOrNull()?.lifecycle?.isArchived == true }
                                         assertTrue(a.openSessions.value.isEmpty() && b.openSessions.value.isEmpty())
                                     } finally {
                                         watch.cancelAndJoin()

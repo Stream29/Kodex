@@ -6,6 +6,8 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.*
@@ -16,139 +18,162 @@ import kotlin.test.*
 import kotlin.time.Instant
 
 val sessionCatalogStateTruthTableTest by testSuite(compartment = { TestCompartment.Concurrent }) {
-    test("visibleGroups exhaustive 64-case truth table across showArchived x showScheduled x 4 bucket flags") {
-            val flags = listOf(false, true)
-            for (showArchived in flags) {
-                for (showScheduled in flags) {
-                    for (hasDefault in flags) {
-                        for (hasArchivedOnly in flags) {
-                            for (hasScheduledOnly in flags) {
-                                for (hasBoth in flags) {
-                                    val summary = UnifiedSessionGroupSummary(
-                                        environmentId = "env",
-                                        cwd = "/repo",
-                                        latestUpdatedAt = null,
-                                        hasRunning = false,
-                                        hasDefaultVisible = hasDefault,
-                                        hasArchivedOnly = hasArchivedOnly,
-                                        hasScheduledOnly = hasScheduledOnly,
-                                        hasArchivedAndScheduled = hasBoth,
-                                    )
-                                    val state = SessionGroupsState(
-                                        groups = listOf(summary),
-                                        showArchived = showArchived,
-                                        showScheduled = showScheduled,
-                                    )
-                                    val expectedVisible = hasDefault ||
-                                        (showArchived && hasArchivedOnly) ||
-                                        (showScheduled && hasScheduledOnly) ||
-                                        (showArchived && showScheduled && hasBoth)
-                                    assertEquals(
-                                        if (expectedVisible) listOf(summary) else emptyList(),
-                                        state.visibleGroups,
-                                        "showArchived=$showArchived showScheduled=$showScheduled " +
-                                            "flags=($hasDefault,$hasArchivedOnly,$hasScheduledOnly,$hasBoth)",
-                                    )
+    test("visibleGroups exhaustive 28-case truth table recomputes visibility, running, error, and latestUpdatedAt from visible partitions only") {
+        val flags = listOf(false, true)
+        val tActive = Instant.parse("2026-12-01T00:00:00Z")
+        val tScheduled = Instant.parse("2026-12-02T00:00:00Z")
+        val tArchived = Instant.parse("2026-12-03T00:00:00Z")
+        for (showArchived in flags) {
+            for (showScheduled in flags) {
+                for (hasActive in flags) {
+                    for (hasScheduled in flags) {
+                        for (hasArchived in flags) {
+                            if (!hasActive && !hasScheduled && !hasArchived) continue
+                            val partitions = buildMap {
+                                if (hasActive) put(
+                                    SessionLifecycleKind.Active,
+                                    UnifiedSessionGroupPartition(hasRunning = false, hasError = false, latestUpdatedAt = tActive),
+                                )
+                                if (hasScheduled) put(
+                                    SessionLifecycleKind.Scheduled,
+                                    UnifiedSessionGroupPartition(hasRunning = false, hasError = true, latestUpdatedAt = tScheduled),
+                                )
+                                if (hasArchived) put(
+                                    SessionLifecycleKind.Archived,
+                                    UnifiedSessionGroupPartition(hasRunning = true, hasError = true, latestUpdatedAt = tArchived),
+                                )
+                            }
+                            val summary = UnifiedSessionGroupSummary(
+                                environmentId = "env",
+                                cwd = "/repo",
+                                partitions = partitions,
+                            )
+                            val state = SessionGroupsState(
+                                groups = listOf(summary),
+                                showArchived = showArchived,
+                                showScheduled = showScheduled,
+                            )
+                            val expectedPartitions = partitions.filterKeys { kind ->
+                                when (kind) {
+                                    SessionLifecycleKind.Active -> true
+                                    SessionLifecycleKind.Scheduled -> showScheduled
+                                    SessionLifecycleKind.Archived -> showArchived
                                 }
+                            }
+                            val visible = assertNotNull(state.visibleGroups)
+                            if (expectedPartitions.isEmpty()) {
+                                assertEquals(emptyList(), visible)
+                            } else {
+                                val actual = visible.single()
+                                assertEquals(summary.copy(partitions = expectedPartitions), actual)
+                                assertEquals(expectedPartitions.values.any { it.hasRunning }, actual.hasRunning)
+                                assertEquals(expectedPartitions.values.any { it.hasError }, actual.hasError)
+                                assertEquals(expectedPartitions.values.mapNotNull { it.latestUpdatedAt }.maxOrNull(), actual.latestUpdatedAt)
                             }
                         }
                     }
                 }
             }
         }
+    }
 
-        test("environment and directory expansion precedence: manual override > focus > top-2 default") {
-            val g1 = groupSummary("env-1", "/a")
-            val g2 = groupSummary("env-1", "/b")
-            val g3 = groupSummary("env-2", "/c")
-            val g4 = groupSummary("env-3", "/d")
-            val base = SessionGroupsState(groups = listOf(g1, g2, g3, g4))
+    test("environment and directory expansion precedence: manual override > focus > top-2 default") {
+        val g1 = groupSummary("env-1", "/a")
+        val g2 = groupSummary("env-1", "/b")
+        val g3 = groupSummary("env-2", "/c")
+        val g4 = groupSummary("env-3", "/d")
+        val base = SessionGroupsState(groups = listOf(g1, g2, g3, g4))
 
-            // Default: first 2 distinct environments (env-1, env-2) and first 2 directories (g1, g2).
-            assertTrue(base.isEnvironmentExpanded("env-1", null))
-            assertTrue(base.isEnvironmentExpanded("env-2", null))
-            assertFalse(base.isEnvironmentExpanded("env-3", null))
-            assertTrue(base.isDirectoryExpanded(g1.key, null))
-            assertTrue(base.isDirectoryExpanded(g2.key, null))
-            assertFalse(base.isDirectoryExpanded(g3.key, null))
-            assertFalse(base.isDirectoryExpanded(g4.key, null))
+        // Default: first 2 distinct environments (env-1, env-2) and first 2 directories (g1, g2).
+        assertTrue(base.isEnvironmentExpanded("env-1", null))
+        assertTrue(base.isEnvironmentExpanded("env-2", null))
+        assertFalse(base.isEnvironmentExpanded("env-3", null))
+        assertTrue(base.isDirectoryExpanded(g1.key, null))
+        assertTrue(base.isDirectoryExpanded(g2.key, null))
+        assertFalse(base.isDirectoryExpanded(g3.key, null))
+        assertFalse(base.isDirectoryExpanded(g4.key, null))
 
-            // Focus expands 3rd environment and 4th directory automatically.
-            val focusOnG4 = SessionGroupFocus(g4.key, AgentId(40))
-            assertTrue(base.isEnvironmentExpanded("env-3", focusOnG4))
-            assertTrue(base.isDirectoryExpanded(g4.key, focusOnG4))
+        // Focus expands 3rd environment and 4th directory automatically.
+        val focusOnG4 = SessionGroupFocus(g4.key, AgentId(40))
+        assertTrue(base.isEnvironmentExpanded("env-3", focusOnG4))
+        assertTrue(base.isDirectoryExpanded(g4.key, focusOnG4))
 
-            // Explicit manual false overrides BOTH top-2 default AND active focus.
-            val manualCollapsed = base.copy(
-                manualEnvironmentExpansion = mapOf("env-1" to false, "env-3" to false),
-                manualExpansion = mapOf(g1.key to false, g4.key to false),
-            )
-            assertFalse(manualCollapsed.isEnvironmentExpanded("env-1", null))
-            assertFalse(manualCollapsed.isEnvironmentExpanded("env-3", focusOnG4))
-            assertFalse(manualCollapsed.isDirectoryExpanded(g1.key, null))
-            assertFalse(manualCollapsed.isDirectoryExpanded(g4.key, focusOnG4))
+        // Explicit manual false overrides BOTH top-2 default AND active focus.
+        val manualCollapsed = base.copy(
+            manualEnvironmentExpansion = mapOf("env-1" to false, "env-3" to false),
+            manualExpansion = mapOf(g1.key to false, g4.key to false),
+        )
+        assertFalse(manualCollapsed.isEnvironmentExpanded("env-1", null))
+        assertFalse(manualCollapsed.isEnvironmentExpanded("env-3", focusOnG4))
+        assertFalse(manualCollapsed.isDirectoryExpanded(g1.key, null))
+        assertFalse(manualCollapsed.isDirectoryExpanded(g4.key, focusOnG4))
 
-            // Explicit manual true expands outside top-2 without focus.
-            val manualExpanded = base.copy(
-                manualEnvironmentExpansion = mapOf("env-3" to true),
-                manualExpansion = mapOf(g4.key to true),
-            )
-            assertTrue(manualExpanded.isEnvironmentExpanded("env-3", null))
-            assertTrue(manualExpanded.isDirectoryExpanded(g4.key, null))
+        // Explicit manual true expands outside top-2 without focus.
+        val manualExpanded = base.copy(
+            manualEnvironmentExpansion = mapOf("env-3" to true),
+            manualExpansion = mapOf(g4.key to true),
+        )
+        assertTrue(manualExpanded.isEnvironmentExpanded("env-3", null))
+        assertTrue(manualExpanded.isDirectoryExpanded(g4.key, null))
+    }
+
+    test("visibleEntries respects visibleGroups membership, lifecycle filters (not completionStatus), and page budget") {
+        val visibleGroup = groupSummary("env", "/visible")
+        val archivedOnlyGroup = UnifiedSessionGroupSummary(
+            environmentId = "env",
+            cwd = "/archived",
+            partitions = mapOf(
+                SessionLifecycleKind.Archived to UnifiedSessionGroupPartition(false, false, null),
+            ),
+        )
+        val completedActiveRow = row(AgentId(1), "/visible", "env", completionStatus = AgentCompletionOutcome.Success)
+        val rows7 = listOf(completedActiveRow) + (2..7).map { row(AgentId(it), "/visible", "env") }
+        val archivedRows = listOf(row(AgentId(99), "/archived", "env", lifecycle = SessionLifecycle.Archived(Instant.DISTANT_PAST)))
+        val state = SessionGroupsState(
+            groups = listOf(visibleGroup, archivedOnlyGroup),
+            pages = mapOf(
+                visibleGroup.key to SessionGroupRows(rows7, hiddenCount = 2),
+                archivedOnlyGroup.key to SessionGroupRows(archivedRows, hiddenCount = 0),
+            ),
+            showArchived = false,
+        )
+        // A completed Active session stays visible even when showArchived=false.
+        assertEquals(rows7.take(5), state.visibleEntries(visibleGroup.key))
+        assertEquals(emptyList(), state.visibleEntries(archivedOnlyGroup.key))
+
+        val expanded = state.copy(pageLimits = mapOf(visibleGroup.key to 30), showArchived = true)
+        assertEquals(rows7, expanded.visibleEntries(visibleGroup.key))
+        assertEquals(archivedRows, expanded.visibleEntries(archivedOnlyGroup.key))
+    }
+
+    test("SessionCatalogRow projects its title and environment display label") {
+        val uuid = "12345678-1234-5678-9abc-1234567890ab"
+        assertEquals("Session 7", row(AgentId(7), "/r", "e", name = null).title)
+        assertEquals("Session 7", row(AgentId(7), "/r", "e", name = "   ").title)
+        assertEquals("My Session", row(AgentId(7), "/r", "e", name = "My Session").title)
+
+        assertEquals("MacBook", row(AgentId(1), "/r", uuid, envDisplayName = "MacBook").environmentDisplayLabel)
+        assertEquals("Unknown", row(AgentId(1), "/r", uuid, envDisplayName = "  ").environmentDisplayLabel)
+        assertEquals("Unknown", row(AgentId(1), "/r", "workstation", envDisplayName = null).environmentDisplayLabel)
+        assertEquals("Unknown", row(AgentId(1), "/r", "   ", envDisplayName = null).environmentDisplayLabel)
+    }
+
+    test("TasksCatalogState displays exact status titles across all five buckets and defaults all TaskEnvironmentKeys to expanded") {
+        assertEquals(
+            listOf(
+                TaskSessionStatus.AwaitingReply to "Awaiting reply",
+                TaskSessionStatus.Running to "Running",
+                TaskSessionStatus.AwaitingEvent to "Awaiting event",
+                TaskSessionStatus.Error to "Error",
+                TaskSessionStatus.Idle to "Idle",
+            ),
+            TaskSessionStatus.entries.map { it to it.displayTitle },
+        )
+        val empty = TasksCatalogState()
+        for (status in TaskSessionStatus.entries) {
+            assertTrue(empty.isEnvironmentExpanded(TaskEnvironmentKey(status, "macbook")))
         }
-
-        test("visibleEntries respects visibleGroups membership and the current page budget") {
-            val visibleGroup = groupSummary("env", "/visible")
-            val archivedOnlyGroup = UnifiedSessionGroupSummary(
-                "env", "/archived", null, false,
-                hasDefaultVisible = false, hasArchivedOnly = true,
-                hasScheduledOnly = false, hasArchivedAndScheduled = false,
-            )
-            val rows7 = (1..7).map { row(AgentId(it), "/visible", "env") }
-            val archivedRows = listOf(row(AgentId(99), "/archived", "env", archived = true))
-            val state = SessionGroupsState(
-                groups = listOf(visibleGroup, archivedOnlyGroup),
-                pages = mapOf(
-                    visibleGroup.key to SessionGroupRows(rows7, hiddenCount = 2),
-                    archivedOnlyGroup.key to SessionGroupRows(archivedRows, hiddenCount = 0),
-                ),
-                showArchived = false,
-            )
-            assertEquals(rows7.take(5), state.visibleEntries(visibleGroup.key))
-            assertEquals(emptyList(), state.visibleEntries(archivedOnlyGroup.key))
-
-            val expanded = state.copy(pageLimits = mapOf(visibleGroup.key to 30), showArchived = true)
-            assertEquals(rows7, expanded.visibleEntries(visibleGroup.key))
-            assertEquals(archivedRows, expanded.visibleEntries(archivedOnlyGroup.key))
-        }
-
-        test("SessionCatalogRow projects its title and environment display label") {
-            val uuid = "12345678-1234-5678-9abc-1234567890ab"
-            assertEquals("Session 7", row(AgentId(7), "/r", "e", name = null).title)
-            assertEquals("Session 7", row(AgentId(7), "/r", "e", name = "   ").title)
-            assertEquals("My Session", row(AgentId(7), "/r", "e", name = "My Session").title)
-
-            assertEquals("MacBook", row(AgentId(1), "/r", uuid, envDisplayName = "MacBook").environmentDisplayLabel)
-            assertEquals("Unknown", row(AgentId(1), "/r", uuid, envDisplayName = "  ").environmentDisplayLabel)
-            assertEquals("Unknown", row(AgentId(1), "/r", "workstation", envDisplayName = null).environmentDisplayLabel)
-            assertEquals("Unknown", row(AgentId(1), "/r", "   ", envDisplayName = null).environmentDisplayLabel)
-        }
-
-        test("TasksCatalogState displays exact status titles and defaults all TaskEnvironmentKeys to expanded") {
-            assertEquals(
-                listOf(
-                    TaskSessionStatus.AwaitingReply to "Awaiting reply",
-                    TaskSessionStatus.Running to "Running",
-                    TaskSessionStatus.AwaitingEvent to "Awaiting event",
-                    TaskSessionStatus.Idle to "Idle",
-                ),
-                TaskSessionStatus.entries.map { it to it.displayTitle },
-            )
-            val empty = TasksCatalogState()
-            for (status in TaskSessionStatus.entries) {
-                assertTrue(empty.isEnvironmentExpanded(TaskEnvironmentKey(status, "macbook")))
-            }
-        }
+    }
 }
 
 val sessionCatalogGroupingTruthTableTest by testSuite {
@@ -260,7 +285,7 @@ val sessionCatalogGroupingTruthTableTest by testSuite {
         }
     }
 
-    test("Tasks isolates environment toggles across all four statuses without restarting G87") {
+    test("Tasks isolates environment toggles across all five statuses without restarting G87") {
         runTest {
             val reads = GroupingReads(
                 summaries = emptyList(),
@@ -268,7 +293,8 @@ val sessionCatalogGroupingTruthTableTest by testSuite {
                     catalogEntry(AgentId(1), "mac", "/a", null, TaskSessionStatus.AwaitingReply),
                     catalogEntry(AgentId(2), "mac", "/b", null, TaskSessionStatus.Running),
                     catalogEntry(AgentId(3), "mac", "/c", null, TaskSessionStatus.AwaitingEvent),
-                    catalogEntry(AgentId(4), "mac", "/d", null, TaskSessionStatus.Idle),
+                    catalogEntry(AgentId(4), "mac", "/d", null, TaskSessionStatus.Error),
+                    catalogEntry(AgentId(5), "mac", "/e", null, TaskSessionStatus.Idle),
                 ),
             )
             var attempts = 0
@@ -285,9 +311,9 @@ val sessionCatalogGroupingTruthTableTest by testSuite {
 
                 val groups = assertNotNull(vm.state.value.groups)
                 assertEquals(TaskSessionStatus.entries, groups.map { it.status })
-                assertEquals(listOf(1, 1, 1, 1), groups.map { it.rows.size })
+                assertEquals(listOf(1, 1, 1, 1, 1), groups.map { it.rows.size })
 
-                // Toggle "mac" in Running only -> other three statuses remain expanded, no re-query.
+                // Toggle "mac" in Running only -> other four statuses remain expanded, no re-query.
                 val queriesBefore = reads.taskQueries.size
                 vm.toggleEnvironment(TaskEnvironmentKey(TaskSessionStatus.Running, "mac"))
                 runCurrent()
@@ -295,6 +321,7 @@ val sessionCatalogGroupingTruthTableTest by testSuite {
                 assertFalse(vm.state.value.isEnvironmentExpanded(TaskEnvironmentKey(TaskSessionStatus.Running, "mac")))
                 assertTrue(vm.state.value.isEnvironmentExpanded(TaskEnvironmentKey(TaskSessionStatus.AwaitingReply, "mac")))
                 assertTrue(vm.state.value.isEnvironmentExpanded(TaskEnvironmentKey(TaskSessionStatus.AwaitingEvent, "mac")))
+                assertTrue(vm.state.value.isEnvironmentExpanded(TaskEnvironmentKey(TaskSessionStatus.Error, "mac")))
                 assertTrue(vm.state.value.isEnvironmentExpanded(TaskEnvironmentKey(TaskSessionStatus.Idle, "mac")))
                 assertEquals(1, attempts)
                 assertTrue(failures.isEmpty())
@@ -305,6 +332,7 @@ val sessionCatalogGroupingTruthTableTest by testSuite {
             closedVm.close()
             assertFailsWith<CancellationException> { closedVm.open(AgentId(1)) }
             assertFailsWith<CancellationException> { closedVm.rename(AgentId(1)) }
+            assertFailsWith<CancellationException> { closedVm.setArchived(AgentId(1), true) }
             assertFailsWith<CancellationException> { closedVm.setCompletion(AgentId(1), AgentCompletionOutcome.Success) }
             assertFailsWith<CancellationException> { closedVm.requestDelete(AgentId(1)) }
         }
@@ -318,12 +346,13 @@ private fun groupSummary(
 ) = UnifiedSessionGroupSummary(
     environmentId = env,
     cwd = cwd,
-    latestUpdatedAt = latestUpdatedAt,
-    hasRunning = false,
-    hasDefaultVisible = true,
-    hasArchivedOnly = false,
-    hasScheduledOnly = false,
-    hasArchivedAndScheduled = false,
+    partitions = mapOf(
+        SessionLifecycleKind.Active to UnifiedSessionGroupPartition(
+            hasRunning = false,
+            hasError = false,
+            latestUpdatedAt = latestUpdatedAt,
+        ),
+    ),
 )
 
 private fun row(
@@ -331,21 +360,23 @@ private fun row(
     cwd: String?,
     env: String,
     name: String? = "Row ${id.value}",
-    archived: Boolean = false,
+    lifecycle: SessionLifecycle = SessionLifecycle.Active,
+    completionStatus: AgentCompletionOutcome? = null,
     envDisplayName: String? = null,
 ) = SessionCatalogRow(
     rootAgentId = id,
     name = name,
     cwd = cwd,
     environmentId = env,
-    archived = archived,
-    hasSchedule = false,
+    lifecycle = lifecycle,
     running = false,
     hasPendingAsk = false,
+    hasError = false,
     offline = false,
     updatedAt = null,
     createdAt = null,
     environmentDisplayName = envDisplayName,
+    completionStatus = completionStatus,
 )
 
 private fun catalogEntry(
@@ -360,12 +391,12 @@ private fun catalogEntry(
     name = "Session ${id.value}",
     cwd = cwd,
     environmentId = env,
-    archived = false,
-    hasSchedule = false,
+    lifecycle = SessionLifecycle.Active,
+    completionStatus = null,
     running = status == TaskSessionStatus.Running,
     hasPendingAsk = status == TaskSessionStatus.AwaitingReply,
     awaitingEvent = status == TaskSessionStatus.AwaitingEvent,
-    taskStatus = status,
+    hasError = status == TaskSessionStatus.Error,
     environmentOnline = true,
     createdAt = null,
     updatedAt = updatedAt,
@@ -402,6 +433,7 @@ private class GroupingActions : SessionGroupActions {
     val creations = mutableListOf<Pair<String?, String?>>()
     override suspend fun open(row: SessionCatalogRow) = Unit
     override suspend fun rename(row: SessionCatalogRow) = Unit
+    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) = Unit
     override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) = Unit
     override suspend fun requestDelete(row: SessionCatalogRow) = Unit
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) {

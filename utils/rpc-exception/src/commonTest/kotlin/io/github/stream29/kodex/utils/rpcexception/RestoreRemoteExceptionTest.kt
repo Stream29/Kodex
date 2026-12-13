@@ -215,6 +215,12 @@ val restoreRemoteExceptionTest by testSuite {
         assertFailsWith<ShellSessionNotRegistered> { restoreRemoteException { throw Throwable(failure.message) } }
     }
 
+    test("session archive schedule conflict restores as its own fieldless exception") {
+        val failure = SessionHasSchedules()
+        assertEquals("""{"type":"io.github.stream29.kodex.utils.rpcexception.SessionHasSchedules"}""", failure.message)
+        assertFailsWith<SessionHasSchedules> { restoreRemoteException { throw Throwable(failure.message) } }
+    }
+
     test("cancellation with a valid encoded message is never reconstructed") {
         for (failure in listOf(NoMatchException(), SessionNotActive(), CacheNonceMismatch(), SessionNotFound(), ShellSessionNotRegistered())) {
             val original = CancellationException(failure.message)

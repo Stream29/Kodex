@@ -610,4 +610,13 @@ internal class ProjectionTestHost(override val storage: InMemoryKodexAgentStorag
 
     override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode) =
         storage.createAskUser(questions, deliveryMode = deliveryMode)
+
+    override suspend fun rollbackAcpContinuationIfPresent(
+        externalSessionId: String,
+        created: Boolean,
+        expectedNextWatermark: Int,
+        previousWatermark: Int?,
+    ): Boolean = storage.rollbackAcpContinuationAt(
+        owner, externalSessionId, created, expectedNextWatermark, previousWatermark, Clock.System.now(),
+    )
 }

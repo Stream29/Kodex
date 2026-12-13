@@ -2,21 +2,30 @@ package io.github.stream29.kodex.agentsession.postgres
 
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
-import io.github.stream29.kodex.openai.OpenAiModelId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
+import io.github.stream29.kodex.agentstorage.postgres.SchedulesTable
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
+import io.github.stream29.kodex.openai.OpenAiModelId
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.batchInsert
+import org.jetbrains.exposed.v1.jdbc.deleteWhere
+import org.jetbrains.exposed.v1.jdbc.insert
 import org.jetbrains.exposed.v1.jdbc.update
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val postgresSessionGroupReadsTest by testSuite {
-    test("group pages use explicit DESC NULLS LAST ordering, independent Session numbers, exact hidden count, and composite (environmentId, cwd) isolation") {
+    test("group pages use explicit DESC NULLS LAST ordering, independent Session numbers, exact hidden count, 3-partition heads, and composite (environmentId, cwd) isolation") {
         withIsolatedSessionPostgres { db ->
+            val archivedStamp = Instant.parse("2026-11-21T02:00:00Z")
             db.transaction {
                 val agentsSeed = listOf(
                     10 to false,
@@ -49,7 +58,6 @@ val postgresSessionGroupReadsTest by testSuite {
                     this[AgentsTable.rootAgentId] = seed.rootId
                     this[AgentsTable.cwdEnvironment] = seed.env
                     this[AgentsTable.cwdPath] = seed.cwd
-                    this[AgentsTable.completionStatus] = "success".takeIf { archived.getValue(seed.rootId) }
                     this[AgentsTable.providerConfig] = AgentProviderConfig.Responses(providerId = "test-provider", model = OpenAiModelId("test"))
                 }
                 SessionsTable.batchInsert(catalogSeed, shouldReturnGeneratedValues = false) { seed ->
@@ -57,13 +65,14 @@ val postgresSessionGroupReadsTest by testSuite {
                     this[SessionsTable.cwdEnvironment] = seed.env
                     this[SessionsTable.name] = seed.name
                     this[SessionsTable.cwdPath] = seed.cwd
+                    this[SessionsTable.archivedAt] = archivedStamp.takeIf { archived.getValue(seed.rootId) }
                     this[SessionsTable.createdAt] = null
                     this[SessionsTable.updatedAt] = seed.updatedAt
                 }
             }
 
             db.transaction {
-                val heads = readSessionGroupHeads(setOf(io.github.stream29.kodex.agentstorage.cleanmodels.AgentId(12)))
+                val heads = readSessionGroupHeads(setOf(AgentId(12)))
                 assertEquals(
                     listOf(
                         AgentCwd("env-b", "/a"),
@@ -83,13 +92,57 @@ val postgresSessionGroupReadsTest by testSuite {
                     heads.associate { it.cwd to it.hasUnarchived },
                 )
                 assertEquals(listOf(AgentCwd(TestDaemonId, "/a")), heads.filter { it.hasRunning }.map { it.cwd })
-                AgentsTable.update({ AgentsTable.agentId eq 15 }) { it[completionStatus] = "success" }
-                assertEquals(false, readSessionGroupHeads(emptySet()).single { it.cwd.path == "~" }.hasUnarchived)
-                AgentsTable.update({ AgentsTable.agentId eq 15 }) { it[completionStatus] = null }
 
-                val limited = readSessionGroupPage(AgentCwd(TestDaemonId, "/a"), false, 2)
+                // Group /a has both Active and Archived partitions; running 12 is only in Archived partition.
+                val groupA = heads.single { it.cwd == AgentCwd(TestDaemonId, "/a") }
+                assertEquals(setOf(SessionLifecycleKind.Active, SessionLifecycleKind.Archived), groupA.partitions.keys)
+                assertFalse(groupA.partitions.getValue(SessionLifecycleKind.Active).hasRunning)
+                assertTrue(groupA.partitions.getValue(SessionLifecycleKind.Archived).hasRunning)
+
+                // Archiving session 15 flips hasUnarchived to false; completing without archiving does NOT.
+                AgentsTable.update({ AgentsTable.agentId eq 15 }) { it[completionStatus] = "success" }
+                assertTrue(readSessionGroupHeads(emptySet()).single { it.cwd.path == "~" }.hasUnarchived)
+                AgentsTable.update({ AgentsTable.agentId eq 15 }) { it[completionStatus] = null }
+                SessionsTable.update({ SessionsTable.rootAgentId eq 15 }) { it[archivedAt] = archivedStamp }
+                assertFalse(readSessionGroupHeads(emptySet()).single { it.cwd.path == "~" }.hasUnarchived)
+                SessionsTable.update({ SessionsTable.rootAgentId eq 15 }) { it[archivedAt] = null }
+
+                // Scheduled partition and frontier_kind = error are tracked independently per partition and in fingerprint.
+                val cwdA = AgentCwd(TestDaemonId, "/a")
+                val fpBase = readSessionGroupFingerprint(cwdA, emptySet())
+                SchedulesTable.insert {
+                    it[rootAgentId] = 10
+                    it[triggerAt] = Instant.parse("2030-01-01T00:00:00Z")
+                    it[description] = "scheduled root"
+                    it[createdAt] = archivedStamp
+                }
+                val fpScheduled = readSessionGroupFingerprint(cwdA, emptySet())
+                assertNotEquals(fpBase, fpScheduled)
+                val headsWithSchedule = readSessionGroupHeads(emptySet()).single { it.cwd == cwdA }
+                assertEquals(
+                    setOf(SessionLifecycleKind.Active, SessionLifecycleKind.Scheduled, SessionLifecycleKind.Archived),
+                    headsWithSchedule.partitions.keys,
+                )
+                AgentsTable.update({ AgentsTable.agentId eq 12 }) { it[frontierKind] = ExecutionFrontierKind.Error.wireName }
+                val fpError = readSessionGroupFingerprint(cwdA, emptySet())
+                assertNotEquals(fpScheduled, fpError)
+                val headsWithError = readSessionGroupHeads(emptySet()).single { it.cwd == cwdA }
+                assertFalse(headsWithError.partitions.getValue(SessionLifecycleKind.Active).hasError)
+                assertTrue(headsWithError.partitions.getValue(SessionLifecycleKind.Archived).hasError)
+                AgentsTable.update({ AgentsTable.agentId eq 10 }) { it[hasPendingAsk] = true }
+                assertNotEquals(fpError, readSessionGroupFingerprint(cwdA, emptySet()))
+                // Clean up schedule/flags before page assertions.
+                SchedulesTable.deleteWhere { SchedulesTable.rootAgentId eq 10 }
+                AgentsTable.update({ AgentsTable.agentId eq 12 }) { it[frontierKind] = ExecutionFrontierKind.Empty.wireName }
+                AgentsTable.update({ AgentsTable.agentId eq 10 }) { it[hasPendingAsk] = false }
+
+                val limited = readSessionGroupPage(cwdA, false, 2)
                 assertEquals(listOf(11, 10), limited.entries.map { it.rootAgentId.value })
                 assertEquals(1, limited.hiddenCount)
+
+                val countOnly = readSessionGroupPage(cwdA, false, 0)
+                assertTrue(countOnly.entries.isEmpty())
+                assertEquals(3, countOnly.hiddenCount)
 
                 // Identical paths on different daemons belong to separate pages.
                 val otherPage = readSessionGroupPage(AgentCwd("env-b", "/a"), true, null)
@@ -97,7 +150,7 @@ val postgresSessionGroupReadsTest by testSuite {
                 assertEquals(0, otherPage.hiddenCount)
 
                 // NULL updated_at (13) MUST sort LAST (NULLS LAST), never first!
-                val all = readSessionGroupPage(AgentCwd(TestDaemonId, "/a"), true, null)
+                val all = readSessionGroupPage(cwdA, true, null)
                 assertEquals(listOf(12, 11, 10, 13), all.entries.map { it.rootAgentId.value })
                 assertEquals(0, all.hiddenCount)
 

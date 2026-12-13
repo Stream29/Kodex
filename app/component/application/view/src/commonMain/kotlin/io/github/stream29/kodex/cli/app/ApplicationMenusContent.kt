@@ -82,6 +82,19 @@ public actual fun ApplicationMenusContent(
         onCopyText = onCopyText?.let {
             { request, text, toast -> copy?.let { clipboard -> if (consumeTab(request)) clipboard(text, toast) } }
         },
+        onSetArchived = { request, archived ->
+            val root = request.target as? PersistedSessionViewModel
+            if (root != null && consumeTab(request)) {
+                command { if (archived) viewModel.archiveSession(root) else viewModel.unarchiveSession(root) }
+            }
+        },
+        onArchiveAndClose = { request ->
+            val root = request.target as? PersistedSessionViewModel
+            if (root != null && consumeTab(request)) command { viewModel.archiveAndCloseSession(root) }
+        },
+        onComplete = { request, outcome ->
+            if (consumeTab(request)) command { viewModel.completeAgent(request.target, outcome) }
+        },
     )
     ApplicationHistoryMenuContent(
         historyOpening, navigation.selectedTab, selectedAgent, renderer,

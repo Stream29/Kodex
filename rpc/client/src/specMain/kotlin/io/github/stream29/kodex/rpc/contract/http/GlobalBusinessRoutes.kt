@@ -222,6 +222,14 @@ public object GlobalBusinessRoutes {
         g("G57", GlobalBusiness::deleteSession, "/sessions/{rootAgentId}/delete", SessionRoot,
         errors = arrayOf(SESSION_NOT_FOUND, SESSION_HAS_RUNNING_SUBAGENTS))
         .post(rootUrl, Boolean.serializer(), W)
+    public val archiveSession: BusinessHttpRoute<BusinessParameters.Root, Unit, SessionArchiveReceipt> =
+        g("G118", GlobalBusiness::archiveSession, "/sessions/{rootAgentId}/archive", SessionRoot,
+        legacy = null, errors = arrayOf(SESSION_NOT_FOUND, SESSION_HAS_SCHEDULES))
+        .post(rootUrl, SessionArchiveReceipt.serializer(), W)
+    public val unarchiveSession: BusinessHttpRoute<BusinessParameters.Root, Unit, SessionArchiveReceipt> =
+        g("G119", GlobalBusiness::unarchiveSession, "/sessions/{rootAgentId}/unarchive", SessionRoot,
+        legacy = null, errors = arrayOf(SESSION_NOT_FOUND))
+        .post(rootUrl, SessionArchiveReceipt.serializer(), W)
 
     public val spawnEnvironmentTerminal: BusinessHttpRoute<Unit, EnvironmentTerminalSpawnRequest, EnvironmentTerminalOutputResult> =
         g("G63", GlobalBusiness::spawnEnvironmentTerminal, "/environments/terminals/spawn", EnvironmentTerminal,
@@ -380,7 +388,7 @@ public object GlobalBusinessRoutes {
         getEnvironments, getEnvironmentsFlow, revokeEnvironment, renameEnvironment, createEnvironmentConnectCommand,
         isRootAgent,
         spawnSession, queryAgentSql, getAgentSqlSchema, deleteSchedule,
-        forkAgentHistory, deleteSession,
+        forkAgentHistory, deleteSession, archiveSession, unarchiveSession,
         spawnEnvironmentTerminal, listEnvironmentTerminals, getEnvironmentTerminalDetails, readEnvironmentTerminalOutput,
         followEnvironmentTerminalOutput, writeEnvironmentTerminal, killEnvironmentTerminal, listEnvironmentTerminalsFlow,
         listAllSchedules, getSchedule, updateSchedule,

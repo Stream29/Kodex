@@ -29,9 +29,10 @@ public interface TurnStore : AutoCloseable {
     public suspend fun finishTurnIfIdle(agentId: AgentId, leaseId: TurnLeaseId): Boolean
 
     /**
-     * Releases the exact lease. If running normally, outstanding work is atomically re-armed and
-     * a wakeup requested; otherwise Watchdog is disarmed. A cancelling lease parks its untouched
-     * FIFO without scheduling another run. An unexpected worker loss instead lets the lease expire.
+     * Releases the exact lease. When cancelling, atomically pops any consecutive leading
+     * [TurnControl.FailTurn] commands before checking remaining work. If work remains queued,
+     * re-arms Watchdog and requests a coalesced wakeup; otherwise disarms Watchdog. An unexpected
+     * worker loss instead lets the lease expire.
      * @throws TurnInvalidException if the lease no longer owns the slot.
      */
     public suspend fun releaseAndWake(agentId: AgentId, leaseId: TurnLeaseId)
@@ -67,13 +68,18 @@ public interface TurnStore : AutoCloseable {
 
     /**
      * In one atomic operation, check/record the fingerprint ([canonicalIdentity]) in a bounded TTL
-     * deduplication window, append new work, increment the FIFO version, publish the mutation,
-     * and request an Agent-coalesced wakeup/arm Watchdog if idle. Within the window, the same
-     * command ID and fingerprint return [ControlAdmission.Accepted] without another append, even
-     * after dequeue, and still request any needed wake for outstanding work. A different
-     * fingerprint for that ID returns [ControlAdmission.PayloadConflict] without changing state.
+     * deduplication window scoped by [deduplicationScope], append new work, increment the FIFO
+     * version, publish the mutation, and request an Agent-coalesced wakeup/arm Watchdog if idle.
+     * On first admission, returns [ControlAdmission.Accepted]. Within the window, the same command
+     * ID and fingerprint in the same [deduplicationScope] return [ControlAdmission.AlreadyAccepted]
+     * without appending or requesting another wakeup. A different fingerprint for that ID in the
+     * same [deduplicationScope] returns [ControlAdmission.PayloadConflict] without changing state.
      */
-    public suspend fun enqueueControl(agentId: AgentId, control: TurnControl): ControlAdmission
+    public suspend fun enqueueControl(
+        agentId: AgentId,
+        control: TurnControl,
+        deduplicationScope: ControlDeduplicationScope = ControlDeduplicationScope.Client,
+    ): ControlAdmission
 
     /**
      * Takes a candidate observation under the exact active lease. This does not reserve or remove
@@ -97,6 +103,19 @@ public interface TurnStore : AutoCloseable {
      * @throws TurnCancellingException if the lease is cancelling.
      */
     public suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean
+
+    /**
+     * Dedicated atomic dequeue for a validated head [TurnControl.FailTurn].
+     *
+     * Unlike [dequeueHead] (which strictly rejects a cancelling lease), this operation accepts an
+     * active or already cancelling lease owned by [leaseId] (coalescing concurrent Stop), verifies
+     * that [claim] names a head [TurnControl.FailTurn] at the current FIFO version, atomically pops
+     * that command, transitions the lease to [TurnPhase.Cancelling] (publishing the state change),
+     * increments the FIFO version, and notifies controls observers.
+     *
+     * @throws TurnInvalidException if the lease no longer owns the slot.
+     */
+    public suspend fun dequeueFailTurn(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean
 
     public suspend fun listControlsWithVersion(agentId: AgentId): ControlsSnapshot
 
@@ -144,11 +163,12 @@ public interface TurnStore : AutoCloseable {
 
     /**
      * Under this exact unexpired claim and with no active lease, atomically request a coalesced
-     * wakeup for queued work. [recovery] may be a `Resume` or `ClearPending`, appended after
-     * existing FIFO entries under the ordinary deduplication and versioning rules. A queued
-     * `Resume` covering the revert clock or `ClearPending` with the same epoch and await scope
-     * already satisfies the corresponding recovery. After an explicit Stop, only a
-     * `ClearPending` recovery can wake the queue, and only if it is queued.
+     * wakeup for queued work. [recovery] may be a `Resume`, `ClearPending`, or `FailTurn`, appended
+     * after existing FIFO entries under [ControlDeduplicationScope.System] deduplication and
+     * versioning rules. After an explicit Stop:
+     * - If [recovery] is non-null, only a `FailTurn` or `ClearPending` recovery is permitted.
+     * - If [recovery] is null (the Stop was already durably settled), atomically pops consecutive
+     *   leading `FailTurn` commands before checking whether remaining work requires a wakeup.
      * Returns `false` when recovery is disallowed, there is no work to wake, the claim is stale,
      * or a new lease exists.
      */
@@ -159,8 +179,8 @@ public interface TurnStore : AutoCloseable {
 
     /**
      * Under this exact unexpired claim and with no active lease, disarm Watchdog if the queue is
-     * empty or the expired lease was explicitly stopped. Do not mutate the FIFO or its version.
-     * New admission of work for an idle Agent must supersede a claim to park it.
+     * empty. Do not mutate the FIFO or its version. New admission of work for an idle Agent must
+     * supersede a claim rather than losing wakeups.
      */
     public suspend fun removeWatchdogIfClaimed(entry: WatchdogEntry): Boolean
 

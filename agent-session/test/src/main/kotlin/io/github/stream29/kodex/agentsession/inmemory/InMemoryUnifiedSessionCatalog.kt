@@ -1,10 +1,11 @@
 package io.github.stream29.kodex.agentsession.inmemory
 
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRepository
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionEntry
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPage
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition
-import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
@@ -33,16 +34,23 @@ public class InMemoryUnifiedSessionCatalog(
 
     public suspend fun heads(): List<UnifiedSessionGroupSummary> = entries().groupBy { it.environmentId to it.cwd }
         .map { (key, rows) ->
+            val partitions = rows.groupBy { it.lifecycle.kind }.mapValues { (_, group) ->
+                UnifiedSessionGroupPartition(
+                    hasRunning = group.any { it.running },
+                    hasError = group.any { it.hasError },
+                    latestUpdatedAt = group.mapNotNull { it.updatedAt }.maxOrNull(),
+                )
+            }
             UnifiedSessionGroupSummary(
-                key.first, key.second, rows.first().updatedAt, rows.any { it.running },
-                rows.any { !it.archived && !it.hasSchedule }, rows.any { it.archived && !it.hasSchedule },
-                rows.any { !it.archived && it.hasSchedule }, rows.any { it.archived && it.hasSchedule },
-                rows.groupBy { it.archived to it.hasSchedule }.map { (partition, group) ->
-                    UnifiedSessionGroupPartition(partition.first, partition.second, group.any { it.running },
-                        group.mapNotNull { it.updatedAt }.maxOrNull())
-                },
+                environmentId = key.first,
+                cwd = key.second,
+                partitions = partitions,
             )
-        }
+        }.sortedWith(
+            compareByDescending<UnifiedSessionGroupSummary> { summary ->
+                summary.partitions.values.mapNotNull { it.latestUpdatedAt }.maxOrNull()
+            }.thenBy { it.environmentId }.thenBy { it.cwd },
+        )
 
     public suspend fun page(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
         val env = query.environmentId.trim()
@@ -55,16 +63,22 @@ public class InMemoryUnifiedSessionCatalog(
 
     public suspend fun tasks(query: UnifiedTasksQuery): UnifiedTasksSnapshot {
         val limit = query.idleLimit ?: 20
-        val rows = entries().filter { it.visible(query.includeArchived, query.includeScheduled) }
-        val archivedTail = rows.filter { it.archived && !it.running }
-        val candidates = (rows.filter { !it.archived || it.running } + archivedTail.take(limit))
-            .sortedWith(compareBy<UnifiedSessionEntry> { it.taskStatus }.thenByDescending { it.updatedAt }
-                .thenByDescending { it.rootAgentId })
+        val rows = entries()
+            .filter { it.visible(query.includeArchived, query.includeScheduled) }
+            .sortedWith(
+                compareBy<UnifiedSessionEntry> { it.taskStatus }
+                    .thenByDescending { it.updatedAt }
+                    .thenByDescending { it.rootAgentId },
+            )
         var idle = 0
-        val page = candidates.filter { it.taskStatus != TaskSessionStatus.Idle || idle++ < limit }
-        return UnifiedTasksSnapshot(page, (archivedTail.size - limit).coerceAtLeast(0) + (idle - limit).coerceAtLeast(0))
+        val page = rows.filter { it.taskStatus != TaskSessionStatus.Idle || idle++ < limit }
+        return UnifiedTasksSnapshot(page, (idle - limit).coerceAtLeast(0))
     }
 }
 
 private fun UnifiedSessionEntry.visible(archived: Boolean, scheduled: Boolean): Boolean =
-    (archived || !this.archived) && (scheduled || !hasSchedule)
+    when (lifecycle.kind) {
+        SessionLifecycleKind.Active -> true
+        SessionLifecycleKind.Scheduled -> scheduled
+        SessionLifecycleKind.Archived -> archived
+    }

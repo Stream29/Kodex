@@ -40,21 +40,10 @@ private fun PostgresDatabase.scalarLong(sql: String): Long =
 
 val v7ToV8MigrationTest by testSuite {
     test("v7 cutover flattens spawn_terminal, converts exec_command, archives write_stdin, and guards \\u0000 snapshots") {
-        withIsolatedPostgresDatabaseSuspend { db ->
+        withIsolatedPostgresDatabaseSuspend(initializeSchema = false) { db ->
+            db.transaction { createV6Layout() }
+            db.migrate(v6ToV7Migration)
             db.transaction {
-                exec("DROP VIEW session_catalog_view")
-                exec("DROP INDEX idx_agents_roots_completion")
-                exec("ALTER TABLE agents DROP COLUMN completion_status, ADD COLUMN completed BOOLEAN NOT NULL DEFAULT FALSE")
-                exec("ALTER TABLE agents ADD CONSTRAINT agents_root_not_completed_check CHECK (parent_agent_id IS NOT NULL OR NOT completed)")
-                exec("ALTER TABLE sessions ADD COLUMN archived BOOLEAN NOT NULL DEFAULT FALSE")
-                exec("CREATE INDEX idx_sessions_archived_updated ON sessions(archived, updated_at DESC NULLS LAST, root_agent_id DESC)")
-                exec("""
-                    CREATE VIEW session_catalog_view AS
-                    SELECT s.root_agent_id, s.cwd_environment, s.cwd_path, a.provider_config,
-                           s.name, s.archived, s.created_at, s.updated_at
-                    FROM sessions s JOIN agents a ON a.agent_id = s.root_agent_id
-                """.trimIndent())
-                exec("UPDATE schema_version SET version = 7")
                 insertTestAgent(1)
                 insertTestSession(1)
                 val rows = listOf(
@@ -81,13 +70,19 @@ val v7ToV8MigrationTest by testSuite {
             assertEquals(8L, db.scalarLong("SELECT count(*) FROM agent_commits WHERE type = 'tool_command_execution'"))
 
             db.migrate(v7ToV8Migration)
-            requireKodexPostgresSchema(db)
             assertEquals(8L, db.scalarLong("SELECT version FROM schema_version"))
             assertEquals(0L, db.scalarLong("SELECT count(*) FROM agent_commits WHERE type = 'tool_command_execution'"))
 
             val (retryExit, retryOutput) = db.psqlMigration(v7ToV8Migration)
             assertNotEquals(0, retryExit, retryOutput)
             assertTrue("Expected PostgreSQL schema_version = 7, found 8" in retryOutput, retryOutput)
+
+            db.migrate(v8ToV9Migration)
+            requireKodexPostgresSchema(db)
+            assertEquals(9L, db.scalarLong("SELECT version FROM schema_version"))
+            assertEquals("tool_pending", db.transaction {
+                exec("SELECT frontier_kind FROM agents WHERE agent_id = 1") { it.next(); it.getString(1) }
+            })
 
             val storage = PostgresAgentStorage(db, AgentId(1))
             val commits = storage.getCommitsIn(0..9)

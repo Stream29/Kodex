@@ -141,7 +141,7 @@ val agentContextPrefixRendererTest by testSuite {
             assertContains(sessionSpawn, "archive it after accepting its result.")
             assertContains(
                 instructions,
-                "`kodex session (rename | delete) --agent <root_agent_id>`",
+                "`kodex session (archive | unarchive | rename | delete) --agent <root_agent_id>`",
                 message = mode.toString(),
             )
             assertFalse(

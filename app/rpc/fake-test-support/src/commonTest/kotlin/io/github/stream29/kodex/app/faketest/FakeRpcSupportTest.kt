@@ -4,6 +4,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminal
@@ -107,6 +110,36 @@ class FakeRpcSupportTest {
             )
             storage.replacePendingIfAt(frontier.revertClock, frontier.turnClock, spawn, wait, startedAt)
             assertTrue(backend.global.listTaskSessions().entries.single().awaitingEvent)
+        }
+    }
+
+    @Test
+    fun taskCatalogAndArchiveRoutesTrackLifecycleAndErrorIndependently() = runTest {
+        withFakeBackendServices(Path(".")) { backend ->
+            val id = backend.seedHistory(Path("."), "Lifecycle", emptyMap())
+            val storage = backend.kernel.requireAgent(id).storage
+            val (_, frontier) = storage.beginTurn()
+            storage.commitIfAt(frontier.revertClock, frontier.turnClock, frontier.mainTrackIndex, listOf(StableError("boom")))
+            val errored = backend.global.listTaskSessions().entries.single()
+            assertTrue(errored.hasError)
+            assertEquals(TaskSessionStatus.Error, errored.taskStatus)
+            assertEquals(SessionLifecycle.Active, errored.lifecycle)
+            val head = backend.global.listSessionGroupHeads().single()
+            assertTrue(head.partitions.getValue(SessionLifecycleKind.Active).hasError)
+
+            val archived = backend.session.archiveSession(id)
+            assertTrue(archived.changed)
+            assertTrue(archived.lifecycle.isArchived)
+            assertTrue(backend.global.listTaskSessions().entries.isEmpty())
+            val archivedEntry = backend.global.listTaskSessions(
+                io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery(includeArchived = true),
+            ).entries.single()
+            assertTrue(archivedEntry.lifecycle.isArchived)
+            assertEquals(TaskSessionStatus.Error, archivedEntry.taskStatus)
+
+            val unarchived = backend.session.unarchiveSession(id)
+            assertTrue(unarchived.changed)
+            assertEquals(SessionLifecycle.Active, unarchived.lifecycle)
         }
     }
 

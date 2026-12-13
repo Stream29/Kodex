@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.app.faketest
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.rpc.models.AgentReopenReceipt
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
@@ -126,7 +127,7 @@ internal class FakeAgent(
     val turnMutex = Mutex()
     var completionStatus: AgentCompletionOutcome? = null
     val completed get() = completionStatus != null
-    val archived get() = completed
+    var archivedAt: Instant? = null
     var updatedAt: Instant = createdAt
     val turnState = MutableStateFlow<TurnState>(TurnState.NotActive)
     val running = Running()
@@ -160,6 +161,7 @@ internal class FakeAgentBackend(
     private val perGroupNonces = linkedMapOf<FakeSessionGroupKey, MutableStateFlow<Long>>()
     // The global fixture owns the provider catalog and supplies its current default.
     internal var defaultResponsesProviderId: () -> String? = { "fixture-provider" }
+    internal var hasSchedules: (AgentId) -> Boolean = { false }
 
     internal fun groupNonceStateLocked(key: FakeSessionGroupKey): MutableStateFlow<Long> =
         perGroupNonces.getOrPut(key) { MutableStateFlow(0L) }
@@ -204,9 +206,17 @@ internal class FakeAgentBackend(
 
     internal suspend fun catalogEntry(agent: FakeAgent): SessionCatalogEntry {
         val (cwd, provider) = agent.storage.getExecutionBinding()
+        val hasError = agent.storage.currentFrontierKind().isError
+        val lifecycle = SessionLifecycle.fromFacts(
+            archivedAt = if (agent.parentAgentId == null) agent.archivedAt else null,
+            hasSchedule = agent.parentAgentId == null && hasSchedules(agent.rootAgentId),
+        )
         return SessionCatalogEntry(
             rootAgentId = agent.rootAgentId, name = displayNameLocked(agent),
-            createdAt = agent.createdAt, updatedAt = agent.updatedAt, completionStatus = agent.completionStatus,
+            createdAt = agent.createdAt, updatedAt = agent.updatedAt,
+            lifecycle = lifecycle,
+            completionStatus = agent.completionStatus,
+            hasError = hasError,
             running = agent.running.value, isActive = true,
             cwd = cwd, providerConfig = provider,
         )
@@ -403,7 +413,7 @@ internal class FakeAgentBackend(
     private suspend fun createAsk(agentId: AgentId, request: BusinessRequests.CreateAsk) =
         requireAgent(agentId).let { agent ->
             agent.turnMutex.withLock {
-                if (agent.completed) rejectFakeRoute(AGENT_NOT_FOUND)
+                if (agent.completed) rejectFakeRoute(AGENT_COMPLETED)
                 if (requireSettings(agent).requestUserInputMode != RequestUserInputMode.AskUser) rejectFakeRoute(ASK_DISABLED)
                 agent.storage.createAskUser(request.arguments, deliveryMode = request.deliveryMode).also {
                     agent.updatedAt = it.createdAt
@@ -427,7 +437,9 @@ internal class FakeAgentBackend(
                 rejectFakeRoute(ASK_ALREADY_ANSWERED)
             }
             agent.admissions[request.commandId] = payload
-            if (answer.deliveryMode == AskUserDeliveryMode.SteerTurn && !agent.completed) {
+            if (agent.completed) agent.completionStatus = null
+            if (agent.parentAgentId == null && agent.archivedAt != null) agent.archivedAt = null
+            if (answer.deliveryMode == AskUserDeliveryMode.SteerTurn) {
                 val epoch = agent.storage.currentHead().revertClock
                 val steer = TurnControl.Steer(
                     request.commandId, epoch, listOf(StableAskUserEvent(askId, answer.questions, request.response)),
@@ -515,8 +527,15 @@ internal class FakeAgentBackend(
             if (agent.deleted) rejectFakeRoute(AGENT_NOT_FOUND)
             if (expectedInvocationId != null && expectedInvocationId != agent.invocationId) rejectFakeRoute(AGENT_NOT_FOUND)
             if (agent.alreadyAdmitted(command.commandId, command)) return@withLock TurnControlAccepted(command.commandId)
-            if (agent.completed) rejectFakeRoute(AGENT_COMPLETED)
             agent.admissions[command.commandId] = command
+            val interactive = command is TurnControl.Steer || command is TurnControl.Resume
+            if (interactive) {
+                val reopened = agent.completed
+                if (reopened) agent.completionStatus = null
+                val unarchived = agent.parentAgentId == null && agent.archivedAt != null
+                if (unarchived) agent.archivedAt = null
+                if (reopened || unarchived) invalidateGroup(agent, agent.storage.getWorkspace())
+            }
             val interrupt = command is TurnControl.Steer && command.events.isNotEmpty() &&
                 (command.targetEpoch == null || command.targetEpoch == agent.storage.currentHead().revertClock)
             queueLocked(agent, command, interrupt)

@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
@@ -19,6 +20,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantM
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableWebSearchCall
@@ -62,6 +64,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
@@ -401,5 +404,83 @@ val inMemoryKodexAgentStorageTest by testSuite {
         assertEquals(listOf(continuation), storage.getCommitExact(index, AgentCommitType.ContinuationTypes).map { it.commit })
         assertNull(storage.latestActiveContinuation(reverted.revertClock.value, index))
         assertNull(storage.latestActiveContinuation(frontier.revertClock.value, index))
+    }
+
+    test("frontierKind, hasPendingAsk, and lastErrorTurnClock track error, pending overlay, ask, revert, and import") {
+        val storage = storage()
+        assertEquals(ExecutionFrontierKind.Empty, storage.currentFrontierKind())
+        assertFalse(storage.hasPendingAsk())
+        assertNull(storage.lastErrorTurnClock())
+
+        val (_, turn1) = storage.beginTurn()
+        storage.append(turn1, userMessage("fail me"))
+        assertEquals(ExecutionFrontierKind.UserMessage, storage.currentFrontierKind())
+        assertNull(storage.lastErrorTurnClock())
+
+        val errorIndex = storage.append(StableError("boom"))
+        assertEquals(ExecutionFrontierKind.Error, storage.currentFrontierKind())
+        assertEquals(turn1.turnClock, storage.lastErrorTurnClock())
+
+        // Orthogonal writes preserve frontierKind and lastErrorTurnClock while tracking hasPendingAsk.
+        val ask = storage.createAskUser(questions, timestamp(10))
+        assertTrue(storage.hasPendingAsk())
+        assertEquals(ExecutionFrontierKind.Error, storage.currentFrontierKind())
+        assertEquals(turn1.turnClock, storage.lastErrorTurnClock())
+
+        storage.appendMessageCommit("progress note", timestamp(11))
+        assertEquals(ExecutionFrontierKind.Error, storage.currentFrontierKind())
+        assertEquals(turn1.turnClock, storage.lastErrorTurnClock())
+
+        storage.answerAskUser(ask.askId, answer, timestamp(12))
+        assertFalse(storage.hasPendingAsk())
+        assertEquals(ExecutionFrontierKind.Error, storage.currentFrontierKind())
+        assertEquals(turn1.turnClock, storage.lastErrorTurnClock())
+
+        // Adding pending over Error (pIdx > sIdx) leaves Error and clears lastErrorTurnClock.
+        val (_, turn2) = storage.beginTurn()
+        val orphan = pendingTool("orphan")
+        storage.addPendingIfAt(turn2.revertClock, turn2.turnClock, orphan, timestamp(13))
+        assertEquals(ExecutionFrontierKind.ToolPending, storage.currentFrontierKind())
+        assertNull(storage.lastErrorTurnClock())
+
+        // Clearing orphan pending without a completed tool re-exposes the old Error with null lastErrorTurnClock.
+        storage.settlePendingIfAt(turn2.revertClock, turn2.turnClock, orphan, completed = null, timestamp = timestamp(14))
+        assertEquals(ExecutionFrontierKind.Error, storage.currentFrontierKind())
+        assertNull(storage.lastErrorTurnClock())
+
+        // A new Error records the new turn clock, while revert and import clear it.
+        storage.append(StableError("boom again"))
+        assertEquals(turn2.turnClock, storage.lastErrorTurnClock())
+        val imported = InMemoryKodexAgentStorage.importCommits(AgentId(9), storage.getCommitsIn(0..storage.latestIndex()))
+        assertEquals(ExecutionFrontierKind.Error, imported.currentFrontierKind())
+        assertNull(imported.lastErrorTurnClock())
+
+        storage.revertTo(turn2.revertClock, turn2.turnClock, errorIndex)
+        assertEquals(ExecutionFrontierKind.Error, storage.currentFrontierKind())
+        assertNull(storage.lastErrorTurnClock())
+    }
+
+    test("StableError is rejected by commitInitial, settlePendingIfAt, and patchSettingsIfAt") {
+        val empty = InMemoryKodexAgentStorage.empty()
+        val head = empty.currentHead()
+        assertFailsWith<IllegalArgumentException> {
+            empty.commitInitial(head.revertClock, listOf(settings(), StableError("not initial")), timestamp(1))
+        }
+
+        val storage = storage()
+        val (_, turn) = storage.beginTurn()
+        val pending = pendingTool("p1")
+        storage.addPendingIfAt(turn.revertClock, turn.turnClock, pending, timestamp(2))
+        assertFailsWith<IllegalArgumentException> {
+            storage.settlePendingIfAt(
+                turn.revertClock, turn.turnClock, pending, completed = null, timestamp = timestamp(3),
+                trailingCommits = listOf(StableError("not settle")),
+            )
+        }
+        assertFailsWith<IllegalArgumentException> {
+            storage.patchSettingsIfAt(
+                turn.revertClock, turn.turnClock, trailingCommits = listOf(StableError("not patch")), timestamp = timestamp(4),
+            ) { it }
+        }
     }
 }

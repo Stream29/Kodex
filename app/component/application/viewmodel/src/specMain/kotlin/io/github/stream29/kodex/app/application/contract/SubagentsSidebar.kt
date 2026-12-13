@@ -1,8 +1,8 @@
 package io.github.stream29.kodex.app.application.contract
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
-
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionGroup
@@ -44,21 +44,22 @@ public sealed interface SubagentsSidebarState {
         public val agentId: AgentId,
         public val parent: SessionCatalogRow?,
         public val groups: List<TaskSessionGroup>,
-        public val showArchived: Boolean = true,
+        public val includeCompleted: Boolean = true,
         public val idleLimit: Int = 20,
         public val hiddenIdleCount: Int = 0,
         public val collapsedEnvironments: Set<TaskEnvironmentKey> = emptySet(),
         public val failure: Failed? = null,
+        public val selectedSessionLifecycle: SessionLifecycle = SessionLifecycle.Active,
     ) : SubagentsSidebarState
 }
 
 public interface SubagentsSidebarViewModel {
     public val state: StateFlow<SubagentsSidebarState>
     public val environments: Flow<List<EnvironmentDescriptor>>
-    public val showArchived: Flow<Boolean>
+    public val includeCompleted: Flow<Boolean>
     public fun setVisible(visible: Boolean)
     public fun retry()
-    public fun setShowArchived(enabled: Boolean)
+    public fun setIncludeCompleted(enabled: Boolean)
     public fun showMoreIdle()
     public fun showLessIdle()
     public fun toggleEnvironment(key: TaskEnvironmentKey)

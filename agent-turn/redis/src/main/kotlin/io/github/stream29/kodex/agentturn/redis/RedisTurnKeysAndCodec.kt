@@ -3,6 +3,7 @@ package io.github.stream29.kodex.agentturn.redis
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.agentturn.contract.TurnState
@@ -26,7 +27,11 @@ internal class RedisTurnKeys(
     fun turnKey(agentId: AgentId): String = "${agentPrefix(agentId)}:turn"
     fun controlsKey(agentId: AgentId): String = "${agentPrefix(agentId)}:controls"
     fun controlsVersionKey(agentId: AgentId): String = "${agentPrefix(agentId)}:controls_ver"
-    fun admissionKey(agentId: AgentId, commandId: String): String = "${agentPrefix(agentId)}:admission:$commandId"
+    fun admissionKey(
+        agentId: AgentId,
+        deduplicationScope: ControlDeduplicationScope,
+        commandId: String,
+    ): String = "${agentPrefix(agentId)}:admission:${deduplicationScope.wireName}:$commandId"
     fun wakeupQueuedKey(agentId: AgentId): String = "${agentPrefix(agentId)}:wakeup_queued"
     fun controlsChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:events:controls"
     fun turnChannel(agentId: AgentId): String = "${agentPrefix(agentId)}:events:turn"

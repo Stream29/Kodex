@@ -102,6 +102,7 @@ private class MosaicSessionGroupsRendererImpl(
         rows: List<SessionGroupRow>,
         title: String,
         showArchived: Boolean,
+        showArchivedLabel: String,
         showScheduled: Boolean,
         onShowArchived: (Boolean) -> Unit,
         onShowScheduled: ((Boolean) -> Unit)?,
@@ -123,6 +124,7 @@ private class MosaicSessionGroupsRendererImpl(
         val listState = rememberLazyListState()
         val panelMenuAnchor = rememberTuiPopupAnchor()
         val archived = rememberUpdatedState(showArchived)
+        val archivedLabel = rememberUpdatedState(showArchivedLabel)
         val scheduled = rememberUpdatedState(showScheduled)
         val toggleArchived = rememberUpdatedState(onShowArchived)
         val toggleScheduled = rememberUpdatedState(onShowScheduled)
@@ -159,7 +161,7 @@ private class MosaicSessionGroupsRendererImpl(
                 if (panelMenuAnchor.isPlaced) {
                     onOpenInteractiveOverlay()
                     pathHover = null
-                    archiveMenu = ArchiveMenu(panelMenuAnchor, archived, scheduled, toggleScheduled,
+                    archiveMenu = ArchiveMenu(panelMenuAnchor, archived, archivedLabel, scheduled, toggleScheduled,
                         { toggleArchived.value(!archived.value) })
                 }
             }
@@ -248,15 +250,17 @@ private class MosaicSessionGroupsRendererImpl(
                 onClick = { onToggleEnvironment(row.environmentId) },
             ) { isFocused, hovered, pressed ->
                 val showSpinner = !row.expanded && row.hasRunning
+                val showError = !row.expanded && row.hasError
+                val errorSuffix = if (showError) " [Error]" else ""
                 val countSuffix = if (row.expanded) "" else " (${row.directoryCount})"
                 val label = (if (row.expanded) "▾ " else "▸ ") + runningIndicatorLabel(
-                    name = row.title.visiblePathText() + statusSuffix + countSuffix,
+                    name = row.title.visiblePathText() + statusSuffix + errorSuffix + countSuffix,
                     running = showSpinner,
                     frame = if (showSpinner) runningFrame.value else "",
                 )
                 EllipsizedText(
                     value = label,
-                    color = if (isWarning) colors.error else colors.onSurfaceVariant,
+                    color = if (isWarning || showError) colors.error else colors.onSurfaceVariant,
                     textStyle = tuiInteractionTextStyle(
                         hovered = hovered, pressed = pressed, focused = isFocused,
                         interactionStyle = TuiInteractionStyle.PreserveColors,
@@ -296,14 +300,16 @@ private class MosaicSessionGroupsRendererImpl(
                 onClick = { onToggleTaskEnvironment(row.key) },
             ) { isFocused, hovered, pressed ->
                 val showSpinner = !row.expanded && row.hasRunning
+                val showError = !row.expanded && row.hasError
+                val errorSuffix = if (showError) " [Error]" else ""
                 val label = (if (row.expanded) "▾ " else "▸ ") + runningIndicatorLabel(
-                    name = row.title.visiblePathText() + statusSuffix + countSuffix,
+                    name = row.title.visiblePathText() + statusSuffix + errorSuffix + countSuffix,
                     running = showSpinner,
                     frame = if (showSpinner) runningFrame.value else "",
                 )
                 EllipsizedText(
                     value = label,
-                    color = if (isWarning) colors.error else colors.onSurfaceVariant,
+                    color = if (isWarning || showError) colors.error else colors.onSurfaceVariant,
                     textStyle = tuiInteractionTextStyle(
                         hovered = hovered, pressed = pressed, focused = isFocused,
                         interactionStyle = TuiInteractionStyle.PreserveColors,
@@ -360,8 +366,10 @@ private class MosaicSessionGroupsRendererImpl(
                 onClick = { onToggleGroup(row.key) },
             ) { isFocused, over, pressed ->
                 val showSpinner = !row.expanded && row.hasRunning
+                val showError = !row.expanded && row.hasError
+                val errorSuffix = if (showError) " [Error]" else ""
                 val title = (if (row.expanded) "▾ " else "▸ ") + runningIndicatorLabel(
-                    name = row.title.visiblePathText(),
+                    name = row.title.visiblePathText() + errorSuffix,
                     running = showSpinner,
                     frame = if (showSpinner) runningFrame.value else "",
                 )
@@ -371,7 +379,7 @@ private class MosaicSessionGroupsRendererImpl(
                     content = {
                         EllipsizedText(
                             value = title,
-                            color = colors.onSurface,
+                            color = if (showError) colors.error else colors.onSurface,
                             textStyle = tuiInteractionTextStyle(
                                 hovered = over, pressed = pressed, focused = isFocused,
                                 interactionStyle = TuiInteractionStyle.PreserveColors,
@@ -436,6 +444,7 @@ private class MosaicSessionGroupsRendererImpl(
         deleteEnabled: Boolean,
         onCopyId: ((AgentId) -> Unit)?,
         copyIdLabel: String,
+        onSetArchived: ((AgentId, Boolean) -> Unit)?,
         onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
     ) {
         val native = origin as MosaicCatalogOrigin
@@ -457,6 +466,7 @@ private class MosaicSessionGroupsRendererImpl(
                         deleteEnabled = deleteEnabled && canDelete.value(row.entry.rootAgentId),
                         onCopyId = onCopyId,
                         copyIdLabel = copyIdLabel,
+                        onSetArchived = onSetArchived,
                         onSetCompletion = onSetCompletion,
                     )
                 }
@@ -515,7 +525,7 @@ private class MosaicSessionGroupsRendererImpl(
                         onClick = {
                             if (groupMenu.isPlaced && dismissArchiveMenu(groupMenu)) groupMenu.onArchive()
                         },
-                    ) { Text((if (groupMenu.archived.value) "[x] " else "[ ] ") + "Show archived") }
+                    ) { Text((if (groupMenu.archived.value) "[x] " else "[ ] ") + groupMenu.archivedLabel.value) }
                     if (groupMenu.toggleSchedule.value != null) {
                         TuiPopupMenuItem(key = "show-scheduled", dismissOnClick = false, onClick = {
                             if (groupMenu.isPlaced && dismissArchiveMenu(groupMenu)) {
@@ -572,6 +582,7 @@ internal class HostOverlaySlot {
 private class ArchiveMenu(
     val anchor: TuiPopupAnchor,
     val archived: State<Boolean>,
+    val archivedLabel: State<String>,
     val scheduled: State<Boolean>,
     val toggleSchedule: State<((Boolean) -> Unit)?>,
     val onArchive: () -> Unit,

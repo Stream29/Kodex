@@ -14,6 +14,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.rpc.models.AgentCompletionReceipt
 import io.github.stream29.kodex.rpc.models.AgentControlStopRequest
 import io.github.stream29.kodex.rpc.models.AgentStateSnapshot
+import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.StreamingContentFrame
@@ -79,6 +80,8 @@ public interface StatelessSessionBusiness {
     public suspend fun spawnSession(request: SessionSpawnRequest): SessionSpawnResult
     public suspend fun forkAgent(agentId: AgentId): AgentId
     public suspend fun forkAgentHistory(agentId: AgentId, boundary: BusinessRequests.HistoryBoundary): AgentId
+    public suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt
+    public suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveReceipt
 
     /** Existing G87 invalidation signal for group, page, task, and subagent catalog queries. */
     public fun observeSessionCatalog(): Flow<Long>

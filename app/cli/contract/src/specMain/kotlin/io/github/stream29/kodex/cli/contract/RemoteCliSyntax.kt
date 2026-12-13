@@ -318,6 +318,14 @@ internal val remoteCliLeaves: List<CliLeaf> = listOf(
         rejectLegacySession()
         required("--agent", "--name")
     },
+    CliLeaf(SessionArchive, "Archive the specified root Session without stopping any running turn.", listOf(agent, legacySession)) {
+        rejectLegacySession()
+        required("--agent")
+    },
+    CliLeaf(SessionUnarchive, "Restore an archived root Session to active visibility.", listOf(agent, legacySession)) {
+        rejectLegacySession()
+        required("--agent")
+    },
     CliLeaf(SessionDelete, "Close and permanently delete the specified Session.", listOf(agent, legacySession)) {
         rejectLegacySession()
         required("--agent")

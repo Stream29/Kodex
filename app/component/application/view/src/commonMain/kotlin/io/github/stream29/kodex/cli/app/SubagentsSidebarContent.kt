@@ -29,7 +29,7 @@ public actual fun SubagentsSidebarContent(
     }
     val state by viewModel.state.collectAsState()
     val environments by viewModel.environments.collectAsState(initial = emptyList())
-    val showArchived by viewModel.showArchived.collectAsState(initial = true)
+    val includeCompleted by viewModel.includeCompleted.collectAsState(initial = true)
     val ready = state as? SubagentsSidebarState.Ready
     val rows = remember(state, environments) {
         when (val shown = state) {
@@ -59,8 +59,8 @@ public actual fun SubagentsSidebarContent(
         SessionCatalogPanel(
             title = "Subagents",
             rows = rows,
-            showArchived = showArchived,
-            onShowArchived = viewModel::setShowArchived,
+            showArchived = includeCompleted,
+            onShowArchived = viewModel::setIncludeCompleted,
             renderer = renderer,
             onFailure = onFailure,
             onOpen = { id ->
@@ -69,6 +69,8 @@ public actual fun SubagentsSidebarContent(
             onSetCompletion = { id, outcome ->
                 viewModel.currentReady(source)?.let { viewModel.setCompletion(it, id, outcome) }
             },
+            showArchivedLabel = "Show completed",
+            onSetArchived = null,
             onCopyId = onCopyId,
             copyIdLabel = "Copy agent ID",
             onToggleTaskEnvironment = viewModel::toggleEnvironment,

@@ -93,7 +93,7 @@ internal class T21bBackendFixture : AutoCloseable {
             ).ok()
             signal("start")
             ready()
-            assertEquals("8", sql("SELECT version FROM kodex.schema_version"))
+            assertEquals("9", sql("SELECT version FROM kodex.schema_version"))
             deviceToken = issueToken("frontend")
         } catch (failure: Throwable) {
             runCatching { close() }.exceptionOrNull()?.let(failure::addSuppressed)

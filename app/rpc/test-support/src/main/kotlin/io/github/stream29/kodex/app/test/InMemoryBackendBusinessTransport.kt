@@ -45,6 +45,7 @@ import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.AskAnswerRejected
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
+import io.github.stream29.kodex.utils.rpcexception.SessionHasSchedules
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -190,6 +191,8 @@ private fun InMemoryBusinessRouter.registerGlobalRoutes(
     unary(G.spawnSession) { _, body -> global.spawnSession(body) }
     unary(G.forkAgentHistory) { p, body -> global.forkAgentHistory(p.agentId, body.untilExclusive, body.expectedCacheNonce) }
     unary(G.deleteSession) { p, _ -> global.deleteSession(p.rootAgentId) }
+    unary(G.archiveSession) { p, _ -> global.archiveSession(p.rootAgentId) }
+    unary(G.unarchiveSession) { p, _ -> global.unarchiveSession(p.rootAgentId) }
 
     // Schedules
     unary(G.deleteSchedule) { _, body -> global.deleteSchedule(body.scheduleId) }
@@ -483,6 +486,7 @@ private fun classifyError(
         failure is AgentNotFound -> BusinessErrorCode.AGENT_NOT_FOUND to BusinessEffect.NotApplied
         failure is SessionNotFound -> BusinessErrorCode.SESSION_NOT_FOUND to BusinessEffect.NotApplied
         failure is SessionHasRunningSubagents -> BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS to BusinessEffect.NotApplied
+        failure is SessionHasSchedules -> BusinessErrorCode.SESSION_HAS_SCHEDULES to BusinessEffect.NotApplied
         failure is AgentCompleted -> BusinessErrorCode.AGENT_COMPLETED to BusinessEffect.NotApplied
         failure is CacheNonceMismatch -> BusinessErrorCode.CACHE_NONCE_MISMATCH to BusinessEffect.NotApplied
         failure is RevertClockMismatchException -> {

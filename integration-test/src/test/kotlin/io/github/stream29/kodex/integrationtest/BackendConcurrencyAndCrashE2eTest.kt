@@ -244,7 +244,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
         }
     }
 
-    test("two-stage spawn_terminal settles instant exit, WSS disconnect, timeout and Steer") {
+    test("two-stage spawn_terminal settles instant exit, offline kill tombstone, timeout and Steer") {
         T21bBackendFixture().use { f ->
             f.environment("terminal-env").running { env ->
                 ResponsesPeer().use { peer ->
@@ -334,9 +334,10 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     val disconnected = f.pending(agent, "disconnect-call", "spawn_terminal_await", parked = true)
                     env.stop(force = true)
                     val ref = disconnected.text("terminal_id")
+                    f.cli("terminal", "kill", "--", ref).ok()
                     f.finished(agent, "disconnect-done")
-                    assertEquals("disconnected", f.toolOutput(agent, CommandCommit, "disconnect-call").text("status"))
-                    assertTrue(f.admitted(agent, "terminal-exit:$ref"), "WSS disconnect must admit the owning agent's Steer")
+                    assertEquals("killed", f.toolOutput(agent, CommandCommit, "disconnect-call").text("status"))
+                    assertTrue(f.admitted(agent, "terminal-exit:$ref"), "Offline kill tombstone must admit the owning agent's Steer")
                     assertEquals(0, f.commits(agent, TerminalEvent, ref), "The result must consume its own terminal Steer")
                     assertEquals(0, f.outboxCount(agent))
                 }
@@ -463,7 +464,7 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
         }
     }
 
-    test("Stop and cancelling-worker crash remove ordinary ToolPending but preserve a legal await without inference") {
+    test("Stop and cancelling-worker crash settle all pending work into Error without inference") {
         T21bBackendFixture().use { f ->
             f.environment("stopping-env").running { env ->
                 ResponsesPeer().use { peer ->
@@ -491,16 +492,20 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                             } else {
                                 f.cli("agent", "stop", "--agent", "$agent").ok()
                                 eventually("first observation of NotActive after Stop") { true.takeUnless { f.hasLease(agent) } }
-                                assertEquals("await_pending", f.state(agent), "Stop must settle the ordinary tool before becoming idle")
+                                assertEquals("error", f.state(agent), "Stop must settle all pending work into Error before becoming idle")
                             }
                         }
                         if (crash) {
                             f.startBackend()
                             eventually("stop daemon reconnected") { true.takeIf { f.online(env.id) } }
-                            f.pending(agent, "$prompt-await", "await_event", parked = true)
+                            eventually("Cancelling recovery settled all pending work into Error") {
+                                true.takeIf { f.state(agent) == "error" && !f.hasLease(agent) }
+                            }
                         }
-                        assertEquals(listOf("$prompt-await"), f.snapshot(agent).records().map { it.text("call_id") })
-                        assertEquals(1, f.outboxCount(agent))
+                        assertEquals("error", f.state(agent))
+                        assertTrue(f.snapshot(agent).records().isEmpty())
+                        assertFalse(f.completed(agent))
+                        assertEquals(0, f.outboxCount(agent))
                         assertEquals(1, peer.calls(prompt), "Stop or Cancelling recovery must not infer")
                     }
                 }
@@ -606,7 +611,13 @@ val BackendConcurrencyAndCrashE2eTest by testSuite {
                     assertTrue(f.completed(child))
                     assertEquals(1, peer.calls(prompt))
 
-                    peer.script("route-b-submit", final("route-b-submitted"), final("route-b-resumed"))
+                    peer.script(
+                        "route-b-submit",
+                        final("route-b-submitted"),
+                        awaitTool("route-b-submit-park", 120),
+                        final("route-b-resumed"),
+                        awaitTool("route-b-resume-park", 120),
+                    )
                     f.submit(child, "route-b-submit")
                     f.finished(child, "route-b-submitted")
                     assertFalse(f.completed(child))
@@ -753,7 +764,7 @@ private fun T21bBackendFixture.askSnapshot(id: Int): List<JsonObject> =
         "ORDER BY commit_index DESC, ordinal DESC LIMIT 1"))
         .jsonArray.map { it.jsonObject }
 
-private fun T21bBackendFixture.completed(id: Int) = sql("SELECT completed FROM agents WHERE agent_id = $id") == "t"
+private fun T21bBackendFixture.completed(id: Int) = sql("SELECT completion_status IS NOT NULL FROM agents WHERE agent_id = $id") == "t"
 private fun T21bBackendFixture.answer(id: Int, ask: JsonObject) {
     cli("ask", "answer", "--agent", "$id", ask.int("ask_id").toString(), "--stdin", stdin = Answer).ok()
 }
@@ -786,8 +797,8 @@ private fun T21bBackendFixture.state(id: Int): String = snapshot(id).text("type"
 private fun T21bBackendFixture.turn(id: Int) =
     redis("GET", "$turnKeyPrefix:{$id}:turn").takeIf(String::isNotBlank)?.let(::json)
 private fun T21bBackendFixture.hasLease(id: Int) = turn(id) != null
-private fun T21bBackendFixture.admitted(id: Int, command: String) =
-    redis("EXISTS", "$turnKeyPrefix:{$id}:admission:$command") == "1"
+private fun T21bBackendFixture.admitted(id: Int, command: String, scope: String = "system") =
+    redis("EXISTS", "$turnKeyPrefix:{$id}:admission:$scope:$command") == "1"
 private fun JsonObject.phase() = this["phase"] as? JsonObject
 private fun JsonObject.stream() = phase()?.get("stream") as? JsonObject
 
@@ -834,7 +845,7 @@ private fun T21bBackendFixture.outboxCount(id: Int) =
     sql("SELECT count(*) FROM pg_wakeup_outbox WHERE agent_id = $id").toInt()
 
 private fun T21bBackendFixture.terminalStatus(ref: String) =
-    json(cli("terminal", "details", ref, timeoutSeconds = 8).ok()).text("status")
+    json(cli("terminal", "details", "--", ref, timeoutSeconds = 8).ok()).getValue("lifecycle").jsonObject.text("type")
 
 private fun T21bBackendFixture.awaitTerminal(ref: String, status: String) {
     eventually("terminal $ref becomes $status") { true.takeIf { terminalStatus(ref) == status } }
@@ -940,7 +951,7 @@ private fun T21bBackendFixture.spawnChild(peer: ResponsesPeer, parent: Int, labe
     peer.script("$label-parent-input", spawnTool("spawn-$label",
         "KODEX_BACKEND_URL=$baseUrl '$cliBin' agent spawn --name '$label' --message '$label-child-input'", 60),
         final("$label-parent-ready"), final("$label-first-notice"), final("$label-second-notice"), final("$label-third-notice"))
-    peer.script("$label-child-input", final("$label-child-ready"))
+    peer.script("$label-child-input", final("$label-child-ready"), awaitTool("park-$label-child", 120))
     submit(parent, "$label-parent-input")
     finished(parent, "$label-parent-ready")
     val child = sql("SELECT agent_id FROM agents WHERE parent_agent_id = $parent").toInt()

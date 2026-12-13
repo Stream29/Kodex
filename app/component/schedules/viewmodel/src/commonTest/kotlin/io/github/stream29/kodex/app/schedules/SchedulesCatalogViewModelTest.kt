@@ -37,49 +37,51 @@ class SchedulesCatalogViewModelTest {
         val viewer = backgroundScope.launch { vm.state.collect {} }
         runCurrent()
         assertFalse(vm.state.value.loading)
-        val root = entry(id = 9, root = 1).copy(environmentId = "dev", cwd = "/repo", sessionRunning = true, sessionHasPendingAsk = true)
+        val root = entry(id = 9, root = 1).copy(
+            environmentId = "dev", cwd = "/repo", sessionRunning = true, sessionHasPendingAsk = true, sessionHasError = true,
+        )
         val second = root.copy(record = root.record.copy(scheduleId = 2))
-        val archived = entry(id = 1, root = 2).copy(
+        val completed = entry(id = 1, root = 2).copy(
             environmentId = "other", cwd = "/repo", sessionCompletionStatus = AgentCompletionOutcome.Failure,
+            sessionHasError = true,
             createdAt = Instant.parse("2029-01-01T00:00:00Z"), updatedAt = Instant.parse("2030-02-03T00:00:00Z"),
         )
         val other = entry(id = 10, root = 11, sessionName = null).copy(environmentId = "dev", cwd = "/repo", environmentOnline = true)
-        port.snapshots.value = listOf(archived, other, root, second)
+        port.snapshots.value = listOf(completed, other, root, second)
         runCurrent()
-        val environment = vm.state.value.groups.single()
-        assertEquals("dev", environment.environmentId)
+        assertEquals(setOf("dev", "other"), vm.state.value.groups.map { it.environmentId }.toSet())
+        val environment = vm.state.value.groups.single { it.environmentId == "dev" }
         val directory = environment.directories.single()
         assertEquals("/repo", directory.cwd)
         val (builtIn, client) = directory.sessions
         assertEquals(listOf(root.rootAgentId, other.rootAgentId), directory.sessions.map { it.rootAgentId })
-        assertTrue(builtIn.running && builtIn.hasPendingAsk && builtIn.expanded)
+        assertTrue(builtIn.running && builtIn.hasPendingAsk && builtIn.hasError && builtIn.expanded)
         assertEquals(listOf(2L, 9L), builtIn.items.map { it.scheduleId })
         assertEquals(2, builtIn.scheduleCount)
         assertEquals("Session #11", client.title)
-        assertTrue(client.environmentOnline && client.expanded)
+        assertTrue(client.environmentOnline && client.expanded && !client.hasError)
         assertEquals(10L, client.items.single().scheduleId)
         vm.toggleSession(builtIn.rootAgentId)
-        vm.setShowArchived(true)
-        assertEquals(setOf("dev", "other"), vm.state.value.groups.map { it.environmentId }.toSet())
         val failed = vm.state.value.groups.single { it.environmentId == "other" }.directories.single().sessions.single()
         assertEquals(AgentCompletionOutcome.Failure, failed.completionStatus)
         assertEquals("Failed", failed.completionLabel)
-        assertEquals(archived.createdAt, failed.createdAt)
-        assertEquals(archived.updatedAt, failed.updatedAt)
-        vm.open(archived.rootAgentId)
-        assertEquals(archived.sessionCompletionStatus, actions.opened.single().completionStatus)
-        assertEquals(archived.createdAt, actions.opened.single().createdAt)
-        assertEquals(archived.updatedAt, actions.opened.single().updatedAt)
-        vm.setCompletion(archived.rootAgentId, null)
-        vm.setShowArchived(false)
-        assertFalse(vm.state.value.groups.single().directories.single().sessions.first().expanded)
+        assertTrue(failed.hasError)
+        assertEquals(completed.createdAt, failed.createdAt)
+        assertEquals(completed.updatedAt, failed.updatedAt)
+        vm.open(completed.rootAgentId)
+        assertEquals(completed.sessionCompletionStatus, actions.opened.single().completionStatus)
+        assertTrue(actions.opened.single().hasError)
+        assertEquals(completed.createdAt, actions.opened.single().createdAt)
+        assertEquals(completed.updatedAt, actions.opened.single().updatedAt)
+        vm.setCompletion(completed.rootAgentId, null)
+        assertFalse(vm.state.value.groups.single { it.environmentId == "dev" }.directories.single().sessions.first().expanded)
         vm.open(root.rootAgentId)
         vm.open(other.rootAgentId)
         vm.rename(other.rootAgentId)
         vm.setCompletion(root.rootAgentId, AgentCompletionOutcome.Failure)
         vm.requestDelete(root.rootAgentId) // Running rows cannot request deletion.
         vm.requestDelete(other.rootAgentId)
-        assertEquals(listOf("open" to archived.rootAgentId, "completion:null" to archived.rootAgentId,
+        assertEquals(listOf("open" to completed.rootAgentId, "completion:null" to completed.rootAgentId,
             "open" to root.rootAgentId, "open" to other.rootAgentId, "rename" to other.rootAgentId,
             "completion:Failure" to root.rootAgentId, "delete" to other.rootAgentId), actions.calls)
         viewer.cancel()
@@ -215,6 +217,9 @@ class SchedulesCatalogViewModelTest {
         val opened = mutableListOf<SessionCatalogRow>()
         override suspend fun open(row: SessionCatalogRow) { opened += row; calls += "open" to row.rootAgentId }
         override suspend fun rename(row: SessionCatalogRow) { calls += "rename" to row.rootAgentId }
+        override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) {
+            calls += "archive:$archived" to rootAgentId
+        }
         override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) {
             calls += "completion:$outcome" to agentId
         }

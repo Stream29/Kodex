@@ -54,8 +54,6 @@ internal fun ComposeSchedulesCatalog(
         CompositionLocalProvider(LocalSidebarFocusRestoreAllowed provides { dialog == null && mayRestore() }) {
         Column(Modifier.fillMaxSize().background(colors.surfaceContainerLow)) {
             SidebarCatalogHeader("Schedules", endInset) {
-                SidebarFilterOptions("Schedules options", fallback, restoration,
-                    listOf(SidebarFilter("Show archived", state.showArchived, actions::showArchived)))
                 if (onCollapse != null) {
                     ToolWindowIconButton("Collapse left sidebar", ToolWindowIcon.Collapse, onCollapse)
                 }
@@ -192,6 +190,7 @@ private fun ScheduleSessionRow(
                 session.completionLabel,
                 "Running".takeIf { session.running },
                 "Awaiting reply".takeIf { session.hasPendingAsk },
+                "Error".takeIf { session.hasError },
                 "Offline".takeUnless { session.environmentOnline },
             ).joinToString("; ")
         },
@@ -203,8 +202,14 @@ private fun ScheduleSessionRow(
         val count = session.scheduleCount.takeUnless { session.expanded }?.toString()
         SidebarSessionTitle(session.title, session.running, listOfNotNull(count, time).joinToString("  ").takeIf { it.isNotEmpty() })
         SidebarCompletionLabel(session.completionLabel, session.completionStatus)
-        SidebarSessionStatus(session.hasPendingAsk, false, offline = !session.environmentOnline,
-            modifier = Modifier.fillMaxWidth(), alignment = Alignment.End)
+        SidebarSessionStatus(
+            awaitingReply = session.hasPendingAsk,
+            archived = false,
+            error = session.hasError,
+            offline = !session.environmentOnline,
+            modifier = Modifier.fillMaxWidth(),
+            alignment = Alignment.End,
+        )
     }
     menu?.let { opening ->
         val projection = actions.sessionMenu(session, environmentName)

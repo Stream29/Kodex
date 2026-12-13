@@ -29,6 +29,7 @@ public actual fun SessionGroupsContent(
     SessionCatalogPanel(
         "Sessions", remember(state, focus, environments) { state.rows(focus, environments) },
         state.showArchived, viewModel::setShowArchived, renderer, onFailure, viewModel::open, viewModel::setCompletion,
+        onSetArchived = viewModel::setArchived,
         showScheduled = state.showScheduled, onShowScheduled = viewModel::setShowScheduled,
         onRename = viewModel::rename, onDelete = viewModel::requestDelete, onCopyId = onCopyId,
         newSession = viewModel::requestNewSession,
@@ -53,6 +54,8 @@ public actual fun SessionCatalogPanel(
     onFailure: (Throwable) -> Unit,
     onOpen: suspend (AgentId) -> Unit,
     onSetCompletion: suspend (AgentId, AgentCompletionOutcome?) -> Unit,
+    showArchivedLabel: String,
+    onSetArchived: (suspend (AgentId, Boolean) -> Unit)?,
     showScheduled: Boolean,
     onShowScheduled: ((Boolean) -> Unit)?,
     onRename: (suspend (AgentId) -> Unit)?,
@@ -81,7 +84,7 @@ public actual fun SessionCatalogPanel(
         }
     }
     renderer.Panel(
-        rows, title, showArchived, showScheduled, onShowArchived, onShowScheduled,
+        rows, title, showArchived, showArchivedLabel, showScheduled, onShowArchived, onShowScheduled,
         newSession?.let { action -> { runCommand { action(null, null) } } },
         onToggleGroup, { key -> runCommand { newSession?.invoke(key.environmentId, key.cwd) } },
         onLimit,
@@ -107,6 +110,9 @@ public actual fun SessionCatalogPanel(
                 deleteEnabled = canDeleteSession(row.entry.running),
                 onCopyId = onCopyId?.let { copy -> { id -> if (id == row.entry.rootAgentId) consume { copy(it) } } },
                 copyIdLabel = copyIdLabel,
+                onSetArchived = onSetArchived?.let { action ->
+                    { id, archived -> if (id == row.entry.rootAgentId) consume { action(it, archived) } }
+                },
                 onSetCompletion = { id, outcome ->
                     if (id == row.entry.rootAgentId) consume { onSetCompletion(it, outcome) }
                 },

@@ -1,6 +1,7 @@
 package io.github.stream29.kodex.agentstorage.postgres
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.openai.jsoncodec.OpenAiJsonCodec
 import org.jetbrains.exposed.v1.core.Column
 import org.jetbrains.exposed.v1.core.ColumnType
@@ -64,6 +65,9 @@ public object AgentsTable : Table("agents") {
     public val completionStatus: Column<String?> = text("completion_status").nullable()
     public val cacheNonce: Column<Long> = long("cache_nonce").default(1L)
     public val turnClock: Column<Long> = long("turn_clock").default(0L)
+    public val frontierKind: Column<String> = text("frontier_kind").default(ExecutionFrontierKind.Empty.wireName)
+    public val lastErrorTurnClock: Column<Long?> = long("last_error_turn_clock").nullable()
+    public val hasPendingAsk: Column<Boolean> = bool("has_pending_ask").default(false)
     public val cwdEnvironment: Column<String> = text("cwd_environment")
     public val cwdPath: Column<String> = text("cwd_path")
     public val providerConfig: Column<AgentProviderConfig> = registerColumn("provider_config", AgentProviderConfigColumnType())
@@ -92,7 +96,10 @@ public object SessionCatalogViewTable : Table("session_catalog_view") {
     public val cwdPath: Column<String> = text("cwd_path")
     public val providerConfig: Column<AgentProviderConfig> = registerColumn("provider_config", AgentProviderConfigColumnType())
     public val name: Column<String?> = text("name").nullable()
+    public val archivedAt: Column<Instant?> = instantWithTimeZone("archived_at").nullable()
+    public val sessionLifecycle: Column<String> = text("session_lifecycle")
     public val completionStatus: Column<String?> = text("completion_status").nullable()
+    public val frontierIsError: Column<Boolean> = bool("frontier_is_error")
     public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()
     public val updatedAt: Column<Instant?> = instantWithTimeZone("updated_at").nullable()
 }
@@ -103,6 +110,7 @@ public object SessionsTable : Table("sessions") {
     public val cwdEnvironment: Column<String> = text("cwd_environment")
     public val cwdPath: Column<String> = text("cwd_path")
     public val name: Column<String?> = text("name").nullable()
+    public val archivedAt: Column<Instant?> = instantWithTimeZone("archived_at").nullable()
     public val createdAt: Column<Instant?> = instantWithTimeZone("created_at").nullable()
     public val updatedAt: Column<Instant?> = instantWithTimeZone("updated_at").nullable()
     public val manuallyRenamed: Column<Boolean> = bool("manually_renamed").default(false)

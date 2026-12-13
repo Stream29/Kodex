@@ -147,7 +147,7 @@ val httpFrontendAcpTest by testSuite {
             val observeTasks = launch { tasks.observeTasks { throw it } }
             try {
                 assertTrue(sessions.state.first { it.groups != null }.groups.orEmpty().isEmpty())
-                assertEquals(4, tasks.state.first { it.groups != null }.groups?.size)
+                assertEquals(5, tasks.state.first { it.groups != null }.groups?.size)
                 val directory = root.openWorkingDirectoryPopup(root.newSession)
                 val picker = assertIs<WorkspaceDirectoryViewModel>(directory.viewModel)
                 assertTrue(picker.environments.value.isEmpty())

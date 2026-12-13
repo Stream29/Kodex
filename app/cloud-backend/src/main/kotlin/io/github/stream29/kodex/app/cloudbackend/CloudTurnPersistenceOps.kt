@@ -4,19 +4,23 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentsession.contract.KodexAgentSession
 import io.github.stream29.kodex.agentsession.contract.KodexSessionRepository
 import io.github.stream29.kodex.agentsession.postgres.PostgresKodexSessionRepository
-import io.github.stream29.kodex.agentstate.contract.AgentState
-import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.decodePayloadJson
+import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
-import io.github.stream29.kodex.agentstorage.postgres.PostgresAgentStorage
 import io.github.stream29.kodex.agentstorage.postgres.PostgresDatabase
 import io.github.stream29.kodex.agentstorage.postgres.correlatedLatestCommitIndexExpression
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.WakeupOutboxEntry
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
@@ -34,47 +38,80 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.select
+import java.sql.Connection
 
 private val turnPersistenceLogger = KotlinLogging.logger {}
+private val NonMainTrackWireTypes: Array<String> = AgentCommitType.NonMainTrackTypes.map { it.wireName }.toTypedArray()
 
-/** Relay both transactional outbox payloads into the existing idempotent turn queue. */
+private data class AgentOutboxPrecheckRow(
+    val completionStatus: String?,
+    val cacheNonce: Long,
+    val frontierKind: ExecutionFrontierKind,
+)
+
+/**
+ * Relay transactional outbox payloads into the idempotent Turn queue using the caller's already-held
+ * JDBC [connection] for pre-checks so single-connection pools can never deadlock on nested borrows.
+ */
 internal suspend fun deliverCloudEventWakeup(
+    connection: Connection,
     entry: WakeupOutboxEntry,
     turnStore: TurnStore,
-    sessions: KodexSessionRepository,
 ) {
     val control = TurnControlJson.decodeFromJsonElement(TurnControl.serializer(), entry.payload)
-    if (control is TurnControl.AwaitTimeout) {
-        val epoch = control.targetEpoch
-        val storage = sessions.getAgentStorage(entry.agentId) ?: return
-        val pending = try {
-            val frontier = storage.currentMainTrackFrontier()
-            if (frontier.revertClock != epoch) return
-            when (val phase = storage.getStateAt(epoch, frontier.mainTrackIndex)) {
-                is AgentState.AwaitPending -> phase.events
-                is AgentState.ToolPending -> phase.events.filterIsInstance<io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord>()
-                else -> return
-            }
-        } catch (_: io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException) {
-            return
-        } catch (_: NoSuchElementException) {
-            return
-        }
-        if (pending.none { it.callId == control.callId }) return
-    }
     check(control.commandId == entry.commandId) { "Outbox control identity does not match its row." }
-    val backgroundWakeup = when (control) {
+    val row = connection.prepareStatement(
+        """
+        SELECT completion_status, cache_nonce, frontier_kind
+        FROM agents
+        WHERE agent_id = ?
+        """.trimIndent(),
+    ).use { statement ->
+        statement.setInt(1, entry.agentId.value)
+        statement.executeQuery().use { rs ->
+            if (!rs.next()) return
+            AgentOutboxPrecheckRow(
+                completionStatus = rs.getString(1),
+                cacheNonce = rs.getLong(2),
+                frontierKind = ExecutionFrontierKind.fromWireName(rs.getString(3)),
+            )
+        }
+    }
+    if (control is TurnControl.AwaitTimeout) {
+        if (row.completionStatus != null) return
+        val epoch = control.targetEpoch
+        if (row.cacheNonce != epoch.value) return
+        if (row.frontierKind != ExecutionFrontierKind.AwaitPending &&
+            row.frontierKind != ExecutionFrontierKind.ToolPending
+        ) return
+        val latestUnstableJson = connection.prepareStatement(
+            """
+            SELECT payload_json
+            FROM agent_commits
+            WHERE agent_id = ? AND type = ?
+            ORDER BY commit_index DESC, ordinal DESC
+            LIMIT 1
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setInt(1, entry.agentId.value)
+            statement.setString(2, AgentCommitType.UnstableSnapshot.wireName)
+            statement.executeQuery().use { rs -> if (rs.next()) rs.getString(1) else null }
+        } ?: return
+        val snapshot = AgentCommitType.UnstableSnapshot.decodePayloadJson(latestUnstableJson) as UnstableSnapshot
+        val hasTargetAwait = snapshot.events.any { it is PendingAwaitRecord && it.callId == control.callId }
+        if (!hasTargetAwait) return
+    }
+    val requiresOpenAgent = when (control) {
         is TurnControl.ClearPending -> false // Completion cleanup must reach even an already completed Agent.
         is TurnControl.AwaitTimeout -> true
-        is TurnControl.Steer -> control.events.any { it is StableTerminalExitedEvent || it is StableSubagentCompletedEvent }
+        is TurnControl.Steer -> control.events.any { event ->
+            event !is StableUserMessage && event !is StableScheduleEvent
+        }
         else -> false
     }
-    if (backgroundWakeup) {
-        // A normal return acknowledges the row, including when its target is gone or completed.
-        val target = sessions.getAgentRecord(entry.agentId) ?: return
-        if (target.completionStatus != null) return
-    }
-    check(turnStore.enqueueControl(entry.agentId, control) == ControlAdmission.Accepted) {
+    if (requiresOpenAgent && row.completionStatus != null) return
+    val admission = turnStore.enqueueControl(entry.agentId, control, ControlDeduplicationScope.System)
+    check(admission.isAccepted) {
         "Conflicting wakeup outbox command ${entry.commandId}."
     }
 }
@@ -98,28 +135,72 @@ internal suspend fun readCloudAgentFrontier(
 }
 
 /**
- * Performs a pure-read inspection of [agentId] directly against PostgreSQL without opening or
- * loading a resident session into memory. Returns `null` if [agentId] does not exist.
+ * Performs a pure-read inspection of [agentId] directly against PostgreSQL using materialized
+ * `agents.frontier_kind` and `agents.last_error_turn_clock` without loading a resident session.
+ * Returns `null` if [agentId] does not exist.
  */
 public suspend fun inspectPostgresAgentSnapshot(
     database: PostgresDatabase,
     agentId: AgentId,
     dispatcher: CoroutineDispatcher = database.ioDispatcher,
-): TurnAgentSnapshot? {
-    val (storage, frontier) = try {
-        val storage = PostgresAgentStorage.open(database = database, agentId = agentId, dispatcher = dispatcher)
-        storage to storage.currentMainTrackFrontier()
-    } catch (_: NoSuchElementException) {
-        return null
+): TurnAgentSnapshot? = database.suspendTransaction(dispatcher) {
+    val jdbc = connection.connection as Connection
+    val nonMainTrack = jdbc.createArrayOf("text", NonMainTrackWireTypes)
+    try {
+        jdbc.prepareStatement(
+            """
+            SELECT a.cache_nonce,
+                   a.turn_clock,
+                   a.frontier_kind,
+                   a.last_error_turn_clock,
+                   (
+                       SELECT max(c.commit_index)
+                       FROM agent_commits c
+                       WHERE c.agent_id = a.agent_id
+                         AND NOT (c.type = ANY(?))
+                   ) AS main_track_index
+            FROM agents a
+            WHERE a.agent_id = ?
+            """.trimIndent(),
+        ).use { statement ->
+            statement.setArray(1, nonMainTrack)
+            statement.setInt(2, agentId.value)
+            statement.executeQuery().use { rows ->
+                if (!rows.next()) return@suspendTransaction null
+                val cacheNonce = RevertClock(rows.getLong(1))
+                val turnClock = TurnClock(rows.getLong(2))
+                val frontierKind = ExecutionFrontierKind.fromWireName(rows.getString(3))
+                val rawErrorClock = rows.getLong(4)
+                val lastErrorTurnClock = if (rows.wasNull()) null else TurnClock(rawErrorClock)
+                val rawMainIndex = rows.getInt(5)
+                val mainTrackIndex = if (rows.wasNull()) -1 else rawMainIndex
+                val frontier = MainTrackFrontier(cacheNonce, turnClock, mainTrackIndex)
+                val phase = when (frontierKind) {
+                    ExecutionFrontierKind.Empty,
+                    ExecutionFrontierKind.AssistantFinal,
+                    ExecutionFrontierKind.AwaitPending,
+                    ExecutionFrontierKind.Compacted,
+                    ExecutionFrontierKind.Error,
+                    -> WatchdogAgentPhase.Parked
+
+                    ExecutionFrontierKind.ToolPending -> WatchdogAgentPhase.ToolPending
+
+                    ExecutionFrontierKind.UserMessage,
+                    ExecutionFrontierKind.AssistantCommentary,
+                    ExecutionFrontierKind.ToolCompleted,
+                    -> WatchdogAgentPhase.NeedsResume
+                }
+                TurnAgentSnapshot(
+                    frontier = frontier,
+                    phase = phase,
+                    isError = frontierKind.isError,
+                    lastErrorTurnClock = lastErrorTurnClock,
+                )
+            }
+        }
+    } finally {
+        nonMainTrack.free()
     }
-    val state = storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex)
-    val phase = when (state) {
-        AgentState.Empty, AgentState.AssistantFinal, is AgentState.AwaitPending, AgentState.Compacted,
-        AgentState.Error -> WatchdogAgentPhase.Parked
-        is AgentState.ToolPending -> WatchdogAgentPhase.ToolPending
-        AgentState.UserMessage, AgentState.AssistantCommentary, AgentState.ToolCompleted -> WatchdogAgentPhase.NeedsResume
-    }
-    return TurnAgentSnapshot(frontier, phase, isError = state == AgentState.Error)
 }
 
 internal suspend fun handleCloudTurnWakeup(

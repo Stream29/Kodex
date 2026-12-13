@@ -46,8 +46,8 @@ val offscreenSubagentsSidebarTest by testSuite(compartment = { TestCompartment.R
         val child = AgentId(2)
         val rawEnvironment = "opaque-subagent-environment"
         val row = catalogFixtureRow(child, "Work #2", rawEnvironment).copy(cwd = "/repo", isChild = true)
-        val failed = catalogFixtureRow(AgentId(3), "Previous work", rawEnvironment, archived = true)
-            .copy(isChild = true, completionStatus = AgentCompletionOutcome.Failure)
+        val failed = catalogFixtureRow(AgentId(3), "Previous work", rawEnvironment)
+            .copy(isChild = true, completionStatus = AgentCompletionOutcome.Failure, hasError = true)
         val initial = SubagentsSidebarState.Ready(root, null, listOf(TaskSessionGroup(TaskSessionStatus.Idle, listOf(row, failed))),
             hiddenIdleCount = 30)
         val clipboard = mutableListOf<String>()
@@ -72,13 +72,13 @@ val offscreenSubagentsSidebarTest by testSuite(compartment = { TestCompartment.R
         val vm = object : SubagentsSidebarViewModel {
             override val state = sidebarState
             override val environments = emptyFlow<List<EnvironmentDescriptor>>()
-            override val showArchived = MutableStateFlow(true)
+            override val includeCompleted = MutableStateFlow(true)
             var visible = false
             override fun setVisible(visible: Boolean) { this.visible = visible }
             override fun retry() { state.value = initial }
-            override fun setShowArchived(enabled: Boolean) {
-                showArchived.value = enabled
-                state.value = initial.copy(showArchived = enabled,
+            override fun setIncludeCompleted(enabled: Boolean) {
+                includeCompleted.value = enabled
+                state.value = initial.copy(includeCompleted = enabled,
                     groups = listOf(TaskSessionGroup(TaskSessionStatus.Idle, if (enabled) listOf(row, failed) else listOf(row))))
             }
             override fun showMoreIdle() { updatePage(45, 5) }
@@ -131,9 +131,9 @@ val offscreenSubagentsSidebarTest by testSuite(compartment = { TestCompartment.R
             scene.settle { scene.hasText("Retry") && scene.hasText("Could not load subagents: catalog unavailable") }
             assertTrue(vm.visible)
             scene.click("Retry")
-            scene.settle { scene.hasText("Work #2") && scene.hasText("Failed") && scene.hasText("Show more (30)") }
+            scene.settle { scene.hasText("Work #2") && scene.hasText("Failed") && scene.hasText("Error") && scene.hasText("Show more (30)") }
             assertTrue(scene.hasText("Idle") && scene.hasText("Unknown"))
-            assertFalse(scene.hasText("Actions"))
+            assertFalse(scene.hasText("Actions") || scene.hasText("Archived"))
             val layouts = mutableListOf<TextLayoutResult>()
             val getLayout = assertNotNull(scene.text("Failed").config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)
             assertTrue(getLayout(layouts))
@@ -147,7 +147,8 @@ val offscreenSubagentsSidebarTest by testSuite(compartment = { TestCompartment.R
             scene.contextText("Work #2")
             scene.settle { scene.overlayTextFocused("Copy agent ID") && scene.hasText("Editor obscured") }
             assertTrue(scene.hasText("Agent #2") && scene.hasText("Environment: Unknown"))
-            assertFalse(scene.hasText("Rename") || scene.hasText("Delete") || scene.hasText(rawEnvironment))
+            assertFalse(scene.hasText("Rename") || scene.hasText("Archive") || scene.hasText("Unarchive") ||
+                scene.hasText("Delete") || scene.hasText(rawEnvironment))
             scene.key(Key.MoveEnd)
             scene.settle { scene.overlayTextFocused("Complete as failed") }
             scene.key(Key.DirectionUp)
@@ -173,9 +174,10 @@ val offscreenSubagentsSidebarTest by testSuite(compartment = { TestCompartment.R
             }
             scene.clickDescription("Open menu for Previous work")
             scene.settle { scene.hasText("Reopen") && !scene.hasText("Complete as successful") }
+            assertFalse(scene.hasText("Archive") || scene.hasText("Unarchive"))
             scene.escape()
             scene.settle { scene.overlayTextFocused("Previous work") }
-            scene.toggleCatalogFilter("Subagents", "Show archived")
+            scene.toggleCatalogFilter("Subagents", "Show completed")
             scene.settle { scene.hasText("Work #2") && !scene.hasText("Previous work") }
             scene.click("Work #2")
             scene.settle { scene.hasText("← Main") && scene.hasText("No subagents") }

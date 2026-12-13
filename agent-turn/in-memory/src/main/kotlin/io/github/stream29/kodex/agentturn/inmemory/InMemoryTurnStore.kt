@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlClaim
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
@@ -96,6 +97,24 @@ private class AgentSlot {
         return true
     }
 
+    fun tryPopFailTurnHead(claim: ControlClaim): Boolean {
+        if (version != claim.version) return false
+        val head = controls.firstOrNull() as? TurnControl.FailTurn ?: return false
+        if (head.commandId != claim.control.commandId) return false
+        controls.removeAt(0)
+        return true
+    }
+
+    fun popLeadingFailTurns(): Boolean {
+        var popped = false
+        while (controls.firstOrNull() is TurnControl.FailTurn) {
+            controls.removeAt(0)
+            popped = true
+        }
+        if (popped) controlsChanged()
+        return popped
+    }
+
     fun controlsChanged() {
         version++
         if (queues.isObserved) queues.publish(snapshot())
@@ -109,7 +128,11 @@ private class AgentSlot {
     }
 }
 
-private data class AdmissionKey(val agentId: AgentId, val commandId: String)
+private data class AdmissionKey(
+    val agentId: AgentId,
+    val scope: ControlDeduplicationScope,
+    val commandId: String,
+)
 private data class Admission(val key: AdmissionKey, val fingerprint: String, val expiresAt: Long)
 
 /** Process-local implementation of the [TurnStore] atomic operations. */
@@ -189,12 +212,15 @@ public class InMemoryTurnStore(
             val now = nowMs()
             val state = requireLease(agentId, leaseId, now)
             val slot = agents.getValue(agentId)
+            if (state.phase == TurnPhase.Cancelling) {
+                slot.popLeadingFailTurns()
+            }
             slot.active = null
-            val wake = if (state.phase != TurnPhase.Cancelling && slot.controls.isNotEmpty()) {
+            disarm(agentId, slot)
+            val wake = if (slot.controls.isNotEmpty()) {
                 watchdog[agentId] = now + claimTtlMs
                 slot.requestWakeup(now)
             } else {
-                watchdog.remove(agentId)
                 false
             }
             slot.states.publish(TurnState.NotActive)
@@ -245,26 +271,35 @@ public class InMemoryTurnStore(
         StopResult.Requested
     }
 
-    override suspend fun enqueueControl(agentId: AgentId, control: TurnControl): ControlAdmission {
+    override suspend fun enqueueControl(
+        agentId: AgentId,
+        control: TurnControl,
+        deduplicationScope: ControlDeduplicationScope,
+    ): ControlAdmission {
         val fingerprint = fingerprint(control)
         val (result, wake) = access {
             val now = nowMs()
             val slot = slotFor(agentId)
-            val added = appendUnseen(agentId, slot, control, fingerprint, now)
-            if (added == AdmissionResult.Conflict) return@access ControlAdmission.PayloadConflict to false
-            // A physically present expired lease still belongs to Watchdog recovery, not to an
-            // idle queue. Keep its due score and state intact until claim or replacement.
-            val wake = if (slot.active == null && slot.controls.isNotEmpty()) {
-                if (slot.claim != null || agentId !in watchdog) {
-                    slot.claim = null
-                    watchdog[agentId] = now + claimTtlMs
+            when (appendUnseen(agentId, deduplicationScope, slot, control, fingerprint, now)) {
+                AdmissionResult.Conflict -> ControlAdmission.PayloadConflict to false
+                AdmissionResult.Duplicate -> ControlAdmission.AlreadyAccepted to false
+                AdmissionResult.Appended -> {
+                    // Preserve an unclaimed expired lease's recovery obligation, and preserve a
+                    // claimed Cancelling lease so Watchdog can finish Stop reconciliation.
+                    val stoppedClaim = slot.claim?.expiredTurn?.phase == TurnPhase.Cancelling
+                    val wake = if (slot.active == null && !stoppedClaim && slot.controls.isNotEmpty()) {
+                        if (slot.claim != null || agentId !in watchdog) {
+                            slot.claim = null
+                            watchdog[agentId] = now + claimTtlMs
+                        }
+                        slot.requestWakeup(now)
+                    } else {
+                        false
+                    }
+                    slot.controlsChanged()
+                    ControlAdmission.Accepted to wake
                 }
-                slot.requestWakeup(now)
-            } else {
-                false
             }
-            if (added == AdmissionResult.Appended) slot.controlsChanged()
-            ControlAdmission.Accepted to wake
         }
         if (wake) onWakeup?.invoke(agentId)
         return result
@@ -280,13 +315,14 @@ public class InMemoryTurnStore(
 
     private fun appendUnseen(
         agentId: AgentId,
+        deduplicationScope: ControlDeduplicationScope,
         slot: AgentSlot,
         control: TurnControl,
         fingerprint: String,
         now: Long,
     ): AdmissionResult {
         expireAdmissions(now)
-        val key = AdmissionKey(agentId, control.commandId)
+        val key = AdmissionKey(agentId, deduplicationScope, control.commandId)
         admissions[key]?.let {
             return if (it.fingerprint == fingerprint) AdmissionResult.Duplicate else AdmissionResult.Conflict
         }
@@ -315,6 +351,20 @@ public class InMemoryTurnStore(
     override suspend fun dequeueHead(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean = access {
         requireRunningLease(agentId, leaseId)
         agents.getValue(agentId).dequeueHead(claim)
+    }
+
+    override suspend fun dequeueFailTurn(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean = access {
+        val state = requireLease(agentId, leaseId, nowMs())
+        if (claim.control !is TurnControl.FailTurn || claim.selection != ControlSelection.Head) return@access false
+        val slot = agents.getValue(agentId)
+        if (!slot.tryPopFailTurnHead(claim)) return@access false
+        if (state.phase != TurnPhase.Cancelling) {
+            val cancelling = state.copy(phase = TurnPhase.Cancelling)
+            slot.active = cancelling
+            slot.states.publish(cancelling)
+        }
+        slot.controlsChanged()
+        true
     }
 
     override suspend fun listControlsWithVersion(agentId: AgentId): ControlsSnapshot =
@@ -418,7 +468,8 @@ public class InMemoryTurnStore(
             val now = nowMs()
             val slot = claimedSlot(entry, now) ?: return false
             val stopped = entry.expiredTurn?.phase == TurnPhase.Cancelling
-            if (stopped && recovery !is TurnControl.FailTurn) return false
+            if (stopped && recovery != null && recovery !is TurnControl.FailTurn) return false
+            if (stopped && recovery == null) slot.popLeadingFailTurns()
             val covered = when (recovery) {
                 null -> false
                 is TurnControl.Resume -> slot.controls.any {
@@ -434,8 +485,9 @@ public class InMemoryTurnStore(
                 else -> return false
             }
             val added = recovery != null && !covered &&
-                    appendUnseen(entry.agentId, slot, recovery, fingerprint(recovery), now) == AdmissionResult.Appended
-            if (stopped && !covered && !added) return false
+                    appendUnseen(entry.agentId, ControlDeduplicationScope.System, slot, recovery, fingerprint(recovery), now) ==
+                    AdmissionResult.Appended
+            if (stopped && recovery != null && !covered && !added) return false
             if (slot.controls.isEmpty()) return false
             val wake = slot.requestWakeup(now)
             if (added) slot.controlsChanged()
@@ -447,7 +499,7 @@ public class InMemoryTurnStore(
 
     override suspend fun removeWatchdogIfClaimed(entry: WatchdogEntry): Boolean = access {
         val slot = claimedSlot(entry, nowMs()) ?: return@access false
-        if (slot.controls.isNotEmpty() && entry.expiredTurn?.phase != TurnPhase.Cancelling) return@access false
+        if (slot.controls.isNotEmpty()) return@access false
         disarm(entry.agentId, slot)
         true
     }
@@ -464,6 +516,7 @@ public class InMemoryTurnStore(
 
     private fun disarm(agentId: AgentId, slot: AgentSlot) {
         slot.claim = null
+        slot.wakeupUntil = null
         watchdog.remove(agentId)
     }
 

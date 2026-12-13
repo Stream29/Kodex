@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
@@ -25,6 +26,7 @@ import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.Notification
+import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.OAuthChallenge
 import io.github.stream29.kodex.rpc.models.OAuthTarget
 import io.github.stream29.kodex.rpc.models.OAuthAuthorization
@@ -89,6 +91,8 @@ val rpcWireSerializersTest by testSuite {
         checkLookup<OsPlatform>(OsPlatform.serializer())
         checkLookup<SessionGroupSummary>(SessionGroupSummary.serializer())
         checkLookup<SessionGroupPage>(SessionGroupPage.serializer())
+        checkLookup<SessionLifecycle>(SessionLifecycle.serializer())
+        checkLookup<SessionArchiveReceipt>(SessionArchiveReceipt.serializer())
     }
 
     test("runtime interface lookup preserves the original authentication wire bytes") {

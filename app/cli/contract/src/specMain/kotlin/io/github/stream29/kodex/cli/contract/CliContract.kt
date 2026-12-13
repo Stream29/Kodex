@@ -121,6 +121,8 @@ public enum class CliCommandId(public val namespace: CliNamespace, vararg words:
     SessionList("session", "list"),
     SessionSpawn("session", "spawn"),
     SessionRename("session", "rename"),
+    SessionArchive("session", "archive"),
+    SessionUnarchive("session", "unarchive"),
     SessionDelete("session", "delete"),
     SettingsGet("settings", "get"),
     SettingsSet("settings", "set"),

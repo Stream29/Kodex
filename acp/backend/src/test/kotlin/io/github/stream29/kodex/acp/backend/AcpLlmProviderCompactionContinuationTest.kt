@@ -64,7 +64,10 @@ class AcpLlmProviderCompactionContinuationTest {
             val batch = host.storage.getCommitsIn(index..index, AgentCommitType.All).map { it.commit }
             assertEquals(LlmRequestMeta.Compaction(42), batch.filterIsInstance<LlmRequestMeta>().single())
             assertEquals(
-                StableContinuation(ContinuationCursor.Acp("acp", host.settings().cwd, "ext-existing"), host.storage.cacheNonce()),
+                StableContinuation(
+                    ContinuationCursor.Acp("acp", host.settings().cwd, "ext-existing", lastDispatchedCommitIndex = 0),
+                    host.storage.cacheNonce(),
+                ),
                 batch.filterIsInstance<StableContinuation>().single(),
             )
             assertEquals(1L, batch.filterIsInstance<KodexAgentSettings>().single().windowNumber)

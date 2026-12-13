@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
 import io.github.stream29.kodex.agentsession.contract.RunningSubagentsPreventDeletion
+import io.github.stream29.kodex.agentsession.contract.SchedulesPreventArchiving
 import io.github.stream29.kodex.agentsession.test.TestDaemonId
 import io.github.stream29.kodex.agentsession.test.testKodexAgentDependencies
 import io.github.stream29.kodex.agentstate.contract.AgentState
@@ -17,12 +18,15 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionO
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAwaitEventResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableInvalidToolCall
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCompletedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableSubagentCreatedEvent
@@ -32,6 +36,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingInvalidToolInvocation
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.completionScopeKey
+import io.github.stream29.kodex.agentstorage.contract.AgentAlreadyCompletedException
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TerminalCompletionPreemptedException
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
@@ -63,8 +68,10 @@ import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.client.test.mockOpenAiClient
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventArguments
 import io.github.stream29.kodex.tool.awaitevent.AwaitEventInput
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputAnswer
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputQuestion
+import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputResponse
 import io.github.stream29.kodex.tool.spawnterminal.EnvironmentTerminalRef
 import io.github.stream29.kodex.tool.spawnterminal.SpawnTerminalArguments
 import io.github.stream29.kodex.utils.coroutines.cancelAndJoin
@@ -267,10 +274,10 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             try {
                 assertTrue(repository.listEntries(includeArchived = false).isEmpty())
                 val running = repository.listEntries(includeArchived = true).single()
-                assertTrue(running.archived)
+                assertTrue(running.lifecycle.isArchived)
                 assertTrue(running.running)
                 assertTrue(repository.getEntry(id).running)
-                assertFalse(idle.archived)
+                assertFalse(idle.lifecycle.isArchived)
                 assertFalse(idle.running)
                 assertFailsWith<TurnAlreadyActiveException> { repository.drainControls(id) }
                 assertFailsWith<AgentForkRejected.Running> { repository.createAgentFork(id, untilExclusive = null) }
@@ -281,7 +288,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
                 peer.turnStore.releaseAndWake(id, remoteLease)
                 assertFalse(repository.getEntry(id).running)
                 assertTrue(running.running)
-                assertTrue(running.archived)
+                assertTrue(running.lifecycle.isArchived)
             } finally {
                 if ((peer.turnStore.getTurnState(id) as? TurnState.Active)?.leaseId == remoteLease) {
                     peer.turnStore.releaseAndWake(id, remoteLease)
@@ -344,13 +351,13 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             val all = repository.listEntries(includeArchived = true)
             assertEquals(listOf(archived, active), all.map { it.rootAgentId })
             assertEquals(listOf("archived", "active"), all.map { it.name })
-            assertEquals(listOf(true, false), all.map { it.archived })
+            assertEquals(listOf(true, false), all.map { it.lifecycle.isArchived })
 
             entry.unarchive()
             entry.unarchive()
 
             assertEquals(listOf(archived, active), repository.listEntries(includeArchived = false).map { it.rootAgentId })
-            assertTrue(all.first().archived)
+            assertTrue(all.first().lifecycle.isArchived)
         }
 
         test("archived roots remain readable, forkable, and deletable without reusing IDs") {
@@ -362,7 +369,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertEquals("source", storage.getSettingsAt(0).name)
             val fork = assertNotNull(repository.createAgentFork(source, untilExclusive = null)).rootAgentId
             assertEquals(AgentId(1), fork)
-            assertFalse(repository.getEntry(fork).archived)
+            assertFalse(repository.getEntry(fork).lifecycle.isArchived)
 
             repository.delete(source)
             assertNull(repository.getAgentRecord(source))
@@ -371,7 +378,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertNull(repository.createAgentFork(source, untilExclusive = null))
             val created = repository.createInitialized()
             assertEquals(AgentId(2), created)
-            assertFalse(repository.getEntry(created).archived)
+            assertFalse(repository.getEntry(created).lifecycle.isArchived)
             assertEquals(listOf(fork, created), repository.listEntries().map { it.rootAgentId })
         }
 
@@ -439,9 +446,10 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertFalse(repository.reopenChildIfCompleted(child.agentId))
             assertTrue(repository.markChildCompleted(child.agentId).transitioned)
             assertEquals(2, repository.turnStore.listControlsWithVersion(root).commands.map { it.commandId }.distinct().size)
-            assertFalse(repository.getEntry(root).archived)
+            assertFalse(repository.getEntry(root).lifecycle.isArchived)
             assertTrue(repository.completeAgent(root).completed)
-            assertTrue(repository.getEntry(root).archived)
+            assertEquals(SessionLifecycle.Active, repository.getEntry(root).lifecycle)
+            assertEquals(AgentCompletionOutcome.Success, repository.getEntry(root).completionStatus)
         }
 
         test("deletion rejects leased descendants, then removes the family and cancels its timeouts") {
@@ -597,10 +605,11 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
             assertEquals(TurnState.NotActive, repository.turnStore.getTurnState(id))
         }
 
-        test("unified catalog and managed schedules project live leases, asks, awaits, and online status") {
+        test("unified catalog and managed schedules project live leases, asks, awaits, error, and online status") {
             coroutineScope {
                 val groupsNonce = MutableStateFlow(0L)
-                val schedules = InMemoryScheduleRepository()
+                val store = InMemorySessionStore()
+                val schedules = InMemoryScheduleRepository(store = store)
                 val envDescriptor = EnvironmentDescriptor(
                     environmentId = EnvironmentId(TestDaemonId),
                     displayName = "Test Daemon",
@@ -612,12 +621,14 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
                 val environments = MutableStateFlow(listOf(envDescriptor))
                 val repository = InMemoryKodexSessionRepository(
                     testKodexAgentDependencies(),
+                    store = store,
                     onSessionGroupsChanged = { groupsNonce.value++ },
                 )
                 val catalog = InMemoryUnifiedSessionCatalog(repository, schedules) { environments.value }
                 val askingId = repository.createInitialized(fixtureSettings("asking"))
                 val runningId = repository.createInitialized(fixtureSettings("running"))
                 val waitingId = repository.createInitialized(fixtureSettings("waiting"))
+                val errorId = repository.createInitialized(fixtureSettings("errored"))
 
                 repository.create(
                     askingId,
@@ -634,6 +645,8 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
                         ),
                     )),
                 )
+                assertNotNull(repository.storageOrNull(errorId)).append(StableError("root failed"))
+                assertNull(repository.getAgentRecord(errorId)?.completionStatus)
                 val now = Instant.parse("2026-12-11T00:00:00Z")
                 val schedule = schedules.create(askingId, now + 60.seconds, null, "Check reply", now)
 
@@ -653,14 +666,14 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
                     assertTrue(withTimeout(5.seconds) { afterLeaseSeen.await() } > initialNonce)
                     val head = catalog.heads().single()
                     assertEquals(TestDaemonId, head.environmentId)
-                    assertTrue(head.hasRunning)
-                    assertTrue(head.hasDefaultVisible)
-                    assertTrue(head.hasScheduledOnly)
-                    assertFalse(head.hasArchivedOnly)
+                    assertEquals(setOf(SessionLifecycleKind.Active, SessionLifecycleKind.Scheduled), head.partitions.keys)
+                    assertTrue(head.partitions.getValue(SessionLifecycleKind.Active).hasRunning)
+                    assertTrue(head.partitions.getValue(SessionLifecycleKind.Active).hasError)
+                    assertFalse(head.partitions.getValue(SessionLifecycleKind.Scheduled).hasError)
 
                     val page = catalog.page(UnifiedSessionGroupQuery(TestDaemonId, ".", includeArchived = false, includeScheduled = false, limit = 1))
                     assertEquals(1, page.entries.size)
-                    assertEquals(1, page.hiddenCount)
+                    assertEquals(2, page.hiddenCount)
 
                     val tasks = catalog.tasks(UnifiedTasksQuery(includeArchived = false, includeScheduled = true)).entries
                     assertEquals(
@@ -668,6 +681,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
                             askingId to TaskSessionStatus.AwaitingReply,
                             runningId to TaskSessionStatus.Running,
                             waitingId to TaskSessionStatus.AwaitingEvent,
+                            errorId to TaskSessionStatus.Error,
                         ),
                         tasks.map { it.rootAgentId to it.taskStatus },
                     )
@@ -677,6 +691,7 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
                     assertEquals(schedule.scheduleId, managed.record.scheduleId)
                     assertEquals("asking", managed.sessionName)
                     assertTrue(managed.sessionHasPendingAsk)
+                    assertFalse(managed.sessionHasError)
                     assertTrue(managed.environmentOnline)
                 } finally {
                     collector.cancelJobAndJoin()
@@ -685,6 +700,86 @@ val inMemoryKodexSessionRepositoryTest by testSuite {
                     }
                 }
             }
+        }
+
+        test("three-state lifecycle enforces Scheduled != Archived, interactive admission, AskUser unarchive, and role-scoped StableError") {
+            val store = InMemorySessionStore()
+            val schedules = InMemoryScheduleRepository(store = store)
+            val repository = InMemoryKodexSessionRepository(testKodexAgentDependencies(), store = store)
+            val root = repository.createInitialized(fixtureSettings("root"))
+            val child = repository.spawnSubagent(root, fixtureSettings("child"), userMessage()).agentId
+
+            // Archiving a scheduled session is rejected; creating a schedule unarchives an archived session.
+            val now = Clock.System.now()
+            val firstSchedule = schedules.create(root, now + 60.seconds, null, "check", now)
+            assertEquals(SessionLifecycle.Scheduled, repository.getEntry(root).lifecycle)
+            assertFailsWith<SchedulesPreventArchiving> { repository.archiveSession(root) }
+            assertTrue(schedules.delete(firstSchedule.scheduleId))
+            assertEquals(SessionLifecycle.Active, repository.getEntry(root).lifecycle)
+
+            val archived = assertNotNull(repository.archiveSession(root))
+            assertTrue(archived.changed)
+            assertIs<SessionLifecycle.Archived>(archived.lifecycle)
+            assertFalse(assertNotNull(repository.archiveSession(root)).changed)
+
+            val secondSchedule = schedules.create(root, now + 120.seconds, null, "revive", now)
+            assertEquals(SessionLifecycle.Scheduled, repository.getEntry(root).lifecycle)
+            assertTrue(schedules.delete(secondSchedule.scheduleId))
+            assertNotNull(repository.archiveSession(root))
+
+            // Interactive admission reopens and unarchives only on Accepted (not AlreadyAccepted or PayloadConflict),
+            // and child interactive admission never unarchives root.
+            repository.completeAgent(root, AgentCompletionOutcome.Success, null)
+            repository.completeAgent(child, AgentCompletionOutcome.Success, null)
+            val duplicate = assertNotNull(repository.admitInteractiveControl(root) { ControlAdmission.AlreadyAccepted })
+            assertFalse(duplicate.reopenedAgent || duplicate.unarchivedSession)
+            assertTrue(repository.getEntry(root).lifecycle.isArchived)
+            assertEquals(AgentCompletionOutcome.Success, repository.getAgentRecord(root)?.completionStatus)
+
+            val childAdmitted = assertNotNull(repository.admitInteractiveControl(child) { ControlAdmission.Accepted })
+            assertTrue(childAdmitted.reopenedAgent)
+            assertFalse(childAdmitted.unarchivedSession)
+            assertTrue(repository.getEntry(root).lifecycle.isArchived)
+            assertNull(repository.getAgentRecord(child)?.completionStatus)
+
+            val rootAdmitted = assertNotNull(repository.admitInteractiveControl(root) { ControlAdmission.Accepted })
+            assertTrue(rootAdmitted.reopenedAgent && rootAdmitted.unarchivedSession)
+            assertEquals(SessionLifecycle.Active, repository.getEntry(root).lifecycle)
+            assertNull(repository.getAgentRecord(root)?.completionStatus)
+
+            // AskUser creation rejects completed agents; answering an AskUser on an archived root unarchives and soft-reopens it.
+            val ask = repository.create(
+                root,
+                RequestUserInputArgs(listOf(RequestUserInputQuestion("q1", "H", "Q?"))),
+                AskUserDeliveryMode.SynchronousCli,
+            )
+            assertNotNull(repository.archiveSession(root))
+            repository.completeAgent(root, AgentCompletionOutcome.Success, null)
+            assertFailsWith<AgentAlreadyCompletedException> {
+                repository.create(
+                    root,
+                    RequestUserInputArgs(listOf(RequestUserInputQuestion("q2", "H", "Q2?"))),
+                    AskUserDeliveryMode.SynchronousCli,
+                )
+            }
+            // Re-seed an ask while open, then archive and answer to verify root unarchive + soft reopen.
+            repository.reopenAgent(root)
+            val openAsk = repository.create(
+                root,
+                RequestUserInputArgs(listOf(RequestUserInputQuestion("q3", "H", "Q3?"))),
+                AskUserDeliveryMode.SynchronousCli,
+            )
+            assertTrue(ask.askId != openAsk.askId)
+            assertNotNull(repository.archiveSession(root))
+            repository.answer(root, openAsk.askId, RequestUserInputResponse(mapOf("q3" to RequestUserInputAnswer(listOf("yes")))))
+            assertEquals(SessionLifecycle.Active, repository.getEntry(root).lifecycle)
+
+            // StableError terminates only children (never root).
+            assertNotNull(repository.storageOrNull(root)).append(StableError("root error"))
+            assertNull(repository.getAgentRecord(root)?.completionStatus)
+            assertTrue(repository.getEntry(root).hasError)
+            assertNotNull(repository.storageOrNull(child)).append(StableError("child error"))
+            assertEquals(AgentCompletionOutcome.Failure, repository.getAgentRecord(child)?.completionStatus)
         }
     }
 }

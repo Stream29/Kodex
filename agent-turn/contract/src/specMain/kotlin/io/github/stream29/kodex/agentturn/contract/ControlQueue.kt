@@ -1,12 +1,42 @@
 package io.github.stream29.kodex.agentturn.contract
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 /** Immediate admission only. No outcome is persisted or replayed. */
 @Serializable
 public enum class ControlAdmission {
+    /** First admission of this command ID within the deduplication window; appended and wake requested. */
     Accepted,
-    PayloadConflict,
+
+    /** Idempotent duplicate of an already-admitted command ID and canonical payload within the window. */
+    AlreadyAccepted,
+
+    /** Same command ID was already admitted with a different canonical payload within the window. */
+    PayloadConflict;
+
+    /** True for both initial admission ([Accepted]) and idempotent replay ([AlreadyAccepted]). */
+    public val isAccepted: Boolean
+        get() = this != PayloadConflict
+}
+
+/**
+ * Explicit deduplication key domain separating caller-supplied command IDs from backend-generated
+ * system command IDs without guessing from command ID prefixes.
+ */
+@Serializable
+public enum class ControlDeduplicationScope(public val wireName: String) {
+    @SerialName("client")
+    Client("client"),
+
+    @SerialName("system")
+    System("system");
+
+    public companion object {
+        public fun fromWireName(wireName: String): ControlDeduplicationScope =
+            entries.firstOrNull { it.wireName == wireName }
+                ?: throw IllegalArgumentException("Unknown ControlDeduplicationScope wireName: $wireName")
+    }
 }
 
 /** Atomic, versioned view of the entire FIFO, not just Steer commands. */

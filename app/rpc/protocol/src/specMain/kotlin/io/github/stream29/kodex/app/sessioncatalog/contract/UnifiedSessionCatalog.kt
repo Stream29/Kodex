@@ -2,6 +2,8 @@ package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlin.time.Instant
@@ -15,7 +17,29 @@ public enum class SessionRunnerKind {
 
 /** Declaration order is the order of the Tasks groups. */
 @Serializable
-public enum class TaskSessionStatus { AwaitingReply, Running, AwaitingEvent, Idle }
+public enum class TaskSessionStatus {
+    AwaitingReply,
+    Running,
+    AwaitingEvent,
+    Error,
+    Idle;
+
+    public companion object {
+        /** Deterministic bucket priority: AwaitingReply > Running > AwaitingEvent > Error > Idle. */
+        public fun fromFacts(
+            hasPendingAsk: Boolean,
+            running: Boolean,
+            awaitingEvent: Boolean,
+            hasError: Boolean,
+        ): TaskSessionStatus = when {
+            hasPendingAsk -> AwaitingReply
+            running -> Running
+            awaitingEvent -> AwaitingEvent
+            hasError -> Error
+            else -> Idle
+        }
+    }
+}
 
 @Serializable
 public data class UnifiedSessionEntry(
@@ -24,54 +48,65 @@ public data class UnifiedSessionEntry(
     public val name: String?,
     public val cwd: String?,
     public val environmentId: String,
+    public val lifecycle: SessionLifecycle,
     public val completionStatus: AgentCompletionOutcome?,
-    public val hasSchedule: Boolean,
     public val running: Boolean,
     public val hasPendingAsk: Boolean,
     public val awaitingEvent: Boolean,
-    /** First matching status in priority order. The independent facts above remain available. */
-    public val taskStatus: TaskSessionStatus,
+    public val hasError: Boolean,
     /** Reachability does not change [taskStatus]. */
     public val environmentOnline: Boolean,
     public val createdAt: Instant?,
     public val updatedAt: Instant?,
     public val clientConfigId: String? = null,
 ) {
-    public val archived: Boolean get() = completionStatus != null
-
-    public constructor(
-        rootAgentId: AgentId, runnerKind: SessionRunnerKind = SessionRunnerKind.Responses, name: String?,
-        cwd: String?, environmentId: String, archived: Boolean, hasSchedule: Boolean, running: Boolean,
-        hasPendingAsk: Boolean, awaitingEvent: Boolean, taskStatus: TaskSessionStatus, environmentOnline: Boolean,
-        createdAt: Instant?, updatedAt: Instant?, clientConfigId: String? = null,
-    ) : this(
-        rootAgentId, runnerKind, name, cwd, environmentId, AgentCompletionOutcome.Success.takeIf { archived },
-        hasSchedule, running, hasPendingAsk, awaitingEvent, taskStatus, environmentOnline, createdAt, updatedAt, clientConfigId,
-    )
+    /** First matching status in priority order. The independent facts above remain available. */
+    public val taskStatus: TaskSessionStatus
+        get() = TaskSessionStatus.fromFacts(
+            hasPendingAsk = hasPendingAsk,
+            running = running,
+            awaitingEvent = awaitingEvent,
+            hasError = hasError,
+        )
 }
 
-/** The last four flags describe exact archive/schedule combinations, not overlapping counts. */
+/** Per-lifecycle partition summary for one `(environmentId, cwd)` workspace group. */
+@Serializable
+public data class UnifiedSessionGroupPartition(
+    public val hasRunning: Boolean,
+    public val hasError: Boolean,
+    public val latestUpdatedAt: Instant?,
+)
+
+/**
+ * Workspace group head partitioned uniquely by [SessionLifecycleKind] (`active`, `scheduled`, `archived`).
+ *
+ * Group-level visibility, running, error, and ordering summaries are always derived from the
+ * currently visible partitions rather than duplicated on the wire.
+ */
 @Serializable
 public data class UnifiedSessionGroupSummary(
     public val environmentId: String,
     public val cwd: String?,
-    public val latestUpdatedAt: Instant?,
-    public val hasRunning: Boolean,
-    public val hasDefaultVisible: Boolean,
-    public val hasArchivedOnly: Boolean,
-    public val hasScheduledOnly: Boolean,
-    public val hasArchivedAndScheduled: Boolean,
-    /** Exact partitions; an empty list represents an older producer. */
-    public val partitions: List<UnifiedSessionGroupPartition> = emptyList(),
-)
+    public val partitions: Map<SessionLifecycleKind, UnifiedSessionGroupPartition>,
+) {
+    init {
+        require(partitions.isNotEmpty()) { "UnifiedSessionGroupSummary.partitions must not be empty." }
+    }
 
-@Serializable
-public data class UnifiedSessionGroupPartition(
-    public val archived: Boolean,
-    public val scheduled: Boolean,
-    public val hasRunning: Boolean,
-    public val latestUpdatedAt: Instant?,
-)
+    /** Returns only the partitions visible under the active schedule and archive visibility toggles. */
+    public fun visiblePartitions(
+        includeScheduled: Boolean,
+        includeArchived: Boolean,
+    ): Map<SessionLifecycleKind, UnifiedSessionGroupPartition> =
+        partitions.filterKeys { kind ->
+            when (kind) {
+                SessionLifecycleKind.Active -> true
+                SessionLifecycleKind.Scheduled -> includeScheduled
+                SessionLifecycleKind.Archived -> includeArchived
+            }
+        }
+}
 
 @Serializable
 public data class UnifiedSessionGroupPage(

@@ -24,6 +24,7 @@ class BusinessWireGoldenTest {
         assertEquals("X-Kodex-Protocol", BusinessProtocolHeader)
         assertEquals(202, BusinessControlAcceptedStatus)
         assertEquals(409, BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT.status)
+        assertEquals(409, BusinessErrorCode.SESSION_HAS_SCHEDULES.status)
         assertEquals(409, BusinessErrorCode.REVERT_CLOCK_MISMATCH.status)
         assertEquals(409, BusinessErrorCode.STREAM_NOT_CURRENT.status)
         assertEquals(410, BusinessErrorCode.STREAM_NOT_RETAINED.status)

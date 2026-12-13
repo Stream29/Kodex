@@ -45,6 +45,7 @@ internal fun SessionCatalogRow(
             maximumColumns = maximumLabelColumns,
             runningFrame = runningIndicatorFrame,
             showEnvironmentTag = showEnvironmentTag,
+            errorColor = if (selected) Color.Unspecified else colors.error,
         ),
         modifier = Modifier.fillMaxWidth()
             .background(if (selected) colors.secondaryContainer else colors.surfaceContainer)
@@ -74,6 +75,7 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
     onCopyId: ((AgentId) -> Unit)?,
     copyIdLabel: String,
     onSetCompletion: (AgentId, AgentCompletionOutcome?) -> Unit,
+    onSetArchived: ((AgentId, Boolean) -> Unit)? = null,
     createdAt: String? = null,
     updatedAt: String? = null,
     onRename: (() -> Unit)? = null,
@@ -96,7 +98,9 @@ internal fun BoxScope.SessionCatalogContextMenuPopup(
         }
         // Exact menu admission clears its own request. Generic pre-action dismissal
         // would clear that identity before consume() and reject every valid command.
-        sessionCatalogMenuActions(entry, onRename, onDelete, deleteEnabled, onCopyId, copyIdLabel, onSetCompletion).forEach { action ->
+        sessionCatalogMenuActions(
+            entry, onRename, onDelete, deleteEnabled, onCopyId, copyIdLabel, onSetCompletion, onSetArchived,
+        ).forEach { action ->
             TuiPopupMenuItem(
                 key = action.label, onClick = action.invoke, enabled = action.enabled, dismissOnClick = false,
             ) { Text(action.label, color = if (action.destructive) TuiTheme.colorScheme.error else Color.Unspecified) }

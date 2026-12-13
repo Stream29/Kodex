@@ -192,7 +192,7 @@ val schedulesDraftAndLabelTruthTableTest by testSuite(compartment = { TestCompar
 val schedulesTruthTableTest by testSuite {
     val baseInstant = truthBaseInstant
 
-    test("four-level grouping sorts items by (triggerAt, scheduleId), handles blank titles, and guards archived/unknown/running actions") {
+    test("four-level grouping sorts items by (triggerAt, scheduleId), preserves completed/error rows, and guards unknown/running actions") {
         runTest {
             val port = TruthSchedulesPort()
             val actions = TruthSessionActions()
@@ -202,21 +202,21 @@ val schedulesTruthTableTest by testSuite {
                 val t1 = Instant.parse("2030-02-03T08:00:00Z")
                 val t2 = Instant.parse("2030-02-03T08:05:00Z")
                 val s1Late = managedEntry(id = 12, root = 1, env = "mac", cwd = "/repo/a", at = t2, name = "Build")
-                    .copy(sessionRunning = true, sessionHasPendingAsk = true)
+                    .copy(sessionRunning = true, sessionHasPendingAsk = true, sessionHasError = true)
                 val s1EarlyB = managedEntry(id = 9, root = 1, env = "mac", cwd = "/repo/a", at = t1, name = "Build")
-                    .copy(sessionRunning = true, sessionHasPendingAsk = true)
+                    .copy(sessionRunning = true, sessionHasPendingAsk = true, sessionHasError = true)
                 val s1EarlyA = managedEntry(id = 4, root = 1, env = "mac", cwd = "/repo/a", at = t1, name = "Build")
-                    .copy(sessionRunning = true, sessionHasPendingAsk = true)
+                    .copy(sessionRunning = true, sessionHasPendingAsk = true, sessionHasError = true)
                 val s2BlankName = managedEntry(id = 20, root = 2, env = "mac", cwd = "/repo/a", at = t1, name = "   ")
                 val s3OtherDir = managedEntry(id = 21, root = 3, env = "mac", cwd = "/repo/b", at = t1, name = "Docs")
-                val s4Archived = managedEntry(id = 22, root = 4, env = "linux", cwd = "/srv", at = t1, name = "Retired")
-                    .copy(sessionCompletionStatus = AgentCompletionOutcome.Failure, createdAt = t1, updatedAt = t2)
-                port.snapshots.value = listOf(s1Late, s1EarlyB, s1EarlyA, s2BlankName, s3OtherDir, s4Archived)
+                val s4Completed = managedEntry(id = 22, root = 4, env = "linux", cwd = "/srv", at = t1, name = "Retired")
+                    .copy(sessionCompletionStatus = AgentCompletionOutcome.Failure, sessionHasError = true, createdAt = t1, updatedAt = t2)
+                port.snapshots.value = listOf(s1Late, s1EarlyB, s1EarlyA, s2BlankName, s3OtherDir, s4Completed)
                 runCurrent()
 
-                // Archived env hidden by default.
-                assertEquals(listOf("mac"), vm.state.value.groups.map { it.environmentId })
-                val macDirs = vm.state.value.groups.single().directories
+                // Scheduled sessions are never archived; completed scheduled sessions remain visible immediately.
+                assertEquals(listOf("mac", "linux"), vm.state.value.groups.map { it.environmentId })
+                val macDirs = vm.state.value.groups.first().directories
                 assertEquals(listOf("/repo/a", "/repo/b"), macDirs.map { it.cwd })
 
                 val dirASessions = macDirs.first().sessions
@@ -224,16 +224,16 @@ val schedulesTruthTableTest by testSuite {
                 assertEquals(listOf(4L, 9L, 12L), dirASessions[0].items.map { it.scheduleId })
                 assertEquals(3, dirASessions[0].scheduleCount)
                 assertEquals("Build", dirASessions[0].title)
+                assertTrue(dirASessions[0].hasError)
                 assertEquals("Session #2", dirASessions[1].title)
+                assertFalse(dirASessions[1].hasError)
 
-                // Actions on hidden archived session or unknown session are no-ops.
-                vm.toggleSession(AgentId(4))
+                // Actions on unknown session are no-ops.
                 vm.toggleSession(AgentId(999))
-                vm.open(AgentId(4))
-                vm.rename(AgentId(4))
-                vm.setCompletion(AgentId(4), null)
-                vm.requestDelete(AgentId(4))
                 vm.open(AgentId(999))
+                vm.rename(AgentId(999))
+                vm.setCompletion(AgentId(999), null)
+                vm.requestDelete(AgentId(999))
                 assertTrue(actions.calls.isEmpty())
 
                 // Running session cannot be deleted, but non-running sibling can.
@@ -241,12 +241,11 @@ val schedulesTruthTableTest by testSuite {
                 vm.requestDelete(AgentId(2))
                 assertEquals(listOf("delete" to AgentId(2)), actions.calls)
 
-                // Show archived reveals linux group and enables actions on archived row.
-                vm.setShowArchived(true)
-                assertEquals(listOf("mac", "linux"), vm.state.value.groups.map { it.environmentId })
+                // Completed scheduled session carries completionStatus + hasError and accepts actions.
                 vm.open(AgentId(4))
                 val failed = vm.state.value.groups.last().directories.single().sessions.single()
                 assertEquals(AgentCompletionOutcome.Failure, failed.completionStatus)
+                assertTrue(failed.hasError)
                 assertEquals(t1, failed.createdAt)
                 assertEquals(t2, failed.updatedAt)
                 vm.setCompletion(AgentId(4), null)
@@ -403,6 +402,7 @@ private class TruthSessionActions : SessionGroupActions {
     val calls = mutableListOf<Pair<String, AgentId>>()
     override suspend fun open(row: SessionCatalogRow) { calls += "open" to row.rootAgentId }
     override suspend fun rename(row: SessionCatalogRow) { calls += "rename" to row.rootAgentId }
+    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { calls += "archive:$archived" to rootAgentId }
     override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) { calls += "completion:$outcome" to agentId }
     override suspend fun requestDelete(row: SessionCatalogRow) { calls += "delete" to row.rootAgentId }
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) = Unit

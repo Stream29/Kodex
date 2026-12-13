@@ -12,6 +12,7 @@ import io.github.stream29.kodex.utils.rpcexception.AgentNotActive
 import io.github.stream29.kodex.utils.rpcexception.AgentNotFound
 import io.github.stream29.kodex.utils.rpcexception.CacheNonceMismatch
 import io.github.stream29.kodex.utils.rpcexception.SessionHasRunningSubagents
+import io.github.stream29.kodex.utils.rpcexception.SessionHasSchedules
 import io.github.stream29.kodex.utils.rpcexception.SessionNotFound
 
 /**
@@ -136,6 +137,8 @@ internal fun CloudBusinessRoutes.registerGlobalDomains(services: BackendServices
 
     unary(G.forkAgentHistory) { p, b -> globalOutcome { sessions.forkAgentHistory(p.agentId, b) } }
     unary(G.deleteSession) { p, _ -> globalOutcome { sessions.deleteSession(p.rootAgentId) } }
+    unary(G.archiveSession) { p, _ -> globalOutcome { sessions.archiveSession(p.rootAgentId) } }
+    unary(G.unarchiveSession) { p, _ -> globalOutcome { sessions.unarchiveSession(p.rootAgentId) } }
 }
 
 private fun CloudBusinessCall.requireCatalogOperator() {
@@ -156,6 +159,8 @@ internal suspend inline fun <T> globalOutcome(call: () -> T): T = try {
     rejectBusiness(BusinessErrorCode.CACHE_NONCE_MISMATCH, cause = failure)
 } catch (failure: SessionHasRunningSubagents) {
     rejectBusiness(BusinessErrorCode.SESSION_HAS_RUNNING_SUBAGENTS, cause = failure)
+} catch (failure: SessionHasSchedules) {
+    rejectBusiness(BusinessErrorCode.SESSION_HAS_SCHEDULES, cause = failure)
 } catch (failure: AgentOperationRejected) {
     rejectBusiness(failure.code, cause = failure)
 } catch (failure: IllegalArgumentException) {

@@ -21,7 +21,7 @@ public actual fun renderSharedKodexCliInstructions(): String = """
     - `kodex agent reopen [--agent ID]`: Reopen a completed Agent without starting a turn.
     - `kodex session spawn [--message TEXT | --stdin]`: Create an independent Session only when the user explicitly requests a separate line of work or an independent Session. Never use this command to delegate a subtask. Spawn inherits the calling Agent's configuration and directory unless overridden. If the user requested a temporary independent Session, archive it after accepting its result.
     - `kodex session list`: Find existing Sessions.
-    - `kodex session (rename | delete) --agent <root_agent_id>`: Manage the specified Session. Delete is permanent and does not prompt.
+    - `kodex session (archive | unarchive | rename | delete) --agent <root_agent_id>`: Manage the specified Session. Archive hides a Session without stopping running turns (rejected if schedules exist); delete is permanent and does not prompt.
     - `kodex agent (submit | resume | stop | compact | clear-pending) --agent ID`: Target an Agent explicitly. Successful `submit`, `resume`, `compact`, and `clear-pending` receipts mean accepted, not completed.
     - `kodex agent config (get | set) [--agent ID]`: Read or change an Agent's execution configuration. Omit `--agent` to target the calling Agent. Use `config set --help` for options, including `--cwd <env_name>:<path>`. A successful `set` receipt means accepted, not applied.
       Change an Agent's persistent workspace (directory or daemon), runner, or model configuration only with explicit user authorization. A request to work in a directory or nested repository is not permission to change the persistent workspace.

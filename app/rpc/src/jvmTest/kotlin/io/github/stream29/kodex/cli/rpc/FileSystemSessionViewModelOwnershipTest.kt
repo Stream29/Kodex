@@ -1,7 +1,9 @@
 package io.github.stream29.kodex.cli.rpc
 
 import de.infix.testBalloon.framework.core.testSuite
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.openai.*
 import io.github.stream29.kodex.rpc.models.AgentStateValue
@@ -53,10 +55,16 @@ val fileSystemSessionViewModelOwnershipTest by testSuite {
             }
         }) {
             val session = create("source")
-            views.completeAgent(session.rootAgentId, io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Failure)
-            assertTrue(services.global.getSessionCatalog(true).single().archived)
+            views.completeAgent(session.rootAgentId, AgentCompletionOutcome.Failure)
+            val afterComplete = services.global.getSessionCatalog(true).single()
+            assertEquals(AgentCompletionOutcome.Failure, afterComplete.completionStatus)
+            assertEquals(SessionLifecycle.Active, afterComplete.lifecycle)
+            views.archiveSession(session.rootAgentId)
+            assertTrue(services.global.getSessionCatalog(true).single().lifecycle.isArchived)
             assertSame(session, views.open(session.rootAgentId))
-            assertTrue(services.global.getSessionCatalog(true).single().archived)
+            val afterOpen = services.global.getSessionCatalog(true).single()
+            assertTrue(afterOpen.lifecycle.isArchived)
+            assertEquals(AgentCompletionOutcome.Failure, afterOpen.completionStatus)
             val fork = services.global.forkAgent(session.agentId)
             views.open(fork).name.first { it == "[fork] source" }
             assertEquals(0, reopenCalls)

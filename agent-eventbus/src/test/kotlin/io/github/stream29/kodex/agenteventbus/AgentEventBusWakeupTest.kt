@@ -18,6 +18,7 @@ import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -71,7 +72,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                 val queued = snapshots.first()
                 assertTrue(queued.version > admitted.version)
                 assertEquals(listOf(steer, resume), queued.commands)
-                assertEquals(ControlAdmission.Accepted, submission.submitControl(agentId, steer))
+                assertEquals(ControlAdmission.AlreadyAccepted, submission.submitControl(agentId, steer))
                 val conflicting = steer.copy(events = listOf(userMessage("different payload")))
                 assertEquals(ControlAdmission.PayloadConflict, submission.submitControl(agentId, conflicting))
                 assertEquals(queued, snapshots.first())
@@ -138,12 +139,12 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                 assertEquals(listOf(first, second), parked.commands)
                 store.releaseAndWake(agentId, leaseId)
                 assertEquals(parked, store.listControlsWithVersion(agentId))
-                assertTrue(wakeups.isEmpty())
+                assertEquals(listOf(agentId), wakeups)
             }
         }
     }
 
-    test("a completed child ignores non-user steers before reading its epoch, but accepts user input") {
+    test("a completed agent ignores non-exempt steers before reading its epoch, but accepts user and schedule input") {
         runTest {
             val parentId = AgentId(1)
             val childId = AgentId(2)
@@ -157,23 +158,24 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
             val wakeups = mutableListOf<AgentId>()
             InMemoryTurnStore(onWakeup = { wakeups += it }).use { store ->
                 val submission = AgentControlSubmission(agents, store)
-                submission.submitSteer(childId, StableScheduleEvent(7L, "late trigger"))
                 submission.submitSteer(childId, StableSubagentCompletedEvent(AgentId(3)))
                 assertEquals(0, storageReads)
                 assertTrue(store.listControlsWithVersion(childId).commands.isEmpty())
                 assertTrue(wakeups.isEmpty())
 
+                val schedule = StableScheduleEvent(7L, "scheduled trigger")
+                submission.submitSteer(childId, schedule)
                 val message = userMessage("explicit input")
                 submission.submitSteer(childId, message)
-                val steer = assertIs<TurnControl.Steer>(store.listControlsWithVersion(childId).commands.single())
-                assertEquals(listOf(message), steer.events)
-                assertEquals(storage.currentHead().revertClock, steer.targetEpoch)
+                val steers = store.listControlsWithVersion(childId).commands.map { assertIs<TurnControl.Steer>(it) }
+                assertEquals(listOf(listOf(schedule), listOf(message)), steers.map { it.events })
+                assertTrue(steers.all { it.targetEpoch == storage.currentHead().revertClock })
                 assertEquals(listOf(childId), wakeups)
             }
         }
     }
 
-    test("a child that completes during the epoch lookup is not queued or woken") {
+    test("a child that completes during the epoch lookup is not queued or woken for non-exempt events") {
         runTest {
             val parentId = AgentId(1)
             val childId = AgentId(2)
@@ -190,7 +192,7 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
             InMemoryTurnStore(onWakeup = { wakeups += it }).use { store ->
                 val submission = AgentControlSubmission(agents, store)
                 val dispatch = async(start = CoroutineStart.UNDISPATCHED) {
-                    submission.submitSteer(childId, StableScheduleEvent(8L, "racing trigger"))
+                    submission.submitSteer(childId, StableSubagentCompletedEvent(AgentId(3)))
                 }
                 runCurrent()
                 assertTrue(readingStorage.isCompleted)
@@ -223,9 +225,14 @@ val agentEventBusWakeupTest by testSuite(testConfig = TestConfig.testScope(isEna
                     listOf(TurnControl.Steer(exitId, events = listOf(exited)), TurnControl.Steer(disconnectId, events = listOf(disconnected))),
                     queued.commands,
                 )
-                assertEquals(ControlAdmission.Accepted, submission.submitTerminalExited(ownerId, exitId, exited))
+                assertEquals(ControlAdmission.AlreadyAccepted, submission.submitTerminalExited(ownerId, exitId, exited))
                 assertEquals(ControlAdmission.PayloadConflict, submission.submitTerminalExited(ownerId, exitId, exited.copy(exitCode = 1)))
                 assertEquals(queued, store.listControlsWithVersion(ownerId))
+                // Same commandId in Client scope does not collide with System-scoped terminal delivery.
+                assertEquals(
+                    ControlAdmission.Accepted,
+                    submission.submitControl(ownerId, TurnControl.Resume(exitId), ControlDeduplicationScope.Client),
+                )
                 assertTrue(store.listControlsWithVersion(rootId).commands.isEmpty())
                 assertEquals(listOf(ownerId), wakeups)
                 assertEquals(TurnState.NotActive, store.getTurnState(ownerId))

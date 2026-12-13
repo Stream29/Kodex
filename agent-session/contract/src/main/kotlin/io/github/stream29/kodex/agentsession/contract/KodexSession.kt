@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.ObservableKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import kotlinx.coroutines.CoroutineScope
@@ -48,9 +49,14 @@ public interface KodexSessionEntry {
     /** Latest recorded entry activity, or `null` when no timestamp has been persisted. */
     public val lastActivityAt: Instant?
 
-    /** Whether this root Session was archived when the snapshot was listed. */
+    /** Mutually exclusive root Session container lifecycle (`Active | Scheduled | Archived`). */
+    public val lifecycle: SessionLifecycle
+
+    /** Persisted manual work completion outcome, orthogonal to [lifecycle]. */
     public val completionStatus: AgentCompletionOutcome?
-    public val archived: Boolean get() = completionStatus != null
+
+    /** Whether the root Agent's current durable execution frontier is `Error`. */
+    public val hasError: Boolean
 
     /** Whether the root held a Turn lease when this entry was read. */
     public val running: Boolean
@@ -116,6 +122,9 @@ public interface KodexSessionRepository : CoroutineScope, SessionApplicationServ
 
 /** Explicit deletion did not start because a child of the Session is running. */
 public class RunningSubagentsPreventDeletion : IllegalStateException("The Session has running subagents.")
+
+/** Explicit archiving was rejected because the Session still has active schedules. */
+public class SchedulesPreventArchiving : IllegalStateException("The Session has active schedules.")
 
 /** Resolves the stored Agent's immutable lineage in root-to-self order. */
 public suspend fun AgentReadService.getAgentAncestry(agent: StoredAgent): List<AgentId> {

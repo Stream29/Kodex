@@ -6,6 +6,7 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
@@ -61,7 +62,7 @@ public object TurnStoreContractTests {
         assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, command))
         val queued = ControlsSnapshot(initial.version + 1, listOf(command))
         assertEquals(queued, store.listControlsWithVersion(agent))
-        assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, retry))
+        assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, retry))
         assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, otherPayload))
         assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, command.copy(targetEpoch = null)))
         assertEquals(queued, store.listControlsWithVersion(agent), "a retry must retain the first observation")
@@ -70,7 +71,7 @@ public object TurnStoreContractTests {
         val lease = store.startTurn(agent, TurnLeaseId("admission")).leaseId
         assertTrue(store.dequeueHead(agent, lease, assertNotNull(store.claimHead(agent, lease))))
         val empty = ControlsSnapshot(queued.version + 1, emptyList())
-        assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, retry))
+        assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, retry))
         assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, otherPayload))
         assertEquals(empty, store.listControlsWithVersion(agent), "admission survives dequeue but never restores work")
         assertTrue(store.finishTurnIfIdle(agent, lease))
@@ -236,7 +237,7 @@ public object TurnStoreContractTests {
             val after = ControlsSnapshot(before.version + 1, listOf(unscoped, newer))
             assertEquals(after, updates.receive())
             assertEquals(emptyList(), store.pruneControls(agent, clock))
-            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, older))
+            assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, older))
             assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, older.copy(targetEpoch = null)))
             assertEquals(after, store.listControlsWithVersion(agent))
         }
@@ -365,7 +366,7 @@ public object TurnStoreContractTests {
         assertEquals(changed, reclaimed.expiredTurn)
         assertFalse(store.discardWatchdogWorkIfClaimed(claimed))
         assertTrue(store.discardWatchdogWorkIfClaimed(reclaimed))
-        assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, first))
+        assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, first))
         assertEquals(ControlsSnapshot(after.version + 1, emptyList()), store.listControlsWithVersion(agent))
     }
 
@@ -381,20 +382,28 @@ public object TurnStoreContractTests {
         val before = store.listControlsWithVersion(agent)
         val recovery = TurnControl.Resume("recover", RevertClock(1), interruptedAtIndex = 3)
         assertFalse(store.wakeWatchdogWorkIfClaimed(stopped, recovery))
-        assertFalse(store.wakeWatchdogWorkIfClaimed(stopped))
-        assertTrue(store.removeWatchdogIfClaimed(stopped))
+        assertFalse(store.removeWatchdogIfClaimed(stopped), "non-empty controls cannot disarm a stopped claim")
+        assertTrue(store.wakeWatchdogWorkIfClaimed(stopped), "settled stop (recovery=null) wakes queued work")
         assertEquals(before, store.listControlsWithVersion(agent))
+
+        val emptyAgent = AgentId(1150)
+        val emptyLease = store.startTurn(emptyAgent, TurnLeaseId("stopped-empty"))
+        store.signalCancel(emptyAgent, emptyLease.leaseId)
+        advanceMs(5_000L)
+        val emptyStopped = store.claimExpiredWatchdog().single()
+        assertFalse(store.wakeWatchdogWorkIfClaimed(emptyStopped))
+        assertTrue(store.removeWatchdogIfClaimed(emptyStopped))
         advanceMs(10_000L)
-        assertTrue(store.claimExpiredWatchdog().isEmpty())
+        assertTrue(store.claimExpiredWatchdog().none { it.agentId == emptyAgent })
 
         val second = store.startTurn(agent, TurnLeaseId("stopped-again")).leaseId
         store.signalCancel(agent, second)
         advanceMs(5_000L)
-        val stale = store.claimExpiredWatchdog().single()
+        val stale = store.claimExpiredWatchdog().single { it.agentId == agent }
         assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, TurnControl.Resume("explicit")))
-        assertFalse(store.removeWatchdogIfClaimed(stale), "new idle admission supersedes a parking claim")
-        assertFalse(store.discardWatchdogWorkIfClaimed(stale))
-        assertEquals(listOf("parked", "explicit"), store.listControlsWithVersion(agent).commands.map { it.commandId })
+        assertFalse(store.removeWatchdogIfClaimed(stale), "queued work prevents disarming stopped claim")
+        assertTrue(store.discardWatchdogWorkIfClaimed(stale), "enqueue during cancelled claim preserves claim for watchdog resolution")
+        assertEquals(emptyList(), store.listControlsWithVersion(agent).commands)
     }
 
     public suspend fun testStoppedWatchdogClearPending(
@@ -420,18 +429,28 @@ public object TurnStoreContractTests {
         val resume = TurnControl.Resume("recover", epoch, interruptedAtIndex = 3)
         val clear = TurnControl.ClearPending("clear-tools", epoch, includeAwaits = false)
         val failTurn = TurnControl.FailTurn("fail-turn", epoch, "Turn cancelled.")
-        assertFalse(store.wakeWatchdogWorkIfClaimed(stopped))
+        val systemConflict = TurnControl.Resume("sys-conflict", epoch)
+        assertEquals(
+            ControlAdmission.Accepted,
+            store.enqueueControl(agent, systemConflict, ControlDeduplicationScope.System),
+        )
+        val beforeWithSys = store.listControlsWithVersion(agent)
+        val wakeupsAfterSys = wakeupCount()
         assertFalse(store.wakeWatchdogWorkIfClaimed(stopped, resume))
         assertFalse(store.wakeWatchdogWorkIfClaimed(stopped, clear))
-        assertFalse(store.wakeWatchdogWorkIfClaimed(stopped, failTurn.copy(commandId = queued.commandId)))
-        assertEquals(before, store.listControlsWithVersion(agent))
-        assertEquals(initialWakeups, wakeupCount(), "the existing FIFO must not be woken without FailTurn")
+        assertFalse(store.wakeWatchdogWorkIfClaimed(stopped, failTurn.copy(commandId = systemConflict.commandId)))
+        assertEquals(beforeWithSys, store.listControlsWithVersion(agent))
+        assertEquals(wakeupsAfterSys, wakeupCount(), "non-FailTurn recovery and conflicting FailTurn must not wake stopped work")
 
         assertTrue(store.wakeWatchdogWorkIfClaimed(stopped, failTurn))
-        val after = ControlsSnapshot(before.version + 1, listOf(failTurn) + before.commands)
+        val after = ControlsSnapshot(beforeWithSys.version + 1, listOf(failTurn) + beforeWithSys.commands)
         assertEquals(after, store.listControlsWithVersion(agent), "FailTurn must prepend ahead of previously queued controls")
         assertTrue(store.wakeWatchdogWorkIfClaimed(stopped, failTurn.copy(commandId = "repeated-fail")))
         assertEquals(after, store.listControlsWithVersion(agent))
-        assertEquals(initialWakeups + 1, wakeupCount(), "FailTurn wakes exactly once while the marker is live")
+        assertEquals(wakeupsAfterSys + 1, wakeupCount(), "FailTurn wakes exactly once while the marker is live")
+
+        // Settled stop (recovery = null) pops all leading FailTurn commands and wakes remaining queued controls.
+        assertTrue(store.wakeWatchdogWorkIfClaimed(stopped))
+        assertEquals(beforeWithSys.commands, store.listControlsWithVersion(agent).commands)
     }
 }

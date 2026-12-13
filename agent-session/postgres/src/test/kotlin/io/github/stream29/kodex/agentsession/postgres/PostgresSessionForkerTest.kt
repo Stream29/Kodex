@@ -14,6 +14,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAskUserEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContextCompaction
@@ -55,10 +56,12 @@ import org.jetbrains.exposed.v1.core.SortOrder
 import org.jetbrains.exposed.v1.core.and
 import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
+import org.jetbrains.exposed.v1.jdbc.select
 import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.jetbrains.exposed.v1.jdbc.update
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -294,6 +297,36 @@ val postgresSessionForkerTest by testSuite(compartment = { TestCompartment.RealT
                 assertNull(fork(AgentId(Int.MAX_VALUE)))
                 assertEquals(listOf(source.agentId.value), AgentsTable.selectAll().map { it[AgentsTable.agentId] })
                 assertNotNull(fork(source.agentId, untilExclusive = 1, expectedRevertClock = RevertClock(nonce + 1)))
+            }
+        }
+    }
+
+    test("fork strips standalone spawn_terminal_await snapshots and recomputes target frontier projections") {
+        withIsolatedSessionPostgres { db ->
+            val source = db.seedForkSource(forkSettings(ForkResponses, "terminal-await-source"))
+            val timestamp = Instant.fromEpochSeconds(300)
+            source.appendForkFixture(timestamp, forkMessage("run build"))
+            val terminalAwait = PendingSpawnTerminalAwait(
+                callId = "solo-term-await",
+                arguments = SpawnTerminalArguments("true", "Solo build", 60),
+                terminalId = EnvironmentTerminalRef.random(),
+                startedAt = timestamp,
+                timeoutAt = Instant.fromEpochSeconds(360),
+            )
+            val awaitIndex = source.appendForkFixture(timestamp, UnstableSnapshot(listOf(terminalAwait)))
+            val forked = db.transaction { assertNotNull(fork(source.agentId)) }
+            val targetStorage = PostgresAgentStorage.open(db, forked.targetAgent)
+            assertEquals(
+                listOf(UnstableSnapshot(emptyList())),
+                targetStorage.getCommitsIn(awaitIndex..awaitIndex, AgentCommitType.UnstableTypes).map { it.commit },
+            )
+            db.transaction {
+                val row = AgentsTable.select(AgentsTable.frontierKind, AgentsTable.lastErrorTurnClock, AgentsTable.hasPendingAsk)
+                    .where { AgentsTable.agentId eq forked.targetAgent.value }
+                    .single()
+                assertEquals(ExecutionFrontierKind.UserMessage.wireName, row[AgentsTable.frontierKind])
+                assertNull(row[AgentsTable.lastErrorTurnClock])
+                assertFalse(row[AgentsTable.hasPendingAsk])
             }
         }
     }

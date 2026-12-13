@@ -271,6 +271,7 @@ class AcpV1BridgeSystemPromptTest {
             "`--cwd <env_name>:<path>`",
             "`kodex agent reopen [--agent ID]`",
             "`kodex session spawn [--message TEXT | --stdin]`: Create an independent Session only when the user explicitly requests",
+            "`kodex session (archive | unarchive | rename | delete) --agent <root_agent_id>`",
             "Never use this command to delegate a subtask.",
             "archive it after accepting its result.",
             "If `agent spawn` is unavailable or rejected, report the error or blocker directly. Never fall back to `kodex session spawn`.",

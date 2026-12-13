@@ -172,6 +172,10 @@ private class HttpGlobalBusiness(
     override suspend fun forkAgentHistory(agentId: AgentId, untilExclusive: Int, expectedCacheNonce: Long) =
         http.unary(G.forkAgentHistory, P.Agent(agentId), B.HistoryBoundary(untilExclusive, expectedCacheNonce))
     override suspend fun deleteSession(rootAgentId: AgentId) = http.unary(G.deleteSession, P.Root(rootAgentId), Unit)
+    override suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt =
+        http.unary(G.archiveSession, P.Root(rootAgentId), Unit)
+    override suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveReceipt =
+        http.unary(G.unarchiveSession, P.Root(rootAgentId), Unit)
 
     override suspend fun spawnEnvironmentTerminal(request: EnvironmentTerminalSpawnRequest) =
         call(G.spawnEnvironmentTerminal, request)

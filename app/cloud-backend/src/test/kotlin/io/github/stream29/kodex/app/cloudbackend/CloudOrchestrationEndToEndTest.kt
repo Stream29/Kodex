@@ -1609,8 +1609,11 @@ val cloudOrchestrationEndToEndTest by testSuite(compartment = { TestCompartment.
                                 val fe2CatalogAfterDrop = fe2.global.listTaskSessions().entries
                                 assertTrue(fe2CatalogAfterDrop.any { it.rootAgentId == sessionId })
                                 fe2.turns.completeAgent(sessionId, BusinessRequests.CompleteAgent())
+                                assertTrue(fe2.global.listTaskSessions().entries.any { it.rootAgentId == sessionId })
+                                assertTrue(fe2.global.archiveSession(sessionId).lifecycle.isArchived)
                                 assertTrue(fe2.global.listTaskSessions().entries.none { it.rootAgentId == sessionId })
                                 assertTrue(fe2.global.listTaskSessions(UnifiedTasksQuery(includeArchived = true)).entries.any { it.rootAgentId == sessionId })
+                                assertFalse(fe2.global.unarchiveSession(sessionId).lifecycle.isArchived)
                                 fe2.turns.reopenAgent(sessionId)
                                 assertTrue(fe2.global.listTaskSessions().entries.any { it.rootAgentId == sessionId })
 

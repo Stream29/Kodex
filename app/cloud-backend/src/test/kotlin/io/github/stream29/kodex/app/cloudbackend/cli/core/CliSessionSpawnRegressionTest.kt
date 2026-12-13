@@ -3,7 +3,6 @@ package io.github.stream29.kodex.app.cloudbackend.cli.core
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.openai.ContentItem
@@ -117,7 +116,7 @@ private class SpawnQueueBackend(
         // No invocation is live for this root; even an empty claim must be rejected.
         if (expectedInvocationId != null) throw AgentNotActive()
         val control = TurnControl.Steer(commandId, targetEpoch = null, events = listOf(StableUserMessage(content)))
-        check(turns.enqueueControl(agentId, control) == ControlAdmission.Accepted)
+        check(turns.enqueueControl(agentId, control).isAccepted)
         return TurnControlAccepted(commandId)
     }
 }

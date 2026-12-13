@@ -1,7 +1,10 @@
 package io.github.stream29.kodex.app.sessioncatalog.contract
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import kotlinx.serialization.builtins.ListSerializer
@@ -9,8 +12,10 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 val sessionCatalogContractTest by testSuite {
@@ -19,28 +24,60 @@ val sessionCatalogContractTest by testSuite {
     val cwd = AgentCwd("fixture", "/work")
     val provider = AgentProviderConfig.Acp("fixture-acp")
 
-    test("hidden G84 partitions do not change the group's running state or sort timestamp") {
-        val dates = (1..4).map { Instant.parse("2026-01-0${it}T00:00:00Z") }
+    test("hidden G84 partitions do not change the group's running, error, or sort timestamp") {
+        val tActive = Instant.parse("2026-01-01T00:00:00Z")
+        val tOther = Instant.parse("2026-01-02T00:00:00Z")
+        val tScheduled = Instant.parse("2026-01-03T00:00:00Z")
+        val tArchived = Instant.parse("2026-01-04T00:00:00Z")
         val mixed = UnifiedSessionGroupSummary(
-            "env", "/mixed", dates[3], true, true, true, true, true,
-            partitions = listOf(
-                UnifiedSessionGroupPartition(false, false, false, dates[0]),
-                UnifiedSessionGroupPartition(true, false, true, dates[1]),
-                UnifiedSessionGroupPartition(false, true, false, dates[2]),
-                UnifiedSessionGroupPartition(true, true, true, dates[3]),
+            environmentId = "env",
+            cwd = "/mixed",
+            partitions = mapOf(
+                SessionLifecycleKind.Active to UnifiedSessionGroupPartition(
+                    hasRunning = false,
+                    hasError = false,
+                    latestUpdatedAt = tActive,
+                ),
+                SessionLifecycleKind.Scheduled to UnifiedSessionGroupPartition(
+                    hasRunning = false,
+                    hasError = true,
+                    latestUpdatedAt = tScheduled,
+                ),
+                SessionLifecycleKind.Archived to UnifiedSessionGroupPartition(
+                    hasRunning = true,
+                    hasError = true,
+                    latestUpdatedAt = tArchived,
+                ),
             ),
         )
-        val second = mixed.copy(cwd = "/other", partitions = listOf(
-            UnifiedSessionGroupPartition(false, false, false, dates[1]),
-        ))
-        for ((index, filters) in listOf(false to false, true to false, false to true, true to true).withIndex()) {
+        val second = UnifiedSessionGroupSummary(
+            environmentId = "env",
+            cwd = "/other",
+            partitions = mapOf(
+                SessionLifecycleKind.Active to UnifiedSessionGroupPartition(
+                    hasRunning = false,
+                    hasError = false,
+                    latestUpdatedAt = tOther,
+                ),
+            ),
+        )
+        val cases = listOf(
+            Triple(false to false, tActive, false to false),
+            Triple(false to true, tScheduled, false to true),
+            Triple(true to false, tArchived, true to true),
+            Triple(true to true, tArchived, true to true),
+        )
+        for ((filters, expectedTime, expectedFlags) in cases) {
             val visible = assertNotNull(SessionGroupsState(
-                groups = listOf(mixed, second), showArchived = filters.first, showScheduled = filters.second,
+                groups = listOf(mixed, second),
+                showArchived = filters.first,
+                showScheduled = filters.second,
             ).visibleGroups)
             val group = visible.single { it.key == mixed.key }
-            assertEquals(dates[index], group.latestUpdatedAt)
-            assertEquals(filters.first, group.hasRunning)
-            assertEquals(if (index == 0) second.key else mixed.key, visible.first().key)
+            assertEquals(expectedTime, group.latestUpdatedAt)
+            assertEquals(expectedFlags.first, group.hasRunning)
+            assertEquals(expectedFlags.second, group.hasError)
+            assertEquals(if (filters == (false to false)) second.key else mixed.key, visible.first().key)
         }
     }
 
@@ -61,19 +98,25 @@ val sessionCatalogContractTest by testSuite {
     }
 
     test("catalogDatesRoundTripWithoutADuplicateActivityField") {
+        val archivedAt = Instant.parse("2026-01-03T04:05:06Z")
         val entry = SessionCatalogEntry(
             rootAgentId = AgentId(103), cwd = cwd, providerConfig = provider,
             name = "Thread",
             createdAt = Instant.parse("2026-01-01T00:00:00.123456789Z"),
             updatedAt = Instant.parse("2026-01-02T03:04:05.987654321Z"),
-            archived = true,
+            lifecycle = SessionLifecycle.Archived(archivedAt),
+            completionStatus = AgentCompletionOutcome.Success,
+            hasError = true,
             running = true,
             isActive = true,
         )
         val encoded = json.encodeToJsonElement(serializer, entry)
 
         assertEquals(
-            setOf("rootAgentId", "name", "createdAt", "updatedAt", "completionStatus", "running", "isActive", "cwd", "providerConfig"),
+            setOf(
+                "rootAgentId", "name", "createdAt", "updatedAt",
+                "lifecycle", "completionStatus", "hasError", "running", "isActive", "cwd", "providerConfig",
+            ),
             encoded.jsonObject.keys,
         )
         assertEquals(entry, json.decodeFromJsonElement(serializer, encoded))
@@ -104,18 +147,29 @@ val sessionCatalogContractTest by testSuite {
         )
         assertEquals(false, entry.isActive)
         assertEquals(false, entry.running)
+        assertEquals(false, entry.hasError)
+        assertEquals(SessionLifecycle.Active, entry.lifecycle)
+        assertNull(entry.completionStatus)
         val decoded = json.decodeFromString(serializer, """{"rootAgentId":103,"cwd":{"environmentId":"fixture","path":"/work"},"providerConfig":{"type":"acp","clientConfigId":"fixture-acp"}}""")
         assertEquals(AgentId(103), decoded.rootAgentId)
         assertEquals(false, decoded.isActive)
         assertEquals(false, decoded.running)
+        assertEquals(false, decoded.hasError)
+        assertEquals(SessionLifecycle.Active, decoded.lifecycle)
+        assertNull(decoded.completionStatus)
     }
 
-    test("catalogPreservesUnloadedIdleAndRunningSnapshotsRegardlessOfArchive") {
-        for (archived in listOf(false, true)) {
+    test("catalogPreservesUnloadedIdleAndRunningSnapshotsRegardlessOfLifecycle") {
+        val lifecycles = listOf(
+            SessionLifecycle.Active,
+            SessionLifecycle.Scheduled,
+            SessionLifecycle.Archived(Instant.parse("2026-01-03T00:00:00Z")),
+        )
+        for (lifecycle in lifecycles) {
             for ((active, running) in listOf(false to false, true to false, true to true)) {
                 val entry = SessionCatalogEntry(
                     rootAgentId = AgentId(103), cwd = cwd, providerConfig = provider,
-                    archived = archived,
+                    lifecycle = lifecycle,
                     running = running,
                     isActive = active,
                 )
@@ -147,19 +201,24 @@ val sessionCatalogContractTest by testSuite {
     test("sessionCatalogRowVisibleUpdatedAtHidesTimeOnlyWhileRunningAndPreservesRawTimestamp") {
         val updatedAt = Instant.parse("2026-12-09T10:00:00Z")
         val createdAt = Instant.parse("2026-12-09T09:00:00Z")
+        val lifecycles = listOf(
+            SessionLifecycle.Active,
+            SessionLifecycle.Scheduled,
+            SessionLifecycle.Archived(updatedAt),
+        )
         for (runner in SessionRunnerKind.entries) {
             for (hasPendingAsk in listOf(false, true)) {
-                for (archived in listOf(false, true)) {
+                for (lifecycle in lifecycles) {
                     for (offline in listOf(false, true)) {
                         val idleWithTime = SessionCatalogRow(
                             rootAgentId = AgentId(10),
                             name = "Work",
                             cwd = "/repo",
                             environmentId = "macbook",
-                            archived = archived,
-                            hasSchedule = false,
+                            lifecycle = lifecycle,
                             running = false,
                             hasPendingAsk = hasPendingAsk,
+                            hasError = false,
                             offline = offline,
                             updatedAt = updatedAt,
                             createdAt = createdAt,
@@ -167,6 +226,9 @@ val sessionCatalogContractTest by testSuite {
                         )
                         assertEquals(updatedAt, idleWithTime.visibleUpdatedAt)
                         assertEquals(updatedAt, idleWithTime.updatedAt)
+                        assertEquals(lifecycle.isArchived, idleWithTime.archived)
+                        assertEquals(lifecycle.isScheduled, idleWithTime.hasSchedule)
+                        assertNull(idleWithTime.completionStatus)
 
                         val runningWithTime = idleWithTime.copy(running = true)
                         assertNull(runningWithTime.visibleUpdatedAt)
@@ -181,5 +243,24 @@ val sessionCatalogContractTest by testSuite {
                 }
             }
         }
+        val child = SessionCatalogRow(
+            rootAgentId = AgentId(11),
+            name = "Worker",
+            cwd = "/repo",
+            environmentId = "macbook",
+            lifecycle = SessionLifecycle.Archived(updatedAt),
+            running = false,
+            hasPendingAsk = false,
+            hasError = true,
+            offline = false,
+            updatedAt = updatedAt,
+            createdAt = createdAt,
+            completionStatus = AgentCompletionOutcome.Success,
+            isChild = true,
+        )
+        assertFalse(child.archived)
+        assertFalse(child.hasSchedule)
+        assertTrue(child.hasError)
+        assertEquals(AgentCompletionOutcome.Success, child.completionStatus)
     }
 }

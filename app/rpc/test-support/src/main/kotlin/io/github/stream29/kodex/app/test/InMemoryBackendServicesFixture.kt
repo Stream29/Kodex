@@ -44,7 +44,6 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.TurnAlreadyActiveException
-import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.inmemory.InMemoryTurnStore
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
@@ -378,28 +377,32 @@ internal class TestInMemoryBackendPersistence(
     override val environmentShells: BackendEnvironmentShells = InMemoryBackendEnvironmentShells { daemons.value }
     override val invocationVerifier: AgentInvocationVerifier = AgentInvocationVerifier { _, _ -> true }
 
-    private val schedules = InMemoryScheduleRepository()
-    override val scheduleRepository: ScheduleRepository = schedules
-
     private val groupsNonceFlow = MutableStateFlow(1L)
     private val perGroupNonces = MutableStateFlow<Map<AgentCwd, Long>>(emptyMap())
+    private val notifySessionGroupsChanged: (Set<AgentCwd>) -> Unit = { affectedGroups ->
+        groupsNonceFlow.update { it + 1L }
+        perGroupNonces.update { current ->
+            val updated = current.toMutableMap()
+            for (group in affectedGroups) {
+                updated[group] = (updated[group] ?: 0L) + 1L
+            }
+            updated
+        }
+    }
 
     private val sessionStore = InMemorySessionStore()
+    private val schedules = InMemoryScheduleRepository(
+        store = sessionStore,
+        onSessionGroupsChanged = notifySessionGroupsChanged,
+    )
+    override val scheduleRepository: ScheduleRepository = schedules
+
     private val delegateSessions: InMemoryKodexSessionRepository = persistenceScope.InMemoryKodexSessionRepository(
         dependencies = effectiveDependencies,
         store = sessionStore,
         executionReconfigureHooks = executionReconfigureHooks,
         onDelete = { deletedIds -> schedules.deleteForAgents(deletedIds) },
-        onSessionGroupsChanged = { affectedGroups ->
-            groupsNonceFlow.update { it + 1L }
-            perGroupNonces.update { current ->
-                val updated = current.toMutableMap()
-                for (group in affectedGroups) {
-                    updated[group] = (updated[group] ?: 0L) + 1L
-                }
-                updated
-            }
-        },
+        onSessionGroupsChanged = notifySessionGroupsChanged,
     )
 
     override val sessionRepository: KodexSessionRepository = StatelessSessionRepositoryAdapter(
@@ -450,7 +453,7 @@ internal class TestInMemoryBackendPersistence(
         val neighborhood = delegateSessions.readAgentNeighborhood(agentId, query.metadataOnly) ?: return null
         val active = ownedTurnStore.listActiveAgents()
         val online = getEnvironments().filter { it.status == EnvironmentStatus.Online }.map { it.environmentId.value }.toSet()
-        suspend fun project(summary: io.github.stream29.kodex.agentsession.contract.StoredAgentSummary): SubagentSummary {
+        fun project(summary: io.github.stream29.kodex.agentsession.contract.StoredAgentSummary): SubagentSummary {
             val running = summary.identity.agentId in active
             return SubagentSummary(
                 agentId = summary.identity.agentId,
@@ -459,23 +462,31 @@ internal class TestInMemoryBackendPersistence(
                 name = summary.name,
                 cwd = summary.cwd,
                 providerConfig = summary.providerConfig,
-                status = if (running) TaskSessionStatus.Running else TaskSessionStatus.Idle,
+                status = TaskSessionStatus.fromFacts(
+                    hasPendingAsk = summary.hasPendingAsk,
+                    running = running,
+                    awaitingEvent = summary.awaitingEvent,
+                    hasError = summary.hasError,
+                ),
                 running = running,
                 completionStatus = summary.identity.completionStatus,
                 updatedAt = summary.updatedAt,
                 online = summary.cwd.environmentId in online,
                 createdAt = summary.createdAt,
+                hasError = summary.hasError,
             )
         }
         val limit = query.idleLimit ?: 20
         var idle = 0
-        val page = neighborhood.children.filter { query.includeArchived || !it.identity.completed }.map { project(it) }
-            .sortedBy { it.status }.filter { it.status != TaskSessionStatus.Idle || idle++ < limit }
+        val page = neighborhood.children.filter { query.includeCompleted || !it.identity.completed }.map { project(it) }
+            .sortedWith(compareBy<SubagentSummary> { it.status }.thenByDescending { it.updatedAt }.thenByDescending { it.agentId })
+            .filter { it.status != TaskSessionStatus.Idle || idle++ < limit }
         return SubagentsSnapshot(
             children = page,
             parent = neighborhood.parent?.let { project(it) },
             hiddenIdleCount = (idle - limit).coerceAtLeast(0),
             selected = neighborhood.selected?.let { project(it) },
+            selectedSessionLifecycle = neighborhood.selectedSessionLifecycle,
         )
     }
 
@@ -499,7 +510,7 @@ internal class TestInMemoryBackendPersistence(
                 cwd = groupKey,
                 latestUpdatedAt = groupEntries.mapNotNull { it.lastActivityAt }.maxOrNull(),
                 hasRunning = groupEntries.any { it.running },
-                hasUnarchived = groupEntries.any { !it.archived },
+                hasUnarchived = groupEntries.any { !it.lifecycle.isArchived },
             )
         }.sortedWith(
             compareByDescending<BackendSessionGroupSummary> { it.latestUpdatedAt }

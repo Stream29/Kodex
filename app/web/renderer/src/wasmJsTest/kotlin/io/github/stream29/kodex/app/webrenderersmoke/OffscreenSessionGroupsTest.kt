@@ -28,6 +28,8 @@ import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.app.ui.compose.rememberComposeApplicationPopupRenderer
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
@@ -60,13 +62,13 @@ val offscreenSessionGroupsTest by testSuite {
             Row(Modifier.fillMaxSize()) {
                 Box(Modifier.width(240.dp)) {
                     renderer.Panel(
-                        listOf(header, entry), "Sessions", false, false, {}, {}, {}, {}, { created += it.cwd }, {}, {},
+                        listOf(header, entry), "Sessions", false, "Show archived", false, {}, {}, {}, {}, { created += it.cwd }, {}, {},
                         { row, origin -> menu = row to origin }, {}, {}, {}, {}, {}, null,
                     )
                 }
             }
             menu?.let { (row, origin) ->
-                renderer.ContextMenu(row, origin, { menu = null }, {}, {}, true, null, "Copy session ID", { _, _ -> })
+                renderer.ContextMenu(row, origin, { menu = null }, {}, {}, true, null, "Copy session ID", null, { _, _ -> })
             }
         }
         try {
@@ -123,7 +125,7 @@ val offscreenSessionGroupsTest by testSuite {
                 Box(Modifier.width(240.dp)) {
                     rememberComposeSessionGroupsRenderer().Panel(
                         listOf(SessionGroupRow.Header(path, "project", null, true, false)),
-                        "Sessions", false, false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {}, {}, {}, {}, null,
+                        "Sessions", false, "Show archived", false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {}, {}, {}, {}, null,
                     )
                 }
             }
@@ -146,7 +148,7 @@ val offscreenSessionGroupsTest by testSuite {
         val scene = OffscreenScene.create(width = 240, height = 210) {
             rememberComposeSessionGroupsRenderer().Panel(
                 listOf(SessionGroupRow.Header(path, "project", null, true, false)),
-                "Sessions", false, false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {}, {}, {}, {}, null,
+                "Sessions", false, "Show archived", false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {}, {}, {}, {}, null,
             )
         }
         try {
@@ -261,6 +263,7 @@ val offscreenSessionGroupsTest by testSuite {
                 },
                 title = "Sessions",
                 showArchived = archived,
+                showArchivedLabel = "Show archived",
                 showScheduled = scheduled,
                 onShowArchived = { archived = it },
                 onShowScheduled = { scheduled = it },
@@ -341,15 +344,15 @@ val offscreenSessionGroupsTest by testSuite {
         val scene = OffscreenScene.create(width = 210, height = 240) {
             rememberComposeSessionGroupsRenderer().Panel(
                 buildList {
-                    add(SessionGroupRow.EnvironmentHeader("env-run", "Mac", EnvironmentStatus.Online, envExpanded, true, 1))
+                    add(SessionGroupRow.EnvironmentHeader("env-run", "Mac", EnvironmentStatus.Online, envExpanded, true, 1, hasError = true))
                     if (envExpanded) {
-                        add(SessionGroupRow.Header("/running", "running", null, expanded, true, environmentId = "env-run", environmentLabel = "Mac"))
+                        add(SessionGroupRow.Header("/running", "running", null, expanded, true, environmentId = "env-run", environmentLabel = "Mac", hasError = true))
                         if (expanded) {
-                            add(SessionGroupRow.Entry("/running", catalogFixtureRow(AgentId(3), "Working", running = true), false, environmentId = "env-run"))
+                            add(SessionGroupRow.Entry("/running", catalogFixtureRow(AgentId(3), "Working", running = true, hasError = true), false, environmentId = "env-run"))
                         }
                     }
                 },
-                "Sessions", false, false, {}, {}, {}, { expanded = !expanded }, {}, {}, {}, { _, _ -> },
+                "Sessions", false, "Show archived", false, {}, {}, {}, { expanded = !expanded }, {}, {}, {}, { _, _ -> },
                 { envExpanded = !envExpanded }, {}, {}, {}, {}, null,
             )
         }
@@ -357,18 +360,18 @@ val offscreenSessionGroupsTest by testSuite {
             fun indicators() = scene.nodes().count {
                 it.config.getOrNull(SemanticsProperties.ProgressBarRangeInfo) == ProgressBarRangeInfo.Indeterminate
             }
-            scene.settle(waitForIdle = false) { scene.hasText("Mac") && indicators() == 1 }
+            scene.settle(waitForIdle = false) { scene.hasText("Mac") && indicators() == 1 && scene.hasText("Error") }
             val collapsedTitleLeft = scene.text("Mac").boundsInWindow.left
-            assertEquals("Collapsed; Running", scene.control("Mac").config.getOrNull(SemanticsProperties.StateDescription))
+            assertEquals("Collapsed; Running; Error", scene.control("Mac").config.getOrNull(SemanticsProperties.StateDescription))
             scene.clickDescription("Mac")
             scene.settle(waitForIdle = false) { scene.hasDescription("/running") && indicators() == 1 }
             assertEquals(collapsedTitleLeft, scene.text("Mac").boundsInWindow.left, "Running indicator must not shift the device title")
-            assertEquals("Expanded; Running", scene.control("Mac").config.getOrNull(SemanticsProperties.StateDescription))
-            assertEquals("Collapsed; Running", scene.control("/running").config.getOrNull(SemanticsProperties.StateDescription))
+            assertEquals("Expanded; Running; Error", scene.control("Mac").config.getOrNull(SemanticsProperties.StateDescription))
+            assertEquals("Collapsed; Running; Error", scene.control("/running").config.getOrNull(SemanticsProperties.StateDescription))
             scene.clickDescription("/running")
             scene.settle(waitForIdle = false) { scene.hasText("Working") && indicators() == 1 }
-            assertEquals("Expanded; Running", scene.control("/running").config.getOrNull(SemanticsProperties.StateDescription))
-            assertEquals("Running", scene.control("Working").config.getOrNull(SemanticsProperties.StateDescription))
+            assertEquals("Expanded; Running; Error", scene.control("/running").config.getOrNull(SemanticsProperties.StateDescription))
+            assertEquals("Running; Error", scene.control("Working").config.getOrNull(SemanticsProperties.StateDescription))
         } finally { scene.close() }
     } }
 
@@ -383,6 +386,7 @@ val offscreenSessionGroupsTest by testSuite {
                         createdAt = timestamp.takeIf { index == 1500 },
                         updatedAt = timestamp.takeIf { index == 1500 },
                         archived = index == 1500,
+                        completionStatus = AgentCompletionOutcome.Success.takeIf { index == 1500 },
                     ),
                     selected = false,
                 )
@@ -395,7 +399,7 @@ val offscreenSessionGroupsTest by testSuite {
                 val renderer = rememberComposeSessionGroupsRenderer()
                 renderer.Panel(
                     listOf(header) + entries.dropLast(1) + last,
-                    "Sessions", false, false, {}, {}, {}, {}, {}, {},
+                    "Sessions", false, "Show archived", false, {}, {}, {}, {}, {}, {},
                     onOpen = { commands += "open" to it.entry.rootAgentId },
                     onContextMenu = { row, origin -> menu = row to origin },
                     onToggleEnvironment = {},
@@ -408,7 +412,8 @@ val offscreenSessionGroupsTest by testSuite {
                     renderer.ContextMenu(
                         row, origin, ::dismiss,
                         onRename = { dismiss(); commands += "rename" to row.entry.rootAgentId },
-                        onSetCompletion = { id, outcome -> dismiss(); commands += (if (outcome == null) "unarchive" else "fail") to id },
+                        onSetArchived = { id, archived -> dismiss(); commands += (if (archived) "archive" else "unarchive") to id },
+                        onSetCompletion = { id, outcome -> dismiss(); commands += (if (outcome == null) "reopen" else "fail") to id },
                         deleteEnabled = !row.entry.running,
                         onCopyId = null,
                         copyIdLabel = "Copy session ID",
@@ -440,7 +445,7 @@ val offscreenSessionGroupsTest by testSuite {
                 val formatted = formatPopupTimestamp(timestamp, TimeZone.currentSystemDefault())
                 assertTrue(scene.hasText("Created at: $formatted"))
                 assertTrue(scene.hasText("Updated at: $formatted"))
-                assertTrue(scene.hasText("Reopen"))
+                assertTrue(scene.hasText("Unarchive") && scene.hasText("Reopen"))
                 assertFalse(scene.hasText("Fork"))
                 scene.key(Key.Enter)
                 scene.settle { !scene.hasText("Rename") && scene.isFocused("Bulk row 1500") }
@@ -449,7 +454,7 @@ val offscreenSessionGroupsTest by testSuite {
 
                 scene.key(Key.F10, shift = true)
                 scene.settle { scene.overlayTextFocused("Rename") }
-                scene.click("Reopen")
+                scene.click("Unarchive")
                 scene.settle { !scene.hasText("Rename") && scene.isFocused("Bulk row 1500") }
                 val expected = listOf("rename" to lastRef, "unarchive" to lastRef)
                 assertEquals(expected, commands)
@@ -535,6 +540,7 @@ val offscreenSessionGroupsTest by testSuite {
                     rows = rows,
                     title = "Sessions",
                     showArchived = false,
+                    showArchivedLabel = "Show archived",
                     showScheduled = false,
                     onShowArchived = {},
                     onShowScheduled = {},
@@ -672,6 +678,7 @@ val offscreenSessionGroupsTest by testSuite {
                     },
                     title = "Tasks",
                     showArchived = false,
+                    showArchivedLabel = "Show archived",
                     showScheduled = false,
                     onShowArchived = {},
                     onShowScheduled = {},
@@ -744,8 +751,21 @@ internal fun androidx.compose.ui.semantics.SemanticsNode.collectDescendantTexts(
 internal fun catalogFixtureRow(
     id: AgentId, name: String, environmentId: String = "", archived: Boolean = false,
     running: Boolean = false, updatedAt: Instant? = null, createdAt: Instant? = null,
-) = SessionCatalogRow(id, name, null, environmentId, archived, false,
-    running, false, false, updatedAt, createdAt)
+    hasError: Boolean = false, completionStatus: AgentCompletionOutcome? = null,
+) = SessionCatalogRow(
+    rootAgentId = id,
+    name = name,
+    cwd = null,
+    environmentId = environmentId,
+    lifecycle = if (archived) SessionLifecycle.Archived(Instant.DISTANT_PAST) else SessionLifecycle.Active,
+    running = running,
+    hasPendingAsk = false,
+    hasError = hasError,
+    offline = false,
+    updatedAt = updatedAt,
+    createdAt = createdAt,
+    completionStatus = completionStatus,
+)
 
 private fun OffscreenScene.control(label: String) = nodes().single {
     it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true

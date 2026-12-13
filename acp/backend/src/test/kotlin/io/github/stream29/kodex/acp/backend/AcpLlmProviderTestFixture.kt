@@ -22,6 +22,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCurs
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
@@ -29,8 +30,10 @@ import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchE
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
+import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationWithIndex
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.openai.CompactionPhase
@@ -67,7 +70,8 @@ internal fun acpSettings() = KodexAgentSettings(
     runner = AgentRunnerSettings.Acp(AgentProviderConfig.Acp("acp")),
 )
 
-internal suspend fun seededHost(externalId: String) = TestHost(acpSettings()).also { it.seedContinuation(externalId) }
+internal suspend fun seededHost(externalId: String, lastDispatchedCommitIndex: Int? = 0) =
+    TestHost(acpSettings()).also { it.seedContinuation(externalId, lastDispatchedCommitIndex) }
 
 internal fun user(text: String) = StableUserMessage(listOf(ContentItem.InputText(text)))
 
@@ -125,6 +129,7 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWait
     var active = true
     var beforeSettlePending: suspend () -> Unit = {}
     var beforeSettingsPatch: suspend () -> Unit = {}
+    var afterAppend: suspend (List<AgentCommit>, Int) -> Unit = { _, _ -> }
     private var turnFrontier: MainTrackFrontier? = null
     private val steerObservations = MutableStateFlow(0)
     private val controlObservations = MutableStateFlow(0)
@@ -145,9 +150,11 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWait
         ownedFrontier()
     }
 
-    private suspend fun ownedFrontier(): MainTrackFrontier {
-        currentCoroutineContext().ensureActive()
-        if (!active) throw CancellationException("Runtime stopped this turn")
+    private suspend fun ownedFrontier(cleanup: Boolean = false): MainTrackFrontier {
+        if (!cleanup) {
+            currentCoroutineContext().ensureActive()
+            if (!active) throw CancellationException("Runtime stopped this turn")
+        }
         val expected = checkNotNull(turnFrontier)
         return currentFrontier().also {
             if (it.revertClock != expected.revertClock) throw RevertClockMismatchException(expected.revertClock, it.revertClock)
@@ -179,12 +186,15 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWait
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
     ): Int {
         val expected = ownedFrontier()
-        if (patchSettings == null) {
-            return storage.commitIfAt(expected.revertClock, expected.turnClock, null, commits)
+        val index = if (patchSettings == null) {
+            storage.commitIfAt(expected.revertClock, expected.turnClock, null, commits)
+        } else {
+            beforeSettingsPatch()
+            storage.patchSettingsIfAt(expected.revertClock, expected.turnClock, commits, Clock.System.now(), patchSettings)
+                ?: expected.mainTrackIndex
         }
-        beforeSettingsPatch()
-        return storage.patchSettingsIfAt(expected.revertClock, expected.turnClock, commits, Clock.System.now(), patchSettings)
-            ?: expected.mainTrackIndex
+        afterAppend(commits, index)
+        return index
     }
 
     override suspend fun addPending(pending: PendingRecord): Int =
@@ -218,6 +228,35 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWait
         if (storage.cancelPendingAskUsers(reason).isNotEmpty()) publishedAskCleanupHeads += storage.currentHead()
     }
 
+    override suspend fun rollbackAcpContinuationIfPresent(
+        externalSessionId: String,
+        created: Boolean,
+        expectedNextWatermark: Int,
+        previousWatermark: Int?,
+    ): Boolean {
+        val frontier = ownedFrontier(cleanup = true)
+        if (frontier.mainTrackIndex < 0) return false
+        val settings = storage.getSettingsAtOrNull(frontier.mainTrackIndex) ?: return false
+        val activeCursor = storage.activeAcpContinuationWithIndex(settings, frontier) ?: return false
+        if (activeCursor.cursor.externalSessionId != externalSessionId) return false
+        val rollbackCommit: AgentCommit = if (created) {
+            StableContinuationInvalid("prompt_not_attempted")
+        } else {
+            if (activeCursor.cursor.lastDispatchedCommitIndex != expectedNextWatermark) return false
+            StableContinuation(
+                activeCursor.cursor.copy(lastDispatchedCommitIndex = previousWatermark),
+                frontier.revertClock.value,
+            )
+        }
+        storage.commitIfAt(
+            frontier.revertClock,
+            frontier.turnClock,
+            frontier.mainTrackIndex,
+            listOf(rollbackCommit),
+        )
+        return true
+    }
+
     suspend fun accept(vararg inputs: AgentCommit.Steerable): ProviderTurn {
         val (before, frontier) = storage.beginTurn()
         turnFrontier = frontier
@@ -226,10 +265,18 @@ internal class TestHost(initial: KodexAgentSettings) : ProviderHost, AskUserWait
     }
 
     suspend fun settings() = storage.getSettingsAt(storage.latestIndex())
-    suspend fun seedContinuation(id: String) {
+    suspend fun seedContinuation(id: String) = seedContinuation(id, storage.latestIndex())
+    suspend fun seedContinuation(id: String, lastDispatchedCommitIndex: Int?) {
         val settings = settings()
         val config = assertIs<AgentRunnerSettings.Acp>(settings.runner).providerConfig
-        storage.commit(listOf(StableContinuation(ContinuationCursor.Acp(config.clientConfigId, settings.cwd, id), storage.cacheNonce())))
+        storage.commit(
+            listOf(
+                StableContinuation(
+                    ContinuationCursor.Acp(config.clientConfigId, settings.cwd, id, lastDispatchedCommitIndex),
+                    storage.cacheNonce(),
+                ),
+            ),
+        )
     }
     suspend fun bridgeKey() = settings().let {
         AcpBridgeKey(AgentId(1), it.cwd, (it.runner as AgentRunnerSettings.Acp).providerConfig.clientConfigId)
@@ -249,6 +296,7 @@ internal class ProviderWire(
     private val openConfigValue: String? = null,
     private val beforeNew: () -> Unit = {},
     private val onCancel: suspend () -> Unit = {},
+    private val failPromptSendLine: (() -> Throwable)? = null,
     private val onPrompt: suspend ProviderWire.(Prompt) -> Unit = {},
 ) : AcpTransport {
     data class Prompt(val id: JsonElement, val sid: String, val texts: List<String>)
@@ -293,6 +341,7 @@ internal class ProviderWire(
                 })
             }
             "session/prompt" -> {
+                failPromptSendLine?.invoke()?.let { throw it }
                 val texts = params.getValue("prompt").jsonArray.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.content }
                 val prompt = Prompt(id, sid, texts)
                 prompts.send(prompt)

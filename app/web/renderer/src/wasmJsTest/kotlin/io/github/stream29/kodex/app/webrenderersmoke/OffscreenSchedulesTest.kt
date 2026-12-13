@@ -64,31 +64,39 @@ val offscreenSchedulesTest by testSuite {
         } finally { scene.close(); model.close() }
     } }
 
-    test("Schedules uses the same four levels for one and many children and keeps commands typed") { offscreenTest {
-        val daily = webSchedule(1, "Daily build", cron = "0 9 * * *").copy(sessionRunning = true, sessionHasPendingAsk = true)
+    test("Schedules uses the same four levels for one and many children, renders error independently, and has no showArchived filter") { offscreenTest {
+        val daily = webSchedule(1, "Daily build", cron = "0 9 * * *").copy(
+            sessionRunning = true, sessionHasPendingAsk = true, sessionHasError = true,
+        )
         val hourly = daily.copy(record = daily.record.copy(scheduleId = 2, description = "Hourly check", cron = "0 * * * *"))
         val single = webSchedule(3, "Friday review", cron = "0 18 * * Fri", acp = true, sessionId = 18)
-        val archived = webSchedule(4, "Retired reminder", sessionId = 9).copy(
+        val completed = webSchedule(4, "Retired reminder", sessionId = 9).copy(
             sessionName = "Failed schedule owner",
             sessionCompletionStatus = AgentCompletionOutcome.Failure,
+            sessionHasError = true,
             createdAt = Instant.parse("2026-12-10T01:01:01Z"),
             updatedAt = Instant.parse("2026-12-11T02:02:02Z"),
         )
-        val port = WebSchedulesPort(listOf(daily, hourly, single, archived))
+        val port = WebSchedulesPort(listOf(daily, hourly, single, completed))
         val actions = UnifiedCatalogFixture(emptyList())
         val scope = CoroutineScope(currentCoroutineContext())
         val model = createSchedulesCatalogViewModel(scope, port, actions)
         val toastHost = FrontendToastHost(scope)
         val clipboard = mutableListOf<String>()
         var errorColor = androidx.compose.ui.graphics.Color.Unspecified
-        val scene = OffscreenScene.create(width = 380, height = 660) {
+        val scene = OffscreenScene.create(width = 380, height = 720) {
             errorColor = MaterialTheme.colorScheme.error
             val copy = rememberBrowserIdCopy(toastHost) { clipboard += it; true }
             ComposeSchedulesCatalog(model, 0.dp, { throw it }, selected = single.rootAgentId, onCopyId = copy)
             FrontendToastOverlay(toastHost.toasts.collectAsState().value, toastHost::dismissToast, Modifier)
         }
         try {
-            scene.settle { scene.hasText("Daily build") && scene.hasText("Hourly check") && scene.hasText("Friday review") }
+            scene.settle {
+                scene.hasText("Daily build") && scene.hasText("Hourly check") &&
+                    scene.hasText("Friday review") && scene.hasText("Retired reminder")
+            }
+            assertFalse(scene.hasDescription("Schedules options"))
+            assertFalse(scene.hasText("Show archived"))
             val environment = scene.text("Unknown").boundsInWindow
             val directory = scene.text("project").boundsInWindow
             val parent = scene.text("Build session").boundsInWindow
@@ -102,9 +110,10 @@ val offscreenSchedulesTest by testSuite {
             assertTrue(environment.left < directory.left && directory.left < parent.left &&
                 directory.left < child.left && parent.top < child.top, "$environment -> $directory -> $parent -> $child")
             assertTrue(scene.text("Awaiting reply").boundsInWindow.bottom <= child.top, "Pending reply belongs to the parent")
+            assertTrue(scene.hasText("Error"), "Error badge must not be masked by Awaiting reply")
             assertTrue(scene.hasText("Daily 09:00") && scene.hasText("Hourly") && scene.hasText("Fri 18:00"), "Readable periods")
             assertTrue(scene.nodes().any { it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { text -> text.text.startsWith("Next ") } })
-            assertFalse(scene.hasText("Retired reminder") || scene.hasText("ACP"))
+            assertFalse(scene.hasText("ACP"))
 
             scene.click("Review session")
             scene.click("Daily build")
@@ -113,6 +122,7 @@ val offscreenSchedulesTest by testSuite {
             scene.settle { !scene.hasText("Daily build") && scene.hasText("Friday review") }
             scene.contextText("Review session")
             scene.settle { scene.hasText("Collapse") && scene.hasText("Rename") }
+            assertFalse(scene.hasText("Archive") || scene.hasText("Unarchive"))
             scene.click("Collapse")
             scene.settle { !scene.hasText("Friday review") }
             scene.clickDescription("Expand schedules for Review session")
@@ -121,7 +131,10 @@ val offscreenSchedulesTest by testSuite {
             scene.contextText("Review session")
             scene.settle { scene.hasText("Rename") }
             port.setRunning(single.rootAgentId, true)
-            scene.settle { scene.hasText("Rename") && model.state.value.groups.single().directories.single().sessions.last().running }
+            scene.settle {
+                scene.hasText("Rename") && model.state.value.groups.single().directories.single().sessions
+                    .single { it.rootAgentId == single.rootAgentId }.running
+            }
             assertTrue(generateSequence(scene.text("Delete")) { it.parent }.any {
                 it.config.getOrNull(SemanticsProperties.Disabled) != null
             })
@@ -144,14 +157,13 @@ val offscreenSchedulesTest by testSuite {
             scene.click("Unknown")
             scene.settle { scene.hasText("project") && !scene.hasText("Review session") }
             scene.click("project")
-            scene.settle { scene.hasText("Friday review") && !scene.hasText("Daily build") }
-            scene.toggleCatalogFilter("Schedules", "Show archived")
-            scene.settle { scene.hasText("Retired reminder") && scene.hasText("Failed") }
+            scene.settle { scene.hasText("Friday review") && !scene.hasText("Daily build") && scene.hasText("Retired reminder") && scene.hasText("Failed") }
             val layouts = mutableListOf<TextLayoutResult>()
             assertTrue(assertNotNull(scene.text("Failed").config.getOrNull(SemanticsActions.GetTextLayoutResult)?.action)(layouts))
             assertEquals(errorColor, layouts.single().layoutInput.style.color)
             scene.contextText("Failed schedule owner")
             scene.settle { scene.hasText("Reopen") && scene.hasText("Copy session ID") }
+            assertFalse(scene.hasText("Archive") || scene.hasText("Unarchive"))
             assertTrue(scene.hasText("Index: 9") && scene.hasText("Environment: Unknown"))
             assertFalse(scene.hasText("mac") || scene.hasText("Environment: mac"))
             for (label in listOf("Created at: ", "Updated at: ")) {

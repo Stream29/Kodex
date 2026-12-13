@@ -186,7 +186,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
             val other = timeout.copy(commandId = "other-command-id")
 
             assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, timeout))
-            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, retry))
+            assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, retry))
             assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, timeout.copy(callId = "other-call")))
             assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, timeout.copy(targetEpoch = RevertClock(2))))
             assertEquals(ControlsSnapshot(1L, listOf(timeout)), store.listControlsWithVersion(agent))
@@ -197,7 +197,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
             val claim = assertNotNull(store.claimHead(agent, lease))
             assertEquals(timeout, claim.control)
             assertTrue(store.dequeueHead(agent, lease, claim))
-            assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, retry))
+            assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, retry))
             assertEquals(ControlsSnapshot(3L, listOf(other)), store.listControlsWithVersion(agent))
         }
     }
@@ -361,16 +361,17 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                 val commands = connection.async()
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { store ->
                     RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey).use { peer ->
-                        assertTrue(contend { (if (it % 2 == 0) store else peer).enqueueControl(agent, command) }
-                            .all { it == ControlAdmission.Accepted })
+                        val initialAdmissions = contend { (if (it % 2 == 0) store else peer).enqueueControl(agent, command) }
+                        assertEquals(1, initialAdmissions.count { it == ControlAdmission.Accepted })
+                        assertEquals(initialAdmissions.size - 1, initialAdmissions.count { it == ControlAdmission.AlreadyAccepted })
                         assertEquals(listOf(command), store.listControlsWithVersion(agent).commands)
                         assertEquals(1L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
                         store.clearPendingWakeup(agent)
                         assertNull(commands.get(keys.wakeupQueuedKey(agent)).awaitRedisCancellable())
                         assertEquals(listOf(ControlAdmission.PayloadConflict), contend { peer.enqueueControl(agent, conflict) }.distinct())
                         assertEquals(1L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
-                        assertEquals(listOf(ControlAdmission.Accepted), contend { peer.enqueueControl(agent, command) }.distinct())
-                        assertEquals(2L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                        assertEquals(listOf(ControlAdmission.AlreadyAccepted), contend { peer.enqueueControl(agent, command) }.distinct())
+                        assertEquals(1L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
                         assertEquals(1L, store.listControlsWithVersion(agent).version)
 
                         val lease = store.startTurn(agent, TurnLeaseId("owner")).leaseId
@@ -380,8 +381,8 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                         assertEquals(1, contend { (if (it % 2 == 0) store else peer).dequeueHead(agent, lease, claim) }.count { it })
                         assertEquals(2L, store.listControlsWithVersion(agent).version)
                         assertTrue(store.finishTurnIfIdle(agent, lease))
-                        assertEquals(ControlAdmission.Accepted, peer.enqueueControl(agent, command))
-                        assertEquals(2L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                        assertEquals(ControlAdmission.AlreadyAccepted, peer.enqueueControl(agent, command))
+                        assertEquals(1L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
                     }
                 }
             }
@@ -447,7 +448,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
         }
     }
 
-    test("Watchdog recovers a lost wakeup after marker TTL; clean Stop does not wake") {
+    test("Watchdog recovers a lost wakeup after marker TTL; Stop release wakes remaining queued controls") {
         val keys = uniqueKeys()
         val agent = AgentId(94)
         val ttlMs = 600L
@@ -457,7 +458,7 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                 val commands = connection.async()
                 RedisTurnStore(client, keys.prefix, keys.wakeupStreamKey, claimTtlMs = ttlMs, nowMs = now::get).use { store ->
                     val command = TurnControl.Resume("waiting")
-                    store.enqueueControl(agent, command)
+                    assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, command))
                     now.addAndGet(ttlMs)
                     val entry = store.claimExpiredWatchdog().single()
                     assertTrue(store.wakeWatchdogWorkIfClaimed(entry))
@@ -473,9 +474,9 @@ val redisTurnStoreIntegrationTest by testSuite(testConfig = TestConfig.testScope
                     val stopping = store.startTurn(agent, TurnLeaseId("stop")).leaseId
                     assertEquals(StopResult.Requested, store.signalCancel(agent, stopping))
                     store.releaseAndWake(agent, stopping)
+                    assertEquals(4L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
                     now.addAndGet(ttlMs)
-                    assertTrue(store.claimExpiredWatchdog().isEmpty())
-                    assertEquals(3L, commands.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                    assertEquals(1, store.claimExpiredWatchdog().size)
                     assertEquals(listOf(command), store.listControlsWithVersion(agent).commands)
                 }
             }

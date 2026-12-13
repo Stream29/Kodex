@@ -731,7 +731,7 @@ private class SubscriptionHost : CloudBrowserHost {
                 return json({ children, parent: null });
             }
             case '/api/frontend-errors': return json('admitted');
-            case '/api/sessions/37/unarchive': state.reopens++; return empty();
+            case '/api/sessions/37/unarchive': state.reopens++; return json({ rootAgentId: 37, lifecycle: { type: 'active' }, changed: false });
             case '/api/agents/37/reopen': state.reopens++; return json({ agentId: 37, reopened: true });
             case '/api/agents/37/workspace': return json(cwd);
             case '/api/agents/37/history/state': return json({ type: 'empty' });

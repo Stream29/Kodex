@@ -8,6 +8,7 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnCancellingException
@@ -154,7 +155,7 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                 assertEquals(emptyList(), store.listControlsWithVersion(agent).commands)
 
                 // Crash after dequeue before PG commit: dedup retains fingerprint without re-queuing.
-                assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, original.copy(traceparent = "retry-1")))
+                assertEquals(ControlAdmission.AlreadyAccepted, store.enqueueControl(agent, original.copy(traceparent = "retry-1")))
                 assertEquals(ControlAdmission.PayloadConflict, store.enqueueControl(agent, conflicting))
                 assertEquals(emptyList(), store.listControlsWithVersion(agent).commands)
 
@@ -337,14 +338,17 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                     assertFailsWith<TurnCancellingException> { store.claimHead(agent, lease, ControlSelection.ResumeBehindSteers) }
                     assertFailsWith<TurnCancellingException> { store.finishTurnIfIdle(agent, lease) }
 
-                    // Simulate crash while Cancelling (without releaseAndWake): Watchdog preserves parked queue without waking.
+                    // Simulate crash while Cancelling (without releaseAndWake): Watchdog refuses Resume recovery,
+                    // rejects disarm while queued controls remain, and wakes remaining controls once Stop is settled.
                     val streamBeforeExpiry = raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable()
                     now.addAndGet(leaseTtlMs)
                     val expiredCancelled = store.claimExpiredWatchdog().single { it.agentId == agent }
                     assertEquals(TurnPhase.Cancelling, expiredCancelled.expiredTurn?.phase)
-                    assertFalse(store.wakeWatchdogWorkIfClaimed(expiredCancelled))
-                    assertTrue(store.removeWatchdogIfClaimed(expiredCancelled))
+                    assertFalse(store.wakeWatchdogWorkIfClaimed(expiredCancelled, TurnControl.Resume("disallowed-resume")))
+                    assertFalse(store.removeWatchdogIfClaimed(expiredCancelled))
                     assertEquals(streamBeforeExpiry, raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                    assertTrue(store.wakeWatchdogWorkIfClaimed(expiredCancelled, recovery = null))
+                    assertEquals(streamBeforeExpiry + 1, raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
                     assertEquals(listOf(s1, s2, s3, r2), store.listControlsWithVersion(agent).commands)
                 }
             }
@@ -438,10 +442,86 @@ val redisTurnFaultInjectionTest by testSuite(compartment = { TestCompartment.Rea
                     val replacement = store.startTurn(agent, TurnLeaseId("cleanup-owner")).leaseId
                     val cleanup = assertNotNull(store.claimHead(agent, replacement))
                     assertEquals(clear, cleanup.control)
-                    assertTrue(store.dequeueHead(agent, replacement, cleanup))
+                    assertTrue(store.dequeueFailTurn(agent, replacement, cleanup))
+                    assertEquals(TurnPhase.Cancelling, (store.getTurnState(agent) as TurnState.Active).phase)
+                    assertFailsWith<TurnCancellingException> { store.dequeueHead(agent, replacement, cleanup) }
                     assertFalse(store.wakeWatchdogWorkIfClaimed(current, clear))
-                    assertNull(store.claimHead(agent, replacement), "no Resume was enqueued")
-                    assertTrue(store.finishTurnIfIdle(agent, replacement))
+                    store.releaseAndWake(agent, replacement)
+                    assertEquals(TurnState.NotActive, store.getTurnState(agent))
+                    assertTrue(store.listControlsWithVersion(agent).commands.isEmpty())
+                }
+            }
+        } finally {
+            cleanupAgentKeys(client, keys, listOf(agent))
+        }
+    }
+
+    test("Redis dequeueFailTurn, Cancelling claim preservation, leading FailTurn cleanup, and scope isolation") {
+        val client = sharedClient()
+        val keys = faultKeys()
+        val now = AtomicLong(7_000_000L)
+        val leaseTtlMs = 5_000L
+        val claimTtlMs = 2_000L
+        val agent = AgentId(310)
+        val epoch = RevertClock(9)
+
+        try {
+            client.connectStrings().use { conn ->
+                val raw = conn.async()
+                RedisTurnStore(
+                    client, keys.prefix, keys.wakeupStreamKey,
+                    leaseTtlMs = leaseTtlMs, claimTtlMs = claimTtlMs, nowMs = now::get,
+                ).use { store ->
+                    val lease1 = store.startTurn(agent, TurnLeaseId("stopping-1")).leaseId
+                    assertEquals(StopResult.Requested, store.signalCancel(agent, lease1))
+                    now.addAndGet(leaseTtlMs)
+                    val claim = store.claimExpiredWatchdog().single()
+                    assertEquals(TurnPhase.Cancelling, claim.expiredTurn?.phase)
+
+                    // Concurrent client enqueue preserves Cancelling claim without waking prematurely.
+                    val clientCmd = faultSteer("shared-cmd-id", epoch)
+                    assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, clientCmd, ControlDeduplicationScope.Client))
+                    assertEquals(0L, raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                    assertFalse(store.removeWatchdogIfClaimed(claim))
+
+                    // System-scoped FailTurn uses the same commandId without conflict and lands at head.
+                    val failCmd = TurnControl.FailTurn("shared-cmd-id", epoch, "Turn cancelled.")
+                    assertTrue(store.wakeWatchdogWorkIfClaimed(claim, failCmd))
+                    assertEquals(1L, raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+                    assertEquals(listOf(failCmd, clientCmd), store.listControlsWithVersion(agent).commands)
+
+                    // Settled Stop release pops consecutive leading FailTurns and wakes remaining clientCmd.
+                    val lease2 = store.startTurn(agent, TurnLeaseId("stopping-2")).leaseId
+                    val extraFail = TurnControl.FailTurn("extra-fail", epoch, "Turn cancelled.")
+                    assertEquals(ControlAdmission.Accepted, store.enqueueControl(agent, extraFail, ControlDeduplicationScope.System))
+                    val headClaim = assertNotNull(store.claimHead(agent, lease2))
+                    assertEquals(extraFail, headClaim.control)
+                    assertTrue(store.dequeueFailTurn(agent, lease2, headClaim))
+                    assertEquals(TurnPhase.Cancelling, (store.getTurnState(agent) as TurnState.Active).phase)
+                    // Still has failCmd at head, followed by clientCmd; releaseAndWake pops failCmd and wakes clientCmd.
+                    store.releaseAndWake(agent, lease2)
+                    assertEquals(listOf(clientCmd), store.listControlsWithVersion(agent).commands)
+                    assertEquals(2L, raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
+
+                    // Settled Stop via Watchdog wake(stopped, null) also pops leading FailTurns without waking empty queue.
+                    val lease3 = store.startTurn(agent, TurnLeaseId("stopping-3")).leaseId
+                    val c = assertNotNull(store.claimHead(agent, lease3))
+                    assertTrue(store.dequeueHead(agent, lease3, c))
+                    assertEquals(StopResult.Requested, store.signalCancel(agent, lease3))
+                    assertEquals(
+                        ControlAdmission.Accepted,
+                        store.enqueueControl(agent, TurnControl.FailTurn("stale-f1", epoch, "old"), ControlDeduplicationScope.System),
+                    )
+                    assertEquals(
+                        ControlAdmission.Accepted,
+                        store.enqueueControl(agent, TurnControl.FailTurn("stale-f2", epoch, "old"), ControlDeduplicationScope.System),
+                    )
+                    now.addAndGet(leaseTtlMs)
+                    val settledClaim = store.claimExpiredWatchdog().single()
+                    assertFalse(store.wakeWatchdogWorkIfClaimed(settledClaim, recovery = null))
+                    assertTrue(store.listControlsWithVersion(agent).commands.isEmpty())
+                    assertTrue(store.removeWatchdogIfClaimed(settledClaim))
+                    assertEquals(2L, raw.xlen(keys.wakeupStreamKey).awaitRedisCancellable())
                 }
             }
         } finally {

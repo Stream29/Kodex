@@ -4,6 +4,7 @@ import io.github.stream29.kodex.agentstate.contract.AgentStreamEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.WorkCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupPage
@@ -25,6 +26,7 @@ import io.github.stream29.kodex.openai.ResponsesStreamEvent
 import io.github.stream29.kodex.openai.accountusage.CodexRateLimitResetOutcome
 import io.github.stream29.kodex.rpc.models.AgentStateValue
 import io.github.stream29.kodex.rpc.models.Notification
+import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SubagentSpawnResult
 import io.github.stream29.kodex.rpc.models.FrontendErrorAdmission
 import io.github.stream29.kodex.rpc.models.OAuthChallenge
@@ -88,4 +90,6 @@ public actual val RpcWireSerializers: SerializersModule = SerializersModule {
     contextual(OsPlatform::class, OsPlatform.serializer())
     contextual(SessionGroupSummary::class, SessionGroupSummary.serializer())
     contextual(SessionGroupPage::class, SessionGroupPage.serializer())
+    contextual(SessionLifecycle::class, SessionLifecycle.serializer())
+    contextual(SessionArchiveReceipt::class, SessionArchiveReceipt.serializer())
 }

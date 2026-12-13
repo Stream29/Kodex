@@ -11,6 +11,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderCon
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
@@ -38,6 +39,9 @@ public expect class InMemoryKodexAgentStorage(
 
     override suspend fun currentHead(): TimelineHead
     override suspend fun currentMainTrackFrontier(): MainTrackFrontier
+    override suspend fun lastErrorTurnClock(): TurnClock?
+    public suspend fun currentFrontierKind(): ExecutionFrontierKind
+    public suspend fun hasPendingAsk(): Boolean
     override suspend fun beginTurn(): Pair<TimelineHead, MainTrackFrontier>
     override suspend fun countCommitsIn(range: IntRange, types: Set<AgentCommitType>, expectedRevertClock: RevertClock?): Int
     override suspend fun getFirstCommitsIn(

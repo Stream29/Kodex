@@ -17,6 +17,8 @@ import com.jakewharton.mosaic.ui.Text
 import com.jakewharton.mosaic.ui.unit.IntOffset
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupKey
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionRunnerKind
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskEnvironmentKey
@@ -46,7 +48,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                             ),
                             SessionGroupRow.Limit(null, 7),
                         ),
-                        "Sessions", false, false, {}, null, null, {}, {}, {}, {}, { _, _ -> }, {}, {}, {}, {}, {}, null,
+                        "Sessions", false, "Show archived", false, {}, null, null, {}, {}, {}, {}, { _, _ -> }, {}, {}, {}, {}, {}, null,
                     )
                 }
             }
@@ -86,7 +88,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                     Row {
                         renderer.Panel(
                             listOf(groupHeader().copy(cwd = path), sessionRow(3, "Adjacent session")),
-                            "Sessions", false, false, {}, {}, {}, {}, { created = it }, {}, {}, { _, _ -> }, {}, {},
+                            "Sessions", false, "Show archived", false, {}, {}, {}, {}, { created = it }, {}, {}, { _, _ -> }, {}, {},
                             {}, {}, {}, null,
                         )
                         Text(List(8) { row ->
@@ -128,7 +130,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                         Spacer(Modifier.width(inset))
                         renderer.Panel(
                             listOf(groupHeader().copy(cwd = path)),
-                            "Sessions", false, false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {},
+                            "Sessions", false, "Show archived", false, {}, {}, {}, {}, {}, {}, {}, { _, _ -> }, {}, {},
                             {}, {}, {}, null,
                         )
                     }
@@ -164,6 +166,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                                 rows = listOf(groupHeader()),
                                 title = "Sessions",
                                 showArchived = archived,
+                                showArchivedLabel = "Show archived",
                                 showScheduled = scheduled,
                                 onShowArchived = { archived = it },
                                 onShowScheduled = { scheduled = it },
@@ -228,17 +231,17 @@ val mosaicSessionGroupsRendererTest by testSuite {
         val opened = mutableListOf<AgentId>()
         val renamed = mutableListOf<AgentId>()
         val firstRow = sessionRow(4, "First", selected = true)
-        val secondRow = sessionRow(5, "Second", archived = true).let {
+        val secondRow = sessionRow(5, "Second", completionStatus = AgentCompletionOutcome.Success).let {
             it.copy(entry = it.entry.copy(runnerKind = SessionRunnerKind.Acp))
         }
         runMosaicTest {
             val screen = setContentAndSnapshot {
-                TuiPopupHost(Modifier.width(60).height(10)) {
+                TuiPopupHost(Modifier.width(60).height(12)) {
                     val renderer = rememberMosaicSessionGroupsRenderer(columns = PanelWidth)
                     Row {
                         renderer.Panel(
                             rows = listOf(groupHeader(), firstRow, secondRow, SessionGroupRow.Limit(null, 7), SessionGroupRow.Limit(null, null)),
-                            title = "Sessions", showArchived = true, showScheduled = false,
+                            title = "Sessions", showArchived = true, showArchivedLabel = "Show archived", showScheduled = false,
                             onShowArchived = {}, onShowScheduled = {},
                             onNewSession = {},
                             onToggleGroup = {},
@@ -257,6 +260,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                                 onRename = { renamed += row.entry.rootAgentId; context = null },
                                 onDelete = { context = null },
                                 deleteEnabled = true, onCopyId = null, copyIdLabel = "Copy session ID",
+                                onSetArchived = { _, _ -> context = null },
                                 onSetCompletion = { _, _ -> context = null },
                             )
                         }
@@ -307,7 +311,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                     val renderer = rememberMosaicSessionGroupsRenderer(columns = PanelWidth)
                     renderer.Panel(
                         rows = rows,
-                        title = "Sessions", showArchived = false, showScheduled = false,
+                        title = "Sessions", showArchived = false, showArchivedLabel = "Show archived", showScheduled = false,
                         onShowArchived = {}, onShowScheduled = {},
                         onNewSession = {},
                         onToggleGroup = {},
@@ -389,7 +393,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                     val renderer = rememberMosaicSessionGroupsRenderer(columns = 34)
                     renderer.Panel(
                         rows = rows,
-                        title = "Sessions", showArchived = false, showScheduled = false,
+                        title = "Sessions", showArchived = false, showArchivedLabel = "Show archived", showScheduled = false,
                         onShowArchived = {}, onShowScheduled = {},
                         onNewSession = {},
                         onToggleGroup = { toggledGroups += it },
@@ -479,7 +483,7 @@ val mosaicSessionGroupsRendererTest by testSuite {
                     val renderer = rememberMosaicSessionGroupsRenderer(columns = 34)
                     renderer.Panel(
                         rows = rows,
-                        title = "Tasks", showArchived = false, showScheduled = false,
+                        title = "Tasks", showArchived = false, showArchivedLabel = "Show archived", showScheduled = false,
                         onShowArchived = {}, onShowScheduled = {},
                         onNewSession = null,
                         onToggleGroup = {},
@@ -517,6 +521,43 @@ val mosaicSessionGroupsRendererTest by testSuite {
             toggledTaskEnvs,
         )
     }
+
+    test("collapsed headers render independent Error badge and panel parameterizes filter label") {
+        val rows = listOf(
+            SessionGroupRow.EnvironmentHeader("local", "local", EnvironmentStatus.Online, expanded = false, hasRunning = false, directoryCount = 1, hasError = true),
+            SessionGroupRow.Header("/repo", "repo", null, expanded = false, hasRunning = false, environmentId = "local", hasError = true),
+            SessionGroupRow.TaskEnvironmentHeader(TaskSessionStatus.Error, "local", "local", EnvironmentStatus.Online, expanded = false, hasRunning = false, taskCount = 1, hasError = true),
+        )
+        runMosaicTest {
+            val screen = setContentAndSnapshot {
+                TuiPopupHost(Modifier.width(60).height(8)) {
+                    val renderer = rememberMosaicSessionGroupsRenderer(columns = 40)
+                    renderer.Panel(
+                        rows = rows,
+                        title = "Subagents", showArchived = true, showArchivedLabel = "Show completed", showScheduled = false,
+                        onShowArchived = {}, onShowScheduled = null,
+                        onNewSession = null,
+                        onToggleGroup = {},
+                        onNewInGroup = {},
+                        onLimit = {},
+                        onOpen = {},
+                        onContextMenu = { _, _ -> },
+                        onToggleEnvironment = {},
+                        onNewInEnvironment = {},
+                        onToggleTaskEnvironment = {}, onIdleLimit = {}, onRetry = {}, onCollapse = null,
+                    )
+                    renderer.Overlays()
+                }
+            }
+            val lines = screen.lines()
+            assertTrue("▸ local [Error] (1)" in lines[1], screen)
+            assertTrue("▸ repo [Error]" in lines[2], screen)
+            assertTrue("▸ local [Error] (1)" in lines[3], screen)
+            click(lines[0].indexOf("[…]") + 1, 0)
+            val menu = awaitText("[x] Show completed")
+            assertFalse("Show archived" in menu, menu)
+        }
+    }
 }
 
 private const val PanelWidth = 24
@@ -529,8 +570,24 @@ private fun groupHeader() = SessionGroupRow.Header(
     hasRunning = false,
 )
 
-private fun sessionRow(index: Int, name: String, selected: Boolean = false, archived: Boolean = false) =
-    SessionGroupRow.Entry(null, catalogRow(AgentId(index), name = name, archived = archived), selected)
+private fun sessionRow(
+    index: Int,
+    name: String,
+    selected: Boolean = false,
+    lifecycle: SessionLifecycle = SessionLifecycle.Active,
+    completionStatus: AgentCompletionOutcome? = null,
+    hasError: Boolean = false,
+) = SessionGroupRow.Entry(
+    null,
+    catalogRow(
+        AgentId(index),
+        name = name,
+        lifecycle = lifecycle,
+        completionStatus = completionStatus,
+        hasError = hasError,
+    ),
+    selected,
+)
 
 private fun TestMosaic<String>.click(x: Int, y: Int, button: MouseEvent.Button = MouseEvent.Button.Left) {
     sendMouseEvent(MouseEvent(x, y, MouseEvent.Type.Press, button))

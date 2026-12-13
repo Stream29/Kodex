@@ -146,8 +146,14 @@ private fun JdbcTransaction.copyForkRangeLocked(target: Int, rangeCondition: Op<
         AgentCommitsTable.payloadJson,
         stringLiteral("\"await_event\""),
     )
+    val terminalAwaitPos = CustomFunction(
+        "strpos",
+        IntegerColumnType(),
+        AgentCommitsTable.payloadJson,
+        stringLiteral("\"spawn_terminal_await\""),
+    )
     val rewriteSnapshot = (AgentCommitsTable.type eq AgentCommitType.AskUserSnapshot.wireName) or
-        ((AgentCommitsTable.type eq AgentCommitType.UnstableSnapshot.wireName) and (awaitPos greater 0))
+        ((AgentCommitsTable.type eq AgentCommitType.UnstableSnapshot.wireName) and ((awaitPos greater 0) or (terminalAwaitPos greater 0)))
 
     // PostgreSQL allocates a new surrogate id; the logical position and payload stay intact.
     AgentCommitsTable.insert(

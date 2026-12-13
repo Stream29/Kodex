@@ -1,8 +1,9 @@
 package io.github.stream29.kodex.agentstate.contract
 
-import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitTrack
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.determineExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingAwaitRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
@@ -33,20 +34,27 @@ public sealed interface AgentState {
     public data object Compacted : AgentState
 }
 
+public val AgentState.frontierKind: ExecutionFrontierKind
+    get() = when (this) {
+        AgentState.Empty -> ExecutionFrontierKind.Empty
+        AgentState.UserMessage -> ExecutionFrontierKind.UserMessage
+        AgentState.AssistantCommentary -> ExecutionFrontierKind.AssistantCommentary
+        AgentState.AssistantFinal -> ExecutionFrontierKind.AssistantFinal
+        AgentState.Error -> ExecutionFrontierKind.Error
+        is AgentState.ToolPending -> ExecutionFrontierKind.ToolPending
+        is AgentState.AwaitPending -> ExecutionFrontierKind.AwaitPending
+        AgentState.ToolCompleted -> ExecutionFrontierKind.ToolCompleted
+        AgentState.Compacted -> ExecutionFrontierKind.Compacted
+    }
+
 public val AgentState.canRequestLlm: Boolean
-    get() = this == AgentState.UserMessage || this == AgentState.AssistantCommentary ||
-        this == AgentState.ToolCompleted || this == AgentState.Compacted || this == AgentState.Error
+    get() = frontierKind.canRequestLlm
 
 public val AgentState.canCompact: Boolean
-    get() = this != AgentState.Empty && this !is AgentState.ToolPending && this !is AgentState.AwaitPending
-
-// Subagent creation is an index anchor, not an input that can move the parent out of a final phase.
-private val StateHistoryTypes: Set<AgentCommitType> = AgentCommitType.entries
-    .filter { it.track == AgentCommitTrack.State && it != AgentCommitType.EventSubagentCreated }
-    .toSet()
+    get() = frontierKind.canCompact
 
 public suspend fun KodexAgentStorage.isLatestStateTurnAborted(revertClock: RevertClock, commitIndex: Int): Boolean =
-    getLastCommitsIn(0..commitIndex, StateHistoryTypes, limit = 1, expectedRevertClock = revertClock)
+    getLastCommitsIn(0..commitIndex, AgentCommitType.StateHistoryTypes, limit = 1, expectedRevertClock = revertClock)
         .lastOrNull()?.commit?.commitType == AgentCommitType.TurnAborted
 
 /**
@@ -57,43 +65,29 @@ public suspend fun KodexAgentStorage.isLatestStateTurnAborted(revertClock: Rever
 public suspend fun KodexAgentStorage.getStateAt(revertClock: RevertClock, commitIndex: Int): AgentState {
     require(commitIndex >= -1) { "Invalid history position: $commitIndex." }
     val range = 0..commitIndex
-    val pending = (getLastCommitsIn(
+    val pendingCommit = getLastCommitsIn(
         range, AgentCommitType.UnstableTypes, limit = 1, expectedRevertClock = revertClock,
-    ).lastOrNull()?.commit as? UnstableSnapshot)?.events.orEmpty()
-    val latest = getLastCommitsIn(
-        range, StateHistoryTypes, limit = 1, expectedRevertClock = revertClock,
-    ).lastOrNull()?.commit
-    if (latest?.commitType == AgentCommitType.Error) return AgentState.Error
-    if (pending.isNotEmpty()) {
-        val awaits = pending.filterIsInstance<PendingAwaitRecord>()
-        return if (awaits.size == pending.size) AgentState.AwaitPending(awaits) else AgentState.ToolPending(pending)
-    }
-    if (latest == null) return AgentState.Empty
-    return when (latest.commitType) {
-        AgentCommitType.UserMessage,
-        AgentCommitType.AgentMessage,
-        AgentCommitType.EventAskUser,
-        AgentCommitType.EventSchedule,
-        AgentCommitType.EventTerminalExited,
-        AgentCommitType.EventSubagentCompleted,
-        -> AgentState.UserMessage
-
-        AgentCommitType.AssistantMessageFinal, AgentCommitType.TurnAborted -> AgentState.AssistantFinal
-        AgentCommitType.CompactionReplay, AgentCommitType.SummaryCompaction -> AgentState.Compacted
-        AgentCommitType.PlanUpdate,
-        AgentCommitType.AcpPlanUpdate,
-        AgentCommitType.ToolSpawnTerminal,
-        AgentCommitType.ToolAwaitEvent,
-        AgentCommitType.ToolPatch,
-        AgentCommitType.ToolReadMedia,
-        AgentCommitType.FallbackJsonTool,
-        AgentCommitType.AcpToolCall,
-        AgentCommitType.ToolInvalidCall,
-        AgentCommitType.ToolServerSearch,
-        AgentCommitType.ToolHostedWebSearch,
-        AgentCommitType.ToolHostedImageGeneration,
-        -> AgentState.ToolCompleted
-
-        else -> AgentState.AssistantCommentary
+    ).lastOrNull()
+    val pending = (pendingCommit?.commit as? UnstableSnapshot)?.events.orEmpty()
+    val latestState = getLastCommitsIn(
+        range, AgentCommitType.StateHistoryTypes, limit = 1, expectedRevertClock = revertClock,
+    ).lastOrNull()
+    return when (
+        determineExecutionFrontierKind(
+            stateIndex = latestState?.index,
+            stateType = latestState?.commit?.commitType,
+            pendingIndex = pendingCommit?.index,
+            pending = pending,
+        )
+    ) {
+        ExecutionFrontierKind.Empty -> AgentState.Empty
+        ExecutionFrontierKind.UserMessage -> AgentState.UserMessage
+        ExecutionFrontierKind.AssistantCommentary -> AgentState.AssistantCommentary
+        ExecutionFrontierKind.AssistantFinal -> AgentState.AssistantFinal
+        ExecutionFrontierKind.Error -> AgentState.Error
+        ExecutionFrontierKind.ToolPending -> AgentState.ToolPending(pending)
+        ExecutionFrontierKind.AwaitPending -> AgentState.AwaitPending(pending.filterIsInstance<PendingAwaitRecord>())
+        ExecutionFrontierKind.ToolCompleted -> AgentState.ToolCompleted
+        ExecutionFrontierKind.Compacted -> AgentState.Compacted
     }
 }

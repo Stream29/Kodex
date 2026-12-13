@@ -121,8 +121,9 @@ public suspend fun createPostgresBackendPersistence(
                 activeBridge,
                 acpBridges,
             ),
-            onDeleteInTransaction = { _, _ ->
-                { schedules.refreshNextTriggerAt() }
+            onDeleteInTransaction = { tx, _ ->
+                schedules.notifyChangesInTransaction(tx)
+                suspend { schedules.refreshNextTriggerAt() }
             },
         )
     } catch (failure: Throwable) {

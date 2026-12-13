@@ -50,7 +50,7 @@ class RpcSubagentsSidebarTest {
         assertEquals(2, subscriptions)
         assertEquals(null, requested)
         assertSame(environments, catalog.observeEnvironments())
-        val query = SubagentsQuery(includeArchived = false, idleLimit = 45)
+        val query = SubagentsQuery(includeCompleted = false, idleLimit = 45)
         val snapshot = catalog.listSubagents(AgentId(7), query)
         assertEquals(AgentId(7) to query, requested)
         assertEquals(2, snapshot.hiddenIdleCount)

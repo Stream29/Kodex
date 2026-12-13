@@ -5,6 +5,7 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TimelineHead
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlClaim
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
@@ -127,11 +128,17 @@ internal class RedisTurnStoreImpl(
     override suspend fun signalCancel(agentId: AgentId, expectedLeaseId: TurnLeaseId?): StopResult =
         StopResult.valueOf(runTurnScript(agentId, LUA_SIGNAL_CANCEL, ScriptOutputType.VALUE, expectedLeaseId?.value.orEmpty()))
 
-    override suspend fun enqueueControl(agentId: AgentId, control: TurnControl): ControlAdmission =
+    override suspend fun enqueueControl(
+        agentId: AgentId,
+        control: TurnControl,
+        deduplicationScope: ControlDeduplicationScope,
+    ): ControlAdmission =
         ControlAdmission.valueOf(
             runTurnScript(
                 agentId, LUA_ENQUEUE_CONTROL, ScriptOutputType.VALUE,
-                encodeControl(control), controlFingerprint(control), commandId = control.commandId,
+                encodeControl(control), controlFingerprint(control),
+                commandId = control.commandId,
+                deduplicationScope = deduplicationScope,
             ),
         )
 
@@ -152,6 +159,17 @@ internal class RedisTurnStoreImpl(
         val result = runTurnScript<List<String>>(
             agentId, LUA_DEQUEUE_HEAD, ScriptOutputType.MULTI,
             leaseId.value, claim.selection.name, claim.version.toString(), claim.control.commandId,
+        )
+        if (result.single() == "CHANGED") return false
+        checkOwnedResult(result.single())
+        return true
+    }
+
+    override suspend fun dequeueFailTurn(agentId: AgentId, leaseId: TurnLeaseId, claim: ControlClaim): Boolean {
+        val isHeadFailTurn = if (claim.control is TurnControl.FailTurn && claim.selection == ControlSelection.Head) "1" else "0"
+        val result = runTurnScript<List<String>>(
+            agentId, LUA_DEQUEUE_FAIL_TURN, ScriptOutputType.MULTI,
+            leaseId.value, claim.version.toString(), claim.control.commandId, isHeadFailTurn,
         )
         if (result.single() == "CHANGED") return false
         checkOwnedResult(result.single())
@@ -263,6 +281,7 @@ internal class RedisTurnStoreImpl(
             entry.expectedDeadlineMs.toString(), recovery?.let(::encodeControl).orEmpty(),
             recovery?.let(::controlFingerprint).orEmpty(),
             commandId = recovery?.commandId.orEmpty(),
+            deduplicationScope = ControlDeduplicationScope.System,
         ) == 1L
 
     override suspend fun removeWatchdogIfClaimed(entry: WatchdogEntry): Boolean =
@@ -290,6 +309,7 @@ internal class RedisTurnStoreImpl(
         outputType: ScriptOutputType,
         vararg args: String,
         commandId: String = "",
+        deduplicationScope: ControlDeduplicationScope = ControlDeduplicationScope.Client,
     ): T = try {
         requireNotNull(getConnection().evalLuaScript<String, String, T>(
             script, outputType,
@@ -297,7 +317,7 @@ internal class RedisTurnStoreImpl(
                 keys.turnKey(agentId), keys.controlsKey(agentId), keys.controlsVersionKey(agentId),
                 keys.watchdogKey, keys.watchdogStatesKey, keys.watchdogClaimsKey,
                 keys.wakeupStreamKey, keys.wakeupQueuedKey(agentId), keys.turnChannel(agentId),
-                keys.controlsChannel(agentId), keys.admissionKey(agentId, commandId),
+                keys.controlsChannel(agentId), keys.admissionKey(agentId, deduplicationScope, commandId),
             ),
             arrayOf(
                 clockOverride(), agentId.value.toString(), leaseTtlMs.toString(), claimTtlMs.toString(),

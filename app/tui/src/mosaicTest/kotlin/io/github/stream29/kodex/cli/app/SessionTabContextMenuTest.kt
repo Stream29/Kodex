@@ -15,6 +15,7 @@ import com.jakewharton.mosaic.ui.Column
 import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.Text
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabBarCallbacks
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabBarContent
 import io.github.stream29.kodex.app.sessiontabbar.contract.SessionTabBarState
@@ -34,7 +35,7 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 val sessionTabContextMenuTest by testSuite {
-    test("persistedTabOffersAndRoutesCloseAndArchive") {
+    test("persistedTabOffersAndRoutesArchiveAndCloseSeparatelyFromCompletion") {
         val fixture = SessionViewModelTestFixture.create(this)
         try {
             val target = fixture.persistedSession("Persisted")
@@ -45,8 +46,8 @@ val sessionTabContextMenuTest by testSuite {
                 setContentAndSnapshot {
                     io.github.stream29.kodex.app.ui.WithMosaicComponentRenderers {
                     val anchor = rememberTuiPopupAnchor()
-                    TuiPopupHost(modifier = Modifier.width(48).height(14)) {
-                        Column(modifier = Modifier.width(48).height(14)) {
+                    TuiPopupHost(modifier = Modifier.width(48).height(20)) {
+                        Column(modifier = Modifier.width(48).height(20)) {
                             Text("session tab", modifier = Modifier.tuiPopupAnchor(anchor))
                             Text("selection=$selection")
                         }
@@ -58,10 +59,12 @@ val sessionTabContextMenuTest by testSuite {
                             clickPosition = null,
                             onDismiss = {},
                             onClose = { selection = "close" },
-                            onCloseAndArchive = { selected ->
+                            onSetArchived = { archived -> selection = if (archived) "archive" else "unarchive" },
+                            onArchiveAndClose = { selected ->
                                 assertSame(target, selected)
-                                selection = "close-and-archive"
+                                selection = "archive-and-close"
                             },
+                            onComplete = { outcome -> selection = "complete-${outcome.name}" },
                             onRename = { selection = "rename" },
                             onDelete = { selection = "delete" },
                         )
@@ -69,8 +72,8 @@ val sessionTabContextMenuTest by testSuite {
                 }
                 }
 
-                menuSnapshot = awaitSnapshotContaining("Archive")
-                repeat(2) {
+                menuSnapshot = awaitSnapshotContaining("Archive and close")
+                repeat(3) {
                     sendKeyEvent(KeyboardEvent(KeyboardEvent.Down))
                     awaitSnapshot()
                 }
@@ -78,25 +81,28 @@ val sessionTabContextMenuTest by testSuite {
                 awaitSnapshot()
             }
 
-            assertEquals("close-and-archive", selection)
+            assertEquals("archive-and-close", selection)
             assertTrue("Session #${target.rootAgentId.value}" in menuSnapshot, menuSnapshot)
             assertTrue("Created at: 2026-09-08 09:02:03 UTC+08:00" in menuSnapshot, menuSnapshot)
             assertTrue("Updated at: 2026-09-08 10:02:03 UTC+08:00" in menuSnapshot, menuSnapshot)
             assertTrue("Rename" in menuSnapshot, menuSnapshot)
-            assertTrue("Close" in menuSnapshot, menuSnapshot)
+            assertTrue("Close tab" in menuSnapshot, menuSnapshot)
             assertTrue("Archive" in menuSnapshot, menuSnapshot)
+            assertTrue("Archive and close" in menuSnapshot, menuSnapshot)
+            assertTrue("Complete as successful" in menuSnapshot, menuSnapshot)
+            assertTrue("Complete as failed" in menuSnapshot, menuSnapshot)
             assertTrue("Delete" in menuSnapshot, menuSnapshot)
         } finally {
             fixture.close()
         }
     }
 
-    test("disabled Delete is red and keyboard selection skips it") {
+    test("disabled Delete is red, scheduled root disables Archive, and keyboard selection skips disabled items") {
         var action = ""
         runMosaicTest {
             setContentAndSnapshot {
                 TuiTheme(colorScheme = TuiTheme.colorScheme.copy(error = Color(171, 31, 47))) {
-                    TuiPopupHost(Modifier.width(52).height(14)) {
+                    TuiPopupHost(Modifier.width(52).height(18)) {
                         val anchor = rememberTuiPopupAnchor()
                         Text("Tab origin", Modifier.tuiPopupAnchor(anchor))
                         MosaicApplicationMenuRenderer(this).Tab(
@@ -106,13 +112,19 @@ val sessionTabContextMenuTest by testSuite {
                                 completionStatus = null, createdAt = null, updatedAt = null, deleteEnabled = false,
                                 onCopyText = null, onRename = {}, onClose = {},
                                 onCompleteAndClose = { action = it.name }, onReopen = {}, onDelete = { action = "delete" },
+                                sessionLifecycle = SessionLifecycle.Scheduled,
+                                onSetArchived = { action = "archive" },
+                                onArchiveAndClose = { action = "archive-and-close" },
+                                onComplete = { action = it.name },
                             ),
                             onDismiss = {},
                         )
                     }
                 }
             }
-            awaitSnapshotContaining("Delete")
+            val menu = awaitSnapshotContaining("Delete")
+            assertTrue("Archive" in menu, menu)
+            assertFalse("Archive and close" in menu, menu)
             val colored = draw().render(AnsiLevel.TRUECOLOR, false)
             assertTrue(colored.lines().any { "38;2;171;31;47" in it && "Delete" in it }, colored)
             sendKeyEvent(KeyboardEvent(KeyboardEvent.End))

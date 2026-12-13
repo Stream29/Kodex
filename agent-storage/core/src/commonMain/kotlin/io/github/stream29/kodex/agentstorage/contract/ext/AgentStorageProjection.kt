@@ -2,8 +2,12 @@ package io.github.stream29.kodex.agentstorage.contract.ext
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ContinuationCursor
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
+import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.getCommitsIn
@@ -27,10 +31,10 @@ public actual suspend fun KodexAgentStorage.activeMessageWindowAt(
         .mapNotNull { if (point == null || it.index > point.index || it.ordinal >= point.ordinal) it.commit else null }
 }
 
-public actual suspend fun KodexAgentStorage.latestActiveContinuation(
+public actual suspend fun KodexAgentStorage.latestActiveContinuationWithIndex(
     revertClock: Long,
     throughIndex: Int,
-): StableContinuation? {
+): IndexedContinuation<ContinuationCursor>? {
     if (throughIndex < 0) return null
     val expected = RevertClock(revertClock)
     try {
@@ -47,8 +51,32 @@ public actual suspend fun KodexAgentStorage.latestActiveContinuation(
                 expected,
             ) > 0
         ) return null
-        return continuation
+        return IndexedContinuation(
+            index = latest.index,
+            cursor = continuation.cursor,
+            revertClock = continuation.revertClock,
+        )
     } catch (_: RevertClockMismatchException) {
         return null
     }
 }
+
+public actual suspend fun KodexAgentStorage.activeAcpContinuationWithIndex(
+    settings: KodexAgentSettings,
+    frontier: MainTrackFrontier,
+): IndexedContinuation<ContinuationCursor.Acp>? {
+    val runner = settings.runner as? AgentRunnerSettings.Acp ?: return null
+    val active = latestActiveContinuationWithIndex(frontier.revertClock.value, frontier.mainTrackIndex) ?: return null
+    val cursor = active.cursor as? ContinuationCursor.Acp ?: return null
+    if (cursor.clientConfigId != runner.providerConfig.clientConfigId || cursor.cwd != settings.cwd) return null
+    return IndexedContinuation(
+        index = active.index,
+        cursor = cursor,
+        revertClock = active.revertClock,
+    )
+}
+
+public actual suspend fun KodexAgentStorage.latestActiveContinuation(
+    revertClock: Long,
+    throughIndex: Int,
+): StableContinuation? = latestActiveContinuationWithIndex(revertClock, throughIndex)?.continuation

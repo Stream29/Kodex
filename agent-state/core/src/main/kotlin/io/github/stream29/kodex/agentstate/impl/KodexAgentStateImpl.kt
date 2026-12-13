@@ -41,8 +41,8 @@ import kotlin.time.Clock
 import kotlin.uuid.ExperimentalUuidApi
 import kotlin.uuid.Uuid
 
-/** The provider and fenced host selected by the runtime for this turn, not resident Agent state. */
-public class AgentStateExecution(public val provider: AgentLlmProvider, public val host: ProviderHost)
+/** The provider (when required) and fenced host selected by the runtime for this turn, not resident Agent state. */
+public class AgentStateExecution(public val provider: AgentLlmProvider?, public val host: ProviderHost)
 
 /**
  * Creates domain operations over durable storage. Turn transitions require [execution]; this
@@ -106,14 +106,16 @@ private class KodexAgentStateImpl(
 
     override suspend fun completeToolCall(completed: AgentCommit.CompletedTool): Int {
         val active = requireExecution()
+        val provider = requireProvider(active)
         active.host.requireActiveTurn()
-        return active.provider.completeToolCall(active.host, completed)
+        return provider.completeToolCall(active.host, completed)
     }
 
     override suspend fun clearPending(includeAwaits: Boolean, onCommitted: (Int) -> Unit): Int {
         val active = requireExecution()
+        val provider = requireProvider(active)
         active.host.requireActiveTurn()
-        return active.provider.clearPending(
+        return provider.clearPending(
             active.host, "tool execution interrupted before completion", includeAwaits, onCommitted,
         )
     }
@@ -124,19 +126,21 @@ private class KodexAgentStateImpl(
         onCommitted: (Int) -> Unit,
     ): Int {
         val active = requireExecution()
+        val provider = requireProvider(active)
         active.host.requireActiveTurn()
-        return active.provider.clearPendingMatching(
+        return provider.clearPendingMatching(
             active.host, "tool execution interrupted before completion", includeAwaits, shouldClear, onCommitted,
         )
     }
 
     override suspend fun compact(trigger: CompactionTrigger, reason: CompactionReason, phase: CompactionPhase): Int {
         val active = requireExecution()
+        val provider = requireProvider(active)
         val frontier = active.host.ownedFrontier()
         check(storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex).canCompact) {
             "Cannot compact empty history or history with pending tools."
         }
-        return active.provider.compact(
+        return provider.compact(
             active.host, ProviderTurn(emptyList(), frontier.mainTrackIndex), trigger, reason, phase,
         )
     }
@@ -253,6 +257,9 @@ private class KodexAgentStateImpl(
 
     private fun requireExecution(): AgentStateExecution =
         checkNotNull(execution) { "This operation requires an owned turn." }
+
+    private fun requireProvider(active: AgentStateExecution): AgentLlmProvider =
+        checkNotNull(active.provider) { "This operation requires an active LLM provider." }
 }
 
 private suspend fun ProviderHost.ownedFrontier(): MainTrackFrontier {

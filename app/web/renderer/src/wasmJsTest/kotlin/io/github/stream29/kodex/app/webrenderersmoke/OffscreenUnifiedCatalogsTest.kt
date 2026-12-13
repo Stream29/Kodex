@@ -14,6 +14,8 @@ import androidx.compose.runtime.collectAsState
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.app.application.contract.FrontendToastHost
 import io.github.stream29.kodex.app.sessioncatalog.contract.*
 import io.github.stream29.kodex.app.ui.compose.ComposeTasksCatalog
@@ -40,14 +42,23 @@ val offscreenUnifiedCatalogsTest by testSuite {
     for (tasks in listOf(false, true)) {
         test("${if (tasks) "Tasks" else "Sessions"} has orthogonal filters and routes unified sessions without a runner badge") { offscreenTest {
             val entries = listOf(
-                unifiedFixtureEntry(acp, "Review pending", TaskSessionStatus.AwaitingReply, running = true, online = false, runnerKind = SessionRunnerKind.Acp),
+                unifiedFixtureEntry(
+                    acp, "Review pending", TaskSessionStatus.AwaitingReply, running = true, online = false,
+                    hasError = true, runnerKind = SessionRunnerKind.Acp,
+                ),
                 unifiedFixtureEntry(builtIn, "Run build", TaskSessionStatus.Running, updatedMinutesAgo = 5),
                 unifiedFixtureEntry(AgentId(32), "Wait for build", TaskSessionStatus.AwaitingEvent),
+                unifiedFixtureEntry(AgentId(36), "Errored build", TaskSessionStatus.Error, hasError = true),
                 unifiedFixtureEntry(AgentId(33), "Read notes", TaskSessionStatus.Idle, updatedMinutesAgo = 5),
-                unifiedFixtureEntry(AgentId(34), "Retired build", TaskSessionStatus.Idle, archived = true),
-                unifiedFixtureEntry(AgentId(35), "Daily build", TaskSessionStatus.Idle, scheduled = true),
-                unifiedFixtureEntry(AgentId(36), "Retired reminder", TaskSessionStatus.Idle,
-                    archived = true, scheduled = true, runnerKind = SessionRunnerKind.Acp),
+                unifiedFixtureEntry(
+                    AgentId(34), "Retired build", TaskSessionStatus.Idle,
+                    lifecycle = SessionLifecycle.Archived(Instant.DISTANT_PAST),
+                    completionStatus = AgentCompletionOutcome.Success,
+                ),
+                unifiedFixtureEntry(
+                    AgentId(35), "Daily build", TaskSessionStatus.Idle,
+                    lifecycle = SessionLifecycle.Scheduled,
+                ),
             )
             val fixture = UnifiedCatalogFixture(entries)
             fixture.environments.value = listOf(EnvironmentDescriptor(
@@ -73,9 +84,14 @@ val offscreenUnifiedCatalogsTest by testSuite {
             }
             try {
                 scene.settle { scene.hasText("Review pending") && scene.hasText("Run build") && scene.hasText("Read notes") }
-                assertFalse(scene.hasText("Retired build") || scene.hasText("Daily build") || scene.hasText("Retired reminder"))
+                assertFalse(scene.hasText("Retired build") || scene.hasText("Daily build"))
+                assertTrue(scene.hasText("Errored build"))
                 assertFalse(scene.hasText("ACP"))
                 assertFalse(scene.hasText("ACP: Review pending"))
+                val reviewRowTexts = scene.nodes()
+                    .first { it.config.getOrNull(SemanticsProperties.TestTag) == "session-catalog-row-$acp" }
+                    .collectDescendantTexts()
+                assertTrue("Error" in reviewRowTexts, "Awaiting reply must not hide Error badge: $reviewRowTexts")
                 val review = scene.text("Review pending").boundsInWindow
                 val runRowAllTexts = scene.nodes()
                     .first { it.config.getOrNull(SemanticsProperties.TestTag) == "session-catalog-row-$builtIn" }
@@ -91,7 +107,7 @@ val offscreenUnifiedCatalogsTest by testSuite {
                 if (tasks) {
                     val headings = scene.nodes().filter { it.config.getOrNull(SemanticsProperties.Heading) != null }
                         .flatMap { it.config.getOrNull(SemanticsProperties.Text).orEmpty().map { label -> label.text } }
-                    assertEquals(listOf("Tasks", "Awaiting reply", "Running", "Awaiting event", "Idle"), headings)
+                    assertEquals(listOf("Tasks", "Awaiting reply", "Running", "Awaiting event", "Error", "Idle"), headings)
                     assertTrue(scene.hasText("Offline") && scene.hasText("project") && scene.hasText("Fixture host"))
                     assertTrue(scene.hasDescription("Fixture host (Awaiting reply)"))
                     assertTrue(scene.hasDescription("Fixture host (Running)"))
@@ -142,21 +158,31 @@ val offscreenUnifiedCatalogsTest by testSuite {
                 }
                 scene.key(Key.F10, shift = true)
                 scene.settle { scene.overlayTextFocused("Copy session ID") }
+                scene.click("Archive")
+                scene.settle { fixture.archivedCalls == listOf(builtIn to true) }
+                scene.key(Key.F10, shift = true)
+                scene.settle { scene.overlayTextFocused("Copy session ID") }
                 scene.click("Complete as successful")
                 scene.settle { fixture.completions == listOf(builtIn to AgentCompletionOutcome.Success) }
 
                 val panel = if (tasks) "Tasks" else "Sessions"
                 scene.toggleCatalogFilter(panel, "Show archived")
-                scene.settle { scene.hasText("Retired build") }
-                assertFalse(scene.hasText("Retired reminder") || scene.hasText("Daily build"))
-                scene.toggleCatalogFilter(panel, "Show scheduled")
                 if (!tasks) {
-                    scene.settle { scene.hasText("Show more (2)") }
-                    scene.click("Show more (2)")
+                    scene.settle { scene.hasText("Show more (1)") }
+                    scene.click("Show more (1)")
                 }
-                scene.settle { scene.hasText("Retired reminder") && scene.hasText("Daily build") }
+                scene.settle { scene.hasText("Retired build") && scene.hasText("Archived") && scene.hasText("Completed") }
+                assertFalse(scene.hasText("Daily build"))
+                scene.toggleCatalogFilter(panel, "Show scheduled")
+                scene.settle { scene.hasText("Daily build") && scene.hasText("Retired build") }
+                scene.contextText("Daily build")
+                scene.settle { scene.hasText("Archive") }
+                assertTrue(generateSequence(scene.text("Archive")) { it.parent }
+                    .any { SemanticsProperties.Disabled in it.config })
+                scene.escape()
+                scene.settle { !scene.hasText("Copy session ID") }
                 scene.toggleCatalogFilter(panel, "Show archived")
-                scene.settle { scene.hasText("Daily build") && !scene.hasText("Retired build") && !scene.hasText("Retired reminder") }
+                scene.settle { scene.hasText("Daily build") && !scene.hasText("Retired build") }
             } finally {
                 scene.close()
                 groups.close()
@@ -187,11 +213,13 @@ val offscreenUnifiedCatalogsTest by testSuite {
                 ),
                 unifiedFixtureEntry(
                     macArchivedRef, "Mac archived", TaskSessionStatus.Idle, running = false, online = true,
-                    archived = true, environmentId = "env-mac", cwd = "/Users/dev/BuildKodex",
+                    lifecycle = SessionLifecycle.Archived(Instant.DISTANT_PAST),
+                    environmentId = "env-mac", cwd = "/Users/dev/BuildKodex",
                 ),
                 unifiedFixtureEntry(
                     macScheduledRef, "Mac scheduled", TaskSessionStatus.AwaitingEvent, running = false, online = true,
-                    scheduled = true, environmentId = "env-mac", cwd = "/Users/dev/BuildKodex",
+                    lifecycle = SessionLifecycle.Scheduled,
+                    environmentId = "env-mac", cwd = "/Users/dev/BuildKodex",
                 ),
             )
             val fixture = UnifiedCatalogFixture(entries)
@@ -418,7 +446,10 @@ internal fun OffscreenScene.descriptionNode(label: String) = nodes().first {
 internal fun unifiedFixtureEntry(
     rootAgentId: AgentId, title: String, status: TaskSessionStatus = TaskSessionStatus.Idle,
     running: Boolean = status == TaskSessionStatus.Running, online: Boolean = true,
-    archived: Boolean = false, scheduled: Boolean = false, updatedMinutesAgo: Int? = 0,
+    lifecycle: SessionLifecycle = SessionLifecycle.Active,
+    completionStatus: AgentCompletionOutcome? = null,
+    hasError: Boolean = status == TaskSessionStatus.Error,
+    updatedMinutesAgo: Int? = 0,
     environmentId: String = "fixture-host", cwd: String = "/work/project",
     runnerKind: SessionRunnerKind = SessionRunnerKind.Responses,
     createdAt: Instant? = null,
@@ -428,12 +459,12 @@ internal fun unifiedFixtureEntry(
     name = title,
     cwd = cwd,
     environmentId = environmentId,
-    archived = archived,
-    hasSchedule = scheduled,
+    lifecycle = lifecycle,
+    completionStatus = completionStatus,
     running = running,
     hasPendingAsk = status == TaskSessionStatus.AwaitingReply,
     awaitingEvent = status == TaskSessionStatus.AwaitingEvent,
-    taskStatus = status,
+    hasError = hasError,
     environmentOnline = online,
     createdAt = createdAt,
     updatedAt = updatedMinutesAgo?.let { Clock.System.now() - it.minutes },
@@ -443,6 +474,7 @@ internal class UnifiedCatalogFixture(var entries: List<UnifiedSessionEntry>) : S
     override val environments = MutableStateFlow<List<EnvironmentDescriptor>>(emptyList())
     val opened = mutableListOf<AgentId>()
     val renamed = mutableListOf<AgentId>()
+    val archivedCalls = mutableListOf<Pair<AgentId, Boolean>>()
     val completions = mutableListOf<Pair<AgentId, AgentCompletionOutcome?>>()
     val deleted = mutableListOf<AgentId>()
     val newSessions = mutableListOf<Pair<String?, String?>>()
@@ -450,27 +482,44 @@ internal class UnifiedCatalogFixture(var entries: List<UnifiedSessionEntry>) : S
     fun bumpNonce() { nonce.value += 1 }
     override fun unifiedSessionCatalogNonce() = nonce
     override suspend fun listSessionGroups() = entries.groupBy { it.environmentId to it.cwd }.map { (key, rows) ->
-        UnifiedSessionGroupSummary(key.first, key.second, rows.mapNotNull { it.updatedAt }.maxOrNull(), rows.any { it.running },
-            rows.any { !it.archived && !it.hasSchedule }, rows.any { it.archived && !it.hasSchedule },
-            rows.any { !it.archived && it.hasSchedule }, rows.any { it.archived && it.hasSchedule })
+        UnifiedSessionGroupSummary(
+            environmentId = key.first,
+            cwd = key.second,
+            partitions = rows.groupBy { it.lifecycle.kind }.mapValues { (_, partition) ->
+                UnifiedSessionGroupPartition(
+                    hasRunning = partition.any { it.running },
+                    hasError = partition.any { it.hasError },
+                    latestUpdatedAt = partition.mapNotNull { it.updatedAt }.maxOrNull(),
+                )
+            },
+        )
     }
 
     override suspend fun listSessionsInGroup(query: UnifiedSessionGroupQuery): UnifiedSessionGroupPage {
-        val matching = entries.filter { it.environmentId == query.environmentId && it.cwd == query.cwd &&
-            (query.includeArchived || !it.archived) && (query.includeScheduled || !it.hasSchedule) }
+        val matching = entries.filter {
+            it.environmentId == query.environmentId && it.cwd == query.cwd &&
+                isVisible(it.lifecycle.kind, query.includeArchived, query.includeScheduled)
+        }
         val visible = matching.take(query.limit ?: 5)
         return UnifiedSessionGroupPage(query.environmentId, visible, matching.size - visible.size)
     }
 
     override suspend fun listTaskSessions(query: UnifiedTasksQuery): UnifiedTasksSnapshot {
-        val matching = entries.filter { (query.includeArchived || !it.archived) && (query.includeScheduled || !it.hasSchedule) }
+        val matching = entries.filter { isVisible(it.lifecycle.kind, query.includeArchived, query.includeScheduled) }
         val (idle, active) = matching.partition { it.taskStatus == TaskSessionStatus.Idle }
         val page = idle.take(query.idleLimit ?: 20)
         return UnifiedTasksSnapshot(active + page, idle.size - page.size)
     }
 
+    private fun isVisible(kind: SessionLifecycleKind, includeArchived: Boolean, includeScheduled: Boolean) = when (kind) {
+        SessionLifecycleKind.Active -> true
+        SessionLifecycleKind.Archived -> includeArchived
+        SessionLifecycleKind.Scheduled -> includeScheduled
+    }
+
     override suspend fun open(row: SessionCatalogRow) { opened += row.rootAgentId }
     override suspend fun rename(row: SessionCatalogRow) { renamed += row.rootAgentId }
+    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) { archivedCalls += rootAgentId to archived }
     override suspend fun setCompletion(agentId: AgentId, outcome: AgentCompletionOutcome?) { completions += agentId to outcome }
     override suspend fun requestDelete(row: SessionCatalogRow) { deleted += row.rootAgentId }
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) { newSessions += environmentId to cwd }

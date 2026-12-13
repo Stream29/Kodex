@@ -4,6 +4,7 @@ import com.jakewharton.mosaic.text.AnnotatedString
 import com.jakewharton.mosaic.text.SpanStyle
 import com.jakewharton.mosaic.text.buildAnnotatedString
 import com.jakewharton.mosaic.text.withStyle
+import com.jakewharton.mosaic.ui.Color
 import com.jakewharton.mosaic.ui.TextStyle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionCatalogRow
 import io.github.stream29.kodex.cli.components.RunningIndicatorFrames
@@ -17,9 +18,16 @@ internal fun SessionCatalogRow.sessionBrowserLabel(
     now: Instant = Clock.System.now(),
     runningFrame: String = RunningIndicatorFrames.first(),
     showEnvironmentTag: Boolean = false,
+    errorColor: Color = Color.Unspecified,
 ): AnnotatedString {
-    val label = completionLabel?.let { "[$it] $title" } ?: title
-    val title = if (running) runningFrame + label.visiblePathText() else label.visiblePathText()
+    val badges = buildList {
+        if (hasError) add("[Error]")
+        completionLabel?.let { add("[$it]") }
+        if (archived) add("[Archived]")
+    }
+    val runningPrefix = if (running) runningFrame else ""
+    val badgePrefix = if (badges.isEmpty()) "" else badges.joinToString(" ") + " "
+    val label = runningPrefix + badgePrefix + title.visiblePathText()
     val envPart = if (showEnvironmentTag) " [$environmentDisplayLabel]" else ""
     val timePart = visibleUpdatedAt?.relativeTimeFrom(now)?.let { " $it" }.orEmpty()
     val offlinePart = if (offline) " (Offline)" else ""
@@ -27,13 +35,28 @@ internal fun SessionCatalogRow.sessionBrowserLabel(
     // Reserve room for the offline marker before optional metadata, never at the expense of the title.
     val visibleOffline = offlinePart.takeIf { maximumColumns - it.terminalCellWidth() >= 3 }.orEmpty()
     val visibleMetadata = metadata.takeIf {
-        maximumColumns >= title.terminalCellWidth() + visibleOffline.terminalCellWidth() + it.terminalCellWidth() ||
+        maximumColumns >= label.terminalCellWidth() + visibleOffline.terminalCellWidth() + it.terminalCellWidth() ||
             (visibleOffline.isEmpty() && maximumColumns - it.terminalCellWidth() >= 3)
     }.orEmpty()
     val suffix = visibleOffline + visibleMetadata
     val titleColumns = maximumColumns - suffix.terminalCellWidth()
+    val ellipsized = label.ellipsizeToTerminalWidth(titleColumns)
     return buildAnnotatedString {
-        append(title.ellipsizeToTerminalWidth(titleColumns))
+        if (errorColor == Color.Unspecified || badges.isEmpty()) {
+            append(ellipsized)
+        } else {
+            val badgeEnd = minOf(ellipsized.length, runningPrefix.length + badgePrefix.length)
+            var cursor = 0
+            for (token in listOf("[Error]", "[Failed]")) {
+                val index = ellipsized.indexOf(token, startIndex = cursor)
+                if (index >= 0 && index + token.length <= badgeEnd) {
+                    if (index > cursor) append(ellipsized.substring(cursor, index))
+                    withStyle(SpanStyle(color = errorColor)) { append(token) }
+                    cursor = index + token.length
+                }
+            }
+            if (cursor < ellipsized.length) append(ellipsized.substring(cursor))
+        }
         if (visibleOffline.isNotEmpty()) withStyle(SpanStyle(textStyle = TextStyle.Dim)) { append(visibleOffline) }
         if (visibleMetadata.isNotEmpty()) {
             withStyle(SpanStyle(textStyle = TextStyle.Dim)) { append(visibleMetadata) }

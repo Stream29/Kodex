@@ -15,7 +15,9 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMed
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.ext.initialize
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAt
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
 import io.github.stream29.kodex.agentturn.contract.PendingClearPartiallyCommittedCode
@@ -158,9 +160,13 @@ private class ControlledTurnStore(val actual: TurnStore) : TurnStore by actual {
         onStop(agentId, expectedLeaseId)
         return actual.signalCancel(agentId, expectedLeaseId)
     }
-    override suspend fun enqueueControl(agentId: AgentId, control: TurnControl): ControlAdmission {
+    override suspend fun enqueueControl(
+        agentId: AgentId,
+        control: TurnControl,
+        deduplicationScope: ControlDeduplicationScope,
+    ): ControlAdmission {
         onEnqueue(agentId, control)
-        return actual.enqueueControl(agentId, control)
+        return actual.enqueueControl(agentId, control, deduplicationScope)
     }
 }
 
@@ -939,7 +945,10 @@ val frontendHttpFoundationTestAgentBusiness by testSuite(compartment = { TestCom
                 stopped.await()
                 op.observeTurnState(child).first { it == TurnState.NotActive }
                 assertEquals(parent, op.completeAgent(parent, BusinessRequests.CompleteAgent()).agentId)
-                assertTrue(f.repo.getEntry(parent).archived)
+                assertEquals(AgentCompletionOutcome.Success, f.repo.getEntry(parent).completionStatus)
+                assertFalse(f.repo.getEntry(parent).lifecycle.isArchived)
+                assertTrue(f.services.global.archiveSession(parent).lifecycle.isArchived)
+                assertTrue(f.repo.getEntry(parent).lifecycle.isArchived)
             }
         }
     }

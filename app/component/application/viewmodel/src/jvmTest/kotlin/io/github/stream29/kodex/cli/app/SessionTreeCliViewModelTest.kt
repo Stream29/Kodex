@@ -3,6 +3,7 @@ package io.github.stream29.kodex.cli.app
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.application.contract.ApplicationPopupState
 import io.github.stream29.kodex.app.application.contract.ApplicationTabSelection
 import io.github.stream29.kodex.app.session.contract.*
@@ -37,21 +38,21 @@ val sessionTreeCliViewModelTest by testSuite {
                 val cwd = session.settings.value.cwd.path
                 val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = cwd)
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
-                catalog.setShowArchived(true)
-                catalog.state.first { it.pages[key]?.entries?.size == 1 }
                 catalog.setCompletion(row.rootAgentId, AgentCompletionOutcome.Failure)
-                val archived = catalog.state.first {
+                val completed = catalog.state.first {
                     it.pages[key]?.entries?.singleOrNull()?.completionStatus == AgentCompletionOutcome.Failure
                 }
                     .pages.getValue(key).entries.single()
+                assertFalse(completed.archived)
                 session.completionStatus.first { it == AgentCompletionOutcome.Failure }
                 val binding = assertNotNull(session.agent.value)
                 vm.openNewSession()
-                catalog.open(archived.rootAgentId)
+                catalog.open(completed.rootAgentId)
                 assertSame(session, vm.navigation.value.selectedSession)
                 assertEquals(AgentCompletionOutcome.Failure, session.completionStatus.value)
+                assertEquals(SessionLifecycle.Active, session.sessionLifecycle.value)
                 assertTrue(vm.reopenAgent(session))
-                catalog.state.first { it.pages[key]?.entries?.singleOrNull()?.archived == false }
+                catalog.state.first { it.pages[key]?.entries?.singleOrNull()?.completionStatus == null }
                 session.completionStatus.first { it == null }
                 assertSame(binding, session.agent.value)
                 assertSame(catalog, vm.sessionCatalog)
@@ -62,15 +63,18 @@ val sessionTreeCliViewModelTest by testSuite {
         applicationFixture { app, _ ->
             val vm = app.viewModel
             val session = vm.submitTestSession()
-            assertTrue(vm.completeAndCloseAgent(session, AgentCompletionOutcome.Success))
+            assertTrue(vm.archiveAndCloseSession(session))
             assertEquals(PersistedSessionLifecycleState.Closed, session.lifecycle.value)
             vm.withMountedCatalog { catalog ->
                 catalog.setShowArchived(true)
                 val group = catalog.state.first { it.visibleGroups?.size == 1 }.visibleGroups!!.single()
                 val key = SessionGroupKey(environmentId = session.environmentId.value, cwd = group.cwd)
                 val row = catalog.state.first { it.pages[key]?.entries?.size == 1 }.pages.getValue(key).entries.single()
-                assertEquals(AgentCompletionOutcome.Success, row.completionStatus)
+                assertTrue(row.archived)
+                assertNull(row.completionStatus)
             }
+            assertFalse(vm.archiveAndCloseSession(session))
+            assertFalse(vm.unarchiveSession(session))
             assertFalse(vm.completeAndCloseAgent(session, AgentCompletionOutcome.Failure))
             assertFalse(vm.reopenAgent(session))
         }

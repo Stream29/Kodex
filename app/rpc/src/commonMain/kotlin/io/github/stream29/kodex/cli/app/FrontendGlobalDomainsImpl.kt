@@ -5,6 +5,7 @@ import io.github.stream29.kodex.app.pathpicker.contract.DirectoryPickerDependenc
 import io.github.stream29.kodex.app.pathpicker.createDirectoryPickerViewModel
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.SessionGroupReads
 import io.github.stream29.kodex.cli.rpc.RpcCatalogReads
 import io.github.stream29.kodex.app.settings.contract.OpenAiLoginDependencies
@@ -47,7 +48,10 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
         .mapTo(mutableSetOf()) { it.environmentId.value }
     val recent = if (onlineIds.isEmpty()) null else try {
         global.listSessionGroupHeads().filter { it.environmentId in onlineIds }
-            .maxByOrNull { it.latestUpdatedAt?.toEpochMilliseconds() ?: Long.MIN_VALUE }?.environmentId
+            .maxByOrNull { group ->
+                group.partitions.values.mapNotNull { it.latestUpdatedAt }.maxOrNull()?.toEpochMilliseconds()
+                    ?: Long.MIN_VALUE
+            }?.environmentId
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: Exception) {
@@ -82,13 +86,19 @@ public actual suspend fun FrontendApplicationContext.openFrontendGlobalDomains(
 internal fun rpcApplicationSessionCatalog(
     global: GlobalBusiness,
     reads: SessionGroupReads,
-    openEntry: suspend (AgentId, String?, String, AgentCompletionOutcome?) -> PersistedSessionViewModel,
+    openEntry: suspend (AgentId, String?, String, AgentCompletionOutcome?, SessionLifecycle, Boolean) -> PersistedSessionViewModel,
     renameEntry: suspend (AgentId, String) -> Unit,
 ): ApplicationSessionCatalog = object : ApplicationSessionCatalog, SessionGroupReads by reads {
     override suspend fun isCurrentRoot(id: AgentId) = global.isRootAgent(id)
-    override suspend fun open(id: AgentId, name: String?, environmentId: String) = openEntry(id, name, environmentId, null)
+    override suspend fun open(id: AgentId, name: String?, environmentId: String) =
+        openEntry(id, name, environmentId, null, SessionLifecycle.Active, false)
     override suspend fun open(
-        id: AgentId, name: String?, environmentId: String, completionStatus: AgentCompletionOutcome?,
-    ) = openEntry(id, name, environmentId, completionStatus)
+        id: AgentId,
+        name: String?,
+        environmentId: String,
+        completionStatus: AgentCompletionOutcome?,
+        lifecycle: SessionLifecycle,
+        hasError: Boolean,
+    ) = openEntry(id, name, environmentId, completionStatus, lifecycle, hasError)
     override suspend fun rename(id: AgentId, name: String) = renameEntry(id, name)
 }

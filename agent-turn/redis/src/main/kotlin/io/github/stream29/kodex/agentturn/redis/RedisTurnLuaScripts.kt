@@ -90,13 +90,27 @@ private fun turnScript(body: String): RedisLuaScript = RedisLuaScript(
       redis.call('PUBLISH', controlEvents, 'changed')
     end
 
+    local function popLeadingFailTurns()
+      local popped = false
+      while true do
+        local head = redis.call('LINDEX', controls, 0)
+        if not head then break end
+        if decodeRoutingControl(head).type ~= 'fail_turn' then break end
+        redis.call('LPOP', controls)
+        popped = true
+      end
+      if popped then controlsChanged() end
+    end
+
     local function appendUnseen(raw, fingerprint)
       local existing = redis.call('GET', admission)
-      if existing then return existing == fingerprint end
+      if existing then
+        return existing == fingerprint and 'AlreadyAccepted' or 'PayloadConflict'
+      end
       redis.call('SET', admission, fingerprint, 'PX', dedupTtl)
       redis.call(decodeRoutingControl(raw).type == 'fail_turn' and 'LPUSH' or 'RPUSH', controls, raw)
       controlsChanged()
-      return true
+      return 'Accepted'
     end
 
     local function currentClaim(id, deadline)
@@ -176,14 +190,16 @@ internal val LUA_RELEASE_TURN = turnScript("""
     local state = ownedTurn(ARGV[7])
     if not state then return 'INVALID_TURN' end
     local cancelling = state.phase.type == 'cancelling'
-    local pending = redis.call('LLEN', controls) > 0
     if ARGV[8] == 'idle' then
       if cancelling then return 'CANCELLING' end
-      if pending then return 'PENDING_WORK' end
+      if redis.call('LLEN', controls) > 0 then return 'PENDING_WORK' end
+    elseif cancelling then
+      popLeadingFailTurns()
     end
+    local pending = redis.call('LLEN', controls) > 0
     redis.call('DEL', turn)
     disarm()
-    if pending and not cancelling then
+    if pending then
       redis.call('ZADD', watchdog, now + tonumber(claimTtl), member)
       queueWakeup()
     end
@@ -192,11 +208,13 @@ internal val LUA_RELEASE_TURN = turnScript("""
 """)
 
 internal val LUA_ENQUEUE_CONTROL = turnScript("""
-    if not appendUnseen(ARGV[7], ARGV[8]) then return 'PayloadConflict' end
-    -- Preserve the expired lease's recovery obligation until claimed. New idle admission
-    -- supersedes an existing claim (including one deciding to park after Stop).
+    local admissionResult = appendUnseen(ARGV[7], ARGV[8])
+    if admissionResult ~= 'Accepted' then return admissionResult end
+    -- Preserve an unclaimed expired lease's recovery obligation, and preserve a claimed
+    -- Cancelling lease so Watchdog can finish Stop reconciliation without losing FailTurn.
     local claimed = redis.call('HEXISTS', claims, member) == 1
-    if (claimed or redis.call('HEXISTS', states, member) == 0)
+    local stopped = wasStopped()
+    if ((claimed and not stopped) or (not claimed and redis.call('HEXISTS', states, member) == 0))
         and not liveTurn() and redis.call('LLEN', controls) > 0 then
       if claimed then
         redis.call('HDEL', claims, member)
@@ -250,6 +268,25 @@ internal val LUA_DEQUEUE_HEAD = turnScript("""
     else
       -- The selected Resume follows only Steers and AwaitTimeouts, so it cannot appear earlier.
       redis.call('LREM', controls, 1, raw)
+    end
+    controlsChanged()
+    return {'OK'}
+""")
+
+internal val LUA_DEQUEUE_FAIL_TURN = turnScript("""
+    local state = ownedTurn(ARGV[7])
+    if not state then return {'INVALID_TURN'} end
+    if ARGV[10] ~= '1' then return {'CHANGED'} end
+    local observedVersion = redis.call('GET', version) or '0'
+    if observedVersion ~= ARGV[8] then return {'CHANGED'} end
+    local raw = redis.call('LINDEX', controls, 0)
+    if not raw then return {'CHANGED'} end
+    local head = decodeRoutingControl(raw)
+    if head.type ~= 'fail_turn' or head.commandId ~= ARGV[9] then return {'CHANGED'} end
+    redis.call('LPOP', controls)
+    if state.phase.type ~= 'cancelling' then
+      state.phase = {type = 'cancelling'}
+      saveState(cjson.encode(state))
     end
     controlsChanged()
     return {'OK'}
@@ -328,7 +365,8 @@ internal val LUA_WAKE_WATCHDOG = turnScript("""
     local stopped = wasStopped()
     local recovery = ARGV[9] ~= '' and decodeRoutingControl(ARGV[9]) or nil
     local kind = recovery and recovery.type
-    if stopped and kind ~= 'fail_turn' then return 0 end
+    if stopped and recovery ~= nil and kind ~= 'fail_turn' then return 0 end
+    if stopped and recovery == nil then popLeadingFailTurns() end
     if recovery then
       if kind ~= 'resume' and kind ~= 'clear_pending' and kind ~= 'fail_turn' then return 0 end
       local covered = false
@@ -345,7 +383,7 @@ internal val LUA_WAKE_WATCHDOG = turnScript("""
         end
       end
       if not covered then
-        -- A deduplication marker alone does not mean there is a ClearPending to run.
+        -- A deduplication marker alone does not mean there is a FailTurn to run.
         if stopped and redis.call('EXISTS', admission) == 1 then return 0 end
         appendUnseen(ARGV[9], ARGV[10])
       end
@@ -359,7 +397,7 @@ internal val LUA_RESOLVE_WATCHDOG = turnScript("""
     if not currentClaim(ARGV[7], ARGV[8]) then return 0 end
     if ARGV[9] == 'discard' then
       if redis.call('DEL', controls) == 1 then controlsChanged() end
-    elseif redis.call('LLEN', controls) > 0 and not wasStopped() then
+    elseif redis.call('LLEN', controls) > 0 then
       return 0
     end
     disarm()

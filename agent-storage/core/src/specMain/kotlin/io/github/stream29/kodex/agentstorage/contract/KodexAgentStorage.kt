@@ -74,6 +74,13 @@ public interface KodexAgentStorage {
     /** Reads both durable clocks and the main-track position without acquiring or advancing a turn. */
     public suspend fun currentMainTrackFrontier(): MainTrackFrontier
 
+    /**
+     * Returns the durable turn clock that committed the current `Error` execution frontier,
+     * or `null` when the frontier is not `Error` or when the error was backfilled, reverted,
+     * forked, or re-exposed by orphan pending cleanup.
+     */
+    public suspend fun lastErrorTurnClock(): TurnClock? = null
+
     /** Returns the greatest commit index, or `-1` when empty. */
     public suspend fun latestIndex(): Int = currentHead().headIndex
 
@@ -344,6 +351,11 @@ public class AskUserAlreadyAnswered(askId: AskId) : IllegalStateException("ask_u
 
 /** Thrown when answering a question that has been cancelled. */
 public class AskUserAlreadyCancelled(askId: AskId) : IllegalStateException("ask_user #$askId has been cancelled.")
+
+/** Thrown when creating an AskUser prompt or similar mutation on an already completed Agent. */
+public class AgentAlreadyCompletedException(public val agentId: AgentId? = null) : IllegalStateException(
+    if (agentId != null) "Agent $agentId is already completed." else "Agent is already completed.",
+)
 
 /** An attempted replacement or settlement did not match a record in the latest pending snapshot. */
 public class PendingRecordMismatchException : IllegalStateException("The pending record is no longer current.")

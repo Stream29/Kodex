@@ -10,7 +10,6 @@ import io.github.stream29.kodex.app.schedules.SchedulesCatalogViewModel
 /** Shared command wiring; Session actions never use Schedule IDs or raw numeric session IDs. */
 public interface SchedulesCatalogActions {
     public fun refresh()
-    public fun showArchived(enabled: Boolean)
     public fun toggleSession(rootAgentId: AgentId)
     public fun openSession(rootAgentId: AgentId)
     public fun renameSession(rootAgentId: AgentId)

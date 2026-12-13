@@ -7,6 +7,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SubagentCreationMode
 import io.github.stream29.kodex.cli.settings.KodexNewSessionSettings
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -153,6 +154,8 @@ val agentCwdMigrationTest by testSuite {
             assertEquals(7, version())
             db.migrate(v7ToV8Migration)
             assertEquals(8, version())
+            db.migrate(v8ToV9Migration)
+            assertEquals(9, version())
             requireKodexPostgresSchema(db)
             grantReadOnlySqlRole(db, readPgTestEnv().roCredentials.username, enforceReadOnlyRole = false)
 
@@ -218,7 +221,9 @@ val agentCwdMigrationTest by testSuite {
                 assertEquals(listOf(AgentCwd("root-env", "/current"), AgentCwd("acp-env", "/acp")), rows.map { it.cwd })
                 assertEquals(listOf("Root title", "Archived"), rows.map { it.name })
                 assertEquals(listOf(expectedProviders[0], expectedProviders[2]), rows.map { it.providerConfig })
-                assertTrue(rows[1].archived)
+                assertEquals(SessionLifecycle.Active, rows[0].lifecycle)
+                assertTrue(rows[1].lifecycle.isArchived)
+                assertNull(rows[1].completionStatus)
                 assertEquals(true, exec("SELECT manually_renamed FROM sessions WHERE root_agent_id = 10") { it.next(); it.getBoolean(1) })
                 val defaultSettings = exec("SELECT backend_json::jsonb->'newSession' FROM cloud_settings") {
                     it.next()
@@ -268,6 +273,7 @@ val agentCwdMigrationTest by testSuite {
             }
             db.migrate(v6ToV7Migration)
             db.migrate(v7ToV8Migration)
+            db.migrate(v8ToV9Migration)
             requireKodexPostgresSchema(db)
         }
     }

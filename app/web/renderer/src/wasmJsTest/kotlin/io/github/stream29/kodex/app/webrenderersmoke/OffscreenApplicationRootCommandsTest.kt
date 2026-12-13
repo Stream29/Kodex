@@ -33,8 +33,16 @@ val offscreenApplicationRootCommandsTest by testSuite {
                 closeFailure?.let { throw it }
                 return true
             }
-            override suspend fun completeAndCloseAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean {
-                calls += (if (outcome == AgentCompletionOutcome.Success) "archive" else "fail") to target
+            override suspend fun archiveSession(target: PersistedSessionViewModel): Boolean {
+                calls += "archive" to target
+                return true
+            }
+            override suspend fun archiveAndCloseSession(target: PersistedSessionViewModel): Boolean {
+                calls += "archive-and-close" to target
+                return true
+            }
+            override suspend fun completeAgent(target: AgentTabViewModel, outcome: AgentCompletionOutcome): Boolean {
+                calls += (if (outcome == AgentCompletionOutcome.Success) "complete-success" else "fail") to target
                 return true
             }
             override suspend fun openRenameSessionPopup(target: PersistedSessionViewModel): ApplicationPopupState.RenameSession {
@@ -68,7 +76,8 @@ val offscreenApplicationRootCommandsTest by testSuite {
             scene.advance()
             assertTrue(calls.isEmpty())
             for ((key, label) in listOf(
-                "rename" to "rename", "close-and-archive" to "archive", "complete-failure" to "fail", "delete" to "delete",
+                "rename" to "rename", "archive" to "archive", "archive-and-close" to "archive-and-close",
+                "complete-success" to "complete-success", "complete-failure" to "fail", "delete" to "delete",
             )) {
                 val request = next()
                 opening = request
@@ -88,7 +97,7 @@ val offscreenApplicationRootCommandsTest by testSuite {
             }
             scene.advance()
             assertEquals<List<Throwable>>(listOf(failure), failures)
-            assertEquals(listOf("rename", "archive", "fail", "delete", "close", "close"), calls.map { it.first })
+            assertEquals(listOf("rename", "archive", "archive-and-close", "complete-success", "fail", "delete", "close", "close"), calls.map { it.first })
             calls.forEach { assertSame(session, it.second) }
             scene.frame()
         } finally { scene.close() }

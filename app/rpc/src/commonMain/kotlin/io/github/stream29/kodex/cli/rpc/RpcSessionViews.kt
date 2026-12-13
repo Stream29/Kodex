@@ -3,6 +3,7 @@
 package io.github.stream29.kodex.cli.rpc
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 
 import io.github.stream29.kodex.acp.contract.AcpClientConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
@@ -73,6 +74,8 @@ import kotlin.random.Random
 import kotlin.time.Instant
 
 internal interface SessionViewsBackend {
+    suspend fun archiveSession(rootAgentId: AgentId)
+    suspend fun unarchiveSession(rootAgentId: AgentId)
     suspend fun reopenAgent(agentId: AgentId)
     suspend fun isRootAgent(agentId: AgentId): Boolean
     suspend fun readMetadata(agentId: AgentId): SubagentsSnapshot
@@ -147,6 +150,8 @@ public actual class RpcSessionViews private constructor(
         ): RpcSessionViews = RpcSessionViews(
             scope = scope,
             backend = object : SessionViewsBackend {
+                override suspend fun archiveSession(rootAgentId: AgentId) { global.archiveSession(rootAgentId) }
+                override suspend fun unarchiveSession(rootAgentId: AgentId) { global.unarchiveSession(rootAgentId) }
                 override suspend fun reopenAgent(agentId: AgentId) { agent.reopenAgent(agentId) }
                 override suspend fun isRootAgent(agentId: AgentId): Boolean = global.isRootAgent(agentId)
                 override suspend fun readMetadata(agentId: AgentId) =
@@ -208,6 +213,8 @@ public actual class RpcSessionViews private constructor(
         initialName: String? = null,
         initialEnvironmentId: String? = null,
         initialCompletionStatus: AgentCompletionOutcome? = null,
+        initialSessionLifecycle: SessionLifecycle = SessionLifecycle.Active,
+        initialHasError: Boolean = false,
     ): RpcSessionView {
         return mutex.withLock {
             check(!closed)
@@ -228,6 +235,8 @@ public actual class RpcSessionViews private constructor(
                         initialName = initialName,
                         initialEnvironmentId = initialEnvironmentId,
                         initialCompletionStatus = initialCompletionStatus,
+                        initialSessionLifecycle = initialSessionLifecycle,
+                        initialHasError = initialHasError,
                         retryInitialOpen = true,
                     ),
                 )
@@ -301,6 +310,8 @@ public actual class RpcSessionViews private constructor(
         initialName: String? = null,
         initialEnvironmentId: String? = null,
         initialCompletionStatus: AgentCompletionOutcome? = null,
+        initialSessionLifecycle: SessionLifecycle = SessionLifecycle.Active,
+        initialHasError: Boolean = false,
         retryInitialOpen: Boolean = false,
         metadata: SubagentsSnapshot? = null,
     ) = RpcAgentTab(
@@ -318,6 +329,8 @@ public actual class RpcSessionViews private constructor(
         initialEnvironmentId = initialEnvironmentId,
         catalogChanges = sharedCatalogChanges,
         initialCompletionStatus = initialCompletionStatus,
+        initialSessionLifecycle = initialSessionLifecycle,
+        initialHasError = initialHasError,
         metadata = metadata,
     )
 
@@ -349,6 +362,8 @@ public actual class RpcSessionViews private constructor(
         view?.join()
     }
 
+    actual override suspend fun archiveSession(rootAgentId: AgentId): Unit = backend.archiveSession(rootAgentId)
+    actual override suspend fun unarchiveSession(rootAgentId: AgentId): Unit = backend.unarchiveSession(rootAgentId)
     actual override suspend fun reopenAgent(agentId: AgentId): Unit = backend.reopenAgent(agentId)
     actual override suspend fun completeAgent(agentId: AgentId, outcome: AgentCompletionOutcome): Unit =
         backend.completeAgent(agentId, outcome)
@@ -393,6 +408,8 @@ internal class RpcAgentTab(
     initialName: String? = null,
     initialEnvironmentId: String? = null,
     initialCompletionStatus: AgentCompletionOutcome? = null,
+    initialSessionLifecycle: SessionLifecycle = SessionLifecycle.Active,
+    initialHasError: Boolean = false,
     private val catalogChanges: Flow<Long>,
     metadata: SubagentsSnapshot? = null,
 ) : AgentTabViewModel, io.github.stream29.kodex.app.application.contract.SubagentTabAncestry {
@@ -401,8 +418,12 @@ internal class RpcAgentTab(
     private val mutableParentName = MutableStateFlow(metadata?.parent?.name)
     override val parentNameFlow = mutableParentName.asStateFlow()
     override val parentName: String? get() = parentNameFlow.value
+    private val mutableSessionLifecycle = MutableStateFlow(metadata?.selectedSessionLifecycle ?: initialSessionLifecycle)
+    override val sessionLifecycle = mutableSessionLifecycle.asStateFlow()
     private val mutableCompletionStatus = MutableStateFlow(metadata?.selected?.completionStatus ?: initialCompletionStatus)
     override val completionStatus = mutableCompletionStatus.asStateFlow()
+    private val mutableHasError = MutableStateFlow(metadata?.selected?.hasError ?: initialHasError)
+    override val hasError = mutableHasError.asStateFlow()
     private val owner = SupervisorJob(scope.coroutineContext[Job])
     private val localScope = CoroutineScope(scope.coroutineContext + owner)
     private val initial = MutableStateFlow(CompletableDeferred<Unit>())
@@ -489,7 +510,9 @@ internal class RpcAgentTab(
                             currentCoroutineContext().ensureActive()
                             if (isRoot && loaded.selected?.parentAgentId != null) throw SessionNotFound()
                             if (isRoot) mutableSessionName.value = loaded.selected?.name
+                            mutableSessionLifecycle.value = loaded.selectedSessionLifecycle
                             mutableCompletionStatus.value = loaded.selected?.completionStatus
+                            mutableHasError.value = loaded.selected?.hasError == true
                             mutableParentName.value = loaded.parent?.name
                         } catch (cancelled: CancellationException) {
                             throw cancelled
@@ -643,7 +666,9 @@ public actual class RpcSessionView internal constructor(
     actual override val environmentId: StateFlow<String> = tab.environmentId
     actual override val name: StateFlow<String> = tab.name
     actual override val lifecycle: StateFlow<PersistedSessionLifecycleState> = tab.lifecycle
+    actual override val sessionLifecycle: StateFlow<SessionLifecycle> = tab.sessionLifecycle
     actual override val completionStatus: StateFlow<AgentCompletionOutcome?> = tab.completionStatus
+    actual override val hasError: StateFlow<Boolean> = tab.hasError
     actual override val parentNameFlow: StateFlow<String?> = tab.parentNameFlow
     actual override val agent: StateFlow<AgentViewModel?> get() = rootAgent
 

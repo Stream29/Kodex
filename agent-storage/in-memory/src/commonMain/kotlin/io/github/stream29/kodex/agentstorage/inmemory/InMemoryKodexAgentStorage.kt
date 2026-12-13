@@ -14,11 +14,14 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellat
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserEntry
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.ExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableError
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableMessageCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.UnstableSnapshot
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.determineExecutionFrontierKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyCancelled
@@ -67,6 +70,13 @@ private class InMemoryTimeline(
     var turn = TurnClock(0L)
     var mainIndex: MainTrackCommitIndex = lastMainIndex()
     var execution = latestSettings()?.let { it.cwd to it.runner.providerConfig } ?: initialExecution
+    var frontierKind: ExecutionFrontierKind = ExecutionFrontierKind.Empty
+    var hasPendingAsk: Boolean = false
+    var lastErrorTurnClock: TurnClock? = null
+
+    init {
+        recomputeProjections()
+    }
 
     val headIndex: Int get() = groups.lastOrNull()?.index ?: -1
     fun head(): TimelineHead = TimelineHead(RevertClock(nonce.value), headIndex)
@@ -87,10 +97,32 @@ private class InMemoryTimeline(
     inline fun <reified T : AgentCommit> latestRecord(): IndexedAgentCommit? =
         groups.asReversed().firstNotNullOfOrNull { group -> group.records.lastOrNull { it.commit is T } }
 
+    fun latestStateRecord(): IndexedAgentCommit? =
+        groups.asReversed().firstNotNullOfOrNull { group ->
+            group.records.lastOrNull { it.commit.commitType in AgentCommitType.StateHistoryTypes }
+        }
+
     fun latestSettings(): KodexAgentSettings? = latestRecord<KodexAgentSettings>()?.commit as? KodexAgentSettings
 
     fun latestPending(): List<PendingRecord> =
         (latestRecord<UnstableSnapshot>()?.commit as? UnstableSnapshot)?.events.orEmpty()
+
+    private fun latestAskUsers(): List<AskUserEntry> =
+        (latestRecord<AskUserSnapshot>()?.commit as? AskUserSnapshot)?.entries.orEmpty()
+
+    private fun recomputeProjections() {
+        val latestState = latestStateRecord()
+        val latestPendingCommit = latestRecord<UnstableSnapshot>()
+        val pending = (latestPendingCommit?.commit as? UnstableSnapshot)?.events.orEmpty()
+        frontierKind = determineExecutionFrontierKind(
+            stateIndex = latestState?.index,
+            stateType = latestState?.commit?.commitType,
+            pendingIndex = latestPendingCommit?.index,
+            pending = pending,
+        )
+        hasPendingAsk = latestAskUsers().any { it.isPending }
+        lastErrorTurnClock = null
+    }
 
     private fun syncExecution(settings: KodexAgentSettings?) {
         if (settings != null) execution = settings.cwd to settings.runner.providerConfig
@@ -106,12 +138,34 @@ private class InMemoryTimeline(
         return positionAtOrAfter(range.first) until endExclusive
     }
 
-    fun append(commits: List<AgentCommit>, timestamp: Instant): CommitGroup {
+    fun append(commits: List<AgentCommit>, timestamp: Instant, turnClockForError: TurnClock? = null): CommitGroup {
         check(headIndex < Int.MAX_VALUE) { "Agent storage index is exhausted." }
         val group = commitGroup(headIndex + 1, commits, timestamp)
         groups.add(group)
         if (group.isMainTrack) mainIndex = group.index
         syncExecution(commits.filterIsInstance<KodexAgentSettings>().singleOrNull())
+        val batchLastState = commits.lastOrNull { it.commitType in AgentCommitType.StateHistoryTypes }
+        val batchPending = commits.filterIsInstance<UnstableSnapshot>().singleOrNull()
+        if (batchLastState != null || batchPending != null) {
+            val latestState = latestStateRecord()
+            val latestPendingCommit = latestRecord<UnstableSnapshot>()
+            val pending = (latestPendingCommit?.commit as? UnstableSnapshot)?.events.orEmpty()
+            val nextFrontier = determineExecutionFrontierKind(
+                stateIndex = latestState?.index,
+                stateType = latestState?.commit?.commitType,
+                pendingIndex = latestPendingCommit?.index,
+                pending = pending,
+            )
+            frontierKind = nextFrontier
+            lastErrorTurnClock = when {
+                nextFrontier != ExecutionFrontierKind.Error -> null
+                batchLastState is StableError -> turnClockForError
+                else -> null
+            }
+        }
+        commits.filterIsInstance<AskUserSnapshot>().singleOrNull()?.let { snapshot ->
+            hasPendingAsk = snapshot.entries.any { it.isPending }
+        }
         tail.value = group.index
         return group
     }
@@ -125,6 +179,7 @@ private class InMemoryTimeline(
             mainIndex = lastMainIndex()
             syncExecution(latestSettings())
         }
+        recomputeProjections()
         nonce.value++
         tail.value = headIndex
         return changed
@@ -169,6 +224,9 @@ public actual class InMemoryKodexAgentStorage private constructor(
 
     public actual override suspend fun currentHead(): TimelineHead = access { head() }
     public actual override suspend fun currentMainTrackFrontier(): MainTrackFrontier = access { frontier() }
+    public actual override suspend fun lastErrorTurnClock(): TurnClock? = access { lastErrorTurnClock }
+    public actual suspend fun currentFrontierKind(): ExecutionFrontierKind = access { frontierKind }
+    public actual suspend fun hasPendingAsk(): Boolean = access { hasPendingAsk }
 
     public actual override suspend fun beginTurn(): Pair<TimelineHead, MainTrackFrontier> = access {
         check(turn.value < Long.MAX_VALUE) { "Agent storage turn clock is exhausted." }
@@ -249,9 +307,13 @@ public actual class InMemoryKodexAgentStorage private constructor(
             }
         }
 
-    private fun InMemoryTimeline.appendNotifying(commits: List<AgentCommit>, timestamp: Instant): Int {
+    private fun InMemoryTimeline.appendNotifying(
+        commits: List<AgentCommit>,
+        timestamp: Instant,
+        turnClockForError: TurnClock? = null,
+    ): Int {
         validateCommitBatch(commits)
-        val group = append(commits, timestamp)
+        val group = append(commits, timestamp, turnClockForError)
         group.records.singleOrNull { it.commit is UnstableSnapshot }?.let(onUnstableChanged)
         return group.index
     }
@@ -261,6 +323,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
         commits: List<AgentCommit>,
         timestamp: Instant,
     ): Unit = access {
+        require(commits.none { it is StableError }) { "StableError can only be written through commitIfAt." }
         requireRevertClock(expectedRevertClock)
         check(headIndex == -1) { "AgentStorage is already initialized." }
         appendNotifying(commits, timestamp)
@@ -274,7 +337,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
         timestamp: Instant,
     ): Int = access {
         requireFrontier(revertClock, turnClock, mainTrackIndex)
-        appendNotifying(commits, timestamp)
+        appendNotifying(commits, timestamp, turnClockForError = turnClock)
     }
 
     public actual override suspend fun addPendingIfAt(
@@ -296,6 +359,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
         trailingCommits: List<AgentCommit>,
         patchSettings: ((KodexAgentSettings) -> KodexAgentSettings?)?,
     ): Int = access {
+        require(trailingCommits.none { it is StableError }) { "StableError can only be written through commitIfAt." }
         requireFrontier(revertClock, turnClock, mainTrackIndex = null)
         val remaining = editPending(pending) { removeAt(it) }
         val settings = settingsPatch(patchSettings, trailingCommits)
@@ -331,6 +395,7 @@ public actual class InMemoryKodexAgentStorage private constructor(
         timestamp: Instant,
         transform: (KodexAgentSettings) -> KodexAgentSettings?,
     ): Int? = access {
+        require(trailingCommits.none { it is StableError }) { "StableError can only be written through commitIfAt." }
         if (expectedTurnClock == null) requireRevertClock(expectedRevertClock)
         else requireFrontier(expectedRevertClock, expectedTurnClock, mainTrackIndex = null)
         val commits = listOfNotNull(settingsPatch(transform, trailingCommits)) + trailingCommits

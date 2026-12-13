@@ -3,7 +3,12 @@
 package io.github.stream29.kodex.rpc.server
 
 import io.github.stream29.kodex.agentsession.contract.AgentCompletionResult
+import io.github.stream29.kodex.agentsession.contract.InteractiveControlAdmissionResult
+import io.github.stream29.kodex.agentsession.contract.SessionArchiveResult
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 
 import de.infix.testBalloon.framework.core.TestConfig
 import de.infix.testBalloon.framework.core.testScope
@@ -15,7 +20,6 @@ import io.github.stream29.kodex.agentruntime.contract.AcpBridgeKey
 import io.github.stream29.kodex.agentruntime.contract.AcpBridgeRegistry
 import io.github.stream29.kodex.agentsession.contract.AgentForkCopy
 import io.github.stream29.kodex.agentsession.contract.AgentForkRejected
-import io.github.stream29.kodex.agentsession.contract.ChildCompletionResult
 import io.github.stream29.kodex.agentsession.contract.KodexSessionEntry
 import io.github.stream29.kodex.agentsession.contract.SessionApplicationService
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
@@ -98,6 +102,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -106,6 +111,7 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
+import kotlin.time.Duration
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
@@ -361,12 +367,15 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
         }
     } }
 
-    test("an already completed Agent still publishes newly cancelled asks and keeps its receipt on notification failure") { runTest {
+    test("an already completed Agent rejects createAskUser, still publishes newly cancelled asks, and keeps its receipt on notification failure") { runTest {
         withAgentServices { f ->
             val child = f.repository.spawnSubagent(f.root, f.repository.initial, StableUserMessage(emptyList())).agentId
             val receipt = f.agent.completeAgent(child, BusinessRequests.CompleteAgent())
             val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?")))
-            val ask = f.agent.createAskUser(child, BusinessRequests.CreateAsk(args))
+            assertFailsWith<AgentCompleted> {
+                f.agent.createAskUser(child, BusinessRequests.CreateAsk(args))
+            }
+            val ask = f.repository.storage(child).createAskUser(args)
             var attempts = 0
             f.beforePublish = { _, _ ->
                 attempts++
@@ -421,11 +430,9 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
     test("AskUser cancel wakes a waiter and rejects late answers without writing or steering") { runTest {
         withAgentServices { f ->
             val child = f.repository.spawnSubagent(f.root, f.repository.initial, StableUserMessage(emptyList())).agentId
-            f.agent.completeAgent(child, BusinessRequests.CompleteAgent())
             val args = RequestUserInputArgs(listOf(RequestUserInputQuestion("q", "Header", "Question?")))
             val ask = f.agent.createAskUser(child, BusinessRequests.CreateAsk(args, AskUserDeliveryMode.SteerTurn))
             assertTrue(ask.isPending)
-            assertTrue(f.repository.records.getValue(child).completed)
             val waiter = async { assertFailsWith<AskAnswerRejected> { f.agent.awaitAskUserAnswer(child, ask.askId) } }
             runCurrent()
             assertFalse(waiter.isCompleted)
@@ -633,7 +640,11 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             assertEquals(listOf(key), f.acp.observed)
             assertTrue(f.store.listControlsWithVersion(f.root).commands.isEmpty())
             assertEquals(AgentCompletionReceipt(f.root), f.agent.completeAgent(f.root, BusinessRequests.CompleteAgent("live")))
-            assertTrue(f.repository.getEntry(f.root).archived)
+            assertEquals(AgentCompletionOutcome.Success, f.repository.getEntry(f.root).completionStatus)
+            assertEquals(SessionLifecycle.Active, f.repository.getEntry(f.root).lifecycle)
+            assertTrue(f.sessions.archiveSession(f.root).lifecycle.isArchived)
+            assertTrue(f.repository.getEntry(f.root).lifecycle.isArchived)
+            assertEquals(SessionLifecycle.Active, f.sessions.unarchiveSession(f.root).lifecycle)
             assertTrue(f.acp.retired.isEmpty())
             f.agent.reopenAgent(f.root)
             val child = assertIs<SubagentSpawnResult.Created>(f.agent.spawnSubagent(SubagentSpawnRequest(
@@ -659,6 +670,35 @@ val backendAgentServiceTest by testSuite(testConfig = TestConfig.testScope(isEna
             ))
             assertEquals(head, f.agent.getHead(f.root))
             assertEquals(1, f.repository.records.size)
+        }
+    } }
+
+    test("duplicate and conflicting interactive controls do not reopen, unarchive, or mutate state") { runTest {
+        withAgentServices { f ->
+            val epoch = f.agent.getHead(f.root).revertClock
+            val submit = TurnControlRequests.Submit("cmd-dedup", listOf(ContentItem.InputText("hello")), epoch)
+            assertEquals(TurnControlAccepted("cmd-dedup"), f.agent.submit(f.root, submit))
+
+            f.agent.completeAgent(f.root, BusinessRequests.CompleteAgent("live"))
+            assertTrue(f.sessions.archiveSession(f.root).lifecycle.isArchived)
+            assertTrue(f.repository.records.getValue(f.root).completed)
+
+            // Same commandId + same payload -> AlreadyAccepted (202), no reopen or unarchive
+            assertEquals(TurnControlAccepted("cmd-dedup"), f.agent.submit(f.root, submit))
+            assertTrue(f.repository.records.getValue(f.root).completed)
+            assertTrue(f.repository.getEntry(f.root).lifecycle.isArchived)
+
+            // Same commandId + different payload -> 409 conflict, no reopen or unarchive
+            assertEquals(BusinessErrorCode.CONTROL_PAYLOAD_CONFLICT, assertFailsWith<AgentOperationRejected> {
+                f.agent.submit(f.root, submit.copy(content = listOf(ContentItem.InputText("mutated"))))
+            }.code)
+            assertTrue(f.repository.records.getValue(f.root).completed)
+            assertTrue(f.repository.getEntry(f.root).lifecycle.isArchived)
+
+            // Fresh commandId -> Accepted (202), atomically reopens and unarchives root
+            assertEquals(TurnControlAccepted("cmd-fresh"), f.agent.submit(f.root, submit.copy(commandId = "cmd-fresh")))
+            assertFalse(f.repository.records.getValue(f.root).completed)
+            assertEquals(SessionLifecycle.Active, f.repository.getEntry(f.root).lifecycle)
         }
     } }
 }
@@ -732,7 +772,7 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
     private val storages = mutableMapOf(root to InMemoryKodexAgentStorage(initial, root))
     val records = mutableMapOf(root to StoredAgent(root, root, null, false))
     private val sessionNames = mutableMapOf(root to "Root")
-    private val archived = mutableSetOf<AgentId>()
+    private val archivedAt = mutableMapOf<AgentId, Instant>()
     val childInputs = mutableMapOf<AgentId, StableUserMessage>()
     val completedChildren = mutableListOf<AgentId>()
     val completionCallerTerminals = mutableListOf<EnvironmentTerminalRef?>()
@@ -762,6 +802,41 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
         records.remove(rootAgentId)
         storages.remove(rootAgentId)
         sessionNames.remove(rootAgentId)
+        archivedAt.remove(rootAgentId)
+    }
+    override suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveResult? {
+        val record = records[rootAgentId] ?: return null
+        if (record.parentAgentId != null) return null
+        val existing = archivedAt[rootAgentId]
+        if (existing != null) return SessionArchiveResult(SessionLifecycle.Archived(existing), changed = false)
+        val at = Clock.System.now()
+        archivedAt[rootAgentId] = at
+        return SessionArchiveResult(SessionLifecycle.Archived(at), changed = true)
+    }
+    override suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveResult? {
+        val record = records[rootAgentId] ?: return null
+        if (record.parentAgentId != null) return null
+        val changed = archivedAt.remove(rootAgentId) != null
+        return SessionArchiveResult(SessionLifecycle.Active, changed = changed)
+    }
+    override suspend fun admitInteractiveControl(
+        agentId: AgentId,
+        admitTimeout: Duration,
+        admit: suspend () -> ControlAdmission,
+    ): InteractiveControlAdmissionResult? {
+        val record = records[agentId] ?: return null
+        val admission = withTimeout(admitTimeout) { admit() }
+        if (admission != ControlAdmission.Accepted) {
+            return InteractiveControlAdmissionResult(admission)
+        }
+        val reopened = if (record.completed) {
+            records[agentId] = record.copy(completionStatus = null)
+            true
+        } else {
+            false
+        }
+        val unarchived = record.parentAgentId == null && archivedAt.remove(agentId) != null
+        return InteractiveControlAdmissionResult(admission, reopenedAgent = reopened, unarchivedSession = unarchived)
     }
     override suspend fun spawnSubagent(parentAgentId: AgentId, settings: KodexAgentSettings, initialMessage: StableUserMessage): StoredAgent {
         val id = AgentId(next++)
@@ -780,13 +855,17 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
         val parentId = record.parentAgentId
         val transitioned = !record.completed
         if (transitioned) {
-            if (parentId == null) archived += agentId else completedChildren += agentId
+            if (parentId != null) completedChildren += agentId
             records[agentId] = record.copy(completionStatus = outcome)
             if (parentId != null && !records.getValue(parentId).completed) {
-                store.enqueueControl(parentId, TurnControl.Steer(
-                    "agent:${agentId.value}:completed:${Uuid.random()}", storage(parentId).currentHead().revertClock,
-                    listOf(StableSubagentCompletedEvent(agentId, outcome, reason)),
-                ))
+                store.enqueueControl(
+                    parentId,
+                    TurnControl.Steer(
+                        "agent:${agentId.value}:completed:${Uuid.random()}", storage(parentId).currentHead().revertClock,
+                        listOf(StableSubagentCompletedEvent(agentId, outcome, reason)),
+                    ),
+                    ControlDeduplicationScope.System,
+                )
             }
         }
         val cancelled = storage(agentId).cancelPendingAskUsers(AskUserCancellationReason.AgentCompleted)
@@ -795,7 +874,6 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
     override suspend fun reopenAgent(agentId: AgentId): Boolean {
         val record = records[agentId]?.takeIf { it.completed } ?: return false
         records[agentId] = record.copy(completionStatus = null)
-        archived -= agentId
         return true
     }
     override suspend fun createAgentFork(sourceAgentId: AgentId, untilExclusive: Int?, expectedRevertClock: RevertClock?): AgentForkCopy? {
@@ -817,22 +895,26 @@ private class LifecycleFixture(root: AgentId, private val store: TurnStore, val 
         return AgentForkCopy(id, settings)
     }
     override suspend fun listEntries(includeArchived: Boolean): List<KodexSessionEntry> =
-        records.values.filter { it.parentAgentId == null && (includeArchived || it.agentId !in archived) }.map { getEntry(it.agentId) }
+        records.values.filter { it.parentAgentId == null && (includeArchived || it.agentId !in archivedAt) }.map { getEntry(it.agentId) }
 
     override suspend fun getEntry(rootAgentId: AgentId): KodexSessionEntry {
         val settings = storage(rootAgentId).getSettingsAt(Int.MAX_VALUE)
         val title = sessionNames[rootAgentId]
+        val entryLifecycle = SessionLifecycle.fromFacts(archivedAt[rootAgentId], hasSchedule = false)
+        val entryHasError = storage(rootAgentId).currentFrontierKind().isError
         return object : KodexSessionEntry {
             override val rootAgentId = rootAgentId
             override val name = title
             override val createdAt = null
             override val lastActivityAt = null
+            override val lifecycle = entryLifecycle
             override val completionStatus = records[rootAgentId]?.completionStatus
+            override val hasError = entryHasError
             override val running = false
             override val cwd = settings.cwd
             override val providerConfig = settings.runner.providerConfig
-            override suspend fun archive() { this@LifecycleFixture.archived += rootAgentId }
-            override suspend fun unarchive() { this@LifecycleFixture.archived -= rootAgentId }
+            override suspend fun archive() { archiveSession(rootAgentId) ?: throw SessionNotFound() }
+            override suspend fun unarchive() { unarchiveSession(rootAgentId) ?: throw SessionNotFound() }
         }
     }
 }

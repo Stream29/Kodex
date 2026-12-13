@@ -1,5 +1,6 @@
 package io.github.stream29.kodex.agentruntime.impl
 
+import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstate.contract.ProviderHost
 import io.github.stream29.kodex.agentstate.contract.ProviderStreamSink
 import io.github.stream29.kodex.agentstate.contract.AskUserWaiterCleanup
@@ -8,6 +9,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserCancellationReason
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AskUserDeliveryMode
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuation
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableContinuationInvalid
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingSpawnTerminalAwait
 import io.github.stream29.kodex.agentstorage.contract.KodexAgentStorage
@@ -15,6 +18,8 @@ import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontierMismatchException
 import io.github.stream29.kodex.agentstorage.contract.MutableKodexAgentStorage
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
+import io.github.stream29.kodex.agentstorage.contract.ext.activeAcpContinuationWithIndex
+import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
 import io.github.stream29.kodex.agentturn.contract.ControlClaim
 import io.github.stream29.kodex.agentturn.contract.ControlSelection
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
@@ -24,6 +29,7 @@ import io.github.stream29.kodex.agentturn.contract.TurnPhase
 import io.github.stream29.kodex.agentturn.contract.TurnState
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.TurnStream
+import io.github.stream29.kodex.agentturn.contract.candidateIndex
 import io.github.stream29.kodex.tool.requestuserinput.RequestUserInputArgs
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -40,6 +46,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
+
+private val runtimeHostLogger = KotlinLogging.logger {}
 
 /** Source-compatible name for hosts using the original runtime assembly API. */
 public typealias TurnStreamPublisher = io.github.stream29.kodex.agentruntime.contract.TurnStreamPublisher
@@ -70,10 +78,29 @@ internal class ControlsMirror(
 
     fun current(): ControlsSnapshot = checkNotNull(snapshots.value)
 
+    private fun ControlsSnapshot.removeExactOrNull(index: Int, command: TurnControl): ControlsSnapshot? {
+        if (index !in commands.indices || commands[index].commandId != command.commandId) return null
+        val remaining = commands.toMutableList().apply { removeAt(index) }
+        return ControlsSnapshot(version + 1, remaining)
+    }
+
     suspend fun dequeue(snapshot: ControlsSnapshot, command: TurnControl, selection: ControlSelection): Boolean {
         val claimed = store.dequeueHead(agentId, leaseId, ControlClaim(command, snapshot.version, selection))
         if (claimed) {
-            merge(ControlsSnapshot(snapshot.version + 1, snapshot.commands.filterNot { it.commandId == command.commandId }))
+            val index = snapshot.commands.candidateIndex(selection)
+            val next = snapshot.removeExactOrNull(index, command)
+            if (next != null) merge(next) else refresh()
+        } else {
+            refresh()
+        }
+        return claimed
+    }
+
+    suspend fun dequeueFailTurn(snapshot: ControlsSnapshot, command: TurnControl.FailTurn): Boolean {
+        val claimed = store.dequeueFailTurn(agentId, leaseId, ControlClaim(command, snapshot.version, ControlSelection.Head))
+        if (claimed) {
+            val next = snapshot.removeExactOrNull(0, command)
+            if (next != null) merge(next) else refresh()
         } else {
             refresh()
         }
@@ -136,6 +163,15 @@ internal class RuntimeProviderHost(
         }
 
         override suspend fun currentFrontier(): MainTrackFrontier = writes.withLock { ownedFrontier(cleanup = true) }
+
+        override suspend fun commit(expected: MainTrackFrontier, commits: List<AgentCommit>): Int = writes.withLock {
+            val actual = ownedFrontier(cleanup = true)
+            if (expected.revertClock != actual.revertClock) throw RevertClockMismatchException(expected.revertClock, actual.revertClock)
+            if (expected != actual) throw MainTrackFrontierMismatchException(expected.turnClock, expected.mainTrackIndex, actual)
+            mutableStorage.commitIfAt(
+                expected.revertClock, expected.turnClock, expected.mainTrackIndex, commits, clock.now(),
+            ).also { onCommit(commits) }
+        }
 
         override suspend fun append(
             commits: List<AgentCommit>,
@@ -305,7 +341,17 @@ internal class RuntimeProviderHost(
         }
 
     private suspend fun onCommit(commits: List<AgentCommit>) {
-        if (commits.any { it.commitType.track.invalidatesDisplayStream }) activeOutput?.retire()
+        if (commits.any { it.commitType.track.invalidatesDisplayStream }) {
+            try {
+                activeOutput?.retire()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                runtimeHostLogger.warn(failure) {
+                    "Failed to retire active display stream after durable commit for agent $agentId."
+                }
+            }
+        }
         publishHead()
     }
 
@@ -334,5 +380,46 @@ internal class RuntimeProviderHost(
         if (mutableStorage.cancelPendingAskUsers(reason, clock.now()).isNotEmpty()) publishHead()
     }
 
-    private suspend fun publishHead() = store.publishHead(agentId, mutableStorage.currentHead())
+    override suspend fun rollbackAcpContinuationIfPresent(
+        externalSessionId: String,
+        created: Boolean,
+        expectedNextWatermark: Int,
+        previousWatermark: Int?,
+    ): Boolean = writes.withLock {
+        val frontier = ownedFrontier(cleanup = true)
+        if (frontier.mainTrackIndex < 0) return@withLock false
+        val settings = mutableStorage.getSettingsAtOrNull(frontier.mainTrackIndex) ?: return@withLock false
+        val active = mutableStorage.activeAcpContinuationWithIndex(settings, frontier) ?: return@withLock false
+        if (active.cursor.externalSessionId != externalSessionId) return@withLock false
+        val rollbackCommit: AgentCommit = if (created) {
+            StableContinuationInvalid("prompt_not_attempted")
+        } else {
+            if (active.cursor.lastDispatchedCommitIndex != expectedNextWatermark) return@withLock false
+            StableContinuation(
+                active.cursor.copy(lastDispatchedCommitIndex = previousWatermark),
+                frontier.revertClock.value,
+            )
+        }
+        mutableStorage.commitIfAt(
+            frontier.revertClock,
+            turnClock,
+            frontier.mainTrackIndex,
+            listOf(rollbackCommit),
+            clock.now(),
+        )
+        publishHead()
+        true
+    }
+
+    private suspend fun publishHead() {
+        try {
+            store.publishHead(agentId, mutableStorage.currentHead())
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            runtimeHostLogger.warn(failure) {
+                "Failed to publish durable head to turn store after commit for agent $agentId."
+            }
+        }
+    }
 }

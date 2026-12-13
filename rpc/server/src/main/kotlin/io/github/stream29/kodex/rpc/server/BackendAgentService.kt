@@ -23,6 +23,7 @@ import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.RevertClockMismatchException
 import io.github.stream29.kodex.agentstorage.contract.WorkIntervalSummary
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.TurnStore
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
@@ -86,7 +87,7 @@ public class BackendAgentService internal constructor(
 ) : StatelessAgentBusiness {
     private val access = AgentAccess(sessions, checkAdmission)
     private val streams = RuntimeStreams(access, turnStore, streaming)
-    internal val turns = BackendTurnService(access, sessions, controls, invocations)
+    internal val turns = BackendTurnService(access, sessions, turnStore, controls, invocations)
     internal val asks = BackendAskUserService(access, answerTransaction, turnStore, onNotification)
 
     override suspend fun getHead(agentId: AgentId): TimelineHead = access.storage(agentId).currentHead()
@@ -200,8 +201,10 @@ public class BackendAgentService internal constructor(
 
     override suspend fun submit(agentId: AgentId, request: TurnControlRequests.Submit): TurnControlAccepted {
         val prepared = sessionTitles?.prepareSubmitTitle(agentId, request.targetEpoch, request.content)
-        val accepted = turns.submit(agentId, request)
-        sessionTitles?.launchPreparedTitle(prepared)
+        val (accepted, admission) = turns.submitWithAdmission(agentId, request)
+        if (admission == ControlAdmission.Accepted) {
+            sessionTitles?.launchPreparedTitle(prepared)
+        }
         return accepted
     }
 

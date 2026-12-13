@@ -6,7 +6,6 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agenteventbus.AgentControlSubmission
-import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
 import io.github.stream29.kodex.env.protocol.EnvironmentId
 import io.github.stream29.kodex.rpc.models.ActiveTextMaxChunkBytes
@@ -438,7 +437,7 @@ internal class EnvironmentTerminalStore(
                                 exitCode = event.exitCode,
                             ),
                         )
-                        check(admission == null || admission == ControlAdmission.Accepted) {
+                        check(admission == null || admission.isAccepted) {
                             "Conflicting terminal exit command ${event.terminalId.value}."
                         }
                         // A missing or completed owner is acknowledged without entering its mailbox.

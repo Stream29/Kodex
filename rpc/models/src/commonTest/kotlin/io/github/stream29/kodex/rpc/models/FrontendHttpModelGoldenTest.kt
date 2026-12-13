@@ -1,13 +1,21 @@
 package io.github.stream29.kodex.rpc.models
 
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ExecutionConfigurationIntent
+import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
 import io.github.stream29.kodex.backend.http.BusinessJson
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.time.Instant
 
 class FrontendHttpModelGoldenTest {
     @Test
@@ -104,5 +112,52 @@ class FrontendHttpModelGoldenTest {
         assertEquals(done, BusinessJson.decode(ser, wire))
         assertIs<OAuthAttemptState.Terminal>(BusinessJson.decode(ser, """{"type":"outcome_unknown"}"""))
         assertEquals(OAuthAttemptState.WaitingForCallback, BusinessJson.decode(ser, """{"type":"waiting_for_callback"}"""))
+    }
+
+    @Test
+    fun sessionArchiveReceiptAndSubagentsSnapshotWireShapes() {
+        val archivedAt = Instant.parse("2026-12-13T09:30:00Z")
+        val archivedReceipt = SessionArchiveReceipt(AgentId(7), SessionLifecycle.Archived(archivedAt), changed = true)
+        val archivedWire = """{"rootAgentId":7,"lifecycle":{"type":"archived","at":"$archivedAt"},"changed":true}"""
+        assertEquals(archivedWire, BusinessJson.encode(SessionArchiveReceipt.serializer(), archivedReceipt))
+        assertEquals(archivedReceipt, BusinessJson.decode(SessionArchiveReceipt.serializer(), archivedWire))
+
+        val activeReceipt = SessionArchiveReceipt(AgentId(7), SessionLifecycle.Active, changed = true)
+        val activeWire = """{"rootAgentId":7,"lifecycle":{"type":"active"},"changed":true}"""
+        assertEquals(activeWire, BusinessJson.encode(SessionArchiveReceipt.serializer(), activeReceipt))
+        assertEquals(activeReceipt, BusinessJson.decode(SessionArchiveReceipt.serializer(), activeWire))
+
+        val query = SubagentsQuery(includeCompleted = false, idleLimit = 10, metadataOnly = false)
+        val queryWire = """{"includeCompleted":false,"idleLimit":10,"metadataOnly":false}"""
+        assertEquals(queryWire, BusinessJson.encode(SubagentsQuery.serializer(), query))
+        assertEquals(query, BusinessJson.decode(SubagentsQuery.serializer(), queryWire))
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(SubagentsQuery.serializer(), """{"includeArchived":false}""")
+        }
+
+        val summary = SubagentSummary(
+            agentId = AgentId(11),
+            parentAgentId = AgentId(7),
+            rootAgentId = AgentId(7),
+            name = "Worker",
+            cwd = AgentCwd("env-1", "/repo"),
+            providerConfig = AgentProviderConfig.Acp("acp-1"),
+            status = TaskSessionStatus.Error,
+            running = false,
+            completionStatus = AgentCompletionOutcome.Failure,
+            updatedAt = archivedAt,
+            online = true,
+            createdAt = archivedAt,
+            hasError = true,
+        )
+        val snapshot = SubagentsSnapshot(
+            children = listOf(summary),
+            parent = null,
+            hiddenIdleCount = 0,
+            selected = null,
+            selectedSessionLifecycle = SessionLifecycle.Archived(archivedAt),
+        )
+        val snapSer = SubagentsSnapshot.serializer()
+        assertEquals(snapshot, BusinessJson.decode(snapSer, BusinessJson.encode(snapSer, snapshot)))
     }
 }

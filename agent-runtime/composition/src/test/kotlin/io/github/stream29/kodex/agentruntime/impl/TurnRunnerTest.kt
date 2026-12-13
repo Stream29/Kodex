@@ -288,7 +288,7 @@ val turnRunnerTest by testSuite {
         "schedule" to StableScheduleEvent(3L, "Check progress"),
     )
     for ((label, event) in backgroundEvents) {
-        test("an admitted $label leaves Error, is persisted, and samples once") {
+        test("an admitted $label persists without provider precheck, leaves Error, and samples once") {
             var beforeConsumeCalls = 0
             var requests = 0
             val provider = object : ScriptedProvider({ turn ->
@@ -304,8 +304,6 @@ val turnRunnerTest by testSuite {
             }) {
                 override suspend fun beforeConsumeSteer(host: ProviderHost, settings: KodexAgentSettings) {
                     beforeConsumeCalls++
-                    val frontier = host.currentFrontier()
-                    assertEquals(AgentState.Error, host.storage.getStateAt(frontier.revertClock, frontier.mainTrackIndex))
                 }
             }
             fixture(provider) { f ->
@@ -313,7 +311,7 @@ val turnRunnerTest by testSuite {
                 val before = f.storage.currentHead()
                 f.store.enqueueControl(testAgent, TurnControl.Steer("event", before.revertClock, listOf(event)))
                 f.runtime.drainControls()
-                assertEquals(1, beforeConsumeCalls)
+                assertEquals(0, beforeConsumeCalls)
                 assertEquals(1, requests)
                 assertTrue(f.store.listControlsWithVersion(testAgent).commands.isEmpty())
                 assertEquals(TurnState.NotActive, f.store.getTurnState(testAgent))

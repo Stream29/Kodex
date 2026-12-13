@@ -17,6 +17,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentRunnerSetti
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.IndexedAgentCommit
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.KodexAgentSettings
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.LlmRequestMeta
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableAssistantMessage
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
@@ -32,6 +34,7 @@ import io.github.stream29.kodex.app.session.contract.SelectProviderToSend
 import io.github.stream29.kodex.app.workingdirectory.contract.WorkspaceDirectoryViewModel
 import io.github.stream29.kodex.app.session.contract.PersistedSessionLifecycleState
 import io.github.stream29.kodex.app.sessioncatalog.contract.TaskSessionStatus
+import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupPartition
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupSummary
 import io.github.stream29.kodex.app.settings.contract.SessionSettingsDataState
 import io.github.stream29.kodex.backend.http.BusinessCallException
@@ -454,7 +457,10 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                 assertEquals("Persisted title", first.name.value)
 
                 val failure = io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome.Failure
+                val archivedLifecycle = SessionLifecycle.Archived(Instant.fromEpochMilliseconds(1_700_000_000_000L))
                 http.completions.value = mapOf(WorkspaceTestSessionId to failure, WorkspaceTestChildId to failure)
+                http.lifecycles.value = mapOf(WorkspaceTestSessionId to archivedLifecycle, WorkspaceTestChildId to archivedLifecycle)
+                http.errors.value = mapOf(WorkspaceTestSessionId to true, WorkspaceTestChildId to true)
                 http.catalogChanges.emit(2L)
                 withTimeout(5.seconds) {
                     first.name.first { it == "Generated title" }
@@ -462,6 +468,10 @@ val workspaceExecutionBindingTest by testSuite(compartment = { TestCompartment.R
                     child.parentNameFlow.first { it == "Generated title" }
                     first.completionStatus.first { it == failure }
                     child.completionStatus.first { it == failure }
+                    first.sessionLifecycle.first { it == archivedLifecycle }
+                    child.sessionLifecycle.first { it == archivedLifecycle }
+                    first.hasError.first { it }
+                    child.hasError.first { it }
                     settings.state.first { (it as? SessionSettingsDataState.Available)?.snapshot?.sessionName == "Generated title" }
                 }
                 assertSame(agent, first.rootAgent.value)
@@ -552,6 +562,8 @@ private class WorkspaceFaultHttpClient(
     val catalogChanges = MutableSharedFlow<Long>()
     val catalogOpens = MutableStateFlow(0)
     val completions = MutableStateFlow<Map<AgentId, io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome>>(emptyMap())
+    val lifecycles = MutableStateFlow<Map<AgentId, SessionLifecycle>>(emptyMap())
+    val errors = MutableStateFlow<Map<AgentId, Boolean>>(emptyMap())
     private val sessionNames = MutableStateFlow<Map<AgentId, String>>(emptyMap())
     var sessionNameRead: suspend (AgentId) -> String? = { "Persisted title" }
 
@@ -596,17 +608,30 @@ private class WorkspaceFaultHttpClient(
                 val id = (parameters as BusinessParameters.Agent).agentId
                 suspend fun summary(target: AgentId): io.github.stream29.kodex.rpc.models.SubagentSummary {
                     val child = target == WorkspaceTestChildId
+                    val hasError = errors.value[target] == true
                     return io.github.stream29.kodex.rpc.models.SubagentSummary(
-                        target, WorkspaceTestSessionId.takeIf { child }, if (child) WorkspaceTestSessionId else target,
-                        if (child) "Worker" else sessionNames.value[target] ?: sessionNameRead(target),
-                        initialWorkspace, (settingsCommit.commit as KodexAgentSettings).runner.providerConfig,
-                        TaskSessionStatus.Idle, false, completions.value[target],
-                        ts, true, ts,
+                        agentId = target,
+                        parentAgentId = WorkspaceTestSessionId.takeIf { child },
+                        rootAgentId = if (child) WorkspaceTestSessionId else target,
+                        name = if (child) "Worker" else sessionNames.value[target] ?: sessionNameRead(target),
+                        cwd = initialWorkspace,
+                        providerConfig = (settingsCommit.commit as KodexAgentSettings).runner.providerConfig,
+                        status = if (hasError) TaskSessionStatus.Error else TaskSessionStatus.Idle,
+                        running = false,
+                        completionStatus = completions.value[target],
+                        updatedAt = ts,
+                        online = true,
+                        createdAt = ts,
+                        hasError = hasError,
                     )
                 }
                 val query = body as io.github.stream29.kodex.rpc.models.SubagentsQuery
-                SubagentsSnapshot(emptyList(), if (isChild) summary(WorkspaceTestSessionId) else null,
-                    selected = if (query.metadataOnly) summary(id) else null)
+                SubagentsSnapshot(
+                    children = emptyList(),
+                    parent = if (isChild) summary(WorkspaceTestSessionId) else null,
+                    selected = if (query.metadataOnly) summary(id) else null,
+                    selectedSessionLifecycle = lifecycles.value[id] ?: SessionLifecycle.Active,
+                )
             }
             A.getSessionName.id -> {
                 check(!isChild)
@@ -621,12 +646,13 @@ private class WorkspaceFaultHttpClient(
                 UnifiedSessionGroupSummary(
                     environmentId = initialWorkspace.environmentId,
                     cwd = initialWorkspace.path,
-                    latestUpdatedAt = ts,
-                    hasRunning = false,
-                    hasDefaultVisible = true,
-                    hasArchivedOnly = false,
-                    hasScheduledOnly = false,
-                    hasArchivedAndScheduled = false,
+                    partitions = mapOf(
+                        SessionLifecycleKind.Active to UnifiedSessionGroupPartition(
+                            hasRunning = false,
+                            hasError = false,
+                            latestUpdatedAt = ts,
+                        ),
+                    ),
                 ),
             )
             G.spawnSession.id -> {

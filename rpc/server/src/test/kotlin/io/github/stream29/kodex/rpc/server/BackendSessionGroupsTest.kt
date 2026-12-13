@@ -124,12 +124,12 @@ val backendSessionGroupsTest by testSuite(compartment = { TestCompartment.RealTi
             assertEquals(listOf(AgentCwd(FixtureDaemonId, newPath)), global.listSessionGroups().map { it.cwd })
             assertTrue(global.listSessionGroups().single().hasUnarchived)
             assertTrue(global.listSessionsInGroup(oldPath, true, environmentId = FixtureDaemonId).entries.isEmpty())
-            change(global.unifiedSessionCatalogNonce()) { agent.completeAgent(sessionId, BusinessRequests.CompleteAgent()) }
+            change(global.unifiedSessionCatalogNonce()) { global.archiveSession(sessionId) }
             assertEquals(AgentCwd(FixtureDaemonId, newPath), global.listSessionGroups().single().cwd)
             assertFalse(global.listSessionGroups().single().hasUnarchived)
             assertTrue(global.listSessionsInGroup(newPath, false, 5, FixtureDaemonId).entries.isEmpty())
-            assertTrue(global.listSessionsInGroup(newPath, true, 5, FixtureDaemonId).entries.single().archived)
-            change(global.unifiedSessionCatalogNonce()) { agent.reopenAgent(sessionId) }
+            assertTrue(global.listSessionsInGroup(newPath, true, 5, FixtureDaemonId).entries.single().lifecycle.isArchived)
+            change(global.unifiedSessionCatalogNonce()) { global.unarchiveSession(sessionId) }
             assertTrue(global.listSessionGroups().single().hasUnarchived)
             assertEquals(sessionId, global.getSessionCatalog(false).single().rootAgentId)
             change(global.getSessionGroupNonceFlow(newPath, FixtureDaemonId)) { assertTrue(global.deleteSession(sessionId)) }

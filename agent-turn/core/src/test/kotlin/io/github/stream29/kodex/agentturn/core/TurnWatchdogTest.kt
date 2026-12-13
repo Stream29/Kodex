@@ -7,6 +7,8 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.contract.MainTrackFrontier
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentstorage.contract.TurnClock
+import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ResumeReason
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -48,8 +50,12 @@ private class WatchdogFixture(onWakeup: (AgentId) -> Unit = {}) : AutoCloseable 
         return lease
     }
 
-    fun snapshot(phase: WatchdogAgentPhase, durableClock: TurnClock = turnClock) =
-        TurnAgentSnapshot(MainTrackFrontier(revertClock, durableClock, 5), phase)
+    fun snapshot(
+        phase: WatchdogAgentPhase,
+        durableClock: TurnClock = turnClock,
+        isError: Boolean = false,
+        lastErrorTurnClock: TurnClock? = null,
+    ) = TurnAgentSnapshot(MainTrackFrontier(revertClock, durableClock, 5), phase, isError, lastErrorTurnClock)
 
     fun watchdog(inspect: suspend (AgentId) -> TurnAgentSnapshot?) = TurnWatchdog(
         turnStore = store,
@@ -282,6 +288,143 @@ val turnWatchdogTest by testSuite(
                 assertEquals(freshLease, assertIs<TurnState.Active>(store.getTurnState(agentId)).leaseId)
                 assertTrue(evictions.isEmpty())
                 assertTrue(wakeups.isEmpty())
+            }
+        }
+    }
+
+    test("expired Cancelling lease with null turnClock never matches null lastErrorTurnClock and emits FailTurn") {
+        WatchdogFixture().use { fixture ->
+            with(fixture) {
+                val lease = store.startTurn(agentId, TurnLeaseId("unbound-stop")).leaseId
+                assertEquals(StopResult.Requested, store.signalCancel(agentId, lease))
+                nowMs += 501L
+                val watchdog = watchdog {
+                    snapshot(WatchdogAgentPhase.Parked, isError = true, lastErrorTurnClock = null)
+                }
+                assertEquals(1, watchdog.reconcileExpired())
+                val recovery = assertIs<TurnControl.FailTurn>(controls().single())
+                assertEquals("stop-recovery:unbound-stop", recovery.commandId)
+                assertEquals(listOf(agentId), wakeups)
+                assertTrue(evictions.isEmpty())
+            }
+        }
+    }
+
+    test("expired Cancelling lease with older lastErrorTurnClock still emits FailTurn") {
+        WatchdogFixture().use { fixture ->
+            with(fixture) {
+                val lease = startBoundTurn()
+                assertEquals(StopResult.Requested, store.signalCancel(agentId, lease))
+                nowMs += 501L
+                val watchdog = watchdog {
+                    snapshot(WatchdogAgentPhase.Parked, isError = true, lastErrorTurnClock = TurnClock(turnClock.value - 1L))
+                }
+                assertEquals(1, watchdog.reconcileExpired())
+                val recovery = assertIs<TurnControl.FailTurn>(controls().single())
+                assertEquals("stop-recovery:original", recovery.commandId)
+                assertEquals(listOf(agentId), wakeups)
+            }
+        }
+    }
+
+    test("settled Stop pops stale leading FailTurns and wakes remaining controls without injecting another FailTurn") {
+        WatchdogFixture().use { fixture ->
+            with(fixture) {
+                val lease = startBoundTurn()
+                val followUp = TurnControl.Compact("after-stop", revertClock)
+                assertEquals(ControlAdmission.Accepted, store.enqueueControl(agentId, followUp))
+                assertEquals(
+                    ControlAdmission.Accepted,
+                    store.enqueueControl(agentId, TurnControl.FailTurn("stale-fail-1", revertClock, "old"), ControlDeduplicationScope.System),
+                )
+                assertEquals(
+                    ControlAdmission.Accepted,
+                    store.enqueueControl(agentId, TurnControl.FailTurn("stale-fail-2", revertClock, "old"), ControlDeduplicationScope.System),
+                )
+                assertEquals(StopResult.Requested, store.signalCancel(agentId, lease))
+                nowMs += 501L
+
+                val watchdog = watchdog {
+                    snapshot(WatchdogAgentPhase.Parked, isError = true, lastErrorTurnClock = turnClock)
+                }
+                assertEquals(1, watchdog.reconcileExpired())
+                assertEquals(listOf(followUp), controls())
+                assertEquals(listOf(agentId), wakeups)
+                assertTrue(evictions.isEmpty())
+            }
+        }
+    }
+
+    test("settled Stop with only stale leading FailTurns pops them and disarms Watchdog without waking") {
+        WatchdogFixture().use { fixture ->
+            with(fixture) {
+                val lease = startBoundTurn()
+                assertEquals(
+                    ControlAdmission.Accepted,
+                    store.enqueueControl(agentId, TurnControl.FailTurn("stale-fail", revertClock, "old"), ControlDeduplicationScope.System),
+                )
+                assertEquals(StopResult.Requested, store.signalCancel(agentId, lease))
+                nowMs += 501L
+
+                val watchdog = watchdog {
+                    snapshot(WatchdogAgentPhase.Parked, isError = true, lastErrorTurnClock = turnClock)
+                }
+                assertEquals(1, watchdog.reconcileExpired())
+                assertTrue(controls().isEmpty())
+                assertTrue(wakeups.isEmpty())
+                assertEquals(listOf(agentId to turnClock), evictions)
+            }
+        }
+    }
+
+    test("non-Cancelling expired Error agent wakes queued controls via Decision B and disarms only when empty") {
+        WatchdogFixture().use { fixture ->
+            with(fixture) {
+                startBoundTurn()
+                val followUp = TurnControl.Resume("retry-after-error", revertClock)
+                assertEquals(ControlAdmission.Accepted, store.enqueueControl(agentId, followUp))
+                nowMs += 501L
+
+                val watchdog = watchdog {
+                    snapshot(WatchdogAgentPhase.Parked, isError = true, lastErrorTurnClock = turnClock)
+                }
+                assertEquals(1, watchdog.reconcileExpired())
+                assertEquals(listOf(followUp), controls())
+                assertEquals(listOf(agentId), wakeups)
+                assertTrue(evictions.isEmpty())
+
+                // When queue is empty and non-Cancelling Error expires, Watchdog disarms cleanly.
+                val lease2 = store.startTurn(agentId, TurnLeaseId("drain")).leaseId
+                assertTrue(store.dequeueHead(agentId, lease2, assertNotNull(store.claimHead(agentId, lease2))))
+                val active2 = assertIs<TurnState.Active>(store.getTurnState(agentId))
+                assertTrue(store.transitionTurnState(agentId, active2, active2.copy(turnClock = TurnClock(8L))))
+                nowMs += 501L
+                wakeups.clear()
+                assertEquals(1, watchdog.reconcileExpired())
+                assertTrue(controls().isEmpty())
+                assertTrue(wakeups.isEmpty())
+                assertEquals(listOf(agentId to TurnClock(8L)), evictions)
+            }
+        }
+    }
+
+    test("concurrent enqueueControl during Cancelling inspection preserves claim so Watchdog emits FailTurn") {
+        WatchdogFixture().use { fixture ->
+            with(fixture) {
+                val lease = startBoundTurn()
+                assertEquals(StopResult.Requested, store.signalCancel(agentId, lease))
+                nowMs += 501L
+                val concurrent = TurnControl.Compact("concurrent-work", revertClock)
+                val watchdog = watchdog {
+                    assertEquals(ControlAdmission.Accepted, store.enqueueControl(it, concurrent))
+                    assertTrue(wakeups.isEmpty(), "enqueue during Cancelling claim must not preempt Watchdog")
+                    snapshot(WatchdogAgentPhase.NeedsResume)
+                }
+                assertEquals(1, watchdog.reconcileExpired())
+                assertEquals(2, controls().size)
+                assertIs<TurnControl.FailTurn>(controls().first())
+                assertEquals(concurrent, controls().last())
+                assertEquals(listOf(agentId), wakeups)
             }
         }
     }

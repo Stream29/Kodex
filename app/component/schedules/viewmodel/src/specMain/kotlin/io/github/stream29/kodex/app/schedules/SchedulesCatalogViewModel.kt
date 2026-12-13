@@ -32,8 +32,8 @@ public data class ScheduleSessionGroup(
     public val items: List<ScheduleItem>,
     public val createdAt: Instant? = null,
     public val updatedAt: Instant? = null,
+    public val hasError: Boolean = false,
 ) {
-    public val archived: Boolean get() = completionStatus != null
     public val completionLabel: String? get() = when (completionStatus) {
         AgentCompletionOutcome.Success -> "Completed"
         AgentCompletionOutcome.Failure -> "Failed"
@@ -50,7 +50,6 @@ public data class ScheduleEnvironmentGroup(
 
 public data class SchedulesCatalogState(
     public val groups: List<ScheduleEnvironmentGroup> = emptyList(),
-    public val showArchived: Boolean = false,
     public val loading: Boolean = true,
     public val loadError: String? = null,
     public val actionError: String? = null,
@@ -84,7 +83,6 @@ public interface SchedulesCatalogViewModel : SessionRowActions, AutoCloseable {
     public val state: StateFlow<SchedulesCatalogState>
     /** Restarts the schedules subscription, keeping the last snapshot until a new one arrives. */
     public fun refresh()
-    public fun setShowArchived(enabled: Boolean)
     public fun toggleSession(rootAgentId: AgentId)
     /** Clears the most recent sidebar command diagnostic, without refreshing or changing rows. */
     public fun clearActionError()

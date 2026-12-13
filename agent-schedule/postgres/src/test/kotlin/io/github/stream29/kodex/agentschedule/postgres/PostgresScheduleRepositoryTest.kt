@@ -6,6 +6,7 @@ import de.infix.testBalloon.framework.core.TestCompartment
 import de.infix.testBalloon.framework.core.testSuite
 import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.postgres.AgentsTable
@@ -19,6 +20,7 @@ import io.github.stream29.kodex.agentstorage.postgres.PostgresSslMode
 import io.github.stream29.kodex.agentstorage.postgres.SessionsTable
 import io.github.stream29.kodex.agentstorage.postgres.eventrouter.outboxReadyChannel
 import io.github.stream29.kodex.agentstorage.postgres.initializeKodexPostgresSchema
+import io.github.stream29.kodex.agentstorage.postgres.markAgentCompletedInTransaction
 import io.github.stream29.kodex.agentturn.contract.TurnControl
 import io.github.stream29.kodex.agentturn.contract.TurnControlJson
 import io.github.stream29.kodex.openai.OpenAiModelId
@@ -42,6 +44,8 @@ import org.jetbrains.exposed.v1.core.eq
 import org.jetbrains.exposed.v1.jdbc.JdbcTransaction
 import org.jetbrains.exposed.v1.jdbc.deleteWhere
 import org.jetbrains.exposed.v1.jdbc.insert
+import org.jetbrains.exposed.v1.jdbc.select
+import org.jetbrains.exposed.v1.jdbc.update
 import org.postgresql.PGConnection
 import java.sql.Connection
 import kotlin.random.Random
@@ -680,6 +684,80 @@ val postgresScheduleRepositoryTest by testSuite(compartment = { TestCompartment.
                         assertNull(reader.get(saved.scheduleId))
                     } finally {
                         listener.cancelAndJoin()
+                    }
+                }
+            }
+        }
+    }
+
+    test("create atomically unarchives archived root, claimAndFireDue reopens completed root, notifyChangesInTransaction broadcasts, and small-pool polling tracks non-minimum changes") {
+        openScheduleTestDatabase().use { fixture ->
+            val db = fixture.database
+            val archivedAt = Instant.parse("2026-12-10T00:00:00Z")
+            val created = Instant.parse("2026-12-10T01:00:00Z")
+            val due = Instant.parse("2026-12-10T02:00:00Z")
+            val later = Instant.parse("2026-12-10T03:00:00Z")
+            db.transaction {
+                seedRoot(7)
+                seedRoot(8)
+                SessionsTable.update({ SessionsTable.rootAgentId eq 7 }) { it[SessionsTable.archivedAt] = archivedAt }
+            }
+
+            coroutineScope {
+                val writer = PostgresScheduleRepository(db)
+                // Creating a schedule on an archived root clears sessions.archived_at in the same transaction.
+                val first = writer.create(AgentId(7), due, null, "unarchive me", created)
+                assertNull(db.transaction {
+                    SessionsTable.select(SessionsTable.archivedAt).where { SessionsTable.rootAgentId eq 7 }.single()[SessionsTable.archivedAt]
+                })
+
+                // Completing the scheduled root and then firing the due schedule atomically reopens completion_status.
+                db.transaction { markAgentCompletedInTransaction(AgentId(7), AgentCompletionOutcome.Success, null) }
+                assertEquals("success", db.transaction {
+                    AgentsTable.select(AgentsTable.completionStatus).where { AgentsTable.agentId eq 7 }.single()[AgentsTable.completionStatus]
+                })
+                assertTrue(writer.claimAndFireDue(due))
+                assertNull(db.transaction {
+                    AgentsTable.select(AgentsTable.completionStatus).where { AgentsTable.agentId eq 7 }.single()[AgentsTable.completionStatus]
+                })
+                assertEquals(listOf(wakeupFor(first)), db.readWakeups())
+
+                // notifyChangesInTransaction notifies a LISTEN peer when schedules are removed via root cascade.
+                val root8Schedule = writer.create(AgentId(8), due, null, "cascade target", created)
+                fixture.openPeer("listen-peer", maximumPoolSize = 3).use { listenDb ->
+                    val listenerRepo = PostgresScheduleRepository(listenDb)
+                    assertEquals(due, listenerRepo.nextTriggerAt.value)
+                    val listenJob = launch { listenerRepo.listenForChanges() }
+                    try {
+                        db.transaction {
+                            writer.notifyChangesInTransaction(this)
+                            AgentsTable.deleteWhere { AgentsTable.agentId eq 8 }
+                        }
+                        withTimeout(5.seconds) { listenerRepo.nextTriggerAt.first { it == null } }
+                        assertNull(listenerRepo.get(root8Schedule.scheduleId))
+                    } finally {
+                        listenJob.cancelAndJoin()
+                    }
+                }
+
+                // Small-pool polling (maximumPoolSize <= 2) detects non-earliest inserts, description edits, and deletes.
+                writer.create(AgentId(7), due, null, "earliest", created)
+                fixture.openPeer("poll-peer", maximumPoolSize = 2).use { pollDb ->
+                    val pollingRepo = PostgresScheduleRepository(pollDb)
+                    val pollJob = launch { pollingRepo.listenForChanges() }
+                    try {
+                        val baseNonce = pollingRepo.changesNonce.value
+                        val second = writer.create(AgentId(7), later, null, "later-v1", created)
+                        val afterInsert = withTimeout(5.seconds) { pollingRepo.changesNonce.first { it > baseNonce } }
+                        assertEquals(due, pollingRepo.nextTriggerAt.value)
+
+                        assertNotNull(writer.update(second.scheduleId) { it.copy(description = "later-v2") })
+                        val afterEdit = withTimeout(5.seconds) { pollingRepo.changesNonce.first { it > afterInsert } }
+
+                        assertTrue(writer.delete(second.scheduleId))
+                        withTimeout(5.seconds) { pollingRepo.changesNonce.first { it > afterEdit } }
+                    } finally {
+                        pollJob.cancelAndJoin()
                     }
                 }
             }

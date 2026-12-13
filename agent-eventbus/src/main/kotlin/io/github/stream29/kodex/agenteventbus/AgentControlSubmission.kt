@@ -4,10 +4,12 @@ import io.github.stream29.kodex.agentsession.contract.AgentReadService
 import io.github.stream29.kodex.agentsession.contract.StoredAgent
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommit
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableScheduleEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableTerminalExitedEvent
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.StableUserMessage
 import io.github.stream29.kodex.agentstorage.contract.RevertClock
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
+import io.github.stream29.kodex.agentturn.contract.ControlDeduplicationScope
 import io.github.stream29.kodex.agentturn.contract.ControlsSnapshot
 import io.github.stream29.kodex.agentturn.contract.StopResult
 import io.github.stream29.kodex.agentturn.contract.TurnControl
@@ -43,7 +45,12 @@ public class AgentControlSubmission(
         if (!canSubmitSteer(agentId, event)) return
 
         val command = TurnControl.Steer(Uuid.generateV7().toString(), epoch, listOf(event))
-        check(admitControl(agentId, command) != ControlAdmission.PayloadConflict) { "Control command ID collision." }
+        val scope = if (event is StableUserMessage) {
+            ControlDeduplicationScope.Client
+        } else {
+            ControlDeduplicationScope.System
+        }
+        check(admitControl(agentId, command, scope).isAccepted) { "Control command ID collision." }
     }
 
     private suspend fun canSubmitSteer(agentId: AgentId, event: AgentCommit.Steerable): Boolean {
@@ -52,7 +59,7 @@ public class AgentControlSubmission(
     }
 
     private fun StoredAgent.canReceiveSteer(event: AgentCommit.Steerable): Boolean =
-        event is StableUserMessage || completionStatus == null
+        event is StableUserMessage || event is StableScheduleEvent || completionStatus == null
 
     /**
      * Delivers a terminal outbox event. Returns `null` when the owner is gone or a completed subagent.
@@ -67,19 +74,33 @@ public class AgentControlSubmission(
         checkAdmission()
         val record = agents.getAgentRecord(agentId) ?: return null
         if (!record.canReceiveSteer(event)) return null
-        return admitControl(agentId, TurnControl.Steer(commandId, targetEpoch = null, events = listOf(event)))
+        return admitControl(
+            agentId,
+            TurnControl.Steer(commandId, targetEpoch = null, events = listOf(event)),
+            ControlDeduplicationScope.System,
+        )
     }
 
     /** Returns admission for [command]'s ID, not a settlement or proof of execution. */
-    public suspend fun submitControl(agentId: AgentId, command: TurnControl): ControlAdmission {
+    public suspend fun submitControl(
+        agentId: AgentId,
+        command: TurnControl,
+        deduplicationScope: ControlDeduplicationScope = ControlDeduplicationScope.Client,
+    ): ControlAdmission {
         checkAgent(agentId)
-        return admitControl(agentId, command)
+        return admitControl(agentId, command, deduplicationScope)
     }
 
-    private suspend fun admitControl(agentId: AgentId, command: TurnControl): ControlAdmission {
+    private suspend fun admitControl(
+        agentId: AgentId,
+        command: TurnControl,
+        deduplicationScope: ControlDeduplicationScope,
+    ): ControlAdmission {
         // Caller-supplied propagation metadata is never trusted.
         val clean = command.withQueueObservation(null, null)
-        val enqueue: suspend (TurnControl) -> ControlAdmission = { store.enqueueControl(agentId, it) }
+        val enqueue: suspend (TurnControl) -> ControlAdmission = {
+            store.enqueueControl(agentId, it, deduplicationScope)
+        }
         return observeEnqueue?.enqueue(clean, enqueue) ?: enqueue(clean)
     }
 

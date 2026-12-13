@@ -2,6 +2,7 @@ package io.github.stream29.kodex.app.sessioncatalog.contract
 
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.env.protocol.EnvironmentDescriptor
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
@@ -89,6 +90,14 @@ private abstract class CatalogOwner(
             actions.setCompletion(rootAgentId, outcome)
         }
     }
+    protected suspend fun setArchivedRow(rootAgentId: AgentId, archived: Boolean): Unit = owned {
+        val row = row(rootAgentId)
+        if (row != null && !row.isChild &&
+            ((archived && row.lifecycle == SessionLifecycle.Active) || (!archived && row.lifecycle.isArchived))
+        ) {
+            actions.setArchived(rootAgentId, archived)
+        }
+    }
     override suspend fun requestDelete(rootAgentId: AgentId) = owned {
         row(rootAgentId)?.takeIf { canDeleteSession(it.running) }?.let { actions.requestDelete(it) }; Unit
     }
@@ -119,6 +128,7 @@ private class GroupedCatalog(scope: CoroutineScope, reads: SessionGroupReads, ac
         it.copy(pageLimits = it.pageLimits + (key to nextPageLimit(it.pageLimit(key))))
     }
     override fun showLess(key: SessionGroupKey) = model.update { it.copy(pageLimits = it.pageLimits - key) }
+    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) = setArchivedRow(rootAgentId, archived)
     override suspend fun requestNewSession(environmentId: String?, cwd: String?) = owned {
         val target = environmentId?.takeIf(String::isNotBlank)
         val status = environments.value.firstOrNull { it.environmentId.value == target }?.status
@@ -190,6 +200,7 @@ private class TasksCatalog(scope: CoroutineScope, reads: SessionGroupReads, acti
     override fun toggleEnvironment(key: TaskEnvironmentKey) = model.update {
         it.copy(manualEnvironmentExpansion = it.manualEnvironmentExpansion + (key to !it.isEnvironmentExpanded(key)))
     }
+    override suspend fun setArchived(rootAgentId: AgentId, archived: Boolean) = setArchivedRow(rootAgentId, archived)
     override fun row(rootAgentId: AgentId) = state.value.groups.orEmpty().asSequence().flatMap { it.rows }.find { it.rootAgentId == rootAgentId }
     override suspend fun observeTasks(onFailure: (Throwable) -> Unit) =
         observe(state.map { it.query() }, {
@@ -221,16 +232,16 @@ private fun UnifiedSessionEntry.toCatalogRow() =
         name = name,
         cwd = cwd,
         environmentId = environmentId,
-        archived = archived,
-        completionStatus = completionStatus,
-        hasSchedule = hasSchedule,
+        lifecycle = lifecycle,
         running = running,
         hasPendingAsk = hasPendingAsk,
+        hasError = hasError,
         offline = !environmentOnline,
         updatedAt = updatedAt,
         createdAt = createdAt,
         runnerKind = runnerKind,
         clientConfigId = clientConfigId,
+        completionStatus = completionStatus,
     )
 
 private suspend inline fun report(onFailure: (Throwable) -> Unit, work: () -> Unit) {

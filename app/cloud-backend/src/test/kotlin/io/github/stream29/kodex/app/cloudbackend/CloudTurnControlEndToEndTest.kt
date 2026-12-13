@@ -919,19 +919,23 @@ val cloudTurnControlEndToEndTest by testSuite(compartment = { TestCompartment.Re
                 TurnControl.Steer("late-completion", null, listOf(StableSubagentCompletedEvent(grandchild))),
                 TurnControl.Steer("late-terminal", null, listOf(StableTerminalExitedEvent(17, "worker", "exit 7", 7))),
             )
-            for (control in lateControls) {
-                deliverCloudEventWakeup(
-                    WakeupOutboxEntry(parent, control.commandId, TurnControlJson.encodeToJsonElement(TurnControl.serializer(), control)),
-                    turns, repo,
-                )
-                assertTrue(turns.listControlsWithVersion(parent).commands.isEmpty())
-                assertTrue(assertNotNull(repo.getAgentRecord(parent)).completed)
-            }
             val timeout = TurnControl.AwaitTimeout("late-timeout", grandchildStorage.currentHead().revertClock, pending.callId)
-            deliverCloudEventWakeup(
-                WakeupOutboxEntry(grandchild, timeout.commandId, TurnControlJson.encodeToJsonElement(TurnControl.serializer(), timeout)),
-                turns, repo,
-            )
+            ctx.database.jdbcDataSource.connection.use { connection ->
+                for (control in lateControls) {
+                    deliverCloudEventWakeup(
+                        connection,
+                        WakeupOutboxEntry(parent, control.commandId, TurnControlJson.encodeToJsonElement(TurnControl.serializer(), control)),
+                        turns,
+                    )
+                    assertTrue(turns.listControlsWithVersion(parent).commands.isEmpty())
+                    assertTrue(assertNotNull(repo.getAgentRecord(parent)).completed)
+                }
+                deliverCloudEventWakeup(
+                    connection,
+                    WakeupOutboxEntry(grandchild, timeout.commandId, TurnControlJson.encodeToJsonElement(TurnControl.serializer(), timeout)),
+                    turns,
+                )
+            }
             // The transaction's own ClearPending may already be queued, but the late timeout must not be.
             assertTrue(turns.listControlsWithVersion(grandchild).commands.none { it.commandId == timeout.commandId })
             assertEquals(listOf(pending), grandchildStorage.getUnstableAtOrNull(grandchildStorage.latestIndex()))

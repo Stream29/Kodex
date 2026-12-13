@@ -262,6 +262,34 @@ val turnModelsSerializationTest by testSuite {
             ),
         )
     }
+
+    test("ControlAdmission distinguishes initial acceptance from idempotent duplicates and conflicts") {
+        assertTrue(ControlAdmission.Accepted.isAccepted)
+        assertTrue(ControlAdmission.AlreadyAccepted.isAccepted)
+        assertFalse(ControlAdmission.PayloadConflict.isAccepted)
+        for (admission in ControlAdmission.entries) {
+            val encoded = TurnControlJson.encodeToString(ControlAdmission.serializer(), admission)
+            assertEquals(admission, TurnControlJson.decodeFromString(ControlAdmission.serializer(), encoded))
+        }
+        for (scope in ControlDeduplicationScope.entries) {
+            assertEquals(scope, ControlDeduplicationScope.fromWireName(scope.wireName))
+            val encoded = TurnControlJson.encodeToString(ControlDeduplicationScope.serializer(), scope)
+            assertEquals("\"${scope.wireName}\"", encoded)
+            assertEquals(scope, TurnControlJson.decodeFromString(ControlDeduplicationScope.serializer(), encoded))
+        }
+        assertFailsWith<IllegalArgumentException> { ControlDeduplicationScope.fromWireName("other") }
+
+        val failTurn = TurnControl.FailTurn("fail-1", RevertClock(3L), "Turn cancelled.")
+        val observed = failTurn.withQueueObservation("00-0123456789abcdef0123456789abcdef-0123456789abcdef-01", 42L)
+        assertEquals(failTurn.canonicalIdentity(), observed.canonicalIdentity())
+        assertEquals(
+            observed,
+            TurnControlJson.decodeFromString(
+                TurnControl.serializer(),
+                TurnControlJson.encodeToString(TurnControl.serializer(), observed),
+            ),
+        )
+    }
 }
 
 @kotlinx.serialization.Serializable

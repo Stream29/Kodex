@@ -13,6 +13,7 @@ import io.github.stream29.kodex.agentstate.contract.getStateAt
 import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.*
+import io.github.stream29.kodex.agentstorage.cleanmodels.toFailedCommitOrNull
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingReadMedia
 import io.github.stream29.kodex.agentstorage.cleanmodels.unstable.PendingRecord
 import io.github.stream29.kodex.agentstorage.contract.AskUserAlreadyAnswered
@@ -29,6 +30,7 @@ import io.github.stream29.kodex.agentstorage.contract.ext.activeMessageWindowAt
 import io.github.stream29.kodex.agentstorage.contract.ext.latestActiveContinuation
 import io.github.stream29.kodex.agentstorage.contract.getAskUsersAt
 import io.github.stream29.kodex.agentstorage.contract.getSettingsAtOrNull
+import io.github.stream29.kodex.agentstorage.contract.getUnstableAtOrNull
 import io.github.stream29.kodex.agentstorage.inmemory.InMemoryKodexAgentStorage
 import io.github.stream29.kodex.agentturn.contract.ControlAdmission
 import io.github.stream29.kodex.agentturn.contract.ControlClaim
@@ -228,6 +230,46 @@ internal class XaSut(
                     state.completeToolCall(oracleCompletedTool(chosen))
                     lastOutcome = "complete_tool:${chosen.callId}"
                 }
+            }
+
+            is XaAction.AddPendingOverCurrent -> {
+                val frontier = storage.currentMainTrackFrontier()
+                val record: PendingRecord = if (action.orphan) {
+                    oraclePendingServerToolSearch(action.tag)
+                } else {
+                    oraclePendingReadMedia(action.tag)
+                }
+                val committedIndex = storage.addPendingIfAt(
+                    frontier.revertClock,
+                    frontier.turnClock,
+                    record,
+                    OracleTimestamp,
+                )
+                lastOutcome = "add_pending:$committedIndex:${action.orphan}"
+            }
+
+            is XaAction.SingleTransactionFailActiveTurn -> {
+                val frontier = storage.currentMainTrackFrontier()
+                val pending = if (frontier.mainTrackIndex >= 0) {
+                    storage.getUnstableAtOrNull(frontier.mainTrackIndex).orEmpty()
+                } else {
+                    emptyList()
+                }
+                val commits = buildList {
+                    if (pending.isNotEmpty()) {
+                        add(UnstableSnapshot(emptyList()))
+                        addAll(pending.mapNotNull { it.toFailedCommitOrNull(INTERRUPTED_MESSAGE) })
+                    }
+                    add(StableError("fail-active-turn-${action.tag}"))
+                }
+                val committedIndex = storage.commitIfAt(
+                    frontier.revertClock,
+                    frontier.turnClock,
+                    frontier.mainTrackIndex,
+                    commits,
+                    OracleTimestamp,
+                )
+                lastOutcome = "fail_active_turn:$committedIndex:cleared=${pending.size}"
             }
 
             is XaAction.ClearPending -> {
@@ -540,6 +582,23 @@ internal class OracleProviderHost(
 
     override suspend fun createAskUser(questions: RequestUserInputArgs, deliveryMode: AskUserDeliveryMode): AskUserEntry =
         storage.createAskUser(questions, OracleTimestamp, deliveryMode, owner?.revertClock)
+
+    override suspend fun rollbackAcpContinuationIfPresent(
+        externalSessionId: String,
+        created: Boolean,
+        expectedNextWatermark: Int,
+        previousWatermark: Int?,
+    ): Boolean {
+        requireActiveTurn()
+        return storage.rollbackAcpContinuationAt(
+            checkNotNull(owner),
+            externalSessionId,
+            created,
+            expectedNextWatermark,
+            previousWatermark,
+            OracleTimestamp,
+        )
+    }
 }
 
 internal object OracleAcpSwitchCodec : SwitchCodec {

@@ -12,6 +12,7 @@ import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
 import io.github.stream29.kodex.agentstorage.cleanmodels.AskId
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCommitType
 import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedSessionGroupQuery
 import io.github.stream29.kodex.app.sessioncatalog.contract.UnifiedTasksQuery
 import io.github.stream29.kodex.backend.http.BusinessErrorCode
@@ -31,6 +32,7 @@ import io.github.stream29.kodex.rpc.models.EnvironmentShellCatalog
 import io.github.stream29.kodex.rpc.models.EnvironmentShellDescriptor
 import io.github.stream29.kodex.rpc.models.EnvironmentShellSource
 import io.github.stream29.kodex.rpc.models.EnvironmentTerminalRef
+import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellMode
 import io.github.stream29.kodex.rpc.models.UpsertEnvironmentShellRequest
@@ -58,7 +60,7 @@ class BusinessRoutesGoldenTest {
     fun coversEachNumberedOperationAndOnlyOAuthExtensions() {
         val routes = BusinessRoutes.all
         val expectedIds = ((1..16) + (25..27) + (29..33) + (35..37) + listOf(43, 45, 46, 47, 50) +
-            (56..57) + (61..68) + (70..74) + (82..100) + (102..117)).map {
+            (56..57) + (61..68) + (70..74) + (82..100) + (102..119)).map {
             "G" + it.toString().padStart(2, '0')
         } + ((8..11) + listOf(16, 34, 35, 37, 40, 41, 43, 44)).map {
             "A" + it.toString().padStart(2, '0')
@@ -455,5 +457,37 @@ class BusinessRoutesGoldenTest {
         assertEquals(golden, route.encodeValue(result))
         assertEquals(result, route.decodeValue(golden.encodeToByteArray()))
         assertEquals(BusinessRecovery.ExplicitReadOnly, route.recovery)
+    }
+
+    @Test
+    fun sessionArchiveAndUnarchiveRoutesHaveStableIdsPathsErrorsAndReceiptWireFormat() = with(GlobalBusinessRoutes) {
+        assertEquals("G118", archiveSession.id)
+        assertEquals(BusinessHttpMethod.POST, archiveSession.method)
+        assertEquals("/api/sessions/{rootAgentId}/archive", archiveSession.pathTemplate)
+        assertEquals(BusinessScope.SessionRoot, archiveSession.scope)
+        assertEquals(BusinessBudget.W, archiveSession.budget)
+        assertNull(archiveSession.legacyMethod)
+        assertNull(archiveSession.requestSerializer)
+        assertEquals(setOf(BusinessErrorCode.SESSION_NOT_FOUND, BusinessErrorCode.SESSION_HAS_SCHEDULES), archiveSession.domainErrors)
+
+        assertEquals("G119", unarchiveSession.id)
+        assertEquals(BusinessHttpMethod.POST, unarchiveSession.method)
+        assertEquals("/api/sessions/{rootAgentId}/unarchive", unarchiveSession.pathTemplate)
+        assertEquals(BusinessScope.SessionRoot, unarchiveSession.scope)
+        assertEquals(BusinessBudget.W, unarchiveSession.budget)
+        assertNull(unarchiveSession.legacyMethod)
+        assertNull(unarchiveSession.requestSerializer)
+        assertEquals(setOf(BusinessErrorCode.SESSION_NOT_FOUND), unarchiveSession.domainErrors)
+
+        val archivedAt = Instant.parse("2026-12-13T12:00:00Z")
+        val archived = SessionArchiveReceipt(AgentId(7), SessionLifecycle.Archived(archivedAt), changed = true)
+        val archivedWire = """{"rootAgentId":7,"lifecycle":{"type":"archived","at":"$archivedAt"},"changed":true}"""
+        assertEquals(archivedWire, archiveSession.encodeValue(archived))
+        assertEquals(archived, archiveSession.decodeValue(archivedWire.encodeToByteArray()))
+
+        val restored = SessionArchiveReceipt(AgentId(7), SessionLifecycle.Active, changed = false)
+        val restoredWire = """{"rootAgentId":7,"lifecycle":{"type":"active"},"changed":false}"""
+        assertEquals(restoredWire, unarchiveSession.encodeValue(restored))
+        assertEquals(restored, unarchiveSession.decodeValue(restoredWire.encodeToByteArray()))
     }
 }

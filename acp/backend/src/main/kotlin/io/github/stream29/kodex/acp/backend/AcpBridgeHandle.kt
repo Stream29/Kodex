@@ -424,11 +424,22 @@ public class AcpBridgeHandle(
         }
     }
 
+    internal fun requireTransportReady(externalSessionId: String) {
+        val active = synchronized(attachmentStateLock) {
+            attachment?.takeIf { it.externalSessionId == externalSessionId && isAttachmentCurrent(it) }
+        } ?: throw AcpPromptNotAttemptedException(
+            "ACP bridge attachment '$externalSessionId' is not ready before sending prompt.",
+            attachmentInterrupted(externalSessionId),
+        )
+        active.bridge.requireTransportReady()
+    }
+
     internal suspend fun prompt(
         externalSessionId: String,
         parts: List<AcpPromptPart>,
         preemptingControlChanges: Flow<Unit>,
         beforePrompt: suspend () -> Unit = {},
+        onSendEntered: () -> Unit = {},
         canPreempt: suspend () -> Boolean,
     ): AcpV1PromptResult = coroutineScope {
         val active = mutex.withLock {
@@ -476,17 +487,17 @@ public class AcpBridgeHandle(
         }
 
         try {
-            active.bridge.promptFenced(externalSessionId, parts) { send, waiting ->
+            active.bridge.promptFenced(externalSessionId, parts, onSendEntered = onSendEntered) { send, waiting ->
                 mutex.withLock {
                     requireCurrentAttachment()
                     beforePrompt()
                     try {
                         send()
                     } catch (failure: Throwable) {
-                        // The prompt may have been partially written. Retire only this attachment.
+                        // The prompt may have been partially written unless AcpPromptNotAttemptedException proved zero bytes sent.
                         active.bridge.closeWithCause(failure)
                         closeAttachmentLocked()
-                        if (failure is CancellationException) throw failure
+                        if (failure is CancellationException || failure is AcpPromptNotAttemptedException) throw failure
                         throw RecoverableTurnInterruptionException("Could not write ACP prompt.", failure)
                     }
                     awaitingResponse = waiting
@@ -721,7 +732,7 @@ public class AcpBridgeHandle(
         }
 
         internal fun isDisconnectError(failure: Throwable): Boolean {
-            if (failure is AcpTransportClosedException) return true
+            if (failure is AcpTransportClosedException || failure is AcpPromptNotAttemptedException) return true
             val message = failure.message ?: return false
             return message.contains("ACP transport closed", ignoreCase = true) ||
                 message.contains("environment is no longer available", ignoreCase = true) ||

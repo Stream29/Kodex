@@ -67,6 +67,7 @@ import io.github.stream29.kodex.rpc.models.MaxMediaPayloadBytes
 import io.github.stream29.kodex.rpc.models.OAuthAttemptStarted
 import io.github.stream29.kodex.rpc.models.OAuthLoginEvent
 import io.github.stream29.kodex.rpc.models.OAuthTarget
+import io.github.stream29.kodex.rpc.models.SessionArchiveReceipt
 import io.github.stream29.kodex.rpc.models.SessionSpawnRequest
 import io.github.stream29.kodex.rpc.models.SessionSpawnResult
 import io.github.stream29.kodex.rpc.models.SetEnvironmentDefaultShellRequest
@@ -580,6 +581,8 @@ public class BackendGlobalService internal constructor(
         expectedCacheNonce: Long,
     ): AgentId = sessions.forkAgentHistory(agentId, untilExclusive, expectedCacheNonce)
     public suspend fun deleteSession(rootAgentId: AgentId): Boolean = sessions.deleteSession(rootAgentId)
+    public suspend fun archiveSession(rootAgentId: AgentId): SessionArchiveReceipt = sessions.archiveSession(rootAgentId)
+    public suspend fun unarchiveSession(rootAgentId: AgentId): SessionArchiveReceipt = sessions.unarchiveSession(rootAgentId)
 
     // --- Agent SQL ---
 
@@ -677,7 +680,9 @@ internal fun KodexSessionEntry.toCatalogEntry(): SessionCatalogEntry = SessionCa
     name = name,
     createdAt = createdAt,
     updatedAt = lastActivityAt,
-    archived = archived,
+    lifecycle = lifecycle,
+    completionStatus = completionStatus,
+    hasError = hasError,
     running = running,
     cwd = cwd,
     providerConfig = providerConfig,

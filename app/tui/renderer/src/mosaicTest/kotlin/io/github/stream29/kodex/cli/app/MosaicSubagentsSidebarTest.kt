@@ -35,8 +35,12 @@ import kotlin.test.assertTrue
 val mosaicSubagentsSidebarTest by testSuite {
     test("shares the task panel, admits only child rows, and routes menu, filters and pagination") {
         val root = AgentId(1)
-        val row = catalogRow(AgentId(2), "Child work", environmentId = "internal-host").copy(isChild = true)
-        val finished = catalogRow(AgentId(3), "Finished child", archived = true).copy(isChild = true)
+        val row = catalogRow(AgentId(2), "Child work", environmentId = "internal-host", hasError = true).copy(isChild = true)
+        val finished = catalogRow(
+            AgentId(3),
+            "Finished child",
+            completionStatus = AgentCompletionOutcome.Success,
+        ).copy(isChild = true)
         val ready = SubagentsSidebarState.Ready(
             root,
             catalogRow(root, "Parent sentinel"),
@@ -52,9 +56,9 @@ val mosaicSubagentsSidebarTest by testSuite {
             setContentAndSnapshot {
                 TuiPopupHost(Modifier.width(84).height(22)) {
                     if (collapsed) Text("Panel closed") else {
-                        val renderer = rememberMosaicSessionGroupsRenderer(32, collapseOnEscape = false)
-                        Box(Modifier.width(32).height(22)) {
-                            MosaicSubagentsSidebar(model, 32, renderer, { collapsed = true }, { throw it }) {
+                        val renderer = rememberMosaicSessionGroupsRenderer(34, collapseOnEscape = false)
+                        Box(Modifier.width(34).height(22)) {
+                            MosaicSubagentsSidebar(model, 34, renderer, { collapsed = true }, { throw it }) {
                                 copies += terminalClipboardControlSequence(it.value.toString())
                             }
                         }
@@ -63,12 +67,12 @@ val mosaicSubagentsSidebarTest by testSuite {
                 }
             }
             val screen = subagentsScreen("Child work")
-            assertTrue("Idle (2)" in screen && "Unknown" in screen && "Completed" in screen, screen)
-            assertFalse("Parent sentinel" in screen || "internal-host" in screen, screen)
+            assertTrue("Idle (2)" in screen && "Unknown" in screen && "[Error]" in screen && "[Completed]" in screen, screen)
+            assertFalse("Parent sentinel" in screen || "internal-host" in screen || "[Archived]" in screen, screen)
             clickSubagent(screen, "Child work", MouseEvent.Button.Right)
             val menu = subagentsScreen("Copy agent ID")
             assertTrue("Agent #2" in menu && "Complete as failed" in menu, menu)
-            assertFalse("Rename" in menu || "Delete" in menu, menu)
+            assertFalse("Rename" in menu || "Delete" in menu || "Archive" in menu || "Unarchive" in menu, menu)
             clickSubagent(menu, "Copy agent ID")
             subagentsScreen("Child work", absent = "Copy agent ID")
             assertEquals(listOf("\u001B]52;c;Mg==\u0007"), copies)
@@ -86,12 +90,12 @@ val mosaicSubagentsSidebarTest by testSuite {
             assertEquals(listOf(true, false), model.pages)
 
             clickSubagent(subagentsScreen("[…]"), "[…]")
-            val options = subagentsScreen("Show archived")
-            assertTrue("[x] Show archived" in options, options)
-            assertFalse("Show scheduled" in options, options)
-            clickSubagent(options, "Show archived")
+            val options = subagentsScreen("Show completed")
+            assertTrue("[x] Show completed" in options, options)
+            assertFalse("Show archived" in options || "Show scheduled" in options, options)
+            clickSubagent(options, "Show completed")
             subagentsScreen("Child work", absent = "Finished child")
-            assertFalse(model.showArchived.value)
+            assertFalse(model.includeCompleted.value)
 
             sendKeyEvent(KeyboardEvent(27))
             subagentsScreen("Child work")
@@ -135,7 +139,7 @@ val mosaicSubagentsSidebarTest by testSuite {
 private class SidebarFixture(private val ready: SubagentsSidebarState.Ready) : SubagentsSidebarViewModel {
     override val state = MutableStateFlow<SubagentsSidebarState>(ready)
     override val environments = MutableStateFlow(emptyList<EnvironmentDescriptor>())
-    override val showArchived = MutableStateFlow(true)
+    override val includeCompleted = MutableStateFlow(true)
     val visibility = mutableListOf<Boolean>()
     val pages = mutableListOf<Boolean>()
     val opened = mutableListOf<AgentId>()
@@ -143,10 +147,10 @@ private class SidebarFixture(private val ready: SubagentsSidebarState.Ready) : S
     var retries = 0
     override fun setVisible(visible: Boolean) { visibility += visible }
     override fun retry() { retries++ }
-    override fun setShowArchived(enabled: Boolean) {
-        showArchived.value = enabled
-        state.value = ready.copy(showArchived = enabled, groups = ready.groups.map { group ->
-            group.copy(rows = group.rows.filter { enabled || !it.archived })
+    override fun setIncludeCompleted(enabled: Boolean) {
+        includeCompleted.value = enabled
+        state.value = ready.copy(includeCompleted = enabled, groups = ready.groups.map { group ->
+            group.copy(rows = group.rows.filter { enabled || it.completionStatus == null })
         })
     }
     override fun showMoreIdle() { pages += true }

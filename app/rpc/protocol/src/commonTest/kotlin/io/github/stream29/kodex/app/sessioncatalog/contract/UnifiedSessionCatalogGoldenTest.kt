@@ -1,0 +1,132 @@
+package io.github.stream29.kodex.app.sessioncatalog.contract
+
+import io.github.stream29.kodex.agentschedule.contract.ManagedScheduleEntry
+import io.github.stream29.kodex.agentschedule.contract.ScheduleRecord
+import io.github.stream29.kodex.agentstorage.cleanmodels.AgentId
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCompletionOutcome
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentCwd
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.AgentProviderConfig
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycle
+import io.github.stream29.kodex.agentstorage.cleanmodels.stable.SessionLifecycleKind
+import io.github.stream29.kodex.backend.http.BusinessJson
+import kotlinx.serialization.SerializationException
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.time.Instant
+
+class UnifiedSessionCatalogGoldenTest {
+    @Test
+    fun groupSummaryUsesUniqueLifecyclePartitionsWithoutDuplicateGroupTotals() {
+        val t1 = Instant.parse("2026-12-13T01:00:00Z")
+        val t2 = Instant.parse("2026-12-13T02:00:00Z")
+        val summary = UnifiedSessionGroupSummary(
+            environmentId = "env-1",
+            cwd = "/repo",
+            partitions = mapOf(
+                SessionLifecycleKind.Active to UnifiedSessionGroupPartition(
+                    hasRunning = false,
+                    hasError = false,
+                    latestUpdatedAt = t1,
+                ),
+                SessionLifecycleKind.Archived to UnifiedSessionGroupPartition(
+                    hasRunning = true,
+                    hasError = true,
+                    latestUpdatedAt = t2,
+                ),
+            ),
+        )
+        val wire =
+            """{"environmentId":"env-1","cwd":"/repo","partitions":{"active":{"hasRunning":false,"hasError":false,"latestUpdatedAt":"$t1"},"archived":{"hasRunning":true,"hasError":true,"latestUpdatedAt":"$t2"}}}"""
+        val serializer = UnifiedSessionGroupSummary.serializer()
+        assertEquals(wire, BusinessJson.encode(serializer, summary))
+        assertEquals(summary, BusinessJson.decode(serializer, wire))
+        assertEquals(setOf(SessionLifecycleKind.Active), summary.visiblePartitions(includeScheduled = false, includeArchived = false).keys)
+        assertEquals(
+            setOf(SessionLifecycleKind.Active, SessionLifecycleKind.Archived),
+            summary.visiblePartitions(includeScheduled = false, includeArchived = true).keys,
+        )
+
+        assertFailsWith<IllegalArgumentException> {
+            UnifiedSessionGroupSummary("env-1", "/repo", emptyMap())
+        }
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(serializer, """{"environmentId":"env-1","cwd":"/repo","partitions":{}}""")
+        }
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(
+                serializer,
+                """{"environmentId":"env-1","cwd":"/repo","partitions":{"active":{"hasRunning":false,"hasError":false,"latestUpdatedAt":null},"active":{"hasRunning":true,"hasError":false,"latestUpdatedAt":null}}}""",
+            )
+        }
+    }
+
+    @Test
+    fun unifiedEntryComputesDeterministicTaskStatusAndRejectsLegacyFields() {
+        val archivedAt = Instant.parse("2026-12-13T03:00:00Z")
+        val entry = UnifiedSessionEntry(
+            rootAgentId = AgentId(7),
+            runnerKind = SessionRunnerKind.Acp,
+            name = "Session 7",
+            cwd = "/repo",
+            environmentId = "env-1",
+            lifecycle = SessionLifecycle.Archived(archivedAt),
+            completionStatus = AgentCompletionOutcome.Success,
+            running = false,
+            hasPendingAsk = true,
+            awaitingEvent = false,
+            hasError = true,
+            environmentOnline = true,
+            createdAt = archivedAt,
+            updatedAt = archivedAt,
+            clientConfigId = "acp-1",
+        )
+        assertEquals(TaskSessionStatus.AwaitingReply, entry.taskStatus)
+        assertEquals(TaskSessionStatus.Running, entry.copy(hasPendingAsk = false, running = true).taskStatus)
+        assertEquals(TaskSessionStatus.AwaitingEvent, entry.copy(hasPendingAsk = false, awaitingEvent = true).taskStatus)
+        assertEquals(TaskSessionStatus.Error, entry.copy(hasPendingAsk = false).taskStatus)
+        assertEquals(TaskSessionStatus.Idle, entry.copy(hasPendingAsk = false, hasError = false).taskStatus)
+
+        val serializer = UnifiedSessionEntry.serializer()
+        val encoded = BusinessJson.encode(serializer, entry)
+        assertEquals(entry, BusinessJson.decode(serializer, encoded))
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(serializer, encoded.dropLast(1) + ""","taskStatus":"Idle"}""")
+        }
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(serializer, encoded.dropLast(1) + ""","hasSchedule":false}""")
+        }
+    }
+
+    @Test
+    fun catalogEntryAndManagedScheduleEntryCarryIndependentLifecycleAndErrorFacts() {
+        val t = Instant.parse("2026-12-13T04:00:00Z")
+        val catalogEntry = SessionCatalogEntry(
+            rootAgentId = AgentId(9),
+            cwd = AgentCwd("env-1", "/repo"),
+            providerConfig = AgentProviderConfig.Acp("acp-1"),
+            name = "Scheduled root",
+            createdAt = t,
+            updatedAt = t,
+            lifecycle = SessionLifecycle.Scheduled,
+            completionStatus = AgentCompletionOutcome.Failure,
+            hasError = true,
+            running = false,
+            isActive = true,
+        )
+        val catalogSerializer = SessionCatalogEntry.serializer()
+        assertEquals(catalogEntry, BusinessJson.decode(catalogSerializer, BusinessJson.encode(catalogSerializer, catalogEntry)))
+
+        val schedule = ManagedScheduleEntry(
+            record = ScheduleRecord(1L, AgentId(9), t, null, "check", t),
+            sessionHasError = true,
+            sessionCompletionStatus = AgentCompletionOutcome.Success,
+        )
+        val scheduleSerializer = ManagedScheduleEntry.serializer()
+        val scheduleWire = BusinessJson.encode(scheduleSerializer, schedule)
+        assertEquals(schedule, BusinessJson.decode(scheduleSerializer, scheduleWire))
+        assertFailsWith<SerializationException> {
+            BusinessJson.decode(scheduleSerializer, scheduleWire.dropLast(1) + ""","sessionArchived":true}""")
+        }
+    }
+}
